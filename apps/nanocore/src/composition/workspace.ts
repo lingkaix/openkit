@@ -19,7 +19,10 @@ import { searchWorkspaceName } from '../workspace/workspace-search.js';
 import type { CoreModule, CoreServices } from './core-module.js';
 
 /** Workspace: personal and shared Workspace lifecycle, projections, membership, sharing, and backups. */
-export function createWorkspaceModule(services: CoreServices): CoreModule {
+export function createWorkspaceModule(
+  services: CoreServices,
+  readWorkspaceConnectedChannels?: (workspaceId: string) => Promise<readonly string[] | null>
+): CoreModule {
   const { admission, dataRoot, fileAdmission, runtimeConfig } = services;
   const publishActiveWorkspace = (workspaceId: string) =>
     publishActiveWorkspaceConfigFromS2Storage(dataRoot, runtimeConfig, workspaceId, {
@@ -68,6 +71,7 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
         runtimeConfig,
         fileAdmission,
         releaseWorkerImage: services.releaseWorkerImage,
+        readWorkspaceConnectedChannels,
       }),
     },
   };

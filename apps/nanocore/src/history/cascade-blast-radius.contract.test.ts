@@ -20,7 +20,7 @@ import {
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { disposeCores, ok, seedTeam } from '../test-support/core-process.js';
+import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -1307,8 +1307,8 @@ describe('#978 Cascade blast-radius contract', () => {
     }
   }, 120_000);
 
-  it('reports enabled Automations and connected Channels in Workspace cascade preview (active and archived), omits connectedChannelCount under the digest when Channel configuration is unreadable without blocking archive, and refuses stale digests', async () => {
-    const { core } = await openWorkers(seed);
+  it('reports enabled Automations and connected Channels in Workspace cascade preview (active and archived), omits connectedChannelCount under the digest when Channel storage is unavailable without blocking archive, and refuses stale digests', async () => {
+    let { core } = await openWorkers(seed);
     const { workspaceId, administrator, owner, member } = seed.team;
     const previewArchive = async () =>
       ok(
@@ -1478,17 +1478,27 @@ describe('#978 Cascade blast-radius contract', () => {
       'active'
     );
 
-    // Unreadable Channel configuration must not block archiving or deleting a Workspace: omit
-    // connectedChannelCount while keeping enabledAutomationCount, distinguish unreadable state in
-    // confirmationDigest from both 0 and N readable Channels, refuse stale digests, and allow
-    // archive once confirmed against the updated summary.
+    // Unreadable Channel set (here valid channels.json with mismatched messages.jsonl, which the
+    // single Channel extension owner refuses) must not block archiving or deleting a Workspace:
+    // omit connectedChannelCount while keeping enabledAutomationCount, distinguish unavailable
+    // state in confirmationDigest from both 0 and N readable Channels, refuse stale digests, and
+    // allow archive once confirmed against the updated summary.
     const channelsDir = join(core.dataRoot, 'server', 'extensions', 'channels');
-    const channelsConfigPath = join(channelsDir, 'channels.json');
+    const channelsHistoryPath = join(channelsDir, 'messages.jsonl');
     await mkdir(channelsDir, { recursive: true });
-    const originalChannelsJson = await readFile(channelsConfigPath);
+    const originalHistory = await readFile(channelsHistoryPath, 'utf8');
+    const lines = originalHistory.split('\n');
+    const mismatchedHeader = { ...JSON.parse(lines[0]!), set: 'mismatched-channel-set' };
+    const mismatchedHistory = [JSON.stringify(mismatchedHeader), ...lines.slice(1)].join('\n');
     try {
-      // write-time-exception: intentional corruption of Channel configuration to prove non-blocking cascade preview and archive with omitted Channel count
-      await writeFile(channelsConfigPath, '{not-json');
+      await core.stop();
+      // write-time-exception: intentional Channel history set mismatch beside valid channels.json to prove single-owner refusal omits connectedChannelCount without blocking archive
+      await writeFile(channelsHistoryPath, mismatchedHistory);
+      core = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+
+      const damagedList = await core.call('channel.list', {}, owner.session);
+      expect(damagedList.status).toBe(503);
+
       const unreadableArchivePreview = await previewArchive();
       expect(unreadableArchivePreview.affected.enabledAutomationCount).toBe(1);
       expect(unreadableArchivePreview.affected.connectedChannelCount).toBeUndefined();
@@ -1507,8 +1517,8 @@ describe('#978 Cascade blast-radius contract', () => {
         deleteAfterConfirmedPair.confirmationDigest
       );
 
-      // Submitting a digest reviewed before channels.json became unreadable is still refused 409
-      // with the updated summary and digest.
+      // Submitting a digest reviewed before Channel storage became unavailable is still refused
+      // 409 with the updated summary and digest.
       const staleUnreadableArchive = await core.call(
         'workspace.archive',
         { workspaceId, confirmCascadeDigest: afterConfirmedPair.confirmationDigest },
@@ -1526,7 +1536,7 @@ describe('#978 Cascade blast-radius contract', () => {
         'active'
       );
 
-      // Confirming with the unreadable-state digest archives the Workspace instead of blocking it.
+      // Confirming with the unavailable-state digest archives the Workspace instead of blocking it.
       const confirmedArchive = ok(
         await core.call(
           'workspace.archive',
@@ -1540,7 +1550,7 @@ describe('#978 Cascade blast-radius contract', () => {
       expect(confirmedArchive.affected.connectedChannelCount).toBeUndefined();
 
       // Reopen page contract: work.cascade-preview on an ALREADY ARCHIVED Workspace still reports
-      // enabled Automations (and omits connectedChannelCount while channels.json is unreadable).
+      // enabled Automations (and omits connectedChannelCount while Channel storage is unavailable).
       expect(ok(await core.call('workspace.read', { workspaceId }, owner.session)).status).toBe(
         'archived'
       );
@@ -1548,12 +1558,14 @@ describe('#978 Cascade blast-radius contract', () => {
       expect(archivedUnreadablePreview.affected.enabledAutomationCount).toBe(1);
       expect(archivedUnreadablePreview.affected.connectedChannelCount).toBeUndefined();
     } finally {
-      // write-time-exception: restore original Channel configuration after intentional corruption check
-      await writeFile(channelsConfigPath, originalChannelsJson);
+      await core.stop();
+      // write-time-exception: restore original Channel history after intentional set-mismatch check
+      await writeFile(channelsHistoryPath, originalHistory);
     }
 
-    // With Channel configuration readable again, work.cascade-preview on the ALREADY ARCHIVED
-    // Workspace reports both enabled Automations and connected Channels for Reopen and Delete.
+    // With Channel storage valid again, work.cascade-preview on the ALREADY ARCHIVED Workspace
+    // reports both enabled Automations and connected Channels for Reopen and Delete.
+    core = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
     const archivedReadablePreview = await previewArchive();
     expect(archivedReadablePreview.affected.enabledAutomationCount).toBe(1);
     expect(archivedReadablePreview.affected.connectedChannelCount).toBe(1);

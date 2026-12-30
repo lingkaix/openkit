@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { ChannelFiles } from './files.js';
 import { isProgramChannel, type ProgramChannel } from './records.js';
-import { readWorkspaceConnectedChannelIds } from './workspace-channels.js';
+import { connectedChannelIdsForWorkspace } from './workspace-channels.js';
 
 const now = Date.parse('2026-12-25T01:00:00Z');
 const at = new Date(now).toISOString();
@@ -172,12 +172,14 @@ it('refuses later reads when an append cannot be confirmed', () => {
   expect(() => files.history).toThrow('requires inspection');
 });
 
-it('counts only confirmed Channels connected to the target Workspace and fails closed when configuration is unreadable', () => {
+it('counts only confirmed Channels connected to the target Workspace through the Channel owner and refuses damaged or mismatched sets', () => {
   const root = mkdtempSync(join(tmpdir(), 'channel-workspace-count-'));
   try {
-    expect(readWorkspaceConnectedChannelIds(root, 'work')).toEqual([]);
-
     const extDir = join(root, 'server', 'extensions', 'channels');
+    expect(
+      connectedChannelIdsForWorkspace(new ChannelFiles(extDir, now).configuration.channels, 'work')
+    ).toEqual([]);
+
     mkdirSync(extDir, { recursive: true });
     const files = new ChannelFiles(extDir, now);
     files.configure({
@@ -257,19 +259,32 @@ it('counts only confirmed Channels connected to the target Workspace and fails c
       ],
     });
 
-    expect(readWorkspaceConnectedChannelIds(root, 'work')).toEqual([
+    const loaded = new ChannelFiles(extDir, now).configuration.channels;
+    expect(connectedChannelIdsForWorkspace(loaded, 'work')).toEqual([
       'channel',
       'desktop-work',
       'inbox-work',
       'paused-agent',
     ]);
-    expect(readWorkspaceConnectedChannelIds(root, 'other')).toEqual(['inbox-work', 'other-work']);
+    expect(connectedChannelIdsForWorkspace(loaded, 'other')).toEqual(['inbox-work', 'other-work']);
 
-    // write-time-exception: intentional corruption of Channel configuration to prove readWorkspaceConnectedChannelIds fails closed
+    const historyPath = join(extDir, 'messages.jsonl');
+    const originalHistory = readFileSync(historyPath, 'utf8');
+    // write-time-exception: intentional removal of Channel history beside valid channels.json to prove the single owner refuses the set
+    renameSync(historyPath, join(extDir, 'messages.old'));
+    expect(() => new ChannelFiles(extDir, now)).toThrow(/history/i);
+
+    const lines = originalHistory.split('\n');
+    const mismatchedHeader = { ...JSON.parse(lines[0]!), set: 'another-set' };
+    // write-time-exception: intentional Channel history set mismatch beside valid channels.json to prove the single owner refuses the set
+    writeFileSync(historyPath, [JSON.stringify(mismatchedHeader), ...lines.slice(1)].join('\n'));
+    expect(() => new ChannelFiles(extDir, now)).toThrow(/history/i);
+
+    // write-time-exception: restore Channel history before corrupting channels.json
+    writeFileSync(historyPath, originalHistory);
+    // write-time-exception: intentional corruption of Channel configuration to prove the single owner refuses the set
     writeFileSync(join(extDir, 'channels.json'), '{');
-    expect(() => readWorkspaceConnectedChannelIds(root, 'work')).toThrow(
-      'configuration unavailable'
-    );
+    expect(() => new ChannelFiles(extDir, now)).toThrow('configuration unavailable');
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

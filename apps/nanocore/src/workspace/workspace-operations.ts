@@ -408,9 +408,19 @@ export function createWorkspaceOperations(
   services: Pick<
     CoreServices,
     'dataRoot' | 'runtimeConfig' | 'fileAdmission' | 'releaseWorkerImage'
-  >
+  > & {
+    readonly readWorkspaceConnectedChannels?:
+      | ((workspaceId: string) => Promise<readonly string[] | null>)
+      | undefined;
+  }
 ): NonNullable<CoreModule['operations']> {
-  const { dataRoot, runtimeConfig, fileAdmission, releaseWorkerImage } = services;
+  const {
+    dataRoot,
+    runtimeConfig,
+    fileAdmission,
+    releaseWorkerImage,
+    readWorkspaceConnectedChannels,
+  } = services;
   const owner = { dataRoot };
 
   const shutdownFence = getChannelRefusalShutdownFence(dataRoot);
@@ -1805,6 +1815,7 @@ export function createWorkspaceOperations(
           ...(value.confirmCascadeDigest !== undefined
             ? { confirmCascadeDigest: value.confirmCascadeDigest }
             : {}),
+          readWorkspaceConnectedChannels,
           requestId: lifecycleRequestId(context),
           fileAdmission,
           signal: context.signal,

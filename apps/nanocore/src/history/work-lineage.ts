@@ -4,7 +4,6 @@ import type {
   CascadePreviewRequest,
   CascadePreviewResponse,
 } from '@openkit/app-api-schemas';
-import { readWorkspaceConnectedChannelIds } from '@openkit/channels/workspace-channels';
 import {
   ThreadIdSchema,
   TimestampSchema,
@@ -162,6 +161,7 @@ const LocalCascadePreviewResponseSchema = z
 
 const CascadePreviewOpInputSchema = LocalCascadePreviewRequestSchema.extend({
   caller: z.unknown().transform(parseStorageCaller),
+  connectedChannelIds: z.array(z.string().min(1)).nullable().optional(),
 }).strict();
 
 type CascadePreviewOpInput = z.output<typeof CascadePreviewOpInputSchema>;
@@ -202,7 +202,7 @@ export interface UnfilteredCascadePlan {
 export function planUnfilteredCascadeInTx(
   tx: StorageReadTx,
   input: CascadePreviewRequest,
-  options?: { readonly dataRoot?: string | undefined }
+  options?: { readonly connectedChannelIds?: readonly string[] | null | undefined }
 ): UnfilteredCascadePlan {
   const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
   const reader = { tx, owner, contentRoot: null };
@@ -494,7 +494,9 @@ export function planUnfilteredCascadeInTx(
   const isWorkspaceAction =
     input.action === 'workspace.archive' || input.action === 'workspace.delete';
   let enabledAutomationIds: readonly string[] = [];
-  let connectedChannelIds: readonly string[] | null = null;
+  const connectedChannelIds: readonly string[] | null = isWorkspaceAction
+    ? (options?.connectedChannelIds ?? null)
+    : null;
   if (isWorkspaceAction) {
     enabledAutomationIds = tx
       .all<{ readonly id: string }>(
@@ -502,15 +504,6 @@ export function planUnfilteredCascadeInTx(
         input.workspaceId
       )
       .map((row) => row.id);
-    if (options?.dataRoot) {
-      try {
-        connectedChannelIds = readWorkspaceConnectedChannelIds(options.dataRoot, input.workspaceId);
-      } catch {
-        // Unreadable Channel configuration must not block archiving or deleting a Workspace:
-        // leave connectedChannelCount omitted and record the unavailable state in the digest.
-        connectedChannelIds = null;
-      }
-    }
   }
 
   const affected: CascadeAffectedSummary = {
@@ -676,7 +669,7 @@ export function planAndProjectCascadeInTx(
   tx: StorageReadTx,
   input: CascadePreviewRequest,
   caller: StorageCaller,
-  options?: { readonly dataRoot?: string | undefined }
+  options?: { readonly connectedChannelIds?: readonly string[] | null | undefined }
 ): CascadePreviewResponse {
   const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
   if (input.action === 'goal.cancel' || input.action === 'goal.card.cancel') {
@@ -863,8 +856,8 @@ export const workLineageOperations = defineOwnerStorageOperations('History', {
     authorize: (ctx: StorageReadContext, input: CascadePreviewOpInput) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     handler: (ctx: StorageReadContext, input: CascadePreviewOpInput) => {
-      const { caller, ...request } = input;
-      return planAndProjectCascadeInTx(ctx.tx, request, caller, { dataRoot: ctx.dataRoot });
+      const { caller, connectedChannelIds, ...request } = input;
+      return planAndProjectCascadeInTx(ctx.tx, request, caller, { connectedChannelIds });
     },
   },
   listTurnOutcomes: {
@@ -955,7 +948,8 @@ export async function previewCascadeImpact(
   dataRoot: string,
   input: CascadePreviewRequest,
   caller: StorageCaller,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { readonly connectedChannelIds?: readonly string[] | null | undefined }
 ): Promise<CascadePreviewResponse> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, {
     access: 'read',
@@ -964,7 +958,16 @@ export async function previewCascadeImpact(
   return getCoreStorageClient(dataRoot).read(
     target,
     workLineageOperations.ops.previewCascade,
-    { ...input, caller },
+    {
+      ...input,
+      caller,
+      ...(options?.connectedChannelIds !== undefined
+        ? {
+            connectedChannelIds:
+              options.connectedChannelIds === null ? null : [...options.connectedChannelIds],
+          }
+        : {}),
+    },
     { signal }
   );
 }

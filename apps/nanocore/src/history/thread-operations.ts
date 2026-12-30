@@ -62,6 +62,10 @@ export interface ThreadOperationPorts {
     workspaceId: string,
     thread: Thread
   ) => Promise<ThreadEarlierDirectory | undefined>;
+  /** Reads confirmed Channel IDs attached to one Workspace from the Channel extension owner. */
+  readonly readWorkspaceConnectedChannels?:
+    | ((workspaceId: string) => Promise<readonly string[] | null>)
+    | undefined;
 }
 
 /** Thread commands and reads over History. Every read and write runs with the caller's authority. */
@@ -129,8 +133,22 @@ export function createThreadOperations(dataRoot: string, ports: ThreadOperationP
       });
       return { ...archived, affected: preview.affected };
     },
-    'work.cascade-preview': (input, context) =>
-      previewCascadeImpact(dataRoot, input, context.caller, context.signal),
+    'work.cascade-preview': async (input, context) => {
+      const isWorkspaceAction =
+        input.action === 'workspace.archive' || input.action === 'workspace.delete';
+      const connectedChannelIds = isWorkspaceAction
+        ? ports.readWorkspaceConnectedChannels
+          ? await ports.readWorkspaceConnectedChannels(input.workspaceId)
+          : null
+        : undefined;
+      return previewCascadeImpact(
+        dataRoot,
+        input,
+        context.caller,
+        context.signal,
+        isWorkspaceAction ? { connectedChannelIds: connectedChannelIds ?? null } : undefined
+      );
+    },
     'thread.message-append': ({ workspaceId, threadId, requestId, text }, context) =>
       appendThreadMessage(historyOf(workspaceId, context), {
         ...sender(context),
