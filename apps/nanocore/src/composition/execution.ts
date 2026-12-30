@@ -17,7 +17,7 @@ import {
   resolveDefaultAgentId,
   selectAdmittedTurnConfigRefs,
 } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import { reportWorkerImageNotice } from '../diagnostics/setup.js';
 import type { CapturedCall } from '../history/approved-commands.js';
 import { closedThreadsOf, policyAuthorFacts } from '../history/thread-access.js';
@@ -875,7 +875,7 @@ export function createExecutionModule(
           }
         }
       );
-      const workspaceConfig = findWorkspaceConfig(snapshot, replaceNow.workspaceId)?.config;
+      const workspaceConfig = projectedWorkspaceSettings(snapshot, replaceNow.workspaceId)?.config;
       const userConfig = snapshot.userConfigs.find(({ userId }) => userId === actor.userId)?.config;
       selectedAgent = selectAgent(
         { defaultAgentId: resolveDefaultAgentId(snapshot, replaceNow.workspaceId, actor.userId) },
@@ -1232,7 +1232,7 @@ export function createExecutionModule(
       return { kind: 'refused', reason: 'authority_denied' };
     }
 
-    const workspaceConfig = findWorkspaceConfig(snapshot, occurrence.workspaceId)?.config;
+    const workspaceConfig = projectedWorkspaceSettings(snapshot, occurrence.workspaceId)?.config;
     const userConfig = snapshot.userConfigs.find(
       ({ userId }) => userId === responsibleUserId
     )?.config;

@@ -33,7 +33,7 @@ import { STORAGE_LIMITS, type StorageContent } from '@openkit/storage';
 import { z } from 'zod';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import type { AttentionSource } from '../entry/attention.js';
 import { contextIsExternallyInfluenced } from '../history/context-influence.js';
 import { workspaceHistory } from '../history/work-history.js';
@@ -717,7 +717,7 @@ export function viewOf(
 export const reviewRequiredPagesIn =
   (runtimeConfig: Pick<RuntimeConfigManager, 'current'>) =>
   (workspaceId: string): readonly string[] => {
-    const settings = findWorkspaceConfig(runtimeConfig.current(), workspaceId);
+    const settings = projectedWorkspaceSettings(runtimeConfig.current(), workspaceId);
     if (!settings) throw new NotebookError('recovery_required');
     return settings.config.workspace.knowledgeMaintenance?.reviewRequiredPageIds ?? [];
   };

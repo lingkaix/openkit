@@ -18,7 +18,7 @@ import {
   type RuntimeConfigSnapshot,
   resolveDefaultAgentId,
 } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import {
   type AdmittedOperationContext,
@@ -436,7 +436,7 @@ function hasGenericWorkerGitRead(
     genericAgents
   );
   if (!('id' in selected)) return false;
-  const binding = findWorkspaceConfig(snapshot, workspaceId)?.config.workspace.agents.find(
+  const binding = projectedWorkspaceSettings(snapshot, workspaceId)?.config.workspace.agents.find(
     (agent) => agent.agentId === selected.id
   );
   return admitsWorkspaceRepositoryGitRead(

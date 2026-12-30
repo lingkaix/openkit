@@ -23,7 +23,7 @@ import {
   resolveDefaultAgentId,
   selectAdmittedTurnConfigRefs,
 } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import { whyGoalTaskEnvelopeRefuses } from '../goals/goal-task-plan.js';
 import { assertTaskKnowledgePagesAvailable } from '../goals/index.js';
@@ -185,7 +185,7 @@ export function createTurnAdmission(services: CoreServices, ports: TurnAdmission
     const { supportedFeatures } = requireExecution();
     const snapshot = runtimeConfig.current();
     assertAgentWorkNotPaused(snapshot.openKitConfig.security?.pauseAgentWork);
-    const workspaceConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
+    const workspaceConfig = projectedWorkspaceSettings(snapshot, workspaceId)?.config;
     const userConfig = snapshot.userConfigs.find((user) => user.userId === userId)?.config;
     const setupOf = (manifest: AgentManifest) =>
       resolveAgentSetup(manifest, {

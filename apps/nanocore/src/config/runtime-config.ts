@@ -64,7 +64,12 @@ import type {
 import type { CoreMode } from './mode.js';
 import { extendProviderModelMetadata } from './model-catalog.js';
 import type { OpenKitConfig } from './openkit-config.js';
-import { findWorkspaceConfig, type LoadedWorkspaceConfig } from './workspace-config-lookup.js';
+import {
+  type LoadedWorkspaceConfig,
+  projectedWorkspaceSettings,
+  projectWorkspaceSettings,
+  workspaceSettingsKey,
+} from './workspace-config-lookup.js';
 
 /** Shared truthful refusal for source kinds outside the release's work-slot importer. */
 export const WORKSPACE_MATERIALIZATION_UNSUPPORTED_MESSAGE =
@@ -401,24 +406,13 @@ export class StaleWorkspaceConfigRefreshError extends Error {
 }
 
 /**
- * O(1) check that one specific Workspace currently has both its projected settings and its
- * authoritative `workspace.settings/default` SQLite revision reference installed (no rescan).
+ * Returns whether the scoped settings reference and its projection are installed together.
  */
 export function hasInstalledWorkspaceSettings(
   snapshot: RuntimeConfigSnapshot,
   workspaceId: string
 ): boolean {
-  return (
-    findWorkspaceConfig(snapshot, workspaceId) !== undefined &&
-    snapshot.committedConfigRefs.has(
-      configEntityRefKey({
-        scopeKind: 'workspace',
-        ownerId: workspaceId,
-        kind: 'workspace.settings',
-        instanceId: 'default',
-      })
-    )
-  );
+  return projectedWorkspaceSettings(snapshot, workspaceId) !== undefined;
 }
 
 export interface RuntimeConfigManager {
@@ -532,7 +526,7 @@ export function captureCoverageOf(
 ): CaptureCoverageBinding {
   return captureCoverageBindingFromOpenKitConfig(
     snapshot.openKitConfig,
-    workspaceId ? findWorkspaceConfig(snapshot, workspaceId)?.config : undefined,
+    workspaceId ? projectedWorkspaceSettings(snapshot, workspaceId)?.config : undefined,
     taskId
   );
 }
@@ -827,7 +821,7 @@ export function createRuntimeConfigManager(
     edit: Partial<Record<keyof AuthoredWorkspace, unknown>>
   ): void {
     WorkspaceIdSchema.parse(workspaceId);
-    const previous = findWorkspaceConfig(current, workspaceId);
+    const previous = projectedWorkspaceSettings(current, workspaceId);
     if (previous && isPublished(previous.config.workspace)) return;
     if (!previous) throw new Error('Committed Workspace configuration is unavailable.');
     const config = WorkspaceConfigSchema.parse({
@@ -858,7 +852,7 @@ export function createRuntimeConfigManager(
   return {
     current: () => current,
     refusesChannels: (workspaceId) => {
-      const loaded = findWorkspaceConfig(current, workspaceId);
+      const loaded = projectedWorkspaceSettings(current, workspaceId);
       return (
         !loaded || loaded.config.workspace.channels === 'off' || channelsBlocked.has(workspaceId)
       );
@@ -1198,12 +1192,13 @@ export function createRuntimeConfigManager(
 
       if (key.kind === 'workspace.settings' && !removed && document) {
         const ws = document as WorkspaceSettingsConfigV2;
-        const previous = findWorkspaceConfig(current, key.ownerId);
+        const previous = projectedWorkspaceSettings(current, key.ownerId);
         const resolvedName = meta?.workspaceName?.trim() || previous?.config.workspace.name?.trim();
-        if (!resolvedName) {
+        const ref = meta && nextRefs.get(configEntityRefKey(key));
+        if (!resolvedName || !ref) {
           throw new OperationError(
             'recovery_required',
-            `Workspace ${key.ownerId} settings projection requires an authoritative Workspace name.`,
+            `Workspace ${key.ownerId} settings projection requires an authoritative Workspace name and revision.`,
             409
           );
         }
@@ -1215,15 +1210,7 @@ export function createRuntimeConfigManager(
             loadedAt: now,
             workspaceConfigs: replaceWorkspaceConfigEntries(
               current.workspaceConfigs,
-              [
-                {
-                  workspaceId: key.ownerId,
-                  path:
-                    previous?.path ??
-                    `sqlite://workspaces/${key.ownerId}/workspace.settings/default`,
-                  config: mergedConfig,
-                },
-              ],
+              [projectWorkspaceSettings(ref, resolvedName, ws)],
               key.ownerId
             ),
             committedConfigRefs: nextRefs,
@@ -1371,8 +1358,7 @@ export function createRuntimeConfigManager(
       const dataRoot = options.dataRoot;
       const now = new Date().toISOString();
       const ws = loaded.workspaceSettings.document;
-      const previous = findWorkspaceConfig(current, workspaceId);
-      const resolvedName = loaded.workspaceName?.trim() || previous?.config.workspace.name?.trim();
+      const resolvedName = loaded.workspaceName?.trim();
       if (!resolvedName) {
         throw new OperationError(
           'recovery_required',
@@ -1407,17 +1393,12 @@ export function createRuntimeConfigManager(
       for (const refKey of [...nextRefs.keys()]) {
         if (refKey.startsWith(workspacePrefix)) nextRefs.delete(refKey);
       }
-      const settingsKey: ConfigEntityKey = {
-        scopeKind: 'workspace',
-        ownerId: workspaceId,
-        kind: 'workspace.settings',
-        instanceId: 'default',
-      };
-      nextRefs.set(configEntityRefKey(settingsKey), {
-        key: settingsKey,
+      const settingsRef = {
+        key: workspaceSettingsKey(workspaceId),
         revisionId: loaded.workspaceSettings.revisionId,
         documentDigest: loaded.workspaceSettings.documentDigest,
-      });
+      };
+      nextRefs.set(configEntityRefKey(settingsRef.key), settingsRef);
       if (loaded.workspaceDataSources) {
         const dsKey: ConfigEntityKey = {
           scopeKind: 'workspace',
@@ -1457,13 +1438,7 @@ export function createRuntimeConfigManager(
         loadedAt: now,
         workspaceConfigs: replaceWorkspaceConfigEntries(
           current.workspaceConfigs,
-          [
-            {
-              workspaceId,
-              path: `sqlite://workspaces/${workspaceId}/workspace.settings/default`,
-              config: mergedConfig,
-            },
-          ],
+          [projectWorkspaceSettings(settingsRef, resolvedName, ws)],
           workspaceId
         ),
         workspaceDataSourceCatalogs: replaceWorkspaceConfigEntries(
@@ -1568,7 +1543,7 @@ export function resolveDefaultAgentId(
 ): string | null {
   return (
     findUserWorkspacePreference(snapshot, userId, workspaceId)?.agentId ??
-    findWorkspaceConfig(snapshot, workspaceId)?.config.workspace.defaultAgentId ??
+    projectedWorkspaceSettings(snapshot, workspaceId)?.config.workspace.defaultAgentId ??
     snapshot.openKitConfig.defaults?.defaultAgentId ??
     null
   );

@@ -9,7 +9,7 @@ import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { resolveDefaultAgentId } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import type { ConversationPlace } from '../history/conversation-turn-operations.js';
 import { KNOWLEDGE_MANAGER_AGENT_ID } from '../history/core-run-turns.js';
 import { inspectRoleModel } from '../internal-agents/assistant-answer.js';
@@ -87,7 +87,7 @@ export function listConversationTargets(
   const { workspaceId, userId, place, may } = request;
   const threadId = place?.thread.id ?? null;
   const snapshot = services.runtimeConfig.current();
-  const workspaceConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
+  const workspaceConfig = projectedWorkspaceSettings(snapshot, workspaceId)?.config;
   const userConfig = snapshot.userConfigs.find((entry) => entry.userId === userId)?.config;
   const { providerCredentialConfigured, providerSubscriptionAccountManager } = gateway;
 

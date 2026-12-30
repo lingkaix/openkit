@@ -8,6 +8,10 @@ import type {
 } from '@openkit/config-schema';
 import { ReasoningEffortSchema } from '@openkit/protocol';
 import {
+  projectedWorkspaceSettings,
+  type WorkspaceSettingsView,
+} from '../config/workspace-config-lookup.js';
+import {
   DEV_WORKER_IMAGE_REF,
   type ReleaseWorkerImageResolution,
 } from '../diagnostics/release-identity.js';
@@ -521,17 +525,17 @@ export function resolveAgentOptionalPlanRights(
   return usesNetwork ? ['network.egress'] : [];
 }
 
-type PlanRightSnapshot = {
+type PlanRightSnapshot = WorkspaceSettingsView & {
   readonly agentManifests: readonly Pick<AgentManifest, 'id' | 'sandbox'>[];
-  readonly workspaceConfigs: readonly {
-    readonly workspaceId: string;
-    readonly config: Pick<WorkspaceConfig, 'workspace'>;
-  }[];
 };
 
 function findAgentSetupInputs(snapshot: PlanRightSnapshot, workspaceId: string, agentId: string) {
   const manifest = snapshot.agentManifests.find((candidate) => candidate.id === agentId);
   if (!manifest) return null;
+  const workspaceBinding = projectedWorkspaceSettings(
+    snapshot,
+    workspaceId
+  )?.config.workspace.agents.find((binding) => binding.agentId === agentId);
   return { manifest, workspaceBinding };
 }
 
