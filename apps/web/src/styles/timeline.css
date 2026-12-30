@@ -11,11 +11,6 @@
   overflow-anchor: none;
 }
 
-/* The step control stays out of the first paint until the catch-up divider is frozen. */
-.ok-timeline[data-opening-layout] [data-fold-control] {
-  display: none;
-}
-
 .ok-prose {
   max-width: var(--ok-measure-prose);
   font-size: 16px;

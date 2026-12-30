@@ -1061,7 +1061,6 @@ export function ThreadStream({
     key: string;
     placement: { turnId: string; afterItemId: string | null } | null;
   } | null>(null);
-  const visitRevealed = useRef<string | null>(null);
   const visitMarks = useRef<{ key: string; ids: Set<string>; hidden: Set<string> } | null>(null);
   const settledUnread = useRef<ReadonlySet<string>>(new Set());
   const [markHideVersion, setMarkHideVersion] = useState(0);
@@ -1074,23 +1073,6 @@ export function ThreadStream({
     frozenDivider.current = null;
     settledUnread.current = new Set();
   }
-  const readKey = readStateQueryKey(workspaceId, threadId, dashboard?.viewerUserId, feedItems);
-  const subscribeRead = useCallback(
-    (onChange: () => void) =>
-      queryClient.getQueryCache().subscribe((event) => {
-        if (event.query.queryKey[0] === 'thread-read-state') onChange();
-      }),
-    [queryClient]
-  );
-  const readSnapshot = useSyncExternalStore(
-    subscribeRead,
-    () => {
-      const state = queryClient.getQueryState(readKey);
-      return `${state?.status ?? 'pending'}:${state?.dataUpdatedAt ?? 0}`;
-    },
-    () => 'pending:0'
-  );
-  const readSuccess = readSnapshot.startsWith('success');
   if (readSuccess) {
     settledUnread.current = unreadIds;
     for (const id of unreadIds) marks.ids.add(id);
@@ -2296,13 +2278,10 @@ export function ThreadStream({
   for (const item of locatedUnread) {
     if (!runOrder.has(item.turnId)) runOrder.set(item.turnId, item.admissionOrder);
   }
-  const readFailed = readSnapshot.startsWith('error');
   // A connected read that cannot run (read-only or a failed live stream) has
   // nothing further to wait for. A connection check is not that case: it must
   // not freeze the divider off before the read exists.
   const readBlocked = (controlsReadOnly || live.isError) && connection.connected;
-  // Assistant geometry waits for a real read. A missing viewer, a failed read,
-  // or a dropped connection has nothing further to wait for.
   const readSettled =
     profileId !== 'assistant' ||
     readSuccess ||
@@ -2316,52 +2295,12 @@ export function ThreadStream({
   const dividerReady = historyReady && readSettled;
   const catchUpOrder = catchUp ? (runOrder.get(catchUp.turnId) ?? null) : null;
   const digest = timelineWindow.data?.digest;
-  const boundary = catchUpRefs.find((item) => item.id === catchUp?.itemId);
-  // Only completed messages in the receipt request can acquire a mark.
-  // Core locates the earliest unread item even when it precedes the boundary.
-  const pendingAnswers = new Set<string>();
-  if (
-    historyReady &&
-    !readSettled &&
-    catchUpOrder !== null &&
-    frozenDivider.current?.key !== visitKey
-  ) {
-    const requested = new Set(readKey[4]);
-    const hasNewMessages = digest?.lines.some((line) => line.kind === 'new-messages');
-    for (const item of catchUpRefs) {
-      if (item.type !== 'assistant-message' || !requested.has(item.id)) continue;
-      const order = runOrder.get(item.turnId);
-      const afterBoundary =
-        (order !== undefined && order > catchUpOrder) ||
-        (order === catchUpOrder && boundary && item.index > boundary.index);
-      if (item.id === earlier?.oldest?.itemId || (hasNewMessages && afterBoundary)) {
-        pendingAnswers.add(item.id);
-      }
-    }
-  }
-  const pendingDivider = pendingAnswers.size > 0;
-  const place = () => dividerPlacement({ runs: windowRuns ?? [], items: catchUpRefs, catchUp });
   if (dividerReady && frozenDivider.current?.key !== visitKey) {
     frozenDivider.current = {
       key: visitKey,
       placement: catchUpDividerAvailable() ? place() : null,
     };
   }
-  const placement = pendingDivider
-    ? place()
-    : frozenDivider.current?.key === visitKey
-      ? frozenDivider.current.placement
-      : null;
-  const divider = placement ? (
-    <CatchUpDivider digest={digest} pending={pendingDivider} onActivate={jumpToCatchUpDivider} />
-  ) : null;
-
-  // The fold control and the catch-up divider have to appear together. Painting
-  // the control first lets the divider land between the two fold measurements.
-  // A later read must not hide a control this visit has already shown.
-  if (dividerReady) visitRevealed.current = visitKey;
-  const openingLayout = visitRevealed.current !== visitKey;
-
   return (
     <TimelineNowProvider now={clock}>
       {placedChrome}
@@ -2377,7 +2316,6 @@ export function ThreadStream({
           ref={timelineRoot}
           className="ok-timeline flex flex-col gap-5"
           data-timeline-lens={lens}
-          data-opening-layout={openingLayout ? '' : undefined}
         >
           {lens === 'full'
             ? (windowRuns ?? [])
@@ -2571,29 +2509,6 @@ export function ThreadStream({
                       const showMark =
                         (item.type === 'assistant-message' || item.type === 'user-message') &&
                         visitMarks.current?.ids.has(item.id) === true;
-                      const pendingMark = pendingAnswers.has(item.id);
-                      const hideMark =
-                        pendingMark ||
-                        (showMark &&
-                          visitMarks.current?.hidden.has(item.id) === true &&
-                          markHideVersion >= 0);
-                      return (
-                        <>
-                          {showMark || pendingMark ? (
-                            <p
-                              data-unread={showMark ? 'true' : undefined}
-                              data-voice="fact"
-                              className="ok-meta"
-                              aria-hidden={hideMark ? true : undefined}
-                              style={hideMark ? { visibility: 'hidden' } : undefined}
-                            >
-                              {pendingMark ? '\u00a0' : timelineCopy.unreadMark}
-                            </p>
-                          ) : null}
-                          {node}
-                          {placement?.afterItemId === item.id ? divider : null}
-                        </>
-                      );
                     }}
                     inspectRef={activeInspectId === group.turnId ? inspectButtonRef : undefined}
                     inspected={activeInspectId === group.turnId}
