@@ -28,7 +28,6 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
-import { authorizeServerCaller } from '../storage/storage-caller.js';
 import {
   authorize,
   executionIdentity,
@@ -125,24 +124,6 @@ function read<I extends Scope, O>(
 
 export interface SupplyWrite<I> extends Write<I> {
   delegatedCredentialId: string | null;
-}
-function authorizeSupply(ctx: StorageReadContext, request: SupplyWrite<Scope>) {
-  const membership = authorize(ctx, request);
-  if (!membership.allowed) return membership;
-  const admin = authorizeServerCaller(request.caller);
-  const { delegatedCredentialId, sender } = request;
-  const { authentication } = sender;
-  const token =
-    delegatedCredentialId !== null &&
-    authentication?.credentialKind === 'token' &&
-    authentication.credentialId === delegatedCredentialId;
-  const person =
-    delegatedCredentialId === null &&
-    request.caller.kind === 'user' &&
-    sender.actor.kind === 'user' &&
-    (authentication?.credentialKind === 'session' || authentication?.credentialKind === 'local');
-  if (!admin.allowed || !(person || token)) throw new StorageOperationRefusalError('forbidden');
-  return admin;
 }
 
 /** The Workspace receipt locates the entry. Its Audit fact identifies the immutable version, even after a new default. */

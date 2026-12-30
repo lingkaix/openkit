@@ -2094,7 +2094,6 @@ function inspectSupplyAdmission(
           actor: { kind: 'user', id: human.id },
           baseCatalog: current,
           candidateId: payload.input.candidateId,
-          configurationOwner: true,
           dataRoot,
           decision: payload.input.decision,
           expectedCurrentDigest: payload.input.expectedCurrentDigest,
@@ -4224,7 +4223,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: { kind: 'user', id: human.id },
           baseCatalog: current,
           candidateId: input.candidateId,
-          configurationOwner: true,
           dataRoot,
           decision: input.decision,
           expectedCurrentDigest: input.expectedCurrentDigest,
@@ -4254,7 +4252,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           rejectSkillCandidateInTx(ctx.tx, {
             candidateId: input.candidateId,
             actor: { kind: 'user', id: human.id },
-            hasConfigurationAuthority: true,
             decisionAuditRef: completion.id,
             decidedAt: ctx.now,
           })
@@ -4294,7 +4291,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedBaseDigest: candidate.baseDigest,
           candidatePayloadVerified: true,
           actor: sender.actor,
-          hasConfigurationAuthority: true,
           decisionId: completion.id,
           decisionAuditRef: completion.id,
           publishedAt: ctx.now,

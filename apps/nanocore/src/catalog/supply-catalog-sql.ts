@@ -675,18 +675,10 @@ export function rejectSkillCandidateInTx(
   args: {
     readonly candidateId: string;
     readonly actor: { readonly kind: string; readonly id: string };
-    readonly hasConfigurationAuthority: boolean;
     readonly decisionAuditRef: string;
     readonly decidedAt: string;
   }
 ): SkillCandidateRow {
-  if (!args.hasConfigurationAuthority) {
-    throw new OperationError(
-      'forbidden',
-      'Rejecting a Skill candidate requires current configuration authority.',
-      403
-    );
-  }
   const candidate = readSkillCandidateInTx(tx, args.candidateId);
   if (!candidate) {
     throw new OperationError('not_found', `Skill candidate "${args.candidateId}" not found.`, 404);
@@ -730,7 +722,6 @@ export function promoteSkillCandidateInTx(
     readonly expectedBaseDigest: string | null;
     readonly candidatePayloadVerified: boolean;
     readonly actor: ActorRef;
-    readonly hasConfigurationAuthority: boolean;
     readonly decisionId: string;
     readonly decisionAuditRef: string;
     readonly publishedAt: string;
@@ -740,13 +731,6 @@ export function promoteSkillCandidateInTx(
     readonly requestKey: string;
   }
 ): { readonly candidate: SkillCandidateRow; readonly catalogRevisionId: string } {
-  if (!args.hasConfigurationAuthority) {
-    throw new OperationError(
-      'forbidden',
-      'Promoting a Skill candidate requires current configuration authority.',
-      403
-    );
-  }
   if (!args.candidatePayloadVerified) {
     throw new OperationError(
       'missing_content_digest',
