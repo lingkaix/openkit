@@ -1,0 +1,7 @@
+[
+  {
+    "scope": ["apps/nanohost/src/exec_core/attempt_runtime.rs"],
+    "literal": "self.configured_slots.saturating_add(2)",
+    "allowedModules": []
+  }
+]

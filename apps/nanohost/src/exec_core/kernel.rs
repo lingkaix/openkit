@@ -18,6 +18,11 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Canonical `phase == "failed"` cause emitted by `T24` (`queued -> failed` on deadline expiry).
 pub(super) const T24_DEADLINE_BEFORE_START_CAUSE: &str = "deadline_exceeded_before_start";
 
+/// Returns the shared `exec:aggregate` capacity for the caller's Sandbox slot limit.
+pub(super) const fn max_concurrent_executors(slots: usize) -> usize {
+    slots.saturating_add(2)
+}
+
 /// Pure read-only lookup abstraction used by `HostKernel` to check already-settled Stop receipts
 /// without depending on `receipt_store` (U10 R5: `exec_core::kernel` uses only `crate::contract`).
 /// Result of checking durable receipt ownership for one request ID across all Epochs and roles
@@ -3083,7 +3088,7 @@ impl HostKernel {
         // U2: decide settled Stop from the read-only receipt index BEFORE counting exec:aggregate.
         self.resolve_settled_stops_from_index(now_ms, receipt_index, actions);
 
-        let aggregate_limit = self.max_concurrent_executors();
+        let aggregate_limit = max_concurrent_executors(self.max_sandbox_slots);
         let mut active_executors = self.active_executor_count();
 
         // Phase 1: Stop-first — dispatch queued Sandbox StopObject releases before any StartObject,
@@ -3354,10 +3359,6 @@ impl HostKernel {
                 });
             }
         }
-    }
-
-    fn max_concurrent_executors(&self) -> usize {
-        self.max_sandbox_slots.saturating_add(2)
     }
 
     fn active_executor_count(&self) -> usize {

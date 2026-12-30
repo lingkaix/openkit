@@ -167,6 +167,7 @@ impl LaneConfig {
 
     /// Returns the execution lane capacity matching `exec:aggregate = configured_slots + 2`.
     pub(super) const fn exec_aggregate_lanes(&self) -> usize {
+        super::kernel::max_concurrent_executors(self.configured_slots)
     }
 
     /// Returns the isolated cleanup lane capacity.
