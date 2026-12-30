@@ -2,7 +2,6 @@ import { isDeepStrictEqual } from 'node:util';
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { ProgramChannel as Channel, Connection, InboxItem, Manage } from '@openkit/channels';
 import { readChannelTokens } from '../auth/channel-token-storage.js';
-import { isLoopbackHost } from '../auth/loopback-host.js';
 import { resolveWorkspaceMembershipSnapshot } from '../auth/workspace-membership-context.js';
 import {
   authorityActorFromActor,
@@ -10,6 +9,7 @@ import {
 } from '../auth/workspace-membership-worker-read.js';
 import { readInboxWitness } from '../history/gate.js';
 import { mayUseThread, policyAuthorFacts } from '../history/thread-access.js';
+import { isLoopbackHost } from '../lib/loopback-host.js';
 import { prepareOperation } from '../operation-admission.js';
 import { stillReadableWorkspaces } from '../operation-contract.js';
 import {

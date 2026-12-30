@@ -4,6 +4,7 @@ This directory holds existing functions that several modules use. Keep new behav
 
 - `store-errors.ts` defines the shared record-absence errors.
 - `bounded-text.ts` counts bytes in the JSON representation of whole characters and handles continuation cursors for History and Internal Agents.
+- `loopback-host.ts` identifies loopback hosts. Each caller decides which peer or address to check.
 
 ## Verification
 

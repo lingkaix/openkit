@@ -9,6 +9,7 @@ import type { MiddlewareHandler } from 'hono';
 import { recordServerAuditEvent } from '../audit-events.js';
 import type { CoreMode } from '../config/mode.js';
 import { NANOHOST_TRANSPORT_TOKEN_SCOPE } from '../hosts/nanohost-transport-token.js';
+import { isLoopbackHost } from '../lib/loopback-host.js';
 import { permitsRemoteMcp } from '../policy/operation-authorizer.js';
 import {
   type Actor,
@@ -16,7 +17,6 @@ import {
   actorFromRequest,
   actorFromSession,
 } from './identity.js';
-import { isLoopbackHost } from './loopback-host.js';
 
 /**
  * Minimal Better Auth server surface used by NanoCore middleware.

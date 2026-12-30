@@ -6,12 +6,12 @@ import {
 import { createServer as createHttpsServer } from 'node:https';
 import { Server as TlsServer } from 'node:tls';
 import { type ServerType, serve } from '@hono/node-server';
-import { isLoopbackHost } from '../auth/loopback-host.js';
 import type { CoreApp } from '../composition/core-module.js';
 import type { ListenerTlsRenewalOutcome } from '../config/config-spine-contract.js';
 import type { CoreMode } from '../config/mode.js';
 import { type OpenKitConfig, resolveBindHost, resolveBindPort } from '../config/openkit-config.js';
 import { NANOCORE_HTTP_SERVER_OPTIONS } from '../http-server-options.js';
+import { isLoopbackHost } from '../lib/loopback-host.js';
 import { createListenerFetches } from '../nanohost-listener.js';
 import {
   createNativeTlsReloadCheck,

@@ -4,6 +4,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { bodyLimit } from 'hono/body-limit';
 import { z } from 'zod';
 import type { BrowserAuth, CoreApp, CoreServices } from '../composition/core-module.js';
+import { isLoopbackHost } from '../lib/loopback-host.js';
 import { type FamilyImplementations, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import {
@@ -23,7 +24,6 @@ import {
   isCanonicalUserActiveOffMain,
 } from './identity-storage.js';
 import { presentControlFacts } from './identity-tx.js';
-import { isLoopbackHost } from './loopback-host.js';
 
 /** Only the configured origin can name the authorization server and its protected resource. */
 export async function browserSignIn(

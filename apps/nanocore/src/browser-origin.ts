@@ -1,10 +1,10 @@
 import type { MiddlewareHandler } from 'hono';
 import { cors } from 'hono/cors';
 import { asApiError } from './api-errors.js';
-import { isLoopbackHost } from './auth/loopback-host.js';
 import type { BetterAuthServer } from './auth/middleware.js';
 import type { CoreMode } from './config/mode.js';
 import type { OpenKitConfig } from './config/openkit-config.js';
+import { isLoopbackHost } from './lib/loopback-host.js';
 
 /**
  * Admits credentialed browser requests only from the configured origins.

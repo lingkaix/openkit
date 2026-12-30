@@ -29,7 +29,7 @@
 ## Shared directories
 
 - `docker/` holds tests of the container images. [`test-support/`](test-support/README.md) holds fixtures that several tests share.
-- [`lib/`](lib/README.md) holds shared record-absence errors and text paging. Put new behavior with its owner.
+- [`lib/`](lib/README.md) holds shared record-absence errors, text paging and loopback address checks. Put new behavior with its owner.
 - `contract/` holds contract tests that no single owner directory could hold.
 
 ## Rules

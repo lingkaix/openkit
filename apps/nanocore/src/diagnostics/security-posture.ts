@@ -14,12 +14,12 @@ import {
   readAuthSecurityPostureOffMain,
   summarizeNanoHostTokensPosture,
 } from '../auth/identity-storage.js';
-import { isLoopbackHost } from '../auth/loopback-host.js';
 import type { CoreListenerEndpointSnapshot, CoreListenerSnapshot } from '../bootstrap/listeners.js';
 import type { BootDriftReport, BootLaunchView } from '../config/boot-config.js';
 import type { CoreMode } from '../config/mode.js';
 import type { OpenKitConfig } from '../config/openkit-config.js';
 import { listNanoHostTransportTokensOffMain } from '../hosts/nanohost-transport-native.js';
+import { isLoopbackHost } from '../lib/loopback-host.js';
 import {
   fileWorkerInspectBootDrift,
   fileWorkerInspectDataRootBackupPosture,

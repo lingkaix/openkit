@@ -1,0 +1,7 @@
+[
+  {
+    "scope": "production",
+    "file": "apps/nanocore/src/auth/loopback-host.ts",
+    "allowedModules": []
+  }
+]
