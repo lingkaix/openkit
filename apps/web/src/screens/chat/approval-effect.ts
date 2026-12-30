@@ -1,8 +1,5 @@
-import type {
-  ApprovalEffectPreview,
-  ListThreadItemsResponse,
-  ThreadDashboardResponse,
-} from '@openkit/app-api-schemas';
+import type { ApprovalEffectPreview, ThreadDashboardResponse } from '@openkit/app-api-schemas';
+import type { ListThreadItemsResponse } from '@openkit/protocol';
 import { outputExceedsInlineOutputCap, utf8ByteLength } from '../../primitives/inline-output';
 
 /** Each value stays separate from its label, even if the value looks like another field. */

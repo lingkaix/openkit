@@ -1,11 +1,13 @@
 import type {
   ApplyAdministrationConfigurationResponse,
   ConfigurationCandidateArtifact,
-  PolicyConfigurationWarning,
-  ShippedContextPreset,
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
-import { PolicyConfigurationCandidateSchema } from '@openkit/protocol';
+import {
+  PolicyConfigurationCandidateSchema,
+  type PolicyConfigurationWarning,
+  type ShippedContextPreset,
+} from '@openkit/protocol';
 import { useMutation, useMutationState, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
 import {
