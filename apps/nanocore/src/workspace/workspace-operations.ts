@@ -49,7 +49,10 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import { publishActiveWorkspaceConfigFromS2Storage } from '../config/config-operation-implementations.js';
-import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
+import {
+  projectedWorkspaceSettings,
+  workspaceSettingsKey,
+} from '../config/workspace-config-lookup.js';
 import { workspaceResourcePolicy } from '../history/thread-access.js';
 import { mayRead } from '../knowledge/notebook-audience.js';
 import {
@@ -66,6 +69,7 @@ import {
   stillReadableWorkspaces,
 } from '../operation-contract.js';
 import {
+  IdempotencyKeyConflictError,
   OperationError,
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
@@ -77,7 +81,6 @@ import {
   isWorkspaceOperationAuthorized,
 } from '../policy/operation-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { fileWorkerListNotebookPageOrigins } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type UserStorageCaller } from '../storage/storage-caller.js';
@@ -308,6 +311,22 @@ function inviterCanManage(dataRoot: string, invitation: WorkspaceInvitation): bo
       undefined,
       { retainedPolicyAuthor: true, dependencyFailure: 'throw' }
     )
+  );
+}
+
+/** Only a rejected command can undo its provisional block. A failed write cannot. */
+function rejectedWorkspaceUpdate(error: unknown): boolean {
+  if (error instanceof IdempotencyKeyConflictError) return true;
+  if (!(error instanceof OperationError)) return false;
+  if (error.storageCheck === 'authority') {
+    return error.code === WORKSPACE_ACCESS_DENIED.code || error.code === 'forbidden';
+  }
+  return (
+    error.code === 'invalid_request' &&
+    (error.storageCheck === 'workspace-record-update' ||
+      error.storageCheck === 'workspace-name-empty' ||
+      error.storageCheck === 'workspace-kind-immutable' ||
+      error.storageCheck === 'text')
   );
 }
 
@@ -864,21 +883,18 @@ export function createWorkspaceOperations(
         await context.recheckAdmission?.();
         return await withWorkspaceUpdateGate(workspaceId, async () => {
           const client = getCoreStorageClient(dataRoot);
-          // Enter shared Workspace exclusion BEFORE selecting the target and leave only after
-          // file work and confirmation settle (review2-n1-4f0842d45 B1, landing-ws-restore-1222 §1).
+          // Exclude restore from target selection through publication and confirmation.
           const leaveWorkspace = client.enterWorkspace(workspaceId);
           try {
             const target = await workspaceTarget(dataRoot, workspaceId, {
               access: 'write',
               signal: context.signal,
             });
-            const block = () => {
-              if (channels === 'off') runtimeConfig.blockChannels(workspaceId);
-            };
-            // S2 R1 #1: immediately block pending releases and hold live-only refusal through
-            // shutdown BEFORE the fallible publication begins.
+            const priorHold = shutdownFence.hasLiveOnlyRefusal(workspaceId);
+            const priorBlock = runtimeConfig.isBlockingChannels(workspaceId);
+            // Block pending releases before the write, even when this may be a repeat.
             if (channels === 'off') {
-              block();
+              runtimeConfig.blockChannels(workspaceId);
               shutdownFence.recordLiveOnlyRefusal(workspaceId);
             }
             const write = client.write(
@@ -901,15 +917,16 @@ export function createWorkspaceOperations(
             );
             const committed = await write.catch((error: unknown) => {
               if (channels !== 'off') throw error;
-              if (error instanceof StorageOperationRefusalError) {
-                // Definitive pre-commit refusal (e.g., unauthorized) leaves no live-only hold.
-                shutdownFence.markDurableRefusalRecorded(workspaceId);
+              const failure = projectOperationError(error);
+              if (rejectedWorkspaceUpdate(error) || failure?.code === 'workspace_frozen') {
+                // Roll back only what this request added, not a startup or live-only refusal.
+                if (!priorHold) shutdownFence.markDurableRefusalRecorded(workspaceId);
+                if (!priorBlock && !priorHold) runtimeConfig.unblockChannels(workspaceId);
                 throw error;
               }
               // Without a durable record of the request, keep both the live block and the
               // live-only shutdown hold observable so cutover cannot drop this refusal.
-              block();
-              const { code, status } = projectOperationError(error) ?? {
+              const { code, status } = failure ?? {
                 code: 'recovery_required',
                 status: 409,
               };
@@ -920,67 +937,69 @@ export function createWorkspaceOperations(
                 { cause: error }
               );
             });
-            if (channels === 'off') {
-              // Durable W Audit request evidence is now committed; clear live-only hold while
-              // retaining the runtime block until final settings settlement.
-              shutdownFence.markDurableRefusalRecorded(workspaceId);
-            }
-            // `recordUpdate` already committed `name`, `channels` (`workspace.settings/default`),
-            // and both Audit entries atomically in SQLite (`configSyncCompleted: true`).
             if (name !== undefined || channels !== undefined) {
-              if (!committed.value.configSyncCompleted) {
-                block();
+              const { configSyncCompleted, settingsRevision } = committed.value;
+              if (!configSyncCompleted || (channels !== undefined && !settingsRevision)) {
                 throw new OperationError(
                   'recovery_required',
                   'Workspace update cannot prove whether SQLite configuration publication completed.',
                   409
                 );
               }
-              if (!committed.replayed) {
-                if (committed.value.settingsRevision) {
-                  runtimeConfig.publishCommittedConfigRevision(
-                    {
-                      scopeKind: 'workspace',
-                      ownerId: workspaceId,
-                      kind: 'workspace.settings',
-                      instanceId: 'default',
-                    },
-                    committed.value.settingsRevision.document,
-                    false,
-                    {
-                      revisionId: committed.value.settingsRevision.revisionId,
-                      documentDigest: committed.value.settingsRevision.documentDigest,
-                      ...(name !== undefined ? { workspaceName: name } : {}),
-                    }
-                  );
+              // recordUpdate projects the current settings head even for an older request.
+              // Never patch it with that request's Channels choice or replay an old name.
+              const rename = name !== undefined && !committed.replayed;
+              if (settingsRevision && (channels !== undefined || rename)) {
+                runtimeConfig.publishCommittedConfigRevision(
+                  workspaceSettingsKey(workspaceId),
+                  settingsRevision.document,
+                  false,
+                  {
+                    revisionId: settingsRevision.revisionId,
+                    documentDigest: settingsRevision.documentDigest,
+                    ...(rename ? { workspaceName: name } : {}),
+                  }
+                );
+              }
+              if (channels !== undefined && settingsRevision) {
+                // A new choice settles prior refusals only after installation. A repeat can
+                // confirm a saved refusal but cannot discharge an unrecorded one with an allow.
+                if (
+                  !committed.replayed ||
+                  (channels === 'off' &&
+                    (!priorHold || settingsRevision.document.channels === 'off'))
+                ) {
+                  shutdownFence.markDurableRefusalRecorded(workspaceId);
                 }
-                if (channels !== undefined) {
-                  await runtimeConfig
-                    .publishWorkspaceChannels(workspaceId, channels)
-                    .catch((publishError: unknown) => {
-                      throw new OperationError(
-                        'recovery_required',
-                        'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
-                        409,
-                        { cause: publishError }
-                      );
-                    });
-                  if (!shutdownFence.hasLiveOnlyRefusal(workspaceId)) {
+                if (
+                  !shutdownFence.hasLiveOnlyRefusal(workspaceId) &&
+                  runtimeConfig.isBlockingChannels(workspaceId)
+                ) {
+                  // Startup also blocks on unresolved Audit evidence, independently of the head.
+                  if (
+                    !committed.replayed ||
+                    (await client.read(
+                      target,
+                      workspaceStorageOperations.ops.openChannelRefusal,
+                      { workspaceId },
+                      { signal: context.signal }
+                    )) === false
+                  ) {
                     runtimeConfig.unblockChannels(workspaceId);
                   }
                 }
-                if (name !== undefined) {
-                  await publishActiveWorkspace(workspaceId, context.signal).catch(
-                    (publishError: unknown) => {
-                      throw new OperationError(
-                        'recovery_required',
-                        'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
-                        409,
-                        { cause: publishError }
-                      );
-                    }
-                  );
-                }
+              }
+              if (rename) {
+                await publishActiveWorkspace(workspaceId, context.signal).catch(
+                  (publishError: unknown) => {
+                    throw new OperationError(
+                      'recovery_required',
+                      'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
+                      409,
+                      { cause: publishError }
+                    );
+                  }
+                );
               }
             }
             const administratorEligible = isCurrentDeploymentAdministrator(owner, actor);

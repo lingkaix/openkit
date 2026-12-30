@@ -1,5 +1,6 @@
 // openkit-test-platform: posix
 
+import { randomUUID } from 'node:crypto';
 import { chmod, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { OperationOutput } from '@openkit/app-api-schemas';
@@ -793,6 +794,48 @@ describe('a Workspace that refuses Channels', () => {
 
     expect(await refuseChannels(core, 'on')).not.toHaveProperty('channels');
     expect((await channelOf(core, member, id))?.problem).toBeNull();
+  });
+
+  it('keeps the latest saved choice when a person repeats an older refusal or permission', async () => {
+    let core = await startRestricted();
+    const { workspaceId, owner, member } = team;
+    const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const id = await openChannel(core, member, own, { kind: 'inbox', workspaces: [workspaceId] });
+    const saved = () => reviewChannelAllow(core, workspaceId, owner.session);
+    const offId = randomUUID();
+    const refuse = () =>
+      core.call('workspace.update', { workspaceId, channels: 'off' }, member.session, offId);
+    expect(ok(await refuse())).toMatchObject({ channels: 'off' });
+    expect((await channelOf(core, member, id))?.problem).toBe(REFUSED);
+
+    const onId = randomUUID();
+    const allow = { workspaceId, channels: 'on', name: 'Allowed', ...(await saved()) };
+    expect(ok(await core.call('workspace.update', allow, owner.session, onId))).not.toHaveProperty(
+      'channels'
+    );
+    const allowed = await saved();
+    expect.soft(ok(await refuse())).not.toHaveProperty('channels');
+    expect.soft((await channelOf(core, member, id))?.problem).toBeNull();
+    expect(await saved()).toEqual(allowed);
+    core = await restart(core);
+    expect((await channelOf(core, member, id))?.problem).toBeNull();
+
+    const latest = { workspaceId, channels: 'off', name: 'Refused' };
+    ok(await core.call('workspace.update', latest, owner.session));
+    const refusedHead = await saved();
+    expect(ok(await core.call('workspace.update', allow, owner.session, onId))).toMatchObject({
+      name: 'Refused',
+      channels: 'off',
+    });
+    expect((await channelOf(core, member, id))?.problem).toBe(REFUSED);
+    expect(await saved()).toEqual(refusedHead);
+    expect(
+      (await core.call('workspace.update', { ...allow, name: 'Different' }, owner.session, onId))
+        .status
+    ).toBe(409);
+    expect((await core.call('workspace.update', allow, member.session, onId)).status).toBe(403);
+    core = await restart(core);
+    expect((await channelOf(core, member, id))?.problem).toBe(REFUSED);
   });
 
   it('restores a removed member without reviving the key of the earlier stay (A-COM-40, A-POL-35)', async () => {
