@@ -4,6 +4,7 @@ import {
   ConnectorDigestSchema,
   ConnectorIdSchema,
 } from '@openkit/config-schema/action-declaration';
+import { ConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import {
   ActionMcpGrantTargetSchema,
   McpDiscoveryToolsSchema,
@@ -80,7 +81,11 @@ const grant = z
   .strict()
   .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
 const entries = z
-  .object({ entries: z.array(McpCatalogEntrySchema), revision: z.number().int().nonnegative() })
+  .object({
+    readSet: ConfigReadSetSchema,
+    entries: z.array(McpCatalogEntrySchema),
+    revision: z.number().int().nonnegative(),
+  })
   .strict();
 
 /** Non-secret administrative view; canonical declaration validation remains with the catalog owner. */
@@ -131,6 +136,7 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
         ]),
         mcpId,
         versionDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
+        expectedReadSet: ConfigReadSetSchema,
         expectedBindingRevision: z.number().int().positive().nullable(),
         credentialBindings: UpdateMcpBindingRequestSchema.shape.credentialBindings
           .unwrap()
@@ -167,6 +173,7 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
       .object({
         entry: McpCatalogEntrySchema,
         revision: z.number().int().nonnegative(),
+        readSet: ConfigReadSetSchema,
         credentialBindings: z.array(WorkspaceMcpCredentialBindingSchema),
         pinnedSchemaSnapshotId,
         versions: z.array(
@@ -218,6 +225,7 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
   ),
   'administration.server-mcp-remove': serverOperation(
     'Remove Server MCP supply while retaining its history.',
+    request.safeExtend({ mcpId, expectedReadSet: ConfigReadSetSchema }),
     CatalogMutationResponseSchema,
     true
   ),
@@ -337,6 +345,7 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
     outputSchema: z
       .object({
         revision: z.number().int().nonnegative(),
+        readSet: ConfigReadSetSchema,
         items: z.array(
           McpCatalogEntrySchema.safeExtend({ disabled: z.boolean(), shadowed: z.boolean() })
         ),
@@ -358,6 +367,7 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
       workspaceId: WorkspaceIdSchema,
       mcpId,
       disabled: z.boolean(),
+      expectedReadSet: ConfigReadSetSchema,
     }),
     outputSchema: CatalogMutationResponseSchema,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],

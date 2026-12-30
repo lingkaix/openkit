@@ -8,7 +8,13 @@ import {
 } from './provider-subscriptions.js';
 
 const observedAt = '2026-10-02T00:00:00.000Z';
+const readSet = {
+  expectedRevision: 'sha256:' + '1'.repeat(64),
+  targetGeneration: 'sha256:' + 'f'.repeat(64),
+  dependencies: [],
+};
 const account = {
+  readSet,
   subscriptionProviderId: 'xai',
   accountSlotId: 'default',
   boundProviderIds: [],
@@ -67,11 +73,15 @@ describe('Codex subscription management contracts', () => {
 
   it('admits partial boolean settings through their separate operation, not label update', () => {
     const definition = managementDefinition('provider-subscription.codex-settings');
-    const input = { ...pair, settings: { codexAutoUseWeeklyReset: true, codexUseCredits: false } };
+    const input = {
+      ...pair,
+      expectedReadSet: readSet,
+      settings: { codexAutoUseWeeklyReset: true, codexUseCredits: false },
+    };
     expect(definition.mutating).toBe(true);
     expect(definition.inputSchema.parse(input)).toEqual(input);
     expect(
-      definition.inputSchema.safeParse({ ...pair, settings: { codexUseCredits: 'false' } }).success
+      definition.inputSchema.safeParse({ ...input, settings: { codexUseCredits: 'false' } }).success
     ).toBe(false);
     expect(
       definition.inputSchema.safeParse({ ...input, settings: { billingEnabled: true } }).success
@@ -79,6 +89,7 @@ describe('Codex subscription management contracts', () => {
     expect(
       UpdateProviderSubscriptionAccountRequestSchema.safeParse({
         displayName: 'Codex',
+        expectedReadSet: readSet,
         codexUseCredits: false,
       }).success
     ).toBe(false);

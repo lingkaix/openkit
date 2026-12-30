@@ -275,13 +275,13 @@ An authorized administrator first reads the selected Agent file and inspects the
 
 Use this verification for that single-grant check or edit. It does not create a parallel grant, rewrite unrelated configuration, or prove that an existing Sandbox changed. Configuration verification and proof of effective access stay separate.
 
-1. Read the selected Agent manifest through `config.read`. For the shipped Codex template, use key `{"scopeKind":"server","ownerId":"server","kind":"agent","instanceId":"agent_codex_host"}`. Record the complete `document`, `currentRevisionId`, and `targetGeneration`.
+1. Read the selected Agent manifest through `config.read`. For the shipped Codex template, use key `{"scopeKind":"server","ownerId":"server","kind":"agent","instanceId":"agent_codex_host"}`. Keep the complete `document`, `currentRevisionId` and `readSet`.
 2. Inspect only the existing `npm-registry-read` object. Continue only when it is a REST grant with `access: "read-only"`, no `rules`, host `registry.npmjs.org` and port `443`.
 3. If `"allowEncodedSlash": true` is already present, make no edit. Read the manifest again and confirm that `document` and `currentRevisionId` are unchanged. Do not apply a change. Stop after this confirmation unless you need evidence of effective access. When you need that evidence, skip steps 4 through 8 and continue at step 9.
 4. If the flag is absent or `false` on that eligible grant, change only that flag to `true` under current administrator authority. Preserve every other field, and keep the object free of `rules`.
 5. Compare the complete edited document with the first readback. Stop when anything outside that one flag changed.
 6. Validate the complete edited document through `config.validate` with `expectedRevisionId` equal to the original `currentRevisionId`. Stop when validation reports an error. Require `valid: true`.
-7. Publish the edited document through `config.apply` with a fresh `requestId`, `targetGeneration` from step 1, `expectedRevisionId` equal to the original `currentRevisionId`, and an explicit `reason`. Require `outcome: "active"` and review `horizons`; Agent manifest changes apply to later composed setups and Turns.
+7. Check that `currentReadSet` from validation matches the set saved in step 1. Review the candidate dependencies. Send the same text to `config.apply` with the validated `readSet` as `expectedReadSet`, a fresh `requestId` and an explicit `reason`. Require `outcome: "active"` and review `horizons`. The change applies to later setups and Turns.
 8. Read the manifest again through `config.read`. Confirm that the apply response `revisionId` is the exact new revision, that it differs from the original `currentRevisionId`, and that it equals the second read's `currentRevisionId`. Confirm that `npm-registry-read` has `"allowEncodedSlash": true`, names only `registry.npmjs.org` port `443`, keeps `access: "read-only"` and the unchanged binary list, has no `rules`, and is the only changed network grant.
 9. Start a bounded Task in a fresh Thread and select the Agent from step 1. Use a fresh Sandbox. When steps 4 through 8 changed the grant, start that Task only after `config.apply` reports `outcome: "active"`; a network-envelope change requires Sandbox replacement, so an earlier Sandbox is not evidence of the edited grant. When step 3 confirmed the flag already true, make no write.
 
@@ -461,7 +461,9 @@ After applying a revision, check the activation result and read back the current
 
 ## Validation and Editing
 
-Use **Settings → Configuration** or `config.list` to identify the owning scope and key. Read the current document with `config.read`. Preserve unrelated fields and validate the edited text with `config.validate`. Review the warnings and affected dependencies. Submit that text to `config.apply` with the reviewed `expectedRevisionId`, `targetGeneration` and, when required, the validated `expectedReadSet`. On a conflict, read the current document and review the change again. Use `openkit ops describe config.apply` for the exact request.
+Use **Settings → Configuration** or `config.list` to identify the owning scope and key. Keep the document and `readSet` from `config.read`. Preserve unrelated fields and validate the edited text with `config.validate` using the original `currentRevisionId` as `expectedRevisionId`. Require a valid result and a `currentReadSet` equal to the one you kept. Review the warnings and candidate dependencies. Submit the same text to `config.apply` with the candidate `readSet` as `expectedReadSet`. On a conflict, read the current document and review the change again. Use `openkit ops describe config.apply` for the exact request.
+
+For `config.bundle-apply`, preview with `dryRun: true` and the current `expectedReadSets` indexed by exact member key. Inspect each change and its dependencies. To commit, keep the reviewed manifest, files and bindings, use the returned candidate sets under the same keys and include the preview’s `reviewDigest`. If the outcome is unknown, retry the identical commit with its original request ID.
 
 ## Model Not In models.dev
 

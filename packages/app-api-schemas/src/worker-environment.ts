@@ -1,4 +1,5 @@
 import { AgentEnvironmentBuildEgressSchema } from '@openkit/config-schema/build-egress';
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import {
   ArtifactIdSchema,
   compareCodeUnits,
@@ -346,6 +347,9 @@ export const WorkerEnvironmentTargetSchema = z
   })
   .strict();
 
+/** Preparation and activation both require the reviewed Agent, generation and dependencies. */
+export const WorkerEnvironmentConfigurationSchema = ExistingConfigReadSetSchema;
+
 /** Optional current resident work selected for an immediate ordinary successor Turn. */
 export const WorkerEnvironmentReplaceNowSchema = z
   .object({
@@ -523,6 +527,7 @@ export function workerEnvironmentActivationConfirmation(input: {
     .map(({ expectedRevision, storageRef }) => ({ expectedRevision, storageRef }));
   return `activate-worker-environment:${JSON.stringify({
     affectedStorage,
+    configuration: WorkerEnvironmentConfigurationSchema.parse(input.configuration),
     imageDigest: input.image.digest,
     defaultsDigest: input.image.environmentDefaults?.defaultsDigest ?? null,
     replaceNow: input.replaceNow

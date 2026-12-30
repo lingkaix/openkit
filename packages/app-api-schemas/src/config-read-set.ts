@@ -1,8 +1,9 @@
+import type { ConfigReadSet } from '@openkit/config-schema/config-identity';
 
 /** Exact equality check for two server-returned configuration read sets (no raw values or secrets). */
 export function sameConfigReadSet(
-  left: ConfigReadSetLike | undefined,
-  right: ConfigReadSetLike | undefined
+  left: ConfigReadSet | undefined,
+  right: ConfigReadSet | undefined
 ): boolean {
   if (left === right) return true;
   if (!left || !right) return false;
@@ -36,24 +37,15 @@ export function sameConfigReadSet(
  * dependencies still match `baseReadSet`, its resolved candidate dependencies bind intentional
  * route edits; otherwise the original `baseReadSet` is preserved verbatim so Core refuses drift.
  */
-export function selectReviewedWriteReadSet<TReadSet extends ConfigReadSetLike>(
-  baseReadSet: TReadSet | undefined,
+export function selectReviewedWriteReadSet(
+  baseReadSet: ConfigReadSet,
   checked: {
-    readonly currentReadSet?: ConfigReadSetLike | undefined;
-    readonly readSet?: TReadSet | undefined;
+    readonly currentReadSet?: ConfigReadSet | undefined;
+    readonly readSet?: ConfigReadSet | undefined;
   }
-): TReadSet | undefined {
-  if (
-    checked.currentReadSet &&
-    checked.readSet &&
-    sameConfigReadSet(baseReadSet, checked.currentReadSet)
-  ) {
-    return {
-      ...baseReadSet,
-      expectedRevision: baseReadSet.expectedRevision,
-      targetGeneration: baseReadSet.targetGeneration,
-      dependencies: checked.readSet.dependencies,
-    };
+): ConfigReadSet {
+  if (!checked.readSet || !sameConfigReadSet(baseReadSet, checked.currentReadSet)) {
+    return baseReadSet;
   }
-  return baseReadSet;
+  return { ...baseReadSet, dependencies: checked.readSet.dependencies };
 }

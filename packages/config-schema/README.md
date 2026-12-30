@@ -1,6 +1,6 @@
 # Config Schema
 
-`@openkit/config-schema` has the schemas of the files that people write to configure OpenKit, and of some records that are built from them. NanoCore loads, checks and changes these files; [the configuration manual](../../skills/openkit-ops/references/nanocore-data-root-config.en.md) tells an operator how to use them.
+`@openkit/config-schema` defines the schemas for Boot, standing configuration and records derived from them. See [the configuration manual](../../skills/openkit-ops/references/nanocore-data-root-config.en.md) for reading and applying configuration.
 
 A restriction on Vault administration also covers item reads, writes, showing and withdrawal. A restriction of `vault.read` MUST also restrict `vault.reveal`. Both implications are one way.
 
@@ -8,7 +8,8 @@ In `boot.jsonc` (`BootV1.nanohost`, sharing the same validation rule as `server.
 
 ## Contents
 
-- **Configuration files:** `server.ts` (`server.jsonc`), `gateway.ts` (`gateway.jsonc`), `model-catalog.ts`, `model-presets.ts` (`model-presets.jsonc`), `provider.ts`, `agent.ts`, `internal-role.ts`, `workspace.ts` and `user.ts`. Some have parts in files of their own: `security.ts`, `knowledge-maintenance.ts`, `knowledge-mounts.ts`, `provider-access-shapes.ts`, `provider-subscription.ts`, `source-catalog.ts`.
+- [Configuration identity](src/config-identity.ts) defines the reviewed revision, target generation and dependency set shared by the App API, Storage Worker and Worker candidates. Only proven absence uses a null revision. A removed key retains its removal revision.
+- **Configuration documents** include `server.ts`, `gateway.ts`, `model-catalog.ts`, `model-presets.ts`, `provider.ts`, `agent.ts`, `internal-role.ts`, `workspace.ts` and `user.ts`. Some have parts in files of their own: `security.ts`, `knowledge-maintenance.ts`, `knowledge-mounts.ts`, `provider-access-shapes.ts`, `provider-subscription.ts`, `source-catalog.ts`.
 - **Policy:** `workspace-resource-policy.ts` has the permissions and restrictions that a Workspace or the server can state. Its Workspace validator identifies permissions that name an operation outside the current catalog so deployment restore can report that separately from invalid input. `product-policy.ts` states the access right of each operation.
 - **Catalog:** `resource-catalog.ts`, `mcp-catalog.ts`, `mcp-credentials.ts`, `action-declaration.ts`, and `tree-digest.ts`, the digest of a tree of files. The catalog entries re-export the Action and MCP identity schemas from `@openkit/protocol` so authored names and Policy selectors have one grammar.
 - **The package of a Worker:** `agent-environment.ts` has the exact description of one start (the Agent Environment Package), and a reader for old ones. `session-workspace.ts` plans the directories, and `worker-credentials.ts` the files with secrets.

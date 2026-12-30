@@ -1,4 +1,8 @@
-import { ConfigKindIdSchema } from '@openkit/config-schema/config-identity';
+import {
+  ConfigKindIdSchema,
+  ExistingConfigReadSetSchema,
+  ResourceDigestSchema,
+} from '@openkit/config-schema/config-identity';
 import {
   AuthoredNativeEnvironmentSchema,
   NativeEnvironmentRecordSchema,
@@ -82,8 +86,13 @@ const AgentNativeEnvironmentValuesSchema = NativeEnvironmentValuesSchema;
 const AgentNativeEnvironmentIdentitySchema = NativeEnvironmentRecordSchema;
 
 export {
-  type ConfigReadSetDependencyLike,
-  type ConfigReadSetLike,
+  type ConfigReadSet,
+  type ConfigReadSetDependency,
+  ConfigReadSetDependencySchema,
+  ConfigReadSetSchema,
+} from '@openkit/config-schema/config-identity';
+
+export {
   sameConfigReadSet,
   selectReviewedWriteReadSet,
 } from './config-read-set.js';
@@ -92,7 +101,8 @@ export {
 export const UpdateAgentNativeEnvironmentRequestSchema = z
   .object({
     agentId: z.string().min(1),
-    imageDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    expectedReadSet: ExistingConfigReadSetSchema,
+    imageDigest: ResourceDigestSchema,
     defaultsDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     environment: AgentNativeEnvironmentOverridesSchema,
   })
@@ -103,7 +113,7 @@ export const AgentNativeEnvironmentResponseSchema = z
   .object({
     agentId: z.string().min(1),
     persistedRevision: z.string().min(1),
-    readSet: ConfigReadSetSchema.optional(),
+    readSet: ExistingConfigReadSetSchema,
     defaults: AgentNativeEnvironmentValuesSchema,
     overrides: AgentNativeEnvironmentOverridesSchema,
     managedNames: z.array(z.string()),

@@ -46,3 +46,43 @@ export const ProviderSubscriptionAccountSlotIdSchema = z
 export type ProviderSubscriptionAccountSlotId = z.infer<
   typeof ProviderSubscriptionAccountSlotIdSchema
 >;
+
+/**
+ * Canonical length-prefixed framing for a `(subscriptionProviderId, accountSlotId)` instance key.
+ * Never splits identifiers on punctuation (S2 §4.6).
+ */
+export function formatSubscriptionInstanceId(
+  subscriptionProviderId: SubscriptionProviderId,
+  accountSlotId: string
+): string {
+  const provider = SubscriptionProviderIdSchema.parse(subscriptionProviderId);
+  const slot = ProviderSubscriptionAccountSlotIdSchema.parse(accountSlotId);
+  return `${provider.length}:${provider}:${slot}`;
+}
+
+/** Parses a canonical length-prefixed subscription instance key without splitting on punctuation. */
+export function parseSubscriptionInstanceId(instanceId: string): {
+  readonly subscriptionProviderId: SubscriptionProviderId;
+  readonly accountSlotId: string;
+} {
+  const firstColon = instanceId.indexOf(':');
+  if (firstColon <= 0) {
+    throw new Error(`Invalid subscription instance ID: ${instanceId}`);
+  }
+  const lenStr = instanceId.slice(0, firstColon);
+  if (!/^[1-9][0-9]*$/.test(lenStr)) {
+    throw new Error(`Invalid subscription instance length prefix: ${instanceId}`);
+  }
+  const providerLen = Number(lenStr);
+  const providerStart = firstColon + 1;
+  const providerEnd = providerStart + providerLen;
+  if (providerEnd >= instanceId.length || instanceId[providerEnd] !== ':') {
+    throw new Error(`Malformed subscription instance ID framing: ${instanceId}`);
+  }
+  const rawProvider = instanceId.slice(providerStart, providerEnd);
+  const rawSlot = instanceId.slice(providerEnd + 1);
+  return {
+    subscriptionProviderId: SubscriptionProviderIdSchema.parse(rawProvider),
+    accountSlotId: ProviderSubscriptionAccountSlotIdSchema.parse(rawSlot),
+  };
+}
