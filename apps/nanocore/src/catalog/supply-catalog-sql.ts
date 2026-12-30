@@ -1025,7 +1025,8 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
       throw new OperationError(
         'invalid_request',
         error instanceof Error ? error.message : 'Invalid supply.catalog document.',
-        400
+        400,
+        { cause: error }
       );
     }
     const warnings = collectExtensionWarnings(parsed.data.extensions, 'authority');
