@@ -840,14 +840,11 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
           }
         )
       ).rejects.toMatchObject({
-        name: 'StorageOperationRefusalError',
+        name: 'OperationError',
         code: 'invalid_request',
         status: 400,
-        diagnostic: expect.objectContaining({
-          owner: 'Workspace',
-          check: 'workspace-repository-supply-input',
-          stage: 'validate',
-        }),
+        message: 'Invalid request.',
+        storageCheck: 'workspace-repository-supply-input',
       });
 
       const view = await withWorkerWorkspaceMembership(
