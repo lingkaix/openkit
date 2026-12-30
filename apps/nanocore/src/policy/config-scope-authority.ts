@@ -1,4 +1,3 @@
-import { ConfigBundleExportRequestSchema } from '@openkit/app-api-schemas';
 import {
   type ConfigEntityKey,
   ConfigEntityKeySchema,
@@ -6,6 +5,7 @@ import {
   ConfigKindIdSchema,
   ConfigScopeKindSchema,
 } from '@openkit/config-schema';
+import { z } from 'zod';
 import type { SUPPLY_OPERATION_IDS } from './default-policy.js';
 
 /** Dedicated writes keep their own credential class even when they publish the same catalog. */
@@ -18,7 +18,9 @@ export type SupplyPublicationOperation =
   | 'catalog.shared-mcp-set-disabled';
 
 type Scope = Pick<ConfigEntityKey, 'scopeKind' | 'ownerId'>;
-type Item = Pick<ConfigEntityKey, 'kind' | 'instanceId'>;
+// The public schema owns the complete selection. Authority only projects the kinds.
+const selectedKinds = z.array(z.object({ kind: ConfigKindIdSchema })).optional();
+type Item = Pick<ConfigEntityKey, 'kind'>;
 
 /** The key and operation come from admission or the dedicated publisher, not the document body. */
 export type ConfigScopeAuthorityRequest =
@@ -103,7 +105,7 @@ export function parseConfigScopeRequest(
       if (!scopeKind.success || typeof input.ownerId !== 'string' || !input.ownerId) return null;
       const scope = { scopeKind: scopeKind.data, ownerId: input.ownerId };
       if (operationId === 'config.bundle-export') {
-        const keys = ConfigBundleExportRequestSchema.shape.keys.safeParse(input.keys);
+        const keys = selectedKinds.safeParse(input.keys);
         return keys.success ? { operation: operationId, ...scope, keys: keys.data } : null;
       }
       if (operationId === 'config.bundle-apply') {
