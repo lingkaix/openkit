@@ -3115,10 +3115,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       ) {
         requireHumanSender(payload.sender, `${payload.commandName}-human`);
       }
-      if (
-        payload.commandName === 'catalog.skill-candidate-withdraw' ||
-        payload.commandName === 'catalog.skill-purge'
-      ) {
+      if (payload.commandName === 'catalog.skill-candidate-withdraw') {
         return authorizeWorkspaceWithDataRoot(ctx, {
           caller: payload.caller,
           workspaceId: admitWorkspaceId(payload),
@@ -3740,12 +3737,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     validateInput: (value: unknown): SkillPurgePayload =>
       parseSupplyWrite(SupplySkillPurgeInputSchema, value, 'skill-purge-input'),
     bindSubject: (payload: SkillPurgePayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: SkillPurgePayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.skill-purge'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => SkillCommandResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -3757,12 +3750,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'skill_catalog',
         responseId: payload.input.skillId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: SkillPurgePayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.skill-purge'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: SkillPurgePayload,
