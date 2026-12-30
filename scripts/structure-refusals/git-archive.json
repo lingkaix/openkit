@@ -1,0 +1,14 @@
+[
+  {
+    "scope": "production",
+    "file": "packages/app-api-schemas/src/workspace-archive-history.ts",
+    "allowedModules": [],
+    "message": "retired Git archive schema."
+  },
+  {
+    "scope": "production",
+    "symbol": "ArchivedGitPushRecordSchema",
+    "allowedModules": [],
+    "message": "retired Git archive schema."
+  }
+]

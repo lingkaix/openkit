@@ -1,0 +1,12 @@
+[
+  {
+    "scope": ["apps/nanocore/src/openapi.ts"],
+    "literal": "definition.mutating && 'requestId' in definition.inputSchema.shape",
+    "allowedModules": []
+  },
+  {
+    "scope": ["packages/app-api-schemas/src/thread-operations.ts"],
+    "literal": "inputSchema: UpdateThreadRequestSchema,",
+    "allowedModules": []
+  }
+]

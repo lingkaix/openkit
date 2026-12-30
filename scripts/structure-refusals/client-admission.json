@@ -1,0 +1,8 @@
+[
+  {
+    "scope": ["packages/core-client/src/transport.ts"],
+    "literal": "await admitContract()",
+    "allowedModules": [],
+    "message": "retired await admitContract() loses cancellation."
+  }
+]

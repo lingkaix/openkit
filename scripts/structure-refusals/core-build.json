@@ -1,0 +1,33 @@
+[
+  {
+    "scope": ["apps/nanocore/vitest-worker-setup.mjs"],
+    "literal": "esbuild",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanocore/vitest-worker-setup.mjs"],
+    "literal": "buildControlStoreWorker",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanocore/vitest-worker-setup.mjs"],
+    "literal": "buildFileWorker",
+    "allowedModules": []
+  },
+  {
+    "scope": [
+      "apps/nanocore/vitest-worker-setup.mjs",
+      "apps/nanocore/src/storage/core-write-entry.ts"
+    ],
+    "literal": "storage-worker-entry.mjs",
+    "allowedModules": []
+  },
+  {
+    "scope": [
+      "apps/nanocore/vitest-worker-setup.mjs",
+      "apps/nanocore/src/storage/file-worker-client.ts"
+    ],
+    "literal": "file-worker-entry.mjs",
+    "allowedModules": []
+  }
+]

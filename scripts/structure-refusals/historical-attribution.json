@@ -1,0 +1,11 @@
+[
+  {
+    "scope": [
+      "apps/web/src/screens/chat/ThreadStream.tsx",
+      "apps/web/src/screens/chat/timeline/present.ts",
+      "apps/web/src/screens/chat/timeline/RunEntry.tsx"
+    ],
+    "literal": "agentId || mode === 'task' ? 'worker' : 'agent'",
+    "allowedModules": []
+  }
+]

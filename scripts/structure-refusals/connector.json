@@ -1,0 +1,22 @@
+[
+  {
+    "scope": ["apps/nanocore/src/catalog/connector-compiler.ts"],
+    "literal": "toPublicJsonSchema(openapi.response.schema)",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanocore/src/catalog/connector-compiler.ts"],
+    "literal": "v.length > schema.maxLength",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanocore/src/catalog/connector-compiler.ts"],
+    "literal": "schema.const.length > schema.maxLength",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanocore/src/catalog/connector-compiler.ts"],
+    "literal": "value.length > schema.maxLength",
+    "allowedModules": []
+  }
+]

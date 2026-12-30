@@ -1,0 +1,25 @@
+[
+  {
+    "scope": ["apps/nanocore/src/runtime/tool-definition-review.ts"],
+    "literal": "definitionSnapshotId(serverId, acceptedDigest)",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanocore/src/runtime/team-tools.ts"],
+    "literal": "sha256CanonicalJson(tools).slice('sha256:'.length)",
+    "allowedModules": []
+  },
+  {
+    "scope": [
+      "apps/nanocore/src/runtime/worker-tools.ts",
+      "apps/nanocore/src/generative-kernel/external-actions.ts"
+    ],
+    "literal": ".upstreamEffect",
+    "allowedModules": ["apps/nanocore/src/capability/worker-mcp-gateway.ts"]
+  },
+  {
+    "scope": ["apps/nanocore/src/generative-kernel/external-actions.ts"],
+    "literal": "definitelyNotContacted",
+    "allowedModules": []
+  }
+]

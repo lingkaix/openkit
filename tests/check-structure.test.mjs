@@ -13,6 +13,7 @@ import {
   emptyBaseline,
   evaluateBaseline,
   findMissingBaselinePaths,
+  loadStructureRefusals,
   PRIMITIVE_OWNERS,
   shrinkBaseline,
   snapshotBaseline,
@@ -560,6 +561,51 @@ test('Shrink-only baseline evaluation and --update cover sandbox-delete-effect a
       /bridge\.ts:3 D1 do not add new units to a multi-module bridge file/
     );
     assert.deepEqual(JSON.parse(readFileSync(baselineFile, 'utf8')), exactBaseline);
+  });
+});
+
+test('independent structure refusals compose and permit only the named neighbor in scope', () => {
+  const owner = 'apps/web/src/owner.ts';
+  const retired = 'packages/ui/src/old.ts';
+  const host = 'apps/nanohost/src/main.rs';
+  withTree(
+    {
+      'rules/web.json': JSON.stringify([
+        { scope: 'apps/web/src/', symbol: 'oldRoute', allowedModules: [owner] },
+        { scope: 'production', file: retired, allowedModules: [] },
+      ]),
+      'rules/host.json': JSON.stringify([
+        { scope: [host], literal: 'old_call()', allowedModules: [] },
+      ]),
+      [host]: 'fn main() { old_call(); }',
+    },
+    (root) => {
+      const rules = loadStructureRefusals(join(root, 'rules'));
+      rules.checkSource(owner, 'oldRoute();');
+      rules.checkSource('apps/web/src/page.tsx', 'oldRouteLink();');
+      rules.checkSource('apps/web/src-other/page.tsx', 'oldRoute();');
+      assert.throws(
+        () => rules.checkSource('apps/web/src/page.tsx', 'oldRoute();'),
+        /retired oldRoute/
+      );
+      assert.throws(() => rules.checkSource(retired, ''), /retired packages\/ui\/src\/old\.ts/);
+      assert.throws(() => rules.checkNamed(root), /retired old_call\(\)/);
+      rules.assertScopes();
+    }
+  );
+});
+
+test('a missing or invalid refusal cannot silently shorten the structure check', () => {
+  withTree({}, (root) => {
+    const dir = join(root, 'rules');
+    assert.throws(() => loadStructureRefusals(dir), /ENOENT/);
+    mkdirSync(dir);
+    assert.throws(() => loadStructureRefusals(dir), /No structure refusals/);
+    const path = join(dir, 'bad.json');
+    for (const data of ['{', '[]', '[{"scope":"production","symbol":"gone"}]']) {
+      writeFileSync(path, data);
+      assert.throws(() => loadStructureRefusals(dir), /bad\.json/);
+    }
   });
 });
 

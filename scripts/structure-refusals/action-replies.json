@@ -1,0 +1,12 @@
+[
+  {
+    "scope": ["packages/worker-shim/src/integration-client.ts"],
+    "literal": "body.result.isError ||",
+    "allowedModules": []
+  },
+  {
+    "scope": ["packages/worker-shim/src/action-client.ts"],
+    "literal": "JSON.stringify({ outcome: 'success', result })",
+    "allowedModules": []
+  }
+]

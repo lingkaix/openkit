@@ -1,0 +1,14 @@
+[
+  {
+    "scope": "apps/web/src/screens/generative/",
+    "symbol": "resolveRenderState",
+    "allowedModules": [],
+    "message": "retired generative demo state resolver."
+  },
+  {
+    "scope": "apps/web/src/screens/generative/",
+    "symbol": "documentHasUnknown",
+    "allowedModules": [],
+    "message": "retired generative demo state resolver."
+  }
+]

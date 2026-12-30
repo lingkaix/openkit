@@ -1,0 +1,23 @@
+[
+  {
+    "scope": [
+      "apps/nanocore/src/runtime/openkit-work-supply.ts",
+      "apps/nanocore/src/runtime/worker-tool-operations.ts"
+    ],
+    "literal": "questions: z.array(UserInputQuestionSchema).min(1)",
+    "allowedModules": [
+      "packages/protocol/src/models/item.ts",
+      "apps/nanocore/src/history/retained-work-items-v1.ts"
+    ]
+  },
+  {
+    "scope": ["apps/nanocore/src/storage-operations/workspace.ts"],
+    "literal": "new Set(questionIds).size === questionIds.length",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanocore/src/history/gate.ts"],
+    "literal": "assertObjectRecord(obj.answers, 'answers')",
+    "allowedModules": []
+  }
+]

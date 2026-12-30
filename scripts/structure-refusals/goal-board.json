@@ -1,0 +1,10 @@
+[
+  {
+    "scope": [
+      "apps/nanocore/src/goals/goal-commands.ts",
+      "apps/nanocore/src/goals/goal-decisions.ts"
+    ],
+    "literal": "recordDirectBoardChangeAudit",
+    "allowedModules": []
+  }
+]

@@ -1,0 +1,82 @@
+[
+  {
+    "scope": ["apps/nanohost/src/session/nanocore_session.rs"],
+    "symbol": "EFFECT_PATHS",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/session/nanocore_session.rs"],
+    "symbol": "poll_effect_command",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/session/nanocore_session.rs"],
+    "symbol": "submit_effect_result",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/session/nanocore_session.rs"],
+    "symbol": "submit_file_export_result",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/session/nanocore_session.rs"],
+    "symbol": "submit_workspace_collect_result",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/session/nanocore_session.rs"],
+    "symbol": "fetch_image_build_input",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/session/nanocore_session.rs"],
+    "symbol": "OuterSessionEnvelope",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/session/nanocore_session.rs"],
+    "symbol": "OuterSessionState",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/session/nanocore_session.rs"],
+    "literal": "Desired(Box<crate::contract::HostDesiredSet>, String)",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/exec_core/host_control.rs"],
+    "symbol": "compute_admission_budget",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/exec_core/kernel.rs"],
+    "symbol": "decide_desired_with_budgets",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/exec_core/kernel.rs"],
+    "symbol": "core_remaining_ms",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/exec_core/staging.rs"],
+    "symbol": "complete_unsealed",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/main.rs"],
+    "symbol": "stage_stop_or_check_liveness",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/main.rs"],
+    "symbol": "submit_stop_before_fault",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/main.rs"],
+    "symbol": "submit_live_stop",
+    "allowedModules": []
+  }
+]

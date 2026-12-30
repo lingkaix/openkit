@@ -1,0 +1,12 @@
+[
+  {
+    "scope": ["apps/nanocore/src/hosts/nanohost-transport-objects.ts"],
+    "literal": "function isNormalizedRelativePath(",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanocore/src/hosts/nanohost-transport-objects.ts"],
+    "literal": "encoded.length > 1536",
+    "allowedModules": []
+  }
+]

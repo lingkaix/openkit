@@ -18,6 +18,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from '
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import ts from 'typescript6';
+import { z } from 'zod';
 import { checkLifecycleRepository } from './check-lifecycle-contract.mjs';
 
 /** Production roots. */
@@ -94,6 +95,7 @@ export function analyzeStructure(repoRoot, options = {}) {
   const ctx = {
     owners,
     findings,
+    refusals: loadStructureRefusals(),
     moduleImports: [],
     valueImports: [],
     parseErrors: [],
@@ -113,6 +115,7 @@ export function analyzeStructure(repoRoot, options = {}) {
     inspectFile(source, rel, ctx);
   }
 
+  if (resolve(repoRoot) === resolve(REPO_ROOT) && !options.scopeRoots) ctx.refusals.assertScopes();
   const uncheckedOwners = checkModuleEntries(directories, sources, ctx.moduleImports);
   checkGoalRecordBoundary(sources);
   const parsedSet = new Set(parsed);
@@ -221,13 +224,104 @@ export function findMissingBaselinePaths(repoRoot, baseline) {
   return [...new Set(missing)];
 }
 
+const modulePath = z.string().regex(/^(?:apps|packages)\/(?:[\w@-][\w.@-]*\/)*[\w@-][\w.@-]*$/u);
+const productionPath = modulePath.refine(
+  (path) => isProduction(path) && !path.split('/').some((dir) => SKIP_DIRS.has(dir))
+);
+const productionScope = z.union([
+  z.literal('production'),
+  productionPath,
+  z.string().regex(/^(?:apps|packages)\/(?:[\w@-][\w.@-]*\/)*$/u),
+]);
+const textRule = {
+  scope: z.union([productionScope, z.array(modulePath).nonempty()]),
+  allowedModules: z.array(modulePath),
+  message: z.string().trim().min(1).optional(),
+};
+const fragment = z
+  .array(
+    z.union([
+      z.strictObject({ ...textRule, symbol: z.string().regex(/^[A-Za-z_]\w*$/u) }),
+      z.strictObject({ ...textRule, literal: z.string().regex(/\S/u) }),
+      z.strictObject({
+        ...textRule,
+        scope: z.literal('production'),
+        file: productionPath,
+        allowedModules: z.tuple([]),
+      }),
+    ])
+  )
+  .nonempty();
+
+/** Each file is independent. A typo must fail the check instead of silently retiring a rule. */
+export function loadStructureRefusals(directory = join(REPO_ROOT, 'scripts/structure-refusals')) {
+  const names = readdirSync(directory, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name)
+  );
+  if (!names.length) throw Error(`No structure refusals in ${directory}`);
+  const production = [];
+  const named = [];
+  const unseen = new Set();
+  for (const file of names) {
+    const path = join(directory, file.name);
+    if (!file.isFile() || !file.name.endsWith('.json'))
+      throw Error(`Unexpected structure refusal file: ${path}`);
+    let entries;
+    try {
+      entries = fragment.parse(JSON.parse(readFileSync(path, 'utf8')));
+    } catch (error) {
+      throw new Error(`${path}: ${error.message}`, { cause: error });
+    }
+    for (const entry of entries) {
+      const word = entry.symbol && new RegExp(`\\b${entry.symbol}\\b`, 'u');
+      const check = (rel, text) => {
+        if (entry.allowedModules.includes(rel)) return;
+        const hit = entry.file
+          ? rel === entry.file
+          : word
+            ? word.test(text)
+            : text.includes(entry.literal);
+        if (!hit) return;
+        const message = entry.message ?? `retired ${entry.file ?? entry.symbol ?? entry.literal}.`;
+        throw Error(`${rel}: ${message} Allowed modules: [${entry.allowedModules.join(', ')}]`);
+      };
+      if (Array.isArray(entry.scope)) named.push({ files: entry.scope, check });
+      else {
+        unseen.add(entry.scope);
+        production.push({ scope: entry.scope, check });
+      }
+    }
+  }
+  return {
+    checkNamed(root) {
+      for (const { files, check } of named) {
+        for (const rel of files) check(rel, readFileSync(join(root, rel), 'utf8'));
+      }
+    },
+    checkSource(rel, text) {
+      for (const { scope, check } of production) {
+        if (
+          scope !== 'production' &&
+          (scope.endsWith('/') ? !rel.startsWith(scope) : rel !== scope)
+        )
+          continue;
+        unseen.delete(scope);
+        check(rel, text);
+      }
+    },
+    assertScopes() {
+      if (unseen.size) throw Error(`Empty structure refusal scope: ${[...unseen].join(', ')}`);
+    },
+  };
+}
+
 function checkCoreBuild() {
-  const read = (path) => readFileSync(join(REPO_ROOT, 'apps/nanocore', path), 'utf8');
-  const retired = [];
   // The independent import in e2e/task-mode-real-worker-runner.mjs is outside Core boot.
-  if (/\b(?:from|import)\s*['"]undici['"]/u.test(read('src/catalog/skill-ecosystem-source.ts')))
-    retired.push('skill-ecosystem-source.ts: load undici only on download');
-  if (retired.length) throw Error(`Retired Core build paths: ${retired.join(', ')}`);
+  const path = join(REPO_ROOT, 'apps/nanocore/src/catalog/skill-ecosystem-source.ts');
+  if (/\b(?:from|import)\s*['"]undici['"]/u.test(readFileSync(path, 'utf8')))
+    throw Error(
+      'Retired Core build paths: skill-ecosystem-source.ts: load undici only on download'
+    );
 }
 
 function main() {
@@ -240,6 +334,7 @@ function main() {
     try {
       if (args.root === REPO_ROOT && !args.report) {
         checkLifecycleRepository();
+        loadStructureRefusals().checkNamed(REPO_ROOT);
         checkCoreBuild();
         const byteRoute = 'apps/nanocore/src/hosts/nanohost-transport-objects.ts';
         const routeSource = readFileSync(join(REPO_ROOT, byteRoute), 'utf8');
@@ -360,6 +455,7 @@ function isProduction(name) {
 }
 
 function inspectFile(source, rel, ctx) {
+  ctx.refusals.checkSource(rel, source.text);
   const anons = new Map();
   const isMultiModule = ctx.bridgeFiles.has(rel);
   const file = {

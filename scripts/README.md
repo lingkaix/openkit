@@ -29,7 +29,7 @@ Two directories have their own guide: [`docker/`](docker/README.md) for the imag
 | `validate-openapi-codegen-imports.mjs` | See [Generated App API Code](#generated-app-api-code) |
 | `check-replaced-error-cause.mjs` | A `throw` in a `catch` block that loses the original error |
 | `check-package-boundaries.mjs` | A package that imports an app, and a schema package that depends on a runtime |
-| `check-structure.mjs` | A new copy of a shared decision and a new import cycle; [the toolchain guide](../docs/toolchain.md#structural-fitness-check) owns the list and the rules. It also runs the lifecycle check below. |
+| `check-structure.mjs` | A new copy of a shared decision, a new import cycle or a [retired file or symbol](#retired-files-and-symbols). See the [toolchain guide](../docs/toolchain.md#structural-fitness-check). It also runs the lifecycle check below. |
 | `quality-trend.mjs` | Nothing. It prints one non-blocking quality trend line for PR and L0-L2 CI runs and exits non-zero on unreadable or malformed inputs; [the toolchain guide](../docs/toolchain.md#structural-fitness-check) defines each number. |
 | `check-lifecycle-contract.mjs` | Invalid lifecycle tables and differences between the frozen graph and Protocol registration. The runtime gate checks each transition and writer. |
 | `check-storage-path.mjs` | See [Storage Path](#storage-path) |
@@ -45,6 +45,20 @@ Two directories have their own guide: [`docker/`](docker/README.md) for the imag
 Two checks compare with a file of known old cases: `structure-baseline.json` and `storage-path-baseline.json`. `--update` only makes such a file smaller. More entries need an independent review (Q-7 in root `AGENTS.md`).
 
 `check-commit-msg.sh` runs as a Git hook and checks a commit message against `CONTRIBUTING.md`. It never prints the message.
+
+### Retired Files And Symbols
+
+Add a uniquely named JSON file to `scripts/structure-refusals/` with the change that retires the code. The structure check reads every file there. Each file contains a nonempty array of rules.
+
+```json
+[
+  { "scope": "apps/web/src/", "symbol": "oldRoute", "allowedModules": [] }
+]
+```
+
+Use exactly one of `symbol` for a whole word, `literal` for an exact substring, or `file` for a retired production path. Symbols and literals match source text, including comments. List any exemptions in `allowedModules` as exact repository paths. A retired file uses `"scope": "production"` and an empty exemption list. An optional `message` explains the failure.
+
+The string `production` covers the TypeScript files that the structure check scans. A directory ending in `/` or a single file narrows that scan. To require specific files outside that traversal, use an array of exact paths such as `["apps/nanohost/src/main.rs"]`. The normal repository command reads each named file directly. Reports and alternate roots retain the production scan without requiring those files. Keep checks that depend on syntax or context in the checker.
 
 ### Storage Path
 

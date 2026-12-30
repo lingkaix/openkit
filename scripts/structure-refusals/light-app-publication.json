@@ -1,0 +1,8 @@
+[
+  {
+    "scope": "apps/nanocore/src/generative-kernel/app-db.ts",
+    "literal": "openSync(path, 'wx')",
+    "allowedModules": [],
+    "message": "direct Light App publication can leave a partial file. Use writeFileAtomic in create mode."
+  }
+]

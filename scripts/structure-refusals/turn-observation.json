@@ -1,0 +1,8 @@
+[
+  {
+    "scope": "production",
+    "symbol": "lastObservationEnvelope",
+    "allowedModules": [],
+    "message": "retired observation envelope. Check the timestamp at intake."
+  }
+]
