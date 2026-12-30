@@ -459,31 +459,25 @@ export async function applyStandingConfigUpdate(fetcher, base, key, document, re
     `config.read failed for standing configuration ${key.kind} (status ${current.status}).`
   );
   const text = JSON.stringify(document);
-  let expectedReadSet = current.json?.readSet;
-  if (expectedReadSet) {
-    const validated = await fetchJson(fetcher, `${base}/api/app/operations/config.validate`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        key,
-        expectedRevisionId: current.json.currentRevisionId,
-        text,
-        remove: false,
-      }),
-    });
-    if (validated.status === 200 && validated.json) {
-      expectedReadSet = selectReviewedWriteReadSet(current.json.readSet, validated.json);
-    }
-  }
+  const validated = await fetchJson(fetcher, `${base}/api/app/operations/config.validate`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      key,
+      expectedRevisionId: current.json.currentRevisionId,
+      text,
+      remove: false,
+    }),
+  });
+  assert(validated.status === 200 && validated.json?.valid, `Validation failed for ${key.kind}.`);
+  const expectedReadSet = selectReviewedWriteReadSet(current.json.readSet, validated.json);
   const requestId = crypto.randomUUID();
   const applied = await fetchJson(fetcher, `${base}/api/app/operations/config.apply`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
     body: JSON.stringify({
       key,
-      expectedRevisionId: current.json.currentRevisionId,
-      targetGeneration: current.json.targetGeneration,
-      ...(expectedReadSet ? { expectedReadSet } : {}),
+      expectedReadSet,
       text,
       remove: false,
       reason,
@@ -562,7 +556,25 @@ async function publishStandingProviderAndGateway(fetcher, port) {
  * @returns {Promise<Record<string, unknown>>} Created account descriptor.
  */
 async function createSubscriptionAccountSlot(fetcher, port) {
+  const { formatSubscriptionInstanceId } = await import(
+    '@openkit/config-schema/provider-subscription'
+  );
   const base = `http://127.0.0.1:${port}`;
+  const key = {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'subscription',
+    instanceId: formatSubscriptionInstanceId(SUBSCRIPTION_PROVIDER_ID, ACCOUNT_SLOT_ID),
+  };
+  const current = await fetchJson(fetcher, `${base}/api/app/operations/config.read`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ key }),
+  });
+  assert(
+    current.status === 200 && current.json?.readSet && current.json.document === null,
+    'Expected an unconfigured disposable subscription slot.'
+  );
   const requestId = crypto.randomUUID();
   const created = await fetchJson(
     fetcher,
@@ -571,6 +583,7 @@ async function createSubscriptionAccountSlot(fetcher, port) {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-openkit-request-id': requestId },
       body: JSON.stringify({
+        expectedReadSet: current.json.readSet,
         accountSlotId: ACCOUNT_SLOT_ID,
         subscriptionProviderId: SUBSCRIPTION_PROVIDER_ID,
       }),

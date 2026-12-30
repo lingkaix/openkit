@@ -35,6 +35,34 @@ const MODEL = 'openai-codex/gpt-5.6-sol';
 const PROFILE = 'real-lifecycle-openai-codex';
 const SLOT = 'real-lifecycle-slot';
 const PROVIDER = 'openai-codex';
+const generation = `sha256:${'1'.repeat(64)}`;
+const subscriptionInstance = '12:openai-codex:real-lifecycle-slot';
+const absentSet = { targetGeneration: generation, expectedRevision: null, dependencies: [] };
+const gatewaySet = { ...absentSet, expectedRevision: `sha256:${'2'.repeat(64)}` };
+const providerCandidate = {
+  ...absentSet,
+  dependencies: [
+    {
+      kind: 'provider-subscription',
+      target: subscriptionInstance,
+      status: 'resolved',
+      revisionId: `sha256:${'3'.repeat(64)}`,
+      digest: `sha256:${'4'.repeat(64)}`,
+    },
+  ],
+};
+const gatewayCandidate = {
+  ...gatewaySet,
+  dependencies: [
+    {
+      kind: 'gateway-provider-route',
+      target: `["logicalModels","${MODEL}","primary","${PROFILE}","${MODEL}"]`,
+      status: 'resolved',
+      revisionId: `sha256:${'5'.repeat(64)}`,
+      digest: `sha256:${'6'.repeat(64)}`,
+    },
+  ],
+};
 
 /**
  * Builds one App API account descriptor with the documented required properties.
@@ -86,18 +114,29 @@ const POST_LOGOUT_BODY = {
  */
 function scriptedFetcher(script) {
   let index = 0;
+  let validated;
   const fetcher = async (url, init) => {
     assert.ok(index < script.length, `unexpected extra request: ${url}`);
     const [suffix, status, body] = script[index];
     index += 1;
     assert.ok(String(url).endsWith(suffix), `expected ${suffix}, received ${url}`);
+    if (suffix.endsWith('config.read')) assert.deepEqual(JSON.parse(init.body), { key: body.key });
+    if (suffix.endsWith('config.validate')) {
+      validated = JSON.parse(init.body);
+      assert.equal(validated.expectedRevisionId, body.currentReadSet.expectedRevision);
+      assert.equal(validated.remove, false);
+    }
     if (String(url).includes('/operations/config.apply')) {
       assert.equal(init.method, 'POST');
       assert.equal(init.headers['content-type'], 'application/json');
       assert.ok(typeof init.headers['x-openkit-request-id'] === 'string');
       const input = JSON.parse(init.body);
       assert.equal(input.requestId, init.headers['x-openkit-request-id']);
+      assert.deepEqual(input.key, validated.key);
+      assert.equal(input.text, validated.text);
+      assert.equal(input.remove, false);
       if (input.key?.kind === 'provider') {
+        assert.deepEqual(input.expectedReadSet, providerCandidate);
         const doc = JSON.parse(input.text);
         assert.equal(doc.schemaVersion, 2);
         assert.deepEqual(doc.credentialSource, {
@@ -110,7 +149,7 @@ function scriptedFetcher(script) {
         const doc = JSON.parse(input.text);
         assert.equal(doc.schemaVersion, 1);
         assert.equal(doc.logicalModels[0]?.contextManagement?.length, 1);
-        assert.ok(input.expectedReadSet?.expectedRevision);
+        assert.deepEqual(input.expectedReadSet, gatewayCandidate);
       }
     }
     if (String(url).includes('/operations/provider-subscription.')) {
@@ -121,7 +160,11 @@ function scriptedFetcher(script) {
         ? {}
         : suffix.endsWith('account-list')
           ? { subscriptionProviderId: PROVIDER }
-          : { subscriptionProviderId: PROVIDER, accountSlotId: SLOT };
+          : {
+              subscriptionProviderId: PROVIDER,
+              accountSlotId: SLOT,
+              ...(suffix.endsWith('account-create') ? { expectedReadSet: absentSet } : {}),
+            };
       assert.deepEqual(input, expected);
     }
     const text = typeof body === 'string' ? body : JSON.stringify(body);
@@ -131,6 +174,22 @@ function scriptedFetcher(script) {
 }
 
 const ACCOUNT_CREATE_SCRIPT = () => [
+  [
+    '/api/app/operations/config.read',
+    200,
+    {
+      key: {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'subscription',
+        instanceId: subscriptionInstance,
+      },
+      currentRevisionId: null,
+      document: null,
+      readSet: absentSet,
+      targetGeneration: generation,
+    },
+  ],
   [
     '/api/app/operations/provider-subscription.account-create',
     200,
@@ -152,22 +211,28 @@ const PUBLISH_SCRIPT = () => [
         scopeKind: 'server',
       },
       selectedRevision: null,
-      targetGeneration: 'sha256:gen1',
+      targetGeneration: generation,
+      readSet: absentSet,
     },
+  ],
+  [
+    '/api/app/operations/config.validate',
+    200,
+    { currentReadSet: absentSet, readSet: providerCandidate, valid: true },
   ],
   [
     '/api/app/operations/config.apply',
     200,
     {
       outcome: 'active',
-      revisionId: 'sha256:prov1',
+      revisionId: gatewayCandidate.dependencies[0].revisionId,
     },
   ],
   [
     '/api/app/operations/config.read',
     200,
     {
-      currentRevisionId: 'sha256:gw0',
+      currentRevisionId: gatewaySet.expectedRevision,
       document: { schemaVersion: 1 },
       key: {
         instanceId: 'default',
@@ -175,40 +240,21 @@ const PUBLISH_SCRIPT = () => [
         ownerId: 'server',
         scopeKind: 'server',
       },
-      readSet: {
-        dependencies: [],
-        expectedRevision: 'sha256:gw0',
-        targetGeneration: 'sha256:gen1',
-      },
-      targetGeneration: 'sha256:gen1',
+      readSet: gatewaySet,
+      targetGeneration: generation,
     },
   ],
   [
     '/api/app/operations/config.validate',
     200,
-    {
-      readSet: {
-        dependencies: [
-          {
-            digest: 'sha256:provdig1',
-            kind: 'gateway-provider-route',
-            revisionId: 'sha256:prov1',
-            status: 'resolved',
-            target: `["logicalModels","${MODEL}","primary","${PROFILE}","${MODEL}"]`,
-          },
-        ],
-        expectedRevision: 'sha256:gw0',
-        targetGeneration: 'sha256:gen1',
-      },
-      valid: true,
-    },
+    { currentReadSet: gatewaySet, readSet: gatewayCandidate, valid: true },
   ],
   [
     '/api/app/operations/config.apply',
     200,
     {
       outcome: 'active',
-      revisionId: 'sha256:gw1',
+      revisionId: `sha256:${'7'.repeat(64)}`,
     },
   ],
 ];

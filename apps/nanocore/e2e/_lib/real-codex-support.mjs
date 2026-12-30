@@ -298,15 +298,16 @@ export async function editRunnerWorkspace(call, requireResult, workspaceId, kind
   const proposal = {
     key,
     text: JSON.stringify(edit(current.document)),
-    expectedRevisionId: current.currentRevisionId,
     remove: false,
   };
-  const checked = await call('config.validate', proposal);
+  const checked = await call('config.validate', {
+    ...proposal,
+    expectedRevisionId: current.currentRevisionId,
+  });
   requireResult(checked.valid, 'Workspace data source or settings validation failed.');
   const applied = await call('config.apply', {
     ...proposal,
     requestId: randomUUID(),
-    targetGeneration: current.targetGeneration,
     expectedReadSet: selectReviewedWriteReadSet(current.readSet, checked),
     reason: 'Prepare the Workspace for the real Worker run.',
   });

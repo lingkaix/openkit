@@ -576,7 +576,7 @@ async function createPublicWorkerThread(app: PublicApp, endpoint: string, name: 
       displayName: 'Echo fixture',
       allowedTools: ['echo'],
       declaration: { kind: 'http', endpoint },
-      expectedRevision: catalog.revision,
+      expectedReadSet: catalog.readSet,
       requestId: randomUUID(),
     },
     201
@@ -608,7 +608,9 @@ async function createPublicWorkerThread(app: PublicApp, endpoint: string, name: 
       credentialBindings: [],
     },
     bindingRevision: created.entry.bindingRevision,
-    expectedRevision: created.revision,
+    expectedReadSet: (
+      await publicOperation<GetWorkspaceCatalogResponse>(app, 'catalog.read', { workspaceId })
+    ).readSet,
     requestId: randomUUID(),
   });
   return { workspaceId, threadId };
@@ -1776,11 +1778,11 @@ async function prepareAndActivateEnvironment(
     {
       administrationThreadId,
       configuration: {
+        ...agentHead.readSet,
         expectedRevision: requireString(
-          agentHead.currentRevisionId,
+          agentHead.readSet.expectedRevision,
           'Agent configuration revision'
         ),
-        targetGeneration: agentHead.targetGeneration,
       },
       declaration: runtimeImage,
       replaceNow: null,

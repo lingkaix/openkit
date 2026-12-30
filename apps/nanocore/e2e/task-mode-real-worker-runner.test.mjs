@@ -91,6 +91,11 @@ function createPassingTaskModeFixture(options) {
           'config.read': async () => ({
             document: catalog,
             currentRevisionId: catalog ? 'applied' : null,
+            readSet: {
+              expectedRevision: catalog ? 'applied' : null,
+              targetGeneration: 'generation',
+              dependencies: [],
+            },
             targetGeneration: 'generation',
           }),
           'config.validate': async () => ({ valid: true }),
@@ -553,6 +558,11 @@ describe('real Task Mode worker L3 test policy', () => {
     admin['config.read'] = async () => ({
       targetGeneration: 'generation',
       currentRevisionId: published ? 'published' : null,
+      readSet: {
+        expectedRevision: published ? 'published' : null,
+        targetGeneration: 'generation',
+        dependencies: [],
+      },
       document: published ? { schemaVersion: 2, sources: [] } : null,
     });
     admin['config.validate'] = async () => ({ valid: true });

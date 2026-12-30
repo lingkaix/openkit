@@ -673,29 +673,24 @@ async function applyConfig(key, change, reason, credentials) {
     `targetGeneration must be non-empty for ${key.kind}`
   );
   const text = JSON.stringify(change(current.document));
-  let expectedReadSet = current.readSet;
-  if (current.readSet) {
-    const checked = await operation(
-      'config.validate',
-      {
-        key,
-        expectedRevisionId: current.currentRevisionId,
-        text,
-        remove: false,
-      },
-      true,
-      credentials
-    );
-    expectedReadSet = selectReviewedWriteReadSet(current.readSet, checked);
-  }
+  const checked = await operation(
+    'config.validate',
+    {
+      key,
+      expectedRevisionId: current.currentRevisionId,
+      text,
+      remove: false,
+    },
+    true,
+    credentials
+  );
+  const expectedReadSet = selectReviewedWriteReadSet(current.readSet, checked);
   return operation(
     'config.apply',
     {
       requestId: randomUUID(),
       key,
-      targetGeneration: current.targetGeneration,
-      expectedRevisionId: current.currentRevisionId,
-      ...(expectedReadSet ? { expectedReadSet } : {}),
+      expectedReadSet,
       text,
       remove: false,
       reason,
@@ -1254,10 +1249,7 @@ async function run() {
       administrationThreadId: administration.receivingThreadId,
       requestId: preparationRequestId,
       target: { kind: 'agent', agentId: 'agent_pi' },
-      configuration: {
-        targetGeneration: agentConfig.targetGeneration,
-        expectedRevision: agentConfig.currentRevisionId,
-      },
+      configuration: agentConfig.readSet,
       declaration: {
         kind: 'reference',
         ref: `ghcr.io/lingkaix/openkit-worker-runtimes@${process.env.WORKER_DIGEST}`,

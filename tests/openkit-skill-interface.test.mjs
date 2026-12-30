@@ -458,6 +458,7 @@ test('Worker environment preparation and activation use the global Agent contrac
   );
 
   const configuration = {
+    dependencies: [],
     expectedRevision: `sha256:${'c'.repeat(64)}`,
     targetGeneration: `sha256:${'b'.repeat(64)}`,
   };
@@ -1992,11 +1993,10 @@ for (const [label, executable] of [
     }
     const apply = descriptions.get('config.apply');
     assert.deepEqual([...apply.required].sort(), [
-      'expectedRevisionId',
+      'expectedReadSet',
       'key',
       'reason',
       'requestId',
-      'targetGeneration',
       'text',
     ]);
     assert.equal(apply.properties.key.type, 'object');
@@ -3803,7 +3803,11 @@ test('the bundled CLI stages one local Skill in the caller and uploads only its 
   const input = {
     workspaceId: protocol.allocateEntityId('ws'),
     requestId: '00000000-0000-4000-8000-000000000021',
-    expectedRevision: 3,
+    expectedReadSet: {
+      expectedRevision: `sha256:${'3'.repeat(64)}`,
+      targetGeneration: `sha256:${'2'.repeat(64)}`,
+      dependencies: [],
+    },
     activate: false,
     id: 'local-skill',
     displayName: 'Retained display',
@@ -3909,7 +3913,7 @@ test('the bundled CLI stages one local Skill in the caller and uploads only its 
     },
     {
       workspaceId: input.workspaceId,
-      expectedRevision: input.expectedRevision,
+      expectedReadSet: input.expectedReadSet,
       activate: input.activate,
       id: input.id,
       displayName: input.displayName,
@@ -4062,6 +4066,7 @@ test('the bundled CLI performs one typed call with fixed audit headers', async (
 
 test('the bundled CLI sends Worker environment preparation and activation to global routes', async () => {
   const configuration = {
+    dependencies: [],
     expectedRevision: `sha256:${'c'.repeat(64)}`,
     targetGeneration: `sha256:${'9'.repeat(64)}`,
   };
@@ -5693,8 +5698,7 @@ test('source CLI config.apply keeps public entity and revision fields while reda
     JSON.stringify({
       requestId: normalRequestId,
       key: providerKey,
-      targetGeneration,
-      expectedRevisionId: prevRevisionId,
+      expectedReadSet: { targetGeneration, expectedRevision: prevRevisionId, dependencies: [] },
       text: '{"kind":"provider","id":"prov_cli_visible"}',
       remove: false,
       reason: 'Update standing provider without secret key',
@@ -5755,8 +5759,7 @@ test('source CLI config.apply keeps public entity and revision fields while reda
     JSON.stringify({
       requestId: initialRequestId,
       key: providerKey,
-      targetGeneration,
-      expectedRevisionId: null,
+      expectedReadSet: { targetGeneration, expectedRevision: null, dependencies: [] },
       text: '{"kind":"provider","id":"prov_cli_visible"}',
       remove: false,
       reason: 'Create initial key-backed provider',
@@ -5818,8 +5821,7 @@ test('source CLI config.apply keeps public entity and revision fields while reda
     JSON.stringify({
       requestId: rejectedRequestId,
       key: providerKey,
-      targetGeneration,
-      expectedRevisionId: null,
+      expectedReadSet: { targetGeneration, expectedRevision: null, dependencies: [] },
       text: '{"kind":"provider","id":"prov_cli_visible"}',
       remove: false,
       reason: 'Rejected initial key-backed provider',
@@ -5865,8 +5867,7 @@ test('source CLI config.apply keeps public entity and revision fields while reda
     JSON.stringify({
       requestId: randomUUID(),
       key: providerKey,
-      targetGeneration,
-      expectedRevisionId: null,
+      expectedReadSet: { targetGeneration, expectedRevision: null, dependencies: [] },
       text: '{}',
       remove: false,
       reason: 'Invalid extra field with secret',

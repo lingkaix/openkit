@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import type { Readable } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { type ConfigReadSetLike, selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
+import { type ConfigReadSet, selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 import { onTestFailed } from 'vitest';
 import { redactDiagnosticOutput } from '../../../../packages/worker-shim/src/turn.js';
 import { fetchWhenCaptureAllows } from './capture-fence.js';
@@ -351,7 +351,7 @@ export interface StandingConfigHead {
   readonly targetGeneration: string;
   readonly currentRevisionId: string | null;
   readonly document: Record<string, unknown> | null;
-  readonly readSet?: ConfigReadSetLike;
+  readonly readSet: ConfigReadSet;
 }
 
 const SERVER_RUNTIME_KEY: StandingConfigKey = {
@@ -427,40 +427,19 @@ export async function applyStandingConfig(
   harness: Pick<NanoCoreHarness, 'baseUrl'>,
   key: StandingConfigKey,
   document: Readonly<Record<string, unknown>> | null,
-  prior: Pick<StandingConfigHead, 'targetGeneration' | 'currentRevisionId'> & {
-    readonly readSet?: ConfigReadSetLike;
-  },
+  prior: Pick<StandingConfigHead, 'currentRevisionId' | 'readSet'>,
   reason: string,
   authorization?: string,
   remove = false
 ): Promise<StandingConfigHead> {
   const text = document === null ? null : JSON.stringify(document);
-  let expectedReadSet = remove ? undefined : prior.readSet;
-  if (!remove && text !== null && prior.readSet) {
-    const validateResponse = await fetchWhenCaptureAllows(
-      `${harness.baseUrl}/api/app/operations/config.validate`,
-      {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          ...(authorization ? { authorization: `Bearer ${authorization}` } : {}),
-        },
-        body: JSON.stringify({
-          key,
-          expectedRevisionId: prior.currentRevisionId,
-          text,
-          remove: false,
-        }),
-      }
-    );
-    if (validateResponse.ok) {
-      const checked = (await validateResponse.json()) as {
-        readonly currentReadSet?: ConfigReadSetLike;
-        readonly readSet?: ConfigReadSetLike;
-      };
-      expectedReadSet = selectReviewedWriteReadSet(prior.readSet, checked);
-    }
-  }
+  const checked = (await postHarnessOperation(
+    harness,
+    'config.validate',
+    { key, expectedRevisionId: prior.currentRevisionId, text, remove },
+    authorization
+  )) as { readonly currentReadSet?: ConfigReadSet; readonly readSet?: ConfigReadSet };
+  const expectedReadSet = selectReviewedWriteReadSet(prior.readSet, checked);
   const requestId = randomUUID();
   await postHarnessOperation(
     harness,
@@ -468,9 +447,7 @@ export async function applyStandingConfig(
     {
       requestId,
       key,
-      targetGeneration: prior.targetGeneration,
-      expectedRevisionId: prior.currentRevisionId,
-      ...(expectedReadSet ? { expectedReadSet } : {}),
+      expectedReadSet,
       text,
       remove,
       reason,

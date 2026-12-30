@@ -12,6 +12,7 @@ import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { selectReviewedWriteReadSet } from '../../packages/app-api-schemas/src/config-read-set.ts';
 
 const AGENT = 'agent_pi';
 const REPOSITORY = 'https://github.com/octocat/Hello-World';
@@ -268,12 +269,18 @@ export function createWorkerProof() {
       settings.targetGeneration.length > 0,
       'workspace.settings targetGeneration must be non-empty'
     );
+    const text = JSON.stringify({ ...settings.document, schemaVersion: 2, agents });
+    const checked = await asOwner('config.validate', {
+      key,
+      expectedRevisionId: settings.currentRevisionId,
+      text,
+      remove: false,
+    });
     await asOwner('config.apply', {
       requestId: randomUUID(),
       key,
-      targetGeneration: settings.targetGeneration,
-      expectedRevisionId: settings.currentRevisionId,
-      text: JSON.stringify({ ...settings.document, schemaVersion: 2, agents }),
+      expectedReadSet: selectReviewedWriteReadSet(settings.readSet, checked),
+      text,
       remove: false,
       reason: 'Golden path binds the Agent of this Workspace',
     });
