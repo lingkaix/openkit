@@ -996,6 +996,20 @@ impl ReceiptStore {
         key: &ReceiptKey,
         current_physical_epoch: &str,
     ) -> Result<GuardedReceiptAdmission, String> {
+        if !record_matches_key(previous, key, current_physical_epoch) {
+            let reason = match key {
+                ReceiptKey::Create { .. } => "create receipt key mismatch",
+                ReceiptKey::Stop { .. } => "stop receipt key mismatch",
+            };
+            return Err(reason.to_owned());
+        }
+        if previous.outcome.is_none() {
+            Ok(GuardedReceiptAdmission::PendingInFlight)
+        } else {
+            decode_settled_record(previous)
+                .map(GuardedReceiptAdmission::Replay)
+                .map_err(str::to_owned)
+        }
     }
 
     /// Pure-memory admission record builder (Clean Room 3 Rule 1 — zero disk calls).

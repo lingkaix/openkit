@@ -1,0 +1,7 @@
+[
+  {
+    "scope": ["apps/nanohost/src/exec_core/receipt_store.rs"],
+    "literal": "previous.operation != \"sandbox.create\"",
+    "allowedModules": []
+  }
+]

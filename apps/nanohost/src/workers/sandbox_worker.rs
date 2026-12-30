@@ -3567,6 +3567,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn committed_admission_and_readback_resolve_the_same_create_and_stop_keys() {
+        use crate::exec_core::GuardedReceiptAdmission;
+
+        let dir = test_temp_dir("receipt-admission");
+        let epoch = "hepoch_019af584-0000-7abc-8123-456789abcdef";
+        let inc = "sbxi_019af584-0000-7abc-8123-456789abcdef";
+        let other = "sbxi_019af584-0000-7abc-8123-456789abcde0";
+        let (deps, _rx) = test_deps(dir.path(), epoch);
+        let store = &deps.receipts;
+        let spec = crate::contract::Contract::parse_sandbox_spec(&valid_sandbox_spec(epoch, inc))
+            .unwrap();
+        let create = |generation| {
+            ReceiptStore::create_key(
+                spec.create_request_id.clone(),
+                spec.lease_id.clone(),
+                spec.sandbox_id.clone(),
+                spec.incarnation_id.clone(),
+                spec.storage.storage_ref.clone(),
+                generation,
+            )
+        };
+        let stop = |incarnation: &str| {
+            ReceiptStore::stop_key(
+                spec.delete_request_id.clone(),
+                incarnation.to_owned(),
+                incarnation.to_owned(),
+            )
+        };
+        let digest = format!("sha256:{}", "c".repeat(64));
+        for (key, wrong, settlement, expected, mismatch) in [
+            (
+                create(spec.storage.attachment_generation),
+                create(spec.storage.attachment_generation + 1),
+                GuardedReceiptSettlement::CreateCreated {
+                    outcome_digest: digest.clone(),
+                },
+                SettledReceiptEvidence::Create(CreateOutcome::Created {
+                    outcome_digest: digest.clone(),
+                }),
+                "create receipt readback key mismatch",
+            ),
+            (
+                stop(inc),
+                stop(other),
+                GuardedReceiptSettlement::StopDeleted {
+                    storage_ref: spec.storage.storage_ref.clone(),
+                    scope_digest: spec.storage.scope_digest.clone(),
+                    attachment_generation: spec.storage.attachment_generation,
+                    outcome_digest: digest.clone(),
+                },
+                SettledReceiptEvidence::StopDeleted {
+                    storage_ref: spec.storage.storage_ref.clone(),
+                    scope_digest: spec.storage.scope_digest.clone(),
+                    attachment_generation: spec.storage.attachment_generation,
+                    outcome_digest: digest.clone(),
+                },
+                "stop receipt readback key mismatch",
+            ),
+        ] {
+            assert!(matches!(
+                store.seed_admitted_for_test(&key).unwrap(),
+                GuardedReceiptAdmission::First(_)
+            ));
+            assert!(matches!(
+                store.seed_admitted_for_test(&key).unwrap(),
+                GuardedReceiptAdmission::PendingInFlight
+            ));
+            assert_eq!(
+                GuardedMutation::readback(store, &key).unwrap(),
+                ReadbackEvidence::PendingAdmitted
+            );
+            let check_mismatch = || {
+                assert_eq!(
+                    store.seed_admitted_for_test(&wrong).unwrap_err(),
+                    "receipt key mismatch"
+                );
+                assert_eq!(GuardedMutation::readback(store, &wrong).unwrap_err(), mismatch);
+            };
+            check_mismatch();
+            store.seed_settled_for_test(&key, settlement).unwrap();
+            check_mismatch();
+            let GuardedReceiptAdmission::Replay(replayed) =
+                store.seed_admitted_for_test(&key).unwrap()
+            else {
+                panic!("settled receipt must replay");
+            };
+            assert_eq!(replayed, expected);
+            assert_eq!(
+                GuardedMutation::readback(store, &key).unwrap(),
+                ReadbackEvidence::Settled(expected)
+            );
+        }
+
+        let fresh = ReceiptStore::stop_key("2".repeat(64), inc.to_owned(), inc.to_owned());
+        assert_eq!(
+            GuardedMutation::readback(store, &fresh).unwrap(),
+            ReadbackEvidence::Absent
+        );
+        assert!(matches!(
+            store.seed_admitted_for_test(&fresh).unwrap(),
+            GuardedReceiptAdmission::First(_)
+        ));
+    }
+
+    #[tokio::test]
     async fn l4a_sandbox_stop_settled_receipt_replays_even_when_epoch_invalidated() {
         let dir = test_temp_dir("l4a-stop-replay");
         let epoch = "hepoch_019af584-0000-7abc-8123-456789abcdef";
