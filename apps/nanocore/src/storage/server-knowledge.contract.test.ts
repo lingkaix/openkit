@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -148,6 +148,42 @@ it('Server Knowledge: read-only calls on an unused deployment create no database
   expect(existsSync(join(team.dataRoot, 'server', 'knowledge', 'notebook.git'))).toBe(false);
   expect(existsSync(join(team.dataRoot, 'server', 'knowledge'))).toBe(false);
   expect(existsSync(join(team.dataRoot, 'config', 'server.jsonc'))).toBe(false);
+});
+
+// A-STO-7, A-KNW-11: prior admission distinguishes a lost notebook from first use.
+it('Server Knowledge: a prior admission prevents initialization when both the head and repository are lost', async () => {
+  await core.stop();
+  const dataRoot = await copyRoot(team.dataRoot);
+  const fresh = await startCore({ dataRoot, mode: 'server', identified: true });
+  const maintainOn = (target: Core) =>
+    target.call('knowledge.server.maintain', { instruction: 'Check.' }, team.administrator.session);
+  provider.answer = () => finish('Nothing is missing.');
+  try {
+    ok(await maintainOn(fresh));
+  } finally {
+    await fresh.stop();
+  }
+
+  const directory = join(dataRoot, 'server', 'knowledge');
+  const repository = join(directory, 'notebook.git');
+  const db = new Database(join(directory, 'knowledge.sqlite'), { fileMustExist: true });
+  try {
+    db.exec('DELETE FROM notebook_heads'); // write-time-exception: the owner cannot lose a published head while retaining its admission Audit.
+  } finally {
+    db.close();
+  }
+  renameSync(repository, join(directory, 'notebook.git.saved'));
+
+  const restarted = await runningCore(fresh);
+  try {
+    expect(await maintainOn(restarted)).toMatchObject({
+      status: 503,
+      body: { code: 'recovery_required' },
+    });
+    expect(existsSync(repository)).toBe(false);
+  } finally {
+    await restarted.stop();
+  }
 });
 
 it('Server Knowledge: what an administrator tells waits for a decision, and is then found', async () => {
