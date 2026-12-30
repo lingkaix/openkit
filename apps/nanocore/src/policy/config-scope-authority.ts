@@ -14,6 +14,7 @@ export type SupplyPublicationOperation =
       (typeof SUPPLY_OPERATION_IDS)[number],
       'administration.mcp-discovery-preview' | 'vault.provider-api-key-set'
     >
+  | 'catalog.skill-candidate-submit'
   | 'catalog.skill-candidate-decide'
   | 'catalog.shared-mcp-set-disabled';
 
@@ -62,7 +63,11 @@ export interface ResolvedConfigScopeAuthority {
     | { readonly kind: 'user' }
     | { readonly kind: 'user'; readonly userId: string }
     | { readonly kind: 'workspace'; readonly workspaceId: string };
-  readonly policyOperation: 'api.call' | 'workspace.configure' | 'workspace.read';
+  readonly policyOperation:
+    | 'api.call'
+    | 'workspace.configure'
+    | 'workspace.read'
+    | 'workspace.write';
   readonly requireWorkspaceRead?: true | undefined;
   readonly withoutConfigure?: 'refuse' | Pick<AdmittedConfigAuthority, 'omitKind'> | undefined;
   readonly mutating: boolean;
@@ -193,16 +198,23 @@ export function resolveConfigScopeAuthority(
       nonAdminListFilter,
     };
   }
+  // A submission records a proposal. Only a later human decision can select it.
+  const proposal = request.operation === 'catalog.skill-candidate-submit';
   const localDecision =
     'catalog' in request &&
     request.catalog.kind === 'supply.catalog' &&
-    (request.operation === 'catalog.shared-mcp-set-disabled' ||
+    (proposal ||
+      request.operation === 'catalog.shared-mcp-set-disabled' ||
       request.operation === 'catalog.skill-candidate-decide');
   return {
     effect: 'evaluate',
     requireServerAdmin: !ordinary && !localDecision,
     target: { kind: 'workspace', workspaceId: ownerId },
-    policyOperation: mutating || ordinary ? 'workspace.configure' : 'workspace.read',
+    policyOperation: proposal
+      ? 'workspace.write'
+      : mutating || ordinary
+        ? 'workspace.configure'
+        : 'workspace.read',
     requireWorkspaceRead: !mutating && ordinary ? true : undefined,
     withoutConfigure: sourceRestriction(request),
     mutating,
