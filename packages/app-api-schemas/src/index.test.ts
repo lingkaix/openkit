@@ -3022,6 +3022,15 @@ describe('app api schemas', () => {
   });
 
   it('keeps AgentSession continuity out of ordinary App API schemas', () => {
+    const dashboard = z.toJSONSchema(appApiSchemas.ThreadDashboardResponseSchema);
+    expect(dashboard).not.toHaveProperty('properties.activeSession');
+    expect(dashboard).toHaveProperty('properties.taskInputs');
+    expect(z.toJSONSchema(RuntimeConfigStatusSchema)).not.toHaveProperty(
+      'properties.staleSessions'
+    );
+    expect(
+      RuntimeConfigStatusSchema.parse({ ...runtimeConfigStatus(), staleSessions: [{}] })
+    ).toEqual(runtimeConfigStatus());
     expect(appApiSchemas.ThreadDashboardResponseSchema.shape).not.toHaveProperty('activeSession');
     expect(appApiSchemas.ThreadDashboardResponseSchema.shape).toHaveProperty('taskInputs');
     expect(RuntimeConfigStatusSchema.shape).not.toHaveProperty('staleSessions');
@@ -3029,10 +3038,20 @@ describe('app api schemas', () => {
   });
 
   it('keeps AgentSession identity out of ordinary agent health refresh schemas', () => {
+    const schema = appApiSchemas.AgentHealthRefreshResponseSchema;
+    expect(z.toJSONSchema(schema)).not.toHaveProperty('properties.sessions');
+    expect(schema.parse({ items: [], sessions: [{}] })).toEqual({ items: [] });
     expect(appApiSchemas.AgentHealthRefreshResponseSchema.shape).not.toHaveProperty('sessions');
   });
 
   it('keeps AgentSession identity out of ordinary Action Center schemas', () => {
+    for (const schema of [
+      appApiSchemas.HumanAttentionRowSchema,
+      appApiSchemas.WorkerControlRejectionHumanAttentionSourceSchema,
+      appApiSchemas.ExecutionAttemptHumanAttentionSourceSchema,
+    ]) {
+      expect(jsonContainsKey(z.toJSONSchema(schema), 'launchId')).toBe(false);
+    }
     expect(appApiSchemas.HumanAttentionRowSchema.shape).not.toHaveProperty('launchId');
     expect(appApiSchemas.WorkerControlRejectionHumanAttentionSourceSchema.shape).not.toHaveProperty(
       'launchId'
@@ -3089,6 +3108,7 @@ describe('app api schemas', () => {
       itemLog: {
         href: '/api/app/workspaces/ws_00000000-0000-7000-8000-000000000001/threads/th_00000000-0000-7000-8000-000000000001/items',
       },
+      activeSession: { launchId: turn.launchId },
       taskInputs: [],
     });
     const chat = SubmitConversationResponseSchema.parse({
@@ -3138,6 +3158,8 @@ describe('app api schemas', () => {
     ).toBe(false);
     expect(dashboard.viewerUserId).toBe('usr_00000000-0000-7000-8000-000000000001');
     expect(dashboard.participants[0]?.displayName).toBe('Simon');
+    expect(dashboard).not.toHaveProperty('activeSession');
+    expect(dashboard.taskInputs).toEqual([]);
     expect(jsonContainsKey(dashboard, 'launchId')).toBe(false);
     expect(jsonContainsKey(chat, 'launchId')).toBe(false);
     expect(jsonContainsKey(task, 'launchId')).toBe(false);
@@ -4744,6 +4766,20 @@ describe('app api schemas', () => {
     ];
 
     expect(ListHumanAttentionResponseSchema.parse({ items: rows }).items).toHaveLength(rows.length);
+    const launchId = allocateEntityId('launch');
+    for (const [type, schema] of [
+      ['worker_control_rejection', appApiSchemas.WorkerControlRejectionHumanAttentionSourceSchema],
+      ['execution_attempt', appApiSchemas.ExecutionAttemptHumanAttentionSourceSchema],
+    ] as const) {
+      const row = rows.find((candidate) => candidate.source.type === type);
+      if (!row) throw new Error(`Missing attention fixture ${type}`);
+      expect(appApiSchemas.HumanAttentionRowSchema.parse(row)).toEqual(row);
+      expect(schema.parse(row.source)).toEqual(row.source);
+      expect(appApiSchemas.HumanAttentionRowSchema.safeParse({ ...row, launchId }).success).toBe(
+        false
+      );
+      expect(schema.safeParse({ ...row.source, launchId }).success).toBe(false);
+    }
   });
 
   it('rejects human attention row and action kinds that no producer emits', () => {
