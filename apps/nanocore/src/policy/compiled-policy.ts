@@ -8,12 +8,6 @@ import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import { isServerUserProhibitionStatement } from './default-policy.js';
 
-/** A stored retired switch still closes its successor. No new statement may use it. */
-export const RETIRED_SWITCH_ALIASES: Readonly<Record<string, string>> = {
-  discord: 'channel',
-  notification: 'channel',
-};
-
 /** Pre-indexed active Server Policy human prohibition for O(1) per-operation lookup. */
 export interface CompiledServerUserProhibition {
   readonly statement: z.infer<typeof PolicyPermissionV1Schema>;
@@ -109,8 +103,6 @@ function compilePolicyDocumentIndex(document: PolicyDocumentV1): CompiledPolicyD
         resource.container.kind === 'route-group-switch'
       ) {
         closedExposureGroups.add(resource.container.id);
-        const successor = RETIRED_SWITCH_ALIASES[resource.container.id];
-        if (successor) closedExposureGroups.add(successor);
       }
     }
     if (statement.kind === 'permission' && isServerUserProhibitionStatement(statement)) {

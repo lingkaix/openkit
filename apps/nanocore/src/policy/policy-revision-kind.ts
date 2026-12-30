@@ -62,7 +62,6 @@ import {
 } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { isServerPolicyAuthorEligible } from './authority-evaluator.js';
-import { RETIRED_SWITCH_ALIASES } from './compiled-policy.js';
 import {
   delegatedRefreshAllowance,
   isPolicyRestriction,
@@ -98,6 +97,7 @@ import {
   toRuntimeActor,
 } from './policy-storage.js';
 import { verifyResourcePolicyGrantInTx } from './resource-policy-edit.js';
+import { checkPolicyDocument, validatePolicyDocument } from './statements.js';
 import {
   buildEvaluatedRulesOrUndefined,
   canPersonChangePolicy,
@@ -116,8 +116,7 @@ function forbiddenSwitchGroup(statement: PolicyDocumentV1['statements'][number])
       resource.kind === 'container' &&
       resource.container.owner.kind === 'server' &&
       resource.container.kind === 'route-group-switch' &&
-      (GROUPS_WITHOUT_SWITCH.has(resource.container.id) ||
-        Object.hasOwn(RETIRED_SWITCH_ALIASES, resource.container.id))
+      GROUPS_WITHOUT_SWITCH.has(resource.container.id)
     ) {
       return resource.container.id;
     }
@@ -280,28 +279,50 @@ function preservesRestriction(
   );
 }
 
-function parsePolicyTextForScope(scope: RevisionScope, text: string): PolicyDocumentV1 {
-  // Only submitted text crosses this validation boundary. A failed retained read is not bad input.
-  let cause: unknown;
-  try {
-    const raw = parseStrictConfigJsonc(text, MAX_POLICY_TEXT_BYTES, 'Policy JSONC');
-    if (scope.kind === 'server') return parsePolicyDocumentForScope(scope, raw);
+function parseSubmittedPolicyDocument(scope: RevisionScope, raw: unknown): PolicyDocumentV1 {
+  if (scope.kind === 'workspace') {
     const checked = checkWorkspacePolicyDocument(scope.workspaceId, raw);
     if (!(checked instanceof Error)) return checked;
-    cause = checked;
-  } catch (error) {
-    if (
-      !(error instanceof z.ZodError) &&
-      !(error instanceof OperationError && error.code === 'invalid_request')
-    )
-      throw error;
-    cause = error;
+    throw new StorageOperationRefusalError(
+      'invalid_request',
+      { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
+      { cause: checked }
+    );
   }
+  let parsed: PolicyDocumentV1;
+  try {
+    parsed = parsePolicyDocumentForScope(scope, raw);
+  } catch (error) {
+    if (!(error instanceof z.ZodError)) throw error;
+    throw new StorageOperationRefusalError(
+      'invalid_request',
+      { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
+      { cause: error }
+    );
+  }
+  const checked = checkPolicyDocument(parsed);
+  if (!(checked instanceof Error)) return checked;
   throw new StorageOperationRefusalError(
     'invalid_request',
     { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
-    { cause }
+    { cause: checked }
   );
+}
+
+function parsePolicyTextForScope(scope: RevisionScope, text: string): PolicyDocumentV1 {
+  // Only submitted text crosses this validation boundary. A failed retained read is not bad input.
+  let raw: Record<string, unknown>;
+  try {
+    raw = parseStrictConfigJsonc(text, MAX_POLICY_TEXT_BYTES, 'Policy JSONC');
+  } catch (error) {
+    if (!(error instanceof OperationError && error.code === 'invalid_request')) throw error;
+    throw new StorageOperationRefusalError(
+      'invalid_request',
+      { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
+      { cause: error }
+    );
+  }
+  return parseSubmittedPolicyDocument(scope, raw);
 }
 
 function resolveProposedDocument(
@@ -310,7 +331,7 @@ function resolveProposedDocument(
 ): PolicyDocumentV1 {
   return typeof proposed === 'string'
     ? parsePolicyTextForScope(scope, proposed)
-    : parsePolicyDocumentForScope(scope, proposed);
+    : parseSubmittedPolicyDocument(scope, proposed);
 }
 
 function collectPrincipals(document: PolicyDocumentV1): readonly string[] {
@@ -1574,10 +1595,12 @@ function createPolicyRevisionKindDefinition(
             });
           }
         }
-        const document =
+        const parsedDocument =
           input.origin === 'shipped-defaults'
             ? parsePolicyDocumentForScope(scope, input.document ?? EMPTY_POLICY_DOCUMENT)
             : parsePolicyDocumentForScope(scope, input.document);
+        const document =
+          scope.kind === 'server' ? validatePolicyDocument(parsedDocument) : parsedDocument;
         const contentDigest = policyDigest(document);
         const sourceIdentity = buildPolicyInitialSourceIdentity({
           scope,
