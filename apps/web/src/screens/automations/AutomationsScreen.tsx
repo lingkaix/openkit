@@ -246,10 +246,6 @@ function AutomationRow({
           <p className="text-xs text-fg-muted">
             {cadenceLabel(record)} · revision {record.revision}
           </p>
-          <p className="break-words text-xs text-fg-muted">
-            Responsible user: {record.responsibleUserId} · Runs for:{' '}
-            {record.runsForUserId ?? 'Paused'}
-          </p>
           <p className="text-xs text-fg-muted">
             Changing who a schedule runs for doesn’t change a run that already started.
           </p>
@@ -266,7 +262,6 @@ function AutomationRow({
       ) : (
         <>
           <p className="whitespace-pre-wrap break-words text-sm text-fg">{record.prompt}</p>
-          <p className="break-words text-xs text-fg-muted">Target Thread: {record.threadId}</p>
         </>
       )}
       {record.status === 'deleted' ? (

@@ -147,8 +147,6 @@ export function AgentsScreen() {
                   onRetry={() => void workers.refetch()}
                 />
               </fieldset>
-            ) : (workerItems?.length ?? 0) === 0 ? (
-              <p className="text-sm text-fg-muted">No current workers</p>
             ) : (
               <div className="flex flex-col gap-3">
                 {workerItems?.map((worker, index) => (

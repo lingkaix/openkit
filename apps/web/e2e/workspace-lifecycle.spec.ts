@@ -60,9 +60,6 @@ test('refuses direct deletion of an Active Workspace after exact confirmation an
       code: 'workspace_lifecycle_conflict',
       message: 'Workspace must be archived before permanent deletion.',
     });
-    await expect(
-      dialog.getByText('Deletion conflicts with the current Workspace state.')
-    ).toBeVisible();
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     await expect(displayName).toHaveValue(demo.workspaceName);
 

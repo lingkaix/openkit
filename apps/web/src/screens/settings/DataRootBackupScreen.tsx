@@ -89,9 +89,6 @@ export function DataRootBackupScreen() {
             />
           ) : null}
           <Card className="flex flex-col gap-4">
-            <Button isDisabled={backup.isPending} onPress={() => backup.mutate({ kind: 'create' })}>
-              Create backup
-            </Button>
             <TextField
               label="Backup ID"
               description="Use the ID returned by creation or enter a known backup ID."
@@ -99,13 +96,6 @@ export function DataRootBackupScreen() {
               onChange={setKnownBackupId}
               isDisabled={backup.isPending}
             />
-            <Button
-              variant="secondary"
-              isDisabled={!validId || backup.isPending}
-              onPress={() => backup.mutate({ kind: 'verify', backupId })}
-            >
-              Verify backup
-            </Button>
           </Card>
           {backup.isPending ? (
             <p role="status" className="text-sm text-fg-muted">
