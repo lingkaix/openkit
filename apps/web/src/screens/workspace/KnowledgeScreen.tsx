@@ -324,17 +324,13 @@ export function KnowledgeScreen() {
   });
 
   function resetForm(targetId: string) {
-    const restoreAdd = targetId === workspaceId && addDraft.adding;
     clearAddDraft(targetId);
     adding.clear(targetId);
-    if (restoreAdd) returnFocus.current = addKnowledgeRef.current;
   }
 
   function settleEdit(targetId: string) {
-    const pageId = targetId === workspaceId ? editing?.id : undefined;
     clearEditDraft(targetId);
     changing.clear(targetId);
-    if (pageId) returnFocus.current = editButtonRefs.current.get(pageId) ?? null;
   }
 
   /** Create one page, or replay the exact Workspace-bound command after unknown failure. */
@@ -392,6 +388,7 @@ export function KnowledgeScreen() {
     if (!workspaceId) return;
     // Detach the discarded form's callbacks. The server may still complete the edit.
     if (update.variables?.workspaceId === workspaceId) update.reset();
+    if (editing) returnFocus.current = editButtonRefs.current.get(editing.id) ?? null;
     settleEdit(workspaceId);
   }
 
@@ -617,6 +614,7 @@ export function KnowledgeScreen() {
                 onPress={() => {
                   if (!workspaceId) return;
                   if (create.variables?.workspaceId === workspaceId) create.reset();
+                  returnFocus.current = addKnowledgeRef.current;
                   resetForm(workspaceId);
                 }}
               >
