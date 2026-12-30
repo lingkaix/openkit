@@ -1,0 +1,22 @@
+[
+  {
+    "scope": ["apps/nanohost/src/durable_store/image_store.rs"],
+    "literal": "TcpListener",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/durable_store/image_store.rs"],
+    "literal": "UdpSocket",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/durable_store/image_store.rs"],
+    "literal": "std::net",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanohost/src/durable_store/image_store.rs"],
+    "literal": ".listen(",
+    "allowedModules": []
+  }
+]

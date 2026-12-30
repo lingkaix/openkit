@@ -2092,7 +2092,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsafe_placement_and_has_no_network_surface() {
+    fn rejects_unsafe_placement() {
         let root = fixture_root();
         let epoch = root.join("epoch");
         let credentials = root.join("credentials");
