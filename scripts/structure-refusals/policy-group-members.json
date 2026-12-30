@@ -1,0 +1,7 @@
+[
+  {
+    "scope": "packages/protocol/src/models/policy-v1.ts",
+    "symbol": "policyGroupMembers",
+    "allowedModules": []
+  }
+]
