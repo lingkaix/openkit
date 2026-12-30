@@ -1,3 +1,4 @@
+import { LightAppDefinitionJsonSchema } from '@openkit/config-schema/light-app-definition';
 import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import {
   CreateLightAppResponseSchema,
@@ -52,6 +53,7 @@ export const LightAppDefinitionVersionSchema = z
     parentDigest: digest.nullable(),
     producer: SkillCatalogProducerSchema,
     createdAt: z.string().min(1),
+    definitionJson: LightAppDefinitionJsonSchema,
   })
   .strict();
 /** Exact retained definition pin in the current Workspace. */

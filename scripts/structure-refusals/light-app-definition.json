@@ -1,0 +1,10 @@
+[
+  {
+    "scope": [
+      "packages/config-schema/src/resource-catalog.ts",
+      "packages/app-api-schemas/src/light-app-definitions.ts"
+    ],
+    "literal": "definitionJson: z",
+    "allowedModules": []
+  }
+]

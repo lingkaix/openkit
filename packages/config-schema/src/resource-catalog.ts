@@ -6,6 +6,7 @@ import {
   ConnectorCatalogViewSchema,
 } from './action-declaration.js';
 import { ResourceDigestSchema } from './config-identity.js';
+import { LightAppDefinitionJsonSchema } from './light-app-definition.js';
 import {
   digestMcpConfig,
   McpPersonActionsReaderSchema,
@@ -149,6 +150,7 @@ export const SkillPinRecordSchema = z
 export const LightAppDefinitionVersionRecordSchema = z
   .object({
     createdAt: z.string().min(1),
+    definitionJson: LightAppDefinitionJsonSchema,
     digest: ResourceDigestSchema,
     entryId: ResourceCatalogIdSchema,
     parentDigest: ResourceDigestSchema.nullable(),

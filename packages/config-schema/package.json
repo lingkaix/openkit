@@ -24,6 +24,10 @@
       "types": "./dist/config-identity.d.ts",
       "default": "./dist/config-identity.js"
     },
+    "./light-app-definition": {
+      "types": "./dist/light-app-definition.d.ts",
+      "default": "./dist/light-app-definition.js"
+    },
     "./mcp-credentials": {
       "types": "./dist/mcp-credentials.d.ts",
       "default": "./dist/mcp-credentials.js"
