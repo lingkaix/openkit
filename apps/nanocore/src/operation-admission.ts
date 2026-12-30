@@ -288,7 +288,7 @@ export function evaluateConfigScopeAuthority(
   ) {
     return { allowed: false, targetKind: 'workspace', adminRequired: false };
   }
-  const allowChannelRefusalRemoval =
+  const canConfigure =
     requirement.mutating && requirement.policyOperation === 'workspace.configure'
       ? true
       : Boolean(
@@ -297,6 +297,10 @@ export function evaluateConfigScopeAuthority(
             mutating: true,
           })
         );
+  const restriction = canConfigure ? undefined : requirement.withoutConfigure;
+  if (restriction === 'refuse') {
+    return { allowed: false, targetKind: 'workspace', adminRequired: false };
+  }
   const nonAdminListFilter =
     requirement.nonAdminListFilter && !canLiftListFilter()
       ? requirement.nonAdminListFilter
@@ -306,7 +310,8 @@ export function evaluateConfigScopeAuthority(
     targetKind: 'workspace',
     workspaceId,
     authority: {
-      allowChannelRefusalRemoval,
+      allowChannelRefusalRemoval: canConfigure,
+      ...restriction,
       ...(nonAdminListFilter ? { nonAdminListFilter } : {}),
     },
   };

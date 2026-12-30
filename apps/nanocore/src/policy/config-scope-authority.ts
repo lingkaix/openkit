@@ -1,3 +1,4 @@
+import { ConfigBundleExportRequestSchema } from '@openkit/app-api-schemas';
 import {
   type ConfigEntityKey,
   ConfigEntityKeySchema,
@@ -39,6 +40,7 @@ export type ConfigScopeAuthorityRequest =
       readonly operation: 'config.bundle-export';
       readonly scopeKind: ConfigScopeKind;
       readonly ownerId: string;
+      readonly keys?: readonly Pick<ConfigEntityKey, 'kind' | 'instanceId'>[] | undefined;
     }
   | {
       readonly operation: 'config.bundle-apply';
@@ -75,6 +77,7 @@ export type ResolvedConfigScopeAuthority = {
    * `workspace.read` restriction always blocks Workspace configuration reads.
    */
   readonly requireWorkspaceRead?: true | undefined;
+  readonly withoutConfigure?: 'refuse' | Pick<AdmittedConfigAuthority, 'omitKind'> | undefined;
   readonly mutating: boolean;
   readonly nonAdminListFilter?: ConfigNonAdminListFilter | undefined;
 };
@@ -82,6 +85,7 @@ export type ResolvedConfigScopeAuthority = {
 /** Admission-owned configuration authority result passed to handlers without a second rule. */
 export interface AdmittedConfigAuthority {
   readonly allowChannelRefusalRemoval: boolean;
+  readonly omitKind?: 'workspace.data-sources' | undefined;
   readonly nonAdminListFilter?: ConfigNonAdminListFilter | undefined;
 }
 
@@ -124,10 +128,13 @@ export function parseConfigScopeRequest(
       return null;
     }
     if (operationId === 'config.bundle-export') {
+      const keys = ConfigBundleExportRequestSchema.shape.keys.safeParse(input.keys);
+      if (!keys.success) return null;
       return {
         operation: 'config.bundle-export',
         scopeKind: scopeKind.data,
         ownerId: input.ownerId,
+        keys: keys.data,
       };
     }
     if (operationId === 'config.bundle-apply') {
@@ -206,6 +213,10 @@ export function resolveConfigScopeAuthority(
       requireServerAdmin: true,
       target: { kind: 'workspace', workspaceId: request.ownerId },
       policyOperation: 'workspace.read',
+      withoutConfigure:
+        !request.keys || request.keys.some((key) => key.kind === 'workspace.data-sources')
+          ? 'refuse'
+          : undefined,
       mutating: false,
     };
   }
@@ -288,6 +299,7 @@ export function resolveConfigScopeAuthority(
         requireWorkspaceRead: true,
         mutating: false,
         nonAdminListFilter: { kind: 'workspace.settings', instanceId: 'default' },
+        withoutConfigure: { omitKind: 'workspace.data-sources' },
       };
     }
     return {
@@ -295,6 +307,7 @@ export function resolveConfigScopeAuthority(
       requireServerAdmin: true,
       target: { kind: 'workspace', workspaceId: request.ownerId },
       policyOperation: 'workspace.read',
+      withoutConfigure: { omitKind: 'workspace.data-sources' },
       mutating: false,
     };
   }
@@ -350,6 +363,11 @@ export function resolveConfigScopeAuthority(
     requireServerAdmin: true,
     target: { kind: 'workspace', workspaceId: key.ownerId },
     policyOperation: mutating ? 'workspace.configure' : 'workspace.read',
+    // Historical reasons can identify a prior attachment even when the current catalog is empty.
+    withoutConfigure:
+      !mutating && request.operation !== 'config.validate' && key.kind === 'workspace.data-sources'
+        ? 'refuse'
+        : undefined,
     mutating,
   };
 }
