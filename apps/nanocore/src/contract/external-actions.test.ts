@@ -72,6 +72,7 @@ import {
 } from '../test-support/outside-agent.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { openOperator, placeVaultKey, registerTool } from '../test-support/stored-credentials.js';
+import { invalidateSession } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 
 /*
@@ -2453,6 +2454,231 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     expect(dashboard.pendingRequests).toContainEqual(
       expect.objectContaining({ requestId: details.approvalRequestId })
     );
+  }, 120_000);
+
+  async function openPersonSession(
+    stub: Awaited<ReturnType<typeof createMcpHttpStub>>,
+    received: string[]
+  ) {
+    const local = localMcp(stub);
+    const dataRoot = await copyRoot(team.dataRoot);
+    const core = await startCore({ dataRoot, mode: 'server', env: local.env });
+    const operator = await openOperator(core, team.administrator);
+    const server = await setupWorkspaceMcpServer(core, operator, {
+      mcpId: 'notes',
+      endpoint: local.endpoint(stub),
+      allowedTools: ['read_note', 'write_note'],
+      personTools: [
+        { name: 'read_note', effect: 'read' },
+        { name: 'write_note', effect: 'write' },
+      ],
+    });
+    const memberAgent = await agentOf(core, team.member);
+    const readSummary = await findAction(memberAgent, team.workspaceId, 'read_note');
+    const writeSummary = await findAction(memberAgent, team.workspaceId, 'write_note');
+    expect(readSummary).toBeDefined();
+    expect(writeSummary).toBeDefined();
+    const readInput = {
+      workspaceId: team.workspaceId,
+      key: readSummary!.key,
+      version: readSummary!.version,
+      bindingRevision: readSummary!.bindingRevision,
+    };
+    const before = await memberAgent.read('action.read', {
+      ...readInput,
+      arguments: { message: 'before' },
+    });
+    expect(before.refused, before.texts[0]).toBe(false);
+    expect(received).toEqual(['before']);
+    const uses = ok(
+      await core.call(
+        'vault.use-list',
+        { workspaceId: team.workspaceId },
+        team.administrator.session
+      )
+    ).vaultUseRecords as Array<{
+      grantId: string | null;
+      capabilityCallId: string | null;
+      materialVersion: number | null;
+      useId: string;
+      deliveredAt?: string | null;
+      outcome: string;
+    }>;
+    const delivered = uses.find(
+      (record) =>
+        record.grantId === server.personGrantId &&
+        record.outcome === 'succeeded' &&
+        record.deliveredAt != null &&
+        record.capabilityCallId != null
+    );
+    expect(delivered).toBeDefined();
+    const endSession = () =>
+      invalidateSession(dataRoot, {
+        owner: { ownerScope: 'workspace', workspaceId: team.workspaceId },
+        referenceId: server.personReferenceId,
+        materialVersion: delivered!.materialVersion!,
+        grantId: server.personGrantId,
+        capabilityCallId: delivered!.capabilityCallId!,
+        useId: delivered!.useId,
+      });
+
+    return {
+      core,
+      dataRoot,
+      env: local.env,
+      memberAgent,
+      server,
+      readInput,
+      writeSummary: writeSummary!,
+      endSession,
+    };
+  }
+
+  it('shows an authorized login lapse on description, hides it from an outsider, and refuses the later call without approval', async () => {
+    const received: string[] = [];
+    const stub = await createMcpHttpStub({
+      toolNames: ['read_note', 'write_note'],
+      onCall: (message) => received.push(message),
+    });
+    try {
+      const {
+        core: initial,
+        dataRoot,
+        env,
+        server,
+        readInput,
+        writeSummary,
+        endSession,
+      } = await openPersonSession(stub, received);
+      await initial.stop();
+      expect(await endSession()).toBe('ended');
+      await shutdownCoreStorageClient(dataRoot);
+      const core = await startCore({ dataRoot, mode: 'server', env });
+      const liveMember = await agentOf(core, team.member);
+      const described = await liveMember.read('action.describe', {
+        workspaceId: team.workspaceId,
+        key: writeSummary!.key,
+        version: writeSummary!.version,
+        bindingRevision: writeSummary!.bindingRevision,
+      });
+      expect(described.refused, described.texts[0]).toBe(false);
+      expect(described.answer).toMatchObject({
+        loginRequired: { renewer: null },
+        requiresApproval: true,
+      });
+      const outsiderAgent = await agentOf(core, team.outsider, { scope: 'user' });
+      const hidden = await outsiderAgent.read('action.describe', {
+        workspaceId: team.workspaceId,
+        key: writeSummary!.key,
+        version: writeSummary!.version,
+        bindingRevision: writeSummary!.bindingRevision,
+      });
+      expect(hidden.refused).toBe(true);
+      expect(JSON.stringify(hidden.answer)).not.toContain('loginRequired');
+      const after = await liveMember.read('action.read', {
+        ...readInput,
+        arguments: { message: 'after' },
+      });
+      expect(after.refused).toBe(true);
+      expect(JSON.stringify(after.answer)).toContain('login-required');
+      expect(received).toEqual(['before']);
+      ok(
+        await core.call(
+          'vault.secret-revoke',
+          { workspaceId: team.workspaceId, referenceId: server.personReferenceId },
+          team.administrator.session
+        )
+      );
+      const withdrawn = await liveMember.read('action.describe', {
+        workspaceId: team.workspaceId,
+        key: writeSummary!.key,
+        version: writeSummary!.version,
+        bindingRevision: writeSummary!.bindingRevision,
+      });
+      expect(withdrawn.refused).toBe(true);
+      expect(JSON.stringify(withdrawn.answer)).not.toContain('loginRequired');
+    } finally {
+      await stub.close();
+    }
+  });
+
+  it('keeps a completed write receipt and withholds the result when login ends during delivery', async () => {
+    const { workspaceId, member } = team;
+    const received: string[] = [];
+    const release = Promise.withResolvers<void>();
+    const stub = await createMcpHttpStub({
+      toolNames: ['read_note', 'write_note'],
+      onCall: (message) => received.push(message),
+      delayedResult: release.promise,
+    });
+    try {
+      const { core, dataRoot, memberAgent, writeSummary, endSession } = await openPersonSession(
+        stub,
+        received
+      );
+      const requestId = randomUUID();
+      const input: Issue = {
+        workspaceId,
+        key: writeSummary.key,
+        version: writeSummary.version,
+        bindingRevision: writeSummary.bindingRevision,
+        arguments: { message: 'delayed' },
+        requestId,
+      };
+      const send = () => memberAgent.call('action.call', input, requestId);
+      const asked = await expectRefused(send(), 'approval_required');
+      const { details } = asked.answer as {
+        details: { approvalRequestId: string; threadId: string; turnId: string };
+      };
+      const decision = core.call(
+        'approval.respond',
+        { workspaceId, ...details, decision: 'granted' },
+        member.session
+      );
+      try {
+        await expect.poll(() => received.includes('delayed'), { timeout: 10_000 }).toBe(true);
+        expect(await endSession()).toBe('ended');
+      } finally {
+        release.resolve();
+        ok(await decision);
+      }
+      const refused = await expectRefused(send(), 'outcome_unknown');
+      expect(refused.answer).toMatchObject({
+        details: { status: 'login-required', outcome: 'unknown', renewer: null },
+      });
+      expect(JSON.stringify(refused.answer).includes('delayed')).toBe(false);
+      expect(received).toEqual(['before', 'delayed']);
+      await core.stop();
+      try {
+        const gate = await getGate(
+          dataRoot,
+          await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+          details.approvalRequestId,
+          {
+            actorId: member.userId,
+            actorAuthority: {
+              isDeploymentAdministrator: false,
+              policyPermits: true,
+              policyVersionId: 'current',
+            },
+          }
+        );
+        expect(gate).toMatchObject({ claim: 'finished', disposition: 'approved-executed' });
+        const receipt = await findActionReceiptOffMain(
+          { scope: 'workspace', dataRoot, workspaceId },
+          requestId
+        );
+        expect(receipt).toMatchObject({
+          status: 'succeeded',
+          receipt: { result: { content: [{ type: 'text', text: 'delayed' }] } },
+        });
+      } finally {
+        await shutdownCoreStorageClient(dataRoot);
+      }
+    } finally {
+      release.resolve();
+      await stub.close();
+    }
   }, 120_000);
 });
 

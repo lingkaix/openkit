@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule, type GatewayModule } from '../composition/gateway.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { openBoundMcpCredentials } from '../runtime/team-tool-credentials.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
@@ -14,6 +16,7 @@ import {
 } from '../test-support/workspace-fixture.js';
 import { createServerMcpVaultOperationImplementations } from './server-mcp-vault-operations.js';
 import * as vaultStorage from './vault-storage.js';
+import { getGrantedReferenceOffMain, getVaultGrantOffMain } from './vault-storage.js';
 import { createVaultUnlockState, type VaultUnlockState } from './vault-unlock-state.js';
 
 vi.mock('./vault-storage.js', { spy: true });
@@ -125,25 +128,72 @@ async function prepareChange(
   return { grantId, ask, askWithLostAnswer, lost };
 }
 
+async function openGrantCredentials(grantId: string) {
+  return openBoundMcpCredentials(fixture.dataRoot, {
+    actor: context.actorRef,
+    requireCurrent: async (_slot, currentGrantId) => {
+      const grant = await getVaultGrantOffMain(
+        fixture.dataRoot,
+        { ownerScope: 'server' },
+        currentGrantId
+      );
+      const reference =
+        grant && (await getGrantedReferenceOffMain(fixture.dataRoot, grant, fixture.memberIds[0]));
+      if (!grant || !reference) throw new Error('Server MCP grant is unavailable.');
+      return { grant, reference, backend: vault.backend() };
+    },
+    callId: allocateEntityId('cap'),
+    workspaceId: fixture.workspaceId,
+    isShared: true,
+    agentId: null,
+    launchId: null,
+    logEvent: 'test.server-mcp',
+    refusalCode: 'forbidden',
+    refusalStatus: 403,
+    refusalMessage: 'MCP credential is unavailable.',
+    bindings: [
+      {
+        slot: 'token',
+        vaultGrantId: grantId,
+        sink: { kind: 'header', name: 'Authorization' },
+        presentation: 'bearer',
+      },
+    ],
+    endpoint: server.url,
+    operation: 'mcp.call-tool',
+  });
+}
+
+async function credentialedServer(grantId: string) {
+  const opened = await openGrantCredentials(grantId);
+  if (!opened.material) throw new Error('Missing MCP credential.');
+  return {
+    workspaceId: fixture.workspaceId,
+    server: {
+      id: 'shared',
+      scope: 'server' as const,
+      transport: { kind: 'http' as const, endpoint: server.url, headers: {} },
+      timeoutMs: 5_000,
+      packageRootDigest: 'package',
+      catalogDigest: 'catalog',
+    },
+    credentials: opened.material,
+    credentialGrantIds: opened.grantIds,
+    credentialVersions: opened.credentialVersions,
+    recheckCredentials: opened.recheckCredentials,
+    toolName: 'echo',
+  };
+}
+
 it.each<Change>(['secret-rotate', 'secret-revoke', 'grant-revoke', 'grant-narrow'])(
   '%s: an open session makes no further call when nobody knows whether the change is stored',
   (operation) =>
     asAdministrator(async () => {
       const { grantId, ask, askWithLostAnswer } = await prepareChange(operation);
+      const input = await credentialedServer(grantId);
       const call = (message: string, recheckAdmission?: () => Promise<void>) =>
         gateway.workerMcpGateway.callTool({
-          workspaceId: fixture.workspaceId,
-          server: {
-            id: 'shared',
-            scope: 'server',
-            transport: { kind: 'http', endpoint: server.url, headers: {} },
-            timeoutMs: 5_000,
-            packageRootDigest: 'package',
-            catalogDigest: 'catalog',
-          },
-          credentials: { bearer: 'FAKE-token' },
-          credentialGrantIds: [grantId],
-          toolName: 'echo',
+          ...input,
           arguments: { message },
           ...(recheckAdmission ? { recheckAdmission } : {}),
         });
@@ -194,4 +244,89 @@ it('keeps both causes for the operator when the sessions cannot be closed either
     );
     expect(failure).toMatchObject({ code: 'recovery_required', status: 409 });
     expect(((failure as Error).cause as AggregateError).errors).toEqual([lost, unclosed]);
+  }));
+
+it('refuses a credentialed MCP send that has no Vault check', () =>
+  asAdministrator(async () => {
+    const { grantId } = await prepareChange('grant-revoke');
+    const input = await credentialedServer(grantId);
+    await expect(
+      gateway.workerMcpGateway.callTool({
+        ...input,
+        recheckCredentials: undefined,
+        arguments: { message: 'unchecked' },
+      })
+    ).rejects.toMatchObject({ upstreamEffect: 'not-contacted', credentialsMaterialized: false });
+    expect(server.observed).toHaveLength(0);
+    expect(received).toEqual([]);
+  }));
+
+it('attributes authenticated initialization to the opener alone when both Tool calls are refused', () =>
+  asAdministrator(async () => {
+    const { grantId } = await prepareChange('grant-revoke');
+    const first = await credentialedServer(grantId);
+    const waiting = await credentialedServer(grantId);
+    const refuseAfterOpening = async () => {
+      if (server.observed.some((entry) => entry.endsWith('|POST|initialize'))) {
+        throw new Error('Tool admission withdrawn.');
+      }
+    };
+    const calls = [first, waiting].map((input) =>
+      gateway.workerMcpGateway.callTool({
+        ...input,
+        arguments: { message: 'refused' },
+        recheckAdmission: refuseAfterOpening,
+      })
+    );
+    const results = await Promise.allSettled(calls);
+    expect(
+      server.observed.filter(
+        (entry) => entry.endsWith('|POST|initialize') && entry.startsWith('Bearer ')
+      )
+    ).toHaveLength(1);
+    expect(results).toMatchObject(
+      [true, false].map((credentialsMaterialized) => ({
+        status: 'rejected',
+        reason: { upstreamEffect: 'not-contacted', credentialsMaterialized },
+      }))
+    );
+    expect(received).toEqual([]);
+  }));
+
+it('refuses a cached Tool send and its credentialed DELETE after withdrawal at admission', () =>
+  asAdministrator(async () => {
+    const { grantId } = await prepareChange('grant-revoke');
+    const input = await credentialedServer(grantId);
+    await gateway.workerMcpGateway.callTool({
+      ...input,
+      arguments: { message: 'before-delete' },
+    });
+    expect(received).toEqual(['before-delete']);
+    const beforeClose = server.observed.length;
+    await expect(
+      gateway.workerMcpGateway.callTool({
+        ...input,
+        arguments: { message: 'after-withdrawal' },
+        recheckAdmission: async () => {
+          // Commit the withdrawal after admission, before the cached transport sends.
+          const grant = await vaultStorage.revokeVaultGrantOffMain(fixture.dataRoot, {
+            grantId,
+            actor: context.actorRef,
+            owner: { ownerScope: 'server' },
+          });
+          expect(grant.status).toBe('revoked');
+        },
+      })
+    ).rejects.toMatchObject({
+      upstreamEffect: 'not-contacted',
+      credentialsMaterialized: false,
+      credentialRefused: true,
+    });
+    await gateway.workerMcpGateway.close();
+    expect(received).toEqual(['before-delete']);
+    expect(
+      server.observed
+        .slice(beforeClose)
+        .filter((entry) => entry.includes('|DELETE|') && entry.startsWith('Bearer '))
+    ).toEqual([]);
   }));
