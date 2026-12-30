@@ -121,18 +121,18 @@ export function seedFixtureSession(
         now
       );
       if (!created.ok) throw new Error('Fixture session refused.');
-      if (role === 'administrator') {
-        insertOpenKitAccessTokenRecordInTx(tx, {
-          tokenId: allocateEntityId('tok'),
-          ownerUserId: userId,
-          tokenHash: randomBytes(32).toString('hex'),
-          scope: 'server-admin',
-          workspaceIds: [],
-          issuerRef: null,
-          issuedAt: now.toISOString(),
-          expiresAt: expiresAt.toISOString(),
-        });
-      }
+      const current = resolveSessionDeploymentAdminTokenIdInTx(tx, userId, now);
+      if (role === 'member' || current) return current;
+      insertOpenKitAccessTokenRecordInTx(tx, {
+        tokenId: allocateEntityId('tok'),
+        ownerUserId: userId,
+        tokenHash: randomBytes(32).toString('hex'),
+        scope: 'server-admin',
+        workspaceIds: [],
+        issuerRef: null,
+        issuedAt: now.toISOString(),
+        expiresAt: expiresAt.toISOString(),
+      });
       return resolveSessionDeploymentAdminTokenIdInTx(tx, userId, now);
     });
   } finally {

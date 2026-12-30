@@ -2693,7 +2693,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     seedUser(adminId, 'rev-b3b9-a1@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
     const actor = seedRestoreActor(dataRoot, admin);
-    const adminCtx = makeAdmittedContext(adminId, true);
+    const adminCtx = seedFixtureSession(dataRoot, adminId, 'administrator');
 
     const ws = await createWorkspaceOffMain(dataRoot, {
       caller: admin,
