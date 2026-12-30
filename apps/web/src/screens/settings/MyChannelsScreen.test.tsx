@@ -152,16 +152,6 @@ const listOf = (part: Partial<ChannelList> = {}): ChannelList => ({
   ...part,
 });
 
-function held<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((onResolve, onReject) => {
-    resolve = onResolve;
-    reject = onReject;
-  });
-  return { promise, resolve, reject };
-}
-
 /** Does something and lets everything arrive on the page that follows from it at once. */
 const settle = (does: () => void) =>
   act(async () => {

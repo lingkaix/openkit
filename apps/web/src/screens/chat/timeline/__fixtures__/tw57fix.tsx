@@ -14,16 +14,6 @@ export const ITEM = 'it_00000000-0000-7000-8000-000000000004';
 export const USER = 'usr_00000000-0000-7000-8000-000000000005';
 export const AT = '2026-11-08T12:00:00.000Z';
 
-export function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: unknown) => void;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return { promise, resolve, reject };
-}
-
 export function message(text: string) {
   return ItemSchema.parse({
     id: ITEM,

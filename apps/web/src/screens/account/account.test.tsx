@@ -249,17 +249,6 @@ function poisonAuthFailure() {
   });
 }
 
-/** A promise whose settlement remains under the test's control. */
-function deferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
-
 /** Serializes retained state, including enumerable Error fields that JSON normally drops. */
 function inspectRetained(value: unknown, seen = new WeakSet<object>()): string {
   if (typeof value !== 'object' || value === null) return String(value);

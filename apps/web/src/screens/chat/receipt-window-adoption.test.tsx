@@ -47,16 +47,6 @@ function message(index: number, status: 'completed' | 'in_progress' = 'completed
 function messages(count: number) {
   return Array.from({ length: count }, (_, index) => message(index + 1));
 }
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: Error) => void;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return { promise, resolve, reject };
-}
-
 const queryClients: QueryClient[] = [];
 afterEach(() => {
   cleanup();

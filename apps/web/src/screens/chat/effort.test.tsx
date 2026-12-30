@@ -59,15 +59,6 @@ const CONVERSATION_TARGET = {
 type CoreOverrides = Partial<Record<string, unknown>>;
 type AppOverrides = Partial<Record<string, unknown>>;
 
-/** Holds command settlement so tests observe the complete pending request. */
-function createDeferred<T>() {
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((_resolvePromise, rejectPromise) => {
-    reject = rejectPromise;
-  });
-  return { promise, reject };
-}
-
 /** Build a fake CoreClient; per-test overrides replace individual methods. */
 function makeClient(core: CoreOverrides = {}, app: AppOverrides = {}): CoreClient {
   const client = {

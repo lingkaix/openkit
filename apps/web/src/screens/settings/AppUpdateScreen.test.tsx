@@ -623,15 +623,6 @@ describe('App update administration', () => {
   });
 });
 
-/** Hold a transport response independently of query cancellation. */
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
-
 it('retains marked diagnostics and update receipts with their original fetch times after refresh failure', async () => {
   const user = userEvent.setup();
   const client = makeClient();

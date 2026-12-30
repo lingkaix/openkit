@@ -271,13 +271,6 @@ it('rejects secret-shaped request fields before operation or mutation-cache admi
 });
 
 it('rechecks private request reads after account transition and cached remount without reviving departed work', async () => {
-  const held = <T,>() => {
-    let resolve!: (value: T) => void;
-    const promise = new Promise<T>((done) => {
-      resolve = done;
-    });
-    return { promise, resolve };
-  };
   const currentThreadId = allocateEntityId('th');
   const previous = {
     ...request,

@@ -459,17 +459,6 @@ const MISSING_PATCH_REVIEW = WorkspaceSyncReviewItemSchema.parse({
 type OperationOverrides = Partial<CoreClient['operations']>;
 type CoreOverrides = Partial<CoreClient['core'] & CoreClient['operations']>;
 
-/** Creates a caller-controlled promise for proving pre-settlement UI state. */
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
-
 /** Build a fake CoreClient; per-test overrides replace individual methods. */
 function makeClient(
   operations: OperationOverrides = {},

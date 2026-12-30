@@ -164,17 +164,6 @@ const REBIND_MUTATION = VaultAdminRebindWorkspaceReferenceResponseSchema.parse({
 
 type MethodOverrides = Partial<Record<string, unknown>>;
 
-/** Creates a caller-controlled promise for proving pre-settlement UI state. */
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
-
 /** Typed failure whose private message must never reach the DOM. */
 function privateFailure(status: number, code: string) {
   return new ApiCallError(status, 'portability-private failure', { code });

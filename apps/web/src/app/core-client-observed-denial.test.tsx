@@ -13,16 +13,6 @@ const WORKSPACE_B = 'ws_00000000-0000-7000-8000-00000000000b';
 
 type Scope = { kind: 'server' } | { kind: 'user' } | { kind: 'workspace'; workspaceId?: string };
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((done, fail) => {
-    resolve = done;
-    reject = fail;
-  });
-  return { promise, resolve, reject };
-}
-
 function ObservedProbe({
   queryKey,
   queryFn,

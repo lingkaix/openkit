@@ -103,16 +103,6 @@ const DEFAULT_PROVIDER_DOC = {
   credentialSource: { kind: 'vault-key', secretRef: 'vault://vault_1' },
 };
 
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((done, fail) => {
-    resolve = done;
-    reject = fail;
-  });
-  return { promise, resolve, reject };
-}
-
 function makeClient(
   listConfigs: CoreClient['operations']['config.list'] = vi.fn().mockResolvedValue(DEFAULT_LIST)
 ): CoreClient {

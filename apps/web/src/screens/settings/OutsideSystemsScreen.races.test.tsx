@@ -12,16 +12,6 @@ import {
   WORKSPACE_A,
 } from './outside-systems-test-support';
 
-function pendingReply() {
-  let resolve!: (value: unknown) => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<unknown>((accept, refuse) => {
-    resolve = accept;
-    reject = refuse;
-  });
-  return { promise, resolve, reject };
-}
-
 const button = (name: string) => screen.getByRole('button', { name });
 const publicPreview = () =>
   samplePreview({ authentication: { kind: 'none' }, versionHeadersToConfirm: [] });

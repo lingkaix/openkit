@@ -17,15 +17,6 @@ import { MyAdminAccessScreen } from './MyAdminAccessScreen';
 const OPERATIONS = ['signIn', 'signUp', 'signOut'] as const;
 const ADMIN_KEY = ['settings', 'my-admin-tokens'] as const;
 
-/** Keeps a transport result under the test's control, including after query removal. */
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((resolvePromise) => {
-    resolve = resolvePromise;
-  });
-  return { promise, resolve };
-}
-
 /** Exercises the real account hooks with a shared query owner and stubbed auth transports. */
 function accountHarness(
   onAdmission: () => void = () => {},

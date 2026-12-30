@@ -406,17 +406,6 @@ type AppOverrides = Partial<CoreClient['app'] & CoreClient['operations']>;
 type CoreOverrides = Partial<CoreClient['core'] & CoreClient['operations']>;
 type User = ReturnType<typeof userEvent.setup>;
 
-/** Creates a caller-controlled promise for proving pre-settlement UI state. */
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
-
 /** Returns scheduler admissions owned by one selected Workspace. */
 function schedulerItemsFor(workspaceId: string) {
   return workspaceId === WORKSPACE_B.id

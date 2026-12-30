@@ -94,17 +94,6 @@ const NULL_THREAD_MATERIAL = {
 
 type MethodOverrides = Partial<Record<string, unknown>>;
 
-/** Creates a caller-controlled promise for proving pre-settlement UI state. */
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
-
 /** Build a fake Core Client whose Material operations remain individually observable. */
 function makeClient(
   overrides: { operations?: MethodOverrides; core?: MethodOverrides } = {}
