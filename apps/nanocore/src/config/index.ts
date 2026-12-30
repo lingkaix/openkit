@@ -14,7 +14,6 @@ export {
   createKindRevisionStorageOperations,
   defineConfigurationRevisionKind,
   type OfflineApplyConfirmation,
-  parseStrictRevisionJsonc,
   type RegisteredConfigurationRevisionKind,
   type RevisionCompareResult,
   type RevisionExportResult,
