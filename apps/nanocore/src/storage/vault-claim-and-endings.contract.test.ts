@@ -22,6 +22,7 @@ import {
   reconcileEmergencyHolders,
 } from '../vault/credential-holders.js';
 import { validateGrantFieldAndDestination } from '../vault/destination.js';
+import { materialRefusal } from '../vault/grant-use.js';
 import {
   encodeHolderEndProof,
   isHolderEndProofKnown,
@@ -67,11 +68,13 @@ import {
   revokeVaultReferenceOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { writeVaultValue } from '../vault/vault-value-rows.js';
 import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
 import { restoreWorkspaceWithChoice } from '../workspace/workspace-restore-evidence.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
+import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import { getCoreStorageClient } from './core-write-entry.js';
+import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
@@ -2481,6 +2484,66 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
     };
     return { fixture, wsOwner, actor, created, grantId, claim, deliver, rotate };
   }
+
+  // A-VLT-14. These are retained login facts, independent of any renewal exchange.
+  it.each([
+    { limit: 'first required field', token: 2, required: true, session: 3, hard: 4, end: 2 },
+    {
+      limit: 'required field after an optional end',
+      token: 1,
+      required: false,
+      session: 3,
+      hard: 4,
+      end: 3,
+    },
+    {
+      limit: 'hard limit with an undated required field',
+      token: null,
+      required: true,
+      session: 3,
+      hard: 2,
+      end: 2,
+    },
+  ])('bounds a claim by the $limit', async ({ token, required, session, hard, end }) => {
+    const { fixture, wsOwner, created, claim } = await workspaceSession();
+    const { dataRoot, workspaceId } = fixture;
+    const { createdAt, referenceId } = created;
+    const hour = (n: number) => new Date(Date.parse(createdAt) + n * 3_600_000).toISOString();
+    const stored = await readVaultItem(dataRoot, wsOwner, referenceId);
+    if (!stored?.sealed) throw new Error('Missing Workspace material');
+    const validity = {
+      verifiedAccount: 'account',
+      expiresAt: hour(hard),
+      invalidatedAt: null,
+      login: {
+        loginVersion: 1,
+        loginStartedAt: createdAt,
+        fields: [
+          { id: 'session', required: true, expiresAt: hour(session) },
+          { id: 'token', required, expiresAt: token === null ? null : hour(token) },
+        ],
+      },
+    };
+    const deadline = Date.parse(hour(end));
+    const selection = { ...stored, session: validity };
+    expect(materialRefusal(selection, deadline - 1)).toBeNull();
+    expect(materialRefusal(selection, deadline)).toBe('login-required');
+
+    const { dbPath } = await workspaceTarget(dataRoot, workspaceId);
+    await shutdownCoreStorageClient(dataRoot);
+    const db = new Database(dbPath, { fileMustExist: true });
+    try {
+      controlStoreFor(db).write((tx) =>
+        writeVaultValue(tx, referenceId, 1, stored.sealed!, createdAt, validity)
+      );
+    } finally {
+      db.close();
+    }
+    const claimed = await claim();
+    claimed.value.fill(0);
+    expect(claimed.valueExpiresAt).toBe(hour(end));
+    expect(claimed.use.valueExpiresAt).toBe(hour(end));
+  });
 
   it('refuses unverified replacement on initial and repeated requests without changing ordinary delivery', async () => {
     const { fixture, wsOwner, actor, created, deliver, rotate } = await workspaceSession();
