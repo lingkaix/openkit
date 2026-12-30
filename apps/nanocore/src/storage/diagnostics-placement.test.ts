@@ -22,14 +22,16 @@ import type { HostsCoreModule } from '../composition/hosts.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createSubscriptionAccountOffMain } from '../llm/provider-subscription-sql.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { openRuntimeConfig, readSubscriptionBase } from '../test-support/runtime-config.js';
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
-import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 
@@ -183,6 +185,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
         `INSERT INTO users (id, display_name, email, status) VALUES (?, 'Admin', ?, 'active')`
       )
       .run(adminId, `${adminId}@example.test`);
+    initializeFixturePolicy(fixture);
 
     const vaultRefId = allocateEntityId('vault');
     const runtimeConfig = await configuredRuntime(fixture.dataRoot, {
@@ -406,12 +409,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
       )
       .run(adminId, `${adminId}@example.test`);
 
-    controlStoreFor(fixture.core).write((tx) =>
-      ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
-    );
-    controlStoreFor(fixture.workspace).write((tx) =>
-      ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: fixture.workspaceId })
-    );
+    initializeFixturePolicy(fixture);
 
     const runtimeConfig = await openRuntimeConfig({
       dataRoot: fixture.dataRoot,
