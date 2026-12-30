@@ -541,14 +541,16 @@ it('admits a stopped predecessor with original version boundaries and refuses th
           .prepare('SELECT name FROM pragma_table_info(?) ORDER BY cid')
           .pluck()
           .all(table) as string[];
-        const rows = core
-          .prepare(`SELECT ${names.join(',')} FROM ${table}`)
-          .raw()
-          .all() as unknown[][];
-        const insert = old.prepare(
-          `INSERT INTO ${table} VALUES(${names.map(() => '?').join(',')})`
-        );
-        for (const row of rows) insert.run(...row);
+        for (const row of core.prepare(`SELECT ${names.join(',')} FROM ${table}`).all() as Record<
+          string,
+          unknown
+        >[]) {
+          old
+            .prepare(
+              `INSERT INTO ${table}(${names.join(',')}) VALUES(${names.map(() => '?').join(',')})`
+            )
+            .run(...Object.values(row));
+        }
       }
       applyNativeScopeMigrations(old, 'core');
       const boundaries = old.prepare('SELECT * FROM vault_server_rotations').all();
