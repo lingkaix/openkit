@@ -1,0 +1,17 @@
+[
+  {
+    "scope": "production",
+    "symbol": "insertNotebookSuppressionRowInTx",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "liftNotebookSuppressionRowInTx",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "updateNotebookHeadCommitInTx",
+    "allowedModules": []
+  }
+]
