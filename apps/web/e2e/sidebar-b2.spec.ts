@@ -43,6 +43,11 @@ test.beforeAll(async () => {
   taskId = threads[1]!.id;
 });
 
+test.afterEach(async ({ page }) => {
+  // The refresh request can outlive the assertion that observed its start.
+  await page.unrouteAll({ behavior: 'wait' });
+});
+
 test.afterAll(async () => {
   await stack?.stop();
   stack = null;

@@ -51,7 +51,8 @@ async function frames(
 ) {
   await page.evaluate(
     async ({ total, targetId, phase }) => {
-      let initialTop: number | undefined;
+      const active = document.activeElement;
+      let reading: { row: Element; top: number } | undefined;
       for (let index = 0; index < total; index += 1) {
         await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
         const entry = document.querySelector<HTMLElement>(
@@ -61,8 +62,24 @@ async function frames(
           throw new Error(`Addressed run missing during ${phase} frame ${index + 1}`);
         const port = entry.closest('[data-timeline-scroll]');
         if (!port) throw new Error('The addressed run has no scrollport');
-        initialTop ??= port.scrollTop;
-        if (Math.abs(port.scrollTop - initialTop) > 2)
+        const viewport = port.getBoundingClientRect();
+        const visible = (row: Element) => {
+          const box = row.getBoundingClientRect();
+          return box.height > 0 && box.bottom > viewport.top && box.top < viewport.bottom;
+        };
+        // Layout above the reader can change scrollTop while the same text stays in place.
+        if (!reading) {
+          const row =
+            phase === 'focused'
+              ? entry
+              : Array.from(port.querySelectorAll('[data-timeline-entry]')).find(visible);
+          if (!row) throw new Error('No visible reading entry supplied a baseline');
+          reading = { row, top: row.getBoundingClientRect().top };
+        }
+        if (
+          !visible(reading.row) ||
+          Math.abs(reading.row.getBoundingClientRect().top - reading.top) > 2
+        )
           throw new Error(`Reading position moved during ${phase} at frame ${index + 1}`);
         const focused = entry.contains(document.activeElement);
         if (phase === 'focused') {
@@ -70,7 +87,13 @@ async function frames(
             throw new Error(`Addressed run lost focus at frame ${index + 1}`);
         } else {
           const held = phase === 'self' ? entry : entry.parentElement;
-          if (!held?.inert || entry.inert !== (phase === 'self') || focused)
+          if (
+            !held?.inert ||
+            entry.inert !== (phase === 'self') ||
+            focused ||
+            document.activeElement !== active ||
+            visible(entry)
+          )
             throw new Error(`Inert placement changed during ${phase} frame ${index + 1}`);
         }
       }

@@ -242,21 +242,24 @@ test('fits S1–S3 on a phone: bar, decision sheet, steps, inspector, composer',
     });
     if (!goal) throw new Error('The Demo Workspace did not return the created Goal.');
     const description = 'Check the release note on a phone';
-    await client.operations['goal.card.create']({
+    const { cards } = await client.operations['goal.card.create']({
       workspaceId,
       threadId: goal.threadId,
       goalId: goal.goalId,
       description,
       requestId: randomUUID(),
     });
-    await page.goto(`${stack.webUrl}/goals/${workspaceId}/${goal.threadId}`);
+    const created = cards.find((item) => item.description === description);
+    if (!created) throw new Error('The Goal did not return the created card.');
+    await page.goto(
+      `${stack.webUrl}/w/${workspaceId}/t/${goal.threadId}?card=${encodeURIComponent(created.cardId)}`
+    );
     await expect(page.getByRole('heading', { name: 'Phone goal' })).toBeVisible({
       timeout: 20_000,
     });
     const card = page.getByRole('listitem', { name: description, exact: true });
     const sections = page.getByRole('navigation', { name: 'Sections' });
     await expect(card).toBeVisible();
-    await card.scrollIntoViewIfNeeded();
     await expect(card).toBeInViewport();
     await expect(sections).toBeVisible();
     const cardBox = await card.boundingBox();

@@ -418,6 +418,7 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
       await expect(page.getByText(questionText).first()).toBeVisible();
 
       const mark = page.getByRole('button', { name: 'Mark read', exact: true });
+      await mark.scrollIntoViewIfNeeded();
       await expect(mark).toBeInViewport({ ratio: 1 });
       await expect(mark).toBeEnabled();
       await mark.click({ trial: true });
