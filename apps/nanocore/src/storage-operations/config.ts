@@ -805,6 +805,42 @@ export function currentConfigReadSet(
 }
 
 /**
+ * Authoritatively checks inside the Core SQLite transaction whether any current non-removed
+ * Server provider profile already assigns `secretRef` as its `vault-key` reference (even if
+ * Vault material has not been stored yet).
+ */
+function isServerProviderSecretRefAssignedToLiveProviderInTx(
+  sql: ConfigSqlHandle,
+  secretRef: string
+): boolean {
+  const row = sql.get<{ readonly ok: number }>(
+    `SELECT 1 AS ok
+     FROM config_heads h
+     JOIN config_revisions r
+       ON r.scope_kind = h.scope_kind
+      AND r.owner_id = h.owner_id
+      AND r.kind = h.kind
+      AND r.instance_id = h.instance_id
+      AND r.revision_id = h.revision_id
+     JOIN config_provider_bodies b
+       ON b.scope_kind = h.scope_kind
+      AND b.owner_id = h.owner_id
+      AND b.kind = h.kind
+      AND b.instance_id = h.instance_id
+      AND b.revision_id = h.revision_id
+     WHERE h.scope_kind = 'server'
+       AND h.owner_id = 'server'
+       AND h.kind = 'provider'
+       AND r.removed = 0
+       AND b.credential_source_kind = 'vault-key'
+       AND b.secret_ref = ?
+     LIMIT 1`,
+    secretRef
+  );
+  return row?.ok === 1;
+}
+
+/**
  * Validates and hashes the concrete resolved dependency occurrences of one member against the
  * COMPLETE resulting view (`staged` overlay + SQLite heads + Core Vault references) BEFORE any
  * decision, Audit, or revision write (S2 §4.8:209-211).
@@ -941,7 +977,10 @@ function resolveAndValidateDependenciesInTx(args: {
           initialProviderKeySecretRef === cred.secretRef ||
           (args.previewInitialProvider && binding.state === 'absent')
         ) {
-          if (binding.state !== 'absent') {
+          if (
+            binding.state !== 'absent' ||
+            isServerProviderSecretRefAssignedToLiveProviderInTx(sql, cred.secretRef)
+          ) {
             throw new StorageOperationRefusalError('conflict', {
               owner: 'Entry',
               check: 'config-initial-provider-key-already-exists',
@@ -1449,12 +1488,19 @@ function assertExpectedWorkerStorageInTx(
 }
 
 /**
- * Single eligibility predicate for atomic first-key provisioning through `config.apply`:
- * absent provider, observed removal tombstone, or active keyless API-key provider
- * (`direct`, `llm-gateway`, or `custom` with `credentialSource.kind === 'none'`).
+ * Single eligibility predicate for atomic first-key provisioning through `config.apply` and
+ * `config.validate`: preserves fresh-create semantics when absent, and restricts both widened
+ * paths (observed removal tombstone and active keyless API-key provider) to API-key candidates
+ * (`direct`, `llm-gateway`, or `custom`) carrying a `vault-key` reference.
  */
-function providerEligibleForFirstKey(currentHead: ConfigStoredRevision<unknown> | null): boolean {
-  if (currentHead === null || currentHead.removed) return true;
+function canProvisionFirstProviderKey(
+  currentHead: ConfigStoredRevision<unknown> | null,
+  candidate: ProviderConfigV2 | null
+): boolean {
+  if (!candidate || candidate.credentialSource.kind !== 'vault-key') return false;
+  if (currentHead === null) return true;
+  if (!API_KEY_PROVIDER_KINDS.has(candidate.kind)) return false;
+  if (currentHead.removed) return true;
   return isKeylessApiKeyProvider(currentHead.document as ProviderConfigV2 | null);
 }
 
@@ -1598,11 +1644,7 @@ function executeOrderedSingleApply(
   let initialProviderKeySecretRef: string | null = null;
   if (provisioningInitialProviderKey) {
     const candidateProvider = parsedDoc as ProviderConfigV2 | null;
-    if (
-      !candidateProvider ||
-      candidateProvider.credentialSource.kind !== 'vault-key' ||
-      (currentHead && !currentHead.removed && !API_KEY_PROVIDER_KINDS.has(candidateProvider.kind))
-    ) {
+    if (!candidateProvider || candidateProvider.credentialSource.kind !== 'vault-key') {
       throw new StorageOperationRefusalError('invalid_request', {
         owner: 'Entry',
         check: 'config-initial-provider-key-not-allowed',
@@ -1635,7 +1677,7 @@ function executeOrderedSingleApply(
         stage: 'validate',
       });
     }
-    if (!providerEligibleForFirstKey(currentHead)) {
+    if (!canProvisionFirstProviderKey(currentHead, candidateProvider)) {
       const activeProvider =
         currentHead && !currentHead.removed
           ? (currentHead.document as ProviderConfigV2 | null)
@@ -2865,7 +2907,7 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
             previewInitialProvider:
               input.key.scopeKind === 'server' &&
               input.key.kind === 'provider' &&
-              providerEligibleForFirstKey(current),
+              canProvisionFirstProviderKey(current, parsed.document as ProviderConfigV2),
             key: input.key,
             nextDoc: parsed.document,
             previousDoc: current?.document ?? null,
