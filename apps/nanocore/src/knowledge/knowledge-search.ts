@@ -50,7 +50,7 @@ export function searchWorkspaceKnowledge(dataRoot: string): SearchSource {
         { repoPath: view.repoPath, revision, query, identity: view.identity },
         context.signal
       );
-      const suppressions = indexActiveSuppressions('workspace', headRes.suppressions ?? []);
+      const suppressions = indexActiveSuppressions('workspace', headRes.suppressions);
       const matched = pages.filter((entry) => entry.matched && !suppressions.hidesPage(entry.id));
       const targetCount = APP_SEARCH_RESULT_LIMIT + 1;
       const visible: typeof matched = [];

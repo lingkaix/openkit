@@ -59,7 +59,7 @@ function setupNotebookMocks() {
     knowledgeBaseId: 'kb_00000000-0000-7000-8000-000000000001',
     notebookCommit: REVISION,
   };
-  mockReadHead.mockResolvedValue({ head });
+  mockReadHead.mockResolvedValue({ head, suppressions: [] });
   mockLoadNotebook.mockResolvedValue({
     workspaceId: WORKSPACE_ID,
     workspaceRoot: '/tmp/fake-workspace',
