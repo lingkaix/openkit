@@ -5,6 +5,7 @@ import type { ConnectorDeclaration } from '@openkit/config-schema/action-declara
 import { afterAll, describe, expect, it } from 'vitest';
 import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import { prepareOperation } from '../operation-admission.js';
+import { openBoundMcpCredentials } from '../runtime/team-tool-credentials.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import {
@@ -638,34 +639,25 @@ describe('Workspace-scoped administration MCP preview and connector operations (
     const rotate = vaultOps['vault.secret-rotate'];
     if (!rotate) throw new Error('Vault rotate operation is unavailable.');
     let admittedContext: Parameters<typeof rotate>[1] | undefined;
-    const credentialsModule = await import('../runtime/team-tool-credentials.js');
-    const realOpen =
-      'openBoundMcpCredentials' in credentialsModule
-        ? credentialsModule.openBoundMcpCredentials
-        : undefined;
     const previewOps = createServerMcpOperationImplementations({
       dataRoot: team.dataRoot,
       vaultUnlockState: vault,
-      ...(typeof realOpen === 'function'
-        ? {
-            openBoundMcpCredentials: async (dataRoot, input) => {
-              const credentials = await realOpen(dataRoot, input);
-              if (!admittedContext) throw new Error('Preview admission is missing.');
-              await rotate(
-                {
-                  workspaceId,
-                  referenceId: created.referenceId,
-                  fields: [
-                    { id: 'token', type: 'concealed', value: token },
-                    { id: 'session', type: 'concealed', value: `late-session-${randomUUID()}` },
-                  ],
-                },
-                admittedContext
-              );
-              return credentials;
-            },
-          }
-        : {}),
+      openBoundMcpCredentials: async (dataRoot, input) => {
+        const credentials = await openBoundMcpCredentials(dataRoot, input);
+        if (!admittedContext) throw new Error('Preview admission is missing.');
+        await rotate(
+          {
+            workspaceId,
+            referenceId: created.referenceId,
+            fields: [
+              { id: 'token', type: 'concealed', value: token },
+              { id: 'session', type: 'concealed', value: `late-session-${randomUUID()}` },
+            ],
+          },
+          admittedContext
+        );
+        return credentials;
+      },
     });
     const preview = previewOps['administration.mcp-discovery-preview'];
     if (!preview) throw new Error('Preview operation is unavailable.');
