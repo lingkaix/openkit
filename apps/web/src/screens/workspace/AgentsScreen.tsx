@@ -14,6 +14,7 @@ import {
   Skeleton,
   StatusLight,
 } from '../../primitives';
+import { useAccountCredentials } from '../account/session';
 import {
   type AgentEntry,
   agentHue,
@@ -52,6 +53,7 @@ export function AgentsScreen() {
     checking || disconnected || !workspaceId || refresh.isPending || agents.isFetching;
   const workersRefreshBlocked = checking || disconnected || !workspaceId || workers.isFetching;
   const workerItems = workers.kind === 'observed' ? workers.data.items : undefined;
+  const { current: credentials } = useAccountCredentials(workerItems?.length === 0);
   const agentItems = agents.kind === 'observed' ? agents.data : undefined;
   const agentsRetained = agents.kind === 'observed' && agents.retained;
 
@@ -147,6 +149,23 @@ export function AgentsScreen() {
                   onRetry={() => void workers.refetch()}
                 />
               </fieldset>
+            ) : (workerItems?.length ?? 0) === 0 ? (
+              <div className="text-sm text-fg-muted">
+                <p>No current workers</p>
+                <p>
+                  Freshness tells you when the list was checked. If a Task is waiting,{' '}
+                  {credentials?.canManageServerCredentials ? (
+                    <>
+                      <Link to="/settings/hosts" className="text-accent-content underline">
+                        check Hosts
+                      </Link>{' '}
+                      and refresh agent health here.
+                    </>
+                  ) : (
+                    'ask a server administrator to check Hosts and agent health.'
+                  )}
+                </p>
+              </div>
             ) : (
               <div className="flex flex-col gap-3">
                 {workerItems?.map((worker, index) => (

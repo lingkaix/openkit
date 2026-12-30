@@ -432,6 +432,18 @@ export function AdministrationScreen() {
                       rows={3}
                       className="w-full resize-y bg-transparent text-sm text-fg outline-none placeholder:text-fg-muted disabled:cursor-not-allowed"
                     />
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-3">
+                      {waitNotice ?? (
+                        <span className="text-xs text-fg-muted" role="status">
+                          {threadId
+                            ? 'Continuing this private Thread'
+                            : 'A private Thread will be created'}
+                        </span>
+                      )}
+                      <Button type="submit" isDisabled={!input.trim() || sendBlocked}>
+                        Send to administration
+                      </Button>
+                    </div>
                   </form>
                 )}
               </section>
