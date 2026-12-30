@@ -674,6 +674,10 @@ export const ParticipantCloseIntentV1Schema = z.strictObject({
   closeDeadlineAt: z.iso.datetime(),
 });
 export type ParticipantCloseIntentV1 = z.output<typeof ParticipantCloseIntentV1Schema>;
+export type DecodedParticipantCloseIntent = {
+  readonly kind: 'v1';
+  readonly intent: ParticipantCloseIntentV1;
+};
 
 /** Closed v1 payload stored in `lifecycle_original_commits.intent_json` for `sp-j2:...`. */
 export const ParticipantDisposeIntentV1Schema = z.strictObject({
@@ -686,6 +690,10 @@ export const ParticipantDisposeIntentV1Schema = z.strictObject({
   closeRef: z.string().min(1),
 });
 export type ParticipantDisposeIntentV1 = z.output<typeof ParticipantDisposeIntentV1Schema>;
+export type DecodedParticipantDisposeIntent = {
+  readonly kind: 'v1';
+  readonly intent: ParticipantDisposeIntentV1;
+};
 
 /** Strict closed parser for `sbx-drain:<sbx>` `intent_json`; refuses corrupt or unknown versions. */
 export function parseSandboxDrainIntent(rawJson: string): SandboxDrainIntentV1 {
@@ -776,7 +784,7 @@ function readParticipantCloseDeadlineInTx(
   participantId: string
 ): string | null {
   const decoded = readParticipantCloseCommitInTx(nanohostTx, sandboxRuntimeId, participantId);
-  return decoded?.kind === 'v1' ? decoded.intent.closeDeadlineAt : null;
+  return decoded?.intent.closeDeadlineAt ?? null;
 }
 
 /** A J2 no-launch proof excludes exposure only before the backend could receive files. */
@@ -4475,11 +4483,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           input.sandboxRuntimeId,
           participant.participantId
         );
-        if (
-          !closeCommit ||
-          closeCommit.kind !== 'v1' ||
-          closeCommit.intent.closeRef !== input.closeRef
-        ) {
+        if (!closeCommit || closeCommit.intent.closeRef !== input.closeRef) {
           refuseExecution(
             'worker_storage_fenced',
             'participant-dispose-close-ref-mismatch',

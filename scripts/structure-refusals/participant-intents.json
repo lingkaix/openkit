@@ -1,0 +1,14 @@
+[
+  {
+    "scope": "production",
+    "symbol": "LegacyParticipantCloseIntentSchema",
+    "allowedModules": [],
+    "message": "unversioned participant close intent. Require schemaVersion 1."
+  },
+  {
+    "scope": "production",
+    "symbol": "LegacyParticipantDisposeIntentSchema",
+    "allowedModules": [],
+    "message": "unversioned participant disposal intent. Require schemaVersion 1."
+  }
+]
