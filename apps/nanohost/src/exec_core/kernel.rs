@@ -1031,8 +1031,6 @@ impl HostKernel {
         };
         let seq = self.next_inventory_seq;
         self.next_inventory_seq += 1;
-        let mut entries: Vec<&ManagedObject> = self.objects.values().collect();
-        entries.sort_by(|left, right| left.id.encode_utf16().cmp(right.id.encode_utf16()));
         let objects = entries.into_iter().map(ManagedObject::to_status).collect();
         Some(HostObjectInventory {
             schema_version: crate::contract::Contract::OBJECT_SCHEMA_VERSION,
