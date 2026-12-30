@@ -163,7 +163,7 @@ async function previewDiscovery(
   upstream: McpHttpStub,
   tool: RegisteredTool,
   credentialBindings: readonly PreviewCredentialBinding[],
-  overrides: { readonly expectedRevision?: number } = {}
+  expectedReadSet = tool.readSet
 ): Promise<{ readonly reply: Reply; readonly presented: readonly (string | null)[] }> {
   const before = upstream.observedHeaders.length;
   const reply = await core.call(
@@ -172,7 +172,7 @@ async function previewDiscovery(
       catalogScope: tool.scope,
       mcpId: tool.mcpId,
       versionDigest: tool.versionDigest,
-      expectedRevision: overrides.expectedRevision ?? tool.revision,
+      expectedReadSet,
       expectedBindingRevision: null,
       credentialBindings,
       timeoutMs: 10_000,
@@ -373,6 +373,9 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       const origin = new URL(localUpstream.url).origin;
       const firstToken = `preview-token-${randomUUID()}`;
       const firstSession = `preview-session-${randomUUID()}`;
+      const beforeRegistration = ok(
+        await core.call('catalog.read', { workspaceId }, operator)
+      ).readSet;
       const wsTool = await registerTool(core, operator, workspaceScope, localUpstream.url);
       const created = ok(
         await core.call(
@@ -442,9 +445,14 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       expect(memberPreview.reply.raw).not.toContain(firstToken);
       expect(memberPreview.reply.raw).not.toContain(firstSession);
 
-      const stalePreview = await previewDiscovery(core, operator, localUpstream, wsTool, bindings, {
-        expectedRevision: wsTool.revision + 1,
-      });
+      const stalePreview = await previewDiscovery(
+        core,
+        operator,
+        localUpstream,
+        wsTool,
+        bindings,
+        beforeRegistration
+      );
       expect(stalePreview.reply.status, stalePreview.reply.raw).toBe(409);
       expect(stalePreview.reply.body?.code).toBe('conflict');
       expect(stalePreview.presented).toEqual([]);
@@ -679,7 +687,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
           catalogScope: wsTool.scope,
           mcpId: wsTool.mcpId,
           versionDigest: wsTool.versionDigest,
-          expectedRevision: wsTool.revision,
+          expectedReadSet: wsTool.readSet,
           expectedBindingRevision: null,
           credentialBindings: bindings,
           timeoutMs: 10_000,
@@ -703,7 +711,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
               catalogScope: wsTool.scope,
               mcpId: wsTool.mcpId,
               versionDigest: wsTool.versionDigest,
-              expectedRevision: wsTool.revision,
+              expectedReadSet: wsTool.readSet,
               expectedBindingRevision: null,
               credentialBindings: bindings,
               timeoutMs: 10_000,
