@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   CATALOG_OPERATION_DEFINITIONS,
@@ -229,12 +229,16 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     const memberCaller = member.caller;
     const adminSender = commandSender(admin);
     const memberSender = commandSender(member);
-    function operator(): AdmittedOperationContext {
+    function setDelegation(enabled: boolean) {
       const tokenId = admin.actor.adminTokenId!;
-      const delegated = controlStoreFor(fixture.core).write((tx) =>
-        setOperationsDelegationInTx(tx, admin.actor, tokenId, true)
+      const changed = controlStoreFor(fixture.core).write((tx) =>
+        setOperationsDelegationInTx(tx, admin.actor, tokenId, enabled)
       );
-      if (!delegated) throw new Error('Fixture delegation refused.');
+      if (!changed) throw new Error('Fixture delegation refused.');
+      return tokenId;
+    }
+    function operator(): AdmittedOperationContext {
+      const tokenId = setDelegation(true);
       return {
         kind: 'public',
         modelRole: null,
@@ -255,6 +259,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       adminSender,
       memberSender,
       operator,
+      setDelegation,
     };
   }
 
@@ -963,6 +968,70 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       inputHash: sha256CanonicalJson({ rollback: true }),
     });
     assertNoCatalogJson(dataRoot, workspaceId);
+  });
+
+  it('refuses Skill purge after delegation ends between admission and deletion, and refuses earlier replay (A-POL-75/79/80)', async () => {
+    const { fixture, adminCaller, adminSender, operator, setDelegation } = setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const skillId = 'delegated-purge';
+    async function publish(body: string) {
+      const { value } = await importSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        publicInput: {
+          workspaceId,
+          requestId: randomUUID(),
+          id: skillId,
+          displayName: 'Delegated purge',
+          activate: true,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
+        },
+        tree: skillTree(skillId, body),
+      });
+      return value.version.digest;
+    }
+    const first = await publish('first');
+    const retained = await publish('retained');
+    await publish('current');
+    const path = join(skillSnapshotPath(dataRoot, workspaceId, skillId, retained), 'SKILL.md');
+    const original = readFileSync(path);
+    const sender = commandSender(operator());
+    const command = {
+      workspaceId,
+      skillId,
+      digest: first,
+      requestId: randomUUID(),
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
+    };
+    const purge = () => purgeSkillOffMain(dataRoot, { caller: adminCaller, sender, command });
+    const saved = await purge();
+    expect(await purge()).toEqual({ replayed: true, value: saved.value });
+
+    // The same administrator stays a Workspace member. Only operations delegation ends.
+    let admitted = false;
+    await expect
+      .soft(
+        purgeSkillOffMain(dataRoot, {
+          caller: adminCaller,
+          sender,
+          command: { ...command, requestId: randomUUID(), digest: retained },
+          onAfterAdmit() {
+            setDelegation(false);
+            admitted = true;
+          },
+        })
+      )
+      .rejects.toMatchObject({ code: 'forbidden', status: 403 });
+    expect(admitted).toBe(true);
+    await expect.soft(purge()).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+    expect(readFileSync(path)).toEqual(original);
+    expect(
+      inspectSkillPayloadStateInTx(sqlHandle(fixture.workspace), {
+        entryId: skillId,
+        digest: retained,
+        bytesPresentAndVerified: true,
+      })
+    ).toBe('available');
   });
 
   it('enforces candidate submitter/owner withdrawal, atomic promotion, zero-revision rejection/withdrawal, purge protection of both digests, damaged retained refusal, and exact reimport with first origin', async () => {
