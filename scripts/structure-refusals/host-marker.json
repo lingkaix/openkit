@@ -1,0 +1,7 @@
+[
+  {
+    "scope": ["apps/nanohost/src/main.rs"],
+    "symbol": "commit_acknowledged_readiness",
+    "allowedModules": []
+  }
+]
