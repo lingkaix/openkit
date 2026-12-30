@@ -101,15 +101,8 @@ export function deriveScopeFailureCategory(cause: unknown): ScopeFailureCategory
     }
   }
   if (cause instanceof OperationError) {
-    if (
-      cause.code === 'operation_storage_unavailable' &&
-      isControlStoreUnavailableError(cause.cause)
-    ) {
-      return 'unavailable';
-    }
-    if (cause.code === 'recovery_required') {
-      return deriveScopeFailureCategory(cause.cause) ?? 'corrupt';
-    }
+    if (cause.storageCheck === 'workspace-identity-read') return 'corrupt';
+    return cause.cause !== undefined ? deriveScopeFailureCategory(cause.cause) : undefined;
   }
   return undefined;
 }

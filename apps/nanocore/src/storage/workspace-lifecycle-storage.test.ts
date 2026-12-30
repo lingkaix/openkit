@@ -34,12 +34,19 @@ import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
+import { publishActiveWorkspaceConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
+import {
+  createRuntimeConfigManager,
+  hasInstalledWorkspaceSettings,
+  loadStartupBootAndConfig,
+} from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { getTurn, listTurnItems, workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, endTurn, recordTurn } from '../history/work-history-writes.js';
 import { previewCascadeImpact } from '../history/work-lineage.js';
+import { OperationError } from '../operation-error.js';
 import {
   ensureInitialPolicyRevisionInTx,
   readActiveCompiledPolicyInTx,
@@ -299,6 +306,177 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     );
     const stillRemoved = await readWorkspaceMemberStatusOffMain(dataRoot, workspaceId, userId);
     expect(stillRemoved?.status).toBe('removed');
+  });
+
+  it('coordinates concurrent first sessions, propagates non-damage publication failures, and enforces membership checks under damaged settings on the session path', async () => {
+    const { dataRoot, seedUser } = createTestRoot();
+    const userId = allocateEntityId('usr');
+    seedUser(userId, 'session-owner@example.invalid');
+
+    const { initialSnapshot } = loadStartupBootAndConfig({
+      dataRoot,
+      env: { OPENKIT_CORE_MODE: 'server', BETTER_AUTH_SECRET: 's'.repeat(32) },
+      hasActiveS2Config: true,
+    });
+    const runtimeConfig = createRuntimeConfigManager({
+      dataRoot,
+      initialSnapshot,
+      hasActiveS2Config: true,
+    });
+    let publishCalls = 0;
+    let activePublishes = 0;
+    let maxConcurrentPublishes = 0;
+    const publishActiveWorkspace = async (wsId: string) => {
+      publishCalls += 1;
+      activePublishes += 1;
+      maxConcurrentPublishes = Math.max(maxConcurrentPublishes, activePublishes);
+      try {
+        await publishActiveWorkspaceConfigFromS2Storage(dataRoot, runtimeConfig, wsId);
+      } finally {
+        activePublishes -= 1;
+      }
+    };
+    const isWorkspacePublished = (wsId: string) =>
+      hasInstalledWorkspaceSettings(runtimeConfig.current(), wsId);
+
+    // 1. Six concurrent first-time session admissions share one single-flight attempt and publish once.
+    const concurrentIds = await Promise.all(
+      Array.from({ length: 6 }, () =>
+        ensurePersonalWorkspace(dataRoot, userId, {
+          entry: 'session',
+          publishActiveWorkspace,
+          isWorkspacePublished,
+        })
+      )
+    );
+    expect(new Set(concurrentIds).size).toBe(1);
+    const workspaceId = concurrentIds[0]!;
+    expect(publishCalls).toBe(1);
+    expect(maxConcurrentPublishes).toBe(1);
+    expect(isWorkspacePublished(workspaceId)).toBe(true);
+
+    // 2. Deterministic publicationSeq exhaustion in publishActiveWorkspaceConfigFromS2Storage propagates on session without recording a hold.
+    const freshRuntime = createRuntimeConfigManager({
+      dataRoot,
+      initialSnapshot,
+      hasActiveS2Config: true,
+    });
+    const realSeq = freshRuntime.workspacePublicationSeq.bind(freshRuntime);
+    freshRuntime.workspacePublicationSeq = (wsId: string) => {
+      const observed = realSeq(wsId);
+      freshRuntime.reloadRecoveredWorkspaceFromSql(wsId, {
+        workspaceName: 'Concurrent refresh',
+        workspaceSettings: {
+          revisionId: 'cfg_1',
+          documentDigest: 'sha256:0000',
+          document: runtimeConfig.current().workspaceConfigs.find((w) => w.workspaceId === wsId)!
+            .config.workspace,
+        },
+        workspaceDataSources: null,
+        workspaceMcpCatalog: null,
+      });
+      return observed;
+    };
+    await expect(
+      ensurePersonalWorkspace(dataRoot, userId, {
+        entry: 'session',
+        publishActiveWorkspace: (wsId) =>
+          publishActiveWorkspaceConfigFromS2Storage(dataRoot, freshRuntime, wsId).then(
+            () => undefined
+          ),
+        isWorkspacePublished: () => false,
+      })
+    ).rejects.toThrow('configuration changed repeatedly before activation settled');
+    expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
+    expect(scopeAuthorityFailure(dataRoot, 'workspace', workspaceId)).toBeUndefined();
+
+    // 3. Missing Core database during Workspace config activation and unattributed recovery_required with an unknown cause both propagate on session without recording a hold.
+    const emptyCoreRoot = join(dataRoot, 'missing-core-root');
+    ensureLayout(emptyCoreRoot);
+    await expect(
+      ensurePersonalWorkspace(dataRoot, userId, {
+        entry: 'session',
+        publishActiveWorkspace: (wsId) =>
+          publishActiveWorkspaceConfigFromS2Storage(emptyCoreRoot, freshRuntime, wsId).then(
+            () => undefined
+          ),
+        isWorkspacePublished: () => false,
+      })
+    ).rejects.toThrow('Core database is unavailable while activating Workspace');
+    expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
+
+    await expect(
+      ensurePersonalWorkspace(dataRoot, userId, {
+        entry: 'session',
+        publishActiveWorkspace: async () => {
+          throw new OperationError('recovery_required', 'Unattributed publication failure.', 409, {
+            cause: new Error('unknown-non-damage-cause'),
+          });
+        },
+        isWorkspacePublished: () => false,
+      })
+    ).rejects.toThrow('Unattributed publication failure.');
+    expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
+
+    // 4. Verified damaged control_workspaces identity allows session admission only while owner membership is active, and still fails closed when owner membership is removed.
+    await shutdownAllCoreStorageClients();
+    const gen1Path = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', workspaceId),
+      workspaceId,
+      1
+    );
+    const corruptSettingsDb = new Database(gen1Path, { fileMustExist: true });
+    try {
+      corruptSettingsDb
+        .prepare('UPDATE control_workspaces SET record_json = ? WHERE id = ?')
+        .run('{}', workspaceId); // write-time-exception: corrupt control_workspaces JSON payload to verify damaged identity publication handling on session start
+    } finally {
+      corruptSettingsDb.close();
+    }
+
+    const unhydratedRuntime = createRuntimeConfigManager({
+      dataRoot,
+      initialSnapshot,
+      hasActiveS2Config: true,
+    });
+    await expect(
+      ensurePersonalWorkspace(dataRoot, userId, {
+        entry: 'session',
+        publishActiveWorkspace: (wsId) =>
+          publishActiveWorkspaceConfigFromS2Storage(dataRoot, unhydratedRuntime, wsId).then(
+            () => undefined
+          ),
+        isWorkspacePublished: (wsId) =>
+          hasInstalledWorkspaceSettings(unhydratedRuntime.current(), wsId),
+      })
+    ).resolves.toBe(workspaceId);
+    expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(true);
+
+    await shutdownAllCoreStorageClients();
+    const removeOwnerDb = new Database(gen1Path, { fileMustExist: true });
+    try {
+      removeOwnerDb
+        .prepare(
+          `UPDATE workspace_members
+           SET status = 'removed', removed_at = '2026-12-22T02:00:00.000Z', revision = revision + 1
+           WHERE workspace_id = ? AND user_id = ?`
+        )
+        .run(workspaceId, userId); // write-time-exception: mark owner removed alongside missing settings head to verify membership check is not skipped
+    } finally {
+      removeOwnerDb.close();
+    }
+
+    await expect(
+      ensurePersonalWorkspace(dataRoot, userId, {
+        entry: 'session',
+        publishActiveWorkspace: (wsId) =>
+          publishActiveWorkspaceConfigFromS2Storage(dataRoot, unhydratedRuntime, wsId).then(
+            () => undefined
+          ),
+        isWorkspacePublished: (wsId) =>
+          hasInstalledWorkspaceSettings(unhydratedRuntime.current(), wsId),
+      })
+    ).rejects.toThrow(WorkspaceOwnerMembershipRemovedError);
   });
 
   it('leaves no database behind when a Workspace cannot be created, and creates the next one', async () => {

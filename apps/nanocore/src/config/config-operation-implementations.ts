@@ -30,6 +30,7 @@ import {
   resolveConfigScopeAuthority,
 } from '../policy/config-scope-authority.js';
 import { toStoragePolicyActor } from '../policy/policy-storage.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { coreDbPath, userDbPath } from '../storage/fs-layout.js';
 import {
@@ -1130,7 +1131,17 @@ export async function publishActiveWorkspaceConfigFromS2Storage(
       throw new OperationError(
         'recovery_required',
         `Workspace ${workspaceId} database is missing.`,
-        409
+        409,
+        {
+          cause: new ControlStoreWorkerError(
+            'owner-missing',
+            'not-committed',
+            undefined,
+            undefined,
+            null,
+            { diagnostic: { stage: 'open' } }
+          ),
+        }
       );
     }
 
@@ -1144,7 +1155,17 @@ export async function publishActiveWorkspaceConfigFromS2Storage(
       throw new OperationError(
         'recovery_required',
         `Workspace ${workspaceId} is missing its authoritative SQLite name or workspace.settings/default head.`,
-        409
+        409,
+        {
+          cause: new ControlStoreWorkerError(
+            'integrity',
+            'not-committed',
+            undefined,
+            undefined,
+            null,
+            { diagnostic: { stage: 'open' } }
+          ),
+        }
       );
     }
 

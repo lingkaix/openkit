@@ -8,11 +8,14 @@ import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import {
   copyRoot,
   disposeCores,
+  enableTestWebOrigin,
   fixtureRoot,
   ok,
   openSession,
   seedTeam,
+  setUpAdministrator,
   startCore,
+  startEmptyDeployment,
 } from '../test-support/core-process.js';
 import {
   assertScopeAdmitted,
@@ -341,8 +344,39 @@ it('lets a person sign into a fresh server session when their personal Workspace
       )
     );
     expect(sharedThread.id).toMatch(/^th_/);
+
+    const concurrentOutsiderSessions = await Promise.all(
+      Array.from({ length: 5 }, () => openSession(stalledServerCore, 'outsider'))
+    );
+    expect(new Set(concurrentOutsiderSessions.map((person) => person.userId)).size).toBe(1);
   } finally {
     expect(await stalledServerCore.stop()).toBe(0);
   }
   expect(readFileSync(personalPath).equals(personalBytesBefore)).toBe(true);
+
+  const { core: firstSessionCore, setupToken } = await startEmptyDeployment();
+  try {
+    const setup = ok(await setUpAdministrator(firstSessionCore, setupToken));
+    await enableTestWebOrigin(
+      firstSessionCore,
+      { authorization: `Bearer ${setup.token}` },
+      { signup: true, requireShippedDefaults: true }
+    );
+    const concurrentFirstSessions = await Promise.all(
+      Array.from({ length: 5 }, () => openSession(firstSessionCore, 'administrator'))
+    );
+    const listedPerSession = await Promise.all(
+      concurrentFirstSessions.map(async (person) =>
+        ok(await firstSessionCore.call('workspace.list', {}, person.session)).items.map(
+          ({ workspace }: Listed) => workspace.id
+        )
+      )
+    );
+    expect(listedPerSession[0]).toHaveLength(1);
+    for (const ids of listedPerSession) {
+      expect(ids).toEqual(listedPerSession[0]);
+    }
+  } finally {
+    expect(await firstSessionCore.stop()).toBe(0);
+  }
 }, 120_000);

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { BootConfigError } from '../config/mode.js';
+import { OperationError } from '../operation-error-core.js';
 import {
   ControlStoreBusyError,
   ControlStoreNoSpaceError,
@@ -513,5 +514,46 @@ describe('Workspace recovery readiness', () => {
       )
     ).toBe('damage');
     expect(classifyUnrecordedScopeFailure(new Error('membership mismatch'))).toBe('unknown');
+    expect(
+      deriveScopeFailureCategory(
+        new OperationError(
+          'recovery_required',
+          'Workspace configuration changed repeatedly before activation settled.',
+          409
+        )
+      )
+    ).toBeUndefined();
+    expect(
+      classifyUnrecordedScopeFailure(
+        new OperationError(
+          'recovery_required',
+          'Workspace configuration changed repeatedly before activation settled.',
+          409
+        )
+      )
+    ).toBe('unknown');
+    expect(
+      classifyUnrecordedScopeFailure(
+        new OperationError('recovery_required', 'Unattributed refusal.', 409, {
+          cause: new Error('unknown-cause'),
+        })
+      )
+    ).toBe('unknown');
+    expect(
+      classifyUnrecordedScopeFailure(
+        new OperationError('recovery_required', 'Missing Workspace database.', 409, {
+          cause: new ControlStoreWorkerError(
+            'owner-missing',
+            'not-committed',
+            undefined,
+            undefined,
+            null,
+            {
+              diagnostic: { stage: 'open' },
+            }
+          ),
+        })
+      )
+    ).toBe('damage');
   });
 });

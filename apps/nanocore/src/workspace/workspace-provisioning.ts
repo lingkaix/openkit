@@ -188,7 +188,17 @@ export async function withWorkspaceMembershipGate<T>(
   }
 }
 
-const inflightPersonalWorkspaces = new Map<string, Promise<string>>();
+type PersonalWorkspaceAttemptResult =
+  | { readonly kind: 'admitted'; readonly workspaceId: string }
+  | { readonly kind: 'already-held'; readonly workspaceId: string }
+  | {
+      readonly kind: 'unrecorded-workspace-failure';
+      readonly workspaceId: string;
+      readonly error: unknown;
+    };
+
+const inflightPersonalWorkspaces = new Map<string, Promise<PersonalWorkspaceAttemptResult>>();
+const inflightPersonalPublishes = new Map<string, Promise<void>>();
 
 /** Reads one member's durable row off-Main from the currently selected Workspace generation. */
 export async function readWorkspaceMemberStatusOffMain(
@@ -431,82 +441,165 @@ export async function ensurePersonalWorkspace(
     return record.workspaceId;
   }
 
-  if (entry === 'session') {
-    const record = await reserveInCore();
-    if (!isScopeAdmitted(dataRoot, 'workspace', record.workspaceId)) {
-      return record.workspaceId;
-    }
-    if (record.lifecycleState !== 'restoring' && record.lifecycleState !== 'active') {
-      throw new OperationError(
-        'workspace_lifecycle_conflict',
-        'Personal Workspace state does not permit admission.',
-        409
-      );
-    }
-    let ownerMember: Awaited<ReturnType<typeof readWorkspaceMemberStatusOffMain>>;
-    try {
-      let activeRecord = record;
-      if (activeRecord.lifecycleState === 'restoring') {
-        activeRecord = await finishRestoringProvision({
-          dataRoot,
-          record: activeRecord,
-          name: DEFAULT_PERSONAL_WORKSPACE_NAME,
-          workspaceKind: 'personal',
-          bindPersonalForUserId: userId,
-        });
-        await options?.publishActiveWorkspace?.(activeRecord.workspaceId);
-      } else if (
-        options?.publishActiveWorkspace &&
-        !(options.isWorkspacePublished?.(activeRecord.workspaceId) ?? false)
-      ) {
-        await options.publishActiveWorkspace(activeRecord.workspaceId);
-      }
-      ownerMember = await readWorkspaceMemberStatusOffMain(
-        dataRoot,
-        activeRecord.workspaceId,
-        userId,
-        CORE_CALLER
-      );
-    } catch (error) {
-      if (!isScopeAdmitted(dataRoot, 'workspace', record.workspaceId)) {
-        return record.workspaceId;
-      }
-      if (classifyUnrecordedScopeFailure(error) === 'damage') {
-        logRedactedErrorCause('personal_workspace_unavailable_at_session', error, {
-          userId,
-          workspaceId: record.workspaceId,
-        });
-        return record.workspaceId;
-      }
-      throw error;
-    }
-    if (ownerMember?.status === 'removed') {
-      throw new WorkspaceOwnerMembershipRemovedError();
-    }
-    if (ownerMember?.status !== 'active') {
-      throw new Error('Personal Workspace requires active owner membership.');
-    }
-    return record.workspaceId;
-  }
-
   const key = `${resolve(dataRoot)}\0${userId}`;
-  const existingInflight = inflightPersonalWorkspaces.get(key);
-  if (existingInflight) return existingInflight;
+  let task = inflightPersonalWorkspaces.get(key);
+  if (!task) {
+    const runAttempt = (async (): Promise<PersonalWorkspaceAttemptResult> => {
+      const record = await reserveInCore();
+      if (!isScopeAdmitted(dataRoot, 'workspace', record.workspaceId)) {
+        return { kind: 'already-held', workspaceId: record.workspaceId };
+      }
+      if (record.lifecycleState !== 'restoring' && record.lifecycleState !== 'active') {
+        throw new OperationError(
+          'workspace_lifecycle_conflict',
+          'Personal Workspace state does not permit admission.',
+          409
+        );
+      }
 
-  const task = (async (): Promise<string> => {
-    const record = await reserveInCore();
-    await completePersonalWorkspace(record);
-    return record.workspaceId;
-  })();
+      let activeRecord = record;
+      const wasRestoring = activeRecord.lifecycleState === 'restoring';
+      if (wasRestoring) {
+        try {
+          activeRecord = await finishRestoringProvision({
+            dataRoot,
+            record: activeRecord,
+            name: DEFAULT_PERSONAL_WORKSPACE_NAME,
+            workspaceKind: 'personal',
+            bindPersonalForUserId: userId,
+          });
+        } catch (error) {
+          if (!isScopeAdmitted(dataRoot, 'workspace', record.workspaceId)) {
+            return { kind: 'already-held', workspaceId: record.workspaceId };
+          }
+          return {
+            kind: 'unrecorded-workspace-failure',
+            workspaceId: record.workspaceId,
+            error,
+          };
+        }
+      }
 
-  inflightPersonalWorkspaces.set(key, task);
-  try {
-    return await task;
-  } finally {
-    if (inflightPersonalWorkspaces.get(key) === task) {
-      inflightPersonalWorkspaces.delete(key);
-    }
+      let verifiedPublishDamageError: unknown;
+      if (
+        options?.publishActiveWorkspace &&
+        (wasRestoring || !(options.isWorkspacePublished?.(activeRecord.workspaceId) ?? false))
+      ) {
+        try {
+          await options.publishActiveWorkspace(activeRecord.workspaceId);
+        } catch (pubError) {
+          if (!isScopeAdmitted(dataRoot, 'workspace', activeRecord.workspaceId)) {
+            return { kind: 'already-held', workspaceId: activeRecord.workspaceId };
+          }
+          if (classifyUnrecordedScopeFailure(pubError) !== 'damage') {
+            return {
+              kind: 'unrecorded-workspace-failure',
+              workspaceId: activeRecord.workspaceId,
+              error: pubError,
+            };
+          }
+          verifiedPublishDamageError = pubError;
+        }
+      }
+
+      let ownerMember: Awaited<ReturnType<typeof readWorkspaceMemberStatusOffMain>>;
+      try {
+        ownerMember = await readWorkspaceMemberStatusOffMain(
+          dataRoot,
+          activeRecord.workspaceId,
+          userId,
+          CORE_CALLER
+        );
+      } catch (memberError) {
+        if (!isScopeAdmitted(dataRoot, 'workspace', activeRecord.workspaceId)) {
+          return { kind: 'already-held', workspaceId: activeRecord.workspaceId };
+        }
+        return {
+          kind: 'unrecorded-workspace-failure',
+          workspaceId: activeRecord.workspaceId,
+          error: memberError,
+        };
+      }
+      if (ownerMember?.status === 'removed') {
+        throw new WorkspaceOwnerMembershipRemovedError();
+      }
+      if (ownerMember?.status !== 'active') {
+        throw new Error('Personal Workspace requires active owner membership.');
+      }
+      if (verifiedPublishDamageError !== undefined) {
+        return {
+          kind: 'unrecorded-workspace-failure',
+          workspaceId: activeRecord.workspaceId,
+          error: verifiedPublishDamageError,
+        };
+      }
+      return { kind: 'admitted', workspaceId: activeRecord.workspaceId };
+    })();
+    task = runAttempt;
+    inflightPersonalWorkspaces.set(key, runAttempt);
+    void runAttempt
+      .finally(() => {
+        if (inflightPersonalWorkspaces.get(key) === runAttempt) {
+          inflightPersonalWorkspaces.delete(key);
+        }
+      })
+      .catch(() => undefined);
   }
+
+  const outcome = await task;
+  if (outcome.kind === 'admitted') {
+    if (
+      options?.publishActiveWorkspace &&
+      !(options.isWorkspacePublished?.(outcome.workspaceId) ?? false)
+    ) {
+      const pubKey = `${resolve(dataRoot)}\0${outcome.workspaceId}`;
+      const publishWorkspace = options.publishActiveWorkspace;
+      let pubTask = inflightPersonalPublishes.get(pubKey);
+      if (!pubTask) {
+        const runPublish = publishWorkspace(outcome.workspaceId);
+        pubTask = runPublish;
+        inflightPersonalPublishes.set(pubKey, runPublish);
+        void runPublish
+          .finally(() => {
+            if (inflightPersonalPublishes.get(pubKey) === runPublish) {
+              inflightPersonalPublishes.delete(pubKey);
+            }
+          })
+          .catch(() => undefined);
+      }
+      try {
+        await pubTask;
+      } catch (pubError) {
+        if (entry === 'session') {
+          if (!isScopeAdmitted(dataRoot, 'workspace', outcome.workspaceId)) {
+            return outcome.workspaceId;
+          }
+          if (classifyUnrecordedScopeFailure(pubError) === 'damage') {
+            logRedactedErrorCause('personal_workspace_unavailable_at_session', pubError, {
+              userId,
+              workspaceId: outcome.workspaceId,
+            });
+            return outcome.workspaceId;
+          }
+        }
+        throw pubError;
+      }
+    }
+    return outcome.workspaceId;
+  }
+  if (outcome.kind === 'already-held') {
+    if (entry === 'session') return outcome.workspaceId;
+    assertScopeAdmitted(dataRoot, 'workspace', outcome.workspaceId);
+    return outcome.workspaceId;
+  }
+  if (entry === 'session' && classifyUnrecordedScopeFailure(outcome.error) === 'damage') {
+    logRedactedErrorCause('personal_workspace_unavailable_at_session', outcome.error, {
+      userId,
+      workspaceId: outcome.workspaceId,
+    });
+    return outcome.workspaceId;
+  }
+  throw outcome.error;
 }
 
 /**
