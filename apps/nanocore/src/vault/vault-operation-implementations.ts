@@ -2333,7 +2333,9 @@ export function createVaultOperationImplementations(dependencies: {
       ) {
         return providerApiKeyError(
           c,
-          'Provider profile does not use a supported Vault API-key reference.',
+          !expectedSecretRef && head.keylessApiKeyProvider
+            ? 'Provider profile has no Vault API-key reference. Add its first API key through config.apply with credentialSource.kind "vault-key", a fresh vault:// reference, and initialProviderApiKey.'
+            : 'Provider profile does not use a supported Vault API-key reference.',
           'provider_api_key_not_supported',
           400
         );

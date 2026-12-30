@@ -37,9 +37,11 @@ import {
 } from '../config/config-bundle.js';
 import {
   type AnyConfigKindDescriptor,
+  API_KEY_PROVIDER_KINDS,
   agentKindDescriptor,
   findGatewayMembersReferencingProvider,
   gatewayKindDescriptor,
+  isKeylessApiKeyProvider,
   localAiKindDescriptor,
   providerKindDescriptor,
   serverRuntimeKindDescriptor,
@@ -1446,6 +1448,16 @@ function assertExpectedWorkerStorageInTx(
   }
 }
 
+/**
+ * Single eligibility predicate for atomic first-key provisioning through `config.apply`:
+ * absent provider, observed removal tombstone, or active keyless API-key provider
+ * (`direct`, `llm-gateway`, or `custom` with `credentialSource.kind === 'none'`).
+ */
+function providerEligibleForFirstKey(currentHead: ConfigStoredRevision<unknown> | null): boolean {
+  if (currentHead === null || currentHead.removed) return true;
+  return isKeylessApiKeyProvider(currentHead.document as ProviderConfigV2 | null);
+}
+
 function executeOrderedSingleApply(
   ctx: StorageWriteContext,
   input: OrderedSingleApplyInput,
@@ -1486,7 +1498,6 @@ function executeOrderedSingleApply(
       input.key.ownerId !== 'server' ||
       input.key.kind !== 'provider' ||
       input.remove ||
-      input.expectedReadSet.expectedRevision !== null ||
       rollbackSourceRevisionId !== null ||
       input.expectedProviderKey !== undefined
     ) {
@@ -1587,7 +1598,11 @@ function executeOrderedSingleApply(
   let initialProviderKeySecretRef: string | null = null;
   if (provisioningInitialProviderKey) {
     const candidateProvider = parsedDoc as ProviderConfigV2 | null;
-    if (!candidateProvider || candidateProvider.credentialSource.kind !== 'vault-key') {
+    if (
+      !candidateProvider ||
+      candidateProvider.credentialSource.kind !== 'vault-key' ||
+      (currentHead && !currentHead.removed && !API_KEY_PROVIDER_KINDS.has(candidateProvider.kind))
+    ) {
       throw new StorageOperationRefusalError('invalid_request', {
         owner: 'Entry',
         check: 'config-initial-provider-key-not-allowed',
@@ -1602,6 +1617,35 @@ function executeOrderedSingleApply(
       throw new StorageOperationRefusalError('invalid_request', {
         owner: 'Entry',
         check: 'config-initial-provider-key-mismatch',
+        stage: 'validate',
+      });
+    }
+    const currentHeadId = currentHead?.revisionId ?? null;
+    if (input.expectedReadSet.expectedRevision !== currentHeadId) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-expected-revision-stale',
+        stage: 'validate',
+      });
+    }
+    if (input.expectedReadSet.targetGeneration !== trustedGeneration) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-target-generation-stale',
+        stage: 'validate',
+      });
+    }
+    if (!providerEligibleForFirstKey(currentHead)) {
+      const activeProvider =
+        currentHead && !currentHead.removed
+          ? (currentHead.document as ProviderConfigV2 | null)
+          : null;
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'Entry',
+        check:
+          activeProvider?.credentialSource.kind === 'vault-key'
+            ? 'config-provider-key-already-referenced'
+            : 'config-initial-provider-key-not-allowed',
         stage: 'validate',
       });
     }
@@ -2819,7 +2863,9 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
             coreTx: family === 'core' ? ctx.tx : ctx.coreTx,
             staged: singleStaged,
             previewInitialProvider:
-              current === null && input.key.scopeKind === 'server' && input.key.kind === 'provider',
+              input.key.scopeKind === 'server' &&
+              input.key.kind === 'provider' &&
+              providerEligibleForFirstKey(current),
             key: input.key,
             nextDoc: parsed.document,
             previousDoc: current?.document ?? null,

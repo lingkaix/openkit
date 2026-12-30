@@ -854,6 +854,20 @@ export const modelCatalogKindDescriptor: ConfigKindDescriptor<
 // 5. provider/<id> descriptor (C, v2, removable, R1 #5)
 // ---------------------------------------------------------------------------
 
+/** Server provider kinds that authenticate with an API key rather than local or subscription auth. */
+export const API_KEY_PROVIDER_KINDS: ReadonlySet<ProviderConfigV2['kind']> = new Set([
+  'direct',
+  'llm-gateway',
+  'custom',
+]);
+
+/** Returns whether a Server provider document is an API-key kind saved without a key reference. */
+export function isKeylessApiKeyProvider(doc: ProviderConfigV2 | null | undefined): boolean {
+  return Boolean(
+    doc && API_KEY_PROVIDER_KINDS.has(doc.kind) && doc.credentialSource.kind === 'none'
+  );
+}
+
 export const providerKindDescriptor: ConfigKindDescriptor<'provider', ProviderConfigV2> = {
   kind: 'provider',
   ownerModule: 'Gateway',
@@ -874,10 +888,18 @@ export const providerKindDescriptor: ConfigKindDescriptor<'provider', ProviderCo
         400
       );
     }
-    const warnings = collectExtensionWarnings(parsed.data.extensions, 'authority');
+    const warnings = [...collectExtensionWarnings(parsed.data.extensions, 'authority')];
     const doc = { ...parsed.data };
     if (doc.modelMetadata && Object.keys(doc.modelMetadata).length === 0) {
       delete doc.modelMetadata;
+    }
+    if (isKeylessApiKeyProvider(doc)) {
+      warnings.push({
+        path: 'credentialSource',
+        key: 'credentialSource',
+        message:
+          'Provider saved without an API key. Add its first API key later in Settings → Models and providers or through config.apply with credentialSource.kind "vault-key", a fresh vault:// reference, and initialProviderApiKey.',
+      });
     }
     return { document: doc, warnings };
   },

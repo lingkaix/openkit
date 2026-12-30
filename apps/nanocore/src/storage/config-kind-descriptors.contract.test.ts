@@ -88,3 +88,61 @@ it('requires recovery for stored Agent connector items without their feature mar
     db.close();
   }
 }, 60_000);
+
+it('emits first-key guidance in config.validate warnings for keyless API-key providers only', async () => {
+  const core = await startCore({ dataRoot: await fixtureRoot(), mode: 'local' });
+  const apiKeyProviderKey = {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'custom_without_key',
+  } as const;
+  const apiKeyValidated = ok(
+    await core.call('config.validate', {
+      key: apiKeyProviderKey,
+      expectedRevisionId: null,
+      text: JSON.stringify({
+        schemaVersion: 2,
+        id: 'custom_without_key',
+        kind: 'custom',
+        displayName: 'Custom Without Key',
+        models: ['custom/model'],
+        credentialSource: { kind: 'none' },
+      }),
+      remove: false,
+    })
+  );
+  expect(apiKeyValidated).toMatchObject({
+    valid: true,
+    warnings: expect.arrayContaining([
+      expect.objectContaining({
+        path: 'credentialSource',
+        key: 'credentialSource',
+        message: expect.stringMatching(/Models and providers.*config\.apply|config\.apply/i),
+      }),
+    ]),
+  });
+
+  const localProviderKey = {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'local_without_key',
+  } as const;
+  const localValidated = ok(
+    await core.call('config.validate', {
+      key: localProviderKey,
+      expectedRevisionId: null,
+      text: JSON.stringify({
+        schemaVersion: 2,
+        id: 'local_without_key',
+        kind: 'local',
+        displayName: 'Local Without Key',
+        models: ['local-chat'],
+        credentialSource: { kind: 'none' },
+      }),
+      remove: false,
+    })
+  );
+  expect(localValidated).toMatchObject({ valid: true, warnings: [] });
+}, 60_000);

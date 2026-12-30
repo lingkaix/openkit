@@ -4127,4 +4127,491 @@ describe('Atomic initial provider creation with Vault API key', () => {
     expect(vaultSecretMaterialToString(stillV2)).toBe(rotatedSecret);
     if (stillV2 instanceof Uint8Array) stillV2.fill(0);
   });
+
+  it('gives an active keyless API-key provider its first Vault key atomically without changing models, metadata, or routes, and refuses stale revisions and non-API-key profiles', async () => {
+    const boot = await bootRealComposedCore('local');
+    const provKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_keyless_later',
+    };
+    const gwKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'gateway',
+      instanceId: 'default',
+    };
+    const initialProvRead = await boot.client.operations['config.read']({ key: provKey });
+    const keylessDocument = {
+      schemaVersion: 2,
+      id: 'prov_keyless_later',
+      kind: 'custom',
+      vendor: 'openrouter',
+      displayName: 'Keyless First Provider',
+      baseUrl: 'https://openrouter.example/v1',
+      models: ['custom/model-a', 'custom/model-b'],
+      defaultModel: 'custom/model-a',
+      modelMetadata: {
+        'custom/model-a': {
+          limit: { context: 131_072, output: 8_192 },
+          modalities: { input: ['text'], output: ['text'] },
+        },
+      },
+      credentialSource: { kind: 'none' },
+    } as const;
+    const keylessApply = ConfigApplyResponseSchema.parse(
+      await boot.client.operations['config.apply'](
+        await reviewConfigWrite(boot.client.operations, {
+          requestId: randomUUID(),
+          key: provKey,
+          expectedReadSet: initialProvRead.readSet,
+          text: JSON.stringify(keylessDocument),
+          remove: false,
+          reason: 'Save keyless provider before adding key',
+        })
+      )
+    );
+    expect(keylessApply.warnings).toContainEqual(
+      expect.objectContaining({
+        path: 'credentialSource',
+        key: 'credentialSource',
+        message: expect.stringMatching(/config\.apply/i),
+      })
+    );
+
+    // Attach a Gateway route pointing at this keyless provider and record both documents before adding the key.
+    const gwBefore = await boot.client.operations['config.read']({ key: gwKey });
+    const gwDocWithRoute = {
+      ...(gwBefore.document as Record<string, unknown>),
+      logicalModels: [
+        ...((gwBefore.document as { logicalModels?: unknown[] }).logicalModels ?? []),
+        {
+          id: 'keyless-route-tier',
+          displayName: 'Keyless Route Tier',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            {
+              id: 'primary-keyless',
+              providerProfileId: 'prov_keyless_later',
+              providerModel: 'custom/model-a',
+            },
+          ],
+        },
+      ],
+    };
+    await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        requestId: randomUUID(),
+        key: gwKey,
+        expectedReadSet: gwBefore.readSet,
+        text: JSON.stringify(gwDocWithRoute),
+        remove: false,
+        reason: 'Route logical model to keyless provider',
+      })
+    );
+    const gwPinnedBefore = await boot.client.operations['config.read']({ key: gwKey });
+    const keylessRead = ConfigReadResponseSchema.parse(
+      await boot.client.operations['config.read']({ key: provKey })
+    );
+    expect(keylessRead.currentRevisionId).toBe(keylessApply.revisionId);
+    expect(keylessRead.providerKeyBinding).toBeUndefined();
+
+    // Give the keyless provider its first key atomically through config.validate + config.apply.
+    const refId = allocateEntityId('vault');
+    const secretRef = `vault://${refId}`;
+    const firstKeyText = JSON.stringify({
+      ...(keylessRead.document as Record<string, unknown>),
+      credentialSource: { kind: 'vault-key', secretRef },
+    });
+    const reviewed = await reviewConfigSet(boot.client.operations, {
+      key: provKey,
+      text: firstKeyText,
+      remove: false,
+      expectedReadSet: keylessRead.readSet,
+    });
+    expect(reviewed.expectedRevision).toBe(keylessApply.revisionId);
+    expect(reviewed.dependencies).toContainEqual({
+      kind: 'provider-vault-key',
+      target: secretRef,
+      status: 'initial-provision',
+      detail: 'v1',
+    });
+    expect(reviewed.dependencies).toContainEqual(
+      expect.objectContaining({
+        kind: 'provider-gateway-route-bound',
+        status: 'resolved',
+      })
+    );
+
+    const firstApiKey = `prov-first-key-after-keyless-${randomUUID()}`;
+    const firstKeySha256 = createHash('sha256').update(firstApiKey).digest('hex');
+    const firstKeyReqId = randomUUID();
+    const appliedObserved = await observeEmittedLogs(async () =>
+      ConfigApplyResponseSchema.parse(
+        await boot.client.operations['config.apply']({
+          requestId: firstKeyReqId,
+          key: provKey,
+          expectedReadSet: reviewed,
+          text: firstKeyText,
+          remove: false,
+          reason: 'Add first Vault API key to keyless provider',
+          initialProviderApiKey: firstApiKey,
+        })
+      )
+    );
+    const applied = appliedObserved.result;
+    expect(applied.replayed).toBe(false);
+    expect(applied.predecessorId).toBe(keylessApply.revisionId);
+    expect(JSON.stringify(applied)).not.toContain(firstApiKey);
+    expect(JSON.stringify(applied)).not.toContain(firstKeySha256);
+    expect(appliedObserved.output).not.toContain(firstApiKey);
+    expect(appliedObserved.output).not.toContain(firstKeySha256);
+
+    // Every non-credential field and the Gateway document/revision stay byte-identical.
+    const afterRead = ConfigReadResponseSchema.parse(
+      await boot.client.operations['config.read']({ key: provKey })
+    );
+    const { credentialSource: _beforeCred, ...beforeOtherFields } = keylessRead.document as Record<
+      string,
+      unknown
+    >;
+    const { credentialSource: afterCred, ...afterOtherFields } = afterRead.document as Record<
+      string,
+      unknown
+    >;
+    expect(afterOtherFields).toEqual(beforeOtherFields);
+    expect(afterCred).toEqual({ kind: 'vault-key', secretRef });
+    expect(afterRead.providerKeyBinding).toEqual({
+      secretRef,
+      state: 'active',
+      materialVersion: 1,
+    });
+    const gwAfter = await boot.client.operations['config.read']({ key: gwKey });
+    expect(gwAfter.currentRevisionId).toBe(gwPinnedBefore.currentRevisionId);
+    expect(gwAfter.document).toEqual(gwPinnedBefore.document);
+
+    // Live runtime snapshot and Vault material are active together; persisted rows hold no secret or digest.
+    expect(boot.runtimeConfig.current().providerRegistry.get('prov_keyless_later')?.secretRef).toBe(
+      secretRef
+    );
+    const opened = await boot.vault.backend().resolve({
+      referenceId: refId,
+      owner: { ownerScope: 'server' },
+    });
+    expect(vaultSecretMaterialToString(opened)).toBe(firstApiKey);
+    if (opened instanceof Uint8Array) opened.fill(0);
+    expect(boot.vault.backend().knownSecrets().get(refId)?.refusal).toBeNull();
+
+    const checkDb = new Database(coreDbPath(boot.dataRoot), { readonly: true });
+    try {
+      const persistedDump = JSON.stringify({
+        revisions: checkDb
+          .prepare(`SELECT * FROM config_revisions WHERE instance_id = ?`)
+          .all('prov_keyless_later'),
+        bodies: checkDb
+          .prepare(`SELECT * FROM config_provider_bodies WHERE provider_id = ?`)
+          .all('prov_keyless_later'),
+        decisions: checkDb
+          .prepare(`SELECT * FROM permission_decisions WHERE decision_id = ?`)
+          .all(applied.decisionId),
+        audits: checkDb
+          .prepare(`SELECT * FROM audit_events WHERE audit_event_id = ?`)
+          .all(applied.auditEventId),
+        receipts: checkDb
+          .prepare(`SELECT * FROM idempotency_requests WHERE request_id = ?`)
+          .all(firstKeyReqId),
+      });
+      expect(persistedDump).not.toContain(firstApiKey);
+      expect(persistedDump).not.toContain(firstKeySha256);
+    } finally {
+      checkDb.close();
+    }
+
+    // Stale pre-key revision on the keyless path conflicts 409 with zero new Vault rows.
+    const staleRefId = allocateEntityId('vault');
+    await expect(
+      boot.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: provKey,
+        expectedReadSet: reviewed,
+        text: JSON.stringify({
+          ...(keylessRead.document as Record<string, unknown>),
+          credentialSource: { kind: 'vault-key', secretRef: `vault://${staleRefId}` },
+        }),
+        remove: false,
+        reason: 'Stale revision on keyless first-key path',
+        initialProviderApiKey: 'stale-keyless-secret',
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'config_revision_conflict' });
+    expect(
+      await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, staleRefId)
+    ).toBeUndefined();
+
+    // Non-API-key active profile (local with credentialSource: none) cannot convert via initialProviderApiKey.
+    const localKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_local_none',
+    };
+    const localBefore = await boot.client.operations['config.read']({ key: localKey });
+    const localCreated = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        requestId: randomUUID(),
+        key: localKey,
+        expectedReadSet: localBefore.readSet,
+        text: JSON.stringify({
+          schemaVersion: 2,
+          id: 'prov_local_none',
+          kind: 'local',
+          displayName: 'Local None',
+          models: ['local-chat'],
+          credentialSource: { kind: 'none' },
+        }),
+        remove: false,
+        reason: 'Create keyless local provider',
+      })
+    );
+    const localVaultRefId = allocateEntityId('vault');
+    await expect(
+      boot.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: localKey,
+        expectedReadSet: localCreated.readSet!,
+        text: vaultKeyProviderText(
+          'prov_local_none',
+          'Attempt Convert Local',
+          `vault://${localVaultRefId}`
+        ),
+        remove: false,
+        reason: 'Refuse converting local provider via initialProviderApiKey',
+        initialProviderApiKey: 'refused-local-convert-secret',
+      })
+    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+    expect(
+      await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, localVaultRefId)
+    ).toBeUndefined();
+  });
+
+  it('recreates a previously removed provider with its removal revision as predecessor and a fresh Vault API key atomically', async () => {
+    const boot = await bootRealComposedCore('local');
+    const provKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_removed_recreate',
+    };
+    const before = await boot.client.operations['config.read']({ key: provKey });
+    await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        requestId: randomUUID(),
+        key: provKey,
+        expectedReadSet: before.readSet,
+        text: JSON.stringify({
+          schemaVersion: 2,
+          id: 'prov_removed_recreate',
+          kind: 'custom',
+          displayName: 'Initial Keyless',
+          models: ['gpt-5.1'],
+          credentialSource: { kind: 'none' },
+        }),
+        remove: false,
+        reason: 'Create provider before removal',
+      })
+    );
+    const activeRead = await boot.client.operations['config.read']({ key: provKey });
+    const removed = ConfigApplyResponseSchema.parse(
+      await boot.client.operations['config.apply'](
+        await reviewConfigWrite(boot.client.operations, {
+          requestId: randomUUID(),
+          key: provKey,
+          expectedReadSet: activeRead.readSet,
+          text: null,
+          remove: true,
+          reason: 'Remove provider before recreating with key',
+        })
+      )
+    );
+    expect(removed.removed).toBe(true);
+
+    const removedRead = ConfigReadResponseSchema.parse(
+      await boot.client.operations['config.read']({ key: provKey })
+    );
+    expect(removedRead.currentRevisionId).toBe(removed.revisionId);
+    expect(removedRead.selectedRevision?.removed).toBe(true);
+
+    const refId = allocateEntityId('vault');
+    const secretRef = `vault://${refId}`;
+    const recreateText = vaultKeyProviderText(
+      'prov_removed_recreate',
+      'Recreated With Key',
+      secretRef
+    );
+
+    // Omitting the observed removal revision (expectedRevision: null) conflicts 409.
+    await expect(
+      boot.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: provKey,
+        expectedReadSet: {
+          expectedRevision: null,
+          targetGeneration: removedRead.targetGeneration,
+          dependencies: [
+            {
+              kind: 'provider-vault-key',
+              target: secretRef,
+              status: 'initial-provision',
+              detail: 'v1',
+            },
+          ],
+        },
+        text: recreateText,
+        remove: false,
+        reason: 'Null expected revision must fail on removal tombstone',
+        initialProviderApiKey: 'stale-null-secret',
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'config_revision_conflict' });
+    expect(await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, refId)).toBeUndefined();
+
+    const reviewed = await reviewConfigSet(boot.client.operations, {
+      key: provKey,
+      text: recreateText,
+      remove: false,
+      expectedReadSet: removedRead.readSet,
+    });
+    expect(reviewed.expectedRevision).toBe(removed.revisionId);
+
+    const recreatedKey = `prov-recreated-key-${randomUUID()}`;
+    const recreated = ConfigApplyResponseSchema.parse(
+      await boot.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: provKey,
+        expectedReadSet: reviewed,
+        text: recreateText,
+        remove: false,
+        reason: 'Recreate previously removed provider with first API key',
+        initialProviderApiKey: recreatedKey,
+      })
+    );
+    expect(recreated.removed).toBe(false);
+    expect(recreated.predecessorId).toBe(removed.revisionId);
+    expect(
+      boot.runtimeConfig.current().providerRegistry.get('prov_removed_recreate')?.secretRef
+    ).toBe(secretRef);
+    const opened = await boot.vault.backend().resolve({
+      referenceId: refId,
+      owner: { ownerScope: 'server' },
+    });
+    expect(vaultSecretMaterialToString(opened)).toBe(recreatedKey);
+    if (opened instanceof Uint8Array) opened.fill(0);
+    expect(boot.vault.backend().knownSecrets().get(refId)?.refusal).toBeNull();
+  });
+
+  it.each(['active Vault reference', 'shipped-absent Vault reference'] as const)(
+    'refuses initialProviderApiKey on a provider that already has an %s (409 stale first, then 400 naming vault.provider-api-key-set with zero effects)',
+    async (mode) => {
+      const boot = await bootRealComposedCore('local');
+      let provKey: ConfigEntityKey;
+      let existingSecretRef: string;
+      let currentRead: ReturnType<typeof ConfigReadResponseSchema.parse>;
+
+      if (mode === 'active Vault reference') {
+        provKey = {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'provider',
+          instanceId: 'prov_already_active_ref',
+        };
+        const before = await boot.client.operations['config.read']({ key: provKey });
+        const initRefId = allocateEntityId('vault');
+        existingSecretRef = `vault://${initRefId}`;
+        await boot.client.operations['config.apply'](
+          await reviewConfigWrite(boot.client.operations, {
+            requestId: randomUUID(),
+            key: provKey,
+            expectedReadSet: before.readSet,
+            text: vaultKeyProviderText('prov_already_active_ref', 'Active Ref', existingSecretRef),
+            remove: false,
+            reason: 'Create active key-backed provider',
+            initialProviderApiKey: 'existing-active-secret',
+          })
+        );
+        currentRead = ConfigReadResponseSchema.parse(
+          await boot.client.operations['config.read']({ key: provKey })
+        );
+        expect(currentRead.providerKeyBinding?.state).toBe('active');
+      } else {
+        provKey = {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'provider',
+          instanceId: 'openai',
+        };
+        currentRead = ConfigReadResponseSchema.parse(
+          await boot.client.operations['config.read']({ key: provKey })
+        );
+        existingSecretRef = (
+          currentRead.document as { credentialSource: { kind: string; secretRef: string } }
+        ).credentialSource.secretRef;
+        expect(currentRead.providerKeyBinding?.state).toBe('absent');
+      }
+
+      const freshRefId = allocateEntityId('vault');
+      const freshSecretRef = `vault://${freshRefId}`;
+      const candidateWithFreshRef = JSON.stringify({
+        ...(currentRead.document as Record<string, unknown>),
+        credentialSource: { kind: 'vault-key', secretRef: freshSecretRef },
+      });
+
+      // Stale revision check runs BEFORE the already-has-key-reference 400 refusal.
+      await expect(
+        boot.client.operations['config.apply']({
+          requestId: randomUUID(),
+          key: provKey,
+          expectedReadSet: {
+            ...currentRead.readSet,
+            expectedRevision: `sha256:${'d'.repeat(64)}`,
+          },
+          text: candidateWithFreshRef,
+          remove: false,
+          reason: 'Stale revision must conflict before key-reference refusal',
+          initialProviderApiKey: 'stale-refused-secret',
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'config_revision_conflict' });
+
+      // Exact current revision refuses 400 invalid_request naming vault.provider-api-key-set
+      // both with a fresh secretRef and with the profile's existing secretRef, with zero effects.
+      for (const candidateSecretRef of [freshSecretRef, existingSecretRef]) {
+        const candidateText = JSON.stringify({
+          ...(currentRead.document as Record<string, unknown>),
+          credentialSource: { kind: 'vault-key', secretRef: candidateSecretRef },
+        });
+        await expect(
+          boot.client.operations['config.apply']({
+            requestId: randomUUID(),
+            key: provKey,
+            expectedReadSet: currentRead.readSet,
+            text: candidateText,
+            remove: false,
+            reason: 'Refuse initialProviderApiKey on profile that already has a key reference',
+            initialProviderApiKey: 'refused-second-key-secret',
+          })
+        ).rejects.toMatchObject({
+          status: 400,
+          code: 'invalid_request',
+          message: expect.stringMatching(/vault\.provider-api-key-set/i),
+        });
+      }
+
+      const afterRead = ConfigReadResponseSchema.parse(
+        await boot.client.operations['config.read']({ key: provKey })
+      );
+      expect(afterRead.currentRevisionId).toBe(currentRead.currentRevisionId);
+      expect(afterRead.providerKeyBinding).toEqual(currentRead.providerKeyBinding);
+      expect(
+        await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, freshRefId)
+      ).toBeUndefined();
+    }
+  );
 });

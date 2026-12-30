@@ -557,7 +557,6 @@ export function createConfigOperationImplementations(
         input.key.ownerId === 'server' &&
         input.key.kind === 'provider' &&
         !input.remove &&
-        input.expectedReadSet.expectedRevision === null &&
         input.rollbackSourceRevisionId === undefined &&
         input.approvedCandidateId === undefined &&
         input.expectedProviderKey === undefined &&
@@ -794,6 +793,18 @@ export function createConfigOperationImplementations(
           }
         }
       } catch (error) {
+        if (
+          error instanceof OperationError &&
+          error.code === 'invalid_request' &&
+          error.storageCheck === 'config-provider-key-already-referenced'
+        ) {
+          throw new OperationError(
+            'invalid_request',
+            'This provider profile already has a Vault API-key reference. Update its API key through vault.provider-api-key-set instead.',
+            400,
+            { cause: error }
+          );
+        }
         if (error instanceof OperationError && error.code === 'conflict') {
           if (error.storageCheck === 'config-expected-revision-stale') {
             throw new OperationError(
