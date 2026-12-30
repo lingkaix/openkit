@@ -371,8 +371,6 @@ describe('a stored switch of a group that Core cannot turn off', () => {
   });
 });
 
-const RETIRED_TO_CHANNEL = ['discord', 'notification'] as const;
-
 describe('a switch closing channel', () => {
   it('closes channel and leaves an unrelated switchable group open', async () => {
     const root = await copyRoot(seed.team.dataRoot);
@@ -409,10 +407,8 @@ describe('a new switch', () => {
       group,
       ['policy_switch_not_offered', group, 'night-rest'],
     ]),
-    ...RETIRED_TO_CHANNEL.map((group): [string, string[]] => [
-      group,
-      ['policy_switch_not_offered', group, 'night-rest'],
-    ]),
+    ['discord', ['configuration_request_rejected']],
+    ['notification', ['configuration_request_rejected']],
     ['no-such-group', ['configuration_request_rejected']],
   ])('is refused for the group %s, which Core cannot turn off', async (group, told) => {
     const { core } = open;
