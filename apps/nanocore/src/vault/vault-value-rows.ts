@@ -23,9 +23,10 @@ export const SESSION_COLUMNS = `${SESSION_VALUES}, m.created_at AS material_crea
 export function verifySessionFieldOwners(tx: StorageReadTx) {
   if (
     tx.get(`SELECT 1 FROM vault_session_fields f LEFT JOIN vault_material m USING(reference_id)
-    WHERE m.login_version IS NULL OR f.material_version<>m.material_version LIMIT 1`)
+    LEFT JOIN vault_references r ON r.reference_id=f.reference_id AND r.current_version=f.material_version
+    WHERE r.reference_id IS NULL OR m.login_version IS NULL OR f.material_version<>m.material_version LIMIT 1`)
   )
-    throw new Error('Vault session fields have no matching material.');
+    throw new Error('Vault session fields have no matching current material.');
 }
 
 function checkLogin(
