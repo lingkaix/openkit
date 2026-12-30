@@ -101,6 +101,32 @@ async fn missing_store_identity_with_external_history_refuses_a_new_instance() {
 }
 
 #[tokio::test]
+async fn reopening_requires_the_original_deployment_and_identity() {
+    let root = FixtureRoot::new("receipt-installation");
+    let inputs = crate::tests::loopback_session_inputs(&root.0, "http://127.0.0.1:1");
+    let (host, _) = EpochCoordinator::collection_fixture(&root.0);
+    let open = |context: &crate::exec_core::CredentialSelectionContext| {
+        ReceiptStore::open(
+            &root.0.join("receipts"),
+            &root.0.join("no-volumes"),
+            &inputs.rebuild_marker,
+            context,
+            host.physical_epoch(),
+        )
+    };
+    let original = &inputs.selection_context;
+    let instance = open(original).unwrap().instance_id().to_owned();
+    let mut deployment = original.clone();
+    deployment.deployment_id = "deployment-other".to_owned();
+    let mut identity = original.clone();
+    identity.identity_id = "integration_nanohost_other".to_owned();
+    for wrong in [deployment, identity] {
+        assert!(open(&wrong).is_err());
+        assert_eq!(open(original).unwrap().instance_id(), instance);
+    }
+}
+
+#[tokio::test]
 async fn a_new_host_starts_beside_what_an_earlier_installation_left() {
     let root = FixtureRoot::new("host-beside-earlier");
     let inputs = crate::tests::loopback_session_inputs(&root.0, "http://127.0.0.1:1");
