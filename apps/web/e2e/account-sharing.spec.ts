@@ -260,7 +260,9 @@ async function createWorkspace(page: Page, webUrl: string): Promise<string> {
   await page.getByRole('button', { name: 'Create workspace' }).click();
   const body = (await (await response).json()) as { id: string };
   await expect(page.getByRole('heading', { name: 'Needs you' })).toBeVisible();
-  await expect(page.getByText(workspaceName, { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole('main', { name: 'Workspace' }).getByText(workspaceName, { exact: true })
+  ).toBeVisible();
   return body.id;
 }
 
