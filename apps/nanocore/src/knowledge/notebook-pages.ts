@@ -794,8 +794,8 @@ export function openNotebook(
     if (suppressions.hidesPage(pageId)) throw new NotebookPageRefused('this page is not available');
     const current = pageId === OVERVIEW_PAGE_ID ? overview : (all.get(pageId) ?? null);
     if (!current) throw new NotebookPageRefused('this page was deleted');
-    if (current.isSensitive) throw new NotebookPageRefused('this page is marked sensitive');
     if (!current.isOpen) throw new NotebookPageRefused('this page is closed');
+    if (current.isSensitive) throw new NotebookPageRefused('this page is marked sensitive');
     let content = current.content;
     if (revision !== stored.revision) {
       const past = await notebook.readRevisionWithSourcesAsync(revision, {
