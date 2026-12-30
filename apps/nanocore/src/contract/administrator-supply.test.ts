@@ -5,6 +5,10 @@ import { join } from 'node:path';
 import { type ConfigReadSet, selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 import { formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { auditStorageOperations } from '../audit-events.js';
+import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { userTarget } from '../storage/workspace-target.js';
 import { arrangePolicy, restrictionOf } from '../test-support/conversation-policy.js';
 import {
   applyStandingConfig,
@@ -760,7 +764,7 @@ it('refuses standing configuration for workspace.read alone and for a restricted
   await core.stop();
 }, 120_000);
 
-it('refuses cross-owner configuration identically for present and absent targets and blocks administrators from writing another User preferences', async () => {
+it('hides other owners from members and records the administrator editing another User’s preferences', async () => {
   const { administrator, owner, member, outsider, workspaceId } = team;
   const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
 
@@ -899,25 +903,69 @@ it('refuses cross-owner configuration identically for present and absent targets
     }
   }
 
-  // An administrator cannot write another User's preferences (present or absent), while own preferences still work.
-  const adminWriteOther = await callBound(
-    core,
-    'config.apply',
-    {
-      requestId: randomUUID(),
-      key: presentUserKey,
-      expectedReadSet: ownerHead.readSet,
-      text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
-      remove: false,
-      reason: 'Administrator must not write another User preferences.',
-    },
-    administrator.session
+  const adminOwnKey = { ...presentUserKey, ownerId: administrator.userId };
+  const adminOwnHead = await readStandingConfig(core, administrator.session, adminOwnKey);
+  const target = { scopeKind: 'user', ownerId: owner.userId } as const;
+  const { manifest, files } = ok(
+    await core.call('config.bundle-export', target, administrator.session)
   );
+  const cleared = { schemaVersion: 1, workspaces: [] };
+  const edit = {
+    requestId: randomUUID(),
+    key: presentUserKey,
+    expectedReadSet: ownerHead.readSet,
+    text: JSON.stringify(cleared),
+    remove: false,
+    reason: 'Administrator clears the owner preferences.',
+  };
+  const apply = (operation: string, input: Record<string, unknown>) =>
+    callBound(core, operation, input, administrator.session);
+  const changed = ok(await apply('config.apply', edit));
+  expect(changed).toMatchObject({
+    outcome: 'active',
+    key: presentUserKey,
+    predecessorId: ownerHead.currentRevisionId,
+  });
+  expect(changed.revisionId).not.toBe(ownerHead.currentRevisionId);
+  expect(ok(await apply('config.apply', edit))).toMatchObject({
+    replayed: true,
+    revisionId: changed.revisionId,
+  });
+  const readOwner = async () =>
+    ok(await core.call('config.read', { key: presentUserKey }, owner.session));
+  const saved = await readOwner();
+  expect(saved.currentRevisionId).toBe(changed.revisionId);
+  expect(saved.document).toEqual(cleared);
+  expect(saved.selectedRevision).toMatchObject({
+    auditEventId: changed.auditEventId,
+    decisionId: changed.decisionId,
+  });
+
+  const bundleRequestId = randomUUID();
+  const { command, preview } = await reviewBundle(core, administrator.session, {
+    ...target,
+    manifest,
+    files,
+    requestId: bundleRequestId,
+    expectedReadSets: { 'user.preferences/default': saved.readSet },
+    reason: 'Administrator restores the owner preferences.',
+  });
+  expect(preview).toMatchObject({ dryRun: true, ...target, results: [{ key: presentUserKey }] });
+  expect((await readOwner()).currentRevisionId).toBe(changed.revisionId);
+  const restored = ok(await apply('config.bundle-apply', command));
+  expect(restored).toMatchObject({ dryRun: false, ...target, results: [{ key: presentUserKey }] });
+  expect(ok(await apply('config.bundle-apply', command))).toEqual(restored);
+  const ownerAfter = await readOwner();
+  expect(ownerAfter.currentRevisionId).toBe(restored.results[0].revisionId);
+  expect(ownerAfter.selectedRevision.predecessorId).toBe(changed.revisionId);
+  expect(ownerAfter.document).toEqual(ownerHead.document);
+
+  const absentRequestId = randomUUID();
   const adminWriteAbsent = await callBound(
     core,
     'config.apply',
     {
-      requestId: randomUUID(),
+      requestId: absentRequestId,
       key: absentUserKey,
       expectedReadSet: {
         expectedRevision: null,
@@ -930,16 +978,14 @@ it('refuses cross-owner configuration identically for present and absent targets
     },
     administrator.session
   );
-  expect(adminWriteOther.status).toBe(403);
-  expect(adminWriteOther.body?.code).not.toBe('bound_input_conflict');
   expect(adminWriteAbsent.status).toBe(403);
-  expect(adminWriteOther.body).toEqual(adminWriteAbsent.body);
-  expect(adminWriteOther.raw).not.toContain(userMarker);
-  const ownerAfter = await readStandingConfig(core, owner.session, presentUserKey);
-  expect(ownerAfter.currentRevisionId).toBe(ownerHead.currentRevisionId);
-
-  const adminOwnKey = { ...presentUserKey, ownerId: administrator.userId };
-  const adminOwnHead = await readStandingConfig(core, administrator.session, adminOwnKey);
+  expect(adminWriteAbsent.body?.code).not.toBe('bound_input_conflict');
+  for (const secret of [userMarker, ownerSaved.currentRevisionId!, ownerHead.targetGeneration]) {
+    expect(adminWriteAbsent.raw).not.toContain(secret);
+  }
+  expect(
+    (await readStandingConfig(core, administrator.session, adminOwnKey)).currentRevisionId
+  ).toBe(adminOwnHead.currentRevisionId);
   await applyStandingConfig(
     core,
     administrator.session,
@@ -949,6 +995,40 @@ it('refuses cross-owner configuration identically for present and absent targets
     'Administrator writes own preferences control.'
   );
   await core.stop();
+
+  // The User database owns these events. The Server Audit list does not include them.
+  const user = userTarget(core.dataRoot, owner.userId);
+  try {
+    const events = await getCoreStorageClient(core.dataRoot).read(
+      user,
+      auditStorageOperations.ops.list,
+      {
+        dbKey: user.dbKey,
+        caller: CORE_CALLER,
+      }
+    );
+    for (const [requestId, action, revision] of [
+      [edit.requestId, 'config.apply', saved.selectedRevision],
+      [bundleRequestId, 'config.bundle-apply', ownerAfter.selectedRevision],
+    ] as const) {
+      expect(
+        events.filter((event) => event.requestId === requestId && event.outcome === 'succeeded')
+      ).toMatchObject([
+        {
+          id: revision.auditEventId,
+          permissionDecisionId: revision.decisionId,
+          action,
+          actor: { kind: 'user', id: administrator.userId },
+          resource: `user:${owner.userId}:user.preferences:default`,
+        },
+      ]);
+    }
+    expect(
+      events.some((event) => event.requestId === absentRequestId && event.outcome === 'succeeded')
+    ).toBe(false);
+  } finally {
+    await shutdownCoreStorageClient(core.dataRoot);
+  }
 }, 120_000);
 
 it('refuses standing configuration saves and replays after losing authority without changing state or leaking evidence', async () => {
