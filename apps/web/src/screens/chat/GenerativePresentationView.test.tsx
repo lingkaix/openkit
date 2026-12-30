@@ -21,8 +21,19 @@ const ITEM = GenerativeUiReferenceItemSchema.parse({
   completedAt: '2026-09-09T00:00:00.000Z',
 });
 
-function Providers({ children, client }: { children: ReactNode; client: CoreClient }) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function presentationQueries() {
+  return new QueryClient({ defaultOptions: { queries: { retry: false } } });
+}
+
+function Providers({
+  children,
+  client,
+  queryClient = presentationQueries(),
+}: {
+  children: ReactNode;
+  client: CoreClient;
+  queryClient?: QueryClient;
+}) {
   return (
     <QueryClientProvider client={queryClient}>
       <CoreClientProvider client={client}>
@@ -78,7 +89,7 @@ describe('GenerativePresentationView', () => {
     });
   });
 
-  it('passes complete refresh and action selectors and retains the request id after a failed submit', async () => {
+  function renderDraft() {
     const modelMessage = {
       version: 'v0.9',
       updateDataModel: {
@@ -93,10 +104,8 @@ describe('GenerativePresentationView', () => {
       refreshUnavailable: false,
     };
     const refresh = vi.fn().mockResolvedValue(result);
-    const action = vi
-      .fn()
-      .mockRejectedValueOnce(new Error('Retry this write'))
-      .mockResolvedValue(result);
+    const action = vi.fn().mockResolvedValue(result);
+    const queryClient = presentationQueries();
     const client = {
       operations: {
         'generative-ui.get': vi.fn().mockResolvedValue({
@@ -158,10 +167,16 @@ describe('GenerativePresentationView', () => {
       },
     } as unknown as CoreClient;
     render(
-      <Providers client={client}>
+      <Providers client={client} queryClient={queryClient}>
         <GenerativePresentationView item={ITEM} />
       </Providers>
     );
+    return { action, refresh, result, modelMessage, queryClient };
+  }
+
+  it('passes complete refresh and action selectors and retains the request id after a failed submit', async () => {
+    const { action, refresh, modelMessage } = renderDraft();
+    action.mockRejectedValueOnce(new Error('Retry this write'));
     const note = await screen.findByRole('textbox', { name: 'Draft note' });
     fireEvent.change(note, { target: { value: 'Unsaved draft' } });
     expect(modelMessage.updateDataModel.value.records[0]!.data.note).toBe('Saved');
@@ -198,6 +213,59 @@ describe('GenerativePresentationView', () => {
     });
     expect(action.mock.calls[1][0].requestId).toBe(action.mock.calls[0][0].requestId);
     await waitFor(() => expect(screen.queryByText('Retry this write')).not.toBeInTheDocument());
+  });
+
+  it('uses the committed revision for the next edit after overlapping Refresh and Save', async () => {
+    const { action, refresh, result, modelMessage, queryClient } = renderDraft();
+    let finishRefresh!: (reply: typeof result) => void;
+    let finishSave!: (reply: typeof result) => void;
+    refresh.mockImplementation(
+      () =>
+        new Promise<typeof result>((resolve) => {
+          finishRefresh = resolve;
+        })
+    );
+    action.mockImplementation(
+      () =>
+        new Promise<typeof result>((resolve) => {
+          finishSave = resolve;
+        })
+    );
+    const note = await screen.findByRole('textbox', { name: 'Draft note' });
+    fireEvent.change(note, { target: { value: 'Unsaved draft' } });
+    expect(modelMessage.updateDataModel.value.records[0]!.data.note).toBe('Saved');
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh proof' }));
+    await waitFor(() => expect(refresh).toHaveBeenCalledTimes(1));
+    fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
+    await waitFor(() => expect(action).toHaveBeenCalledTimes(1));
+    expect(action.mock.calls[0][0]).toMatchObject({
+      action: { context: { expectedRecordRevision: 1, values: { note: 'Unsaved draft' } } },
+    });
+    await act(async () => {
+      finishRefresh(result);
+    });
+    await waitFor(() =>
+      expect(queryClient.getMutationCache().findAll({ status: 'success' })).toHaveLength(1)
+    );
+    const updated = structuredClone(result);
+    updated.messages[0].updateDataModel.value.records[0] = {
+      revision: 2,
+      data: { note: 'Unsaved draft' },
+    };
+    updated.observedAt = '2026-10-03T00:00:01.000Z';
+    await act(async () => {
+      finishSave(updated);
+    });
+    await waitFor(() =>
+      expect(queryClient.getMutationCache().findAll({ status: 'success' })).toHaveLength(2)
+    );
+    const current = screen.getByRole('textbox', { name: 'Draft note' });
+    fireEvent.change(current, { target: { value: 'Next edit' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
+    await waitFor(() => expect(action).toHaveBeenCalledTimes(2));
+    expect(action.mock.calls[1][0]).toMatchObject({
+      action: { context: { expectedRecordRevision: 2, values: { note: 'Next edit' } } },
+    });
   });
 
   it('allocates a fresh request id after a typed Core failure and a second submit', async () => {
