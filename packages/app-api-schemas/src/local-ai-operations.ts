@@ -66,10 +66,7 @@ export type LocalAiStatus = z.infer<typeof LocalAiStatusOutputSchema>;
 
 const serverAdmin = {
   credentials: ['local-user', 'user-session', 'deployment-administrator'],
-  scope: { kind: 'server' },
   target: { kind: 'server' },
-  policyOperation: 'api.call',
-  binding: 'json',
   returnsOneTimeSecret: false,
   successStatus: 200,
 } as const;
@@ -82,7 +79,6 @@ export const LOCAL_AI_OPERATION_DEFINITIONS = {
     description: 'Read local speech and local LLM backend status.',
     inputSchema: z.object({}).strict(),
     outputSchema: LocalAiStatusOutputSchema,
-    mutating: false,
   },
   'local-ai.enable': {
     stability: 'release-coupled',
@@ -91,7 +87,6 @@ export const LOCAL_AI_OPERATION_DEFINITIONS = {
       'Accept the model license, download missing speech artifacts, and start the backend.',
     inputSchema: LocalAiEnableInputSchema,
     outputSchema: LocalAiStatusOutputSchema,
-    mutating: true,
   },
   'local-ai.disable': {
     stability: 'release-coupled',
@@ -99,6 +94,5 @@ export const LOCAL_AI_OPERATION_DEFINITIONS = {
     description: 'Stop one local backend and drop its published endpoint.',
     inputSchema: LocalAiDisableInputSchema,
     outputSchema: LocalAiStatusOutputSchema,
-    mutating: true,
   },
 } satisfies Record<string, OperationDefinition>;

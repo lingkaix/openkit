@@ -6,10 +6,7 @@ import type { OperationDefinition } from './operation-contract.js';
 const browserDecision = {
   stability: 'release-coupled',
   credentials: ['local-user', 'user-session'],
-  scope: { kind: 'user' },
   target: { kind: 'user' },
-  policyOperation: 'api.call',
-  binding: 'json',
   inputSensitivity: 'secret stdin',
   returnsOneTimeSecret: true,
   successStatus: 200,
@@ -23,7 +20,6 @@ export const MCP_OAUTH_OPERATION_DEFINITIONS = {
     ...browserDecision,
     description:
       'Check a desktop client’s request and show the Workspaces available to this person.',
-    mutating: false,
     inputSchema: z.strictObject({ query: z.string().min(1).max(16384) }),
     outputSchema: z.strictObject({
       ...preview,
@@ -38,7 +34,6 @@ export const MCP_OAUTH_OPERATION_DEFINITIONS = {
   'mcp.oauth-approve': {
     ...browserDecision,
     description: 'Allow or deny a desktop client’s request for access to selected Workspaces.',
-    mutating: true,
     inputSchema: z.strictObject({
       ...preview,
       choice: z.discriminatedUnion('decision', [

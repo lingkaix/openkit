@@ -154,7 +154,6 @@ export interface ApiOperationMetadata {
   readonly scope: OperationScope;
   readonly mutating: boolean;
   readonly policyOperation: OperationPolicy;
-  readonly usesBootstrapSecret: boolean;
   readonly exposure: OperationExposure;
   readonly insertionPoints?: OperationInsertionPoints;
 }
@@ -185,7 +184,6 @@ const channelRead = {
   scope: { kind: 'user' },
   mutating: false,
   policyOperation: 'api.call',
-  usesBootstrapSecret: false,
   exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },
 } as const satisfies ApiOperationMetadata;
 const channelWrite = { ...channelRead, mutating: true } as const;
@@ -199,7 +197,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'caller',
@@ -225,7 +222,6 @@ export const OPERATION_METADATA = deepFreeze({
     scope: { kind: 'authorized-workspace-set' },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },
   },
   'channel.receive': {
@@ -233,7 +229,6 @@ export const OPERATION_METADATA = deepFreeze({
     scope: { kind: 'authorized-workspace-set' },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },
   },
   'config.read': {
@@ -243,7 +238,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'runtime',
@@ -256,7 +250,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'runtime',
@@ -269,7 +262,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'runtime',
@@ -282,7 +274,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'runtime',
@@ -295,7 +286,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'runtime',
@@ -308,7 +298,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'runtime',
@@ -321,7 +310,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'runtime',
@@ -334,7 +322,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'runtime',
@@ -347,7 +334,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'runtime',
@@ -360,7 +346,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'runtime',
@@ -373,7 +358,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'runtime',
@@ -386,7 +370,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'runtime',
@@ -399,7 +382,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -413,7 +395,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -427,7 +408,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -441,7 +421,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -455,7 +434,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -469,7 +447,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -483,7 +460,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -497,7 +473,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -511,7 +486,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -525,7 +499,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -539,7 +512,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -553,7 +525,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -567,7 +538,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -581,7 +551,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'provider-subscription',
@@ -595,7 +564,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'local-ai',
@@ -609,7 +577,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'local-ai',
@@ -623,7 +590,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'local-ai',
@@ -637,7 +603,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'vault.admin',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -659,7 +624,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.admin',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -681,7 +645,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.admin',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -704,7 +667,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.use',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -727,7 +689,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.use',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -750,7 +711,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.use',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -773,7 +733,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -788,7 +747,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -803,7 +761,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.admin',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -823,7 +780,6 @@ export const OPERATION_METADATA = deepFreeze({
     scope: { kind: 'server' },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: { kind: 'independent', owner: 'vault' },
   },
   'vault.restore-confirm': {
@@ -831,7 +787,6 @@ export const OPERATION_METADATA = deepFreeze({
     scope: { kind: 'server' },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: { kind: 'independent', owner: 'vault' },
   },
   'vault.restore-declare-place': {
@@ -839,7 +794,6 @@ export const OPERATION_METADATA = deepFreeze({
     scope: { kind: 'server' },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: { kind: 'independent', owner: 'vault' },
   },
   'vault.status': {
@@ -849,7 +803,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -863,7 +816,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -877,7 +829,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -891,7 +842,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.admin',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -913,7 +863,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -928,7 +877,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.reveal',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -942,7 +890,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'vault.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -956,7 +903,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'vault.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -970,7 +916,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -984,7 +929,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -998,7 +942,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1012,7 +955,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.reveal',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1026,7 +968,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.withdraw',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1040,7 +981,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.withdraw',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1054,7 +994,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'vault.withdraw',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1068,7 +1007,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1082,7 +1020,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.withdraw',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1096,7 +1033,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'vault.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1111,7 +1047,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'vault.admin',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1126,7 +1061,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1141,7 +1075,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1156,7 +1089,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1171,7 +1103,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.withdraw',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1186,7 +1117,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.withdraw',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1201,7 +1131,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'vault.withdraw',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1216,7 +1145,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.admin',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1231,7 +1159,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.admin',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1245,7 +1172,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.admin',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1268,7 +1194,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.withdraw',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1283,7 +1208,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'vault.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1298,7 +1222,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'vault.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1313,7 +1236,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'vault.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1328,7 +1250,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'audit.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1342,7 +1263,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -1356,7 +1276,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'app',
@@ -1371,7 +1290,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'audit.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'environment',
@@ -1386,7 +1304,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'audit.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'environment',
@@ -1400,7 +1317,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'automation',
@@ -1416,7 +1332,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'automation',
@@ -1431,7 +1346,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'automation',
@@ -1447,7 +1361,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'automation',
@@ -1463,7 +1376,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'automation',
@@ -1478,7 +1390,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'automation',
@@ -1493,7 +1404,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'scheduler',
@@ -1508,7 +1418,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'scheduler',
@@ -1522,7 +1431,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'recovery',
@@ -1536,7 +1444,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'recovery',
@@ -1550,7 +1457,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -1565,7 +1471,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -1580,7 +1485,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -1595,7 +1499,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -1610,7 +1513,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -1625,7 +1527,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -1640,7 +1541,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -1655,7 +1555,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -1670,7 +1569,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -1685,7 +1583,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -1700,7 +1597,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'generative-ui',
@@ -1715,7 +1611,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'generative-ui',
@@ -1730,7 +1625,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'generative-ui',
@@ -1745,7 +1639,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'generative-ui',
@@ -1760,7 +1653,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'generative-ui',
@@ -1774,7 +1666,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1789,7 +1680,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1804,7 +1694,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.lifecycle',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1816,7 +1705,6 @@ export const OPERATION_METADATA = deepFreeze({
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     mutating: true,
     policyOperation: 'workspace.lifecycle',
-    usesBootstrapSecret: false,
     exposure: { kind: 'independent', owner: 'workspace' },
   },
   'workspace.archive': {
@@ -1827,7 +1715,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.lifecycle',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1842,7 +1729,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.lifecycle',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1857,7 +1743,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1871,7 +1756,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1886,7 +1770,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1901,7 +1784,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1916,7 +1798,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1933,7 +1814,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1948,7 +1828,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.export',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1963,7 +1842,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.export',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1978,7 +1856,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'membership.manage',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -1993,7 +1870,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'membership.manage',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2008,7 +1884,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'membership.manage',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2022,7 +1897,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'invitation.respond',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2036,7 +1910,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'invitation.respond',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2050,7 +1923,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'invitation.respond',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2065,7 +1937,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'membership.manage',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2079,7 +1950,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'invitation.respond',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2093,7 +1963,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'invitation.respond',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2108,7 +1977,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'membership.manage',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2122,7 +1990,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.leave',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2137,7 +2004,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.lifecycle',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2151,7 +2017,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'deployment.recover',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2165,7 +2030,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'deployment.recover',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2179,7 +2043,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'user',
@@ -2193,7 +2056,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'user',
@@ -2207,7 +2069,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'deployment.recover',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2222,7 +2083,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.lifecycle',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'workspace',
@@ -2237,7 +2097,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2252,7 +2111,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2267,7 +2125,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2282,7 +2139,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2297,7 +2153,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2312,7 +2167,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2327,7 +2181,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2342,7 +2195,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2357,7 +2209,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2372,7 +2223,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2387,7 +2237,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2402,7 +2251,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2417,7 +2265,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'thread',
@@ -2432,7 +2279,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'turn',
@@ -2447,7 +2293,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'turn',
@@ -2462,7 +2307,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'turn',
@@ -2477,7 +2321,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'turn',
@@ -2492,7 +2335,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2507,7 +2349,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2522,7 +2363,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2537,7 +2377,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2552,7 +2391,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2567,7 +2405,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2582,7 +2419,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2597,7 +2433,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2612,7 +2447,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2627,7 +2461,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2642,7 +2475,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.propose',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2657,7 +2489,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2672,7 +2503,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2687,7 +2517,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'review.apply',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2702,7 +2531,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'review.apply',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2717,7 +2545,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2732,7 +2559,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2747,7 +2573,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2762,7 +2587,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2777,7 +2601,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2792,7 +2615,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2807,7 +2629,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2822,7 +2643,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2837,7 +2657,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2852,7 +2671,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2867,7 +2685,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.mask',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2882,7 +2699,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.mask',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2897,7 +2713,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.mask',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2912,7 +2727,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2927,7 +2741,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'knowledge',
@@ -2941,7 +2754,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -2955,7 +2767,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -2969,7 +2780,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -2983,7 +2793,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -2997,7 +2806,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3011,7 +2819,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3025,7 +2832,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3039,7 +2845,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3053,7 +2858,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3067,7 +2871,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3081,7 +2884,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3095,7 +2897,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3109,7 +2910,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3123,7 +2923,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3137,7 +2936,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3151,7 +2949,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3165,7 +2962,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'memory',
@@ -3180,7 +2976,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'artifact.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3195,7 +2990,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'artifact.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3210,7 +3004,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'artifact.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3225,7 +3018,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'artifact.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3240,7 +3032,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'artifact.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3255,7 +3046,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'artifact.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3270,7 +3060,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'artifact.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3285,7 +3074,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'artifact.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3300,7 +3088,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'artifact.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3315,7 +3102,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'artifact.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3330,7 +3116,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'artifact.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3345,7 +3130,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'artifact.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3360,7 +3144,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'artifact.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3375,7 +3158,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'artifact.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3390,7 +3172,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'review.apply',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3405,7 +3186,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'review.apply',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'artifact',
@@ -3420,7 +3200,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3435,7 +3214,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3450,7 +3228,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3465,7 +3242,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3480,7 +3256,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3495,7 +3270,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3510,7 +3284,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3525,7 +3298,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3540,7 +3312,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3555,7 +3326,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3570,7 +3340,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3585,7 +3354,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3600,7 +3368,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3615,7 +3382,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3630,7 +3396,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'goal',
@@ -3645,7 +3410,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3660,7 +3424,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3675,7 +3438,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3690,7 +3452,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'review.apply',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3705,7 +3466,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3720,7 +3480,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3735,7 +3494,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3750,7 +3508,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3765,7 +3522,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3780,7 +3536,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3795,7 +3550,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3810,7 +3564,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3825,7 +3578,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'review.apply',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3840,7 +3592,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3855,7 +3606,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'sync',
@@ -3870,7 +3620,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'conversation',
@@ -3885,7 +3634,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'conversation',
@@ -3900,7 +3648,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'conversation',
@@ -3915,7 +3662,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'llm.gateway.use',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'composer',
@@ -3930,7 +3676,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'task',
@@ -3945,7 +3690,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'task',
@@ -3960,7 +3704,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'audit.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'attention',
@@ -3977,7 +3720,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'approval.respond',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'approval',
@@ -3991,7 +3733,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'approval.respond',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'question',
@@ -4005,7 +3746,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'approval.respond',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'pending-request',
@@ -4019,7 +3759,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'agent',
@@ -4034,7 +3773,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'agent',
@@ -4048,7 +3786,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'agent',
@@ -4062,7 +3799,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'agent',
@@ -4077,7 +3813,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4092,7 +3827,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4107,7 +3841,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4122,7 +3855,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4137,7 +3869,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4152,7 +3883,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4167,7 +3897,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4182,7 +3911,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4197,7 +3925,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4212,7 +3939,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4227,7 +3953,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4242,7 +3967,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4257,7 +3981,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4272,7 +3995,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4287,7 +4009,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4302,7 +4023,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4317,7 +4037,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4332,7 +4051,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4347,7 +4065,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4362,7 +4079,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4377,7 +4093,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4392,7 +4107,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4407,7 +4121,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4422,7 +4135,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'action.discover',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'action',
@@ -4437,7 +4149,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'action.discover',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'action',
@@ -4452,7 +4163,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'action.discover',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'action',
@@ -4467,7 +4177,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'action.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'action',
@@ -4482,7 +4191,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'action.execute',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'action',
@@ -4496,7 +4204,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4508,7 +4215,6 @@ export const OPERATION_METADATA = deepFreeze({
     scope: { kind: 'server' },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: { kind: 'switchable', owner: 'administration', group: 'administration' },
   },
   'administration.connector-worker-check': {
@@ -4516,7 +4222,6 @@ export const OPERATION_METADATA = deepFreeze({
     scope: { kind: 'body-workspace', field: 'workspaceId' },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: { kind: 'switchable', owner: 'administration', group: 'administration' },
   },
   'administration.connector-inspect': {
@@ -4526,7 +4231,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4540,7 +4244,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4554,7 +4257,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4568,7 +4270,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4582,7 +4283,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4596,7 +4296,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4610,7 +4309,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4624,7 +4322,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4638,7 +4335,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4652,7 +4348,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4666,7 +4361,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4680,7 +4374,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'administration',
@@ -4694,7 +4387,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -4708,7 +4400,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -4722,7 +4413,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -4736,7 +4426,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -4750,7 +4439,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -4764,7 +4452,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -4778,7 +4465,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -4792,7 +4478,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'vault',
@@ -4807,7 +4492,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4822,7 +4506,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4836,7 +4519,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'knowledge',
@@ -4849,7 +4531,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'knowledge',
@@ -4862,7 +4543,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'thread',
@@ -4875,7 +4555,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'thread',
@@ -4888,7 +4567,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'turn',
@@ -4901,7 +4579,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'knowledge',
@@ -4914,7 +4591,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'review.apply',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'knowledge',
@@ -4927,7 +4603,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.mask',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'knowledge',
@@ -4940,7 +4615,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.mask',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'knowledge',
@@ -4953,7 +4627,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'knowledge.mask',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'knowledge',
@@ -4966,7 +4639,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'knowledge.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'knowledge',
@@ -4980,7 +4652,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -4995,7 +4666,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -5010,7 +4680,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -5025,7 +4694,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -5040,7 +4708,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -5055,7 +4722,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -5070,7 +4736,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'catalog',
@@ -5085,7 +4750,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -5100,7 +4764,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -5115,7 +4778,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -5130,7 +4792,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -5145,7 +4806,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'kernel',
@@ -5160,7 +4820,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'worker',
@@ -5175,7 +4834,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'audit.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'usage',
@@ -5190,7 +4848,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'audit.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'audit',
@@ -5204,7 +4861,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'audit',
@@ -5219,7 +4875,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'audit.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'evidence',
@@ -5234,7 +4889,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'audit.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'evidence',
@@ -5249,7 +4903,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'audit.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'permission',
@@ -5264,7 +4917,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'audit.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'permission',
@@ -5278,7 +4930,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'permission',
@@ -5293,7 +4944,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'material',
@@ -5308,7 +4958,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'material',
@@ -5323,7 +4972,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'material',
@@ -5338,7 +4986,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'material',
@@ -5353,7 +5000,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'material',
@@ -5368,7 +5014,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'material',
@@ -5383,7 +5028,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'thread.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'material',
@@ -5398,7 +5042,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'material',
@@ -5413,7 +5056,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'material',
@@ -5428,7 +5070,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'material',
@@ -5443,7 +5084,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'material',
@@ -5458,7 +5098,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'artifact.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'evaluation',
@@ -5473,7 +5112,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'artifact.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'evaluation',
@@ -5488,7 +5126,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'artifact.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'evaluation',
@@ -5503,7 +5140,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'review.apply',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'evaluation',
@@ -5518,7 +5154,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'evaluation',
@@ -5533,7 +5168,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.write',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'switchable',
       owner: 'material',
@@ -5548,7 +5182,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'worker-environment',
@@ -5562,7 +5195,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'worker-environment',
@@ -5576,7 +5208,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'workspace.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'worker-environment',
@@ -5590,7 +5221,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'workspace.configure',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'worker-environment',
@@ -5603,7 +5233,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'worker-environment',
@@ -5616,7 +5245,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'worker-environment',
@@ -5629,7 +5257,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'worker-environment',
@@ -5642,7 +5269,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'administration',
@@ -5655,7 +5281,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'turn.run',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'administration',
@@ -5668,7 +5293,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'audit.read',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'administration',
@@ -5683,7 +5307,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'deployment.recover',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'administration',
@@ -5696,7 +5319,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'app-update',
@@ -5709,7 +5331,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'app-update',
@@ -5722,7 +5343,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'app-update',
@@ -5735,7 +5355,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'app-update',
@@ -5748,7 +5367,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'diagnostics',
@@ -5761,7 +5379,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'diagnostics',
@@ -5774,7 +5391,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'diagnostics',
@@ -5787,7 +5403,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'nanohost',
@@ -5800,7 +5415,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'nanohost',
@@ -5813,7 +5427,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'nanohost',
@@ -5826,7 +5439,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'nanohost',
@@ -5839,7 +5451,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'nanohost',
@@ -5852,7 +5463,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'nanohost',
@@ -5865,7 +5475,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'nanohost',
@@ -5878,7 +5487,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'nanohost',
@@ -5891,7 +5499,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'backup',
@@ -5904,7 +5511,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'backup',
@@ -5917,7 +5523,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'storage',
@@ -5930,7 +5535,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'workspace',
@@ -5943,7 +5547,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'workspace',
@@ -5956,7 +5559,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'workspace',
@@ -5969,7 +5571,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'workspace',
@@ -5982,7 +5583,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'workspace',
@@ -5995,7 +5595,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'workspace',
@@ -6008,7 +5607,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'workspace',
@@ -6021,7 +5619,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'workspace',
@@ -6034,7 +5631,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'workspace',
@@ -6047,7 +5643,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'token',
@@ -6060,7 +5655,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'token',
@@ -6073,7 +5667,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'user',
@@ -6086,7 +5679,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'token',
@@ -6099,7 +5691,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'token',
@@ -6112,7 +5703,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'token',
@@ -6125,7 +5715,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: true,
     exposure: {
       kind: 'independent',
       owner: 'bootstrap',
@@ -6138,7 +5727,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'credential',
@@ -6151,7 +5739,6 @@ export const OPERATION_METADATA = deepFreeze({
     },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: {
       kind: 'independent',
       owner: 'credential',
@@ -6162,7 +5749,6 @@ export const OPERATION_METADATA = deepFreeze({
     scope: { kind: 'user' },
     mutating: false,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
   },
   'mcp.oauth-approve': {
@@ -6170,7 +5756,6 @@ export const OPERATION_METADATA = deepFreeze({
     scope: { kind: 'user' },
     mutating: true,
     policyOperation: 'api.call',
-    usesBootstrapSecret: false,
     exposure: { kind: 'switchable', owner: 'mcp', group: 'mcp' },
   },
   'policy.write': {

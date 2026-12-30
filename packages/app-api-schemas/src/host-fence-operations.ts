@@ -78,7 +78,6 @@ const FencedHostSchema = z
 export const HOST_FENCE_OPERATION_DEFINITIONS = {
   'nanohost.fence-read': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
@@ -105,14 +104,10 @@ export const HOST_FENCE_OPERATION_DEFINITIONS = {
       })
       .strict(),
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'server' },
     target: { kind: 'deployment' },
-    policyOperation: 'api.call',
-    mutating: false,
   },
   'nanohost.fence': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
@@ -127,9 +122,6 @@ export const HOST_FENCE_OPERATION_DEFINITIONS = {
       .strict(),
     outputSchema: FencedHostSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'server' },
     target: { kind: 'deployment' },
-    policyOperation: 'api.call',
-    mutating: true,
   },
 } as const satisfies Record<string, OperationDefinition>;

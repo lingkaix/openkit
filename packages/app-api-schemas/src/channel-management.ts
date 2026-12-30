@@ -118,12 +118,8 @@ const desktopDeliveredMessage = z.strictObject({
 const signedIn = ['local-user', 'user-session'] as const;
 const boundary = {
   stability: 'release-coupled',
-  binding: 'json',
-  scope: { kind: 'user' },
   target: { kind: 'user' },
   credentials: [...signedIn, 'deployment-administrator'],
-  policyOperation: 'api.call',
-  mutating: true,
   successStatus: 200,
   returnsOneTimeSecret: false,
 } as const;
@@ -132,7 +128,6 @@ const boundary = {
 export const CHANNEL_MANAGEMENT_OPERATIONS = {
   'channel.list': {
     ...boundary,
-    mutating: false,
     description: 'List your Channels, available connections and their programs.',
     inputSchema: z.strictObject({}),
     outputSchema: z.strictObject({
@@ -226,7 +221,6 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
   'channel.pair-list': {
     ...boundary,
     credentials: signedIn,
-    mutating: false,
     description: 'List your desktop-agent Channel pairs and pending two-party confirmations.',
     inputSchema: z.strictObject({}),
     outputSchema: z.strictObject({
@@ -317,13 +311,9 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
   },
   'channel.send': {
     stability: 'release-coupled',
-    binding: 'json',
     remoteMcp: 'native',
-    scope: { kind: 'authorized-workspace-set' },
     target: { kind: 'authorized-workspaces' },
     credentials: ['user-bearer'],
-    policyOperation: 'workspace.write',
-    mutating: true,
     successStatus: 200,
     returnsOneTimeSecret: false,
     description:
@@ -346,13 +336,9 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
   },
   'channel.receive': {
     stability: 'release-coupled',
-    binding: 'json',
     remoteMcp: 'native',
-    scope: { kind: 'authorized-workspace-set' },
     target: { kind: 'authorized-workspaces' },
     credentials: ['user-bearer'],
-    policyOperation: 'workspace.read',
-    mutating: false,
     successStatus: 200,
     returnsOneTimeSecret: false,
     description:

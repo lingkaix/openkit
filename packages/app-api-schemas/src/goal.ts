@@ -105,14 +105,10 @@ const publicCredentials = [
 ] as const;
 const scoped = { workspaceId: WorkspaceIdSchema, threadId: ThreadIdSchema, goalId: id };
 const command = { ...scoped, requestId: RequestIdSchema };
-const scope = { kind: 'body-workspace', field: 'workspaceId' } as const;
 const target = { kind: 'addressed-thread', threadField: 'threadId', missing: 'not-found' } as const;
 const write = {
   credentials: publicCredentials,
-  scope,
   target,
-  policyOperation: 'workspace.write',
-  mutating: true,
   outputSchema: GoalViewSchema,
 } as const;
 
@@ -127,7 +123,6 @@ const GoalGraphViewSchema = z.object({
 export const GOAL_OPERATION_DEFINITIONS = {
   'goal.create': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -150,7 +145,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.intent.revise': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -169,7 +163,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.settings.update': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -186,7 +179,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.pause': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -202,7 +194,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.resume': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -217,7 +208,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.card.create': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -233,7 +223,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.card.edit': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -250,7 +239,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.card.cancel': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -270,7 +258,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.change.propose': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -289,7 +276,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.entry.add': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -306,7 +292,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.conversation.link': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -322,7 +307,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.cancel': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -342,7 +326,6 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.completion.accept': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...write,
@@ -359,14 +342,10 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.read': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     credentials: publicCredentials,
-    scope,
     target,
-    policyOperation: 'thread.read',
-    mutating: false,
     description:
       'Read the current Goal and optionally the readable inputs of one exact card revision.',
     inputSchema: z
@@ -380,14 +359,10 @@ export const GOAL_OPERATION_DEFINITIONS = {
   },
   'goal.graph': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     credentials: publicCredentials,
-    scope,
     target,
-    policyOperation: 'thread.read',
-    mutating: false,
     description:
       'Query blockers, parent ancestors, descendants, and replacement chain for one card on a Goal.',
     inputSchema: z.object({ ...scoped, cardId: id }).strict(),

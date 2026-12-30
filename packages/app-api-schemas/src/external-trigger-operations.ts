@@ -8,7 +8,6 @@ import type { OperationDefinition } from './operation-contract.js';
 export const EXTERNAL_TRIGGER_OPERATION_DEFINITIONS = {
   'automation.event-admit': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 202,
     description:
@@ -16,14 +15,11 @@ export const EXTERNAL_TRIGGER_OPERATION_DEFINITIONS = {
     inputSchema: AdmitExternalTriggerRequestSchema,
     outputSchema: AdmitExternalTriggerResponseSchema,
     credentials: ['worker-package'],
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: {
       kind: 'addressed-turn',
       threadField: 'threadId',
       turnField: 'turnId',
       lineage: 'turn',
     },
-    policyOperation: 'turn.run',
-    mutating: true,
   },
 } as const satisfies Record<string, OperationDefinition>;

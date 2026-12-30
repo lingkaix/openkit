@@ -57,7 +57,6 @@ export const WorkspaceResourcePolicyRequestSchema = ApprovalRequestSchema.extend
 export const RESOURCE_POLICY_OPERATION_DEFINITIONS = {
   'workspace.resource-access-request': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Request a named Workspace Thread access change without changing its assignments.',
@@ -77,14 +76,10 @@ export const RESOURCE_POLICY_OPERATION_DEFINITIONS = {
       'deployment-administrator',
       'worker-package',
     ],
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'addressed-thread', threadField: 'threadId', missing: 'not-found' },
-    policyOperation: 'workspace.write',
-    mutating: true,
   },
   'workspace.resource-access-apply': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
@@ -105,14 +100,6 @@ export const RESOURCE_POLICY_OPERATION_DEFINITIONS = {
       reloadStatus: RuntimeConfigReloadSummarySchema.shape.status,
     }),
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
-    scope: {
-      kind: 'opaque-child-workspace',
-      field: 'workspaceId',
-      childField: 'approvalRequestId',
-      childOwner: 'pending-request',
-    },
     target: { kind: 'workspace' },
-    policyOperation: 'workspace.configure',
-    mutating: true,
   },
 } as const satisfies Record<string, OperationDefinition>;

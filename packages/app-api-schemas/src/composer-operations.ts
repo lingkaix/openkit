@@ -41,16 +41,12 @@ export const ComposerTranscribeOutputSchema = z
 export const COMPOSER_OPERATION_DEFINITIONS = {
   'composer.transcribe': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Transcribe one audio clip into text for the composer draft.',
     inputSchema: ComposerTranscribeInputSchema,
     outputSchema: ComposerTranscribeOutputSchema,
     credentials: publicCredentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'optional-addressed-thread', threadField: 'threadId' },
-    policyOperation: 'llm.gateway.use',
-    mutating: true,
   },
 } satisfies Record<string, OperationDefinition>;

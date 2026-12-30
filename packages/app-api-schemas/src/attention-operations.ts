@@ -17,7 +17,6 @@ const workspaceSelector = { workspaceId: WorkspaceIdSchema };
 export const ATTENTION_OPERATION_DEFINITIONS = {
   'attention.list': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
@@ -25,9 +24,6 @@ export const ATTENTION_OPERATION_DEFINITIONS = {
     inputSchema: z.object(workspaceSelector).strict(),
     outputSchema: ListHumanAttentionResponseSchema,
     credentials: publicCredentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'audit.read',
-    mutating: false,
   },
 } as const satisfies Record<string, OperationDefinition>;

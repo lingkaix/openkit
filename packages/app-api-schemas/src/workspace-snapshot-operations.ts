@@ -372,9 +372,7 @@ const administration = {
   returnsOneTimeSecret: false,
   successStatus: 200,
   credentials: ['local-user', 'user-session', 'deployment-administrator'],
-  scope: { kind: 'server' },
   target: { kind: 'deployment' },
-  policyOperation: 'api.call',
 } as const;
 
 /**
@@ -386,8 +384,6 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
   'workspace.backup-capture': {
     stability: 'release-coupled',
     ...administration,
-    binding: 'json',
-    mutating: true,
     description: 'Capture one idle Workspace into an owned local operational backup.',
     inputSchema: z.strictObject({ ...localBackup, purpose: z.enum(['backup', 'move']) }),
     outputSchema: WorkspaceSnapshotReportSchema,
@@ -395,8 +391,6 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
   'workspace.backup-verify': {
     stability: 'release-coupled',
     ...administration,
-    binding: 'json',
-    mutating: false,
     description: 'Verify one owned local operational Workspace backup.',
     inputSchema: z.strictObject(localBackup),
     outputSchema: WorkspaceSnapshotReportSchema,
@@ -404,8 +398,6 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
   'workspace.backup-download': {
     stability: 'settled',
     ...administration,
-    binding: 'streaming',
-    mutating: false,
     description:
       'Download a sealed operational backup bundle as application/octet-stream; never an analytical V3 export.',
     inputSchema: z.strictObject(localBackup),
@@ -414,8 +406,6 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
   'workspace.backup-restore-preview': {
     stability: 'release-coupled',
     ...administration,
-    binding: 'json',
-    mutating: false,
     description:
       'List restorable backups for one Workspace and compare a selected backup against the live Workspace without modifying anything.',
     inputSchema: z
@@ -442,8 +432,6 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
   'workspace.backup-restore': {
     stability: 'release-coupled',
     ...administration,
-    binding: 'json',
-    mutating: true,
     description:
       'Publish a fresh database generation for an Archived Workspace from its verified local backup after confirming the compared restore choice.',
     inputSchema: z.strictObject({
@@ -461,8 +449,6 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
   'workspace.backup-remove': {
     stability: 'release-coupled',
     ...administration,
-    binding: 'json',
-    mutating: true,
     description:
       'Remove one backup of a Workspace for good, also the last one of a deleted Workspace. Nothing brings it back.',
     inputSchema: z.strictObject({
@@ -484,8 +470,6 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
   'workspace.recovery-inspect': {
     stability: 'release-coupled',
     ...administration,
-    binding: 'json',
-    mutating: false,
     description:
       'Show the proved result of one exact Workspace restore attempt and, separately, the current state and holds of the Workspace.',
     inputSchema: z.strictObject({
@@ -497,8 +481,6 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
   'workspace.recovery-finish': {
     stability: 'release-coupled',
     ...administration,
-    binding: 'json',
-    mutating: true,
     description:
       'Finish one exact stopped restore attempt identified by restoreOriginalKey and w7Revision, or let Core use a restored Workspace again.',
     inputSchema: z.strictObject({
@@ -512,8 +494,6 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
   'workspace.recovery-abandon': {
     stability: 'release-coupled',
     ...administration,
-    binding: 'json',
-    mutating: true,
     description:
       'Abandon one exact stopped restore attempt identified by restoreOriginalKey and w7Revision so the Workspace stays Archived as before.',
     inputSchema: z.strictObject({

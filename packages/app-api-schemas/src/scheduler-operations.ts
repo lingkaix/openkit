@@ -12,35 +12,26 @@ const credentials = [
   'user-bearer',
   'deployment-administrator',
 ] as const;
-const scope = { kind: 'body-workspace', field: 'workspaceId' } as const;
 const selectors = { workspaceId: WorkspaceIdSchema, queueEntryId: z.string().min(1) };
 const mutation = {
   credentials,
-  scope,
   target: { kind: 'scheduler-admission', field: 'queueEntryId' },
-  policyOperation: 'turn.run',
-  mutating: true,
   inputSchema: z.object(selectors).strict(),
 } as const;
 /** Public scheduler admission views and actions; queue lifecycle remains with NanoCore. */
 export const SCHEDULER_OPERATION_DEFINITIONS = {
   'scheduler.list': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'List queued and denied admissions for one Workspace.',
     credentials,
-    scope,
     target: { kind: 'workspace' },
-    policyOperation: 'workspace.read',
-    mutating: false,
     inputSchema: z.object({ workspaceId: WorkspaceIdSchema }).strict(),
     outputSchema: ListSchedulerAdmissionsResponseSchema,
   },
   'scheduler.cancel': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     ...mutation,

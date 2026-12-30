@@ -6,7 +6,6 @@ import type { OperationDefinition } from './operation-contract.js';
 export const WORKSPACE_ARCHIVE_OPERATION_DEFINITIONS = {
   'workspace.archive-download': {
     stability: 'settled',
-    binding: 'streaming',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Download one verified portable Workspace archive.',
@@ -15,9 +14,6 @@ export const WORKSPACE_ARCHIVE_OPERATION_DEFINITIONS = {
       .strict(),
     outputSchema: z.unknown(),
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'workspace.export',
-    mutating: false,
   },
 } as const satisfies Record<string, OperationDefinition>;

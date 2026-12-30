@@ -20,7 +20,6 @@ export const ENVIRONMENT_OPERATION_DEFINITIONS = {
     stability: 'settled',
     description:
       'List durable Agent Environment Package snapshots of a Workspace, or only those of one Turn.',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     inputSchema: z
@@ -28,15 +27,11 @@ export const ENVIRONMENT_OPERATION_DEFINITIONS = {
       .strict(),
     outputSchema: ListAgentEnvironmentPackageSnapshotsResponseSchema,
     credentials: publicCredentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'audit.read',
-    mutating: false,
   },
   'environment.snapshot-read': {
     stability: 'release-coupled',
     description: 'Read one Agent Environment Package snapshot.',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     inputSchema: z
@@ -44,9 +39,6 @@ export const ENVIRONMENT_OPERATION_DEFINITIONS = {
       .strict(),
     outputSchema: GetAgentEnvironmentPackageSnapshotResponseSchema,
     credentials: publicCredentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'audit.read',
-    mutating: false,
   },
 } as const satisfies Record<string, OperationDefinition>;

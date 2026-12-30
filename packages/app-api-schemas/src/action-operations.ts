@@ -97,7 +97,6 @@ const connectorOutputSchema = z.union([
 const target = pin.extend({ workspaceId: WorkspaceIdSchema });
 const invocation = target.extend({ arguments: z.record(z.string(), z.json()) });
 const read = {
-  binding: 'json',
   stability: 'release-coupled',
   returnsOneTimeSecret: false,
   successStatus: 200,
@@ -108,16 +107,13 @@ const read = {
     'deployment-administrator',
     'worker-package',
   ],
-  scope: { kind: 'body-workspace', field: 'workspaceId' },
   target: { kind: 'workspace' },
-  mutating: false,
 } as const;
 
 export const ACTION_OPERATION_DEFINITIONS = {
   'action.connector-check': {
     ...read,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
-    policyOperation: 'action.discover',
     description:
       'Compile and check one HTTP-OpenAPI connector proposal without storing, contacting the external system, or granting access.',
     inputSchema: z.strictObject({
@@ -175,7 +171,6 @@ export const ACTION_OPERATION_DEFINITIONS = {
   },
   'action.search': {
     ...read,
-    policyOperation: 'action.discover',
     description: 'Search visible Actions in one Workspace.',
     inputSchema: z.strictObject({
       workspaceId: WorkspaceIdSchema,
@@ -186,7 +181,6 @@ export const ACTION_OPERATION_DEFINITIONS = {
   },
   'action.describe': {
     ...read,
-    policyOperation: 'action.discover',
     description:
       'Describe one exact visible Action. External MCP write Actions require human approval in OpenKit by default.',
     inputSchema: target,
@@ -231,7 +225,6 @@ export const ACTION_OPERATION_DEFINITIONS = {
   },
   'action.read': {
     ...read,
-    policyOperation: 'action.read',
     description: 'Run one pinned read-only Action.',
     inputSchema: invocation.extend({ requestId: RequestIdSchema.optional() }),
     outputSchema: z.strictObject({
@@ -242,10 +235,8 @@ export const ACTION_OPERATION_DEFINITIONS = {
   },
   'action.call': {
     ...read,
-    policyOperation: 'action.execute',
     description:
       'Request one exact mutating Action. External MCP writes require human approval in OpenKit by default.',
-    mutating: true,
     inputSchema: invocation.extend({ requestId: RequestIdSchema }),
     outputSchema: z
       .strictObject({

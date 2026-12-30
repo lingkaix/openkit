@@ -16,15 +16,11 @@ export const APP_SEARCH_OPERATION_DEFINITIONS = {
     stability: 'settled',
     description:
       'Search authorized Workspaces and visible Threads, Items, Knowledge and Artifacts.',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     inputSchema: z.object({ query: z.string().default('') }).strict(),
     outputSchema: AppSearchResponseSchema,
     credentials: publicCredentials,
-    scope: { kind: 'authorized-workspace-set' },
     target: { kind: 'authorized-workspaces' },
-    policyOperation: 'workspace.read',
-    mutating: false,
   },
 } as const satisfies Record<string, OperationDefinition>;

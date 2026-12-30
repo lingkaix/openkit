@@ -15,16 +15,12 @@ const credentials = [
 export const WORKER_OPERATION_DEFINITIONS = {
   'worker.list': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Read current Workers visible in the selected Workspace.',
     inputSchema: z.object({ workspaceId: WorkspaceIdSchema }).strict(),
     outputSchema: WorkspaceWorkersResponseSchema,
     credentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'workspace.read',
-    mutating: false,
   },
 } as const satisfies Record<string, OperationDefinition>;
