@@ -56,7 +56,6 @@ export interface AdmittedConfigAuthority {
 
 /** The administrator ceiling never replaces Policy on the exact target. */
 export interface ResolvedConfigScopeAuthority {
-  readonly effect: 'evaluate';
   readonly requireServerAdmin: boolean;
   readonly target:
     | { readonly kind: 'server' }
@@ -190,7 +189,6 @@ export function resolveConfigScopeAuthority(
     (request.operation === 'config.bundle-apply' && !request.dryRun);
   if (scopeKind === 'server') {
     return {
-      effect: 'evaluate',
       requireServerAdmin: true,
       target: { kind: 'server' },
       policyOperation: 'api.call',
@@ -213,7 +211,6 @@ export function resolveConfigScopeAuthority(
   if (scopeKind === 'user') {
     const own = ownerId === actorUserId;
     return {
-      effect: 'evaluate',
       requireServerAdmin: !ordinary || (mutating && !own),
       target: own ? { kind: 'user' } : { kind: 'user', userId: ownerId },
       policyOperation: 'api.call',
@@ -230,7 +227,6 @@ export function resolveConfigScopeAuthority(
       request.operation === 'catalog.shared-mcp-set-disabled' ||
       request.operation === 'catalog.skill-candidate-decide');
   return {
-    effect: 'evaluate',
     requireServerAdmin: !ordinary && !localDecision,
     target: { kind: 'workspace', workspaceId: ownerId },
     policyOperation: proposal
