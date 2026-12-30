@@ -1,4 +1,3 @@
-import { SHIPPED_CONTEXT_PRESETS } from '@openkit/app-api-schemas';
 import {
   expandRestrictedOperations,
   PRODUCT_OPERATION_ACCESS_RIGHTS,
@@ -20,6 +19,7 @@ import {
   type PolicySubjectV1Schema,
   policySubjectMatchesPerson,
   policySubjectMatchesPrincipal,
+  SHIPPED_CONTEXT_PRESETS,
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import {

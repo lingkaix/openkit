@@ -1,4 +1,3 @@
-import type { ShippedContextPreset } from '@openkit/app-api-schemas';
 import {
   expandRestrictedOperations,
   PRODUCT_OPERATION_ACCESS_RIGHTS,
@@ -38,6 +37,7 @@ import {
   PolicySubjectV1Schema,
   policyGroupMemberSet,
   policySubjectMatchesPerson,
+  type ShippedContextPreset,
   UserIdSchema,
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';

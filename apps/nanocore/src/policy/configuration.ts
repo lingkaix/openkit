@@ -1,12 +1,10 @@
 import {
   OPERATION_DEFINITIONS,
-  type PolicyConfigurationWarning,
   type ProposeAdministrationConfigurationRequest,
-  SHIPPED_CONTEXT_PRESETS,
-  type ShippedContextPreset,
 } from '@openkit/app-api-schemas';
 import {
   allocateEntityId,
+  type PolicyConfigurationWarning,
   PolicyDigestV1Schema,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
@@ -14,6 +12,8 @@ import {
   type PolicyPermissionScopeSubjectV1Schema,
   PolicyWriteProposalV1Schema,
   policySubjectMatchesPerson,
+  SHIPPED_CONTEXT_PRESETS,
+  type ShippedContextPreset,
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';

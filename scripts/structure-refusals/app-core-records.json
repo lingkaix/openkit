@@ -1,0 +1,37 @@
+[
+  {
+    "scope": "packages/app-api-schemas/src/administration.ts",
+    "literal": "export {\n  PolicyConfigurationProposalSchema,",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/dashboard.ts",
+    "literal": "export { ListThreadItemsResponseSchema }",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/dashboard.ts",
+    "literal": "export type { ListThreadItemsResponse }",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/policy-revisions.ts",
+    "literal": "export { PolicyRevisionScopeSchema }",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/workspace-sync.ts",
+    "literal": "export type WorkspaceInputSnapshot =",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/workspace-sync.ts",
+    "literal": "export type WorkspaceMaterializationRecord =",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/workspace-snapshot-operations.ts",
+    "literal": "export type WorkspaceSnapshotReport =",
+    "allowedModules": []
+  }
+]

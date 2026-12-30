@@ -11,6 +11,7 @@ import {
   WorkspaceMoveW1ReceiptSchema,
   WorkspaceRestoreKnowledgeSchemaChangeSchema,
   WorkspaceRestoreVaultSchema,
+  type WorkspaceSnapshotReport,
   WorkspaceSnapshotReportSchema,
   WorkspaceSnapshotSelectionSchema,
 } from '@openkit/protocol/retained';

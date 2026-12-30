@@ -5,7 +5,6 @@ import {
   ConfigurationCandidateArtifactSchema,
   type ProposeAdministrationConfigurationRequest,
   ProposeAdministrationConfigurationRequestSchema,
-  ValidatedPolicyEditSchema,
 } from '@openkit/app-api-schemas';
 import {
   AgentConfigV2Schema,
@@ -16,7 +15,7 @@ import {
   ProviderConfigV2Schema,
   ProviderModelMetadataSchema,
 } from '@openkit/config-schema';
-import { PolicyDocumentV1Schema } from '@openkit/protocol';
+import { PolicyDocumentV1Schema, ValidatedPolicyEditSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import type { Actor } from '../auth/identity.js';
 import { OperationError } from '../operation-error-core.js';

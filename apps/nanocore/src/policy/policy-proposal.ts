@@ -1,5 +1,4 @@
-import type { ValidatedPolicyEdit } from '@openkit/app-api-schemas';
-import type { PolicyDocumentV1 } from '@openkit/protocol';
+import type { PolicyDocumentV1, ValidatedPolicyEdit } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { computeReviewContextDigest, type RevisionScope } from '../config/index.js';
 import type { StorageReadContext } from '../storage/core-write-operation-table.js';

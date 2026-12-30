@@ -4,12 +4,11 @@ import {
   type ConfigReadSet,
   ConfigReadSetSchema,
   ConfigurationGitFailureRefSchema,
-  type PolicyConfigurationProposalSchema,
   ProposeAdministrationConfigurationRequestSchema,
   WorkerGitReadConfigurationProposalSchema,
 } from '@openkit/app-api-schemas';
 import { type AgentConfigV2, getStandingConfigSchemaCatalog } from '@openkit/config-schema';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, type PolicyConfigurationProposalSchema } from '@openkit/protocol';
 import { z } from 'zod';
 
 import {
