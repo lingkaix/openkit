@@ -264,6 +264,22 @@ it('creates a paused fixed-interval schedule in the selected Workspace and exist
   expect(screen.getByText('Automation created paused.')).toBeInTheDocument();
 });
 
+it('keeps the lines of Worker input when a schedule is edited and reopened', async () => {
+  const user = userEvent.setup();
+  fixture();
+  await user.click(await screen.findByRole('button', { name: 'Edit Poll status' }));
+  const input = screen.getByLabelText('Edit worker input');
+  await user.clear(input);
+  await user.type(input, 'Inspect status{Enter}{Enter}List changes{Enter}');
+  await user.click(screen.getByRole('button', { name: 'Save changes' }));
+  await screen.findByText('Automation updated.');
+  await user.click(screen.getByRole('button', { name: 'Close edit' }));
+  await user.click(await screen.findByRole('button', { name: 'Edit Poll status' }));
+  expect(screen.getByLabelText('Edit worker input')).toHaveValue(
+    'Inspect status\n\nList changes\n'
+  );
+});
+
 it('edits paused bytes, resumes at an explicit UTC instant, pauses, then confirms deletion using current revisions', async () => {
   const user = userEvent.setup();
   const { operations } = fixture();

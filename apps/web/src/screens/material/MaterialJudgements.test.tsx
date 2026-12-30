@@ -99,6 +99,17 @@ it('applies one exact original UTF-16 range and displays the server resulting re
   expect(screen.getByText(resultDigest)).toBeVisible();
   expect(screen.getByText('human-editor')).toBeVisible();
 });
+it('applies a pasted replacement with its blank and final lines intact', async () => {
+  const user = await prepare();
+  const text = screen.getByRole('textbox', { name: 'Replacement text' });
+  await user.clear(text);
+  const replacementText = 'North\n\nSouth\n';
+  await user.paste(replacementText);
+  await user.click(screen.getByRole('button', { name: 'Apply range correction' }));
+  await waitFor(() => expect(correct).toHaveBeenCalledOnce());
+  expect(correct.mock.calls[0][0].replacementText).toBe(replacementText);
+});
+
 it('reports a stale correction without a resulting revision and keeps the typed replacement', async () => {
   correct.mockRejectedValue(new ApiCallError(409, 'internal', { code: 'stale' }));
   const user = await prepare();

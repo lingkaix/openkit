@@ -260,6 +260,20 @@ describe('Artifact version history', () => {
     expect(commit).toHaveBeenCalledTimes(1);
   });
 
+  it('sends pasted Version content with blank lines and a trailing newline', async () => {
+    mount();
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Create next version' }));
+    await user.clear(await screen.findByRole('textbox', { name: 'Version content' }));
+    const body = '# Summary\n\n  Ready.\n';
+    await user.paste(body);
+    await user.click(screen.getByRole('button', { name: /Publishing conversation/ }));
+    await user.click(await screen.findByRole('option', { name: 'Report discussion' }));
+    await user.click(screen.getByRole('button', { name: 'Save new version' }));
+    await waitFor(() => expect(commit).toHaveBeenCalledOnce());
+    expect(commit.mock.calls[0][0].content.body).toBe(body);
+  });
+
   it('retains the edited next-version draft and retries an uncertain commit with the same request', async () => {
     mount();
     const user = userEvent.setup();
