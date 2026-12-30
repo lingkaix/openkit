@@ -369,7 +369,7 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
         continue;
       }
       const actor: Actor = { kind: 'local', userId };
-      const authors = policyAuthorFacts({ runtimeConfig: services.runtimeConfig }, workspaceId);
+      const authors = policyAuthorFacts({ dataRoot }, workspaceId);
       const closed = await withWorkerWorkspaceMembership(
         services.admission,
         {

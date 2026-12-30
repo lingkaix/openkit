@@ -197,7 +197,7 @@ export function createExecutionModule(
     const extraUserIds = new Set<string>([actor.userId]);
     const includeAdminTokensForUserIds = new Set<string>();
     for (const workspaceId of uniqueWorkspaceIds) {
-      const authors = policyAuthorFacts({ runtimeConfig }, workspaceId);
+      const authors = policyAuthorFacts({ dataRoot }, workspaceId);
       for (const userId of authors.includeAdminTokensForUserIds ?? []) {
         includeAdminTokensForUserIds.add(userId);
       }
