@@ -1,0 +1,7 @@
+[
+  {
+    "scope": "production",
+    "file": "apps/nanocore/src/config/jsonc.ts",
+    "allowedModules": []
+  }
+]

@@ -15,7 +15,7 @@ import {
 } from '@openkit/config-schema';
 import { describe, expect, it } from 'vitest';
 import type { z } from 'zod';
-import { parseJsoncObject } from './jsonc.js';
+import { parseStrictConfigJsonc } from './config-spine-contract.js';
 import { type TolerantConfigKind, unknownConfigKeys } from './unknown-config-keys.js';
 
 const REPOSITORY_ROOT = fileURLToPath(new URL('../../../..', import.meta.url));
@@ -112,8 +112,9 @@ describe('nanocore-data-root-config.en.md full-file JSONC examples', () => {
     const seenHeadings = new Set<string>();
 
     for (const block of blocks) {
-      const parsed = parseJsoncObject(
+      const parsed = parseStrictConfigJsonc(
         block.source,
+        undefined,
         `${CONFIG_REFERENCE_PATH}:${block.startLine} (${block.heading})`
       );
       const isFullFile =
