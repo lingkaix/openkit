@@ -1,0 +1,8 @@
+[
+  {
+    "scope": "apps/web/src/screens/workspace/knowledge-client.ts",
+    "literal": "core.operations['knowledge.notebook.update']({",
+    "allowedModules": [],
+    "message": "Replay the original notebook edit command after an unknown outcome."
+  }
+]
