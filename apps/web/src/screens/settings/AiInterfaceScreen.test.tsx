@@ -2318,6 +2318,91 @@ describe('Gateway deployment-admin workflow', () => {
     expect(await screen.findByText('API key saved.')).toBeVisible();
   });
 
+  it('routes a subsequent replacement on the same mounted card to vault.provider-api-key-set after a lost keyless first-key save repeats from the notice, while keeping unsaved edits across ordinary refresh', async () => {
+    const user = userEvent.setup();
+    const providerKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'provider_demo',
+    };
+    const baseDoc = {
+      schemaVersion: 2,
+      id: 'provider_demo',
+      displayName: 'Demo provider',
+      kind: 'custom',
+      models: ['gpt-demo'],
+      defaultModel: 'gpt-demo',
+    };
+    let committedSecretRef: string | null = null;
+    const configReadMock = withGateway(async (key) =>
+      committedSecretRef
+        ? configRead(key, REV_2, {
+            ...baseDoc,
+            credentialSource: { kind: 'vault-key', secretRef: committedSecretRef },
+          })
+        : configRead(key, REV_PROVIDER, {
+            ...baseDoc,
+            credentialSource: { kind: 'none' },
+          })
+    );
+    const configApply = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockImplementationOnce(async (input: { text?: string | null }) => {
+        const parsed = JSON.parse(input.text!) as {
+          credentialSource: { kind: 'vault-key'; secretRef: string };
+        };
+        committedSecretRef = parsed.credentialSource.secretRef;
+        return configApplyResult(providerKey, REV_2, { replayed: true });
+      });
+    const providerApiKeySet = vi
+      .fn()
+      .mockResolvedValue({ configured: true, providerId: 'provider_demo' });
+    const client = makeClient({
+      operations: {
+        'config.read': configReadMock,
+        'config.apply': configApply,
+        'vault.provider-api-key-set': providerApiKeySet,
+      },
+    });
+    const { queryClient } = renderScreen(client);
+
+    // Ordinary refresh while editing a keyless draft keeps the typed input untouched.
+    const cardKeyField = await screen.findByLabelText('Provider API key');
+    await user.type(cardKeyField, API_KEY);
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: [...settingsKeys.aiInterface, 'provider-source', 'provider_demo'],
+      });
+    });
+    expect(cardKeyField).toHaveValue(API_KEY);
+
+    // First-key submit drops its reply; repeat from SettingsChangeNotices commits REV_2.
+    await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+    await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+    const noticeKeyField = await screen.findByLabelText('API key for provider_demo');
+    await user.type(noticeKeyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
+    await waitFor(() => expect(configApply).toHaveBeenCalledTimes(2));
+    expect(committedSecretRef).toBeTruthy();
+
+    // Next save on the SAME mounted card must call vault.provider-api-key-set against the
+    // committed secretRef, never a stale first-key config.apply.
+    const rotatedKey = ['rotated', 'provider', 'key', 'value'].join('-');
+    await waitFor(() => expect(cardKeyField).toBeEnabled());
+    await user.type(cardKeyField, rotatedKey);
+    await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+    await waitFor(() => expect(providerApiKeySet).toHaveBeenCalledTimes(1));
+    expect(providerApiKeySet).toHaveBeenCalledWith({
+      providerId: 'provider_demo',
+      expectedSecretRef: committedSecretRef,
+      apiKey: rotatedKey,
+    });
+    expect(configApply).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText('API key saved.')).toBeVisible();
+  });
+
   it('recreates a previously removed key-backed provider profile using its observed removal revision and initialProviderApiKey', async () => {
     const user = userEvent.setup();
     const removedRev = `sha256:${'8'.repeat(64)}`;

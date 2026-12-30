@@ -582,8 +582,23 @@ export function KeyProviderCard({
     retry: false,
   });
   const current = sourceQuery.data ?? null;
+  const { refetch: refetchSource } = sourceQuery;
   const [draft, setDraft] = useState<ConfigSource | null>(null);
-  const activeSource = draft ?? current;
+  const committedSource =
+    changeState.phase === 'committed'
+      ? (changeState.currentSources?.find(
+          (source) => source.key.kind === 'provider' && source.key.instanceId === profile.id
+        ) ?? null)
+      : null;
+  const latestCurrent =
+    committedSource &&
+    committedSource.exists &&
+    committedSource.currentRevisionId !== current?.currentRevisionId
+      ? committedSource
+      : current;
+  const awaitingCommittedSource =
+    changeState.phase === 'committed' && !committedSource && sourceQuery.isFetching;
+  const activeSource = draft ?? latestCurrent;
   const keyMode = inspectProviderKeyMode(activeSource?.document ?? null);
 
   const isSending = changeState.phase === 'sending';
@@ -609,18 +624,26 @@ export function KeyProviderCard({
     changeState.error.code === 'provider_api_key_reference_changed';
 
   useEffect(() => {
-    if (reloadedUnknown) {
+    if (reloadedUnknown || changeState.phase === 'committed') {
       setDraft(null);
     }
-  }, [reloadedUnknown]);
+    if (changeState.phase === 'committed') {
+      void refetchSource();
+    }
+  }, [reloadedUnknown, changeState.phase, refetchSource]);
 
   async function submitKeyReplacement() {
-    if (store.getState(changeId).phase === 'sending' || refusedNeedsReview || unfinishedElsewhere) {
+    if (
+      store.getState(changeId).phase === 'sending' ||
+      refusedNeedsReview ||
+      unfinishedElsewhere ||
+      awaitingCommittedSource
+    ) {
       return;
     }
     const submittedKey = key;
     if (!submittedKey.trim()) return;
-    const target = draft ?? current;
+    const target = draft ?? latestCurrent;
     if (!target || !target.document) return;
     const targetMode = inspectProviderKeyMode(target.document);
     if (targetMode.kind === 'unsupported') return;
@@ -660,8 +683,6 @@ export function KeyProviderCard({
           {
             initialProviderApiKey: submittedKey.trim(),
             onCommitted: () => {
-              setDraft(null);
-              void sourceQuery.refetch();
               onChanged();
             },
             onRefused: (refusedState) => {
@@ -756,7 +777,7 @@ export function KeyProviderCard({
                   : undefined
               }
               onChange={(value) => {
-                if (!draft && current) setDraft(current);
+                if (!draft && latestCurrent && !awaitingCommittedSource) setDraft(latestCurrent);
                 setKey(value);
                 feedback?.setRefusal(profile.id, null);
                 if (changeState.phase === 'committed') {
@@ -816,6 +837,7 @@ export function KeyProviderCard({
                   isDisabled={
                     disconnected ||
                     isSending ||
+                    awaitingCommittedSource ||
                     Boolean(unfinishedElsewhere) ||
                     (isUnknown && !reloadedUnknown) ||
                     refusedNeedsReview ||
