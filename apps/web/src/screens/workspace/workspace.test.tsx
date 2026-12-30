@@ -1,10 +1,16 @@
 import {
+  type ConfigReadSet,
   KnowledgeDerivedIndexesResponseSchema,
   operationHttpPath,
   ThreadDashboardResponseSchema,
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { allocateEntityId, ProductTurnSchema, ThreadSchema } from '@openkit/protocol';
+import {
+  allocateEntityId,
+  deriveEntityId,
+  ProductTurnSchema,
+  ThreadSchema,
+} from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -18,7 +24,7 @@ import { credentialsKey } from '../account/session';
 import { chatKeys } from '../chat/data';
 import { anchorFromSearch } from '../chat/timeline/window';
 import { useWorkspaceStore } from '../workspace-store';
-import { workspaceKeys } from './data';
+import { type WorkspaceCatalogSummary, workspaceKeys } from './data';
 import { patchKnowledgePageTitleBody } from './knowledge-okf';
 import {
   knowledgeNotebookPageFixture,
@@ -2694,6 +2700,73 @@ describe('Needs you (board 07)', () => {
     expect(screen.queryByRole('button', { name: 'Abort goal' })).not.toBeInTheDocument();
   });
 
+  it('shows the reviewed Artifact’s source Thread and returns to its Goal without deciding', async () => {
+    const user = userEvent.setup();
+    const { workspaceId, threadId, artifactId, artifactVersion } = ARTIFACT_INSPECTION_ROW;
+    const turnId = allocateEntityId('tu');
+    const reviewId = deriveEntityId('arev', [workspaceId, artifactId, artifactVersion]);
+    const row = {
+      ...ARTIFACT_INSPECTION_ROW,
+      id: `artifact-review:${reviewId}`,
+      reviewId,
+      turnId,
+      source: { ...ARTIFACT_INSPECTION_ROW.source, reviewId, turnId },
+    };
+    const contentDigest = `sha256:${'a'.repeat(64)}`;
+    const readArtifact = vi.fn().mockResolvedValue({
+      id: artifactId,
+      workspaceId,
+      threadId,
+      version: artifactVersion,
+      contentDigest,
+      title: 'Exact worker output',
+      content: { format: 'text', body: 'Exact output bytes.' },
+    });
+    const readReviews = vi.fn().mockResolvedValue({
+      reviews: [
+        {
+          workspaceId,
+          artifactId,
+          artifactVersion,
+          reviewId,
+          contentDigest,
+          sourceThreadId: threadId,
+          sourceTurnId: turnId,
+          decision: null,
+          materialProposal: null,
+        },
+      ],
+    });
+    const readGoal = vi.fn<CoreClient['operations']['goal.read']>().mockResolvedValue({
+      goal: null,
+      cards: [],
+      tasks: [],
+      requests: [],
+    });
+    const client = makeClient({
+      operations: {
+        'attention.list': vi.fn().mockResolvedValue({ items: [row] }),
+        'artifact.read': readArtifact,
+        'artifact.review-list': readReviews,
+        'goal.read': readGoal,
+      },
+    });
+    renderApp('/needs-you', client);
+    await user.click(await screen.findByRole('link', { name: 'Open goal' }));
+
+    expect(await screen.findByText('Exact output bytes.')).toBeInTheDocument();
+    expect(readArtifact.mock.calls).toEqual([[{ workspaceId, artifactId }]]);
+    expect(readReviews.mock.calls).toEqual([[{ workspaceId, artifactId }]]);
+    const provenance = screen.getByRole('complementary', { name: 'Provenance and review' });
+    expect(within(provenance).getByText(threadId, { exact: true })).toBeInTheDocument();
+    const back = screen.getByRole('link', { name: /back to goal/i });
+    expect(back).toHaveAttribute('href', `/w/${workspaceId}/t/${threadId}?lens=plan`);
+    await user.click(back);
+    expect(await screen.findByRole('heading', { name: 'Create Goal' })).toBeInTheDocument();
+    expect(readGoal.mock.calls).toEqual([[{ workspaceId, threadId }]]);
+    expect(client.operations['artifact.review.decide']).not.toHaveBeenCalled();
+  });
+
   describe('across every Workspace the user belongs to (pilot scenario 1)', () => {
     const B_QUESTION_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4b1';
     const B_TASK_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4b2';
@@ -3440,6 +3513,28 @@ async function changeLiveDirectoryFiles(input: HTMLInputElement, selected: File[
 }
 
 describe('Catalog', () => {
+  const reviewed: ConfigReadSet = {
+    expectedRevision: `sha256:${'1'.repeat(64)}`,
+    targetGeneration: `sha256:${'f'.repeat(64)}`,
+    dependencies: [
+      {
+        kind: 'policy',
+        target: 'server',
+        status: 'resolved',
+        revisionId: `sha256:${'e'.repeat(64)}`,
+      },
+    ],
+  };
+  const refreshed = { ...reviewed, expectedRevision: `sha256:${'2'.repeat(64)}` };
+  const emptyCatalog: WorkspaceCatalogSummary = {
+    revision: 2,
+    readSet: reviewed,
+    candidates: [],
+    skills: [],
+    mcp: [],
+    plugins: [],
+  };
+
   it('exposes whether Skill history is expanded', async () => {
     const user = userEvent.setup();
     const get = vi.fn().mockResolvedValue({
@@ -3474,9 +3569,7 @@ describe('Catalog', () => {
     const user = userEvent.setup();
     const importSkill = vi.fn().mockResolvedValue({});
     const selectSkill = vi.fn();
-    const get = vi
-      .fn()
-      .mockResolvedValue({ revision: 2, candidates: [], skills: [], mcp: [], plugins: [] });
+    const get = vi.fn<CoreClient['operations']['catalog.read']>().mockResolvedValue(emptyCatalog);
     renderApp(
       '/catalog',
       makeClient({
@@ -3508,6 +3601,7 @@ describe('Catalog', () => {
     expect(importSkill).toHaveBeenCalledWith({
       activate: false,
       displayName: 'Operations',
+      expectedReadSet: reviewed,
       requestId: expect.any(String),
       source: 'https://github.com/lingkaix/openkit/tree/main/skills',
       sourceSkillName: 'openkit-ops',
@@ -3615,10 +3709,11 @@ describe('Catalog', () => {
       },
     });
     const get = vi
-      .fn()
-      .mockResolvedValueOnce({ revision: 2, candidates: [], skills: [], mcp: [], plugins: [] })
+      .fn<CoreClient['operations']['catalog.read']>()
+      .mockResolvedValueOnce(emptyCatalog)
       .mockResolvedValue({
         revision: 3,
+        readSet: refreshed,
         candidates: [],
         skills: [
           {
@@ -3628,7 +3723,13 @@ describe('Catalog', () => {
             displayName: 'Repo guidelines',
             id: 'repo-guidelines',
             pinDigest: null,
-            versions: [{ createdAt: TIMESTAMP_NEW, digest: `sha256:${'a'.repeat(64)}` }],
+            versions: [
+              {
+                contentState: 'retained',
+                createdAt: TIMESTAMP_NEW,
+                digest: `sha256:${'a'.repeat(64)}`,
+              },
+            ],
           },
         ],
         mcp: [],
@@ -3650,6 +3751,7 @@ describe('Catalog', () => {
     expect(importSkill.mock.calls[0]?.[0]).toMatchObject({
       activate: true,
       displayName: 'Repo guidelines',
+      expectedReadSet: reviewed,
       tree: [
         expect.objectContaining({
           contentBase64: btoa('# Hello\n'),
@@ -3669,8 +3771,9 @@ describe('Catalog', () => {
     const select = vi.fn().mockResolvedValue({});
     const decide = vi.fn().mockResolvedValue({});
     const withdraw = vi.fn().mockResolvedValue({});
-    const catalog = {
+    const catalog: WorkspaceCatalogSummary = {
       revision: 7,
+      readSet: reviewed,
       skills: [
         {
           availability: 'available',
@@ -3680,8 +3783,8 @@ describe('Catalog', () => {
           displayName: 'Observed Skill',
           id: 'observed-skill',
           versions: [
-            { createdAt: TIMESTAMP_NEW, digest: currentDigest },
-            { createdAt: TIMESTAMP_NEW, digest: pinDigest },
+            { contentState: 'retained', createdAt: TIMESTAMP_NEW, digest: currentDigest },
+            { contentState: 'retained', createdAt: TIMESTAMP_NEW, digest: pinDigest },
           ],
         },
       ],
@@ -3694,6 +3797,9 @@ describe('Catalog', () => {
           summary: 'Observed candidate',
           createdAt: TIMESTAMP_NEW,
           disposition: 'proposed',
+          decision: null,
+          producer: { kind: 'agent', id: 'agent_scout' },
+          submitter: null,
         },
       ],
       mcp: [],
@@ -3718,6 +3824,7 @@ describe('Catalog', () => {
           workspaceId: WORKSPACE_A.id,
           skillId: 'observed-skill',
           digest: null,
+          expectedReadSet: reviewed,
           expectedPinDigest: pinDigest,
         })
       )
@@ -3729,6 +3836,7 @@ describe('Catalog', () => {
           workspaceId: WORKSPACE_A.id,
           skillId: 'observed-skill',
           digest: pinDigest,
+          expectedReadSet: reviewed,
           expectedCurrentDigest: currentDigest,
         })
       )
@@ -3738,6 +3846,7 @@ describe('Catalog', () => {
       expect(withdraw).toHaveBeenCalledWith({
         workspaceId: WORKSPACE_A.id,
         candidateId,
+        expectedReadSet: reviewed,
         requestId: expect.any(String),
       })
     );
@@ -3748,6 +3857,7 @@ describe('Catalog', () => {
           workspaceId: WORKSPACE_A.id,
           candidateId,
           decision: 'promoted',
+          expectedReadSet: reviewed,
           expectedCurrentDigest: currentDigest,
         })
       )
@@ -3759,8 +3869,9 @@ describe('Catalog', () => {
     const currentDigest = `sha256:${'a'.repeat(64)}`;
     const nextDigest = `sha256:${'b'.repeat(64)}`;
     const selectMcp = vi.fn().mockResolvedValue({});
-    const catalog = {
+    const catalog: WorkspaceCatalogSummary = {
       revision: 7,
+      readSet: reviewed,
       candidates: [],
       skills: [],
       plugins: [],
@@ -3804,6 +3915,7 @@ describe('Catalog', () => {
           workspaceId: WORKSPACE_A.id,
           mcpId: 'echo',
           digest: nextDigest,
+          expectedReadSet: reviewed,
           expectedCurrentDigest: currentDigest,
         })
       )
@@ -3897,20 +4009,21 @@ describe('Catalog', () => {
       },
       revision: 4,
     });
-    const skillEntry = {
+    const skillEntry: WorkspaceCatalogSummary['skills'][number] = {
       availability: 'available',
       currentDigest: digest,
       description: null,
       displayName: 'Repo guidelines',
       id: 'repo-guidelines',
       pinDigest: null,
-      versions: [{ createdAt: TIMESTAMP_NEW, digest }],
+      versions: [{ contentState: 'retained', createdAt: TIMESTAMP_NEW, digest }],
     };
     const get = vi
-      .fn()
-      .mockResolvedValueOnce({ revision: 2, candidates: [], skills: [], mcp: [], plugins: [] })
+      .fn<CoreClient['operations']['catalog.read']>()
+      .mockResolvedValueOnce(emptyCatalog)
       .mockResolvedValue({
         revision: 3,
+        readSet: refreshed,
         candidates: [],
         skills: [skillEntry],
         mcp: [],
@@ -3943,6 +4056,7 @@ describe('Catalog', () => {
     expect(importSkill.mock.calls[0]?.[0]).toMatchObject({
       activate: true,
       displayName: 'Repo guidelines',
+      expectedReadSet: reviewed,
     });
     expect(importSkill.mock.calls[0]?.[0].tree).toEqual([
       {
@@ -3974,6 +4088,7 @@ describe('Catalog', () => {
     expect(submitSkillCandidate.mock.calls[0]?.[0]?.skillId).toBe('repo-guidelines');
     expect(submitSkillCandidate.mock.calls[0]?.[0]).toMatchObject({
       baseDigest: digest,
+      expectedReadSet: refreshed,
       summary: 'Clarify the rollback section.',
     });
     expect(submitSkillCandidate.mock.calls[0]?.[0]).not.toHaveProperty('activate');
@@ -4122,8 +4237,9 @@ describe('Catalog', () => {
     const user = userEvent.setup();
     const digest = `sha256:${'c'.repeat(64)}`;
     const updateMcpBinding = vi.fn().mockResolvedValue({ revision: 4 });
-    const get = vi.fn().mockResolvedValue({
+    const catalog: WorkspaceCatalogSummary = {
       revision: 3,
+      readSet: reviewed,
       candidates: [],
       skills: [],
       mcp: [
@@ -4142,7 +4258,8 @@ describe('Catalog', () => {
         },
       ],
       plugins: [],
-    });
+    };
+    const get = vi.fn<CoreClient['operations']['catalog.read']>().mockResolvedValue(catalog);
     renderApp(
       '/catalog',
       makeClient({ operations: { 'catalog.read': get, 'catalog.mcp-binding': updateMcpBinding } })
@@ -4153,6 +4270,7 @@ describe('Catalog', () => {
     expect(updateMcpBinding.mock.calls[0]?.[0]).toMatchObject({
       allowedTools: ['echo'],
       enabled: true,
+      expectedReadSet: reviewed,
     });
     const allowed = screen.getByRole('textbox', { name: 'Echo configured tools' });
     expect(allowed).toHaveValue('echo');
@@ -4166,6 +4284,7 @@ describe('Catalog', () => {
       allowedTools: ['read', 'send'],
       enabled: false,
       bindingRevision: 2,
+      expectedReadSet: reviewed,
       schemaPolicy: 'tracking',
       timeoutMs: 60_000,
       requestId: expect.any(String),
@@ -4183,11 +4302,11 @@ describe('Catalog', () => {
       expect(screen.getByRole('button', { name: 'Refresh Echo tools' })).toBeEnabled()
     );
     expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeDisabled();
-    const current = await get.mock.results[0]?.value;
     get.mockResolvedValue({
-      ...current,
+      ...catalog,
       revision: 4,
-      mcp: current.mcp.map((server: (typeof current.mcp)[number]) => ({
+      readSet: refreshed,
+      mcp: catalog.mcp.map((server) => ({
         ...server,
         bindingRevision: 3,
         allowedTools: ['fresh-read'],
