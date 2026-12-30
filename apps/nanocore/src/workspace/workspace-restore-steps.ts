@@ -13,10 +13,7 @@ import {
 } from '../bootstrap/readiness.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
-import {
-  readAdmittedPolicyDocumentOffMain,
-  resolveLoadedServerPolicy,
-} from '../policy/admitted-document.js';
+import { resolveLoadedServerPolicy } from '../policy/admitted-document.js';
 import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -93,14 +90,11 @@ export async function admittedServerPolicyWithHead(
     signal?.throwIfAborted();
     const loaded = resolveLoadedServerPolicy(dataRoot);
     if (loaded?.invalidError) return { document: { unreadable: true }, headRevisionId: null };
-    const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER).catch(() => null);
+    const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
     signal?.throwIfAborted();
-    if (active?.initialized && active.headRevisionId && active.document) {
-      return { document: active.document, headRevisionId: active.headRevisionId };
-    }
-    const document = await readAdmittedPolicyDocumentOffMain(dataRoot);
-    signal?.throwIfAborted();
-    return { document, headRevisionId: null };
+    return active.initialized && active.headRevisionId && active.document
+      ? { document: active.document, headRevisionId: active.headRevisionId }
+      : { document: { unreadable: true }, headRevisionId: null };
   } catch (error) {
     if (signal?.aborted) throw error;
     return { document: { unreadable: true }, headRevisionId: null };

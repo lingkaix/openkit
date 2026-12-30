@@ -67,7 +67,6 @@ export function createAssistantReplies(
           }) !== null &&
           PolicyInterception.isConversationAvailable({
             coreDb: admission,
-            policy: runtimeConfig.current().openKitConfig.policy?.mediation,
             store: { getThread: () => thread },
             actor,
             workspaceId,

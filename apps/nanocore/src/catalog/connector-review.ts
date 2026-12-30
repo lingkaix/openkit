@@ -62,10 +62,9 @@ export function readSupplyPolicy(dataRoot: string): ReturnType<ReviewSupplyPolic
 
 function currentPolicy(dataRoot: string) {
   const snapshot = resolveAdmittedPolicySnapshot(dataRoot);
-  const compiled = snapshot?.serverPolicy;
-  if (!compiled || !snapshot?.headRevisionId || compiled.invalidError)
+  if (!snapshot?.headRevisionId)
     throw new OperationError('policy_admission_unavailable', 'Current Policy is unavailable.', 503);
-  const document = readAdmittedPolicyDocument({ dataRoot }, compiled.document);
+  const document = readAdmittedPolicyDocument({ dataRoot });
   return {
     revisionId: snapshot.headRevisionId,
     writes: admittedPolicyWrites({ dataRoot }),

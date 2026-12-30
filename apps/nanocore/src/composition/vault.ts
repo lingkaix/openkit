@@ -49,7 +49,6 @@ export function createVaultModule(
         vaultUnlockState: vault,
         runtimeConfigManager: runtimeConfig,
         policyInterception,
-        readRuntimePolicy: () => runtimeConfig.current().openKitConfig.policy?.mediation,
         ...(gateway ? { closeMcpCredentialGrants: gateway.closeMcpCredentialGrants } : {}),
         ...(execution
           ? {

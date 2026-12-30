@@ -14,7 +14,6 @@ import {
   type ProviderProfile,
   ProviderProfileSchema,
   parseWorkspaceDataSourceCatalog,
-  parseWorkspacePolicyDocument,
   type ResourceCatalogDocument,
   type ServerRuntimeConfigV1,
   type UserConfig,
@@ -39,8 +38,6 @@ import {
   resolveLogicalModelCatalog,
 } from '../llm/logical-models.js';
 import { OperationError } from '../operation-error-core.js';
-import { type CompiledServerPolicy, compileServerPolicy } from '../policy/admitted-document.js';
-import { registerCompiledPolicyDocument } from '../policy/compiled-policy.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { ProviderRegistry } from '../providers/registry.js';
@@ -343,8 +340,6 @@ export interface RuntimeConfigSnapshot {
   sources: RuntimeConfigSource[];
   /** Parsed OpenKit server config. */
   openKitConfig: OpenKitConfig;
-  /** Server Policy parsed and digested once for this immutable config snapshot. */
-  compiledServerPolicy: CompiledServerPolicy;
   /** Runtime provider registry. */
   providerRegistry: ProviderRegistry;
   /** Deployment model extension metadata captured with the Provider registry. */
@@ -989,7 +984,7 @@ export function createRuntimeConfigManager(
           knowledgeMounts: _prevKnowledgeMounts,
           knowledgeMaintenance: _prevKnowledgeMaintenance,
           nanohost: prevNanohost,
-          policy: prevPolicy,
+          policy: _previousPolicy,
           ...bootPreserved
         } = current.openKitConfig;
 
@@ -1030,23 +1025,15 @@ export function createRuntimeConfigManager(
             })()
           : undefined;
 
-        const nextPolicy: OpenKitConfig['policy'] =
-          prevPolicy?.mediation !== undefined || sr?.workDataCapture !== undefined
-            ? {
-                ...(prevPolicy?.mediation !== undefined ? { mediation: prevPolicy.mediation } : {}),
-                ...(sr?.workDataCapture !== undefined
-                  ? { workDataCapture: sr.workDataCapture }
-                  : {}),
-              }
-            : undefined;
-
         const nextOpenKitConfig: OpenKitConfig = {
           ...bootPreserved,
           ...(sr?.auth !== undefined ? { auth: sr.auth } : {}),
           ...(nextServer !== undefined ? { server: nextServer } : {}),
           ...(sr?.security !== undefined ? { security: sr.security } : {}),
           ...(sr?.defaults !== undefined ? { defaults: sr.defaults } : {}),
-          ...(nextPolicy !== undefined ? { policy: nextPolicy } : {}),
+          ...(sr?.workDataCapture !== undefined
+            ? { policy: { workDataCapture: sr.workDataCapture } }
+            : {}),
           ...(sr?.appUpdate !== undefined ? { appUpdate: sr.appUpdate } : {}),
           ...(sr?.knowledgeMounts !== undefined ? { knowledgeMounts: sr.knowledgeMounts } : {}),
           ...(sr?.knowledgeMaintenance !== undefined
@@ -1575,47 +1562,8 @@ function createRuntimeConfigSnapshot(
   input: RuntimeConfigSnapshotConstructionInput
 ): RuntimeConfigSnapshot {
   const loadedAt = input.loadedAt ?? new Date().toISOString();
-  const compiledServerPolicy = compileServerPolicy(input.openKitConfig.policy?.mediation);
-  const openKitConfig =
-    !compiledServerPolicy.invalidError && input.openKitConfig.policy?.mediation !== undefined
-      ? {
-          ...input.openKitConfig,
-          policy: {
-            ...input.openKitConfig.policy,
-            mediation: compiledServerPolicy.document,
-          },
-        }
-      : input.openKitConfig;
-  const workspaceConfigs = input.workspaceConfigs.map((entry) => {
-    const configured = entry.config.workspace.policy?.mediation;
-    if (configured === undefined) return entry;
-    try {
-      const normalized = registerCompiledPolicyDocument(
-        parseWorkspacePolicyDocument(entry.workspaceId, configured)
-      );
-      if (normalized === configured) return entry;
-      return {
-        ...entry,
-        config: {
-          ...entry.config,
-          workspace: {
-            ...entry.config.workspace,
-            policy: {
-              ...entry.config.workspace.policy,
-              mediation: normalized,
-            },
-          },
-        },
-      };
-    } catch {
-      return entry;
-    }
-  });
   const snapshot = {
     ...input,
-    openKitConfig,
-    workspaceConfigs,
-    compiledServerPolicy,
     committedConfigRefs: input.committedConfigRefs ?? new Map(),
     loadedAt,
     contentHash: '',

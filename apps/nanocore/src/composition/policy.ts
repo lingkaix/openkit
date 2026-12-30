@@ -142,7 +142,7 @@ export function createPolicyModule(
           if (caller.kind !== 'user' || !caller.isDeploymentAdministrator)
             return { workspaceId, permissionDecision };
           const compared = comparePermissionDecisionRules(decision, {
-            server: readAdmittedPolicyDocument({ dataRoot }, undefined),
+            server: readAdmittedPolicyDocument({ dataRoot }),
             workspace: readAdmittedWorkspacePolicy({ dataRoot }, workspaceId) ?? null,
           });
           return {

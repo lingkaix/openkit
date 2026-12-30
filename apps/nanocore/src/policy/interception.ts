@@ -196,21 +196,24 @@ export class PolicyInterception {
   constructor(private readonly participant?: DeterministicPolicyParticipant) {}
 
   /** Resource availability only: an open group supplies no caller or Kernel authority. */
-  static isExposureAvailable(input: {
-    readonly coreDb: AuthorityDataRoot | undefined;
-    readonly policy: unknown;
-    readonly exposure:
-      | { readonly kind: 'switchable'; readonly owner: string; readonly group: string }
-      | { readonly kind: 'independent'; readonly owner: string }
-      | undefined;
-  }): boolean {
+  static isExposureAvailable(
+    input: {
+      readonly exposure:
+        | { readonly kind: 'switchable'; readonly owner: string; readonly group: string }
+        | { readonly kind: 'independent'; readonly owner: string }
+        | undefined;
+    } & (
+      | { readonly coreDb: AuthorityDataRoot }
+      | { readonly coreDb: undefined; readonly policy: unknown }
+    )
+  ): boolean {
     const { exposure } = input;
     if (!exposure?.owner.trim()) throw new Error('Operation exposure owner is unavailable.');
     if (exposure.kind === 'independent') return true;
     if (exposure.kind !== 'switchable' || !exposure.group.trim())
       throw new Error('Operation exposure group is unavailable.');
     const document = input.coreDb
-      ? readAdmittedPolicyDocument(input.coreDb, input.policy)
+      ? readAdmittedPolicyDocument(input.coreDb)
       : validatePolicyDocument(input.policy ?? EMPTY_POLICY_DOCUMENT);
     if (!compiledPolicyDocument(document).closedExposureGroups.has(exposure.group)) {
       return true;
@@ -228,14 +231,9 @@ export class PolicyInterception {
   }
 
   /** Async off-Main convenience wrapper for `isExposureAvailable` outside an active authority snapshot. */
-  static async isExposureAvailableOffMain(input: {
-    readonly coreDb: AuthorityDataRoot | undefined;
-    readonly policy: unknown;
-    readonly exposure:
-      | { readonly kind: 'switchable'; readonly owner: string; readonly group: string }
-      | { readonly kind: 'independent'; readonly owner: string }
-      | undefined;
-  }): Promise<boolean> {
+  static async isExposureAvailableOffMain(
+    input: Parameters<typeof PolicyInterception.isExposureAvailable>[0]
+  ): Promise<boolean> {
     if (!input.exposure?.owner.trim()) throw new Error('Operation exposure owner is unavailable.');
     if (input.exposure.kind === 'independent') return true;
     if (input.exposure.kind !== 'switchable' || !input.exposure.group.trim())
@@ -249,7 +247,6 @@ export class PolicyInterception {
   /** Native requested conversation only; fixed activation adds a required, narrowing Kernel class. */
   static isConversationAvailable(input: {
     readonly coreDb: AuthorityDataRoot | undefined;
-    readonly policy: unknown;
     readonly store: {
       getThread(workspaceId: string, threadId: string): Thread;
     };
@@ -260,7 +257,7 @@ export class PolicyInterception {
     if (!input.coreDb) return false;
     const thread = input.store.getThread(input.workspaceId, input.threadId);
     if (thread.visibility !== 'private' && thread.visibility !== 'workspace') return false;
-    const document = readAdmittedPolicyDocument(input.coreDb, input.policy);
+    const document = readAdmittedPolicyDocument(input.coreDb);
     const now = new Date();
     const decision = evaluateProductAuthorization(
       input.coreDb,

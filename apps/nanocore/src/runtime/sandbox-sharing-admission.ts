@@ -1473,11 +1473,7 @@ async function loadSharedContext(input: {
       listVaultReferencesOffMain(owner.dataRoot, { ownerScope: 'workspace', workspaceId }),
       listVaultGrantsOffMain(owner.dataRoot, { ownerScope: 'server' }, { status: 'active' }),
       listVaultReferencesOffMain(owner.dataRoot, { ownerScope: 'server' }),
-      readAdmittedPolicyDocumentOffMain(
-        owner.dataRoot,
-        owner.runtimeConfig.current().openKitConfig?.policy?.mediation,
-        owner.runtimeConfig.current().compiledServerPolicy
-      ),
+      readAdmittedPolicyDocumentOffMain(owner.dataRoot),
       readToolServersOffMain(owner.dataRoot, workspaceId, CORE_CALLER),
       Promise.all(
         workers.map(
