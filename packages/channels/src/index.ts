@@ -20,3 +20,7 @@ export {
   isProgramChannel,
   type ProgramChannel,
 } from './records.js';
+export {
+  connectedChannelIdsForWorkspace,
+  readWorkspaceConnectedChannelIds,
+} from './workspace-channels.js';

@@ -7,6 +7,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./workspace-channels": {
+      "types": "./dist/workspace-channels.d.ts",
+      "default": "./dist/workspace-channels.js"
     }
   },
   "scripts": {

@@ -3363,12 +3363,17 @@ function archiveStep<const Op extends string>(
         if (!ctx.ownerTx) {
           throw refusal('recovery_required', 'workspace-archive-owner-tx-missing', 'execute');
         }
+        const w4DataRoot = requireWorkerDataRoot(
+          ctx.dataRoot ?? commit.dataRoot,
+          'workspace-archive-w4-root'
+        );
         const planned = planAndProjectCascadeInTx(
           ctx.ownerTx,
           { workspaceId: commit.workspaceId, action: 'workspace.archive' },
-          caller
+          caller,
+          { dataRoot: w4DataRoot }
         );
-        if (planned.confirmationRequired) {
+        if (planned.confirmationRequired || input.confirmCascadeDigest !== undefined) {
           if (input.confirmCascadeDigest !== planned.confirmationDigest) {
             throw new StorageOperationRefusalError('cascade_confirmation_required', {
               owner: 'Workspace',

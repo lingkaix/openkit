@@ -2,9 +2,11 @@
 import {
   appendFileSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -12,6 +14,7 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { ChannelFiles } from './files.js';
 import { isProgramChannel, type ProgramChannel } from './records.js';
+import { readWorkspaceConnectedChannelIds } from './workspace-channels.js';
 
 const now = Date.parse('2026-12-25T01:00:00Z');
 const at = new Date(now).toISOString();
@@ -167,4 +170,106 @@ it('refuses later reads when an append cannot be confirmed', () => {
     files.append({ in: `c/${digest}`, digest, do: 'fixed', state: 'arrived', at })
   ).toThrow('confirm the write');
   expect(() => files.history).toThrow('requires inspection');
+});
+
+it('counts only confirmed Channels connected to the target Workspace and fails closed when configuration is unreadable', () => {
+  const root = mkdtempSync(join(tmpdir(), 'channel-workspace-count-'));
+  try {
+    expect(readWorkspaceConnectedChannelIds(root, 'work')).toEqual([]);
+
+    const extDir = join(root, 'server', 'extensions', 'channels');
+    mkdirSync(extDir, { recursive: true });
+    const files = new ChannelFiles(extDir, now);
+    files.configure({
+      ...files.configuration,
+      connections: [
+        {
+          id: 'c',
+          program: 'own',
+          name: 'bridge',
+          owner: { kind: 'user', id: 'person' },
+          settings: {},
+          account: null,
+          by: 'person',
+          enabled: true,
+          held: null,
+        },
+      ],
+      channels: [
+        channel,
+        {
+          ...channel,
+          id: 'paused-agent',
+          state: 'paused',
+          ends: [
+            { kind: 'program', connection: 'c', outside: { place: 'chat-2', sender: 'person' } },
+            { kind: 'agent', workspace: 'work', thread: 'thread-2', target: 'agent' },
+          ],
+        },
+        {
+          ...channel,
+          id: 'waiting-agent',
+          state: 'waiting',
+          ends: [
+            { kind: 'program', connection: 'c', outside: null },
+            { kind: 'agent', workspace: 'work', thread: 'thread-3', target: 'agent' },
+          ],
+        },
+        {
+          ...channel,
+          id: 'inbox-work',
+          state: 'open',
+          ends: [
+            { kind: 'program', connection: 'c', outside: { place: 'chat-3', sender: 'person' } },
+            { kind: 'inbox', workspaces: ['other', 'work'] },
+          ],
+        },
+        {
+          ...channel,
+          id: 'inbox-all',
+          state: 'open',
+          ends: [
+            { kind: 'program', connection: 'c', outside: { place: 'chat-4', sender: 'person' } },
+            { kind: 'inbox', workspaces: null },
+          ],
+        },
+        {
+          ...channel,
+          id: 'other-work',
+          state: 'open',
+          ends: [
+            { kind: 'program', connection: 'c', outside: { place: 'chat-5', sender: 'person' } },
+            { kind: 'agent', workspace: 'other', thread: 'thread-4', target: 'agent' },
+          ],
+        },
+        {
+          id: 'desktop-work',
+          binding: 'bind-desktop',
+          owner: 'person',
+          since: at,
+          sendLimit: 10,
+          pausedBy: 'neither',
+          ends: [
+            { kind: 'desktop', workspace: 'work', user: 'person', membership: 'm1', grant: 'g1' },
+            { kind: 'desktop', workspace: 'work', user: 'peer', membership: 'm2', grant: 'g2' },
+          ],
+        },
+      ],
+    });
+
+    expect(readWorkspaceConnectedChannelIds(root, 'work')).toEqual([
+      'channel',
+      'desktop-work',
+      'inbox-work',
+      'paused-agent',
+    ]);
+    expect(readWorkspaceConnectedChannelIds(root, 'other')).toEqual(['inbox-work', 'other-work']);
+
+    writeFileSync(join(extDir, 'channels.json'), '{');
+    expect(() => readWorkspaceConnectedChannelIds(root, 'work')).toThrow(
+      'configuration unavailable'
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
