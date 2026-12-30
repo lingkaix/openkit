@@ -5195,7 +5195,16 @@ describe('Knowledge (board 14)', () => {
     const pending = createDeferred<never>();
     renderApp(
       '/knowledge',
-      makeClient({ core: { 'knowledge.notebook.update': () => pending.promise } })
+      makeClient({
+        operations: {
+          'knowledge.notebook.list': async () => ({
+            knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+            notebookRevision: 'notebook-fixture-revision',
+            pages: [KNOWLEDGE_LIST_PAGE],
+          }),
+          'knowledge.notebook.update': () => pending.promise,
+        },
+      })
     );
     const open = await screen.findByRole('button', { name: `Edit ${KNOWLEDGE_ENTRY.title}` });
     await user.click(open);
