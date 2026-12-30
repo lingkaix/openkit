@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { chmod, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { OperationOutput } from '@openkit/app-api-schemas';
@@ -27,6 +28,7 @@ import { raiseRestriction } from '../test-support/governed-change.js';
 import { issueToken } from '../test-support/outside-agent.js';
 import { dailyBackupIsMade } from '../test-support/outside-host.js';
 import { type OutsideProgram, startProgram } from '../test-support/outside-program.js';
+import { reviewChannelAllow } from '../test-support/unresolved-channel-refusal.js';
 
 type Listed = OperationOutput<'channel.list'>;
 type Owner = Listed['connectionOwners'][number];
@@ -112,7 +114,13 @@ const refuseChannels = async (core: Core, channels: 'on' | 'off') =>
   ok(
     await core.call(
       'workspace.update',
-      { workspaceId: team.workspaceId, channels },
+      {
+        workspaceId: team.workspaceId,
+        channels,
+        ...(channels === 'on'
+          ? await reviewChannelAllow(core, team.workspaceId, team.owner.session)
+          : {}),
+      },
       team.owner.session
     )
   );
@@ -763,7 +771,14 @@ describe('a Workspace that refuses Channels', () => {
       core.call('workspace.update', { workspaceId, ...input }, member.session);
     expect((await change({ channels: 'off', name: 'Taken over' })).status).toBe(403);
     expect(ok(await change({ channels: 'off' }))).toMatchObject({ channels: 'off' });
-    expect((await change({ channels: 'on' })).status).toBe(403);
+    expect(
+      (
+        await change({
+          channels: 'on',
+          ...(await reviewChannelAllow(core, workspaceId, owner.session)),
+        })
+      ).status
+    ).toBe(403);
 
     const open = { connection: own.id, inside };
     expect(refused(await core.call('channel.open', open, member.session))).toEqual([400, REFUSED]);

@@ -9,6 +9,7 @@ import {
   joinWorkspace,
   ok,
   readStandingConfig,
+  reviewStandingRemoval,
   startCore,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -274,8 +275,7 @@ async function removeStandInProvider(core: Core, admin: Caller): Promise<void> {
       {
         requestId,
         key: STAND_IN_KEY,
-        targetGeneration: prior.targetGeneration,
-        expectedRevisionId: prior.currentRevisionId,
+        expectedReadSet: await reviewStandingRemoval(core, admin, STAND_IN_KEY, prior),
         text: null,
         remove: true,
         reason: 'Remove stand-in model provider.',

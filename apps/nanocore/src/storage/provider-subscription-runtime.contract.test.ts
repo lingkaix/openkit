@@ -16,8 +16,9 @@ import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription
 import {
   readSubscriptionAccountObservationInTx,
   upsertSubscriptionAccountObservationInTx,
-  upsertSubscriptionObservationOffMain,
-} from '../llm/provider-subscription-sql.js';
+} from '../llm/provider-subscription-observations.js';
+import { upsertSubscriptionObservationOffMain } from '../llm/provider-subscription-sql.js';
+import { readSubscriptionBase } from '../test-support/runtime-config.js';
 import {
   advanceVaultReferenceOffMain,
   createVaultReferenceOffMain,
@@ -27,7 +28,12 @@ import { wholeVaultRestore } from '../workspace/data-root-restore-vault.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath } from './fs-layout.js';
 import { snapshotSqliteToPortableCopy } from './migrate.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 
 // S2 §§4.7, 5.4, 5.5; A-STO-43; A-VLT-1; A-VLT-2.
 // Proves converted SQLite observations + standing config + active Vault pair + atomic rollback + whole restore without account.json.
@@ -97,6 +103,8 @@ function syntheticOAuth(token: string, accountSlotId: string) {
 
 beforeEach(async () => {
   fixture = createStorageFixture([actor.id]);
+  seedFixtureUsers(fixture);
+  initializeFixturePolicy(fixture);
   state = createVaultUnlockState(fixture);
   await state.unlock({ masterKey });
 });
@@ -210,17 +218,28 @@ describe('S2 subscription runtime on C SQLite observations, standing config, and
     const { dataRoot } = fixture;
     const manager = makeManager(dataRoot, state);
 
-    await manager.createAccount({ ...pair, displayName: 'Initial Name' });
+    const initial = await manager.createAccount({
+      ...pair,
+      expectedReadSet: await readSubscriptionBase(dataRoot, pair),
+      displayName: 'Initial Name',
+    });
     expect(countStandingSubscriptionRevisions(dataRoot, pair)).toBe(1);
 
-    const renamed = await manager.updateAccount(pair, { displayName: 'Renamed Team' });
+    const renamed = await manager.updateAccount(pair, {
+      expectedReadSet: initial.readSet,
+      displayName: 'Renamed Team',
+    });
     expect(renamed.displayName).toBe('Renamed Team');
     expect(countStandingSubscriptionRevisions(dataRoot, pair)).toBe(2);
 
-    const codexUpdated = await manager.updateCodexSettings(pair, {
-      codexAutoUseWeeklyReset: false,
-      codexUseCredits: true,
-    });
+    const codexUpdated = await manager.updateCodexSettings(
+      pair,
+      {
+        codexAutoUseWeeklyReset: false,
+        codexUseCredits: true,
+      },
+      renamed.readSet
+    );
     expect(codexUpdated).toMatchObject({
       displayName: 'Renamed Team',
       codexAutoUseWeeklyReset: false,
@@ -281,9 +300,13 @@ describe('S2 subscription runtime on C SQLite observations, standing config, and
     expect(countStandingSubscriptionRevisions(dataRoot, pair)).toBe(3);
 
     // Delete tombstones standing config and allows clean recreation after removal.
-    await manager.deleteAccount(pair);
+    await manager.deleteAccount(pair, codexUpdated.readSet);
     expect(countStandingSubscriptionRevisions(dataRoot, pair)).toBe(4);
-    const recreated = await manager.createAccount({ ...pair, displayName: 'Recreated' });
+    const recreated = await manager.createAccount({
+      ...pair,
+      expectedReadSet: await readSubscriptionBase(dataRoot, pair),
+      displayName: 'Recreated',
+    });
     expect(recreated.displayName).toBe('Recreated');
     expect(countStandingSubscriptionRevisions(dataRoot, pair)).toBe(5);
     expect(existsSync(join(dataRoot, 'server', 'files', 'provider-subscriptions'))).toBe(false);
@@ -293,7 +316,10 @@ describe('S2 subscription runtime on C SQLite observations, standing config, and
     const pair = { subscriptionProviderId: 'xai' as const, accountSlotId: 'main' };
     const { dataRoot } = fixture;
     const manager = makeManager(dataRoot, state);
-    await manager.createAccount(pair);
+    await manager.createAccount({
+      ...pair,
+      expectedReadSet: await readSubscriptionBase(dataRoot, pair),
+    });
     await manager.importXaiLogin('main', syntheticOAuth('first', 'main'));
 
     // 1. Active pair uniqueness inside serialized C tx refuses a second active Vault reference.
@@ -445,7 +471,10 @@ describe('S2 subscription runtime on C SQLite observations, standing config, and
     // fail-closed behavior across readiness, status, and list after restart.
     await manager.importXaiLogin('main', syntheticOAuth('conflict-a', 'main'));
     const otherPair = { subscriptionProviderId: 'xai' as const, accountSlotId: 'conflict-b' };
-    await manager.createAccount(otherPair);
+    await manager.createAccount({
+      ...otherPair,
+      expectedReadSet: await readSubscriptionBase(dataRoot, otherPair),
+    });
     await manager.importXaiLogin('conflict-b', syntheticOAuth('conflict-b', 'conflict-b'));
     fixture.core
       .prepare(
@@ -481,9 +510,15 @@ describe('S2 subscription runtime on C SQLite observations, standing config, and
     const rotatedPair = { subscriptionProviderId: 'xai' as const, accountSlotId: 'relogged' };
     const orphanPair = { subscriptionProviderId: 'xai' as const, accountSlotId: 'orphan' };
 
-    await manager.createAccount(keptPair);
+    await manager.createAccount({
+      ...keptPair,
+      expectedReadSet: await readSubscriptionBase(dataRoot, keptPair),
+    });
     await manager.importXaiLogin('kept', syntheticOAuth('kept-v1', 'kept'));
-    await manager.createAccount(rotatedPair);
+    await manager.createAccount({
+      ...rotatedPair,
+      expectedReadSet: await readSubscriptionBase(dataRoot, rotatedPair),
+    });
     await manager.importXaiLogin('relogged', syntheticOAuth('relogged-v1', 'relogged'));
 
     // Also create an orphaned active Vault reference with NO observation row in backup.

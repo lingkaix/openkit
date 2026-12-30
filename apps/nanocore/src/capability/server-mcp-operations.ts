@@ -330,6 +330,7 @@ export function createServerMcpOperationImplementations(
     if (!found) throw new OperationError('not_found', 'Connector not found.', 404);
     return {
       revision: catalog.revision,
+      readSet: catalog.readSet,
       entry: found,
       versions: catalog.connectors!.versions.filter((v) => v.entryId === found.id),
     };
@@ -374,6 +375,7 @@ export function createServerMcpOperationImplementations(
       const catalog = await readServerCatalog(context, { confirmedTargetKinds: ['connector'] });
       return {
         revision: catalog.revision,
+        readSet: catalog.readSet,
         entries: (catalog.connectors?.entries ?? []).filter((entry) => !entry.removed),
       };
     },
@@ -504,6 +506,7 @@ export function createServerMcpOperationImplementations(
       const catalog = await readServerCatalog(context, { confirmedTargetKinds: ['mcp'] });
       return {
         entries: mcpEntries(catalog),
+        readSet: catalog.readSet,
         revision: catalog.revision,
       };
     },
@@ -517,6 +520,7 @@ export function createServerMcpOperationImplementations(
       return {
         entry: selected,
         revision: catalog.revision,
+        readSet: catalog.readSet,
         credentialBindings: binding?.credentialBindings ?? [],
         pinnedSchemaSnapshotId: binding?.pinnedSchemaSnapshotId ?? null,
         versions: catalog.mcp.versions
@@ -716,6 +720,7 @@ export function createServerMcpOperationImplementations(
       ]);
       return {
         revision: local.revision,
+        readSet: local.readSet,
         items: mcpEntries(serverCatalog).map((item) => ({
           ...item,
           disabled: local.mcp.disabledServerIds.includes(item.id),

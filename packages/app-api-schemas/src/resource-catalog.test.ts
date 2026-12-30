@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { supplyReadSet } from '../test-support/supply.js';
 import {
   CreateMcpConfigRequestSchema,
   DecideSkillCandidateRequestSchema,
@@ -15,7 +16,7 @@ describe('resource catalog request and configuration schemas', () => {
   it('requires exactly one of uploaded tree or ecosystem source on ImportSkillRequestSchema and forbids source selectors without source', () => {
     const fromTree = ImportSkillRequestSchema.parse({
       displayName: 'Deploy Helper',
-      expectedRevision: 0,
+      expectedReadSet: supplyReadSet(null),
       id: 'deploy-helper',
       requestId,
       tree,
@@ -25,7 +26,7 @@ describe('resource catalog request and configuration schemas', () => {
     const fromSource = ImportSkillRequestSchema.parse({
       activate: false,
       displayName: 'Deploy Helper',
-      expectedRevision: 1,
+      expectedReadSet: supplyReadSet(1),
       requestId,
       source: 'https://example.com/skills.git',
       sourceSubpath: 'skills/deploy',
@@ -36,33 +37,33 @@ describe('resource catalog request and configuration schemas', () => {
     for (const invalid of [
       {
         displayName: 'Deploy Helper',
-        expectedRevision: 0,
+        expectedReadSet: supplyReadSet(null),
         requestId,
       },
       {
         displayName: 'Deploy Helper',
-        expectedRevision: 0,
+        expectedReadSet: supplyReadSet(null),
         requestId,
         tree,
         source: 'https://example.com/skills.git',
       },
       {
         displayName: 'Deploy Helper',
-        expectedRevision: 0,
+        expectedReadSet: supplyReadSet(null),
         requestId,
         tree,
         sourceSubpath: 'skills/deploy',
       },
       {
         displayName: 'Deploy Helper',
-        expectedRevision: 0,
+        expectedReadSet: supplyReadSet(null),
         requestId,
         tree,
         sourceSkillName: 'deploy-helper',
       },
       {
         displayName: 'Deploy Helper',
-        expectedRevision: 0,
+        expectedReadSet: supplyReadSet(null),
         id: 'Invalid_Slug',
         requestId,
         tree,
@@ -80,7 +81,7 @@ describe('resource catalog request and configuration schemas', () => {
         endpoint: 'https://example.com/v1',
       },
       displayName: 'Example MCP',
-      expectedRevision: 0,
+      expectedReadSet: supplyReadSet(null),
       id: 'example-mcp',
       requestId,
     };
@@ -105,7 +106,7 @@ describe('resource catalog request and configuration schemas', () => {
     expect(
       SubmitSkillCandidateRequestSchema.parse({
         baseDigest: null,
-        expectedRevision: 2,
+        expectedReadSet: supplyReadSet(2),
         requestId,
         summary: 'Add troubleshooting section',
         tree,
@@ -115,7 +116,7 @@ describe('resource catalog request and configuration schemas', () => {
     expect(
       SubmitSkillCandidateRequestSchema.safeParse({
         baseDigest: 'sha256:bad',
-        expectedRevision: 2,
+        expectedReadSet: supplyReadSet(2),
         requestId,
         summary: 'Add troubleshooting section',
         tree,
@@ -126,7 +127,7 @@ describe('resource catalog request and configuration schemas', () => {
       DecideSkillCandidateRequestSchema.parse({
         decision: 'promoted',
         expectedCurrentDigest: digest,
-        expectedRevision: 3,
+        expectedReadSet: supplyReadSet(3),
         requestId,
       }).decision
     ).toBe('promoted');
@@ -135,7 +136,7 @@ describe('resource catalog request and configuration schemas', () => {
       ImportPluginRequestSchema.parse({
         pluginId: 'team-plugin',
         memberIds: { '@scope/pkg': 'scoped-pkg' },
-        expectedRevision: 0,
+        expectedReadSet: supplyReadSet(null),
         requestId,
         tree,
       }).install
@@ -144,7 +145,7 @@ describe('resource catalog request and configuration schemas', () => {
     expect(
       ImportPluginRequestSchema.safeParse({
         memberIds: { '@scope/pkg': 'Invalid_Slug' },
-        expectedRevision: 0,
+        expectedReadSet: supplyReadSet(null),
         requestId,
         tree,
       }).success

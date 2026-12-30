@@ -7,6 +7,7 @@ import {
   WorkspaceMcpToolNameSchema,
 } from '@openkit/config-schema';
 import { describe, expect, it } from 'vitest';
+import { supplyReadSet } from '../test-support/supply.js';
 import { LightAppDefinitionVersionSchema } from './light-app-definitions.js';
 import {
   CreateMcpConfigRequestSchema,
@@ -113,7 +114,7 @@ describe('GB-DUP2-04 catalog tool names and skill bounds', () => {
           allowedTools: [name],
           declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
           displayName: 'Example',
-          expectedRevision: 0,
+          expectedReadSet: supplyReadSet(null),
           requestId,
         }).success
       ).toBe(false);
@@ -122,7 +123,7 @@ describe('GB-DUP2-04 catalog tool names and skill bounds', () => {
           allowedTools: [name],
           bindingRevision: 1,
           enabled: true,
-          expectedRevision: 2,
+          expectedReadSet: supplyReadSet(2),
           requestId,
           schemaPolicy: 'tracking',
         }).success
@@ -150,7 +151,7 @@ describe('GB-DUP2-04 catalog tool names and skill bounds', () => {
         allowedTools: ['search'],
         declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
         displayName: 'Example',
-        expectedRevision: 0,
+        expectedReadSet: supplyReadSet(null),
         requestId,
       }).success
     ).toBe(true);

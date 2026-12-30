@@ -30,6 +30,7 @@ import { coreDbPath } from './fs-layout.js';
 import {
   createStorageFixture,
   initializeFixturePolicy,
+  readFixtureSupplySet,
   type StorageFixture,
 } from './test-support/storage-fixture.js';
 
@@ -220,8 +221,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         entryId,
         declaration,
         requestId: randomUUID(),
-        expectedRevision: review.catalogRevision,
-        expectedPolicyWrites: review.policyWrites,
+        expectedReadSet: review.readSet!,
         expectedProposalDigest: review.proposalDigest,
         proposedEndpoint: endpoint,
       },
@@ -345,8 +345,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
             {
               catalogScope: scope,
               entryId,
-              expectedRevision: before.revision,
-              expectedPolicyWrites: checked.policyWrites!,
+              expectedReadSet: checked.readSet!,
               expectedProposalDigest: checked.proposalDigest,
               requestId: randomUUID(),
               versionDigest,
@@ -575,14 +574,13 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       {
         catalogScope: { kind: 'server' },
         entryId: 'srv-conn-a',
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         expectedProposalDigest: computeConnectorProposalDigest({
           entryId: 'srv-conn-a',
           endpoint: PLACEMENT_ENDPOINT,
           declaration: declA1,
         }),
         proposedEndpoint: PLACEMENT_ENDPOINT,
-        expectedPolicyWrites: 0,
         requestId: randomUUID(),
         declaration: declA1,
       },
@@ -593,14 +591,13 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       {
         catalogScope: { kind: 'server' },
         entryId: 'srv-conn-b',
-        expectedRevision: stagedA1.revision,
+        expectedReadSet: stagedA1.readSet,
         expectedProposalDigest: computeConnectorProposalDigest({
           entryId: 'srv-conn-b',
           endpoint: PLACEMENT_ENDPOINT,
           declaration: declB1,
         }),
         proposedEndpoint: PLACEMENT_ENDPOINT,
-        expectedPolicyWrites: 0,
         requestId: randomUUID(),
         declaration: declB1,
       },
@@ -659,14 +656,13 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       const stageA2Input = {
         catalogScope: { kind: 'server' as const },
         entryId: 'srv-conn-a',
-        expectedRevision: stagedB1.revision,
+        expectedReadSet: stagedB1.readSet,
         expectedProposalDigest: computeConnectorProposalDigest({
           entryId: 'srv-conn-a',
           endpoint: PLACEMENT_ENDPOINT,
           declaration: declA2,
         }),
         proposedEndpoint: PLACEMENT_ENDPOINT,
-        expectedPolicyWrites: 0,
         requestId: failedA2ReqId,
         declaration: declA2,
       };

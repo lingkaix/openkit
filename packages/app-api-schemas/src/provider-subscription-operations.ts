@@ -1,3 +1,4 @@
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
 import {
@@ -109,7 +110,7 @@ export const PROVIDER_SUBSCRIPTION_OPERATION_DEFINITIONS = {
   'provider-subscription.account-delete': {
     stability: 'release-coupled',
     description: 'Delete one provider-subscription account slot.',
-    inputSchema: z.object(pairSelector).strict(),
+    inputSchema: z.strictObject({ ...pairSelector, expectedReadSet: ExistingConfigReadSetSchema }),
     outputSchema: z.null(),
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
     scope: { kind: 'server' },

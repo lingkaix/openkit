@@ -4,14 +4,13 @@ import { isDeepStrictEqual } from 'node:util';
 import type {
   ActivateWorkerEnvironmentRequest,
   ActivateWorkerEnvironmentResponse,
-  RetainedWorkerEnvironmentAuthoredCandidateArtifact,
-  RetainedWorkerEnvironmentResolvedCandidateArtifact,
   WorkerEnvironmentAccepted,
   WorkerEnvironmentAffectedStorage,
   WorkerEnvironmentAuthoredCandidateArtifact,
   WorkerEnvironmentCandidateRef,
   WorkerEnvironmentResolvedCandidateArtifact,
 } from '@openkit/app-api-schemas';
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import {
   AccessTokenIdSchema,
   ActorRefSchema,
@@ -166,32 +165,6 @@ export type RawObservedWorkerEnvironmentPreparation = { readonly turn: Turn } & 
 
 const directorySchema = z.string().refine(isAbsolute);
 const sha256DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
-const retainedCurrentWorkerEnvConfigSchema = z
-  .object({
-    expectedRevision: sha256DigestSchema,
-    targetGeneration: sha256DigestSchema,
-  })
-  .strict();
-const retainedLegacyWorkerEnvConfigSchema = z
-  .object({
-    expectedRevision: sha256DigestSchema,
-    fileId: z
-      .string()
-      .regex(/^agents\/[A-Za-z0-9._-]+\.agent\.jsonc$/)
-      .refine((value) => !value.includes('..')),
-  })
-  .strict();
-const retainedWorkerEnvConfigSchema = z.union([
-  retainedCurrentWorkerEnvConfigSchema,
-  retainedLegacyWorkerEnvConfigSchema,
-]);
-function isLegacyWorkerEnvConfigShape(
-  value: z.infer<typeof retainedWorkerEnvConfigSchema>
-): boolean {
-  return 'fileId' in value || !('targetGeneration' in value);
-}
-
-/** Rejects legacy `fileId` or missing-`targetGeneration` candidate bodies on all new writes (9007 R2). */
 function assertCurrentCandidateBodyJson(
   bodyJson: string,
   expectedKind: 'worker-environment-authored-candidate' | 'worker-environment-resolved-candidate',
@@ -208,7 +181,11 @@ function assertCurrentCandidateBodyJson(
     refuseWorkerEnv('invalid_request', check, 'validate');
   }
   const candidate = parsed as Record<string, unknown>;
-  if (candidate.kind !== expectedKind || candidate.schemaVersion !== 1) {
+  if (
+    candidate.kind !== expectedKind ||
+    candidate.schemaVersion !== 1 ||
+    !ExistingConfigReadSetSchema.safeParse(candidate.configuration).success
+  ) {
     refuseWorkerEnv('invalid_request', check, 'validate');
   }
   const target = candidate.target as Record<string, unknown> | undefined;
@@ -220,9 +197,6 @@ function assertCurrentCandidateBodyJson(
   ) {
     refuseWorkerEnv('invalid_request', check, 'validate');
   }
-  if (!retainedCurrentWorkerEnvConfigSchema.safeParse(candidate.configuration).success) {
-    refuseWorkerEnv('invalid_request', check, 'validate');
-  }
 }
 
 const currentActivationResponseConfigurationSchema = z
@@ -232,7 +206,7 @@ const currentActivationResponseConfigurationSchema = z
   .strict()
   .nullable();
 
-/** Rejects legacy `fileId` activation responses on new writes while keeping historical reads intact. */
+/** An activation result identifies the committed revision or an unknown outcome. */
 function assertCurrentActivationResponseBodyJson(bodyJson: string, check: string): void {
   let parsed: unknown;
   try {
@@ -322,17 +296,11 @@ export function canonicalWorkerEnvAffectedStorage(
     .sort((left, right) => compareCodeUnits(left.storageRef, right.storageRef));
 }
 
-/** Compares baseline facts copied from authored candidate into resolved candidate, preserving historic vs current lineage distinction. */
+/** Compares baseline facts copied from authored candidate into resolved candidate. */
 export function sameWorkerEnvCandidateBaseline(
-  authored: RetainedWorkerEnvironmentAuthoredCandidateArtifact,
-  resolved: RetainedWorkerEnvironmentResolvedCandidateArtifact
+  authored: WorkerEnvironmentAuthoredCandidateArtifact,
+  resolved: WorkerEnvironmentResolvedCandidateArtifact
 ): boolean {
-  if (
-    isLegacyWorkerEnvConfigShape(authored.configuration) !==
-    isLegacyWorkerEnvConfigShape(resolved.configuration)
-  ) {
-    return false;
-  }
   return (
     JSON.stringify({
       affectedStorage: resolved.affectedStorage,
@@ -669,7 +637,7 @@ function readDirectPreparationAcceptanceInTx(
   } catch {
     return null;
   }
-  const parsedConfiguration = retainedWorkerEnvConfigSchema.safeParse(body.configuration);
+  const parsedConfiguration = ExistingConfigReadSetSchema.safeParse(body.configuration);
   if (!parsedConfiguration.success || body.declaration === undefined || body.target === undefined) {
     return null;
   }
@@ -1204,16 +1172,10 @@ function classifyEarlierPrepare(
     refuseWorkerEnv('recovery_required', 'prepare-earlier-lineage', 'load');
   }
   const stored = parseJsonObject(authored.artifact.content.body, 'prepare-earlier-body');
-  const storedConfig = retainedWorkerEnvConfigSchema.safeParse(stored.configuration);
-  const incomingConfig = retainedWorkerEnvConfigSchema.safeParse(input.semanticInput.configuration);
+  const storedConfig = ExistingConfigReadSetSchema.safeParse(stored.configuration);
+  const incomingConfig = ExistingConfigReadSetSchema.safeParse(input.semanticInput.configuration);
   if (!storedConfig.success || !incomingConfig.success) {
     refuseWorkerEnv('recovery_required', 'prepare-earlier-config-shape', 'load');
-  }
-  if (
-    isLegacyWorkerEnvConfigShape(storedConfig.data) !==
-    isLegacyWorkerEnvConfigShape(incomingConfig.data)
-  ) {
-    return 'key-used';
   }
   const storedComparison = sha256CanonicalJson({
     configuration: storedConfig.data,

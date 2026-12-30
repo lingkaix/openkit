@@ -43,7 +43,7 @@ test('a signed-in administrator can manage supply: inspect and select a Skill ve
     workspaceId,
     activate: true,
     displayName: 'Browser inspection',
-    expectedRevision: (await reader.operations['catalog.read']({ workspaceId })).revision,
+    expectedReadSet: (await reader.operations['catalog.read']({ workspaceId })).readSet,
     requestId: createRequestId(),
     tree: [
       { kind: 'file', path: 'SKILL.md', contentBase64: Buffer.from(firstText).toString('base64') },
@@ -55,7 +55,7 @@ test('a signed-in administrator can manage supply: inspect and select a Skill ve
     id: first.entry.id,
     activate: false,
     displayName: 'Browser inspection',
-    expectedRevision: first.revision,
+    expectedReadSet: (await reader.operations['catalog.read']({ workspaceId })).readSet,
     requestId: createRequestId(),
     tree: [
       { kind: 'file', path: 'SKILL.md', contentBase64: Buffer.from(secondText).toString('base64') },
@@ -111,7 +111,7 @@ test('a signed-in administrator can manage supply: inspect and select a Skill ve
     skillId: first.entry.id,
     digest: second.version.digest,
     expectedCurrentDigest: first.version.digest,
-    expectedRevision: second.revision,
+    expectedReadSet: unchanged.readSet,
   });
   const { revision } = CATALOG_OPERATION_DEFINITIONS['catalog.skill-select'].outputSchema.parse(
     await selected.json()

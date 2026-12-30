@@ -254,7 +254,11 @@ test('native environment administration maps exact public reads and revision-bou
   const readInput = read.inputSchema.parse({ agentId: 'agent_codex' });
   const updateInput = update.inputSchema.parse({
     ...readInput,
-    expectedRevision: `sha256:${'a'.repeat(64)}`,
+    expectedReadSet: {
+      expectedRevision: `sha256:${'a'.repeat(64)}`,
+      targetGeneration: `sha256:${'f'.repeat(64)}`,
+      dependencies: [],
+    },
     imageDigest: `sha256:${'b'.repeat(64)}`,
     defaultsDigest: `sha256:${'c'.repeat(64)}`,
     environment: { COLOR: 'always', OPTIONAL: null },
@@ -458,6 +462,7 @@ test('Worker environment preparation and activation use the global Agent contrac
   );
 
   const configuration = {
+    dependencies: [],
     expectedRevision: `sha256:${'c'.repeat(64)}`,
     targetGeneration: `sha256:${'b'.repeat(64)}`,
   };
@@ -777,21 +782,21 @@ test('one catalog covers the checked App API and public Core projection', async 
         'provider-subscription.account-create',
         'operations.provider-subscription.account-create',
         true,
-        ['accountSlotId', 'displayName', 'subscriptionProviderId'],
+        ['accountSlotId', 'displayName', 'expectedReadSet', 'subscriptionProviderId'],
       ],
       [
         'provider-subscription.account-update',
         'provider-subscription.account-update',
         'operations.provider-subscription.account-update',
         true,
-        ['accountSlotId', 'displayName', 'subscriptionProviderId'],
+        ['accountSlotId', 'displayName', 'expectedReadSet', 'subscriptionProviderId'],
       ],
       [
         'provider-subscription.codex-settings',
         'provider-subscription.codex-settings',
         'operations.provider-subscription.codex-settings',
         true,
-        ['accountSlotId', 'settings', 'subscriptionProviderId'],
+        ['accountSlotId', 'expectedReadSet', 'settings', 'subscriptionProviderId'],
       ],
       [
         'provider-subscription.account-use-reset',
@@ -805,7 +810,7 @@ test('one catalog covers the checked App API and public Core projection', async 
         'provider-subscription.account-delete',
         'operations.provider-subscription.account-delete',
         true,
-        ['accountSlotId', 'subscriptionProviderId'],
+        ['accountSlotId', 'expectedReadSet', 'subscriptionProviderId'],
       ],
       [
         'provider-subscription.account-status',
@@ -1992,11 +1997,10 @@ for (const [label, executable] of [
     }
     const apply = descriptions.get('config.apply');
     assert.deepEqual([...apply.required].sort(), [
-      'expectedRevisionId',
+      'expectedReadSet',
       'key',
       'reason',
       'requestId',
-      'targetGeneration',
       'text',
     ]);
     assert.equal(apply.properties.key.type, 'object');
@@ -3646,6 +3650,11 @@ test('the bundled CLI accepts current subscription account observations', async 
     boundProviderIds: ['provider_primary'],
     createdAt: observedAt,
     updatedAt: observedAt,
+    readSet: {
+      expectedRevision: `sha256:${'a'.repeat(64)}`,
+      targetGeneration: `sha256:${'f'.repeat(64)}`,
+      dependencies: [],
+    },
     status: 'logged_in',
   };
   const input = JSON.stringify({
@@ -3803,7 +3812,11 @@ test('the bundled CLI stages one local Skill in the caller and uploads only its 
   const input = {
     workspaceId: protocol.allocateEntityId('ws'),
     requestId: '00000000-0000-4000-8000-000000000021',
-    expectedRevision: 3,
+    expectedReadSet: {
+      expectedRevision: `sha256:${'3'.repeat(64)}`,
+      targetGeneration: `sha256:${'2'.repeat(64)}`,
+      dependencies: [],
+    },
     activate: false,
     id: 'local-skill',
     displayName: 'Retained display',
@@ -3909,7 +3922,7 @@ test('the bundled CLI stages one local Skill in the caller and uploads only its 
     },
     {
       workspaceId: input.workspaceId,
-      expectedRevision: input.expectedRevision,
+      expectedReadSet: input.expectedReadSet,
       activate: input.activate,
       id: input.id,
       displayName: input.displayName,
@@ -4062,6 +4075,7 @@ test('the bundled CLI performs one typed call with fixed audit headers', async (
 
 test('the bundled CLI sends Worker environment preparation and activation to global routes', async () => {
   const configuration = {
+    dependencies: [],
     expectedRevision: `sha256:${'c'.repeat(64)}`,
     targetGeneration: `sha256:${'9'.repeat(64)}`,
   };
@@ -5026,6 +5040,18 @@ test('outside systems CLI operations check proposals with zero contact and valid
         endpoint: 'https://api.example.test',
         authentication: { kind: 'none' },
         catalogRevision: 0,
+        readSet: {
+          expectedRevision: null,
+          targetGeneration: `sha256:${'f'.repeat(64)}`,
+          dependencies: [
+            {
+              kind: 'policy',
+              target: 'server',
+              status: 'resolved',
+              revisionId: `sha256:${'b'.repeat(64)}`,
+            },
+          ],
+        },
         policyWrites: 0,
         summary: 'issue-tracker -> https://api.example.test: 0 write Action(s), 1 read Action(s).',
         actions: [],
@@ -5693,8 +5719,7 @@ test('source CLI config.apply keeps public entity and revision fields while reda
     JSON.stringify({
       requestId: normalRequestId,
       key: providerKey,
-      targetGeneration,
-      expectedRevisionId: prevRevisionId,
+      expectedReadSet: { targetGeneration, expectedRevision: prevRevisionId, dependencies: [] },
       text: '{"kind":"provider","id":"prov_cli_visible"}',
       remove: false,
       reason: 'Update standing provider without secret key',
@@ -5755,8 +5780,7 @@ test('source CLI config.apply keeps public entity and revision fields while reda
     JSON.stringify({
       requestId: initialRequestId,
       key: providerKey,
-      targetGeneration,
-      expectedRevisionId: null,
+      expectedReadSet: { targetGeneration, expectedRevision: null, dependencies: [] },
       text: '{"kind":"provider","id":"prov_cli_visible"}',
       remove: false,
       reason: 'Create initial key-backed provider',
@@ -5818,8 +5842,7 @@ test('source CLI config.apply keeps public entity and revision fields while reda
     JSON.stringify({
       requestId: rejectedRequestId,
       key: providerKey,
-      targetGeneration,
-      expectedRevisionId: null,
+      expectedReadSet: { targetGeneration, expectedRevision: null, dependencies: [] },
       text: '{"kind":"provider","id":"prov_cli_visible"}',
       remove: false,
       reason: 'Rejected initial key-backed provider',
@@ -5865,8 +5888,7 @@ test('source CLI config.apply keeps public entity and revision fields while reda
     JSON.stringify({
       requestId: randomUUID(),
       key: providerKey,
-      targetGeneration,
-      expectedRevisionId: null,
+      expectedReadSet: { targetGeneration, expectedRevision: null, dependencies: [] },
       text: '{}',
       remove: false,
       reason: 'Invalid extra field with secret',

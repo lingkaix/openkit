@@ -309,8 +309,8 @@ export function disableSupplyToolsOnRestoreInTx(input: {
   // Record the same-transaction system Audit BEFORE automatic narrowing publication (9003).
   appendAuditEvent(tx, completion);
   const published = publishAutomaticRestoreSupplyDeactivationInTx(tx, {
+    expectedReadSet: { expectedRevision: headState.revisionId, targetGeneration, dependencies: [] },
     owner,
-    expectedRevision: current.revision,
     document: nextDocument,
     systemActor,
     restoreCause:

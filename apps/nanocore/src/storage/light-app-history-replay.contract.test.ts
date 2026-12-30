@@ -4,7 +4,13 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDefinitionOperations } from '../generative-kernel/light-app-commands.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  readFixtureSupplySet,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 
 let fixture: StorageFixture | null = null;
 
@@ -21,6 +27,8 @@ describe('Light App history import replay after later selection (A-PRT-105, A-GE
     const adminUserId = allocateEntityId('usr');
     const memberUserId = allocateEntityId('usr');
     fixture = createStorageFixture([adminUserId, memberUserId]);
+    seedFixtureUsers(fixture);
+    initializeFixturePolicy(fixture);
     const { workspaceId, dataRoot, workspace } = fixture;
 
     const adminTokenId = allocateEntityId('tok');
@@ -72,7 +80,7 @@ describe('Light App history import replay after later selection (A-PRT-105, A-GE
         workspaceId,
         requestId: randomUUID(),
         entryId: 'notes',
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         selectDefault: true,
         displayName: 'Notes',
         definition: baseDefinition,
@@ -86,7 +94,7 @@ describe('Light App history import replay after later selection (A-PRT-105, A-GE
         workspaceId,
         requestId: randomUUID(),
         entryId: 'notes',
-        expectedRevision: 1,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         selectDefault: true,
         displayName: 'Notes',
         definition: { ...baseDefinition, title: 'Notebook' },
@@ -100,7 +108,7 @@ describe('Light App history import replay after later selection (A-PRT-105, A-GE
         workspaceId,
         entryId: 'notes',
         digest: initial.version.digest,
-        expectedRevision: 2,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         expectedPinDigest: null,
         requestId: randomUUID(),
       },
@@ -116,7 +124,7 @@ describe('Light App history import replay after later selection (A-PRT-105, A-GE
     const historyImportRequest: OperationInput<'catalog.light-app-history-import'> = {
       workspaceId,
       entryId: 'copy',
-      expectedRevision: 3,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       requestId: randomUUID(),
       export: history,
     };
@@ -134,7 +142,7 @@ describe('Light App history import replay after later selection (A-PRT-105, A-GE
       {
         workspaceId,
         entryId: 'copy',
-        expectedRevision: 4,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         requestId: randomUUID(),
         expectedCurrentDigest: null,
         digest: next.version.digest,

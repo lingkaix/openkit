@@ -68,10 +68,10 @@ afterAll(async () => {
   await provider?.close();
 });
 
-/** The revision of the catalog of the Workspace. */
-async function catalogRevision(core: Core): Promise<number> {
+/** The reviewed catalog of the Workspace. */
+async function catalogReadSet(core: Core) {
   const { workspaceId } = seed.team;
-  return ok(await core.call('catalog.read', { workspaceId }, operator)).revision;
+  return ok(await core.call('catalog.read', { workspaceId }, operator)).readSet;
 }
 
 /** Imports one version of the Skill and makes it the current one. */
@@ -87,8 +87,8 @@ async function importSkill(core: Core, rule: string): Promise<string> {
           executable: path.endsWith('.sh'),
         }
   );
-  const expectedRevision = await catalogRevision(core);
-  const input = { workspaceId, id: SKILL, displayName: 'House rules', tree, expectedRevision };
+  const expectedReadSet = await catalogReadSet(core);
+  const input = { workspaceId, id: SKILL, displayName: 'House rules', tree, expectedReadSet };
   return ok(await core.call('catalog.skill-import', input, operator)).version.digest;
 }
 
@@ -331,9 +331,9 @@ describe('the Skills of a Worker', () => {
       files: filesOf('Leave every room clean.'),
     });
 
-    const expectedRevision = await catalogRevision(core);
+    const expectedReadSet = await catalogReadSet(core);
     const pin = { workspaceId, skillId: SKILL, digest: earlier, expectedPinDigest: null };
-    ok(await core.call('catalog.skill-pin', { ...pin, expectedRevision }, operator));
+    ok(await core.call('catalog.skill-pin', { ...pin, expectedReadSet }, operator));
     const pinned = await workerTurn(host, await startTask(core, workspaceId, owner));
     expect(placedSkill(pinned)).toEqual({
       digest: earlier,
@@ -354,8 +354,8 @@ describe('the Skills of a Worker', () => {
     const { core, host } = await openWorkers(seed);
     await applySetup(core, { agent: usesSkill });
     const { workspaceId } = seed.team;
-    const expectedRevision = await catalogRevision(core);
-    const remove = { workspaceId, skillId: SKILL, expectedRevision };
+    const expectedReadSet = await catalogReadSet(core);
+    const remove = { workspaceId, skillId: SKILL, expectedReadSet };
     ok(await core.call('catalog.skill-remove', remove, operator));
     expect(await refusal(core, host)).toContain(SKILL);
   });

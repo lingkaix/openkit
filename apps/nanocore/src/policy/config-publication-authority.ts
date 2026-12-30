@@ -1127,14 +1127,8 @@ export function authorizeInitialBrowserOriginOperatorInTx(
         serverRuntimeKindDescriptor,
         INITIAL_BROWSER_ORIGIN_KEY
       );
-      if (
-        !currentHead ||
-        currentHead.removed ||
-        !currentHead.document ||
-        currentHead.revisionId !== expectedRevisionId
-      ) {
-        refuse('initial-browser-origin-head');
-      }
+      if (!currentHead || currentHead.removed || !currentHead.document)
+        refuse('initial-browser-origin-member');
       const currentDoc = currentHead.document as ServerRuntimeConfigV1;
       const expectedNextDoc = serverRuntimeKindDescriptor.parseDocument(
         {
@@ -1244,7 +1238,6 @@ export interface WorkspaceMutationAuthorityInput {
   readonly caller: StorageCaller;
   readonly action: 'workspace.configure' | 'knowledge.write';
   readonly actor?: StoragePolicyActor | undefined;
-  readonly expectedTargetGeneration?: string | undefined;
 }
 
 /** Verified winning-transaction Policy snapshot, generation digest, and evaluated rules. */
@@ -1290,17 +1283,6 @@ export function authorizeWorkspaceMutationInTx(
       stage: 'authorize',
     });
   }
-  if (
-    input.expectedTargetGeneration !== undefined &&
-    input.expectedTargetGeneration !== generation.generationDigest
-  ) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Entry',
-      check: 'workspace-mutation-target-generation-mismatch',
-      stage: 'authorize',
-    });
-  }
-
   const server = readActiveCompiledPolicyInTx(core, { kind: 'server' });
   const workspacePolicy = readActiveCompiledPolicyInTx(ctx.tx, {
     kind: 'workspace',

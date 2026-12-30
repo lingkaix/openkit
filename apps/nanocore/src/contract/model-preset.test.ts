@@ -249,8 +249,7 @@ it('A-EVO-87/88 refuses ambiguous selection and paid-before-subscription entries
       {
         requestId,
         key: PRESETS_KEY,
-        targetGeneration: current.targetGeneration,
-        expectedRevisionId: current.currentRevisionId,
+        expectedReadSet: current.readSet,
         text: content,
         remove: false,
         reason: 'Refuse an invalid preset document.',
@@ -288,8 +287,7 @@ it('retains live routes when singleton preset removal is refused', async () => {
     {
       requestId,
       key: PRESETS_KEY,
-      targetGeneration: current.targetGeneration,
-      expectedRevisionId: current.currentRevisionId,
+      expectedReadSet: current.readSet,
       text: null,
       remove: true,
       reason: 'Remove the standing model presets.',

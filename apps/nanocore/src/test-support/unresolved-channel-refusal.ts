@@ -3,6 +3,16 @@ import { expect } from 'vitest';
 import { channelsRequested, channelsSettled } from '../workspace/channel-refusal.js';
 import { type Caller, type Core, ok, readStandingConfig, walkLiveTree } from './core-process.js';
 
+export async function reviewChannelAllow(core: Core, workspaceId: string, ownerSession: Caller) {
+  const settings = await readStandingConfig(core, ownerSession, {
+    scopeKind: 'workspace',
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  });
+  return { expectedReadSet: settings.readSet };
+}
+
 /**
  * Records a real Channel refusal request and a subsequent allow through public `workspace.update`
  * calls so `workspace.settings/default` allows Channels while the refusal request Audit is stored.
@@ -13,7 +23,17 @@ export async function recordUnresolvedChannelRefusal(
   ownerSession: Caller
 ): Promise<void> {
   ok(await core.call('workspace.update', { workspaceId, channels: 'off' }, ownerSession));
-  ok(await core.call('workspace.update', { workspaceId, channels: 'on' }, ownerSession));
+  ok(
+    await core.call(
+      'workspace.update',
+      {
+        workspaceId,
+        channels: 'on',
+        ...(await reviewChannelAllow(core, workspaceId, ownerSession)),
+      },
+      ownerSession
+    )
+  );
 }
 
 /**

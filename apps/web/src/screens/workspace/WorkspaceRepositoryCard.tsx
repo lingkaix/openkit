@@ -85,8 +85,8 @@ export function WorkspaceRepositoryCard({
                 onPress={() =>
                   mutation.mutate({
                     workspaceId,
+                    expectedReadSet: repository.readSet,
                     url,
-                    expectedRevision: repository.revision,
                     ...(branch.trim() ? { branch: branch.trim() } : {}),
                   })
                 }

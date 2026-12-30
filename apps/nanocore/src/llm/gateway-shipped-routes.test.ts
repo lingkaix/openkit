@@ -42,6 +42,7 @@ import {
   publishGatewayPolicy,
   subscriptions,
 } from '../test-support/gateway-routing-fixture.js';
+import { readSubscriptionBase } from '../test-support/runtime-config.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { planLogicalModel } from './gateway-execution.js';
 import { registerLlmGatewayRoutes, registerWorkerInferenceRoutes } from './gateway-routes.js';
@@ -354,7 +355,11 @@ it('orders subscription accounts before API keys across codex/openai and within 
   await subs.login('codex-slot', 'openai-codex');
   await subs.login('xai-slot-b', 'xai');
   await subs.login('xai-slot-a', 'xai');
-  await subs.manager.createAccount({ subscriptionProviderId: 'xai', accountSlotId: 'xai-offline' });
+  const offline = { subscriptionProviderId: 'xai' as const, accountSlotId: 'xai-offline' };
+  await subs.manager.createAccount({
+    ...offline,
+    expectedReadSet: await readSubscriptionBase(subs.dataRoot, offline),
+  });
 
   const codexSub = subProfile('codex-sub', 'openai-codex', 'codex-slot', [CORE_CODEX_MODEL]);
   const openaiKey = directProfile('openai-key', {

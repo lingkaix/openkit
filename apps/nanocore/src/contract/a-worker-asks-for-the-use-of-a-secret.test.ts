@@ -8,6 +8,7 @@ import {
   ok,
   type Reply,
   readStandingConfig,
+  reviewStandingRemoval,
   startCore,
 } from '../test-support/core-process.js';
 import { createMcpHttpStub, type McpHttpStub } from '../test-support/mcp-http-stub.js';
@@ -110,12 +111,12 @@ afterAll(async () => {
 /** Changes how the deployment uses the tool server. What the change does not name stays. */
 async function bindToolServer(core: Core, change: Readonly<Record<string, unknown>>) {
   const operator = await openOperator(core, seed.team.administrator);
-  const { entry, revision, credentialBindings } = ok(
+  const { entry, readSet, credentialBindings } = ok(
     await core.call('administration.server-mcp-read', { mcpId: TOOL_SERVER }, operator)
   );
   const binding = {
     mcpId: TOOL_SERVER,
-    expectedRevision: revision,
+    expectedReadSet: readSet,
     bindingRevision: entry.bindingRevision,
     allowedTools: ['echo'],
     enabled: true,
@@ -364,8 +365,12 @@ it('gets no grant when its Agent is not there any more', async () => {
       {
         requestId: removeRequestId,
         key: agentKey,
-        targetGeneration: currentAgent.targetGeneration,
-        expectedRevisionId: currentAgent.currentRevisionId,
+        expectedReadSet: await reviewStandingRemoval(
+          core,
+          administrator.session,
+          agentKey,
+          currentAgent
+        ),
         text: null,
         remove: true,
         reason: 'Remove Agent to verify pending secret request refusal',

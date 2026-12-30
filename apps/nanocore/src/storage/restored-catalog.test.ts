@@ -137,7 +137,7 @@ it('a connector that a restore brings back is off until an administrator allows 
       catalogScope,
       entryId: 'records',
       requestId: randomUUID(),
-      expectedRevision: 0,
+      expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, workspaceId, caller)).readSet,
       declaration,
     },
   });
@@ -145,7 +145,7 @@ it('a connector that a restore brings back is off until an administrator allows 
     catalogScope,
     entryId: 'records',
     requestId: randomUUID(),
-    expectedRevision: staged.value.revision,
+    expectedReadSet: staged.value.readSet,
     versionDigest: staged.value.versionDigest,
     connection: {
       kind: 'http-openapi' as const,
@@ -232,7 +232,7 @@ it('a connector that a restore brings back is off until an administrator allows 
     command: {
       ...selectionCommand,
       requestId: randomUUID(),
-      expectedRevision: restored.revision,
+      expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, workspaceId, caller)).readSet,
     },
     authorized: true,
     reviewPolicy: readSupplyPolicy,

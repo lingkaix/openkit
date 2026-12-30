@@ -92,16 +92,16 @@ async function call(
 async function listed(core: Core, caller: Caller) {
   const { workspaceId } = seed.team;
   const { items } = ok(await call(core, 'catalog.mcp-list', { workspaceId }, caller));
-  const { revision } = ok(await call(core, 'catalog.read', { workspaceId }, caller));
+  const { readSet } = ok(await call(core, 'catalog.read', { workspaceId }, caller));
   const server = items.find(({ id }: { id: string }) => id === SERVER);
-  return { enabled: server.enabled, bindingRevision: server.bindingRevision, revision };
+  return { enabled: server.enabled, bindingRevision: server.bindingRevision, readSet };
 }
 
 /** The input that switches the tool server on, for the state that the caller has read. */
-const switchOn = (state: { bindingRevision: number; revision: number }) => ({
+const switchOn = (state: Awaited<ReturnType<typeof listed>>) => ({
   workspaceId: seed.team.workspaceId,
   mcpId: SERVER,
-  expectedRevision: state.revision,
+  expectedReadSet: state.readSet,
   bindingRevision: state.bindingRevision,
   allowedTools: ['echo'],
   enabled: true,

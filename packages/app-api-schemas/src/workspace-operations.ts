@@ -1,3 +1,4 @@
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import {
   CreateWorkspaceRequestSchema,
   UpdateWorkspaceRequestSchema,
@@ -77,8 +78,12 @@ export const WORKSPACE_OPERATION_DEFINITIONS = {
     successStatus: 200,
     description: 'Update one Workspace with exact command replay.',
     inputSchema: UpdateWorkspaceRequestSchema.omit({ status: true })
-      .extend(workspaceSelector)
-      .strict(),
+      .extend({ ...workspaceSelector, expectedReadSet: ExistingConfigReadSetSchema.optional() })
+      .strict()
+      .refine((input) => (input.channels === 'on') === (input.expectedReadSet !== undefined), {
+        path: ['expectedReadSet'],
+        message: 'A reviewed settings read set is required only to allow Channels.',
+      }),
     outputSchema: WorkspaceRecordSchema,
     credentials: publicCredentials,
     scope: { kind: 'body-workspace', field: 'workspaceId' },

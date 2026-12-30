@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import type {
   ConnectorConnection,
@@ -7,7 +8,11 @@ import type {
 import { afterAll, beforeAll, expect, it, onTestFinished } from 'vitest';
 import { compileConnectorDeclaration } from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
-import { selectConnectorOffMain, stageConnectorOffMain } from '../catalog/supply-storage.js';
+import {
+  readServerCatalogOffMain,
+  selectConnectorOffMain,
+  stageConnectorOffMain,
+} from '../catalog/supply-storage.js';
 import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import { createAuditOperations } from '../entry/audit-operations.js';
 import { createActionCalls } from '../generative-kernel/action-calls.js';
@@ -95,12 +100,12 @@ async function setup() {
     command: {
       catalogScope: scope,
       entryId,
-      expectedRevision: 0,
+      expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
       requestId: randomUUID(),
       declaration,
     },
   });
-  const selected = await selectConnectorOffMain(dataRoot, {
+  await selectConnectorOffMain(dataRoot, {
     reviewPolicy: readSupplyPolicy,
     caller: CORE_CALLER,
     sender,
@@ -108,7 +113,7 @@ async function setup() {
     command: {
       catalogScope: scope,
       entryId,
-      expectedRevision: stage.value.revision,
+      expectedReadSet: stage.value.readSet,
       requestId: randomUUID(),
       versionDigest: version,
       connection,
@@ -208,9 +213,8 @@ async function setup() {
     invoke = connect();
   };
   let bindingRevision = 1;
-  let catalogRevision = selected.value.revision;
   const reselect = async (value: ConnectorConnection) => {
-    const result = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender,
@@ -220,11 +224,10 @@ async function setup() {
         entryId,
         versionDigest: version,
         connection: value,
-        expectedRevision: catalogRevision,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
       },
     });
-    catalogRevision = result.value.revision;
     bindingRevision++;
   };
   const target = (actionId: string) => ({

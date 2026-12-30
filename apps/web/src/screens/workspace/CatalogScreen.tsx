@@ -55,7 +55,12 @@ export function CatalogScreen() {
   const importPlugin = useImportPlugin();
   const { checking, failed: disconnected } = useConnection();
   const writeBlocked =
-    checking || disconnected || !workspaceId || catalog.isFetching || catalog.isError;
+    checking ||
+    disconnected ||
+    !workspaceId ||
+    catalog.isFetching ||
+    catalog.isError ||
+    !catalog.data;
   const [skillName, setSkillName] = useState('');
   const [skillSource, setSkillSource] = useState('');
   const [skillSourceName, setSkillSourceName] = useState('');
@@ -108,7 +113,7 @@ export function CatalogScreen() {
   }
 
   const summary = catalog.data;
-  const revision = summary?.revision ?? 0;
+  const readSet = summary?.readSet;
   const candidates = summary?.candidates ?? [];
   const proposed = candidates.filter((candidate) => candidate.disposition === 'proposed');
 
@@ -171,7 +176,7 @@ export function CatalogScreen() {
                           void setPin.mutateAsync({
                             digest: skill.pinDigest ? null : skill.currentDigest,
                             expectedPinDigest: skill.pinDigest,
-                            expectedRevision: revision,
+                            expectedReadSet: readSet!,
                             skillId: skill.id,
                             workspaceId,
                           });
@@ -208,7 +213,7 @@ export function CatalogScreen() {
                       key={`${workspaceId}:${skill.id}`}
                       workspaceId={workspaceId}
                       skillId={skill.id}
-                      revision={revision}
+                      readSet={readSet!}
                       blocked={writeBlocked}
                     />
                   ) : null}
@@ -226,7 +231,7 @@ export function CatalogScreen() {
                         void selectSkill.mutateAsync({
                           digest: version.digest,
                           expectedCurrentDigest: skill.currentDigest,
-                          expectedRevision: revision,
+                          expectedReadSet: readSet!,
                           skillId: skill.id,
                           workspaceId,
                         });
@@ -270,7 +275,7 @@ export function CatalogScreen() {
                             withdrawCandidate.mutate({
                               workspaceId,
                               candidateId: candidate.id,
-                              expectedRevision: revision,
+                              expectedReadSet: readSet!,
                             });
                         }}
                       >
@@ -287,7 +292,7 @@ export function CatalogScreen() {
                             expectedCurrentDigest:
                               summary?.skills.find((skill) => skill.id === candidate.entryId)
                                 ?.currentDigest ?? null,
-                            expectedRevision: revision,
+                            expectedReadSet: readSet!,
                             workspaceId,
                           });
                         }}
@@ -305,7 +310,7 @@ export function CatalogScreen() {
                             expectedCurrentDigest:
                               summary?.skills.find((skill) => skill.id === candidate.entryId)
                                 ?.currentDigest ?? null,
-                            expectedRevision: revision,
+                            expectedReadSet: readSet!,
                             workspaceId,
                           });
                         }}
@@ -376,7 +381,7 @@ export function CatalogScreen() {
                     input: {
                       activate: false,
                       displayName: skillName.trim(),
-                      expectedRevision: revision,
+                      expectedReadSet: readSet!,
                       requestId: createRequestId(),
                       source: skillSource.trim(),
                       ...(skillSourceName.trim()
@@ -414,7 +419,7 @@ export function CatalogScreen() {
                         input: {
                           activate: true,
                           displayName: skillName.trim(),
-                          expectedRevision: revision,
+                          expectedReadSet: readSet!,
                           requestId: createRequestId(),
                           tree: [
                             {
@@ -451,7 +456,7 @@ export function CatalogScreen() {
                         input: {
                           activate: true,
                           displayName: skillName.trim(),
-                          expectedRevision: revision,
+                          expectedReadSet: readSet!,
                           requestId: createRequestId(),
                           tree,
                         },
@@ -484,7 +489,7 @@ export function CatalogScreen() {
                         workspaceId,
                         input: {
                           baseDigest: skill?.currentDigest ?? null,
-                          expectedRevision: revision,
+                          expectedReadSet: readSet!,
                           requestId: createRequestId(),
                           summary: candidateSummary.trim() || 'Proposed Skill update',
                           tree: [
@@ -524,7 +529,7 @@ export function CatalogScreen() {
                         workspaceId,
                         input: {
                           baseDigest: skill?.currentDigest ?? null,
-                          expectedRevision: revision,
+                          expectedReadSet: readSet!,
                           requestId: createRequestId(),
                           summary: candidateSummary.trim() || 'Proposed Skill update',
                           tree,
@@ -604,7 +609,7 @@ export function CatalogScreen() {
                           allowedTools: server.allowedTools,
                           bindingRevision: server.bindingRevision,
                           enabled: !server.enabled,
-                          expectedRevision: revision,
+                          expectedReadSet: readSet!,
                           mcpId: server.id,
                           schemaPolicy: server.schemaPolicy ?? 'tracking',
                           timeoutMs: server.timeoutMs ?? 60_000,
@@ -617,7 +622,7 @@ export function CatalogScreen() {
                   </ListRow>
                   <WorkspaceMcpRules
                     workspaceId={workspaceId}
-                    revision={revision}
+                    readSet={readSet!}
                     server={server}
                     blocked={
                       writeBlocked ||
@@ -644,7 +649,7 @@ export function CatalogScreen() {
                         void selectMcp.mutateAsync({
                           digest: version.digest,
                           expectedCurrentDigest: server.currentVersionDigest,
-                          expectedRevision: revision,
+                          expectedReadSet: readSet!,
                           mcpId: server.id,
                           workspaceId,
                         });
@@ -715,7 +720,7 @@ export function CatalogScreen() {
                         .filter(Boolean),
                       declaration: { endpoint: mcpEndpoint.trim(), kind: 'http' },
                       displayName: mcpName.trim(),
-                      expectedRevision: revision,
+                      expectedReadSet: readSet!,
                       id: mcpId.trim(),
                       requestId: createRequestId(),
                     },
@@ -798,7 +803,7 @@ export function CatalogScreen() {
                   importPlugin.mutate({
                     workspaceId,
                     input: {
-                      expectedRevision: revision,
+                      expectedReadSet: readSet!,
                       install: true,
                       requestId: createRequestId(),
                       tree,

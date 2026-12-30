@@ -7,8 +7,11 @@ import { checkCodexResetAuditOffMain } from '../capability/gateway-storage.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule, type GatewayModule } from '../composition/gateway.js';
 import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
-import { upsertSubscriptionObservationOffMain } from '../llm/provider-subscription-sql.js';
-import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import {
+  deleteSubscriptionAccountOffMain,
+  upsertSubscriptionObservationOffMain,
+} from '../llm/provider-subscription-sql.js';
+import { openRuntimeConfig, readSubscriptionBase } from '../test-support/runtime-config.js';
 import {
   createWorkspaceFixture,
   type WorkspaceFixture,
@@ -22,6 +25,7 @@ import { shutdownFileWorker } from './file-worker-client.js';
 import { CORE_CALLER } from './storage-caller.js';
 
 vi.mock('../vault/vault-storage.js', { spy: true });
+vi.mock('../llm/provider-subscription-sql.js', { spy: true });
 
 const CHECK_MS = 5 * 60_000;
 const PROVIDER = 'openai-codex';
@@ -120,7 +124,10 @@ describe('the use of limit resets that expire soon', () => {
     const accounts = gateway.providerSubscriptionAccountManager;
     for (const accountSlotId of ['a-damaged', 'b-first', 'c-second']) {
       const pair = { subscriptionProviderId: PROVIDER, accountSlotId } as const;
-      await accounts.createAccount(pair);
+      await accounts.createAccount({
+        ...pair,
+        expectedReadSet: await readSubscriptionBase(fixture.dataRoot, pair),
+      });
       const { credentials } = await accounts.getPairHandle(pair);
       await credentials.modify(PROVIDER, async () => ({
         type: 'oauth',
@@ -212,9 +219,7 @@ describe('the use of limit resets that expire soon', () => {
   });
 
   /** The storage makes the next write of this kind. Its answer is lost, and Core cannot read the end. */
-  const loseStorage = async (
-    write: 'advanceVaultReferenceOffMain' | 'revokeVaultReferenceOffMain'
-  ) => {
+  const loseStorage = async (write: 'advanceVaultReferenceOffMain') => {
     type Write = (...input: never[]) => Promise<unknown>;
     const real = await vi.importActual<Record<typeof write, Write>>('../vault/vault-storage.js');
     const spies: Record<typeof write, unknown> = vaultStorage;
@@ -251,7 +256,10 @@ describe('the use of limit resets that expire soon', () => {
     const { dataRoot } = fixture;
     const pair = { subscriptionProviderId: PROVIDER, accountSlotId: 'unfinished' } as const;
     const accounts = gateway.providerSubscriptionAccountManager;
-    await accounts.createAccount(pair);
+    await accounts.createAccount({
+      ...pair,
+      expectedReadSet: await readSubscriptionBase(fixture.dataRoot, pair),
+    });
     const { credentials } = await accounts.getPairHandle(pair);
     await credentials.modify(PROVIDER, async () => ({
       type: 'oauth',
@@ -282,7 +290,7 @@ describe('the use of limit resets that expire soon', () => {
       providerSubscriptionAccount: pair,
       reference: { status: 'active' },
     });
-    await reopened.deleteAccount(pair);
+    await reopened.deleteAccount(pair, observed.readSet);
     expect(await entries()).toMatchObject([
       {
         reference: { referenceId: live!.reference.referenceId, status: 'revoked' },
@@ -291,6 +299,100 @@ describe('the use of limit resets that expire soon', () => {
     ]);
     const other = await reopened.getPairHandle({ ...pair, accountSlotId: 'c-second' });
     expect(await other.credentials.read(PROVIDER)).toMatchObject({ accountId: 'c-second' });
+  });
+
+  it('keeps the bound credential in use when a delete loses to a rename', async () => {
+    const pair = { subscriptionProviderId: PROVIDER, accountSlotId: 'b-first' } as const;
+    const ended: string[] = [];
+    const accounts = new ProviderSubscriptionAccountManager({
+      coreDb: { dataRoot: fixture.dataRoot },
+      vaultBackend: () => vault.backend(),
+      onReferenceRevoked: async (id) => {
+        ended.push(id);
+      },
+    });
+    const handle = await accounts.getPairHandle(pair);
+    const credential = await handle.credentials.read(PROVIDER);
+    expect(credential).toMatchObject({ accountId: pair.accountSlotId });
+    const binding = await handle.getBindingIdentity();
+    expect(binding).toBeDefined();
+    const review = (await accounts.getStatus(pair)).readSet;
+    const renamed = await accounts.updateAccount(pair, {
+      displayName: 'Renamed',
+      expectedReadSet: review,
+    });
+    await expect(accounts.deleteAccount(pair, review)).rejects.toMatchObject({
+      code: 'config_revision_conflict',
+    });
+    expect(ended).toEqual([]);
+    expect(await handle.getBindingIdentity()).toBe(binding);
+    expect(await handle.credentials.read(PROVIDER)).toEqual(credential);
+    expect(await accounts.getStatus(pair)).toMatchObject({
+      displayName: 'Renamed',
+      readSet: renamed.readSet,
+      status: 'logged_in',
+    });
+    await accounts.deleteAccount(pair, renamed.readSet);
+    expect(ended).toHaveLength(1);
+    expect(binding).toMatch(`${ended[0]}:`);
+    expect(await handle.getBindingIdentity()).toBeUndefined();
+  });
+
+  it('keeps a pending sign-in on stale deletion and ignores its late answer after confirmed removal', async () => {
+    const accounts = gateway.providerSubscriptionAccountManager;
+    const pair = { subscriptionProviderId: PROVIDER, accountSlotId: 'pending' } as const;
+    await accounts.createAccount({
+      ...pair,
+      expectedReadSet: await readSubscriptionBase(fixture.dataRoot, pair),
+    });
+    const handle = await accounts.getPairHandle(pair);
+    const before = await vault.backend().listReferences();
+    let aborted = false;
+    const login = vi
+      .spyOn(handle.models.getProvider(PROVIDER)!.auth.oauth!, 'login')
+      .mockImplementation(async (interaction) => {
+        interaction.notify({
+          type: 'device_code',
+          userCode: 'TEST-CODE',
+          verificationUri: 'https://auth.example.invalid/device',
+        });
+        await new Promise<void>((resolve) =>
+          interaction.signal!.addEventListener('abort', () => resolve(), { once: true })
+        );
+        aborted = true;
+        return {
+          type: 'oauth',
+          access: 'synthetic-late',
+          refresh: 'synthetic-refresh',
+          expires: Date.now() + 3600000,
+          accountId: pair.accountSlotId,
+        };
+      });
+    try {
+      const pending = await accounts.startLogin(pair);
+      expect(pending.interaction?.interactionId).toBeDefined();
+      const renamed = await accounts.updateAccount(pair, {
+        displayName: 'New name',
+        expectedReadSet: pending.readSet,
+      });
+      await expect(accounts.deleteAccount(pair, pending.readSet)).rejects.toMatchObject({
+        code: 'config_revision_conflict',
+      });
+      expect(aborted).toBe(false);
+      expect(await accounts.getStatus(pair)).toMatchObject({
+        status: 'pending',
+        interaction: pending.interaction,
+        readSet: renamed.readSet,
+      });
+      await accounts.deleteAccount(pair, renamed.readSet);
+      expect(aborted).toBe(true);
+      await expect(accounts.getPairHandle(pair)).rejects.toMatchObject({
+        code: 'provider_subscription_account_not_found',
+      });
+      expect(await vault.backend().listReferences()).toEqual(before);
+    } finally {
+      login.mockRestore();
+    }
   });
 
   // The anchor is A-VLT-13 in docs/core/vault.md.
@@ -306,25 +408,35 @@ describe('the use of limit resets that expire soon', () => {
           ended.push(referenceId);
         },
       });
+      const review = (await accounts.getStatus(pair)).readSet;
       if (step === 'checkpoint') {
         const checkpoint = vi
           .spyOn(getCoreStorageClient(fixture.dataRoot), 'checkpoint')
           .mockResolvedValueOnce(false)
           .mockResolvedValueOnce(false);
         try {
-          await accounts.deleteAccount(pair);
+          await accounts.deleteAccount(pair, review);
           expect(checkpoint).toHaveBeenCalledTimes(2);
         } finally {
           checkpoint.mockRestore();
         }
       } else {
-        await loseStorage('revokeVaultReferenceOffMain');
-        await expect(accounts.deleteAccount(pair)).rejects.toMatchObject({
+        const real = await vi.importActual<typeof import('../llm/provider-subscription-sql.js')>(
+          '../llm/provider-subscription-sql.js'
+        );
+        let committed = false;
+        vi.mocked(deleteSubscriptionAccountOffMain).mockImplementationOnce(async (...args) => {
+          await real.deleteSubscriptionAccountOffMain(...args);
+          committed = true;
+          throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+        });
+        await expect(accounts.deleteAccount(pair, review)).rejects.toMatchObject({
           code: 'recovery_required',
         });
+        expect(committed).toBe(true);
         expect(ended).toHaveLength(1);
         // The same request completes the removal.
-        await accounts.deleteAccount(pair);
+        await accounts.deleteAccount(pair, review);
       }
       expect(new Set(ended).size).toBe(1);
       await expect(accounts.getPairHandle(pair)).rejects.toMatchObject({

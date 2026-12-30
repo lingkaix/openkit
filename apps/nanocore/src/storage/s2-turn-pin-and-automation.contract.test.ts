@@ -298,7 +298,12 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
     // 2. Edit Agent to revision B and simulate restart into a fresh RuntimeConfigManager.
     const agentRevB = publishConfigRevisionInTx(coreSql, agentKindDescriptor, {
       key: agentKey,
-      expectedRevisionId: agentRevA.revisionId,
+      expectedReadSet: {
+        expectedRevision: agentRevA.revisionId,
+        targetGeneration: '1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       document: makeAgentDoc(
         'worker-codex',
         'Codex Rev B',
@@ -306,8 +311,10 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
       ),
       proposer: { kind: 'user', id: adminId },
       reason: 'Upgrade agent to rev B',
-      decisionId: allocateEntityId('pd'),
-      auditEventId: allocateEntityId('aud'),
+      recordDecision: () => ({
+        decisionId: allocateEntityId('pd'),
+        auditEventId: allocateEntityId('aud'),
+      }),
       publishedAt: '2026-12-28T11:05:00.000Z',
       targetGeneration: '1',
       requestKey: 'req_agent_rev_b',
@@ -420,13 +427,20 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
     // 7. Withdrawn Agent (removed at head) -> BLOCKS queued Turn 1 with explicit safety refusal!
     publishConfigRevisionInTx(coreSql, agentKindDescriptor, {
       key: agentKey,
-      expectedRevisionId: agentRevB.revisionId,
+      expectedReadSet: {
+        expectedRevision: agentRevB.revisionId,
+        targetGeneration: '1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       document: null,
       remove: true,
       proposer: { kind: 'user', id: adminId },
       reason: 'Withdraw worker-codex agent',
-      decisionId: allocateEntityId('pd'),
-      auditEventId: allocateEntityId('aud'),
+      recordDecision: () => ({
+        decisionId: allocateEntityId('pd'),
+        auditEventId: allocateEntityId('aud'),
+      }),
       publishedAt: '2026-12-28T11:10:00.000Z',
       targetGeneration: '1',
       requestKey: 'req_agent_remove',
@@ -572,7 +586,12 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
     });
     const srRevB = publishConfigRevisionInTx(coreSql, serverRuntimeKindDescriptor, {
       key: serverRuntimeKey,
-      expectedRevisionId: srRevA.revisionId,
+      expectedReadSet: {
+        expectedRevision: srRevA.revisionId,
+        targetGeneration: 'dep_0195f000-0000-7000-8000-000000000002',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       document: serverRuntimeKindDescriptor.parseDocument(
         {
           schemaVersion: 1,
@@ -593,8 +612,10 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
       reason: 'publish server.runtime B with defaults and knowledgeMounts',
       requestKey: `req_sr_b_${randomUUID()}`,
       inputHash: `sha256:${'1'.repeat(64)}`,
-      decisionId: allocateEntityId('pd'),
-      auditEventId: allocateEntityId('aud'),
+      recordDecision: () => ({
+        decisionId: allocateEntityId('pd'),
+        auditEventId: allocateEntityId('aud'),
+      }),
       publishedAt: '2026-12-28T00:05:00.000Z',
       targetGeneration: 'dep_0195f000-0000-7000-8000-000000000002',
     }).revision;
@@ -640,7 +661,12 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
     });
     const settingsRevB = publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
       key: wsSettingsKey,
-      expectedRevisionId: settingsRevA.revisionId,
+      expectedReadSet: {
+        expectedRevision: settingsRevA.revisionId,
+        targetGeneration: '1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       document: workspaceSettingsKindDescriptor.parseDocument(
         {
           schemaVersion: 2,
@@ -661,8 +687,10 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
       reason: 'publish workspace.settings B with defaultAgentId and knowledgeMounts',
       requestKey: `req_ws_b_${randomUUID()}`,
       inputHash: `sha256:${'2'.repeat(64)}`,
-      decisionId: allocateEntityId('pd'),
-      auditEventId: allocateEntityId('aud'),
+      recordDecision: () => ({
+        decisionId: allocateEntityId('pd'),
+        auditEventId: allocateEntityId('aud'),
+      }),
       publishedAt: '2026-12-28T00:05:00.000Z',
       targetGeneration: '1',
     }).revision;
@@ -698,7 +726,12 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
     });
     const dsRevB = publishConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
       key: wsDataSourcesKey,
-      expectedRevisionId: dsRevA.revisionId,
+      expectedReadSet: {
+        expectedRevision: dsRevA.revisionId,
+        targetGeneration: '1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       document: workspaceDataSourcesKindDescriptor.parseDocument(
         {
           schemaVersion: 2,
@@ -725,8 +758,10 @@ describe('Wave 2 Runner Finding 2: off-Main pinned Turn config lookup by (key, r
       reason: 'publish workspace.data-sources B',
       requestKey: `req_ds_b_${randomUUID()}`,
       inputHash: `sha256:${'3'.repeat(64)}`,
-      decisionId: allocateEntityId('pd'),
-      auditEventId: allocateEntityId('aud'),
+      recordDecision: () => ({
+        decisionId: allocateEntityId('pd'),
+        auditEventId: allocateEntityId('aud'),
+      }),
       publishedAt: '2026-12-28T00:05:00.000Z',
       targetGeneration: '1',
     }).revision;

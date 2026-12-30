@@ -191,6 +191,7 @@ export function effectiveCodexSubscriptionSettings(
 
 /** Safe connected-app row for the Gateway surface. */
 export interface ConnectedAppRow {
+  readSet: ProviderSubscriptionAccountsPayload['accounts'][number]['readSet'];
   identity: string;
   accountSlotId: string;
   displayName: string;
@@ -1156,6 +1157,7 @@ export function projectConnectedApps(
           : undefined;
       return {
         identity: `${account.subscriptionProviderId}:${account.accountSlotId}`,
+        readSet: raw!.readSet,
         accountSlotId: account.accountSlotId,
         displayName: account.displayName ?? `Account ${account.accountSlotId}`,
         status: account.status,
@@ -1199,6 +1201,7 @@ export function overlayConnectedAppAccount(
   const interaction = snapshot.status === 'pending' ? snapshot.interaction : undefined;
   return {
     ...current,
+    readSet: snapshot.readSet,
     displayName: snapshot.displayName
       ? (projectSafeValue(snapshot.displayName) as string)
       : account.displayName,

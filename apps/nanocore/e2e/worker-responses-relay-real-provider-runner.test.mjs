@@ -213,17 +213,24 @@ function createRelayStandIn(options = {}) {
     },
     'config.validate': async (input) => {
       assert.deepEqual(input.key, key);
+      assert.equal(input.expectedRevisionId, String(revision));
       configCalls.push({ operation: 'validate' });
       return { valid: true };
     },
     'config.apply': async (input) => {
       assert.deepEqual(input.key, key);
-      assert.equal(input.expectedRevisionId, String(revision));
-      assert.equal(input.expectedReadSet.expectedRevision, String(revision));
+      assert.deepEqual(input.expectedReadSet, {
+        expectedRevision: String(revision),
+        targetGeneration: 'generation',
+        dependencies: [],
+      });
       document = JSON.parse(input.text);
       assert.deepEqual(document.extensions, { sentinel: 'preserve' });
       assert.deepEqual(document.agents, []);
-      configCalls.push({ operation: 'apply', expectedRevision: input.expectedRevisionId });
+      configCalls.push({
+        operation: 'apply',
+        expectedRevision: input.expectedReadSet.expectedRevision,
+      });
       defaultAgentId = document.defaultAgentId;
       selectedTurn = turns.find((turn) => turn.agentId === defaultAgentId) ?? selectedTurn;
       return {

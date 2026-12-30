@@ -264,12 +264,19 @@ describe('whole-root Supply deactivation passes verified staged generations (c9e
         controlStoreFor(coreDb).write((tx) => {
           publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
             key: serverKey,
-            expectedRevisionId: null,
+            expectedReadSet: {
+              expectedRevision: null,
+              targetGeneration: deploymentId,
+              dependencies: [],
+            },
+            resolvedDependencies: [],
             document: buildEnabledMcpCatalog('server', now),
             proposer: { kind: 'user', id: adminId },
             reason: 'Seed Server Supply catalog',
-            decisionId: allocateEntityId('pd'),
-            auditEventId: allocateEntityId('aud'),
+            recordDecision: () => ({
+              decisionId: allocateEntityId('pd'),
+              auditEventId: allocateEntityId('aud'),
+            }),
             publishedAt: now,
             targetGeneration: deploymentId,
             requestKey: randomUUID(),
@@ -284,12 +291,15 @@ describe('whole-root Supply deactivation passes verified staged generations (c9e
         controlStoreFor(wsDb).write((tx) => {
           publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
             key: wsKey,
-            expectedRevisionId: null,
+            expectedReadSet: { expectedRevision: null, targetGeneration: '2', dependencies: [] },
+            resolvedDependencies: [],
             document: buildEnabledMcpCatalog('workspace', now),
             proposer: { kind: 'user', id: adminId },
             reason: 'Seed Workspace gen-2 Supply catalog',
-            decisionId: allocateEntityId('pd'),
-            auditEventId: allocateEntityId('aud'),
+            recordDecision: () => ({
+              decisionId: allocateEntityId('pd'),
+              auditEventId: allocateEntityId('aud'),
+            }),
             publishedAt: now,
             targetGeneration: '2',
             requestKey: randomUUID(),

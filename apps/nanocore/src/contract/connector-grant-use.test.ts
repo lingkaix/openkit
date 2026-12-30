@@ -78,15 +78,14 @@ it('A-VLT-3/32/33: both audiences require their own exact issued connection at s
   );
   const reviewed = {
     expectedProposalDigest: review.proposalDigest,
-    expectedPolicyWrites: review.policyWrites,
   };
-  const { revision, versionDigest } = ok(
+  const { readSet, versionDigest } = ok(
     await core.call(
       'administration.connector-stage',
       {
         catalogScope,
         entryId,
-        expectedRevision: review.catalogRevision,
+        expectedReadSet: review.readSet,
         declaration,
         proposedEndpoint: target.endpoint,
         ...reviewed,
@@ -134,7 +133,7 @@ it('A-VLT-3/32/33: both audiences require their own exact issued connection at s
       {
         catalogScope,
         entryId,
-        expectedRevision: revision,
+        expectedReadSet: readSet,
         versionDigest,
         connection: value,
         ...reviewed,
@@ -279,9 +278,8 @@ it('A-VLT-3/32/33: review names only a verified Vault field, independently of th
         {
           catalogScope,
           entryId,
-          expectedRevision: empty.catalogRevision,
+          expectedReadSet: empty.readSet,
           expectedProposalDigest: empty.proposalDigest,
-          expectedPolicyWrites: empty.policyWrites,
           declaration,
           proposedEndpoint: target.endpoint,
         },

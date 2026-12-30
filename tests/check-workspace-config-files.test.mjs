@@ -179,6 +179,31 @@ test('blocks retired file configuration operations, services and loaders in prod
   );
 });
 
+test('configuration publication refuses retired publishers, copied review schemas and count substitutions', () => {
+  const core = 'apps/nanocore/src';
+  for (const [path, source] of [
+    [`${core}/config/config-kind-descriptors.ts`, 'applyTextConfigChangeInTx'],
+    [`${core}/config/config-bundle.ts`, 'args.expectedRevisions'],
+    [`${core}/storage-operations/config.ts`, 'ConfigReadSetPayloadSchema'],
+    [
+      `${core}/worker-environments/worker-environment-storage-ops.ts`,
+      'retainedWorkerEnvConfigSchema',
+    ],
+    [
+      `${core}/workspace/repository-supply.ts`,
+      'expectedTargetGeneration: current.targetGeneration',
+    ],
+    [`${core}/catalog/supply-catalog-sql.ts`, 'current.revisionCount !== input.expectedRevision'],
+    [`${core}/llm/provider-subscription-sql.ts`, 'expectedRevisionId: currentHeadId'],
+    ['apps/web/src/screens/settings/outside-systems-model.ts', 'state.observedCatalogRevision + 1'],
+  ])
+    assert.equal(checkWorkspaceConfigFileText(path, source).length, 1, path);
+  assert.deepEqual(
+    checkWorkspaceConfigFileText(`${core}/config/config-bundle.ts`, 'args.expectedReadSets'),
+    []
+  );
+});
+
 test('Server marker and template modules cannot read a User file', () => {
   for (const path of Object.keys(ALLOWED_SERVER_USER_CONFIG_MODULES)) {
     assert.equal(checkServerUserConfigFileText(path, "join(dir,'user.jsonc')").length, 1, path);

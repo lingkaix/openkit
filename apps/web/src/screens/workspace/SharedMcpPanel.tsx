@@ -40,7 +40,7 @@ export function SharedMcpPanel({
           workspaceId,
           mcpId,
           disabled,
-          expectedRevision: supply.data.revision,
+          expectedReadSet: supply.data.readSet,
           requestId: createRequestId(),
         });
       } catch (error) {

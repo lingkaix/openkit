@@ -252,7 +252,7 @@ describe('exact tool-server destination enforcement and redirect refusal (A-VLT-
     expect(okPreview.presented).toContain(`Bearer ${secretVal}`);
 
     // Register a second Server MCP tool at originB and attempt to present grantA -> refused before sending!
-    const { revision: listRev } = ok(
+    const { readSet: secondBase } = ok(
       await core.call('administration.server-mcp-list', {}, operator)
     );
     const toolBCreated = ok(
@@ -263,7 +263,7 @@ describe('exact tool-server destination enforcement and redirect refusal (A-VLT-
           displayName: 'Other server',
           allowedTools: [],
           declaration: { kind: 'http', endpoint: upstreamB.url },
-          expectedRevision: listRev,
+          expectedReadSet: secondBase,
         },
         operator
       )
@@ -272,7 +272,7 @@ describe('exact tool-server destination enforcement and redirect refusal (A-VLT-
       scope: { kind: 'server' as const },
       mcpId: 'team-tool-b',
       versionDigest: toolBCreated.versionDigest as string,
-      revision: toolBCreated.revision as number,
+      readSet: ok(await core.call('administration.server-mcp-list', {}, operator)).readSet,
     };
     const wrongOriginPreview = await presentCredential(core, operator, upstreamB, toolB, grantA);
     expect(wrongOriginPreview.reply.status, wrongOriginPreview.reply.raw).toBeGreaterThanOrEqual(
@@ -281,7 +281,7 @@ describe('exact tool-server destination enforcement and redirect refusal (A-VLT-
     expect(wrongOriginPreview.presented).toEqual([]);
 
     // Register a tool at originR that returns HTTP 302 to upstreamB -> redirect fails and upstreamB never gets credentials!
-    const { revision: listRev2 } = ok(
+    const { readSet: redirectBase } = ok(
       await core.call('administration.server-mcp-list', {}, operator)
     );
     const toolRCreated = ok(
@@ -292,7 +292,7 @@ describe('exact tool-server destination enforcement and redirect refusal (A-VLT-
           displayName: 'Redirecting server',
           allowedTools: [],
           declaration: { kind: 'http', endpoint: redirectUrl },
-          expectedRevision: listRev2,
+          expectedReadSet: redirectBase,
         },
         operator
       )
@@ -301,7 +301,7 @@ describe('exact tool-server destination enforcement and redirect refusal (A-VLT-
       scope: { kind: 'server' as const },
       mcpId: 'team-tool-redirect',
       versionDigest: toolRCreated.versionDigest as string,
-      revision: toolRCreated.revision as number,
+      readSet: ok(await core.call('administration.server-mcp-list', {}, operator)).readSet,
     };
     const { grantId: grantR } = ok(
       await core.call(

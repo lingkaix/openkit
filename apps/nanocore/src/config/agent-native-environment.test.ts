@@ -53,8 +53,7 @@ describe('the environment of an Agent', () => {
 
     const change = {
       agentId: WORKER_AGENT,
-      expectedRevision: shown.persistedRevision,
-      ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
+      expectedReadSet: shown.readSet,
       imageDigest: shown.desired.imageDigest,
       defaultsDigest: shown.desired.defaultsDigest,
       environment: { TEAM_STAGE: 'review' },
@@ -101,8 +100,7 @@ describe('the environment of an Agent', () => {
         'runtime.agent-environment-update',
         {
           agentId: WORKER_AGENT,
-          expectedRevision: shown.persistedRevision,
-          ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
+          expectedReadSet: shown.readSet,
           imageDigest: shown.desired.imageDigest,
           defaultsDigest: shown.desired.defaultsDigest,
           environment: { TEAM_STAGE: 'review' },
@@ -152,8 +150,7 @@ describe('the environment of an Agent', () => {
         'runtime.agent-environment-update',
         {
           agentId: WORKER_AGENT,
-          expectedRevision: shown.persistedRevision,
-          ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
+          expectedReadSet: shown.readSet,
           imageDigest: shown.desired.imageDigest,
           defaultsDigest: shown.desired.defaultsDigest,
           environment,
@@ -301,8 +298,7 @@ describe('the environment of an Agent', () => {
         'runtime.agent-environment-update',
         {
           agentId: WORKER_AGENT,
-          expectedRevision: shownG1.persistedRevision,
-          readSet: shownG1.readSet,
+          expectedReadSet: shownG1.readSet,
           imageDigest: (shownG1.desired as { imageDigest: string }).imageDigest,
           defaultsDigest: (shownG1.desired as { defaultsDigest: string }).defaultsDigest,
           environment: { DRIFT_STAGE: 'stale-g1' },
@@ -325,9 +321,8 @@ describe('the environment of an Agent', () => {
         },
         g2Admin
       );
-      expect(missingReadSet.status, missingReadSet.raw).toBe(409);
-      expect(missingReadSet.body.code).toBe('config_read_set_required');
-      expect(String(missingReadSet.body.message)).toMatch(/read|approve/i);
+      expect(missingReadSet.status, missingReadSet.raw).toBe(400);
+      expect(missingReadSet.body.code).toBe('invalid_request');
 
       // Verify zero target write, zero Policy allow decision, and zero success Audit on both refusals.
       const headAfterRefusals = await readStandingConfig(g2Core, g2Admin, agentKey);
@@ -356,8 +351,7 @@ describe('the environment of an Agent', () => {
           'runtime.agent-environment-update',
           {
             agentId: WORKER_AGENT,
-            expectedRevision: shownG2.persistedRevision,
-            readSet: shownG2.readSet,
+            expectedReadSet: shownG2.readSet,
             imageDigest: shownG2.desired.imageDigest,
             defaultsDigest: shownG2.desired.defaultsDigest,
             environment: { DRIFT_STAGE: 'fresh-g2' },

@@ -1,3 +1,4 @@
+import { ConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import { LightAppDefinitionJsonSchema } from '@openkit/config-schema/light-app-definition';
 import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import {
@@ -18,7 +19,7 @@ const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const revision = z.number().int().nonnegative();
 const workspace = { workspaceId: WorkspaceIdSchema };
 const entry = { ...workspace, entryId };
-const command = { ...workspace, requestId: RequestIdSchema, expectedRevision: revision };
+const command = { ...workspace, requestId: RequestIdSchema, expectedReadSet: ConfigReadSetSchema };
 const app = { ...workspace, appId: z.string().uuid() };
 const appCommand = {
   ...app,
@@ -71,6 +72,7 @@ export const LightAppDefinitionExportSchema = z
 export const ReadLightAppDefinitionResponseSchema = z
   .object({
     revision,
+    readSet: ConfigReadSetSchema,
     entry: LightAppDefinitionEntrySchema,
     versions: z.array(LightAppDefinitionVersionSchema),
     pin: LightAppDefinitionPinSchema.nullable(),
@@ -87,7 +89,13 @@ export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
     successStatus: 200,
     description: 'List reusable Light App definitions in the current Workspace.',
     inputSchema: z.object(workspace).strict(),
-    outputSchema: z.object({ revision, entries: z.array(LightAppDefinitionEntrySchema) }).strict(),
+    outputSchema: z
+      .object({
+        revision,
+        readSet: ConfigReadSetSchema,
+        entries: z.array(LightAppDefinitionEntrySchema),
+      })
+      .strict(),
     credentials,
     scope,
     target: workspaceTarget,

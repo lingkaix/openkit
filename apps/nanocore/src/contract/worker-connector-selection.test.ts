@@ -1,10 +1,15 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import type { ConnectorDeclaration } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
-import { selectConnectorOffMain, stageConnectorOffMain } from '../catalog/supply-storage.js';
+import {
+  readServerCatalogOffMain,
+  selectConnectorOffMain,
+  stageConnectorOffMain,
+} from '../catalog/supply-storage.js';
 import {
   compileServerPolicy,
   readAdmittedPolicyDocumentOffMain,
@@ -69,7 +74,6 @@ beforeAll(async () => {
     await readAdmittedPolicyDocumentOffMain(dataRoot)
   );
   const unregisterPolicy = registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy);
-  let revision = 0;
   try {
     for (const entryId of ['orders', 'neighbour', 'people-only']) {
       const staged = await stageConnectorOffMain(dataRoot, {
@@ -79,12 +83,12 @@ beforeAll(async () => {
           catalogScope: scope,
           entryId,
           declaration: connector,
-          expectedRevision: revision,
+          expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
           requestId: randomUUID(),
         },
       });
       version = staged.value.versionDigest;
-      const selected = await selectConnectorOffMain(dataRoot, {
+      await selectConnectorOffMain(dataRoot, {
         reviewPolicy: readSupplyPolicy,
         caller: CORE_CALLER,
         sender,
@@ -93,7 +97,7 @@ beforeAll(async () => {
           catalogScope: scope,
           entryId,
           versionDigest: version,
-          expectedRevision: staged.value.revision,
+          expectedReadSet: staged.value.readSet,
           requestId: randomUUID(),
           connection: {
             kind: 'http-openapi',
@@ -107,7 +111,6 @@ beforeAll(async () => {
           },
         },
       });
-      revision = selected.value.revision;
     }
   } finally {
     unregisterPolicy();
@@ -225,14 +228,14 @@ it('A-POL-65/104: current setup excludes people-only and disabled bindings witho
     });
   };
   await check(true);
-  const { revision } = ok(
+  const { readSet } = ok(
     await core.call('administration.connector-list', {}, administrator.session)
   );
   const requestId = randomUUID();
   ok(
     await core.call(
       'administration.connector-disable',
-      { catalogScope: scope, entryId: 'orders', expectedRevision: revision, requestId },
+      { catalogScope: scope, entryId: 'orders', expectedReadSet: readSet, requestId },
       administrator.session,
       requestId
     )

@@ -596,8 +596,10 @@ export function createExecutionModule(
       );
       if (
         !selectedConfig ||
-        selectedConfig.revisionId !== input.configuration.revision ||
-        selectedConfig.targetGeneration !== input.targetGeneration ||
+        !isDeepStrictEqual(selectedConfig.readSet, {
+          ...candidate.resolved.configuration,
+          expectedRevision: input.configuration.revision,
+        }) ||
         selectedConfig.document.runtime.image.kind !== 'reference' ||
         selectedConfig.document.runtime.image.pullPolicy !== 'never' ||
         selectedConfig.document.runtime.image.ref !== candidate.resolved.image.digest

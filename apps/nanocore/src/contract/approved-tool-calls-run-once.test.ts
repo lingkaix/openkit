@@ -196,7 +196,7 @@ async function writePolicy(core: Core, statement: object): Promise<void> {
 async function supplyTool(core: Core): Promise<void> {
   const { workspaceId, administrator } = seed.team;
   const operator = await openOperator(core, administrator);
-  const { mcpId, revision } = await registerTool(
+  const { mcpId, readSet } = await registerTool(
     core,
     operator,
     { kind: 'workspace', workspaceId },
@@ -207,7 +207,7 @@ async function supplyTool(core: Core): Promise<void> {
   const binding = {
     workspaceId,
     mcpId,
-    expectedRevision: revision,
+    expectedReadSet: readSet,
     bindingRevision: registered.bindingRevision,
     allowedTools: ['echo'],
     enabled: true,

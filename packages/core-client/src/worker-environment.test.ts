@@ -13,6 +13,19 @@ const REQUEST_ID = '11111111-1111-4111-8111-111111111111';
 const TIMESTAMP = '2026-09-10T00:00:00.000Z';
 const CONFIG_REVISION = `sha256:${'c'.repeat(64)}`;
 const TARGET_GENERATION = `sha256:${'f'.repeat(64)}`;
+const configuration = {
+  expectedRevision: CONFIG_REVISION,
+  targetGeneration: TARGET_GENERATION,
+  dependencies: [
+    {
+      kind: 'agent-logical-model',
+      target: 'coding',
+      status: 'resolved' as const,
+      revisionId: DIGEST,
+      digest: CONFIG_REVISION,
+    },
+  ],
+};
 const environment = {
   attachmentGeneration: 1,
   contributors: [],
@@ -46,10 +59,6 @@ describe('Worker environment App API client', () => {
       artifactId: 'ar_00000000-0000-7fd1-9bc1-cf5509dbe80c',
       artifactVersion: 1 as const,
       contentDigest: DIGEST,
-    };
-    const configuration = {
-      expectedRevision: CONFIG_REVISION,
-      targetGeneration: TARGET_GENERATION,
     };
     const replaceNow = {
       prompt: 'Continue the implementation with the prepared image.',

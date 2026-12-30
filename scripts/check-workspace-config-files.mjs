@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Blocks the retired configuration file layer. Only earlier-release marker detection, shipped
+ * Blocks retired configuration readers and publication paths. Earlier-release marker detection, shipped
  * template input and refusal messages may name server.jsonc.
  */
 import { execFileSync } from 'node:child_process';
@@ -26,9 +26,30 @@ export const DELETED_SUBMIT_GENERATION_SYMBOLS = Object.freeze([
 const RETIRED_CONFIG_MODULE =
   /^apps\/nanocore\/src\/config\/(?:runtime-config-files|runtime-config-file-ops|config-service|config-view-cache)\.ts$/u;
 const RETIRED_CONFIG_SYMBOL =
-  /\b(?:runtime\.(?:file-list|file-read|file-create|file-update|file-delete|reload|validate)|RuntimeConfigFileService|S2ConfigService|readConfigTreeSync|fileWorkerReadConfigTree|loadRuntimeConfig|loadRuntimeConfigFromTree|prepareReloadCandidate|bindNanoHostTransportFence|nanoHostTransportFenced|nanoHostRestartRequired|openKitConfigPath|modelPresetsConfigPath|loadProviderProfiles|loadModelCatalog|parseOpenKitConfigWithDiagnosticsFromText|providerCredentialHandoverRequired|providerCredentialBinding|agentSummary|redactSourcePath|(?:read|require)ProviderSubscriptionAccountRecordFromDisk|parseProviderSubscriptionAccountRecord)\b/u;
+  /\b(?:runtime\.(?:file-list|file-read|file-create|file-update|file-delete|reload|validate)|RuntimeConfigFileService|S2ConfigService|readConfigTreeSync|fileWorkerReadConfigTree|loadRuntimeConfig|loadRuntimeConfigFromTree|prepareReloadCandidate|bindNanoHostTransportFence|nanoHostTransportFenced|nanoHostRestartRequired|openKitConfigPath|modelPresetsConfigPath|loadProviderProfiles|loadModelCatalog|parseOpenKitConfigWithDiagnosticsFromText|providerCredentialHandoverRequired|providerCredentialBinding|agentSummary|redactSourcePath|(?:read|require)ProviderSubscriptionAccountRecordFromDisk|parseProviderSubscriptionAccountRecord|applyTextConfigChangeInTx|removeProviderProfileInCoreTx|removeProviderProfileAtomic|ConfigReadSetPayloadSchema|ConfigReadSetDependencyPayloadSchema|checkReviewedPolicy|retainedCurrentWorkerEnvConfigSchema|retainedLegacyWorkerEnvConfigSchema|retainedWorkerEnvConfigSchema|isLegacyWorkerEnvConfigShape|RetainedLegacyWorkerEnvironmentConfigurationSchema|isLegacyWorkerEnvironmentConfiguration)\b/u;
 const RETIRED_CONFIG_RPC =
   /['"`](?:config-list|config-read|config-read-tree|config-save|config-delete)['"`]/u;
+
+const retiredBundleBases = /\bexpectedRevisions\b/u;
+const retiredPublicationChecks = new Map([
+  ['apps/nanocore/src/config/config-bundle.ts', retiredBundleBases],
+  ['apps/nanocore/src/config/config-operation-implementations.ts', retiredBundleBases],
+  ['apps/nanocore/src/storage-operations/config.ts', retiredBundleBases],
+  ['packages/app-api-schemas/src/config-operations.ts', retiredBundleBases],
+  [
+    'apps/nanocore/src/workspace/repository-supply.ts',
+    /expectedTargetGeneration: current\.targetGeneration\b/u,
+  ],
+  [
+    'apps/nanocore/src/catalog/supply-catalog-sql.ts',
+    /current\.revisionCount !== input\.expectedRevision\b/u,
+  ],
+  ['apps/nanocore/src/llm/provider-subscription-sql.ts', /expectedRevisionId: currentHeadId\b/u],
+  [
+    'apps/web/src/screens/settings/outside-systems-model.ts',
+    /state\.observedCatalogRevision \+ 1\b/u,
+  ],
+]);
 
 export const ALLOWED_MODULES = Object.freeze({});
 
@@ -125,6 +146,7 @@ export function checkWorkspaceConfigFileText(relPath, text, allowedModules = ALL
   if (!isProductionSourcePath(relPath)) return [];
   if (RETIRED_CONFIG_MODULE.test(relPath)) return [`${relPath}: retired configuration module`];
   const failures = [];
+  const publication = retiredPublicationChecks.get(relPath);
   const administration =
     /^apps\/nanocore\/src\/(?:administration\/configuration-tools|config\/(?:configuration-candidate|configuration-apply|worker-git-read-repair))\.ts$/u.test(
       relPath
@@ -134,6 +156,7 @@ export function checkWorkspaceConfigFileText(relPath, text, allowedModules = ALL
   for (const [index, line] of text.split('\n').entries()) {
     const symbol =
       line.match(RETIRED_CONFIG_SYMBOL) ??
+      (publication ? line.match(publication) : null) ??
       (administration
         ? line.match(
             /\b(?:AuthoredAgentConfigSchema|getConfigSchemaCatalog|CandidateFileService|catalogFilesAsync|read\.file)\b/u

@@ -1,5 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
+import {
+  type OperationInput,
+  type OperationOutput,
+  sameConfigReadSet,
+} from '@openkit/app-api-schemas';
 import { McpDiscoveryToolsSchema } from '@openkit/config-schema/mcp-credentials';
 import { allocateEntityId } from '@openkit/protocol';
 import { recordServerAuditEvent } from '../audit-events.js';
@@ -132,7 +136,7 @@ export async function previewMcpDiscovery(
         );
         const binding = catalog.mcp.bindings.find((candidate) => candidate.entryId === input.mcpId);
         if (
-          catalog.revision !== input.expectedRevision ||
+          !sameConfigReadSet(catalog.readSet, input.expectedReadSet) ||
           (binding?.revision ?? null) !== input.expectedBindingRevision
         ) {
           throw new OperationError(

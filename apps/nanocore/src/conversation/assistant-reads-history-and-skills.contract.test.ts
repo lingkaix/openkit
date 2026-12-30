@@ -44,14 +44,14 @@ type Json = Record<string, unknown>;
 /** Imports one version of a Skill, made of these files, and makes it the current one. */
 async function importSkill(operator: Caller, id: string, files: Record<string, string | Buffer>) {
   const { workspaceId } = team;
-  const { revision } = ok(await core.call('catalog.read', { workspaceId }, operator));
+  const { readSet } = ok(await core.call('catalog.read', { workspaceId }, operator));
   const tree = Object.entries(files).map(([path, content]) => ({
     kind: 'file',
     path,
     contentBase64: Buffer.from(content).toString('base64'),
     executable: false,
   }));
-  const input = { workspaceId, id, displayName: id, tree, expectedRevision: revision };
+  const input = { workspaceId, id, displayName: id, tree, expectedReadSet: readSet };
   return ok(await core.call('catalog.skill-import', input, operator)).version.digest as string;
 }
 
@@ -69,13 +69,13 @@ beforeAll(async () => {
     'logo.bin': Buffer.from([0, 1, 2, 3]),
     '.env': 'TOKEN=none',
   });
-  const { revision } = ok(await core.call('catalog.read', { workspaceId }, operator));
+  const { readSet } = ok(await core.call('catalog.read', { workspaceId }, operator));
   const pin = {
     workspaceId,
     skillId: SKILL,
     digest: pinned,
     expectedPinDigest: null,
-    expectedRevision: revision,
+    expectedReadSet: readSet,
   };
   ok(await core.call('catalog.skill-pin', pin, operator));
   // A later version is the current one, and the pin still chooses the first.

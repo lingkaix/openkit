@@ -1,14 +1,16 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterAll, afterEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
 import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
 import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
+import * as ecosystem from '../catalog/skill-ecosystem-source.js';
 import {
   markSkillPayloadPurgedInTx,
   supplyCatalogConfigKey,
@@ -34,6 +36,7 @@ import { CORE_CALLER } from './storage-caller.js';
 import {
   createStorageFixture,
   initializeFixturePolicy,
+  readFixtureSupplySet,
   type StorageFixture,
 } from './test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
@@ -137,7 +140,6 @@ function connectorStageReview(
   return {
     proposedEndpoint: endpoint,
     expectedProposalDigest: computeConnectorProposalDigest({ entryId, endpoint, declaration }),
-    expectedPolicyWrites: 0,
   };
 }
 
@@ -149,7 +151,6 @@ function connectorSelectReview(
   const endpoint = connectorEndpoint(region);
   return {
     expectedProposalDigest: computeConnectorProposalDigest({ entryId, endpoint, declaration }),
-    expectedPolicyWrites: 0,
   };
 }
 
@@ -402,12 +403,12 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const [adminA, adminB] = h.members as [string, string];
 
     // --- 1. Workspace MCP binding (15s after 10s + unrelated Workspace MCP create by admin B) ---
-    const wsMcp = await h.runWs(adminA, (ctx) =>
+    const wsMcp = await h.runWs(adminA, async (ctx) =>
       h.catalogOps['catalog.mcp-create'](
         {
           workspaceId: h.fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'workspace'),
           displayName: 'Primary Tool',
           allowedTools: ['search'],
           declaration: { kind: 'http', endpoint: 'https://primary.example.test/mcp' },
@@ -415,12 +416,12 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         ctx
       )
     );
-    const bind10 = await h.runWs(adminA, (ctx) =>
+    await h.runWs(adminA, async (ctx) =>
       h.catalogOps['catalog.mcp-binding'](
         {
           workspaceId: h.fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: wsMcp.revision,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'workspace'),
           mcpId: wsMcp.entry.id,
           allowedTools: ['search'],
           bindingRevision: 1,
@@ -434,7 +435,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const bind15Input = {
       workspaceId: h.fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: bind10.revision,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'workspace'),
       mcpId: wsMcp.entry.id,
       allowedTools: ['search'],
       bindingRevision: 2,
@@ -447,12 +448,12 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     );
     expect(bind15.revision).toBe(3);
 
-    const unrelatedWsMcp = await h.runWs(adminB, (ctx) =>
+    const unrelatedWsMcp = await h.runWs(adminB, async (ctx) =>
       h.catalogOps['catalog.mcp-create'](
         {
           workspaceId: h.fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 3,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'workspace'),
           displayName: 'Unrelated Tool',
           allowedTools: ['ping'],
           declaration: { kind: 'http', endpoint: 'https://unrelated.example.test/mcp' },
@@ -476,11 +477,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     expect(h.reloads).toBe(reloadsBefore);
 
     // --- 2. Server MCP binding (15s after 10s + unrelated Server MCP create by admin B) ---
-    const srvMcp = await h.runServer(adminA, (ctx) =>
+    const srvMcp = await h.runServer(adminA, async (ctx) =>
       h.serverOps['administration.server-mcp-create'](
         {
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
           displayName: 'Server Primary',
           allowedTools: ['fetch'],
           declaration: { kind: 'http', endpoint: 'https://srv-primary.example.test/mcp' },
@@ -488,11 +489,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         ctx
       )
     );
-    const srvBind10 = await h.runServer(adminA, (ctx) =>
+    await h.runServer(adminA, async (ctx) =>
       h.serverOps['administration.server-mcp-update-binding'](
         {
           requestId: randomUUID(),
-          expectedRevision: srvMcp.revision,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
           mcpId: srvMcp.entry.id,
           allowedTools: ['fetch'],
           bindingRevision: 1,
@@ -505,7 +506,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     );
     const srvBind15Input = {
       requestId: randomUUID(),
-      expectedRevision: srvBind10.revision,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
       mcpId: srvMcp.entry.id,
       allowedTools: ['fetch'],
       bindingRevision: 2,
@@ -518,11 +519,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     );
     expect(srvBind15.revision).toBe(3);
 
-    const srvUnrelated = await h.runServer(adminB, (ctx) =>
+    const srvUnrelated = await h.runServer(adminB, async (ctx) =>
       h.serverOps['administration.server-mcp-create'](
         {
           requestId: randomUUID(),
-          expectedRevision: 3,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
           displayName: 'Server Other',
           allowedTools: ['status'],
           declaration: { kind: 'http', endpoint: 'https://srv-other.example.test/mcp' },
@@ -564,7 +565,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const stageV1Input = {
       catalogScope: serverScope,
       requestId: randomUUID(),
-      expectedRevision: 0,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
       entryId: 'conn-life',
       declaration: lifeV1Decl,
       ...connectorStageReview('conn-life', lifeV1Decl, 'SEA'),
@@ -573,12 +574,12 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       h.serverOps['administration.connector-stage'](stageV1Input, ctx)
     );
     const lifeV2Decl = connectorDeclaration('Conn Life', 'v2 action', { kind: 'none' });
-    const cV2 = await h.runServer(adminA, (ctx) =>
+    const cV2 = await h.runServer(adminA, async (ctx) =>
       h.serverOps['administration.connector-stage'](
         {
           catalogScope: serverScope,
           requestId: randomUUID(),
-          expectedRevision: cV1.revision,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
           entryId: 'conn-life',
           declaration: lifeV2Decl,
           ...connectorStageReview('conn-life', lifeV2Decl, 'SEA'),
@@ -590,21 +591,21 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const selectV1Input = {
       catalogScope: serverScope,
       requestId: randomUUID(),
-      expectedRevision: cV2.revision,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
       entryId: 'conn-life',
       versionDigest: cV1.versionDigest,
       connection: conn,
       ...connectorSelectReview('conn-life', lifeV1Decl, 'SEA'),
     };
-    const selV1 = await h.runServer(adminA, (ctx) =>
+    await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.connector-select'](selectV1Input, ctx)
     );
-    const selV2 = await h.runServer(adminB, (ctx) =>
+    await h.runServer(adminB, async (ctx) =>
       h.serverOps['administration.connector-select'](
         {
           catalogScope: serverScope,
           requestId: randomUUID(),
-          expectedRevision: selV1.revision,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
           entryId: 'conn-life',
           versionDigest: cV2.versionDigest,
           connection: conn,
@@ -621,18 +622,18 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const disableInput = {
       catalogScope: serverScope,
       requestId: randomUUID(),
-      expectedRevision: selV2.revision,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
       entryId: 'conn-life',
     };
-    const disabled = await h.runServer(adminA, (ctx) =>
+    await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.connector-disable'](disableInput, ctx)
     );
-    const reEnabled = await h.runServer(adminB, (ctx) =>
+    await h.runServer(adminB, async (ctx) =>
       h.serverOps['administration.connector-select'](
         {
           catalogScope: serverScope,
           requestId: randomUUID(),
-          expectedRevision: disabled.revision,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
           entryId: 'conn-life',
           versionDigest: cV2.versionDigest,
           connection: conn,
@@ -641,12 +642,12 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         ctx
       )
     );
-    const removed = await h.runServer(adminA, (ctx) =>
+    const removed = await h.runServer(adminA, async (ctx) =>
       h.serverOps['administration.connector-remove'](
         {
           catalogScope: serverScope,
           requestId: randomUUID(),
-          expectedRevision: reEnabled.revision,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
           entryId: 'conn-life',
         },
         ctx
@@ -658,7 +659,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const replayedStageV1 = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.connector-stage'](stageV1Input, ctx)
     );
-    expect(replayedStageV1).toEqual({ revision: 1, versionDigest: cV1.versionDigest });
+    expect(replayedStageV1).toEqual({
+      revision: 1,
+      versionDigest: cV1.versionDigest,
+      readSet: cV1.readSet,
+    });
     h.ageReceiptPastSevenDays('server', selectV1Input.requestId, { prune: true });
     expect(
       await h.runServer(adminA, (ctx) =>
@@ -673,11 +678,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     ).toEqual({ revision: 5 });
 
     // --- 2. Shared MCP disable -> re-enable replays cleanly after 7-day receipt expiry ---
-    const srvMcp = await h.runServer(adminA, (ctx) =>
+    const srvMcp = await h.runServer(adminA, async (ctx) =>
       h.serverOps['administration.server-mcp-create'](
         {
           requestId: randomUUID(),
-          expectedRevision: removed.revision,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
           displayName: 'Shared Tool',
           allowedTools: ['read'],
           declaration: { kind: 'http', endpoint: 'https://shared.example.test/mcp' },
@@ -688,19 +693,19 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const disableSharedInput = {
       workspaceId: h.fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 0,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'workspace'),
       mcpId: srvMcp.entry.id,
       disabled: true,
     };
-    const disabledShared = await h.runWs(adminA, (ctx) =>
+    await h.runWs(adminA, (ctx) =>
       h.serverOps['catalog.shared-mcp-set-disabled'](disableSharedInput, ctx)
     );
-    const reEnabledShared = await h.runWs(adminB, (ctx) =>
+    const reEnabledShared = await h.runWs(adminB, async (ctx) =>
       h.serverOps['catalog.shared-mcp-set-disabled'](
         {
           workspaceId: h.fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: disabledShared.revision,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'workspace'),
           mcpId: srvMcp.entry.id,
           disabled: false,
         },
@@ -718,7 +723,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     // --- 3. Server MCP A -> B -> A + remove: create STILL replays original revision/id/digest ---
     const srvMcpCreateInput = {
       requestId: randomUUID(),
-      expectedRevision: srvMcp.revision,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
       displayName: 'Aba Tool',
       allowedTools: ['run'],
       declaration: { kind: 'http' as const, endpoint: 'https://aba.example.test/mcp' },
@@ -728,7 +733,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     );
     const bindA1Input = {
       requestId: randomUUID(),
-      expectedRevision: abaCreated.revision,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
       mcpId: abaCreated.entry.id,
       allowedTools: ['run'],
       bindingRevision: 1,
@@ -741,7 +746,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     );
     const bindBInput = {
       requestId: randomUUID(),
-      expectedRevision: bindA1.revision,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
       mcpId: abaCreated.entry.id,
       allowedTools: ['run'],
       bindingRevision: 2,
@@ -749,12 +754,12 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       schemaPolicy: 'tracking' as const,
       timeoutMs: 24_000,
     };
-    const bindB = await h.runServer(adminB, (ctx) =>
+    await h.runServer(adminB, (ctx) =>
       h.serverOps['administration.server-mcp-update-binding'](bindBInput, ctx)
     );
     const bindA2Input = {
       requestId: randomUUID(),
-      expectedRevision: bindB.revision,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
       mcpId: abaCreated.entry.id,
       allowedTools: ['run'],
       bindingRevision: 3,
@@ -785,11 +790,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
 
     // Remove abaCreated, then verify original create STILL replays original revision/id/digest
     // both live and after 7-day receipt expiry.
-    const abaRemoved = await h.runServer(adminA, (ctx) =>
+    const abaRemoved = await h.runServer(adminA, async (ctx) =>
       h.serverOps['administration.server-mcp-remove'](
         {
           requestId: randomUUID(),
-          expectedRevision: bindA2.revision,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
           mcpId: abaCreated.entry.id,
         },
         ctx
@@ -816,7 +821,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const pluginInput = {
       workspaceId: hPlugin.fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 0,
+      expectedReadSet: await readFixtureSupplySet(hPlugin.fixture, 'workspace'),
       install: true,
       tree: pluginTree('multi-target-plugin', 'v1 helper body'),
     };
@@ -825,12 +830,12 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     );
     expect(importedPlugin.revision).toBe(1);
 
-    const editedHelper = await hPlugin.runWs(ownerId, (ctx) =>
+    const editedHelper = await hPlugin.runWs(ownerId, async (ctx) =>
       hPlugin.catalogOps['catalog.skill-import'](
         {
           workspaceId: hPlugin.fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 1,
+          expectedReadSet: await readFixtureSupplySet(hPlugin.fixture, 'workspace'),
           id: 'helper',
           displayName: 'helper',
           activate: true,
@@ -849,17 +854,60 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     expect(replayedPlugin.versionDigest).toBe(importedPlugin.versionDigest);
   });
 
+  it('refuses a stale Skill import before acquiring its remote source', async () => {
+    const h = makeHarness(fixtures, 1);
+    const [admin] = h.members as [string];
+    const reviewed = {
+      workspaceId: h.fixture.workspaceId,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'workspace'),
+      activate: true,
+    };
+    await h.runWs(admin, (ctx) =>
+      h.catalogOps['catalog.skill-import'](
+        {
+          ...reviewed,
+          requestId: randomUUID(),
+          displayName: 'Local Skill',
+          tree: skillTree('local-skill', 'local body'),
+        },
+        ctx
+      )
+    );
+    const acquire = vi
+      .spyOn(ecosystem, 'acquireRemoteEcosystemSkill')
+      .mockRejectedValue(new Error('unexpected remote acquisition'));
+    try {
+      await expect(
+        h.runWs(admin, (ctx) =>
+          h.catalogOps['catalog.skill-import'](
+            {
+              ...reviewed,
+              requestId: randomUUID(),
+              displayName: 'Remote Skill',
+              source: 'https://example.invalid/skill.tgz',
+            },
+            ctx
+          )
+        )
+      ).rejects.toMatchObject({ code: 'conflict', status: 409 });
+      expect(acquire).not.toHaveBeenCalled();
+    } finally {
+      acquire.mockRestore();
+    }
+  });
+
   it('enforces identity, authority, exact 7-day boundary, pruned expiry, early receipt loss, changed/unknown inputs, and fresh-key revision conflict independently', async () => {
     const h = makeHarness(fixtures, 2);
     const [adminA, adminB] = h.members as [string, string];
 
     // 1. Two Server admins reusing the EXACT same requestId stay independent.
     const sharedServerReqId = randomUUID();
+    const initialServer = await readFixtureSupplySet(h.fixture, 'server');
     const srvA = await h.runServer(adminA, (ctx) =>
       h.serverOps['administration.server-mcp-create'](
         {
           requestId: sharedServerReqId,
-          expectedRevision: 0,
+          expectedReadSet: initialServer,
           displayName: 'Admin A Tool',
           allowedTools: ['a'],
           declaration: { kind: 'http', endpoint: 'https://a.example.test/mcp' },
@@ -867,11 +915,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         ctx
       )
     );
-    const srvB = await h.runServer(adminB, (ctx) =>
+    const srvB = await h.runServer(adminB, async (ctx) =>
       h.serverOps['administration.server-mcp-create'](
         {
           requestId: sharedServerReqId,
-          expectedRevision: srvA.revision,
+          expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
           displayName: 'Admin B Tool',
           allowedTools: ['b'],
           declaration: { kind: 'http', endpoint: 'https://b.example.test/mcp' },
@@ -884,10 +932,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
 
     // 2. Workspace second admin reusing first admin's requestId refuses idempotency_key_conflict.
     const wsReqId = randomUUID();
+    const initialWorkspace = await readFixtureSupplySet(h.fixture, 'workspace');
     const wsSkillInput = {
       workspaceId: h.fixture.workspaceId,
       requestId: wsReqId,
-      expectedRevision: 0,
+      expectedReadSet: initialWorkspace,
       displayName: 'Identity Skill',
       activate: true,
       tree: skillTree('identity-skill', 'v1 body'),
@@ -922,14 +971,14 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         .revision
     ).toBe(1);
 
-    // 5. Fresh requestId with stale expectedRevision on healthy file returns normal 409 conflict.
+    // 5. Fresh requestId with a stale catalog read set returns normal 409 conflict.
     await expect(
       h.runWs(adminA, (ctx) =>
         h.catalogOps['catalog.skill-import'](
           {
             ...wsSkillInput,
             requestId: randomUUID(),
-            expectedRevision: 0,
+            expectedReadSet: initialWorkspace,
             displayName: 'Fresh Stale Skill',
             tree: skillTree('fresh-stale-skill', 'stale'),
           },
@@ -942,7 +991,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const earlyLostInput = {
       workspaceId: h.fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 1,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'workspace'),
       displayName: 'Early Lost Skill',
       activate: true,
       tree: skillTree('early-lost-skill', 'body'),
@@ -967,7 +1016,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const unknownInput = {
       workspaceId: h.fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 2,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'workspace'),
       displayName: 'Unknown Input Skill',
       activate: true,
       tree: skillTree('unknown-input-skill', 'body'),
@@ -1001,7 +1050,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
           h.serverOps['administration.server-mcp-create'](
             {
               requestId: sharedServerReqId,
-              expectedRevision: 0,
+              expectedReadSet: initialServer,
               displayName: 'Admin A Tool',
               allowedTools: ['a'],
               declaration: { kind: 'http', endpoint: 'https://a.example.test/mcp' },
@@ -1033,7 +1082,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const wsConcurrentInput = {
       workspaceId: h.fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 0,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'workspace'),
       displayName: 'Concurrent Tool',
       allowedTools: ['run'],
       declaration: { kind: 'http' as const, endpoint: 'https://concurrent-ws.example.test/mcp' },
@@ -1063,7 +1112,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
 
     const srvConcurrentInput = {
       requestId: randomUUID(),
-      expectedRevision: 0,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
       displayName: 'Server Concurrent Tool',
       allowedTools: ['run'],
       declaration: { kind: 'http' as const, endpoint: 'https://concurrent-srv.example.test/mcp' },
@@ -1091,10 +1140,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
 
     // --- 2. Interruption after Commit 1 BEFORE Commit 2 + restart ---
     const preFileReqId = randomUUID();
+    const beforeFailedImport = await readFixtureSupplySet(h.fixture, 'workspace');
     const preFileInput = {
       workspaceId: h.fixture.workspaceId,
       requestId: preFileReqId,
-      expectedRevision: 1,
+      expectedReadSet: beforeFailedImport,
       displayName: 'Interrupted Pre Commit 2',
       allowedTools: ['a'],
       declaration: { kind: 'http' as const, endpoint: 'https://prefile.example.test/mcp' },
@@ -1142,7 +1192,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const postFileInput = {
       workspaceId: h.fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 1,
+      expectedReadSet: beforeFailedImport,
       displayName: 'Unconfirmed Tool',
       allowedTools: ['run'],
       declaration: { kind: 'http' as const, endpoint: 'https://unconfirmed.example.test/mcp' },
@@ -1177,7 +1227,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     // Server-side Commit 1 admission without Commit 2 + restart also refuses with zero side effects.
     const srvPreFileInput = {
       requestId: randomUUID(),
-      expectedRevision: 1,
+      expectedReadSet: await readFixtureSupplySet(h.fixture, 'server'),
       displayName: 'Server Pre Commit 2',
       allowedTools: ['run'],
       declaration: { kind: 'http' as const, endpoint: 'https://srv-pre.example.test/mcp' },
@@ -1226,12 +1276,12 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     for (const [index, skillId] of [id128, id129, id255].entries()) {
       const h = makeHarness(fixtures, 1);
       const [adminA] = h.members as [string];
-      const imported = await h.runWs(adminA, (ctx) =>
+      const imported = await h.runWs(adminA, async (ctx) =>
         h.catalogOps['catalog.skill-import'](
           {
             workspaceId: h.fixture.workspaceId,
             requestId: randomUUID(),
-            expectedRevision: 0,
+            expectedReadSet: await readFixtureSupplySet(h.fixture, 'workspace'),
             id: skillId,
             displayName: `Long Skill ${skillId.length}`,
             activate: true,
@@ -1388,7 +1438,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const import129Req = {
       workspaceId: hWrite.fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 0,
+      expectedReadSet: await readFixtureSupplySet(hWrite.fixture, 'workspace'),
       id: id129,
       displayName: 'Healthy 129 Skill',
       activate: true,
@@ -1403,7 +1453,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const import255Req = {
       workspaceId: hWrite.fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 1,
+      expectedReadSet: await readFixtureSupplySet(hWrite.fixture, 'workspace'),
       id: id255,
       displayName: 'Long 255 Skill',
       activate: true,
@@ -1437,7 +1487,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const pin255Req = {
       workspaceId: hWrite.fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 2,
+      expectedReadSet: await readFixtureSupplySet(hWrite.fixture, 'workspace'),
       skillId: id255,
       digest: imported255.version.digest,
       expectedPinDigest: null,
@@ -1483,13 +1533,21 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         {
           catalogScope: { kind: 'server' },
           entryId: 'srv-conn-a',
-          expectedRevision: 0,
+          expectedReadSet: (
+            ok(await core.call('administration.connector-list', {}, operator)) as {
+              readSet: import('@openkit/app-api-schemas').ConfigReadSet;
+            }
+          ).readSet,
           declaration: declA1,
           ...connectorStageReview('srv-conn-a', declA1),
         },
         operator
       )
-    ) as { revision: number; versionDigest: string };
+    ) as {
+      revision: number;
+      versionDigest: string;
+      readSet: import('@openkit/app-api-schemas').ConfigReadSet;
+    };
     const declB1 = connectorDeclaration('srv-conn-b', 'Version 1 of B');
     const stagedB1 = ok(
       await core.call(
@@ -1497,13 +1555,17 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
         {
           catalogScope: { kind: 'server' },
           entryId: 'srv-conn-b',
-          expectedRevision: stagedA1.revision,
+          expectedReadSet: stagedA1.readSet,
           declaration: declB1,
           ...connectorStageReview('srv-conn-b', declB1),
         },
         operator
       )
-    ) as { revision: number; versionDigest: string };
+    ) as {
+      revision: number;
+      versionDigest: string;
+      readSet: import('@openkit/app-api-schemas').ConfigReadSet;
+    };
 
     const secretRef = ok(
       await core.call(
@@ -1548,7 +1610,7 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
     const stageA2Input = {
       catalogScope: { kind: 'server' as const },
       entryId: 'srv-conn-a',
-      expectedRevision: stagedB1.revision,
+      expectedReadSet: stagedB1.readSet,
       declaration: declA2,
       ...connectorStageReview('srv-conn-a', declA2),
     };

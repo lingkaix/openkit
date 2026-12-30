@@ -6,12 +6,12 @@ import {
   ConfigActivationHorizonSchema,
   ConfigEntityKeySchema,
   ConfigKindIdSchema,
+  ConfigReadSetSchema,
   ConfigScopeKindSchema,
   ResourceDigestSchema,
 } from '@openkit/config-schema/config-identity';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
-import { ConfigReadSetSchema } from './runtime-config.js';
 
 /** Located warning emitted when authored descriptive input carries an unknown additive member. */
 export const ConfigExtensionWarningSchema = z
@@ -91,10 +91,10 @@ export const ConfigReadResponseSchema = z
     key: ConfigEntityKeySchema,
     targetGeneration: ResourceDigestSchema,
     currentRevisionId: ResourceDigestSchema.nullable(),
+    readSet: ConfigReadSetSchema,
     selectedRevision: ConfigRevisionSummarySchema.nullable(),
     document: z.record(z.string(), z.unknown()).nullable(),
     providerKeyBinding: ConfigProviderKeyBindingSchema.optional(),
-    readSet: ConfigReadSetSchema.optional(),
   })
   .strict();
 
@@ -162,6 +162,8 @@ export const ConfigValidateRequestSchema = z
 export const ConfigValidateResponseSchema = z
   .object({
     valid: z.boolean(),
+    currentReadSet: ConfigReadSetSchema.optional(),
+    readSet: ConfigReadSetSchema.optional(),
     key: ConfigEntityKeySchema,
     targetGeneration: ResourceDigestSchema,
     documentDigest: ResourceDigestSchema.nullable(),
@@ -171,8 +173,6 @@ export const ConfigValidateResponseSchema = z
     widening: z.boolean(),
     nonLockoutOk: z.boolean(),
     errors: z.array(z.string().min(1)),
-    currentReadSet: ConfigReadSetSchema.optional(),
-    readSet: ConfigReadSetSchema.optional(),
   })
   .strict();
 
@@ -180,9 +180,7 @@ export const ConfigApplyRequestSchema = z
   .object({
     requestId: z.string().min(1),
     key: ConfigEntityKeySchema,
-    targetGeneration: z.string().min(1),
-    expectedRevisionId: ResourceDigestSchema.nullable(),
-    expectedReadSet: ConfigReadSetSchema.optional(),
+    expectedReadSet: ConfigReadSetSchema,
     text: z.string().nullable(),
     remove: z.boolean().default(false),
     reason: z.string().trim().min(1),
@@ -242,8 +240,6 @@ export const ConfigBundleApplyRequestSchema = z
     requestId: z.string().min(1),
     scopeKind: ConfigScopeKindSchema,
     ownerId: z.string().min(1),
-    targetGeneration: z.string().min(1),
-    expectedRevisions: z.record(z.string().min(1), ResourceDigestSchema.nullable()),
     manifest: ConfigBundleManifestV1Schema,
     files: z.record(z.string().min(1), z.string()),
     bindings: ConfigBundleTargetBindingsSchema.default({
@@ -251,6 +247,8 @@ export const ConfigBundleApplyRequestSchema = z
       principals: {},
       resources: {},
     }),
+    expectedReadSets: z.record(z.string().min(1), ConfigReadSetSchema),
+    reviewDigest: ResourceDigestSchema.optional(),
     dryRun: z.boolean().default(false),
     reason: z.string().trim().min(1),
   })
@@ -259,6 +257,7 @@ export const ConfigBundleApplyRequestSchema = z
 export const ConfigBundleApplyResponseSchema = z
   .object({
     dryRun: z.boolean(),
+    reviewDigest: ResourceDigestSchema.optional(),
     scopeKind: ConfigScopeKindSchema,
     ownerId: z.string().min(1),
     missingBindings: z.array(z.string().min(1)),
@@ -267,6 +266,7 @@ export const ConfigBundleApplyResponseSchema = z
         .object({
           key: ConfigEntityKeySchema,
           revisionId: ResourceDigestSchema.nullable(),
+          readSet: ConfigReadSetSchema,
           documentDigest: ResourceDigestSchema,
           horizons: z.array(ConfigFieldHorizonSchema),
           warnings: z.array(ConfigExtensionWarningSchema),

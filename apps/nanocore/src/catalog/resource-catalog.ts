@@ -455,7 +455,6 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
 } {
   const { dataRoot, owner, expectedRevision, entryId } = input;
   const catalog = input.baseCatalog ?? readResourceCatalog(dataRoot, owner);
-  if (catalog.revision !== expectedRevision) throw new CatalogConflictError();
   const connectors: ConnectorCatalog = structuredClone(
     catalog.connectors ?? { entries: [], versions: [] }
   );
@@ -819,7 +818,6 @@ export function inspectWorkspaceSkillImport(input: {
 } {
   const current =
     input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   SkillEntryRecordSchema.shape.displayName.parse(input.displayName);
   const { entries, digest } = validateCatalogTree(input.tree);
   validateSkillTree(entries);
@@ -978,7 +976,6 @@ export function inspectWorkspaceSkillCandidateSubmit(input: {
 }): { readonly candidateDigest: string; readonly current: ResourceCatalogDocument } {
   const current =
     input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   SkillCandidateRecordSchema.shape.summary.parse(input.summary);
   SkillCandidateRecordSchema.shape.evidenceRefs.parse(input.evidenceRefs ?? []);
   SkillCandidateRecordSchema.shape.submitter.parse(input.submitter ?? input.producer);
@@ -1022,7 +1019,6 @@ export function submitWorkspaceSkillCandidate(input: {
 }): { candidate: SkillCandidateRecord; catalog: ResourceCatalogDocument } {
   const current =
     input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   SkillCandidateRecordSchema.shape.summary.parse(input.summary);
   const evidenceRefs = SkillCandidateRecordSchema.shape.evidenceRefs.parse(
     input.evidenceRefs ?? []
@@ -1110,7 +1106,6 @@ export function inspectWorkspaceSkillCandidateDecision(input: {
 }): { readonly candidate: SkillCandidateRecord; readonly current: ResourceCatalogDocument } {
   const current =
     input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   const candidate = current.skills.candidates.find((item) => item.id === input.candidateId);
   if (!candidate || candidate.disposition !== 'proposed') {
     throw new CatalogNotFoundError(`Skill candidate not found: ${input.candidateId}`);
@@ -1245,7 +1240,6 @@ export function inspectWorkspaceSkillPin(input: {
 }): ResourceCatalogDocument {
   const current =
     input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   const entry = current.skills.entries.find((item) => item.id === input.entryId);
   if (!entry) throw new CatalogNotFoundError(`Skill not found: ${input.entryId}`);
   const prior = current.skills.pins.find((pin) => pin.entryId === input.entryId)?.digest ?? null;
@@ -1327,7 +1321,6 @@ export function inspectWorkspaceSkillDefault(input: {
 }): ResourceCatalogDocument {
   const current =
     input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   const entry = current.skills.entries.find((item) => item.id === input.entryId);
   if (
     Object.hasOwn(input, 'expectedCurrentDigest') &&
@@ -1482,7 +1475,6 @@ export function inspectWorkspaceSkillRemove(input: {
 }): ResourceCatalogDocument {
   const current =
     input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   if (!current.skills.entries.some((entry) => entry.id === input.entryId))
     throw new CatalogNotFoundError(`Skill not found: ${input.entryId}`);
   return current;
@@ -1541,7 +1533,6 @@ export function inspectWorkspaceSkillPurge(input: {
 }): ResourceCatalogDocument {
   const current =
     input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   if (
     !current.skills.versions.some(
       (version) => version.entryId === input.entryId && version.digest === input.digest
@@ -1696,7 +1687,6 @@ export function inspectMcpConfigCreate(input: {
     throw new CatalogForbiddenError('Catalog id is reserved for a built-in Worker MCP surface.');
   }
   const current = input.baseCatalog ?? readResourceCatalog(input.dataRoot, input.owner);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   const entry = current.mcp.entries.find((item) => item.id === id);
   if (input.requireExistingEntry && !entry) {
     throw new CatalogNotFoundError('MCP entry not found.');
@@ -1904,9 +1894,6 @@ export function inspectMcpBindingUpdate(input: {
 } {
   const current = input.baseCatalog ?? readResourceCatalog(input.dataRoot, input.owner);
   const existing = current.mcp.bindings.find((item) => item.entryId === input.entryId);
-  if (current.revision !== input.expectedRevision) {
-    throw new CatalogConflictError();
-  }
   if (current.mcp.entries.find((entry) => entry.id === input.entryId)?.availability === 'removed') {
     throw new CatalogNotFoundError('MCP entry was removed.');
   }
@@ -2011,7 +1998,6 @@ export function inspectMcpVersionSelect(input: {
   readonly owner: ResourceCatalogOwner;
 }): ResourceCatalogDocument {
   const current = input.baseCatalog ?? readResourceCatalog(input.dataRoot, input.owner);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   const entry = current.mcp.entries.find((item) => item.id === input.entryId);
   if (entry?.availability !== 'available') throw new CatalogNotFoundError('MCP entry not found.');
   if (
@@ -2157,9 +2143,6 @@ export function importWorkspacePlugin(input: {
 } {
   const current =
     input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) {
-    throw new CatalogConflictError();
-  }
   const packageTree = digestOpenKitTree(input.treeRoot, {
     maxBytes: 64 * 1024 * 1024,
     maxEntries: 4_096,
@@ -2561,7 +2544,6 @@ export function inspectSharedMcpSetDisabled(input: {
 }): ResourceCatalogDocument {
   const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
   const current = input.baseCatalog ?? readResourceCatalog(input.dataRoot, owner);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   return current;
 }
 
@@ -2611,7 +2593,6 @@ export function inspectMcpRemove(input: {
   readonly expectedRevision: number;
 }): ResourceCatalogDocument {
   const current = input.baseCatalog ?? readResourceCatalog(input.dataRoot, input.owner);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
   if (!current.mcp.entries.some((entry) => entry.id === input.mcpId))
     throw new CatalogNotFoundError('MCP entry not found.');
   return current;
@@ -3088,9 +3069,6 @@ export function inspectWorkspacePluginImport(input: {
 } {
   const current =
     input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) {
-    throw new CatalogConflictError();
-  }
   const entries = treeFilesToEntries(input.tree);
   const digest = hashOpenKitTreeEntries(entries, {
     maxBytes: 64 * 1024 * 1024,

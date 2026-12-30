@@ -17,6 +17,7 @@ import {
   type StrictJsonSchema,
   type StrictJsonSchemaObject,
 } from '@openkit/config-schema/action-declaration';
+import type { ConfigReadSet } from '@openkit/config-schema/config-identity';
 import { canonicalJsonText, compareCodeUnits } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
@@ -655,6 +656,7 @@ export interface ConnectorProposalPreview {
   readonly entryId: string;
   readonly endpoint: string;
   readonly authentication: ConnectorAuth;
+  readonly readSet: ConfigReadSet | null;
   readonly catalogRevision: number | null;
   readonly policyWrites: number | null;
   readonly summary: string;
@@ -757,6 +759,7 @@ export function checkConnectorProposal(input: {
   readonly endpoint: string;
   readonly declaration: unknown;
   readonly allowLoopbackForTest?: boolean | undefined;
+  readonly readSet?: ConfigReadSet | undefined;
   readonly catalogRevision?: number | null | undefined;
   readonly policyWrites?: number | null | undefined;
   readonly currentSelection?:
@@ -841,6 +844,7 @@ export function checkConnectorProposal(input: {
     endpoint,
     authentication: compiled.declaration.authentication,
     catalogRevision: input.catalogRevision ?? null,
+    readSet: input.readSet ?? null,
     policyWrites: input.policyWrites ?? null,
     summary: `${entryId} -> ${endpoint}: ${writeCount} write Action(s), ${readCount} read Action(s).`,
     actions,

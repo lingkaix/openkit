@@ -213,12 +213,12 @@ afterAll(async () => {
 /** Changes the binding of the server. What the change does not name stays. */
 async function bind(core: Core, change: Readonly<Record<string, unknown>>) {
   const operator = await openOperator(core, seed.team.administrator);
-  const { entry, revision, credentialBindings } = ok(
+  const { entry, readSet, credentialBindings } = ok(
     await core.call('administration.server-mcp-read', { mcpId: SERVER }, operator)
   );
   const binding = {
     mcpId: SERVER,
-    expectedRevision: revision,
+    expectedReadSet: readSet,
     bindingRevision: entry.bindingRevision,
     allowedTools: ['echo'],
     enabled: true,
@@ -1345,7 +1345,7 @@ it('A-VLT-13: withdraws the credential of a Workspace server without a stop of t
   const setup = await startCore({ dataRoot, mode: 'server', identified: true });
   await attachServerMcpToAgent(setup, administrator);
   const operator = await openOperator(setup, administrator);
-  const { revision } = await registerTool(
+  const { readSet } = await registerTool(
     setup,
     operator,
     { kind: 'workspace', workspaceId },
@@ -1362,7 +1362,7 @@ it('A-VLT-13: withdraws the credential of a Workspace server without a stop of t
   );
   const { items } = ok(await setup.call('catalog.mcp-list', { workspaceId }, operator));
   const binding = {
-    ...{ workspaceId, mcpId: SERVER, expectedRevision: revision },
+    ...{ workspaceId, mcpId: SERVER, expectedReadSet: readSet },
     bindingRevision: items.find(({ id }: { id: string }) => id === SERVER).bindingRevision,
     ...{ allowedTools: ['echo'], enabled: true, schemaPolicy: 'tracking', timeoutMs: 10_000 },
     personActions: await workspaceEchoRead(setup, workspaceId, administrator),
@@ -1393,7 +1393,7 @@ it('stops a running Worker from using a Workspace server that an administrator c
   const setup = await startCore({ dataRoot, mode: 'server', identified: true });
   await attachServerMcpToAgent(setup, administrator);
   const operator = await openOperator(setup, administrator);
-  const { revision } = await registerTool(
+  const { readSet } = await registerTool(
     setup,
     operator,
     { kind: 'workspace', workspaceId },
@@ -1412,7 +1412,7 @@ it('stops a running Worker from using a Workspace server that an administrator c
   const binding = {
     workspaceId,
     mcpId: SERVER,
-    expectedRevision: revision,
+    expectedReadSet: readSet,
     bindingRevision: items.find(({ id }: { id: string }) => id === SERVER).bindingRevision,
     allowedTools: ['echo'],
     enabled: true,
@@ -1442,7 +1442,7 @@ it('stops a running Worker from using a Workspace server that an administrator c
       'catalog.mcp-binding',
       {
         ...binding,
-        expectedRevision: catalog.revision,
+        expectedReadSet: catalog.readSet,
         bindingRevision: current.bindingRevision,
         timeoutMs: 9_000,
       },
@@ -1463,7 +1463,7 @@ it('A-VLT-13: refuses a Worker with an open stop request from opening an active 
   const setup = await startCore({ dataRoot, mode: 'server', identified: true });
   await attachServerMcpToAgent(setup, administrator);
   const operator = await openOperator(setup, administrator);
-  const { revision } = await registerTool(
+  const { readSet } = await registerTool(
     setup,
     operator,
     { kind: 'workspace', workspaceId },
@@ -1485,7 +1485,7 @@ it('A-VLT-13: refuses a Worker with an open stop request from opening an active 
       {
         workspaceId,
         mcpId: SERVER,
-        expectedRevision: revision,
+        expectedReadSet: readSet,
         bindingRevision: items.find(({ id }: { id: string }) => id === SERVER).bindingRevision,
         allowedTools: ['echo'],
         enabled: true,

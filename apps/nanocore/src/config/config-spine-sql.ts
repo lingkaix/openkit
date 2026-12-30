@@ -5,9 +5,14 @@ import {
   type ConfigKindId,
   type ConfigScopeKind,
 } from '@openkit/config-schema';
+import type {
+  ConfigReadSet,
+  ConfigReadSetDependency,
+} from '@openkit/config-schema/config-identity';
 import { type ActorRef, canonicalJsonText, RequestIdSchema } from '@openkit/protocol';
 import { OperationError } from '../operation-error-core.js';
 import type { ConfigRevisionOrigin } from '../storage/schema/config-spine.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import {
   type AutomaticRestoreConfigEffect,
   type ConfigKindDescriptor,
@@ -667,6 +672,27 @@ export function initializeConfigRevisionInTx<TDoc>(
   };
 }
 
+/** Policy binds generation and the proposed edit in its review digest. Other kinds carry the resolved dependencies directly. */
+export function configReviewMismatch(
+  expected: ConfigReadSet | { expectedRevision: string; reviewContextDigest: string | undefined },
+  current: ConfigReadSet | { expectedRevision: string; reviewContextDigest: string }
+): 'head' | 'context' | undefined {
+  if (expected.expectedRevision !== current.expectedRevision) return 'head';
+  return isDeepStrictEqual(expected, current) ? undefined : 'context';
+}
+
+/** Check the resolved candidate, including any staged bundle members, before recording effects. */
+export function checkConfigReadSet(expected: ConfigReadSet, current: ConfigReadSet): void {
+  const mismatch = configReviewMismatch(expected, current);
+  if (mismatch) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: mismatch === 'head' ? 'config-expected-revision-stale' : 'config-read-set-stale',
+      stage: 'execute',
+    });
+  }
+}
+
 /**
  * Publishes a new revision (create, replace, recreate after removal, or removal tombstone) with
  * strict compare-and-set head advancement and request-key idempotency (S2 §§4.6, 4.8).
@@ -676,13 +702,13 @@ export function publishConfigRevisionInTx<TDoc>(
   descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
   args: {
     readonly key: ConfigEntityKey;
-    readonly expectedRevisionId: string | null;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly resolvedDependencies: readonly ConfigReadSetDependency[];
     readonly document: TDoc | null;
     readonly remove?: boolean | undefined;
     readonly proposer: ActorRef;
     readonly reason: string;
-    readonly decisionId: string;
-    readonly auditEventId: string;
+    readonly recordDecision: () => { readonly decisionId: string; readonly auditEventId: string };
     readonly publishedAt: string;
     readonly targetGeneration: string;
     readonly requestKey: string;
@@ -694,14 +720,6 @@ export function publishConfigRevisionInTx<TDoc>(
   const key = ConfigEntityKeySchema.parse(args.key);
   const meta = requireConfigKindMeta(key.kind);
   const remove = Boolean(args.remove);
-
-  if (typeof args.decisionId !== 'string' || args.decisionId.trim().length === 0) {
-    throw new OperationError(
-      'invalid_request',
-      'Ordinary configuration publication requires a non-empty decision identifier.',
-      400
-    );
-  }
 
   if (remove && !meta.removable) {
     throw new OperationError(
@@ -738,27 +756,32 @@ export function publishConfigRevisionInTx<TDoc>(
     return { revision: prior, replayed: true };
   }
 
-  const currentHeadId = readConfigHeadIdInTx(tx, key);
-  if (args.expectedRevisionId === null) {
-    if (currentHeadId !== null) {
+  let currentHeadId: string | null;
+  if (remove) {
+    const head = readConfigHeadInTx(tx, descriptor, key);
+    if (!head || head.removed) {
       throw new OperationError(
         'config_revision_conflict',
-        `Configuration key ${key.kind}/${key.instanceId} already exists at revision ${currentHeadId}; explicit absence is only allowed for first creation.`,
+        'Cannot remove an absent configuration.',
         409
       );
     }
-    if (remove) {
-      throw new OperationError(
-        'config_revision_conflict',
-        `Cannot remove ${key.kind}/${key.instanceId} before it exists.`,
-        409
-      );
-    }
-  } else if (currentHeadId !== args.expectedRevisionId) {
+    currentHeadId = head.revisionId;
+  } else {
+    currentHeadId = readConfigHeadIdInTx(tx, key);
+  }
+  checkConfigReadSet(args.expectedReadSet, {
+    expectedRevision: currentHeadId,
+    targetGeneration: args.targetGeneration,
+    dependencies: [...args.resolvedDependencies],
+  });
+
+  const { decisionId, auditEventId } = args.recordDecision();
+  if (typeof decisionId !== 'string' || decisionId.trim().length === 0) {
     throw new OperationError(
-      'config_revision_conflict',
-      `Expected revision ${args.expectedRevisionId} for ${key.kind}/${key.instanceId}, but current head is ${currentHeadId ?? 'absent'}.`,
-      409
+      'invalid_request',
+      'Ordinary configuration publication requires a non-empty decision identifier.',
+      400
     );
   }
 
@@ -770,7 +793,7 @@ export function publishConfigRevisionInTx<TDoc>(
     key,
     targetGeneration: args.targetGeneration,
     predecessorId: currentHeadId,
-    decisionId: args.decisionId,
+    decisionId,
     documentDigest,
     removed: remove,
   });
@@ -800,8 +823,8 @@ export function publishConfigRevisionInTx<TDoc>(
     proposerCols.id,
     proposerCols.responsibleUserId,
     args.reason,
-    args.decisionId,
-    args.auditEventId,
+    decisionId,
+    auditEventId,
     args.publishedAt,
     args.targetGeneration,
     args.requestKey,
@@ -857,8 +880,8 @@ export function publishConfigRevisionInTx<TDoc>(
       origin: 'publication',
       proposer: args.proposer,
       reason: args.reason,
-      decisionId: args.decisionId,
-      auditEventId: args.auditEventId,
+      decisionId,
+      auditEventId,
       publishedAt: args.publishedAt,
       targetGeneration: args.targetGeneration,
       requestKey: args.requestKey,
@@ -1216,8 +1239,9 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
   descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
   args: {
     readonly key: ConfigEntityKey;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly resolvedDependencies: readonly ConfigReadSetDependency[];
     readonly restoreEffect: AutomaticRestoreConfigEffect;
-    readonly expectedRevisionId: string;
     readonly document: TDoc;
     readonly systemActor: AutomaticRestoreSystemActor;
     readonly restoreCause: string;
@@ -1247,13 +1271,6 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
       'invalid_request',
       'Automatic restore publication requires non-empty restoreCause and restoreRequestId.',
       400
-    );
-  }
-  if (args.expectedRevisionId.trim().length === 0) {
-    throw new OperationError(
-      'config_revision_conflict',
-      'Automatic restore narrowing publication requires a non-null predecessor expectedRevisionId.',
-      409
     );
   }
   const initiatingDecisionId = args.initiatingDecisionId ?? null;
@@ -1300,14 +1317,11 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
       409
     );
   }
-  if (currentHead.revisionId !== args.expectedRevisionId) {
-    throw new OperationError(
-      'config_revision_conflict',
-      `Expected revision ${args.expectedRevisionId} for ${key.kind}/${key.instanceId}, but current head is ${currentHead.revisionId}.`,
-      409
-    );
-  }
-
+  checkConfigReadSet(args.expectedReadSet, {
+    expectedRevision: currentHead.revisionId,
+    targetGeneration: args.targetGeneration,
+    dependencies: [...args.resolvedDependencies],
+  });
   const documentDigest = descriptor.computeDocumentDigest(args.document);
   if (documentDigest === currentHead.documentDigest) {
     throw new OperationError(

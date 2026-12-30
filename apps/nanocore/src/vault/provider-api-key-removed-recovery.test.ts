@@ -20,7 +20,7 @@ import {
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { ensureLayout, readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { openRuntimeConfig, reviewConfigWrite } from '../test-support/runtime-config.js';
 import {
   createLocalWorkspaceFixture,
   type WorkspaceFixture,
@@ -162,15 +162,16 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
 
     const applyProvider = async (document: Record<string, unknown>, reason: string) => {
       const current = await client.operations['config.read']({ key: OPENAI_PROVIDER_KEY });
-      return client.operations['config.apply']({
-        key: OPENAI_PROVIDER_KEY,
-        expectedRevisionId: current.currentRevisionId,
-        text: providerApplyText(document, document.credentialSource as Record<string, unknown>),
-        remove: false,
-        reason,
-        requestId: randomUUID(),
-        targetGeneration: current.targetGeneration,
-      });
+      return client.operations['config.apply'](
+        await reviewConfigWrite(client.operations, {
+          key: OPENAI_PROVIDER_KEY,
+          expectedReadSet: current.readSet,
+          text: providerApplyText(document, document.credentialSource as Record<string, unknown>),
+          remove: false,
+          reason,
+          requestId: randomUUID(),
+        })
+      );
     };
     const createUnusedProviderKey = async () => {
       const referenceId = allocateEntityId('vault');
@@ -202,16 +203,19 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
     };
     const remove = async () => {
       const current = await client.operations['config.read']({ key: OPENAI_PROVIDER_KEY });
-      await client.operations['config.apply']({
-        key: OPENAI_PROVIDER_KEY,
-        expectedRevisionId: current.currentRevisionId,
-        text: null,
-        remove: true,
-        reason: 'Remove the openai provider.',
-        requestId: randomUUID(),
-        targetGeneration: current.targetGeneration,
-        ...(current.providerKeyBinding ? { expectedProviderKey: current.providerKeyBinding } : {}),
-      });
+      await client.operations['config.apply'](
+        await reviewConfigWrite(client.operations, {
+          key: OPENAI_PROVIDER_KEY,
+          expectedReadSet: current.readSet,
+          text: null,
+          remove: true,
+          reason: 'Remove the openai provider.',
+          requestId: randomUUID(),
+          ...(current.providerKeyBinding
+            ? { expectedProviderKey: current.providerKeyBinding }
+            : {}),
+        })
+      );
     };
 
     return {

@@ -107,8 +107,7 @@ async function configureBrowserOriginOnFreshServer(
   await reader.operations['config.apply']({
     requestId: randomUUID(),
     key: SERVER_RUNTIME_KEY,
-    targetGeneration: current.targetGeneration,
-    expectedRevisionId: current.currentRevisionId,
+    expectedReadSet: current.readSet,
     text: `${JSON.stringify(nextDoc, null, 2)}\n`,
     remove: false,
     reason: 'Trust isolated Playwright web origin on fresh S2 server',
@@ -334,8 +333,7 @@ test('manages providers, keys, routes, persistence across reload, and conflictin
   const concurrentSaved = await reader.operations['config.apply']({
     requestId: randomUUID(),
     key: SERVER_RUNTIME_KEY,
-    targetGeneration: currentServer.targetGeneration,
-    expectedRevisionId: currentServer.currentRevisionId,
+    expectedReadSet: currentServer.readSet,
     text: `${JSON.stringify(concurrentDoc, null, 2)}\n`,
     remove: false,
     reason: 'Concurrent test update to trigger conflict',
@@ -422,8 +420,7 @@ test('only a signed-in administrator can remove standing configuration from the 
   const created = await client.operations['config.apply']({
     requestId: randomUUID(),
     key: providerKey,
-    targetGeneration: existingProvider.targetGeneration,
-    expectedRevisionId: existingProvider.currentRevisionId,
+    expectedReadSet: existingProvider.readSet,
     text: `${JSON.stringify(
       {
         schemaVersion: 2,
@@ -465,8 +462,7 @@ test('only a signed-in administrator can remove standing configuration from the 
     {
       requestId: randomUUID(),
       key: providerKey,
-      targetGeneration: existingProvider.targetGeneration,
-      expectedRevisionId: created.revisionId,
+      expectedReadSet: created.readSet,
       text: null,
       remove: true,
       reason: 'Unauthorized removal attempt',

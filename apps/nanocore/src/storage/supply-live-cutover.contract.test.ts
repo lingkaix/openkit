@@ -23,6 +23,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { projectCatalogExportInTx } from '../catalog/catalog-portability.js';
 import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
+import { readSupplyPolicy } from '../catalog/connector-review.js';
 import {
   CatalogIntegrityError,
   mcpEntries,
@@ -102,7 +103,13 @@ import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import type { StorageCaller } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  readFixtureSupplySet,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 import type { WorkspaceRestore } from './workspace-copy.js';
 
 function sqlHandle(db: Database.Database): ConfigSqlHandle {
@@ -213,6 +220,8 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     const outsiderId = allocateEntityId('usr');
     const fixture = createStorageFixture([ownerId, memberId]);
     fixtures.push(fixture);
+    seedFixtureUsers(fixture);
+    initializeFixturePolicy(fixture);
     const adminCaller: StorageCaller = {
       kind: 'user',
       userId: ownerId,
@@ -256,7 +265,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       publicInput: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         activate: true,
         displayName: 'Alpha Skill',
         id: 'alpha-skill',
@@ -272,7 +281,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       publicInput: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 1,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         activate: false,
         displayName: 'Alpha Skill',
         id: 'alpha-skill',
@@ -314,7 +323,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 2,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         skillId: 'alpha-skill',
         digest: imp2.value.version.digest,
         expectedPinDigest: null,
@@ -347,7 +356,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       workspaceId,
       requestId: randomUUID(),
       entryId: 'notes',
-      expectedRevision: 3,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       selectDefault: true,
       displayName: 'Notes',
       definition: {
@@ -401,7 +410,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       sender: adminSender,
       command: {
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         id: 'shared-mcp',
         displayName: 'Shared MCP',
         allowedTools: ['read_item'],
@@ -419,7 +428,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       sender: adminSender,
       command: {
         requestId: randomUUID(),
-        expectedRevision: 1,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         mcpId: 'shared-mcp',
         bindingRevision: 1,
         allowedTools: ['read_item'],
@@ -427,7 +436,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         schemaPolicy: 'tracking',
         timeoutMs: 15_000,
       },
-      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: readSupplyPolicy,
     });
     expect(serverBindingOn.value.revision).toBe(2);
 
@@ -442,11 +451,11 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 4,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         mcpId: 'shared-mcp',
         disabled: true,
       },
-      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: readSupplyPolicy,
     });
     expect(masked.value.revision).toBe(5);
     const joinedAfterMask = await readToolServersOffMain(dataRoot, workspaceId, adminCaller);
@@ -459,7 +468,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 5,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         id: 'local-mcp',
         displayName: 'Local MCP',
         allowedTools: ['read_note'],
@@ -478,7 +487,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 6,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         mcpId: 'local-mcp',
         bindingRevision: 1,
         allowedTools: ['read_note'],
@@ -500,7 +509,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
           credentialBindings: [],
         },
       },
-      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: readSupplyPolicy,
     });
     expect(wsMcpDisabledWithPerson.value.revision).toBe(7);
 
@@ -692,7 +701,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: afterRestore.revision,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         skillId: 'alpha-skill',
       },
     });
@@ -704,7 +713,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         publicInput: {
           workspaceId,
           requestId: randomUUID(),
-          expectedRevision: removedSkill.value.revision,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           activate: false,
           displayName: 'Alpha Skill',
           id: 'alpha-skill',
@@ -718,7 +727,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       sender: adminSender,
       command: {
         requestId: randomUUID(),
-        expectedRevision: 2,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         mcpId: 'shared-mcp',
       },
     });
@@ -759,27 +768,27 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         catalogScope: srvOwner,
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         entryId: 'records',
         declaration: declV1,
         proposedEndpoint: SAMPLE_CONNECTOR_ENDPOINT,
         expectedProposalDigest: v1ProposalDigest,
       },
     });
-    const selected1 = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
       command: {
         catalogScope: srvOwner,
         requestId: randomUUID(),
-        expectedRevision: staged1.value.revision,
+        expectedReadSet: staged1.value.readSet,
         entryId: 'records',
         versionDigest: staged1.value.versionDigest,
         connection: conn,
         expectedProposalDigest: v1ProposalDigest,
       },
       authorized: true,
-      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: readSupplyPolicy,
     });
     const srvSql = sqlHandle(fixture.core);
     const rev1Head = readSupplyCatalogHeadStateInTx(srvSql, srvOwner);
@@ -794,7 +803,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         catalogScope: srvOwner,
         requestId: randomUUID(),
-        expectedRevision: selected1.value.revision,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         entryId: 'records',
         declaration: declV2,
         proposedEndpoint: SAMPLE_CONNECTOR_ENDPOINT,
@@ -818,14 +827,14 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(afterStage2.connectors?.entries[0]?.binding?.revision).toBe(1);
 
     // Disable -> re-enable advances binding_revision 1 -> 2 -> 3.
-    const disabled = await disableOrRemoveConnectorOffMain(dataRoot, {
+    await disableOrRemoveConnectorOffMain(dataRoot, {
       kind: 'disable',
       caller: adminCaller,
       sender: adminSender,
       command: {
         catalogScope: srvOwner,
         requestId: randomUUID(),
-        expectedRevision: staged2.value.revision,
+        expectedReadSet: staged2.value.readSet,
         entryId: 'records',
       },
     });
@@ -835,14 +844,14 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         catalogScope: srvOwner,
         requestId: randomUUID(),
-        expectedRevision: disabled.value.revision,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         entryId: 'records',
         versionDigest: staged1.value.versionDigest,
         connection: conn,
         expectedProposalDigest: v1ProposalDigest,
       },
       authorized: true,
-      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: readSupplyPolicy,
     });
     expect(reenabled.value.revision).toBe(5);
     const afterReenable = await readServerCatalogOffMain(dataRoot, adminCaller);
@@ -851,26 +860,26 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     // 2. Rollback after removal + mask + newer entry preserves tombstones, local masks, later versions,
     //    and advances MCP binding_revision from CURRENT predecessor.
     const wsSql = sqlHandle(fixture.workspace);
-    const m1 = await createMcpOffMain(dataRoot, {
+    await createMcpOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         id: 'mcp-keep',
         displayName: 'Keep MCP',
         allowedTools: ['read_a'],
         declaration: { kind: 'http', endpoint: 'https://keep.example.com/mcp', headers: {} },
       },
     });
-    const m2 = await createMcpOffMain(dataRoot, {
+    await createMcpOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: m1.value.revision,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         id: 'mcp-gone',
         displayName: 'Gone MCP',
         allowedTools: ['read_b'],
@@ -879,27 +888,27 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     });
     const historicalHead = readSupplyCatalogHeadStateInTx(wsSql, wsOwner);
 
-    const removedM2 = await removeMcpOffMain(dataRoot, {
+    await removeMcpOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: m2.value.revision,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         mcpId: 'mcp-gone',
       },
     });
-    const maskedShared = await setSharedMcpDisabledOffMain(dataRoot, {
+    await setSharedMcpDisabledOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: removedM2.value.revision,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         mcpId: 'shared-masked',
         disabled: true,
       },
-      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: readSupplyPolicy,
     });
     await createMcpOffMain(dataRoot, {
       caller: adminCaller,
@@ -907,7 +916,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: maskedShared.value.revision,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         id: 'mcp-newer',
         displayName: 'Newer MCP',
         allowedTools: ['read_c'],
@@ -929,12 +938,16 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     const rbAudit = allocateEntityId('aud');
     publishConfigRevisionInTx(wsSql, supplyCatalogKindDescriptor, {
       key: wsKey,
-      expectedRevisionId: currentHead.revisionId,
+      expectedReadSet: {
+        expectedRevision: currentHead.revisionId,
+        targetGeneration: '1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       document: rolledDoc,
       proposer: { kind: 'user', id: ownerId },
       reason: 'Rollback test',
-      decisionId: rbAudit,
-      auditEventId: rbAudit,
+      recordDecision: () => ({ decisionId: rbAudit, auditEventId: rbAudit }),
       publishedAt: '2026-12-28T10:05:00.000Z',
       targetGeneration: '1',
       requestKey: `rollback:${randomUUID()}`,
@@ -958,7 +971,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       publicInput: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         activate: true,
         displayName: 'Skill One',
         id: 'skill-one',
@@ -976,7 +989,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 1,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         skillId: 'skill-one',
         baseDigest: v1Digest,
         summary: 'Propose v2',
@@ -992,6 +1005,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(countSupplyRevisions(fixture.workspace, wsKey)).toBe(2);
 
     // BOTH baseDigest (v1) AND candidateDigest (v2) resist purge while candidate is proposed!
+    const pendingCandidate = await readFixtureSupplySet(fixture, 'workspace');
     await expect(
       purgeSkillOffMain(dataRoot, {
         caller: adminCaller,
@@ -999,7 +1013,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         command: {
           workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 2,
+          expectedReadSet: pendingCandidate,
           skillId: 'skill-one',
           digest: v1Digest,
         },
@@ -1012,7 +1026,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         command: {
           workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 2,
+          expectedReadSet: pendingCandidate,
           skillId: 'skill-one',
           digest: v2Digest,
         },
@@ -1037,7 +1051,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         command: {
           workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 2,
+          expectedReadSet: pendingCandidate,
           candidateId: cand1Id,
         },
         configurationOwner: false,
@@ -1050,7 +1064,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 2,
+        expectedReadSet: pendingCandidate,
         candidateId: cand1Id,
       },
       configurationOwner: false,
@@ -1065,7 +1079,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 2,
+        expectedReadSet: pendingCandidate,
         skillId: 'skill-one',
         baseDigest: v1Digest,
         summary: 'Propose v3 to reject',
@@ -1076,13 +1090,14 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       evidenceRefs: ['ev:3'],
     });
     expect(sub2.value.revision).toBe(3);
+    const beforeWithdrawal = await readFixtureSupplySet(fixture, 'workspace');
     const rejected = await decideSkillCandidateOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 3,
+        expectedReadSet: beforeWithdrawal,
         candidateId: sub2.value.candidate.id,
         decision: 'rejected',
         expectedCurrentDigest: v1Digest,
@@ -1098,7 +1113,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 3,
+        expectedReadSet: beforeWithdrawal,
         skillId: 'skill-one',
         baseDigest: v1Digest,
         summary: 'Propose v4 to promote',
@@ -1116,7 +1131,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 4,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         candidateId: sub3.value.candidate.id,
         decision: 'promoted',
         expectedCurrentDigest: v1Digest,
@@ -1135,13 +1150,14 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
 
     // Payload-only purge of old v1 -> ZERO new config_revisions!
     const purgeReqId = randomUUID();
+    const beforePurge = await readFixtureSupplySet(fixture, 'workspace');
     const purged = await purgeSkillOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
       command: {
         workspaceId,
         requestId: purgeReqId,
-        expectedRevision: 5,
+        expectedReadSet: beforePurge,
         skillId: 'skill-one',
         digest: v1Digest,
       },
@@ -1181,7 +1197,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       publicInput: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 5,
+        expectedReadSet: beforePurge,
         activate: false,
         displayName: 'Skill One',
         id: 'skill-one',
@@ -1221,13 +1237,14 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     // Expired receipt (> 7 days) replays exact prior result from SQLite audit_events + supply.catalog,
     // and conflicting input on same requestId refuses with IdempotencyKeyConflictError!
     const replayReqId = randomUUID();
+    const beforeSelection = await readFixtureSupplySet(fixture, 'workspace');
     const sel = await selectSkillOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
       command: {
         workspaceId,
         requestId: replayReqId,
-        expectedRevision: reimported.value.revision,
+        expectedReadSet: beforeSelection,
         skillId: 'skill-one',
         digest: v1Digest,
         expectedCurrentDigest: v4Digest,
@@ -1250,7 +1267,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: replayReqId,
-        expectedRevision: reimported.value.revision,
+        expectedReadSet: beforeSelection,
         skillId: 'skill-one',
         digest: v1Digest,
         expectedCurrentDigest: v4Digest,
@@ -1266,7 +1283,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         command: {
           workspaceId,
           requestId: replayReqId,
-          expectedRevision: reimported.value.revision,
+          expectedReadSet: beforeSelection,
           skillId: 'skill-one',
           digest: v4Digest,
           expectedCurrentDigest: v4Digest,
@@ -1289,6 +1306,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     let admitHookCalls = 0;
     const failedReqId = randomUUID();
     let caughtError: unknown;
+    const beforeFailure = await readFixtureSupplySet(fixture, 'workspace');
     try {
       await importSkillOffMain(dataRoot, {
         caller: adminCaller,
@@ -1296,7 +1314,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         publicInput: {
           workspaceId,
           requestId: failedReqId,
-          expectedRevision: 0,
+          expectedReadSet: beforeFailure,
           activate: true,
           displayName: 'Atomic Skill',
           id: 'atomic-skill',
@@ -1407,7 +1425,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         publicInput: {
           workspaceId,
           requestId: failedReqId,
-          expectedRevision: 0,
+          expectedReadSet: beforeFailure,
           activate: true,
           displayName: 'Atomic Skill',
           id: 'atomic-skill',
@@ -1428,7 +1446,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       publicInput: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: beforeFailure,
         activate: true,
         displayName: 'Atomic Skill',
         id: 'atomic-skill',
@@ -1457,13 +1475,13 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     const coreSql = sqlHandle(fixture.core);
 
     // Seed enabled Workspace MCP + enabled Server MCP through the live off-Main owners.
-    const wsMcp = await createMcpOffMain(dataRoot, {
+    await createMcpOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         id: 'restore-mcp',
         displayName: 'Restore MCP',
         allowedTools: ['search_docs'],
@@ -1476,7 +1494,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: wsMcp.value.revision,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         mcpId: 'restore-mcp',
         bindingRevision: 1,
         allowedTools: ['search_docs'],
@@ -1498,14 +1516,14 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
           credentialBindings: [],
         },
       },
-      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: readSupplyPolicy,
     });
-    const srvMcp = await createServerMcpOffMain(dataRoot, {
+    await createServerMcpOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
       command: {
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         id: 'srv-restore-mcp',
         displayName: 'Server Restore MCP',
         allowedTools: ['lookup'],
@@ -1517,7 +1535,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       sender: adminSender,
       command: {
         requestId: randomUUID(),
-        expectedRevision: srvMcp.value.revision,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         mcpId: 'srv-restore-mcp',
         bindingRevision: 1,
         allowedTools: ['lookup'],
@@ -1525,7 +1543,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         schemaPolicy: 'tracking',
         timeoutMs: 15_000,
       },
-      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: readSupplyPolicy,
     });
 
     // 1) Production caller (`supplyCopy[0].restore`) with real WorkspaceRestore.targetGeneration.
@@ -1595,7 +1613,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: wsDocBeforeMulti.revision,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         mcpId: 'restore-mcp',
         bindingRevision: wsBindBeforeMulti.revision,
         allowedTools: ['search_docs'],
@@ -1603,7 +1621,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         schemaPolicy: 'tracking',
         timeoutMs: 15_000,
       },
-      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: readSupplyPolicy,
     });
     const settingsKey: ConfigEntityKey = {
       scopeKind: 'workspace',
@@ -1777,7 +1795,11 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(() =>
       publishAutomaticRestoreSupplyDeactivationInTx(wsSql, {
         owner: wsOwner,
-        expectedRevision: curWsDoc.revision,
+        expectedReadSet: {
+          expectedRevision: supplyAfterMulti.revisionId,
+          targetGeneration: '3',
+          dependencies: [],
+        },
         document: reEnabledDoc,
         systemActor: SUPPLY_RESTORE_SYSTEM_ACTOR,
         restoreCause: 'Attempted illegal re-enablement',
@@ -1807,7 +1829,11 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(() =>
       publishAutomaticRestoreSupplyDeactivationInTx(wsSql, {
         owner: wsOwner,
-        expectedRevision: curWsDoc.revision,
+        expectedReadSet: {
+          expectedRevision: supplyAfterMulti.revisionId,
+          targetGeneration: '3',
+          dependencies: [],
+        },
         document: reEnabledDoc,
         systemActor: SUPPLY_RESTORE_SYSTEM_ACTOR,
         restoreCause: 'Attempted invented aud_ decision',
@@ -1827,7 +1853,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: curWsDoc.revision,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         mcpId: 'restore-mcp',
         bindingRevision: curBindBeforeRollback.revision,
         allowedTools: ['search_docs'],
@@ -1835,7 +1861,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         schemaPolicy: 'tracking',
         timeoutMs: 15_000,
       },
-      reviewPolicy: async () => ({ writes: 0, restrictions: [] }),
+      reviewPolicy: readSupplyPolicy,
     });
     const enabledBeforeRollback = readConfigHeadInTx(wsSql, supplyCatalogKindDescriptor, wsKey)!;
     const enabledDocBeforeRollback = readSupplyCatalogDocumentInTx(wsSql, wsOwner);
@@ -1869,7 +1895,11 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(() =>
       publishAutomaticRestoreSupplyDeactivationInTx(wsSql, {
         owner: wsOwner,
-        expectedRevision: enabledDocBeforeRollback.revision,
+        expectedReadSet: {
+          expectedRevision: enabledBeforeRollback.revisionId,
+          targetGeneration: '4',
+          dependencies: [],
+        },
         document: deactivatedCandidate,
         systemActor: SUPPLY_RESTORE_SYSTEM_ACTOR,
         restoreCause: 'Missing audit control',
@@ -1899,7 +1929,11 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(() =>
       publishAutomaticRestoreSupplyDeactivationInTx(wsSql, {
         owner: wsOwner,
-        expectedRevision: enabledDocBeforeRollback.revision,
+        expectedReadSet: {
+          expectedRevision: enabledBeforeRollback.revisionId,
+          targetGeneration: '4',
+          dependencies: [],
+        },
         document: deactivatedCandidate,
         systemActor: SUPPLY_RESTORE_SYSTEM_ACTOR,
         restoreCause: 'Wrong action audit control',
@@ -1941,7 +1975,11 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(() =>
       publishAutomaticRestoreSupplyDeactivationInTx(wsSql, {
         owner: wsOwner,
-        expectedRevision: enabledDocBeforeRollback.revision,
+        expectedReadSet: {
+          expectedRevision: enabledBeforeRollback.revisionId,
+          targetGeneration: '4',
+          dependencies: [],
+        },
         document: unrelatedEditDoc,
         systemActor: SUPPLY_RESTORE_SYSTEM_ACTOR,
         restoreCause: 'Attempted unrelated edit during restore deactivation',
@@ -2032,6 +2070,8 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       (db.prepare(sql).get(...params) as { readonly count: number }).count;
 
     // 1) Unconverted predecessor root: config/server.jsonc present, zero config_heads rows.
+    const initialServer = await readFixtureSupplySet(fixture, 'server');
+    const initialWorkspace = await readFixtureSupplySet(fixture, 'workspace');
     mkdirSync(join(dataRoot, 'config'), { recursive: true });
     writeFileSync(serverJsoncPath, JSON.stringify({ schemaVersion: 1, mode: 'server' }), 'utf8');
 
@@ -2042,7 +2082,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         sender: adminSender,
         command: {
           requestId: serverReqId,
-          expectedRevision: 0,
+          expectedReadSet: initialServer,
           id: 'p1-server-mcp',
           displayName: 'P1 Server MCP',
           allowedTools: ['read_item'],
@@ -2062,7 +2102,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         publicInput: {
           workspaceId,
           requestId: skillReqId,
-          expectedRevision: 0,
+          expectedReadSet: initialWorkspace,
           activate: true,
           displayName: 'P1 Unconverted Skill',
           id: 'p1-skill',
@@ -2081,7 +2121,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
           workspaceId,
           requestId: lightAppReqId,
           entryId: 'p1-notes',
-          expectedRevision: 0,
+          expectedReadSet: initialWorkspace,
           selectDefault: true,
           displayName: 'P1 Notes',
           definition: p1LightAppDefinition,
@@ -2136,7 +2176,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         sender: adminSender,
         command: {
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: initialServer,
           id: 'p1-mixed-server-mcp',
           displayName: 'P1 Mixed Server MCP',
           allowedTools: ['read_item'],
@@ -2151,7 +2191,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         publicInput: {
           workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: initialWorkspace,
           activate: true,
           displayName: 'P1 Mixed Skill',
           id: 'p1-mixed-skill',
@@ -2173,7 +2213,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       sender: adminSender,
       command: {
         requestId: serverReqId,
-        expectedRevision: 0,
+        expectedReadSet: initialServer,
         id: 'p1-server-mcp',
         displayName: 'P1 Server MCP',
         allowedTools: ['read_item'],
@@ -2188,7 +2228,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       publicInput: {
         workspaceId,
         requestId: skillReqId,
-        expectedRevision: 0,
+        expectedReadSet: initialWorkspace,
         activate: true,
         displayName: 'P1 Fresh Skill',
         id: 'p1-skill',
@@ -2197,12 +2237,13 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     });
     expect(skillOk.value.revision).toBe(1);
 
+    const beforeLightApp = await readFixtureSupplySet(fixture, 'workspace');
     const lightAppOk = await defOps['catalog.light-app-import'](
       {
         workspaceId,
         requestId: lightAppReqId,
         entryId: 'p1-notes',
-        expectedRevision: 1,
+        expectedReadSet: beforeLightApp,
         selectDefault: true,
         displayName: 'P1 Notes',
         definition: p1LightAppDefinition,
@@ -2217,7 +2258,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 2,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         skillId: 'p1-skill',
         baseDigest: skillOk.value.version.digest,
         summary: 'Candidate for promotion root-authority check',
@@ -2249,6 +2290,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
 
     // 4) Re-introducing config/server.jsonc beside persisted supply.catalog/default heads (no boot.jsonc)
     //    prevents startup and new writes, including promotion.
+    const beforePromotion = await readFixtureSupplySet(fixture, 'workspace');
     writeFileSync(serverJsoncPath, JSON.stringify({ schemaVersion: 1, mode: 'server' }), 'utf8');
     expect(() => loadBootConfig({ dataRoot, env: {}, explicitMode: 'local' })).toThrow(
       /This Data Root comes from an earlier release/i
@@ -2262,7 +2304,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         command: {
           workspaceId,
           requestId: promoteReqId,
-          expectedRevision: 3,
+          expectedReadSet: beforePromotion,
           candidateId: submittedCand.value.candidate.id,
           decision: 'promoted',
           expectedCurrentDigest: skillOk.value.version.digest,
@@ -2333,7 +2375,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         sender: adminSender,
         command: {
           requestId: serverReqId,
-          expectedRevision: 0,
+          expectedReadSet: initialServer,
           id: 'p1-server-mcp',
           displayName: 'P1 Server MCP',
           allowedTools: ['read_item'],
@@ -2347,7 +2389,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
           workspaceId,
           requestId: lightAppReqId,
           entryId: 'p1-notes',
-          expectedRevision: 1,
+          expectedReadSet: beforeLightApp,
           selectDefault: true,
           displayName: 'P1 Notes',
           definition: p1LightAppDefinition,
@@ -2366,6 +2408,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
 
     // 1. Public App API input schemas refuse retired stdio on both Server and Workspace write surfaces
     //    and output schemas cannot carry retired stdio commands/arguments.
+    const serverReview = await readFixtureSupplySet(fixture, 'server');
     const srvWriteParsed = SERVER_MCP_OPERATION_DEFINITIONS[
       'administration.server-mcp-create'
     ].inputSchema.safeParse({
@@ -2373,7 +2416,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       displayName: 'Retired Server Stdio',
       allowedTools: ['read'],
       declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
-      expectedRevision: 0,
+      expectedReadSet: serverReview,
     });
     expect(srvWriteParsed.success).toBe(false);
     if (!srvWriteParsed.success) {
@@ -2382,6 +2425,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       expect(text).not.toContain('--offline');
     }
 
+    const workspaceReview = await readFixtureSupplySet(fixture, 'workspace');
     const wsWriteParsed = CATALOG_OPERATION_DEFINITIONS['catalog.mcp-create'].inputSchema.safeParse(
       {
         workspaceId,
@@ -2389,7 +2433,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         displayName: 'Retired Workspace Stdio',
         allowedTools: ['read'],
         declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
-        expectedRevision: 0,
+        expectedReadSet: workspaceReview,
       }
     );
     expect(wsWriteParsed.success).toBe(false);
@@ -2407,7 +2451,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
           sender: adminSender,
           command: {
             requestId: randomUUID(),
-            expectedRevision: 0,
+            expectedReadSet: serverReview,
             displayName: 'Retired Server Stdio',
             allowedTools: ['read'],
             declaration: {
@@ -2424,7 +2468,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
           command: {
             workspaceId,
             requestId: randomUUID(),
-            expectedRevision: 0,
+            expectedReadSet: workspaceReview,
             displayName: 'Retired Workspace Stdio',
             allowedTools: ['read'],
             declaration: {
@@ -2453,7 +2497,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       sender: adminSender,
       command: {
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: serverReview,
         id: 'healthy-server-http',
         displayName: 'Healthy Server HTTP',
         allowedTools: ['ping'],
@@ -2467,6 +2511,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(
       SERVER_MCP_OPERATION_DEFINITIONS['administration.server-mcp-list'].outputSchema.safeParse({
         entries: srvProjected,
+        readSet: srvCatalog.readSet,
         revision: srvCatalog.revision,
       }).success
     ).toBe(true);
@@ -2516,7 +2561,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       command: {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: workspaceReview,
         install: true,
         tree: mixedPluginTree,
       },
@@ -2538,6 +2583,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         mcp: wsProjected,
         plugins: [],
         revision: wsCatalog.revision,
+        readSet: wsCatalog.readSet,
         skills: [],
       }).success
     ).toBe(true);

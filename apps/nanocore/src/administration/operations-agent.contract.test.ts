@@ -51,7 +51,9 @@ import {
   openSession,
   type Person,
   readStandingConfig,
+  reviewStandingRemoval,
   SERVER_RUNTIME_KEY,
+  type StandingConfigHead,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -337,9 +339,7 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
         };
         const standIn = ok(
           await writer.call('config.read', { key: standInKey }, baseTeam.administrator.session)
-        ) as {
-          targetGeneration: string;
-          currentRevisionId: string | null;
+        ) as StandingConfigHead & {
           providerKeyBinding?: unknown;
         };
         const removeRequestId = randomUUID();
@@ -349,8 +349,12 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
             {
               requestId: removeRequestId,
               key: standInKey,
-              targetGeneration: standIn.targetGeneration,
-              expectedRevisionId: standIn.currentRevisionId,
+              expectedReadSet: await reviewStandingRemoval(
+                writer,
+                baseTeam.administrator.session,
+                standInKey,
+                standIn
+              ),
               text: null,
               remove: true,
               reason: 'Remove the stand-in provider.',
@@ -533,8 +537,7 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
         await client.operations['config.apply']({
           requestId: randomUUID(),
           key,
-          targetGeneration: current.targetGeneration,
-          expectedRevisionId: current.currentRevisionId,
+          expectedReadSet: current.readSet,
           text: JSON.stringify({
             ...(current.document as Record<string, unknown>),
             security: {
@@ -1319,17 +1322,14 @@ describe('Operations Agent contract (sprint-knowledge Part I, A-POL-64)', () => 
         },
       },
       { kind: 'public', actor: adminActor() }
-    )) as { currentRevisionId: string; targetGeneration: string };
+    )) as StandingConfigHead;
     await expect(
       harness.composition.services.invoke(
         'worker-environment.prepare',
         {
           administrationThreadId: SERVER_ADMINISTRATION_THREAD_ID,
           requestId: randomUUID(),
-          configuration: {
-            expectedRevision: agentHead.currentRevisionId,
-            targetGeneration: agentHead.targetGeneration,
-          },
+          configuration: agentHead.readSet,
           declaration: { kind: 'reference', pullPolicy: 'never', ref: DIGEST_LAYOUT },
           target: { kind: 'agent', agentId: AGENT_ID },
         },

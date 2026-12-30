@@ -136,6 +136,21 @@ export function sampleProposal(
   };
 }
 
+export function supplyReview(catalog: number, policy = 5) {
+  return {
+    expectedRevision: 'sha256:' + catalog.toString(16).padStart(64, '0'),
+    targetGeneration: 'sha256:' + 'f'.repeat(64),
+    dependencies: [
+      {
+        kind: 'policy',
+        target: 'server',
+        status: 'resolved' as const,
+        revisionId: 'sha256:' + policy.toString(16).padStart(64, '0'),
+      },
+    ],
+  };
+}
+
 export function samplePreview(overrides: Record<string, unknown> = {}) {
   return {
     proposalDigest: PROPOSAL_DIGEST,
@@ -144,6 +159,7 @@ export function samplePreview(overrides: Record<string, unknown> = {}) {
     endpoint: 'https://api.example.test',
     authentication: { kind: 'header', headerName: 'Authorization', scheme: 'bearer' },
     catalogRevision: 2,
+    readSet: supplyReview(2),
     policyWrites: 5,
     summary: 'issue-tracker -> https://api.example.test: 1 write Action(s), 1 read Action(s).',
     actions: [
@@ -278,13 +294,16 @@ export function setup(
       ],
     }),
     'vault.server-mcp-reference-list': vi.fn().mockResolvedValue({ items: [] }),
-    'administration.connector-list': vi.fn().mockResolvedValue({ entries: [], revision: 2 }),
+    'administration.connector-list': vi
+      .fn()
+      .mockResolvedValue({ entries: [], revision: 2, readSet: supplyReview(2) }),
     'administration.connector-inspect': vi
       .fn()
       .mockRejectedValue(new ApiCallError(404, 'Connector not found.')),
     'action.connector-check': vi.fn().mockResolvedValue(samplePreview()),
     'administration.connector-stage': vi.fn().mockResolvedValue({
       revision: 3,
+      readSet: supplyReview(3),
       versionDigest: DECLARATION_DIGEST,
     }),
     'vault.server-mcp-secret-create': vi.fn().mockResolvedValue({

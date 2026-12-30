@@ -24,6 +24,7 @@ import {
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { configReviewMismatch } from './config-spine-sql.js';
 
 export type { RevisionGenerationContext };
 
@@ -465,8 +466,10 @@ export function parseStrictRevisionJsonc(
 /** Computes the canonical review-context digest binding exact scope, base, input, and generation. */
 export function computeReviewContextDigest(input: {
   readonly kind: string;
-  readonly scope: RevisionScope;
-  readonly expectedHeadRevisionId: string;
+  readonly scope:
+    | RevisionScope
+    | { readonly kind: 'server' | 'workspace' | 'user'; readonly ownerId: string };
+  readonly expectedHeadRevisionId: string | readonly (readonly [string, string | null])[];
   readonly canonicalInput: Record<string, unknown>;
   readonly generationDigest: string;
 }): string {
@@ -1067,13 +1070,6 @@ export function createKindRevisionStorageOperations<
     handler: (ctx: StorageWriteContext, payload: PublishWritePayload): RevisionPublishResult => {
       const canonical = kind.compare.canonicalPublishInput(payload.scope, payload.input);
       const head = requireHeadRevisionInTx(kind, ctx.readTx, payload.scope);
-      if (canonical.expectedHeadRevisionId !== head.revisionId) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: kind.ownerModule,
-          check: 'revision-publish-stale-head',
-          stage: 'apply',
-        });
-      }
       const generation = readRevisionGenerationContextInTx(
         coreTxOf(ctx, payload.scope),
         kind.authority.relevantWorkspaceIdsForPublish(payload.scope, payload.input),
@@ -1086,10 +1082,18 @@ export function createKindRevisionStorageOperations<
         canonicalInput: canonical.canonicalInput,
         generationDigest: generation.generationDigest,
       });
-      if (canonical.reviewContextDigest !== reviewContextDigest) {
+      const mismatch = configReviewMismatch(
+        {
+          expectedRevision: canonical.expectedHeadRevisionId,
+          reviewContextDigest: canonical.reviewContextDigest,
+        },
+        { expectedRevision: head.revisionId, reviewContextDigest }
+      );
+      if (mismatch) {
         throw new StorageOperationRefusalError('conflict', {
           owner: kind.ownerModule,
-          check: 'revision-review-context-stale',
+          check:
+            mismatch === 'head' ? 'revision-publish-stale-head' : 'revision-review-context-stale',
           stage: 'apply',
         });
       }

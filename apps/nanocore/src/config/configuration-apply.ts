@@ -488,8 +488,6 @@ async function applyCandidate(
             configStorageOperations.ops.applyTextCore,
             {
               key: currentPrepared.s2Target.key,
-              expectedRevisionId: reviewedReadSet.expectedRevision,
-              targetGeneration: reviewedReadSet.targetGeneration,
               expectedReadSet: reviewedReadSet,
               text: currentPrepared.content,
               remove: false,

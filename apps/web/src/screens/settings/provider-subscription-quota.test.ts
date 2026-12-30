@@ -20,6 +20,11 @@ const provider = {
   quotaCapability: 'available' as const,
 };
 const account = {
+  readSet: {
+    expectedRevision: `sha256:${'3'.repeat(64)}`,
+    targetGeneration: `sha256:${'4'.repeat(64)}`,
+    dependencies: [],
+  },
   subscriptionProviderId: 'openai-codex' as const,
   accountSlotId: 'primary',
   status: 'logged_in' as const,

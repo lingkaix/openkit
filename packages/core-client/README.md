@@ -9,6 +9,7 @@ Vault status, references and use history follow the shared Vault schemas and exp
 - The client owns transport, request identity, response validation and the event stream. It defines no payloads: Core records come from [`@openkit/protocol`](../protocol/README.md) and App API payloads from [`@openkit/app-api-schemas`](../app-api-schemas/README.md).
 - It decides nothing. It does not infer authority, completion or a missing value, and it does not turn a page of results into a complete answer.
 - It has no old names and no aliases. An operation that leaves the API leaves the client.
+- It passes the caller’s reviewed `expectedReadSet` through account edits and the other configuration commands. The client never refreshes the review on retry.
 - It runs in browsers and in Node.
 
 The list and update operations for schedules return the views in [`automation.ts`](../app-api-schemas/src/automation.ts). The client preserves the distinction between a full definition and a timing view.

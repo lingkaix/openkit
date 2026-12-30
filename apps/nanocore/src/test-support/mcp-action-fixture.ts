@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { ConfigReadSet } from '@openkit/app-api-schemas';
 import { type Caller, type Core, ok, type seedTeam } from './core-process.js';
 
 const ECHO_SCHEMA = {
@@ -49,7 +50,7 @@ interface OpenedMcpServer {
   readonly personGrantId: string;
   readonly personReferenceId: string;
   readonly versionDigest: string;
-  readonly revision: number;
+  readonly readSet: ConfigReadSet;
   readonly bindingRevision: number;
 }
 
@@ -79,17 +80,17 @@ export function workspaceMcpSetup(team: Awaited<ReturnType<typeof seedTeam>>) {
     }
   ): Promise<OpenedMcpServer> {
     const { workspaceId, administrator } = team;
-    const { revision: rev0 } = ok(await core.call('catalog.read', { workspaceId }, operator));
+    const { readSet } = ok(await core.call('catalog.read', { workspaceId }, operator));
     const created = ok(
       await core.call(
         'catalog.mcp-create',
         {
           workspaceId,
           id: options.mcpId,
+          expectedReadSet: readSet,
           displayName: `MCP ${options.mcpId}`,
           allowedTools: [],
           declaration: { kind: 'http', endpoint: options.endpoint },
-          expectedRevision: rev0,
         },
         operator
       )
@@ -139,7 +140,7 @@ export function workspaceMcpSetup(team: Awaited<ReturnType<typeof seedTeam>>) {
     const bindingInput: Record<string, unknown> = {
       workspaceId,
       mcpId: options.mcpId,
-      expectedRevision: created.revision,
+      expectedReadSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
       bindingRevision: 0,
       allowedTools: [...options.allowedTools],
       enabled: true,
@@ -171,14 +172,14 @@ export function workspaceMcpSetup(team: Awaited<ReturnType<typeof seedTeam>>) {
         ],
       };
     }
-    const updated = ok(await core.call('catalog.mcp-binding', bindingInput, operator));
+    ok(await core.call('catalog.mcp-binding', bindingInput, operator));
     return {
       mcpId: options.mcpId,
       workerGrantId,
       personGrantId,
       personReferenceId,
       versionDigest: created.versionDigest,
-      revision: updated.revision,
+      readSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
       bindingRevision: 1,
     };
   };

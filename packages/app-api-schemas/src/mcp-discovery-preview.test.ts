@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { supplyReadSet } from '../test-support/supply.js';
 import { SERVER_MCP_OPERATION_DEFINITIONS } from './server-mcp-operations.js';
 
 const preview = SERVER_MCP_OPERATION_DEFINITIONS['administration.mcp-discovery-preview'];
@@ -32,7 +33,7 @@ describe('MCP discovery observation boundary', () => {
       catalogScope: { kind: 'server' },
       mcpId: observation.mcpId,
       versionDigest: observation.versionDigest,
-      expectedRevision: 0,
+      expectedReadSet: supplyReadSet(null),
       expectedBindingRevision: null,
     };
     expect(preview.inputSchema.safeParse(invocation).success).toBe(true);

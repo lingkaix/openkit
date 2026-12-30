@@ -104,7 +104,6 @@ it('keeps an unchanged connector declaration but requires a new human selection 
   const checked = {
     catalogScope: { kind: 'server' },
     entryId,
-    expectedPolicyWrites: review.policyWrites,
     expectedProposalDigest: review.proposalDigest,
   };
   const stageId = randomUUID();
@@ -117,7 +116,7 @@ it('keeps an unchanged connector declaration but requires a new human selection 
         requestId: stageId,
         declaration,
         proposedEndpoint: endpoint,
-        expectedRevision: review.catalogRevision,
+        expectedReadSet: review.readSet,
       },
       admin,
       stageId
@@ -130,7 +129,7 @@ it('keeps an unchanged connector declaration but requires a new human selection 
         ...checked,
         connection,
         versionDigest: staged.versionDigest,
-        expectedRevision: staged.revision,
+        expectedReadSet: staged.readSet,
         confirmedVersionHeaders: [],
         requestId: selectId,
       },

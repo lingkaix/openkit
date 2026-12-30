@@ -9,6 +9,7 @@ import {
   ConnectorEndpointSchema,
   ConnectorIdSchema,
 } from '@openkit/config-schema/action-declaration';
+import { ConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import {
   WorkspaceMcpServerIdSchema,
   WorkspaceMcpToolNameSchema,
@@ -132,6 +133,7 @@ export const ACTION_OPERATION_DEFINITIONS = {
       endpoint: ConnectorEndpointSchema,
       authentication: ConnectorAuthSchema,
       catalogRevision: z.int().nonnegative().nullable(),
+      readSet: ConfigReadSetSchema.nullable(),
       policyWrites: z.int().nonnegative().nullable(),
       summary: z.string(),
       actions: z.array(z.record(z.string(), z.json())),

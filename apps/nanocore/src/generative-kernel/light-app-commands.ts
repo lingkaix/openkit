@@ -1,4 +1,8 @@
-import type { LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import {
+  type ConfigReadSet,
+  type LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS,
+  sameConfigReadSet,
+} from '@openkit/app-api-schemas';
 import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
@@ -13,7 +17,7 @@ const ops = definitionOperations.ops;
 type Catalog = typeof LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS;
 type Scope = { workspaceId: string };
 
-/** A catalog file can survive a failed Workspace commit. Inspect the revision, never reconstruct a receipt. */
+/** An unknown Workspace commit requires inspection of the original Supply read set. */
 export function createDefinitionOperations(dataRoot: string) {
   const client = () => getCoreStorageClient(dataRoot);
   async function target(input: Scope, context: AdmittedOperationContext, access: 'read' | 'write') {
@@ -38,7 +42,7 @@ export function createDefinitionOperations(dataRoot: string) {
       { input, caller: context.caller },
       { signal: context.signal }
     );
-  async function write<I extends Scope & { expectedRevision: number }, O>(
+  async function write<I extends Scope & { expectedReadSet: ConfigReadSet }, O>(
     op: StorageWriteOperationToken<string, 'Light Apps', 'workspace', SupplyWrite<I>, O>,
     input: I,
     context: AdmittedOperationContext
@@ -61,7 +65,11 @@ export function createDefinitionOperations(dataRoot: string) {
       return (await client().write(db, op, payload, { signal: context.signal })).value;
     } catch (error) {
       if (error instanceof IdempotencyKeyConflictError) throw error;
-      const conflict = error instanceof OperationError && error.code === 'revision_conflict';
+      const conflict =
+        error instanceof OperationError &&
+        (error.code === 'revision_conflict' ||
+          error.storageCheck === 'config-expected-revision-stale' ||
+          error.storageCheck === 'config-read-set-stale');
       if (error instanceof OperationError && !conflict) throw error;
       const current = await list({ workspaceId: input.workspaceId }, context).catch(() => null);
       if (conflict) {
@@ -73,7 +81,7 @@ export function createDefinitionOperations(dataRoot: string) {
           { details: { revision: current.revision }, cause: error }
         );
       }
-      if (current?.revision === input.expectedRevision) throw error;
+      if (sameConfigReadSet(current?.readSet, input.expectedReadSet)) throw error;
       throw new ControlStoreWorkerError(
         'commit-unknown',
         'unknown',

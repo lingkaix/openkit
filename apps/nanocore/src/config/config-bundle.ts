@@ -11,26 +11,27 @@ import {
   type ConfigScopeKind,
   UnboundCredentialPlaceholderSchema,
 } from '@openkit/config-schema';
+import type { ConfigReadSet } from '@openkit/config-schema/config-identity';
 import type { ActorRef } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { OperationError } from '../operation-error-core.js';
 import {
   type AnyConfigKindDescriptor,
-  applyTextConfigChangeInTx,
   STANDARD_CONFIG_KIND_DESCRIPTORS,
 } from './config-kind-descriptors.js';
 import {
   type ConfigExtensionWarning,
   type ConfigFieldHorizon,
-  type ConfigPolicyAuthorizer,
   type ConfigSqlHandle,
   parseStrictConfigJsonc,
 } from './config-spine-contract.js';
 import {
+  checkConfigReadSet,
   listConfigHeadsInTx,
   publishConfigRevisionInTx,
   readConfigHeadInTx,
 } from './config-spine-sql.js';
+import { computeReviewContextDigest } from './configuration-revisions.js';
 
 const RAW_SECRET_PATTERN =
   /(^|[^A-Za-z0-9_])(sk-[A-Za-z0-9_-]+|hf_[A-Za-z0-9_-]+|ghp_[A-Za-z0-9_-]+|okt_[A-Za-z0-9_-]+)/;
@@ -45,6 +46,7 @@ export interface ExportedConfigBundle {
 /** Per-member preview or committed result of applying a Setup Bundle v1. */
 export interface ConfigBundleMemberResult {
   readonly key: ConfigEntityKey;
+  readonly readSet: ConfigReadSet;
   readonly revisionId: string | null;
   readonly documentDigest: string;
   readonly horizons: readonly ConfigFieldHorizon[];
@@ -56,6 +58,7 @@ export interface ConfigBundleApplyResult {
   readonly dryRun: boolean;
   readonly scopeKind: ConfigScopeKind;
   readonly ownerId: string;
+  readonly reviewDigest?: string;
   readonly missingBindings: readonly string[];
   readonly results: readonly ConfigBundleMemberResult[];
 }
@@ -273,46 +276,39 @@ export interface ConfigBundlePreparedCheckMember {
   readonly unavailableDependents: readonly string[];
 }
 
-export function applyConfigBundleInTx(args: {
-  readonly tx: ConfigSqlHandle;
-  readonly scopeKind: ConfigScopeKind;
-  readonly ownerId: string;
-  readonly targetGeneration: string;
-  readonly expectedRevisions: Readonly<Record<string, string | null>>;
-  readonly manifest: unknown;
-  readonly files: Readonly<Record<string, string>>;
-  readonly bindings?: Partial<ConfigBundleTargetBindings> | undefined;
-  readonly dryRun: boolean;
-  readonly proposer: ActorRef;
-  readonly reason: string;
-  readonly requestId: string;
-  readonly requestKeyPrefix?: string | undefined;
-  readonly commandInputHash?: string | undefined;
-  readonly decisionIdPrefix: string;
-  readonly auditEventIdPrefix: string;
-  readonly publishedAt: string;
-  readonly authorizer: ConfigPolicyAuthorizer;
-  readonly validateResultingSet?:
-    | ((allMembers: readonly ConfigBundlePreparedCheckMember[]) => void)
-    | undefined;
-  readonly checkMember?:
-    | ((
-        member: ConfigBundlePreparedCheckMember,
-        allMembers: readonly ConfigBundlePreparedCheckMember[]
-      ) => void)
-    | undefined;
-  readonly recordMember?:
-    | ((
-        member: ConfigBundlePreparedCheckMember,
-        allMembers: readonly ConfigBundlePreparedCheckMember[]
-      ) => {
-        readonly decisionId: string;
-        readonly auditEventId: string;
-      })
-    | undefined;
-  readonly descriptors?: ReadonlyMap<ConfigKindId, AnyConfigKindDescriptor> | undefined;
-  readonly verifyDestinationContentDigest?: (path: string, expectedDigest: string) => boolean;
-}): ConfigBundleApplyResult {
+export function applyConfigBundleInTx(
+  args: {
+    readonly tx: ConfigSqlHandle;
+    readonly scopeKind: ConfigScopeKind;
+    readonly ownerId: string;
+    readonly manifest: unknown;
+    readonly files: Readonly<Record<string, string>>;
+    readonly bindings?: Partial<ConfigBundleTargetBindings> | undefined;
+    readonly targetGeneration: string;
+    readonly expectedReadSets: Readonly<Record<string, ConfigReadSet>>;
+    readonly resolveResultingSet: (
+      members: readonly ConfigBundlePreparedCheckMember[]
+    ) => ReadonlyMap<string, ConfigReadSet>;
+    readonly descriptors?: ReadonlyMap<ConfigKindId, AnyConfigKindDescriptor> | undefined;
+    readonly verifyDestinationContentDigest?: (path: string, expectedDigest: string) => boolean;
+  } & (
+    | { readonly dryRun: true }
+    | {
+        readonly dryRun: false;
+        readonly reviewDigest: string;
+        readonly proposer: ActorRef;
+        readonly reason: string;
+        readonly publishedAt: string;
+        readonly requestKeyPrefix: string;
+        readonly commandInputHash: string;
+        readonly checkMember: (member: ConfigBundlePreparedCheckMember) => void;
+        readonly recordMember: (member: ConfigBundlePreparedCheckMember) => {
+          readonly decisionId: string;
+          readonly auditEventId: string;
+        };
+      }
+  )
+): ConfigBundleApplyResult {
   const descriptors = args.descriptors ?? STANDARD_CONFIG_KIND_DESCRIPTORS;
   const manifestParsed = ConfigBundleManifestV1Schema.safeParse(args.manifest);
   if (!manifestParsed.success) {
@@ -357,19 +353,8 @@ export function applyConfigBundleInTx(args: {
   const bindings = ConfigBundleTargetBindingsSchema.parse(args.bindings ?? {});
   const missingBindings = new Set<string>();
 
-  interface PreparedMember {
-    readonly key: ConfigEntityKey;
-    readonly keyString: string;
+  interface PreparedMember extends ConfigBundlePreparedCheckMember {
     readonly descriptor: AnyConfigKindDescriptor;
-    readonly action: 'create' | 'replace';
-    readonly expectedRevisionId: string | null;
-    readonly previousDoc: unknown | null;
-    readonly reboundText: string;
-    readonly parsedDoc: unknown;
-    readonly documentDigest: string;
-    readonly widening: boolean;
-    readonly removesChannelRefusal: boolean;
-    readonly unavailableDependents: readonly string[];
     readonly horizons: readonly ConfigFieldHorizon[];
     readonly warnings: readonly ConfigExtensionWarning[];
   }
@@ -427,6 +412,9 @@ export function applyConfigBundleInTx(args: {
       );
     }
     seenKeys.add(keyString);
+    if (!Object.hasOwn(args.expectedReadSets, keyString)) {
+      throw new OperationError('invalid_request', `Missing reviewed set for ${keyString}.`, 400);
+    }
 
     const rawObj = parseStrictConfigJsonc(rawText, undefined, entry.path);
     assertNoRawSecretsInValue(rawObj, entry.path);
@@ -466,46 +454,13 @@ export function applyConfigBundleInTx(args: {
       key.kind === 'workspace.settings' &&
       (currentHead?.document as { channels?: string } | null)?.channels === 'off' &&
       (parsed.document as { channels?: string }).channels !== 'off';
-    const auth = args.authorizer({
-      actor: args.proposer,
-      action,
-      key,
-      widening: diff.widening,
-      removesChannelRefusal,
-    });
-    if (!auth.allowed) {
-      throw new OperationError(
-        'forbidden',
-        auth.reason ?? `Not authorized to apply bundle member ${keyString}.`,
-        403
-      );
-    }
-
-    if (!Object.hasOwn(args.expectedRevisions, keyString)) {
-      throw new OperationError(
-        'config_revision_conflict',
-        `Bundle apply requires explicit expectedRevisionId (or null for first creation) for ${keyString}.`,
-        409
-      );
-    }
-    const expectedRevisionId = args.expectedRevisions[keyString] ?? null;
-    const currentId = currentHead?.revisionId ?? null;
-    if (currentId !== expectedRevisionId) {
-      throw new OperationError(
-        'config_revision_conflict',
-        `Stale base for bundle member ${keyString}: expected ${expectedRevisionId ?? 'absent'}, current head is ${currentId ?? 'absent'}.`,
-        409
-      );
-    }
-
     prepared.push({
       key,
       keyString,
       descriptor,
       action,
-      expectedRevisionId,
+      expectedRevisionId: currentHead?.revisionId ?? null,
       previousDoc: currentHead?.document ?? null,
-      reboundText: `${JSON.stringify(rebound, null, 2)}\n`,
       parsedDoc: parsed.document,
       documentDigest: descriptor.computeDocumentDigest(parsed.document),
       widening: diff.widening,
@@ -516,118 +471,77 @@ export function applyConfigBundleInTx(args: {
     });
   }
 
-  if (args.dryRun) {
-    return {
-      dryRun: true,
-      scopeKind: args.scopeKind,
-      ownerId: args.ownerId,
-      missingBindings: [...missingBindings].sort(),
-      results: prepared.map((m) => ({
-        key: m.key,
-        revisionId: null,
-        documentDigest: m.documentDigest,
-        horizons: m.horizons,
-        warnings: m.warnings,
-      })),
-    };
-  }
-
-  if (missingBindings.size > 0) {
+  if (seenKeys.size === 0 || Object.keys(args.expectedReadSets).length !== seenKeys.size) {
     throw new OperationError(
-      'unbound_credentials_required',
-      `Setup Bundle has unresolved credential placeholders: ${[...missingBindings].sort().join(', ')}.`,
+      'invalid_request',
+      'The reviewed keys must match the bundle members exactly.',
       400
     );
   }
-
-  const preparedChecks: readonly ConfigBundlePreparedCheckMember[] = prepared.map((member) => ({
-    key: member.key,
-    keyString: member.keyString,
-    action: member.action,
-    expectedRevisionId: member.expectedRevisionId,
-    previousDoc: member.previousDoc,
-    parsedDoc: member.parsedDoc,
-    documentDigest: member.documentDigest,
-    widening: member.widening,
-    removesChannelRefusal: member.removesChannelRefusal,
-    unavailableDependents: member.unavailableDependents,
-  }));
-
-  // Phase 1b: Validate the complete resulting set and authorize EVERY prepared member BEFORE any
-  // evidence or revision is written (all-or-none).
-  args.validateResultingSet?.(preparedChecks);
-  if (args.checkMember) {
-    for (const member of preparedChecks) {
-      args.checkMember(member, preparedChecks);
-    }
-  }
-
-  // Phase 2: All checks passed on the entire bundle — record real evidence and commit every member
-  // inside the caller's single transaction.
-  const requestKeyPrefix = args.requestKeyPrefix ?? args.requestId;
-  const results: ConfigBundleMemberResult[] = [];
-  for (const [idx, member] of prepared.entries()) {
-    const checkInput = preparedChecks[idx]!;
-    const recordedIds = args.recordMember
-      ? args.recordMember(checkInput, preparedChecks)
-      : {
-          decisionId: `${args.decisionIdPrefix}:${idx}`,
-          auditEventId: `${args.auditEventIdPrefix}:${idx}`,
-        };
-    const memberRequestKey = `${requestKeyPrefix}:${member.keyString}`;
-    if (args.commandInputHash) {
-      const published = publishConfigRevisionInTx(args.tx, member.descriptor, {
-        key: member.key,
-        expectedRevisionId: member.expectedRevisionId,
-        document: member.parsedDoc,
-        proposer: args.proposer,
-        reason: args.reason,
-        decisionId: recordedIds.decisionId,
-        auditEventId: recordedIds.auditEventId,
-        publishedAt: args.publishedAt,
-        targetGeneration: args.targetGeneration,
-        requestKey: memberRequestKey,
-        inputHash: args.commandInputHash,
-      });
-      results.push({
-        key: member.key,
-        revisionId: published.revision.revisionId,
-        documentDigest: published.revision.documentDigest,
-        horizons: member.horizons,
-        warnings: member.warnings,
-      });
-    } else {
-      const applied = applyTextConfigChangeInTx({
-        tx: args.tx,
-        descriptor: member.descriptor,
-        key: member.key,
-        expectedRevisionId: member.expectedRevisionId,
-        text: member.reboundText,
-        remove: false,
-        proposer: args.proposer,
-        reason: args.reason,
-        decisionId: recordedIds.decisionId,
-        auditEventId: recordedIds.auditEventId,
-        publishedAt: args.publishedAt,
-        targetGeneration: args.targetGeneration,
-        requestKey: memberRequestKey,
-        authorizer: args.authorizer,
-      });
-      results.push({
-        key: member.key,
-        revisionId: applied.revision.revisionId,
-        documentDigest: applied.revision.documentDigest,
-        horizons: applied.diff.horizons,
-        warnings: applied.warnings,
-      });
-    }
-  }
-
-  return {
-    dryRun: false,
+  const base = {
     scopeKind: args.scopeKind,
     ownerId: args.ownerId,
-    missingBindings: [],
-    results,
+    missingBindings: [...missingBindings].sort(),
   };
+  if (missingBindings.size) return { ...base, dryRun: true, results: [] };
+
+  const candidates = args.resolveResultingSet(prepared);
+  const results = prepared.map(
+    (member): ConfigBundleMemberResult => ({
+      key: member.key,
+      readSet: candidates.get(member.keyString)!,
+      revisionId: null,
+      documentDigest: member.documentDigest,
+      horizons: member.horizons,
+      warnings: member.warnings,
+    })
+  );
+  const reviewDigest = computeReviewContextDigest({
+    kind: 'config.bundle-apply',
+    scope: { kind: args.scopeKind, ownerId: args.ownerId },
+    expectedHeadRevisionId: prepared.map((m) => [m.keyString, m.expectedRevisionId] as const),
+    generationDigest: args.targetGeneration,
+    // The complete manifest contains each path, length and digest verified against the bytes above.
+    canonicalInput: {
+      manifest,
+      bindings,
+      members: results.map(({ key, documentDigest, readSet }) => ({
+        key,
+        documentDigest,
+        readSet,
+      })),
+    },
+  });
+  if (args.dryRun) return { ...base, dryRun: true, reviewDigest, results };
+
+  // Verify every candidate and every pre-change grant before recording the first decision.
+  for (const m of prepared) {
+    checkConfigReadSet(args.expectedReadSets[m.keyString]!, candidates.get(m.keyString)!);
+  }
+  if (args.reviewDigest !== reviewDigest) {
+    throw new OperationError(
+      'config_read_set_conflict',
+      'The bundle changed after preview. Review it again.',
+      409
+    );
+  }
+  for (const m of prepared) args.checkMember(m);
+  for (const [idx, member] of prepared.entries()) {
+    const result = results[idx]!;
+    const published = publishConfigRevisionInTx(args.tx, member.descriptor, {
+      key: member.key,
+      document: member.parsedDoc,
+      expectedReadSet: args.expectedReadSets[member.keyString]!,
+      resolvedDependencies: result.readSet.dependencies,
+      proposer: args.proposer,
+      reason: args.reason,
+      recordDecision: () => args.recordMember(member),
+      publishedAt: args.publishedAt,
+      targetGeneration: args.targetGeneration,
+      requestKey: `${args.requestKeyPrefix}:${member.keyString}`,
+      inputHash: args.commandInputHash,
+    });
+    results[idx] = { ...result, revisionId: published.revision.revisionId };
+  }
+  return { ...base, dryRun: false, results };
 }

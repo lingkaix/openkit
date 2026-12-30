@@ -1,4 +1,8 @@
-import { ConfigKindIdSchema } from '@openkit/config-schema/config-identity';
+import {
+  ConfigKindIdSchema,
+  ExistingConfigReadSetSchema,
+  ResourceDigestSchema,
+} from '@openkit/config-schema/config-identity';
 import {
   AuthoredNativeEnvironmentSchema,
   NativeEnvironmentRecordSchema,
@@ -81,45 +85,14 @@ const AgentNativeEnvironmentOverridesSchema = AuthoredNativeEnvironmentSchema;
 const AgentNativeEnvironmentValuesSchema = NativeEnvironmentValuesSchema;
 const AgentNativeEnvironmentIdentitySchema = NativeEnvironmentRecordSchema;
 
-/** One reviewed dependency head returned by the Core configuration dependency resolver (identity and revision/digest only; never raw values or secrets). */
-export const ConfigReadSetDependencySchema = z
-  .object({
-    kind: z.string().min(1),
-    target: z.string().min(1),
-    status: z.enum([
-      'resolved',
-      'retained-unavailable',
-      'dependent-unavailable',
-      'initial-provision',
-    ]),
-    revisionId: z
-      .string()
-      .regex(/^sha256:[0-9a-f]{64}$/)
-      .nullable()
-      .optional(),
-    digest: z
-      .string()
-      .regex(/^sha256:[0-9a-f]{64}$/)
-      .nullable()
-      .optional(),
-    detail: z.string().min(1).optional(),
-  })
-  .strict();
-
-/** Shared reviewed read set binding target revision, read-time installation generation, and exact resolved dependency heads. */
-export const ConfigReadSetSchema = z
-  .object({
-    expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    targetGeneration: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    dependencies: z.array(ConfigReadSetDependencySchema),
-  })
-  .strict();
-
-export type ConfigReadSetDependency = z.infer<typeof ConfigReadSetDependencySchema>;
-export type ConfigReadSet = z.infer<typeof ConfigReadSetSchema>;
 export {
-  type ConfigReadSetDependencyLike,
-  type ConfigReadSetLike,
+  type ConfigReadSet,
+  type ConfigReadSetDependency,
+  ConfigReadSetDependencySchema,
+  ConfigReadSetSchema,
+} from '@openkit/config-schema/config-identity';
+
+export {
   sameConfigReadSet,
   selectReviewedWriteReadSet,
 } from './config-read-set.js';
@@ -128,9 +101,8 @@ export {
 export const UpdateAgentNativeEnvironmentRequestSchema = z
   .object({
     agentId: z.string().min(1),
-    expectedRevision: z.string().min(1),
-    readSet: ConfigReadSetSchema.optional(),
-    imageDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
+    expectedReadSet: ExistingConfigReadSetSchema,
+    imageDigest: ResourceDigestSchema,
     defaultsDigest: z.string().regex(/^sha256:[0-9a-f]{64}$/),
     environment: AgentNativeEnvironmentOverridesSchema,
   })
@@ -141,7 +113,7 @@ export const AgentNativeEnvironmentResponseSchema = z
   .object({
     agentId: z.string().min(1),
     persistedRevision: z.string().min(1),
-    readSet: ConfigReadSetSchema.optional(),
+    readSet: ExistingConfigReadSetSchema,
     defaults: AgentNativeEnvironmentValuesSchema,
     overrides: AgentNativeEnvironmentOverridesSchema,
     managedNames: z.array(z.string()),

@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import {
@@ -6,6 +7,7 @@ import {
   WorkspaceDataSourcesConfigV2Schema,
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import { allocateEntityId, type PolicyDocumentV1, PolicyDocumentV1Schema } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -255,6 +257,23 @@ async function seedSupplyConfig(
   return openRuntimeConfig({ dataRoot, mode: 'local' });
 }
 
+async function readRepositorySet({ dataRoot, workspaceId }: StorageFixture) {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
+  const head = await getCoreStorageClient(dataRoot).read(
+    target,
+    configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
+    {
+      key: {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind: 'workspace.data-sources',
+        instanceId: 'default',
+      },
+    }
+  );
+  return ExistingConfigReadSetSchema.parse(head.readSet);
+}
+
 function readWorkspaceAuditRows(fixture: StorageFixture) {
   const dbPath = workspaceGenerationPath(
     join(fixture.dataRoot, 'workspaces', fixture.workspaceId),
@@ -310,6 +329,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const ctx = makeContext(ownerId);
     const client = getCoreStorageClient(fixture.dataRoot);
 
+    const seedSet = await readRepositorySet(fixture);
     const storageReadSpy = vi.spyOn(client, 'read');
     const storageWriteSpy = vi.spyOn(client, 'write');
     const resolveSpy = vi.spyOn(repositoryRef, 'resolveRepositoryCommit');
@@ -327,14 +347,19 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
 
     // 1. Untouched seeded empty catalog reads as empty off Main (distinct from corrupt/unreadable).
     const emptyView = await runWithMembership(() => supply.read(fixture.workspaceId, ctx));
-    expect(emptyView).toEqual({ state: 'empty', revision: null });
+    expect(emptyView).toEqual({
+      state: 'empty',
+      revision: seedSet.expectedRevision,
+      readSet: seedSet,
+    });
+    if (emptyView?.state !== 'empty') throw new Error('Missing Workspace repository seed');
     expect(storageReadSpy).toHaveBeenCalled();
 
     // 2. First attachment -> commits SQLite workspace.data-sources/default + redacted Audit, activates snapshot + committedConfigRefs.
     resolveSpy.mockResolvedValueOnce(COMMIT_1);
     const attached = await runWithMembership(() =>
       supply.operations['workspace.repository-supply'](
-        { workspaceId: fixture.workspaceId, url: REPO_URL, expectedRevision: null },
+        { workspaceId: fixture.workspaceId, url: REPO_URL, expectedReadSet: emptyView.readSet },
         ctx
       )
     );
@@ -361,9 +386,9 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const unchanged = await runWithMembership(() =>
       supply.operations['workspace.repository-supply'](
         {
+          expectedReadSet: attached.readSet,
           workspaceId: fixture.workspaceId,
           url: REPO_URL,
-          expectedRevision: attached.revision,
         },
         ctx
       )
@@ -377,9 +402,9 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     const updated = await runWithMembership(() =>
       supply.operations['workspace.repository-supply'](
         {
+          expectedReadSet: unchanged.readSet,
           workspaceId: fixture.workspaceId,
           url: REPO_URL,
-          expectedRevision: attached.revision,
         },
         ctx
       )
@@ -396,11 +421,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     expect(auditsAfterUpdate).toHaveLength(2);
     expect(auditsAfterUpdate[1]?.summary).toContain(COMMIT_2);
 
-    // 5. Real Audit INSERT failure inside publishRepositorySupply before publishConfigRevisionInTx (A-SUP-19) ->
-    // refuses without activation or retry, leaving durable head, active COMMIT_2, and Audit count unchanged.
-    resolveSpy.mockClear();
-    resolveSpy.mockResolvedValueOnce(COMMIT_3);
-    storageWriteSpy.mockClear();
+    // 5. A stale pin must conflict before the success Audit. A current pin must still surface the Audit fault (A-SUP-19).
     // write-time-exception: deliberate SQLite Audit INSERT fault before config publication (A-SUP-19).
     fixture.workspace.exec(
       `CREATE TRIGGER fail_repo_supply_audit BEFORE INSERT ON audit_events
@@ -408,13 +429,25 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
        BEGIN SELECT RAISE(ABORT, 'repo_supply_audit_blocked'); END;`
     );
     try {
+      resolveSpy.mockResolvedValueOnce(COMMIT_3);
+      await expect(
+        runWithMembership(() =>
+          supply.operations['workspace.repository-supply'](
+            { expectedReadSet: attached.readSet, workspaceId: fixture.workspaceId, url: REPO_URL },
+            ctx
+          )
+        )
+      ).rejects.toMatchObject({ code: 'config_revision_conflict', status: 409 });
+      resolveSpy.mockClear();
+      resolveSpy.mockResolvedValueOnce(COMMIT_3);
+      storageWriteSpy.mockClear();
       await expect(
         runWithMembership(() =>
           supply.operations['workspace.repository-supply'](
             {
+              expectedReadSet: updated.readSet,
               workspaceId: fixture.workspaceId,
               url: REPO_URL,
-              expectedRevision: updated.revision,
             },
             ctx
           )
@@ -431,6 +464,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
       state: 'configured',
       url: REPO_URL,
       revision: updated.revision,
+      readSet: updated.readSet,
       active: true,
     });
     expect(
@@ -485,13 +519,14 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         fn
       );
 
+    const seedSet = await readRepositorySet(fixture);
     // 1. Held freeze refuses writer with 409 workspace_frozen and leaves SQLite catalog empty.
     vi.spyOn(repositoryRef, 'resolveRepositoryCommit').mockResolvedValue(COMMIT_1);
     await runWithMembership(async () => {
       await client.withWorkspaceFreeze(fixture.workspaceId, async () => {
         await expect(
           supply.operations['workspace.repository-supply'](
-            { workspaceId: fixture.workspaceId, url: REPO_URL, expectedRevision: null },
+            { workspaceId: fixture.workspaceId, url: REPO_URL, expectedReadSet: seedSet },
             makeContext(ownerId)
           )
         ).rejects.toMatchObject({ code: 'workspace_frozen', status: 409 });
@@ -539,7 +574,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
 
     const saved = await runWithMembership(() =>
       supply.operations['workspace.repository-supply'](
-        { workspaceId: fixture.workspaceId, url: REPO_URL, expectedRevision: null },
+        { workspaceId: fixture.workspaceId, url: REPO_URL, expectedReadSet: seedSet },
         makeContext(ownerId)
       )
     );
@@ -629,6 +664,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
       runtimeConfig: configAllowed,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
+    const allowedSet = await readRepositorySet(fixtureAllowed);
     const attached = await withWorkerWorkspaceMembership(
       { dataRoot: fixtureAllowed.dataRoot },
       {
@@ -638,7 +674,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
       },
       () =>
         supplyAllowed.operations['workspace.repository-supply'](
-          { workspaceId: fixtureAllowed.workspaceId, url: REPO_URL, expectedRevision: null },
+          { workspaceId: fixtureAllowed.workspaceId, url: REPO_URL, expectedReadSet: allowedSet },
           makeContext(ownerId)
         )
     );
@@ -747,6 +783,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
       runtimeConfig: configBlocked,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     });
+    const blockedSet = await readRepositorySet(fixtureBlocked);
     await expect(
       withWorkerWorkspaceMembership(
         { dataRoot: fixtureBlocked.dataRoot },
@@ -757,7 +794,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
         },
         () =>
           supplyBlocked.operations['workspace.repository-supply'](
-            { workspaceId: fixtureBlocked.workspaceId, url: REPO_URL, expectedRevision: null },
+            { workspaceId: fixtureBlocked.workspaceId, url: REPO_URL, expectedReadSet: blockedSet },
             makeContext(ownerId)
           )
       )

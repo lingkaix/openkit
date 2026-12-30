@@ -11,6 +11,7 @@ import type {
 import {
   ApplyAdministrationConfigurationResponseSchema,
   ConfigurationCandidateArtifactSchema,
+  sameConfigReadSet,
   WorkerEnvironmentAuthoredCandidateArtifactSchema,
   WorkerEnvironmentPrepareInputSchema,
   WorkerEnvironmentResolvedCandidateArtifactSchema,
@@ -834,10 +835,10 @@ function EnvironmentPreparation({
     agentConfig.data.key.instanceId === selectedAgentId &&
     agentConfig.data.selectedRevision &&
     !agentConfig.data.selectedRevision.removed &&
-    agentConfig.data.currentRevisionId
+    agentConfig.data.readSet.expectedRevision
       ? {
-          expectedRevision: agentConfig.data.currentRevisionId,
-          targetGeneration: agentConfig.data.targetGeneration,
+          ...agentConfig.data.readSet,
+          expectedRevision: agentConfig.data.readSet.expectedRevision,
         }
       : null;
   const replaceNow =
@@ -1848,8 +1849,7 @@ function prepareRequest(
 
 function candidateMatchesInput(candidate: EnvironmentCandidate, input: PrepareInput): boolean {
   return (
-    candidate.details.configuration.expectedRevision === input.configuration.expectedRevision &&
-    candidate.details.configuration.targetGeneration === input.configuration.targetGeneration &&
+    sameConfigReadSet(candidate.details.configuration, input.configuration) &&
     candidate.details.target.agentId === input.target.agentId &&
     JSON.stringify(candidate.details.replaceNow) === JSON.stringify(input.replaceNow)
   );
@@ -1858,8 +1858,7 @@ function candidateMatchesInput(candidate: EnvironmentCandidate, input: PrepareIn
 function samePrepareInput(left: PrepareInput, right: PrepareInput): boolean {
   return (
     left.administrationThreadId === right.administrationThreadId &&
-    left.configuration.expectedRevision === right.configuration.expectedRevision &&
-    left.configuration.targetGeneration === right.configuration.targetGeneration &&
+    sameConfigReadSet(left.configuration, right.configuration) &&
     left.target.agentId === right.target.agentId &&
     JSON.stringify(left.declaration) === JSON.stringify(right.declaration) &&
     JSON.stringify(left.replaceNow) === JSON.stringify(right.replaceNow)

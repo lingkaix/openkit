@@ -1,13 +1,21 @@
+import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { ensureConfigSpineSchema } from '../config/config-spine-sql.js';
+import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import {
   ensureProviderSubscriptionAccountsSchema,
   readSubscriptionAccountObservationInTx,
-  resolveActiveSubscriptionVaultBinding,
   upsertSubscriptionAccountObservationInTx,
+} from '../llm/provider-subscription-observations.js';
+import {
+  readSubscriptionAccountOffMain,
+  resolveActiveSubscriptionVaultBinding,
 } from '../llm/provider-subscription-sql.js';
+import { readSubscriptionBase } from '../test-support/runtime-config.js';
+import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 
 function makeDb(): ConfigSqlHandle {
   const db = new Database(':memory:');
@@ -26,6 +34,79 @@ function makeDb(): ConfigSqlHandle {
 }
 
 describe('S2 provider_subscription_accounts SQL observations and Vault pair resolution', () => {
+  it('preserves the winning account and its Vault version on stale edits and revokes only on exact removal', async () => {
+    const fixture = await createWorkspaceFixture([allocateEntityId('usr')]);
+    const { dataRoot } = fixture;
+    try {
+      const vault = createVaultUnlockState({ dataRoot });
+      await vault.unlock({ masterKey: Buffer.alloc(32, 7) });
+      const accounts = new ProviderSubscriptionAccountManager({
+        coreDb: { dataRoot },
+        vaultBackend: () => vault.backend(),
+        onReferenceRevoked: async () => {},
+      });
+      const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'team' } as const;
+      const absent = await readSubscriptionBase(dataRoot, pair);
+      expect(absent.expectedRevision).toBeNull();
+      const created = await accounts.createAccount({ ...pair, expectedReadSet: absent });
+      const { credentials } = await accounts.getPairHandle(pair);
+      await credentials.modify(pair.subscriptionProviderId, async () => ({
+        type: 'oauth',
+        access: 'synthetic',
+        refresh: 'synthetic-refresh',
+        expires: Date.now() + 3600000,
+        accountId: pair.accountSlotId,
+      }));
+      const winner = await accounts.updateAccount(pair, {
+        expectedReadSet: created.readSet,
+        displayName: 'Team',
+      });
+      const stored = await readSubscriptionAccountOffMain(dataRoot, pair);
+      expect(stored?.record).toMatchObject({ displayName: 'Team', readSet: winner.readSet });
+      const [active] = await vault.backend().listReferences();
+      expect(active!.reference).toMatchObject({
+        status: 'active',
+        referenceId: stored!.activeVaultReferenceId,
+      });
+      const stale = { code: 'config_revision_conflict' };
+      await expect(
+        accounts.updateAccount(pair, {
+          expectedReadSet: created.readSet,
+          displayName: 'Overwritten',
+        })
+      ).rejects.toMatchObject(stale);
+      await expect(
+        accounts.updateCodexSettings(pair, { codexUseCredits: true }, created.readSet)
+      ).rejects.toMatchObject(stale);
+      await expect(accounts.deleteAccount(pair, created.readSet)).rejects.toMatchObject(stale);
+      expect(await readSubscriptionAccountOffMain(dataRoot, pair)).toEqual(stored);
+      expect(await vault.backend().listReferences()).toEqual([active]);
+      await accounts.deleteAccount(pair, winner.readSet);
+      expect(await readSubscriptionAccountOffMain(dataRoot, pair)).toBeNull();
+      expect(await vault.backend().listReferences()).toMatchObject([
+        {
+          reference: {
+            referenceId: active!.reference.referenceId,
+            currentVersion: active!.reference.currentVersion,
+            status: 'revoked',
+          },
+        },
+      ]);
+      const removed = await readSubscriptionBase(dataRoot, pair);
+      expect(removed.expectedRevision).not.toBeNull();
+      expect(removed.expectedRevision).not.toEqual(winner.readSet.expectedRevision);
+      await expect(
+        accounts.createAccount({ ...pair, expectedReadSet: absent })
+      ).rejects.toMatchObject(stale);
+      const recreated = await accounts.createAccount({ ...pair, expectedReadSet: removed });
+      expect((await readSubscriptionAccountOffMain(dataRoot, pair))?.record.readSet).toEqual(
+        recreated.readSet
+      );
+    } finally {
+      await fixture.close();
+    }
+  });
+
   it('updates operational observations with zero standing config_revisions and enforces message rules', () => {
     const tx = makeDb();
     const pair = { subscriptionProviderId: 'openai-codex' as const, accountSlotId: 'team' };

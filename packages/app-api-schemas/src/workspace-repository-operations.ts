@@ -1,3 +1,7 @@
+import {
+  ExistingConfigReadSetSchema,
+  ResourceDigestSchema,
+} from '@openkit/config-schema/config-identity';
 import { WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import type { OperationDefinition } from './operation-contract.js';
@@ -7,7 +11,8 @@ export const workspaceRepositoryConfiguredSchema = z
   .object({
     state: z.literal('configured'),
     url: z.string(),
-    revision: z.string().min(1),
+    revision: ResourceDigestSchema,
+    readSet: ExistingConfigReadSetSchema,
     active: z.boolean(),
   })
   .strict();
@@ -15,7 +20,13 @@ export const workspaceRepositoryConfiguredSchema = z
 /** Read projection for callers with current Workspace configuration authority. */
 export const workspaceRepositorySupplySchema = z.discriminatedUnion('state', [
   workspaceRepositoryConfiguredSchema,
-  z.object({ state: z.literal('empty'), revision: z.string().min(1).nullable() }).strict(),
+  z
+    .object({
+      state: z.literal('empty'),
+      revision: ResourceDigestSchema,
+      readSet: ExistingConfigReadSetSchema,
+    })
+    .strict(),
   z.object({ state: z.literal('unavailable') }).strict(),
 ]);
 
@@ -27,9 +38,9 @@ export const WORKSPACE_REPOSITORY_OPERATION_DEFINITIONS = {
     inputSchema: z
       .object({
         workspaceId: WorkspaceIdSchema,
+        expectedReadSet: ExistingConfigReadSetSchema,
         url: z.string().trim().min(1).max(280),
         branch: z.string().trim().min(1).max(255).optional(),
-        expectedRevision: z.string().min(1).max(128).nullable(),
       })
       .strict(),
     outputSchema: workspaceRepositoryConfiguredSchema,

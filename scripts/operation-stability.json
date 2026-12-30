@@ -70,7 +70,7 @@
     "administration.mcp-discovery-preview": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:ec4355a71e2421c322ad8ae01ea2d6045ce0807b75670113ae2ae6ceac57e547"
+      "digest": "sha256:f7ee34428e0d839e5a596f9a6dc728d0950586cb77e4e664d185acae89d88797"
     },
     "administration.report-prepare": {
       "stability": "release-coupled",
@@ -83,17 +83,17 @@
     "administration.server-mcp-create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:40ebbdec0d43a5e7f99f350c44a8eb62416b79813257509ef5fdc4be9b3c4fa9"
+      "digest": "sha256:9f1a8d723285922c9af470e8a30d4c2a02e86ee095afb1006b59505d99935f66"
     },
     "administration.server-mcp-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:9e3dbcb8d751e58ae91a3109a13c12baf2005086f7b58fb4f272a3c6900c9758"
+      "digest": "sha256:aea73afc79d1bf462cfe430180ece89c5a430fd11c5a69bbbddf9a077ee663c3"
     },
     "administration.server-mcp-read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:ad427a2d3b262f7ca48f4e85dd2a0fae4d2c6c9b424b2fc9ac1aa7b4ae6cd238"
+      "digest": "sha256:a25e3730a7cf78ff5740ca0c5bc19b79e2cd4c8a23df8737890872a898bb34b1"
     },
     "administration.server-mcp-remove": {
       "stability": "release-coupled",
@@ -110,7 +110,7 @@
     "administration.server-mcp-update-binding": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:53d9d7ba6529f0fc7048607534fbc77c465c372f86044388e9acf58f89bc5fb4"
+      "digest": "sha256:d475b51c852a1cb0f74f9f998e43c5ebbfef26ef422591ae9d0f009060e50cb1"
     },
     "agent.health-refresh": {
       "stability": "release-coupled",
@@ -303,7 +303,7 @@
     "catalog.light-app-import": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:d7be5f8c6f77a5f98f869609a093200eb158f55a0c96771525215da609dee317"
+      "digest": "sha256:790b1d35124f1768c064f3ebd421757d5974dadb1c88a9408f6dbb98d890a2dd"
     },
     "catalog.light-app-list": {
       "stability": "release-coupled",
@@ -312,7 +312,7 @@
     "catalog.light-app-pin": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:e15d8c95352ae80e66269c9f73edda577c7e7694b2c6c852055e24aee180dca7"
+      "digest": "sha256:a05cc19d342c5c7cddb6a48e784ea2954f08746f888ba5339fe6da427dde80bc"
     },
     "catalog.light-app-read": {
       "stability": "release-coupled",
@@ -321,17 +321,17 @@
     "catalog.light-app-select": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:c57f6f7ec951fcab9e3d55fa737c092b7b187e244248c6eda14523fd493f7659"
+      "digest": "sha256:14bdfbc0dda00e8db6f6a8e4828208bed46e70115595df852e5cd25aad882194"
     },
     "catalog.mcp-binding": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:1bece92f15487092bfa549cbdb68e1a781d87a056251277eba0fd6589a81f3d6"
+      "digest": "sha256:3300ebed0017246296a56a73df1d5ab3a51fe2ee45fd5fdc483e973e5bd1e84f"
     },
     "catalog.mcp-create": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:9e4c31262cdfe3d088c10ac47e34ad36bf4e5de86353b4b2c13ab50b45fe0380"
+      "digest": "sha256:ca3ff7c34b9f74508807f7d7b78497464a2321e7396b964b7c330a351b61b78e"
     },
     "catalog.mcp-list": {
       "stability": "release-coupled",
@@ -344,7 +344,7 @@
     "catalog.mcp-select": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:ca4f5480bc729bce8938df84142b9624a07fb195d5c5bc8b0db65b091bb05806"
+      "digest": "sha256:12c1852bb219baac858eb82e638aa2c3e7a0e9be794009fca1620f1a0a3187e9"
     },
     "catalog.mcp-stage-version": {
       "stability": "release-coupled",
@@ -361,27 +361,27 @@
     "catalog.read": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:7b14a7ce2dba4cbb373db8a5cd5a4484af9aa4ae275efdb93480ba91eb77e940"
+      "digest": "sha256:b0499c7a556d85d6dc1dfdfef58f94e3129b94b0e23240a1f445f10eef7e7b53"
     },
     "catalog.shared-mcp-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:539ce8be0bc63380fb9071242b85466a7aacd229b221bc9f5dc41c1428a27d6e"
+      "digest": "sha256:77bad2d6d04436d6f7c3fb8e4b21a1fb5ac96789bca614b0b5ab048db1f7a5e9"
     },
     "catalog.shared-mcp-set-disabled": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:9d12ab453499585c811b6f48011221ab03bd545f0903f7f4ae6c58d5be72562c"
+      "digest": "sha256:19a50bae2909eabfb1e04de0262614c73e10ceb9c3f07e0dbc770d622f97dc91"
     },
     "catalog.skill-candidate-decide": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:7ec41eaf961f82aab3f7b56295077cef31b0894097895aa698429f94a9e4bc48"
+      "digest": "sha256:d166f486d5e32095ff86fcc0da6499b36de09c7ed8b0338392a71799b7170461"
     },
     "catalog.skill-candidate-submit": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:ff7704ea0f855c77c40fa8afcc8d40428fd19cab0b6713d9c566ad91ddb7c003"
+      "digest": "sha256:240db1103e5023e200f275c1cf2c6914adbe080a326f5e8f64e1d28489feca4e"
     },
     "catalog.skill-candidate-withdraw": {
       "stability": "release-coupled",
@@ -400,7 +400,7 @@
     "catalog.skill-import": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:7e26670bd0c35416d554276dfe32bc8e4fc16435f638ab5e34d2ae5493a7e65b"
+      "digest": "sha256:4d1074e24f9d87d03b1a71f0f81c2bf5012cdb0c30e67a71ab899ba1dcde5dc3"
     },
     "catalog.skill-list": {
       "stability": "release-coupled",
@@ -409,7 +409,7 @@
     "catalog.skill-pin": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:d360de56f62837cc30ce33682d7b2503ce7442a83db24bf3851335008c9ff7c6"
+      "digest": "sha256:c5520a751845bf8674de99c9bda9509745037dcedac7941b5de934e5aa0fa136"
     },
     "catalog.skill-purge": {
       "stability": "release-coupled",
@@ -1765,7 +1765,7 @@
     "worker-environment.activate": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:c006630600f1db3242accfb5d8e9013e282f69fb9b9cedfdfebedbf63528ed90"
+      "digest": "sha256:2b57e475ec331d7f9990acf897dd21648801a9e731e2469f342a02fef2d55339"
     },
     "worker-environment.idle-stop": {
       "stability": "release-coupled",
@@ -1779,7 +1779,7 @@
     "worker-environment.prepare": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:032e5d20d030f812328baa1ec4a2ce823d035a13c8b91e6477f31f533790df49"
+      "digest": "sha256:d8b685929dc7ce5bb1d0154dbad261dc9e2205aaed988b5d407f3774dcda7d65"
     },
     "worker-environment.purge": {
       "stability": "release-coupled",
@@ -1788,7 +1788,7 @@
     "worker-environment.recover": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:2ffe8ce3bbab35e70b1e6085b8c57ce365a585028c5cd054ff4b153ae4e2ca5a"
+      "digest": "sha256:a974768691532c5a3475780a7c4fc6da20d3ff2cbb433e44531412d6b4c8b54f"
     },
     "worker-environment.select": {
       "stability": "settled",
