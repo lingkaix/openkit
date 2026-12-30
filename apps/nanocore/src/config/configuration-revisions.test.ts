@@ -10,7 +10,7 @@ import {
   createConfigurationRevisionService,
   createKindRevisionStorageOperations,
   defineConfigurationRevisionKind,
-  parseStrictRevisionJsonc,
+  parseStrictConfigJsonc,
   type StoredRevisionRecord,
 } from './index.js';
 
@@ -50,7 +50,7 @@ function createMockKind<TKind extends string>(kindName: TKind) {
     codec: {
       parseDocument: (_scope, raw) => MockDocSchema.parse(raw),
       parseText: (_scope, text) =>
-        MockDocSchema.parse(parseStrictRevisionJsonc(text, 16 * 1024, 'mock JSONC')),
+        MockDocSchema.parse(parseStrictConfigJsonc(text, 16 * 1024, 'mock JSONC')),
       formatExportText: (_scope, doc) => `${JSON.stringify(doc, null, 2)}\n`,
       contentDigest: (doc) => policyDigest(['mock-doc.v1', doc]),
       validateExtensions: (raw) => {
@@ -219,29 +219,26 @@ describe('Configuration scoped revision owner (A-POL-33, A-POL-34)', () => {
         ],
       },
     }`;
-    expect(parseStrictRevisionJsonc(valid, 4096)).toEqual({
+    expect(parseStrictConfigJsonc(valid, 4096)).toEqual({
       schemaVersion: 1,
       nested: { items: [{ id: 'a', value: 1 }] },
     });
 
     // Duplicate key at root.
-    expect(() =>
-      parseStrictRevisionJsonc('{"schemaVersion": 1, "schemaVersion": 2}', 4096)
-    ).toThrow(/Duplicate JSONC key "schemaVersion"/u);
+    expect(() => parseStrictConfigJsonc('{"schemaVersion": 1, "schemaVersion": 2}', 4096)).toThrow(
+      /Duplicate JSONC key "schemaVersion"/u
+    );
 
     // Duplicate key nested inside array element object.
     expect(() =>
-      parseStrictRevisionJsonc(
-        '{"schemaVersion": 1, "statements": [{"id": "s1", "id": "s2"}]}',
-        4096
-      )
+      parseStrictConfigJsonc('{"schemaVersion": 1, "statements": [{"id": "s1", "id": "s2"}]}', 4096)
     ).toThrow(/Duplicate JSONC key "id"/u);
 
     // Non-object root refused.
-    expect(() => parseStrictRevisionJsonc('[1, 2, 3]', 4096)).toThrow(/Invalid JSONC/u);
+    expect(() => parseStrictConfigJsonc('[1, 2, 3]', 4096)).toThrow(/Invalid JSONC/u);
 
     // Over-limit text refused before parse.
-    expect(() => parseStrictRevisionJsonc(`{"a":"${'x'.repeat(200)}"}`, 64)).toThrow(
+    expect(() => parseStrictConfigJsonc(`{"a":"${'x'.repeat(200)}"}`, 64)).toThrow(
       /exceeds the maximum allowed size/u
     );
   });

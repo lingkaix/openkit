@@ -4,6 +4,7 @@
  * Exposes the typed kind registration contract, internal registry, revision service, and Storage
  * Worker bundle builder without importing Policy or any other registered kind.
  */
+export { parseStrictConfigJsonc } from './config-spine-contract.js';
 export {
   type ConfigurationRevisionKind,
   type ConfigurationRevisionRegistry,

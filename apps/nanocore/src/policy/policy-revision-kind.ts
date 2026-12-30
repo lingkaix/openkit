@@ -38,7 +38,7 @@ import {
   type ConfigurationRevisionKind,
   defineConfigurationRevisionKind,
   type OfflineApplyConfirmation,
-  parseStrictRevisionJsonc,
+  parseStrictConfigJsonc,
   type RevisionScope,
   type StoredRevisionRecord,
 } from '../config/index.js';
@@ -284,7 +284,7 @@ function parsePolicyTextForScope(scope: RevisionScope, text: string): PolicyDocu
   // Only submitted text crosses this validation boundary. A failed retained read is not bad input.
   let cause: unknown;
   try {
-    const raw = parseStrictRevisionJsonc(text, MAX_POLICY_TEXT_BYTES, 'Policy JSONC');
+    const raw = parseStrictConfigJsonc(text, MAX_POLICY_TEXT_BYTES, 'Policy JSONC');
     if (scope.kind === 'server') return parsePolicyDocumentForScope(scope, raw);
     const checked = checkWorkspacePolicyDocument(scope.workspaceId, raw);
     if (!(checked instanceof Error)) return checked;
