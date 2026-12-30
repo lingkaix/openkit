@@ -71,7 +71,6 @@ export const PI_RUNTIME_HOST_EXECUTABLE = '/usr/local/bin/openkit-pi-runtime-hos
 const LOOPBACK_CREDENTIAL = /^[A-Za-z0-9_-]{43}$/;
 const MCP_SERVER_ID = /^(?:_discovery|[A-Za-z0-9][A-Za-z0-9._-]{0,127})$/;
 const HANDLE_DIGEST = /^[0-9a-f]{64}$/;
-const HEADER_MAX_BYTES = 64 * 1024;
 const FAILED_REASONS = new Set<string>(PI_FAILED_REASONS);
 /** Gives observational capture the same allowance as the independent loopback drain. */
 const CAPTURE_DRAIN_MS = 10_000;
@@ -112,9 +111,6 @@ interface PiModel {
 
 /** Canonical handle proved before a resume is allowed to spawn or prompt. */
 interface ProvedResume {
-  readonly cwd: string;
-  readonly path: string;
-  readonly sessionId: string;
   readonly text: string;
 }
 
@@ -1667,48 +1663,8 @@ async function proveResumeReference(
   ) {
     throw new PiAdapterError('Pi resume handle is malformed.');
   }
-  let value: unknown;
-  try {
-    value = JSON.parse(text) as unknown;
-  } catch {
-    throw new PiAdapterError('Pi resume handle is malformed.');
-  }
-  if (
-    !isRecord(value) ||
-    Object.keys(value).sort().join(',') !== 'cwd,path,sessionId' ||
-    typeof value.cwd !== 'string' ||
-    typeof value.path !== 'string' ||
-    typeof value.sessionId !== 'string' ||
-    value.sessionId.trim().length === 0
-  ) {
-    throw new PiAdapterError('Pi resume handle is malformed.');
-  }
-  const handle = { cwd: value.cwd, path: value.path, sessionId: value.sessionId };
-  const canonical = JSON.stringify({
-    cwd: handle.cwd,
-    path: handle.path,
-    sessionId: handle.sessionId,
-  });
-  if (canonical !== text) throw new PiAdapterError('Pi resume handle is not canonical.');
-  requireHandlePath(stateRoot, handle.path);
   await proveHeader(stateRoot, handle);
   return { ...handle, text: canonical };
-}
-
-/** Requires the session path to be a normalized strict child of the state root. */
-function requireHandlePath(stateRoot: string, path: string): void {
-  const root = resolve(stateRoot);
-  const selected = resolve(path);
-  const child = relative(root, selected);
-  if (
-    !isAbsolute(path) ||
-    selected !== path ||
-    !child ||
-    child.startsWith('..') ||
-    isAbsolute(child)
-  ) {
-    throw new PiAdapterError('Pi resume handle is outside its retained state root.');
-  }
 }
 
 /** Proves the session header id and cwd without reading the retained history. */
@@ -1724,15 +1680,6 @@ async function proveHeader(
     if (!stats.isFile() || stats.size <= 0) {
       throw new PiAdapterError('Pi session header proof failed.');
     }
-    const bytes = Buffer.alloc(Math.min(stats.size, HEADER_MAX_BYTES + 1));
-    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
-    const newline = bytes.subarray(0, bytesRead).indexOf(10);
-    if (newline < 0 || newline > HEADER_MAX_BYTES) {
-      throw new PiAdapterError('Pi session header proof failed.');
-    }
-    const header = JSON.parse(
-      new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, newline))
-    ) as unknown;
     if (!isRecord(header) || header.type !== 'session' || typeof header.id !== 'string') {
       throw new PiAdapterError('Pi session header proof failed.');
     }
@@ -1960,7 +1907,6 @@ function readReadyText(
   if (!HANDLE_DIGEST.test(value.digest)) {
     return { identity: true, pending: false, text: null, trusted: false };
   }
-  const digest = createHash('sha256').update(value.handle, 'utf8').digest('hex');
   if (digest !== value.digest || (expected !== null && value.handle !== expected)) {
     return { identity: true, pending: false, text: null, trusted: false };
   }
