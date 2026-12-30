@@ -108,7 +108,7 @@ describe('security posture backup environment classification and token inventory
         graceSeconds: 60,
         successor,
       });
-      if (rotated.kind !== 'rotate') throw new Error('Expected a rotation.');
+      if (rotated.kind !== 'rotate' || !rotated.value) throw new Error('Expected a rotation.');
       const started = Date.parse(rotated.value.record.issuedAt);
       expect(await usable(new Date(started + 59_000))).toBe(2);
       expect(await usable(new Date(started + 61_000))).toBe(1);
