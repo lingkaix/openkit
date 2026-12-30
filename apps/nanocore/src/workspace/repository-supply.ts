@@ -366,28 +366,23 @@ export function createWorkspaceRepositoryOperations(dependencies: {
           leaveWorkspace();
         }
       } catch (error) {
+        if (
+          (error instanceof OperationError &&
+            error.code === 'conflict' &&
+            (error.storageCheck === 'config-expected-revision-stale' ||
+              error.storageCheck === 'config-read-set-stale' ||
+              error.storageCheck === 'workspace-mutation-generation-mismatch')) ||
+          (error instanceof StorageOperationRefusalError && error.code === 'revision_conflict')
+        ) {
+          throw new OperationError(
+            'config_revision_conflict',
+            'The repository configuration changed. Reload it before saving.',
+            409,
+            { cause: error }
+          );
+        }
         if (error instanceof StorageOperationRefusalError) {
-          if (error.code === 'revision_conflict') {
-            throw new OperationError(
-              'config_revision_conflict',
-              'The repository configuration changed. Reload it before saving.',
-              409,
-              { cause: error }
-            );
-          }
           if (error.code === 'conflict') {
-            if (
-              error.diagnostic?.check === 'config-expected-revision-stale' ||
-              error.diagnostic?.check === 'config-read-set-stale' ||
-              error.diagnostic?.check === 'workspace-mutation-generation-mismatch'
-            ) {
-              throw new OperationError(
-                'config_revision_conflict',
-                'The repository configuration changed. Reload it before saving.',
-                409,
-                { cause: error }
-              );
-            }
             throw new OperationError(
               'workspace_repository_unavailable',
               'This Workspace already has different source configuration.',

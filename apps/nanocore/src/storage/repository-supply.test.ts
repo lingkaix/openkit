@@ -421,11 +421,7 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
     expect(auditsAfterUpdate).toHaveLength(2);
     expect(auditsAfterUpdate[1]?.summary).toContain(COMMIT_2);
 
-    // 5. Real Audit INSERT failure inside publishRepositorySupply before publishConfigRevisionInTx (A-SUP-19) ->
-    // refuses without activation or retry, leaving durable head, active COMMIT_2, and Audit count unchanged.
-    resolveSpy.mockClear();
-    resolveSpy.mockResolvedValueOnce(COMMIT_3);
-    storageWriteSpy.mockClear();
+    // 5. A stale pin must conflict before the success Audit. A current pin must still surface the Audit fault (A-SUP-19).
     // write-time-exception: deliberate SQLite Audit INSERT fault before config publication (A-SUP-19).
     fixture.workspace.exec(
       `CREATE TRIGGER fail_repo_supply_audit BEFORE INSERT ON audit_events
@@ -433,6 +429,18 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
        BEGIN SELECT RAISE(ABORT, 'repo_supply_audit_blocked'); END;`
     );
     try {
+      resolveSpy.mockResolvedValueOnce(COMMIT_3);
+      await expect(
+        runWithMembership(() =>
+          supply.operations['workspace.repository-supply'](
+            { expectedReadSet: attached.readSet, workspaceId: fixture.workspaceId, url: REPO_URL },
+            ctx
+          )
+        )
+      ).rejects.toMatchObject({ code: 'config_revision_conflict', status: 409 });
+      resolveSpy.mockClear();
+      resolveSpy.mockResolvedValueOnce(COMMIT_3);
+      storageWriteSpy.mockClear();
       await expect(
         runWithMembership(() =>
           supply.operations['workspace.repository-supply'](
