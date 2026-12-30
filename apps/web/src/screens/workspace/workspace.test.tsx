@@ -5190,6 +5190,25 @@ describe('Knowledge (board 14)', () => {
     );
   });
 
+  it('keeps a new edit available when a discarded edit fails late', async () => {
+    const user = userEvent.setup();
+    const pending = createDeferred<never>();
+    renderApp(
+      '/knowledge',
+      makeClient({ core: { 'knowledge.notebook.update': () => pending.promise } })
+    );
+    const open = await screen.findByRole('button', { name: `Edit ${KNOWLEDGE_ENTRY.title}` });
+    await user.click(open);
+    await user.type(screen.getByRole('textbox', { name: 'Title' }), ' revised');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    await act(async () => pending.reject(new TypeError('Reply lost')));
+    await waitFor(() => expect(open).toBeEnabled());
+    await user.click(open);
+    expect(screen.getByRole('textbox', { name: 'Title' })).toHaveValue(KNOWLEDGE_ENTRY.title);
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+  });
+
   it('keeps the editor base revision when the notebook refreshes before submission', async () => {
     const user = userEvent.setup();
     const listKnowledge = vi.fn().mockResolvedValue({

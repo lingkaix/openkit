@@ -142,9 +142,15 @@ describe('OpenKit knowledge cursor', () => {
       .mockRejectedValueOnce(
         new ApiCallError(401, 'Sign in.', { code: 'core.auth.unauthenticated' })
       )
+      .mockRejectedValueOnce(new ApiCallError(409, 'Changed.', { code: 'conflict' }))
       .mockResolvedValue({ notebookRevision: 'v2' });
     const adapter = createOpenKitKnowledgeClient({
-      core: client({ 'knowledge.notebook.update': update }),
+      core: client({
+        'knowledge.notebook.update': update,
+        'knowledge.notebook.list': vi
+          .fn()
+          .mockResolvedValue({ notebookRevision: 'other-revision' }),
+      }),
       workspaceId: WORKSPACE_ID,
       pages: [{ ...page('one'), content: '---\ntitle: First\n---\nNotes' }],
       revision: 'v1',
@@ -161,12 +167,15 @@ describe('OpenKit knowledge cursor', () => {
     await click('Retry saved page edit');
     expect(await screen.findByRole('alert')).toHaveTextContent(/unconfirmed/i);
     await click('Retry saved page edit');
+    expect(await screen.findByRole('alert')).toHaveTextContent(/other-revision.*unconfirmed/i);
+    await click('Retry saved page edit');
     await screen.findByRole('button', { name: 'Save' });
     expect(body).toHaveValue('Notes to share later');
     const original = update.mock.calls[0]?.[0];
     expect(original.requestId).toBeTruthy();
     expect(update.mock.calls[1]?.[0]).toEqual(original);
     expect(update.mock.calls[2]?.[0]).toEqual(original);
+    expect(update.mock.calls[3]?.[0]).toEqual(original);
   });
 
   it('reopens the saved text and revision while keeping a later page available', async () => {

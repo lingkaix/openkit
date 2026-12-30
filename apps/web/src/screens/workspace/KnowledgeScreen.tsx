@@ -383,6 +383,8 @@ export function KnowledgeScreen() {
   /** Close the current Workspace edit form and discard its local intent. */
   function stopEditing() {
     if (!workspaceId) return;
+    // Detach the discarded form's callbacks. The server may still complete the edit.
+    if (update.variables?.workspaceId === workspaceId) update.reset();
     settleEdit(workspaceId);
   }
 
@@ -606,7 +608,9 @@ export function KnowledgeScreen() {
                 size="sm"
                 variant="secondary"
                 onPress={() => {
-                  if (workspaceId) resetForm(workspaceId);
+                  if (!workspaceId) return;
+                  if (create.variables?.workspaceId === workspaceId) create.reset();
+                  resetForm(workspaceId);
                 }}
               >
                 Cancel

@@ -231,10 +231,10 @@ export function KnowledgeBrowser({ client, parentId, extensions }: KnowledgeBrow
         setStatus(
           error instanceof UnknownKnowledgeSave
             ? error.message
-            : unconfirmed
-              ? 'The original save is still unconfirmed. Check your access before retrying.'
-              : isKnowledgeVersionConflict(error)
-                ? `This page changed. Current version ${error.currentVersion}.`
+            : isKnowledgeVersionConflict(error)
+              ? `This page changed. Current version ${error.currentVersion}.${unconfirmed ? ' The original save is still unconfirmed.' : ''}`
+              : unconfirmed
+                ? 'The original save is still unconfirmed. Check your access before retrying.'
                 : 'Could not save this page.'
         );
       }
