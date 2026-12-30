@@ -157,7 +157,42 @@ beforeAll(async () => {
         | { readonly threadId: string; readonly turns: readonly { readonly turnId: string }[] }
         | undefined;
       const firstCard = view.cards[0] as { readonly cardId: string } | undefined;
-      return task && firstCard ? { task, cardId: firstCard.cardId } : undefined;
+      const taskTurnId = task?.turns[0]?.turnId;
+      if (!task || !firstCard || !taskTurnId) return undefined;
+      const { items } = ok(
+        await heldCore.call(
+          'thread.items',
+          { workspaceId, threadId: heldGoal.threadId },
+          administrator.session
+        )
+      ) as {
+        readonly items: readonly {
+          readonly type?: string;
+          readonly turnId?: string;
+          readonly goalHandoff?: { readonly turnId?: string };
+        }[];
+      };
+      const handoff = items.find(
+        (item) => item.type === 'agent-handoff' && item.goalHandoff?.turnId === taskTurnId
+      );
+      if (!handoff?.turnId) return undefined;
+      const coordinatorTurn = ok(
+        await heldCore.call(
+          'turn.read',
+          { workspaceId, threadId: heldGoal.threadId, turnId: handoff.turnId },
+          administrator.session
+        )
+      ) as { readonly status?: string; readonly completedAt?: string | null };
+      if (coordinatorTurn.status !== 'completed' || !coordinatorTurn.completedAt) return undefined;
+      const queuedTurn = ok(
+        await heldCore.call(
+          'turn.read',
+          { workspaceId, threadId: task.threadId, turnId: taskTurnId },
+          administrator.session
+        )
+      ) as { readonly startWait?: { readonly reason?: string } };
+      if (queuedTurn.startWait?.reason !== 'no_host_connected') return undefined;
+      return { task, cardId: firstCard.cardId };
     });
     queuedCardId = queuedView.cardId;
     queuedTaskThreadId = queuedView.task.threadId;

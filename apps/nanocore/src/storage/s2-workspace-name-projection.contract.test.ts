@@ -1,10 +1,18 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  computeBootReadinessSnapshot,
+  computeCurrentReadiness,
+  isScopeAdmitted,
+  scopeAuthorityFailure,
+} from '../bootstrap/readiness.js';
 import {
   workspaceDataSourcesKindDescriptor,
   workspaceSettingsKindDescriptor,
@@ -17,7 +25,11 @@ import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { createRuntimeConfigManager } from '../config/runtime-config.js';
 import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
+import { prepareOperation } from '../operation-admission.js';
+import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
+import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
@@ -202,9 +214,23 @@ describe('One Workspace name S2 runtime projection and fail-closed controls (S2 
         ?.config.workspace.defaultAgentId
     ).toBe('agent-live');
 
-    // 5. Missing control_workspaces.record_json.name fails closed on startup hydration (never falls
-    // back to workspaceId).
+    // 5. Missing control_workspaces.record_json.name holds only that Workspace through readiness
+    // with a typed cause, answers 409 recovery_required on affected operations without falling back
+    // to workspaceId, and still hydrates a healthy sibling Workspace.
+    const sibling = await createWorkspaceOffMain(dataRoot, {
+      caller: { kind: 'user', userId, isDeploymentAdministrator: true },
+      name: 'Healthy Sibling WS',
+      requestId: randomUUID(),
+    });
     await shutdownAllCoreStorageClients();
+    const corePolicyDb = new Database(cPath);
+    try {
+      controlStoreFor(corePolicyDb).write((tx) =>
+        ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
+      );
+    } finally {
+      corePolicyDb.close();
+    }
     const wsNoName = new Database(wsPath);
     const { schemaVersion: _sv2, name: _dropped, ...nameless } = renamedRow;
     wsNoName
@@ -217,8 +243,80 @@ describe('One Workspace name S2 runtime projection and fail-closed controls (S2 
       mode: 'local',
       hydrate: false,
     });
+    const hydrated = await hydrateRuntimeConfigFromS2Storage(dataRoot, failClosedManager);
+    expect(hydrated.hydratedCount).toBeGreaterThanOrEqual(1);
+    expect(isScopeAdmitted(dataRoot, 'workspace', workspaceId)).toBe(false);
+    expect(isScopeAdmitted(dataRoot, 'workspace', sibling.id)).toBe(true);
+    expect(scopeAuthorityFailure(dataRoot, 'workspace', workspaceId)).toMatchObject({
+      scope: 'workspace',
+      id: workspaceId,
+      check: 'database',
+      reasonCategory: 'corrupt',
+      cause: expect.objectContaining({
+        code: 'recovery_required',
+        status: 409,
+        storageCheck: 'workspace-identity-read',
+      }),
+    });
+    const readiness = computeCurrentReadiness({
+      snapshot: computeBootReadinessSnapshot({ bootId: 'boot_missing_ws_name' }),
+      dataRoot,
+      vaultHealth: 'available',
+      llmGatewayAvailable: true,
+    });
+    expect(readiness.subsystems.storage).toMatchObject({
+      state: 'degraded',
+      reasons: [
+        expect.objectContaining({
+          code: 'storage.scope-quarantined',
+          message: expect.stringContaining('reason=corrupt.'),
+          blocks: [`workspace:${workspaceId}`],
+        }),
+      ],
+    });
+    expect(
+      failClosedManager
+        .current()
+        .workspaceConfigs.find((entry) => entry.workspaceId === workspaceId)
+    ).toBeUndefined();
+    expect(
+      failClosedManager
+        .current()
+        .workspaceConfigs.some((entry) => entry.config.workspace.name === workspaceId)
+    ).toBe(false);
+    expect(
+      failClosedManager.current().workspaceConfigs.find((entry) => entry.workspaceId === sibling.id)
+        ?.config.workspace.name
+    ).toBe('Healthy Sibling WS');
+
+    const admissionOwner = { dataRoot, runtimeConfig: failClosedManager, readers: {} };
+    const heldRead = await prepareOperation(
+      admissionOwner,
+      OPERATION_DEFINITIONS['config.read'],
+      { key: wsSettingsKey },
+      { kind: 'public', actor: { kind: 'local', userId } }
+    );
+    await expect(heldRead.run(async () => 'unexpected')).rejects.toMatchObject({
+      code: 'recovery_required',
+      status: 409,
+    });
     await expect(
-      hydrateRuntimeConfigFromS2Storage(dataRoot, failClosedManager)
+      publishActiveWorkspaceConfigFromS2Storage(dataRoot, failClosedManager, workspaceId)
     ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    const siblingRead = await prepareOperation(
+      admissionOwner,
+      OPERATION_DEFINITIONS['config.read'],
+      {
+        key: {
+          scopeKind: 'workspace',
+          ownerId: sibling.id,
+          kind: 'workspace.settings',
+          instanceId: 'default',
+        },
+      },
+      { kind: 'public', actor: { kind: 'local', userId } }
+    );
+    await expect(siblingRead.run(async () => 'admitted')).resolves.toBe('admitted');
   });
 });
