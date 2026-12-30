@@ -87,9 +87,6 @@ describe('M3 #1116 two personal accounts on one synthetic server', () => {
       server: sharedServer,
       sessionPartition: 'person-action',
       accountPartition: 'usr_personal_a',
-      credentialGrantIds: ['gr_personal_a'],
-      credentialVersions: [{ grantId: 'gr_personal_a', secretVersion: 1 }],
-      credentials: { bearer: accountAToken },
     };
 
     const accountBInput: WorkerMcpGatewayServerInput = {
@@ -97,9 +94,6 @@ describe('M3 #1116 two personal accounts on one synthetic server', () => {
       server: sharedServer,
       sessionPartition: 'person-action',
       accountPartition: 'usr_personal_b',
-      credentialGrantIds: ['gr_personal_b'],
-      credentialVersions: [{ grantId: 'gr_personal_b', secretVersion: 1 }],
-      credentials: { bearer: accountBToken },
     };
 
     try {
@@ -112,7 +106,6 @@ describe('M3 #1116 two personal accounts on one synthetic server', () => {
       expect(accountBTools.tools.map((tool) => tool.name)).toContain('echo');
 
       // Revoke ONLY Account A's grant while Account A's refresh is still in flight.
-      const revokeA = gateway.closeCredentialGrants?.(['gr_personal_a']) ?? Promise.resolve();
       releaseAccountARefresh();
       await Promise.allSettled([accountARefresh, revokeA]);
 

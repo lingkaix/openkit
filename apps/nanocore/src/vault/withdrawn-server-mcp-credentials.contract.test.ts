@@ -141,7 +141,6 @@ it.each<Change>(['secret-rotate', 'secret-revoke', 'grant-revoke', 'grant-narrow
             packageRootDigest: 'package',
             catalogDigest: 'catalog',
           },
-          credentials: { bearer: 'FAKE-token' },
           credentialGrantIds: [grantId],
           toolName: 'echo',
           arguments: { message },
