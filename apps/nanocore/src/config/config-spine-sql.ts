@@ -756,13 +756,19 @@ export function publishConfigRevisionInTx<TDoc>(
     return { revision: prior, replayed: true };
   }
 
-  const currentHeadId = readConfigHeadIdInTx(tx, key);
-  if (remove && currentHeadId === null) {
-    throw new OperationError(
-      'config_revision_conflict',
-      'Cannot remove an absent configuration.',
-      409
-    );
+  let currentHeadId: string | null;
+  if (remove) {
+    const head = readConfigHeadInTx(tx, descriptor, key);
+    if (!head || head.removed) {
+      throw new OperationError(
+        'config_revision_conflict',
+        'Cannot remove an absent configuration.',
+        409
+      );
+    }
+    currentHeadId = head.revisionId;
+  } else {
+    currentHeadId = readConfigHeadIdInTx(tx, key);
   }
   checkConfigReadSet(args.expectedReadSet, {
     expectedRevision: currentHeadId,

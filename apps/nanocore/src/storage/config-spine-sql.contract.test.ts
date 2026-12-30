@@ -1,5 +1,5 @@
 import type { ConfigEntityKey, ProviderConfigV2 } from '@openkit/config-schema';
-import type { ActorRef } from '@openkit/protocol';
+import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -268,6 +268,66 @@ describe('S2 unified config_revisions / config_heads SQL spine', () => {
     expect(
       findConfigRevisionByRequestKeyInTx(tx, providerKindDescriptor, keyA, 'req_a4')?.removed
     ).toBe(true);
+  });
+
+  it('replays a removal but refuses to remove its tombstone as a new edit', () => {
+    const tx = makeDb('server');
+    const key = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: PROVIDER_A.id,
+    } as const;
+    const initial = initializeConfigRevisionInTx(tx, providerKindDescriptor, {
+      key,
+      origin: 'shipped-defaults',
+      document: PROVIDER_A,
+      auditEventId: 'aud_init',
+      publishedAt: '2026-12-28T00:00:00.000Z',
+      targetGeneration: 'dep_1',
+    });
+    const recordDecision = vi.fn(() => ({
+      decisionId: allocateEntityId('pd'),
+      auditEventId: allocateEntityId('aud'),
+    }));
+    const removal = {
+      key,
+      expectedReadSet: {
+        expectedRevision: initial.revisionId,
+        targetGeneration: 'dep_1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
+      document: null,
+      remove: true,
+      proposer: ADMIN,
+      reason: 'Remove provider',
+      recordDecision,
+      publishedAt: '2026-12-28T01:00:00.000Z',
+      targetGeneration: 'dep_1',
+      requestKey: 'remove',
+      inputHash: 'hash_remove',
+    };
+    const removed = publishConfigRevisionInTx(tx, providerKindDescriptor, removal);
+    expect(publishConfigRevisionInTx(tx, providerKindDescriptor, removal)).toEqual({
+      ...removed,
+      replayed: true,
+    });
+    expect(() =>
+      publishConfigRevisionInTx(tx, providerKindDescriptor, {
+        ...removal,
+        expectedReadSet: {
+          ...removal.expectedReadSet,
+          expectedRevision: removed.revision.revisionId,
+        },
+        requestKey: 'remove_again',
+        inputHash: 'hash_remove_again',
+      })
+    ).toThrow(expect.objectContaining({ code: 'config_revision_conflict' }));
+    expect(recordDecision).toHaveBeenCalledTimes(1);
+    expect(readConfigHeadInTx(tx, providerKindDescriptor, key)?.revisionId).toBe(
+      removed.revision.revisionId
+    );
   });
 
   it('refuses removal of mandatory singletons and enforces immutability triggers + Turn refs', () => {
