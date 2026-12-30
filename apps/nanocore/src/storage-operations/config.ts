@@ -807,37 +807,31 @@ export function currentConfigReadSet(
 /**
  * Authoritatively checks inside the Core SQLite transaction whether any current non-removed
  * Server provider profile already assigns `secretRef` as its `vault-key` reference (even if
- * Vault material has not been stored yet).
+ * Vault material has not been stored yet), reading through the Config SQL and descriptor owners.
  */
 function isServerProviderSecretRefAssignedToLiveProviderInTx(
   sql: ConfigSqlHandle,
   secretRef: string
 ): boolean {
-  const row = sql.get<{ readonly ok: number }>(
-    `SELECT 1 AS ok
-     FROM config_heads h
-     JOIN config_revisions r
-       ON r.scope_kind = h.scope_kind
-      AND r.owner_id = h.owner_id
-      AND r.kind = h.kind
-      AND r.instance_id = h.instance_id
-      AND r.revision_id = h.revision_id
-     JOIN config_provider_bodies b
-       ON b.scope_kind = h.scope_kind
-      AND b.owner_id = h.owner_id
-      AND b.kind = h.kind
-      AND b.instance_id = h.instance_id
-      AND b.revision_id = h.revision_id
-     WHERE h.scope_kind = 'server'
-       AND h.owner_id = 'server'
-       AND h.kind = 'provider'
-       AND r.removed = 0
-       AND b.credential_source_kind = 'vault-key'
-       AND b.secret_ref = ?
-     LIMIT 1`,
-    secretRef
-  );
-  return row?.ok === 1;
+  const liveProviderHeads = listConfigHeadsInTx(sql, {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'provider',
+    includeRemoved: false,
+  });
+  for (const row of liveProviderHeads) {
+    const key: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: row.instance_id,
+    };
+    const doc = providerKindDescriptor.readBodyInTx(sql, key, row.revision_id);
+    if (doc.credentialSource.kind === 'vault-key' && doc.credentialSource.secretRef === secretRef) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
