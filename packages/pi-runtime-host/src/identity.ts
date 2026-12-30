@@ -7,9 +7,6 @@ import { isRecord } from '@openkit/protocol';
 /** Maximum accepted bytes before the first complete Pi session header newline. */
 const PI_SESSION_HEADER_MAX_BYTES = 64 * 1024;
 
-/** Maximum accepted bytes of one encoded restricted session handle. */
-export const PI_SESSION_HANDLE_MAX_BYTES = 16 * 1024;
-
 /**
  * The restricted handle of one exact Pi conversation: its session file and the header identity
  * proved from that file. The Harness stores the encoded bytes under the launch ID, and the

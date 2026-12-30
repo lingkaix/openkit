@@ -9,41 +9,8 @@
 
 import { isRecord } from '@openkit/protocol';
 
-/** Maximum bytes of one request line the host accepts. */
-export const PI_CHANNEL_REQUEST_MAX_BYTES = 8 * 1024 * 1024;
-/** Maximum UTF-8 bytes of one final assistant text the adapter will admit. */
-export const PI_RESULT_CONTENT_MAX_BYTES = 16 * 1024 * 1024;
-/** Maximum bytes of one host frame, matching the host's outbound bound. */
-export const PI_CHANNEL_FRAME_MAX_BYTES = 6 * PI_RESULT_CONTENT_MAX_BYTES + 64 * 1024;
-/** Maximum bytes of one Turn prompt. */
-export const PI_PROMPT_MAX_BYTES = 4 * 1024 * 1024;
 /** Maximum retained bytes of one diagnostic stream. */
 export const PI_DIAGNOSTIC_PREFIX_BYTES = 16 * 1024;
-/** Maximum bytes of one encoded session handle. */
-export const PI_SESSION_HANDLE_MAX_BYTES = 16 * 1024;
-/** Failure reasons the host is allowed to report. Any other reason fails closed. */
-export const PI_FAILED_REASONS = [
-  'Worker runtime stopped on its own without an OpenKit interrupt request.',
-  'pi-final-message-empty',
-  'pi-identity-failed',
-  'pi-inference-failed',
-  'pi-output-malformed',
-  'pi-output-too-large',
-  'pi-prompt-failed',
-  'pi-route-mismatch',
-  'pi-setup-failed',
-  'pi-terminal-correlation-failed',
-] as const;
-/** The only interruption reason that is a clean native interrupt. */
-export const PI_INTERRUPT_REASON = 'worker-interrupted';
-/** Closed error vocabulary emitted by the private host. */
-export const PI_HOST_ERROR_CODES = [
-  'invalid_request',
-  'invalid_state',
-  'identity_failed',
-  'setup_failed',
-  'busy',
-] as const;
 
 const KNOWN_EVENTS = new Set([
   'extension_error',

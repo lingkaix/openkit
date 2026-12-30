@@ -12,17 +12,8 @@ import { PI_RESULT_CONTENT_MAX_BYTES, type PiTurnOutcome } from './outcome.ts';
  * response echoes. The host also sends unsolicited events. This is not a product protocol.
  */
 
-/** Maximum bytes of one inbound request line. */
-export const CHANNEL_REQUEST_MAX_BYTES = 8 * 1024 * 1024;
-/**
- * Maximum bytes of one outbound frame: the final text, which the content bound also bounds, under
- * worst-case JSON escaping.
- */
-export const CHANNEL_FRAME_MAX_BYTES = 6 * PI_RESULT_CONTENT_MAX_BYTES + 64 * 1024;
 /** Maximum bytes of one forwarded native session event; larger events are reported as omitted. */
 export const CHANNEL_NATIVE_EVENT_MAX_BYTES = 4 * 1024 * 1024;
-/** Maximum bytes of one Turn prompt. */
-export const PI_PROMPT_MAX_BYTES = 4 * 1024 * 1024;
 
 const absolutePath = z
   .string()
@@ -129,14 +120,6 @@ export type HostRequest = z.infer<typeof HostRequestSchema>;
 export type HostOpenRequest = Extract<HostRequest, { op: 'open' }>;
 /** Admitted model descriptor. */
 export type PiModelDescriptor = z.infer<typeof PiModelDescriptorSchema>;
-
-/** Closed set of request failure codes. */
-export type HostErrorCode =
-  | 'invalid_request'
-  | 'invalid_state'
-  | 'identity_failed'
-  | 'setup_failed'
-  | 'busy';
 
 /** The native handle state the host reports for the bound conversation. */
 export type HostNativeHandle =
