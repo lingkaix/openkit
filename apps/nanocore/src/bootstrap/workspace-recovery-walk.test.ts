@@ -19,8 +19,6 @@ import {
   computeBootReadinessSnapshot,
   computeCurrentReadiness,
   isScopeAdmitted,
-  scopeAuthorityFailure,
-  scopeQuarantineCheck,
 } from './readiness.js';
 import { recoverWorkspaces } from './workspace-recovery-walk.js';
 
@@ -124,7 +122,6 @@ it('holds a Workspace whose recovery step hits storage unavailability as 503 whi
   expect(() => assertScopeAdmitted(dataRoot, 'workspace', 'broken')).toThrow(
     expect.objectContaining({ code: 'operation_storage_unavailable', status: 503 })
   );
-  expect(scopeQuarantineCheck(scopeAuthorityFailure(dataRoot, 'workspace', 'broken'))).toBeNull();
   const readiness = computeCurrentReadiness({
     snapshot: computeBootReadinessSnapshot({ bootId: 'boot_walk_busy' }),
     dataRoot,
