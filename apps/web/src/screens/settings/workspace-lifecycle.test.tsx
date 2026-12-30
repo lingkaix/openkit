@@ -3,9 +3,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
+import { AppShell } from '../../app/AppShell';
 import { CoreClientProvider } from '../../app/core-client';
 import { accountAdmissionKey } from '../account/session';
 import { chatKeys } from '../chat/data';
@@ -655,4 +656,551 @@ describe('Workspace lifecycle settings', () => {
       expect(await axe(container)).toHaveNoViolations();
     }
   );
+
+  it('reviews Core cascade numbers, handles changed-digest conflicts, and replays the same request id after an unknown archive outcome', async () => {
+    const user = userEvent.setup();
+    const firstDigest = `sha256:${'1'.repeat(64)}`;
+    const secondDigest = `sha256:${'2'.repeat(64)}`;
+    let previewReads = 0;
+    let currentWorkspace: WorkspaceRecord = WORKSPACE;
+    const previewCascade = vi.fn().mockImplementation(() => {
+      previewReads += 1;
+      const digest = previewReads === 1 ? firstDigest : secondDigest;
+      return Promise.resolve({
+        workspaceId: WORKSPACE_ID,
+        action: 'workspace.archive' as const,
+        confirmationRequired: true,
+        confirmationDigest: digest,
+        affected: {
+          goals: [
+            {
+              goalId: 'goal_1',
+              threadId: 'th_00000000-0000-7000-8000-000000000011',
+              intent: 'Ship Q4 launch plan',
+              running: true,
+            },
+          ],
+          cards: [],
+          tasks: [
+            {
+              taskId: 'task_1',
+              threadId: 'th_00000000-0000-7000-8000-000000000012',
+              cardId: 'card_1',
+              name: 'Compile customer notes',
+              running: true,
+            },
+          ],
+          threads: [],
+          turns: [
+            {
+              turnId: 'tu_00000000-0000-7000-8000-000000000013',
+              threadId: 'th_00000000-0000-7000-8000-000000000012',
+              status: 'running',
+              agentId: 'agent_scout',
+              running: true,
+            },
+          ],
+          workers: [
+            {
+              workerId: 'wrk_1',
+              threadId: 'th_00000000-0000-7000-8000-000000000011',
+              turnId: null,
+              role: 'coordinator' as const,
+              running: true,
+            },
+          ],
+          pendingRequests: [
+            {
+              requestId: 'req_1',
+              threadId: 'th_00000000-0000-7000-8000-000000000012',
+              kind: 'approval',
+              label: 'Approve external post',
+            },
+          ],
+          totalAffectedCount: 5,
+          runningCount: 2,
+          hasRunningDescendants: true,
+          enabledAutomationCount: 3,
+        },
+      });
+    });
+    const archiveCalls: { input: unknown; options: { requestId?: string } | undefined }[] = [];
+    const archiveWorkspace = vi
+      .fn()
+      .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
+        archiveCalls.push({ input, options });
+        return Promise.reject(
+          new ApiCallError(409, 'Affected work changed since preview.', {
+            code: 'cascade_confirmation_required',
+          })
+        );
+      })
+      .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
+        archiveCalls.push({ input, options });
+        return Promise.reject(new ApiCallError(503, 'Connection lost'));
+      })
+      .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
+        archiveCalls.push({ input, options });
+        currentWorkspace = { ...WORKSPACE, status: 'archived' };
+        return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'archived' as const });
+      });
+
+    useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
+    const { container } = renderSettings(
+      makeClient({
+        'work.cascade-preview': previewCascade,
+        'workspace.archive': archiveWorkspace,
+        'workspace.list': vi
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve({ items: [workspaceSummary(currentWorkspace)] })
+          ),
+        'workspace.read': vi.fn().mockImplementation(() => Promise.resolve(currentWorkspace)),
+      })
+    );
+
+    expect(await screen.findByLabelText('Display name')).toHaveValue(WORKSPACE.name);
+    await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Archive Workspace' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Archive Workspace' });
+    const summary = await within(dialog).findByRole('region', { name: 'What archiving changes' });
+    expect(
+      within(summary).getByText(
+        '1 running Goal, 1 running Task, and 2 running work items will stop, and open Sandboxes will close.'
+      )
+    ).toBeInTheDocument();
+    expect(within(summary).getByText('1 waiting request will end.')).toBeInTheDocument();
+    expect(
+      within(summary).getByText(
+        '3 enabled Automations will stop. The number of connected Channels is not known; connected Channels will also stop.'
+      )
+    ).toBeInTheDocument();
+    expect(summary.textContent).not.toMatch(/0 connected Channel/i);
+    expect(
+      within(summary).getByText(
+        /archived, read only.*earlier Threads, Knowledge pages, and Artifacts/i
+      )
+    ).toBeInTheDocument();
+    expect(await axe(container)).toHaveNoViolations();
+
+    const confirmButton = within(dialog).getByRole('button', { name: 'Archive Workspace' });
+    await user.click(confirmButton);
+    expect(
+      await within(dialog).findByText(
+        'Affected work in this Workspace changed. Review the updated summary before confirming.'
+      )
+    ).toBeInTheDocument();
+    await waitFor(() => expect(previewCascade).toHaveBeenCalledTimes(2));
+    expect(archiveCalls[0]?.input).toEqual({
+      workspaceId: WORKSPACE_ID,
+      confirmCascadeDigest: firstDigest,
+    });
+
+    await user.click(within(dialog).getByRole('button', { name: 'Archive Workspace' }));
+    expect(
+      await within(dialog).findByText(
+        "Couldn't confirm whether archiving finished. Check the Workspace state before making another decision."
+      )
+    ).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Archive Workspace' })).toBeDisabled();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Check Workspace' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Archive Workspace' })).toBeNull()
+    );
+    expect(archiveCalls).toHaveLength(3);
+    expect(archiveCalls[1]?.input).toEqual({
+      workspaceId: WORKSPACE_ID,
+      confirmCascadeDigest: secondDigest,
+    });
+    expect(archiveCalls[2]?.input).toEqual({
+      workspaceId: WORKSPACE_ID,
+      confirmCascadeDigest: secondDigest,
+    });
+    expect(archiveCalls[1]?.options?.requestId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+    );
+    expect(archiveCalls[2]?.options?.requestId).toBe(archiveCalls[1]?.options?.requestId);
+    expect(archiveCalls[1]?.options?.requestId).not.toBe(archiveCalls[0]?.options?.requestId);
+    expect(await within(lifecycleRegion()).findByText('Archived, read only')).toBeInTheDocument();
+    expect(
+      within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' })
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText('Display name')).toBeDisabled();
+  });
+
+  it('offers Reopen while archiving is draining and discloses non-restarting work and enabled Automations before reopening', async () => {
+    const user = userEvent.setup();
+    let currentWorkspace: WorkspaceRecord = WORKSPACE;
+    const listAutomations = vi.fn();
+    const previewCascade = vi.fn().mockResolvedValue({
+      workspaceId: WORKSPACE_ID,
+      action: 'workspace.archive' as const,
+      confirmationRequired: false,
+      confirmationDigest: `sha256:${'3'.repeat(64)}`,
+      affected: {
+        goals: [],
+        cards: [],
+        tasks: [],
+        threads: [],
+        turns: [],
+        workers: [],
+        pendingRequests: [],
+        totalAffectedCount: 0,
+        runningCount: 0,
+        hasRunningDescendants: false,
+        enabledAutomationCount: 2,
+      },
+    });
+    const archiveWorkspace = vi.fn().mockRejectedValue(
+      new ApiCallError(409, 'Archive is waiting for an outstanding Turn effect.', {
+        code: 'workspace_lifecycle_conflict',
+      })
+    );
+    const unarchiveCalls: { input: unknown; options: { requestId?: string } | undefined }[] = [];
+    const unarchiveWorkspace = vi
+      .fn()
+      .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
+        unarchiveCalls.push({ input, options });
+        return Promise.reject(new ApiCallError(502, 'Gateway timeout'));
+      })
+      .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
+        unarchiveCalls.push({ input, options });
+        return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'active' as const });
+      })
+      .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
+        unarchiveCalls.push({ input, options });
+        return Promise.reject(new ApiCallError(502, 'Gateway timeout'));
+      })
+      .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
+        unarchiveCalls.push({ input, options });
+        currentWorkspace = { ...WORKSPACE, status: 'active' };
+        return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'active' as const });
+      });
+
+    useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
+    const { queryClient } = renderSettings(
+      makeClient({
+        'automation.list': listAutomations,
+        'work.cascade-preview': previewCascade,
+        'workspace.archive': archiveWorkspace,
+        'workspace.unarchive': unarchiveWorkspace,
+        'workspace.list': vi
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve({ items: [workspaceSummary(currentWorkspace)] })
+          ),
+        'workspace.read': vi.fn().mockImplementation(() => Promise.resolve(currentWorkspace)),
+      })
+    );
+
+    expect(await screen.findByLabelText('Display name')).toHaveValue(WORKSPACE.name);
+    await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Archive Workspace' }));
+    const archiveDialog = await screen.findByRole('dialog', { name: 'Archive Workspace' });
+    await waitFor(() =>
+      expect(within(archiveDialog).getByRole('button', { name: 'Archive Workspace' })).toBeEnabled()
+    );
+    await user.click(within(archiveDialog).getByRole('button', { name: 'Archive Workspace' }));
+
+    expect(await within(lifecycleRegion()).findByText('Archiving Workspace')).toBeInTheDocument();
+    expect(
+      within(lifecycleRegion()).getByText(/Work in this Workspace is stopping/i)
+    ).toBeVisible();
+    await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' }));
+    const drainingDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
+    await user.click(within(drainingDialog).getByRole('button', { name: 'Reopen Workspace' }));
+    expect(
+      await within(drainingDialog).findByText(
+        "Couldn't confirm whether reopening finished. Check the Workspace state before making another decision."
+      )
+    ).toBeInTheDocument();
+    expect(within(drainingDialog).getByRole('button', { name: 'Reopen Workspace' })).toBeDisabled();
+    expect(unarchiveCalls).toHaveLength(1);
+    const drainingRequestId = unarchiveCalls[0]?.options?.requestId;
+    expect(drainingRequestId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+    );
+    expect(unarchiveCalls[0]?.input).toEqual({ workspaceId: WORKSPACE_ID });
+
+    await user.click(within(drainingDialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Reopen Workspace' })).toBeNull()
+    );
+    expect(within(lifecycleRegion()).getByText('Archiving Workspace')).toBeInTheDocument();
+
+    await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' }));
+    const reopenedDrainingDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
+    expect(
+      within(reopenedDrainingDialog).getByRole('button', { name: 'Reopen Workspace' })
+    ).toBeDisabled();
+    expect(unarchiveCalls).toHaveLength(1);
+
+    await user.click(
+      within(reopenedDrainingDialog).getByRole('button', { name: 'Check Workspace' })
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Reopen Workspace' })).toBeNull()
+    );
+    expect(unarchiveCalls).toHaveLength(2);
+    expect(unarchiveCalls[1]?.input).toEqual({ workspaceId: WORKSPACE_ID });
+    expect(unarchiveCalls[1]?.options?.requestId).toBe(drainingRequestId);
+    expect(
+      await within(lifecycleRegion()).findByRole('button', { name: 'Archive Workspace' })
+    ).toBeInTheDocument();
+
+    currentWorkspace = { ...WORKSPACE, status: 'archived' };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: settingsKeys.workspace(WORKSPACE_ID) });
+      await queryClient.invalidateQueries({ queryKey: chatKeys.workspaces });
+    });
+    expect(await within(lifecycleRegion()).findByText('Archived, read only')).toBeInTheDocument();
+
+    await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' }));
+    const reopenDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
+    expect(
+      await within(reopenDialog).findByText(
+        /2 Automations are enabled and will run again at their next scheduled time\. Runs missed while archived do not all run at once\./
+      )
+    ).toBeInTheDocument();
+    expect(
+      within(reopenDialog).getByText(
+        /Work that stopped and requests that ended when this Workspace was archived do not restart on their own\./
+      )
+    ).toBeInTheDocument();
+    expect(within(reopenDialog).getByRole('link', { name: 'Open Automations' })).toHaveAttribute(
+      'href',
+      '/automations'
+    );
+    expect(listAutomations).not.toHaveBeenCalled();
+
+    await user.click(within(reopenDialog).getByRole('button', { name: 'Reopen Workspace' }));
+    expect(
+      await within(reopenDialog).findByText(
+        "Couldn't confirm whether reopening finished. Check the Workspace state before making another decision."
+      )
+    ).toBeInTheDocument();
+    expect(within(reopenDialog).getByRole('button', { name: 'Reopen Workspace' })).toBeDisabled();
+
+    await user.click(within(reopenDialog).getByRole('button', { name: 'Check Workspace' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Reopen Workspace' })).toBeNull()
+    );
+    expect(unarchiveCalls).toHaveLength(4);
+    expect(unarchiveCalls[2]?.input).toEqual({ workspaceId: WORKSPACE_ID });
+    expect(unarchiveCalls[2]?.options?.requestId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+    );
+    expect(unarchiveCalls[2]?.options?.requestId).not.toBe(drainingRequestId);
+    expect(unarchiveCalls[3]?.options?.requestId).toBe(unarchiveCalls[2]?.options?.requestId);
+    expect(
+      await within(lifecycleRegion()).findByRole('button', { name: 'Archive Workspace' })
+    ).toBeInTheDocument();
+  });
+
+  it('shares one unresolved Reopen request across the shell banner and General settings after an unknown outcome', async () => {
+    const user = userEvent.setup();
+    let currentWorkspace: WorkspaceRecord = { ...WORKSPACE, status: 'archived' };
+    const unarchiveCalls: { input: unknown; options: { requestId?: string } | undefined }[] = [];
+    const unarchiveWorkspace = vi
+      .fn()
+      .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
+        unarchiveCalls.push({ input, options });
+        return Promise.reject(new ApiCallError(502, 'Gateway timeout'));
+      })
+      .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
+        unarchiveCalls.push({ input, options });
+        currentWorkspace = { ...WORKSPACE, status: 'active' };
+        return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'active' as const });
+      });
+
+    useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const client = makeClient({
+      'attention.list': vi.fn().mockResolvedValue({ items: [] }),
+      'caller.read': vi.fn().mockResolvedValue({
+        kind: 'local',
+        userId: OWNER_ID,
+        name: 'Owner',
+      }),
+      'conversation.navigation': vi.fn().mockResolvedValue({ items: [] }),
+      'credential.list': vi.fn().mockResolvedValue({
+        items: [],
+        canManageServerCredentials: false,
+      }),
+      'thread.list': vi.fn().mockResolvedValue({ items: [] }),
+      'work.cascade-preview': vi.fn().mockResolvedValue({
+        workspaceId: WORKSPACE_ID,
+        action: 'workspace.archive' as const,
+        confirmationRequired: false,
+        confirmationDigest: `sha256:${'7'.repeat(64)}`,
+        affected: {
+          goals: [],
+          cards: [],
+          tasks: [],
+          threads: [],
+          turns: [],
+          workers: [],
+          pendingRequests: [],
+          totalAffectedCount: 0,
+          runningCount: 0,
+          hasRunningDescendants: false,
+          enabledAutomationCount: 1,
+        },
+      }),
+      'workspace.dashboard': vi.fn().mockResolvedValue({ recentCompletions: [] }),
+      'workspace.list': vi
+        .fn()
+        .mockImplementation(() => Promise.resolve({ items: [workspaceSummary(currentWorkspace)] })),
+      'workspace.read': vi.fn().mockImplementation(() => Promise.resolve(currentWorkspace)),
+      'workspace.unarchive': unarchiveWorkspace,
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <MemoryRouter initialEntries={['/settings/general']}>
+            <Routes>
+              <Route element={<AppShell />}>
+                <Route path="/settings/general" element={<GeneralSettingsScreen />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+
+    expect(await screen.findByLabelText('Display name')).toHaveValue(WORKSPACE.name);
+    const banner = await screen.findByRole('region', { name: 'Archived Workspace' });
+    await user.click(within(banner).getByRole('button', { name: 'Reopen' }));
+    const bannerDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
+    await user.click(within(bannerDialog).getByRole('button', { name: 'Reopen Workspace' }));
+
+    expect(
+      await within(bannerDialog).findByText(
+        "Couldn't confirm whether reopening finished. Check the Workspace state before making another decision."
+      )
+    ).toBeInTheDocument();
+    expect(unarchiveCalls).toHaveLength(1);
+    const firstRequestId = unarchiveCalls[0]?.options?.requestId;
+    expect(firstRequestId).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+    );
+    expect(unarchiveCalls[0]?.input).toEqual({ workspaceId: WORKSPACE_ID });
+
+    await user.click(within(bannerDialog).getByRole('button', { name: 'Cancel' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Reopen Workspace' })).toBeNull()
+    );
+
+    await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' }));
+    const settingsDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
+    expect(
+      within(settingsDialog).getByText(
+        "Couldn't confirm whether reopening finished. Check the Workspace state before making another decision."
+      )
+    ).toBeInTheDocument();
+    expect(within(settingsDialog).getByRole('button', { name: 'Reopen Workspace' })).toBeDisabled();
+    expect(unarchiveCalls).toHaveLength(1);
+
+    await user.click(within(settingsDialog).getByRole('button', { name: 'Check Workspace' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Reopen Workspace' })).toBeNull()
+    );
+    expect(unarchiveCalls).toHaveLength(2);
+    expect(unarchiveCalls[1]?.input).toEqual({ workspaceId: WORKSPACE_ID });
+    expect(unarchiveCalls[1]?.options?.requestId).toBe(firstRequestId);
+    await waitFor(() =>
+      expect(screen.queryByRole('region', { name: 'Archived Workspace' })).toBeNull()
+    );
+    expect(
+      await within(lifecycleRegion()).findByRole('button', { name: 'Archive Workspace' })
+    ).toBeInTheDocument();
+  });
+
+  it('withholds Archive and Reopen actions from non-owner members while allowing deployment administrators', async () => {
+    const activeMemberSummary = {
+      ...workspaceSummary(WORKSPACE),
+      isOwner: false,
+      accessCause: 'membership' as const,
+    };
+    useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
+    const activeMemberView = renderSettings(
+      makeClient({
+        'workspace.list': vi.fn().mockResolvedValue({ items: [activeMemberSummary] }),
+        'workspace.read': vi.fn().mockResolvedValue(WORKSPACE),
+      })
+    );
+    expect(await screen.findByLabelText('Display name')).toHaveValue(WORKSPACE.name);
+    expect(within(lifecycleRegion()).getByText('Owner or administrator only')).toBeInTheDocument();
+    expect(
+      within(lifecycleRegion()).queryByRole('button', { name: 'Archive Workspace' })
+    ).toBeNull();
+    activeMemberView.queryClient.clear();
+
+    document.body.innerHTML = '';
+    const activeAdminSummary = {
+      ...workspaceSummary(WORKSPACE),
+      isOwner: false,
+      membershipStatus: null,
+      accessCause: 'administrator' as const,
+    };
+    useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
+    const activeAdminView = renderSettings(
+      makeClient({
+        'workspace.list': vi.fn().mockResolvedValue({ items: [activeAdminSummary] }),
+        'workspace.read': vi.fn().mockResolvedValue(WORKSPACE),
+      })
+    );
+    expect(await screen.findByLabelText('Display name')).toHaveValue(WORKSPACE.name);
+    expect(
+      await within(lifecycleRegion()).findByRole('button', { name: 'Archive Workspace' })
+    ).toBeInTheDocument();
+    activeAdminView.queryClient.clear();
+
+    document.body.innerHTML = '';
+    const archivedRecord: WorkspaceRecord = { ...WORKSPACE, status: 'archived' };
+    const memberSummary = {
+      ...workspaceSummary(archivedRecord),
+      isOwner: false,
+      accessCause: 'membership' as const,
+    };
+    useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
+    const memberView = renderSettings(
+      makeClient({
+        'workspace.list': vi.fn().mockResolvedValue({ items: [memberSummary] }),
+        'workspace.read': vi.fn().mockResolvedValue(archivedRecord),
+      })
+    );
+
+    expect(await screen.findByLabelText('Display name')).toHaveValue(WORKSPACE.name);
+    expect(within(lifecycleRegion()).getAllByText('Archived, read only').length).toBeGreaterThan(0);
+    expect(
+      within(lifecycleRegion()).queryByRole('button', { name: 'Reopen Workspace' })
+    ).toBeNull();
+    expect(
+      within(lifecycleRegion()).queryByRole('button', { name: 'Archive Workspace' })
+    ).toBeNull();
+    memberView.queryClient.clear();
+
+    document.body.innerHTML = '';
+    const adminSummary = {
+      ...workspaceSummary(archivedRecord),
+      isOwner: false,
+      membershipStatus: null,
+      accessCause: 'administrator' as const,
+    };
+    useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
+    renderSettings(
+      makeClient({
+        'workspace.list': vi.fn().mockResolvedValue({ items: [adminSummary] }),
+        'workspace.read': vi.fn().mockResolvedValue(archivedRecord),
+      })
+    );
+
+    expect(await screen.findByLabelText('Display name')).toHaveValue(WORKSPACE.name);
+    expect(
+      await within(lifecycleRegion()).findByRole('button', { name: 'Reopen Workspace' })
+    ).toBeInTheDocument();
+  });
 });
