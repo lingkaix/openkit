@@ -1953,7 +1953,6 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
    * restart.
    */
   async function arrangeUnresolvedChannelRefusal() {
-    const team = await seedTeam();
     const dataRoot = await copyRoot(team.dataRoot);
     roots.push(team.dataRoot, dataRoot);
     const { owner, administrator, workspaceId } = team;
