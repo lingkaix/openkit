@@ -85,6 +85,8 @@ export interface PolicyAdmissionSnapshot {
   readonly fromRevisionStore?: boolean | undefined;
 }
 
+export type PolicySnapshotOwner = AuthorityDataRoot;
+
 const policyAdmissionStorage = new AsyncLocalStorage<PolicyAdmissionSnapshot>();
 const fallbackTestPolicies = new Map<string, () => CompiledServerPolicy>();
 
@@ -310,15 +312,8 @@ function verifyCompiledPolicy(
   throw unadmittedPolicyError();
 }
 
-/**
- * Returns the active Server Policy document from the bound off-Main revision snapshot.
- * When Core SQLite has an active revision head, it is the sole source of truth regardless of
- * any legacy file-supplied `input`.
- */
-export function readAdmittedPolicyDocument(
-  owner: AuthorityDataRoot,
-  _input: unknown
-): PolicyDocumentV1 {
+/** Returns the active Server Policy document from the bound off-Main revision snapshot. */
+export function readAdmittedPolicyDocument(owner: AuthorityDataRoot): PolicyDocumentV1 {
   const snapshot = requireSnapshot(owner);
   if (!snapshot.serverPolicy || !snapshot.headRevisionId) throw unadmittedPolicyError();
   return verifyCompiledPolicy(snapshot.serverPolicy, snapshot);
@@ -344,9 +339,7 @@ export function readAdmittedServerPolicy(owner: AuthorityDataRoot): PolicyDocume
 
 /** Async off-Main read of the active Server Policy revision from Core SQLite. */
 export async function readAdmittedPolicyDocumentOffMain(
-  dataRoot: string,
-  _input?: unknown,
-  _compiled?: CompiledServerPolicy | undefined
+  dataRoot: string
 ): Promise<PolicyDocumentV1> {
   const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER).catch(
     policyAdmissionFailure

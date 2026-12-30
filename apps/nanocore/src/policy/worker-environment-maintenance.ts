@@ -1,5 +1,12 @@
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { isPolicyAdmissionUnavailable, readAdmittedPolicyDocument } from './admitted-document.js';
+import {
+  isPolicyAdmissionUnavailable,
+  type PolicySnapshotOwner as Owner,
+  readAdmittedPolicyDocument,
+  readAdmittedPolicyRevisionsOffMain,
+  resolveAdmittedPolicySnapshot,
+  runWithAdmittedPolicySnapshot,
+} from './admitted-document.js';
 import { compiledPolicyDocument } from './compiled-policy.js';
 import {
   evaluateMaintenance,
@@ -37,21 +44,39 @@ export async function currentMaintenance(
     policyRevision: 'unknown',
     evaluatedRules: undefined,
   });
-  return withWorkerWorkspaceMembership(
-    owner,
-    { mode: 'none', extraUserIds: authors, includeAdminTokensForUserIds: authors },
-    () => {
-      const now = Date.now();
-      return evaluateMaintenance(
-        document,
-        agentId,
-        now,
-        (id) => isCurrentServerPolicyAuthor(owner, id, now),
-        operations,
-        requested
+  try {
+    const bound =
+      resolveAdmittedPolicySnapshot(owner.dataRoot) ??
+      (await readAdmittedPolicyRevisionsOffMain(owner.dataRoot));
+    return await runWithAdmittedPolicySnapshot(bound, () => {
+      const document = readAdmittedPolicyDocument(owner);
+      const authors = compiledPolicyDocument(document).authorIds;
+      return withWorkerWorkspaceMembership(
+        owner,
+        { mode: 'none', extraUserIds: authors, includeAdminTokensForUserIds: authors },
+        () => {
+          // Even an edit with identical content can replace the head during identity capture.
+          const current = readAdmittedPolicyDocument(owner);
+          if (
+            resolveAdmittedPolicySnapshot(owner.dataRoot)?.headRevisionId !== bound.headRevisionId
+          )
+            return unknown('policy_changed');
+          const now = Date.now();
+          return evaluateMaintenance(
+            current,
+            agentId,
+            now,
+            (id) => isCurrentServerPolicyAuthor(owner, id, now),
+            operations,
+            requested
+          );
+        }
       );
-    }
-  );
+    });
+  } catch (error) {
+    if (isPolicyAdmissionUnavailable(error)) return unknown('policy_unreadable');
+    throw error;
+  }
 }
 
 export async function currentWorkerMaintenance(

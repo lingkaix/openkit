@@ -125,7 +125,7 @@ export function createWorkerImageUpkeep(input: Upkeep) {
         history,
         authorize: async (requested) => {
           signal.throwIfAborted();
-          return currentWorkerMaintenance({ dataRoot, runtimeConfig }, agent.id, requested);
+          return currentWorkerMaintenance({ dataRoot }, agent.id, requested);
         },
         selected: async () => {
           const live = current(agent);

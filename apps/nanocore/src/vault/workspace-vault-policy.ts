@@ -8,7 +8,6 @@ import {
   PolicySubjectV1Schema,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { requireScopedPolicy } from '../policy/admitted-document.js';
@@ -27,7 +26,6 @@ import type { GoalTaskAccessResult } from '../policy/workspace-access.js';
 /** What the saved Policy of a Workspace needs to decide about its Vault. */
 export interface WorkspaceVaultPolicyOwner {
   readonly coreDb?: AuthorityDataRoot | undefined;
-  readonly runtimeConfigManager?: RuntimeConfigManager | undefined;
   readonly policyInterception?: PolicyInterception | undefined;
 }
 

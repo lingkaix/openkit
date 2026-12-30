@@ -1,4 +1,5 @@
 import { type PolicyDocumentV1, WorkerMaintenanceAgentOperationsSchema } from '@openkit/protocol';
+import type { PolicySnapshotOwner as Owner } from './admitted-document.js';
 import {
   currentMaintenance,
   evaluateMaintenance,

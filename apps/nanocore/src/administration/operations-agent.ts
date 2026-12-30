@@ -287,12 +287,12 @@ export function createOperationsAgent(
   const authorizeStart =
     ports.authorizeStart ??
     ((agentId: string, pinned?: OperationsAgentStatementPin) =>
-      currentOperationsAgentStart({ dataRoot, runtimeConfig }, agentId, pinned));
+      currentOperationsAgentStart({ dataRoot }, agentId, pinned));
 
   const authorizeOperation =
     ports.authorizeOperation ??
     ((agentId: string, operation: OperationsAgentOperation, pinned?: OperationsAgentStatementPin) =>
-      currentOperationsAgentOperation({ dataRoot, runtimeConfig }, agentId, operation, pinned));
+      currentOperationsAgentOperation({ dataRoot }, agentId, operation, pinned));
 
   async function recordOperationsDecision(input: {
     readonly judgment: WorkerImageJudgment;
