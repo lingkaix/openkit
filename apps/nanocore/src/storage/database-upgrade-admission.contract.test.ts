@@ -14,18 +14,30 @@ import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
+import {
+  createOpenKitAccessTokenSecret,
+  hashOpenKitAccessTokenSecret,
+} from '../auth/access-token.js';
+import {
+  insertOpenKitAccessTokenRecordInTx,
+  readAccessTokenSnapshotForRestoreInTx,
+  revokeOpenKitAccessTokenRecordInTx,
+  verifyAndRecordOpenKitAccessTokenUseInTx,
+} from '../auth/identity-tx.js';
 import { isScopeAdmitted, scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { sealDataRootBackup, verifyDataRootBackup } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
 import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
 import { prepareDatabases } from './boot-preparation.js';
+import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { admitDataRootForBoot, verifyCoreRestoreCopy, verifyServerOwnerRestoreCopy } from './db.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import {
   assertCurrentCoreSchema,
   assertCurrentServerOwnerSchema,
+  listAppliedNativeMigrationIds,
   readCoreJournal,
   readServerOwnerJournal,
 } from './migrate.js';
@@ -118,7 +130,9 @@ async function withCwd<T>(dir: string, run: () => Promise<T>): Promise<T> {
 }
 
 /** Seeds a valid deployment and sealed backup using the real shipped journals (version N). */
-async function seedVersionNDeployment(): Promise<{
+async function seedVersionNDeployment(
+  beforeCapture?: (core: Database.Database, userId: string) => void
+): Promise<{
   readonly dataRoot: string;
   readonly backupRoot: string;
   readonly userId: string;
@@ -139,6 +153,7 @@ async function seedVersionNDeployment(): Promise<{
     core
       .prepare('INSERT INTO users (id, display_name, email) VALUES (?, ?, ?)')
       .run(userId, 'Upgrade Operator', `${userId}@example.invalid`);
+    beforeCapture?.(core, userId);
     core.pragma('wal_checkpoint(TRUNCATE)');
   } finally {
     core.close();
@@ -169,6 +184,69 @@ async function seedVersionNDeployment(): Promise<{
   });
 
   return { dataRoot, backupRoot, userId, targetId };
+}
+
+// Capture with the original Core 0018 journal. The sealed copy is never edited.
+async function sealedTokenBackup(subject: 'absent' | 'encoded null') {
+  const prior = makeUpgradedWorkdir([]);
+  const path = join(prior, 'drizzle', 'core', 'meta', '_journal.json');
+  const journal: DrizzleJournalFile = JSON.parse(readFileSync(path, 'utf8'));
+  journal.entries = journal.entries.filter(({ idx }) => idx <= 18);
+  expect(journal.entries.at(-1)?.tag).toBe('0018_vault_session_fields');
+  writeFileSync(path, JSON.stringify(journal));
+
+  const token = () => ({
+    tokenId: allocateEntityId('tok'),
+    tokenHash: hashOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret()),
+  });
+  const kept = token();
+  const ended = token();
+  const deployment = await withCwd(prior, () =>
+    seedVersionNDeployment((core, ownerUserId) => {
+      controlStoreFor(core).write((tx) => {
+        for (const identity of [kept, ended]) {
+          insertOpenKitAccessTokenRecordInTx(tx, {
+            ...identity,
+            ownerUserId,
+            issuerRef: { kind: 'user', id: ownerUserId },
+            principalRef: { kind: 'integration', id: identity.tokenId },
+            scope: 'user',
+            workspaceIds: [],
+            issuedAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+          });
+        }
+      });
+      for (const identity of [kept, ended]) {
+        expect(
+          controlStoreFor(core).write((tx) =>
+            verifyAndRecordOpenKitAccessTokenUseInTx(tx, { expectedHash: identity.tokenHash })
+          )?.tokenId === identity.tokenId
+        ).toBe(true);
+      }
+      const issued = controlStoreFor(core).read(
+        (tx) => readAccessTokenSnapshotForRestoreInTx(tx, new Date(), 'staged').usableTokenIds
+      );
+      expect(issued.has(kept.tokenId)).toBe(true);
+      expect(issued.has(ended.tokenId)).toBe(true);
+      if (subject === 'encoded null') {
+        core
+          .prepare("UPDATE openkit_access_tokens SET run_subject_json = 'null' WHERE token_id = ?")
+          .run(kept.tokenId); // write-time-exception: the issuer cannot store a historical encoded null.
+      }
+    })
+  );
+  const backupCore = coreDbPath(deployment.backupRoot);
+  withReadOnlySqliteCopy(backupCore, (db) => {
+    expect(listAppliedNativeMigrationIds(db, 'core').at(-1)).toBe('core_0018_vault_session_fields');
+    expect(
+      db
+        .prepare('SELECT token_id FROM openkit_access_tokens WHERE run_subject_json IS NOT NULL')
+        .pluck()
+        .all()
+    ).toEqual(subject === 'absent' ? [] : [kept.tokenId]);
+  });
+  return { ...deployment, kept, ended, backupCore };
 }
 
 function readTables(dbPath: string): string[] {
@@ -245,6 +323,75 @@ describe('database upgrade admission at start, restore, and serving boundaries (
         }
       }
     });
+  });
+
+  // A-FLT-98. Compare the capture and the replaced deployment before preserving access.
+  it('restores a sealed Core 0018 backup with SQL NULL subjects and honors a later revocation', async () => {
+    const { dataRoot, backupRoot, backupCore, kept, ended } = await sealedTokenBackup('absent');
+    const original = readFileSync(backupCore);
+    await prepareDatabases(dataRoot, {
+      freshInitialization: false,
+      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+    });
+    const replaced = new Database(coreDbPath(dataRoot), { fileMustExist: true });
+    try {
+      expect(
+        controlStoreFor(replaced).write((tx) =>
+          revokeOpenKitAccessTokenRecordInTx(tx, ended.tokenId)
+        )
+      ).toMatchObject({ status: 'revoked' });
+      const current = controlStoreFor(replaced).read(
+        (tx) => readAccessTokenSnapshotForRestoreInTx(tx, new Date(), 'replaced').usableTokenIds
+      );
+      expect(current.has(kept.tokenId)).toBe(true);
+      expect(current.has(ended.tokenId)).toBe(false);
+    } finally {
+      replaced.close();
+    }
+
+    const restored = join(tempDir('openkit-token-restore-'), 'restored');
+    const { reconciliation } = await restoreDataRootBackup({
+      backupRoot,
+      dataRoot: restored,
+      replaces: dataRoot,
+    });
+    expect(reconciliation).toMatchObject({
+      replacesMode: 'named',
+      counts: { endedAccessTokens: 1, disabledUsers: 0 },
+    });
+    expect(readFileSync(backupCore).equals(original)).toBe(true);
+    const core = new Database(coreDbPath(restored), { fileMustExist: true });
+    try {
+      expect(readCoreJournal(core, () => new Database(':memory:')).current).toBe(true);
+      const use = (expectedHash: string) =>
+        controlStoreFor(core).write((tx) =>
+          verifyAndRecordOpenKitAccessTokenUseInTx(tx, { expectedHash })
+        );
+      expect(use(kept.tokenHash)).toMatchObject({ tokenId: kept.tokenId });
+      expect(use(ended.tokenHash)).toBeNull();
+      expect(listAppliedNativeMigrationIds(core, 'core').at(-1)).toBe(
+        'core_0019_drop_unused_token_run_subject'
+      );
+      expect(
+        core.prepare("SELECT name FROM pragma_table_info('openkit_access_tokens')").pluck().all()
+      ).not.toContain('run_subject_json');
+    } finally {
+      core.close();
+    }
+  });
+
+  // A-STO-35. A refused staged upgrade cannot publish a less restricted token.
+  it('refuses a sealed Core 0018 backup with a stored subject before publishing the target', async () => {
+    const { backupRoot, backupCore } = await sealedTokenBackup('encoded null');
+    const original = readFileSync(backupCore);
+    const restored = join(tempDir('openkit-token-refusal-'), 'restored');
+    await expect(
+      restoreDataRootBackup({ backupRoot, dataRoot: restored, replaces: 'none' }).then(
+        () => 'published'
+      )
+    ).rejects.toThrow(/migration=core_0019_drop_unused_token_run_subject;/);
+    expect(existsSync(restored)).toBe(false);
+    expect(readFileSync(backupCore).equals(original)).toBe(true);
   });
 
   it('refuses unknown, changed, gapped, schema-mismatched, and later-version Core databases before writing anything, with truthful messages', async () => {
