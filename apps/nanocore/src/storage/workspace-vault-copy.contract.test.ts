@@ -5,6 +5,9 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { membershipCopy } from '../auth/membership-copy.js';
+import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
+import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
+import { workspaceSettingsKey } from '../config/workspace-config-lookup.js';
 import { fixtureMaterial, installWorkspaceMoveCopy } from '../test-support/vault-values.js';
 import type { WorkerHolderPlace } from '../vault/program-place.js';
 import { vaultCopy } from '../vault/vault-copy.js';
@@ -13,12 +16,15 @@ import { keepCurrentVault } from '../vault/vault-restore-merge.js';
 import {
   createVaultGrantOffMain,
   createVaultReferenceOffMain,
+  readVaultItem,
   rebindWorkspaceVaultReferenceOffMain,
   revokeVaultReferenceOffMain,
 } from '../vault/vault-storage.js';
+import { invalidateVaultValue, writeVaultValue } from '../vault/vault-value-rows.js';
 import { workspaceBackupDir } from '../workspace/workspace-backup-bundle.js';
 import { copyWorkspaceTree, publishWorkspaceBackup } from '../workspace/workspace-backup-files.js';
 import { provesDamage } from '../workspace/workspace-damage.js';
+import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { controlStoreFor } from './control-store.js';
 import { ControlStoreBusyError } from './control-store-config.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
@@ -121,6 +127,167 @@ function restore(target: string, readable = true) {
   );
   return new Database(target, { readonly: true });
 }
+
+// A-VLT-14, A-VLT-23, A-VLT-30. A retained login has no live exchange in these copies.
+async function retainedLogin() {
+  const owner = { ownerScope: 'workspace', workspaceId: fixture.workspaceId } as const;
+  const referenceId = allocateEntityId('vault');
+  const sealed = fixtureMaterial(owner, referenceId, 1);
+  const started = '2026-12-26T09:00:00.000Z';
+  await createVaultReferenceOffMain(fixture.dataRoot, {
+    ...owner,
+    actor,
+    referenceId,
+    displayName: 'Saved login',
+    secretKind: 'mcp-credential',
+    sealed,
+    now: () => started,
+  });
+  const session = {
+    verifiedAccount: 'account',
+    expiresAt: '2026-12-27T09:00:00.000Z',
+    invalidatedAt: null,
+    login: {
+      loginVersion: 1,
+      loginStartedAt: started,
+      fields: [{ id: 'value', required: true, expiresAt: '2026-12-26T15:00:00.000Z' }],
+    },
+  };
+  controlStoreFor(fixture.workspace).write((tx) =>
+    writeVaultValue(tx, referenceId, 1, sealed, started, session)
+  );
+  return { owner, referenceId, session };
+}
+
+it('clears login fields and material only in the portable copy', async () => {
+  const { owner, referenceId, session } = await retainedLogin();
+  const { dataRoot, workspace } = fixture;
+  expect((await readVaultItem(dataRoot, owner, referenceId))?.session).toEqual(session);
+  const file = join(dataRoot, 'portable.sqlite');
+  snapshotSqliteToPortableCopy(workspace.name, file, { scrubVault: makeVaultHistoryInert });
+  const db = new Database(file, { readonly: true });
+  try {
+    expect(db.prepare('SELECT 1 FROM vault_session_fields').get()).toBeUndefined();
+    expect(db.prepare('SELECT 1 FROM vault_material').get()).toBeUndefined();
+  } finally {
+    db.close();
+  }
+  expect((await readVaultItem(dataRoot, owner, referenceId))?.session).toEqual(session);
+});
+
+// The full copy check reads the initial settings of the Workspace as well as the Vault.
+function initializeCopiedSettings() {
+  const { workspaceId, workspace } = fixture;
+  const key = workspaceSettingsKey(workspaceId);
+  controlStoreFor(workspace).write((tx) =>
+    initializeConfigRevisionInTx(tx, workspaceSettingsKindDescriptor, {
+      key,
+      document: workspaceSettingsKindDescriptor.parseDocument({ schemaVersion: 2 }, key).document,
+      origin: 'shipped-defaults',
+      publishedAt: now,
+      targetGeneration: '1',
+      auditEventId: allocateEntityId('aud'),
+    })
+  );
+}
+
+it.each(['missing field', 'different field', 'different version'] as const)(
+  'marks Vault history unreadable for a %s in the stored login',
+  async (damage) => {
+    const { referenceId } = await retainedLogin();
+    const { workspace, workspaceId, dataRoot } = fixture;
+    initializeCopiedSettings();
+    const unreadable = () =>
+      readWorkspaceCopyDatabase(workspace.name, (tx) =>
+        findUnreadableRecords(
+          WORKSPACE_RECORDS,
+          new WorkspaceCopy(workspaceId, dataRoot, new Set(), tx)
+        )
+      );
+    expect(await unreadable()).toEqual([]);
+    if (damage === 'missing field') {
+      workspace.prepare('DELETE FROM vault_session_fields WHERE reference_id=?').run(referenceId); // write-time-exception: damage a retained login by losing its required field
+    } else if (damage === 'different field') {
+      workspace
+        .prepare("UPDATE vault_session_fields SET field_id='other' WHERE reference_id=?")
+        .run(referenceId); // write-time-exception: the Vault writer refuses undeclared fields even at the same count
+    } else {
+      workspace
+        .prepare('UPDATE vault_session_fields SET material_version=2 WHERE reference_id=?')
+        .run(referenceId); // write-time-exception: the owner cannot attach deadlines from another version
+    }
+    expect((await unreadable()).map((failure) => failure.records)).toEqual(['Vault history']);
+  }
+);
+
+it.each(['missing item', 'different selected version'] as const)(
+  'refuses orphaned login fields on whole restore with no predecessor and a %s',
+  async (damage) => {
+    const { referenceId } = await retainedLogin();
+    const { workspace } = fixture;
+    if (damage === 'missing item') {
+      workspace.prepare('DELETE FROM vault_references WHERE reference_id=?').run(referenceId); // write-time-exception: simulate a lost item while material and field still match
+    } else {
+      workspace
+        .prepare('UPDATE vault_references SET current_version=2 WHERE reference_id=?')
+        .run(referenceId); // write-time-exception: the item cannot select a newer version without replacing the material
+    }
+    const target = capture();
+    expect(() =>
+      finishRestoredWorkspaceGeneration(target, (write) =>
+        write((tx) => keepCurrentVault(tx, null, { now, restoreId: requestId }))
+      )
+    ).toThrow(/Vault.*(?:material|version)/i);
+    expect(existsSync(target)).toBe(false);
+  }
+);
+
+it('refuses a different deadline for the same selected login during Workspace restore', async () => {
+  const { referenceId } = await retainedLogin();
+  const target = capture();
+  fixture.workspace
+    .prepare('UPDATE vault_session_fields SET expires_at=NULL WHERE reference_id=?')
+    .run(referenceId); // write-time-exception: the owner cannot remove a proved deadline at the same version
+  expect(() => restore(target)).toThrow(/inconsistent vault session/i);
+  expect(existsSync(target)).toBe(false);
+});
+
+it.each(['backup', 'current'] as const)(
+  'preserves the earlier rejection from the %s on equal-version Workspace restore',
+  async (earlier) => {
+    const { referenceId, session } = await retainedLogin();
+    const target = capture();
+    const first = '2026-12-26T10:00:00.000Z';
+    const later = '2026-12-26T11:00:00.000Z';
+    const end = (db: Database.Database, at: string) =>
+      controlStoreFor(db).write((tx) => invalidateVaultValue(tx, referenceId, 1, at));
+    const backup = new Database(`${target}.creating`, { fileMustExist: true });
+    try {
+      expect(end(backup, earlier === 'backup' ? first : later)).toBe(true);
+    } finally {
+      backup.close();
+    }
+    expect(end(fixture.workspace, earlier === 'current' ? first : later)).toBe(true);
+    const db = restore(target);
+    try {
+      expect(
+        db
+          .prepare(
+            'SELECT session_invalidated_at, login_started_at FROM vault_material WHERE reference_id=?'
+          )
+          .get(referenceId)
+      ).toEqual({ session_invalidated_at: first, login_started_at: session.login.loginStartedAt });
+      expect(
+        db
+          .prepare('SELECT expires_at FROM vault_session_fields WHERE reference_id=?')
+          .pluck()
+          .get(referenceId)
+      ).toBe(session.login.fields[0]!.expiresAt);
+    } finally {
+      db.close();
+    }
+  }
+);
 
 it('keeps use history outside the Workspace without a holder location or a stop request', async () => {
   const live = await item();

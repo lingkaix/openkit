@@ -2534,6 +2534,63 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     };
   }
 
+  // A-PRT-73, A-VLT-12. The ordinary grant and MCP binding survive a full rotation.
+  it('requires fresh person consent when only the selected material version changes', async () => {
+    const { workspaceId, member, administrator } = team;
+    const received: string[] = [];
+    const stub = await createMcpHttpStub({
+      toolNames: ['read_note', 'write_note'],
+      onCall: (message) => received.push(message),
+    });
+    try {
+      const { core, memberAgent, server, writeSummary } = await openPersonSession(stub, received);
+      const requestId = randomUUID();
+      const input: Issue = {
+        workspaceId,
+        key: writeSummary.key,
+        version: writeSummary.version,
+        bindingRevision: writeSummary.bindingRevision,
+        arguments: { message: 'write' },
+        requestId,
+      };
+      const send = () => memberAgent.call('action.call', input, requestId);
+      const asked = await expectRefused(send(), 'approval_required');
+      const { details } = asked.answer as {
+        details: { approvalRequestId: string; threadId: string; turnId: string };
+      };
+      ok(
+        await core.call(
+          'vault.secret-rotate',
+          {
+            workspaceId,
+            referenceId: server.personReferenceId,
+            material: randomUUID(),
+          },
+          administrator.session
+        )
+      );
+      const contacts = stub.observedHeaders.length;
+      ok(
+        await core.call(
+          'approval.respond',
+          { workspaceId, ...details, decision: 'granted' },
+          member.session
+        )
+      );
+      await expect
+        .poll(async () => (await send()).answer.code, { timeout: 15_000 })
+        .toBe('action_not_run');
+      expect(stub.observedHeaders).toHaveLength(contacts);
+      expect(received).toEqual(['before']);
+
+      const fresh = randomUUID();
+      await approveAndWait(core, memberAgent, member, { ...input, requestId: fresh }, fresh);
+      expect(received).toEqual(['before', 'write']);
+    } finally {
+      await stub.close();
+    }
+  });
+
   it('shows an authorized login lapse on description, hides it from an outsider, and refuses the later call without approval', async () => {
     const received: string[] = [];
     const stub = await createMcpHttpStub({
