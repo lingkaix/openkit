@@ -22,7 +22,9 @@ import {
   operationHttpPath,
   operationModelInput,
   operationToolName,
+  operationUsesBootstrapSecret,
   PRODUCT_OPERATION_DEFINITIONS,
+  WORKSPACE_OPERATION_DEFINITIONS,
 } from './operation-definitions.js';
 import { VAULT_OPERATION_DEFINITIONS } from './vault-operations.js';
 import { WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS } from './workspace-lifecycle-operations.js';
@@ -379,6 +381,38 @@ describe('protocol static operation metadata parity', () => {
     expect(Object.isFrozen(OPERATION_METADATA)).toBe(true);
     expect(Object.isFrozen(NON_API_EXPOSURE_METADATA)).toBe(true);
     expect(Object.isFrozen(VAULT_OPERATION_IDS)).toBe(true);
+  });
+
+  it('preserves Workspace creation policy and Workspace read admission', () => {
+    for (const operations of [WORKSPACE_OPERATION_DEFINITIONS, OPERATION_DEFINITIONS]) {
+      expect(operations['workspace.create']).toMatchObject({
+        policyOperation: 'workspace.write',
+        mutating: true,
+      });
+      expect(operations['workspace.read'].scope).toEqual({
+        kind: 'body-workspace',
+        field: 'workspaceId',
+      });
+    }
+  });
+
+  it('selects bootstrap admission exclusively from App credentials', () => {
+    const bootstrap = OPERATION_DEFINITIONS['bootstrap.consume'];
+    expect(bootstrap.credentials).toEqual(['bootstrap-secret']);
+    expect(operationUsesBootstrapSecret({ ...bootstrap, credentials: ['user-session'] })).toBe(
+      false
+    );
+    for (const [id, definition] of Object.entries(OPERATION_DEFINITIONS))
+      expect(operationUsesBootstrapSecret(definition), id).toBe(id === 'bootstrap.consume');
+  });
+
+  it('preserves the native MCP dispatch stages defined by Mediation', () => {
+    expect(OPERATION_REGISTRY['mcp.call-tool'].stages).toEqual([
+      'propose',
+      'decide',
+      'commit',
+      'completed',
+    ]);
   });
 
   it('rejects missing, extra, changed, or stale metadata entries as negative controls', () => {
