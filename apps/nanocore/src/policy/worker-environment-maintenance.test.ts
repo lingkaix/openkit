@@ -119,6 +119,8 @@ describe('Worker environment maintenance in Server Policy', () => {
     const active = validatePolicyDocument(document(permission));
     const head = {
       headRevisionId: 'first',
+      origin: 'publication' as const,
+      installationAuditId: null,
       contentDigest: policyDigest(active),
       document: active,
       shippedDefaultsApply: false,

@@ -133,14 +133,12 @@ describe('stored retired discord and notification route-group switches', () => {
         expect(
           PolicyInterception.isExposureAvailable({
             coreDb: coreOwner,
-            policy: closed,
             exposure: CHANNEL_EXPOSURE,
           })
         ).toBe(false);
         expect(
           PolicyInterception.isExposureAvailable({
             coreDb: coreOwner,
-            policy: closed,
             exposure: MCP_EXPOSURE,
           })
         ).toBe(true);
@@ -150,7 +148,6 @@ describe('stored retired discord and notification route-group switches', () => {
       expect(
         PolicyInterception.isExposureAvailable({
           coreDb: coreOwner,
-          policy: none,
           exposure: CHANNEL_EXPOSURE,
         })
       ).toBe(true);
@@ -177,7 +174,6 @@ describe('stored retired discord and notification route-group switches', () => {
         expect(
           PolicyInterception.isExposureAvailable({
             coreDb: coreOwner,
-            policy: closed,
             exposure: CHANNEL_EXPOSURE,
           })
         ).toBe(false);
@@ -187,7 +183,6 @@ describe('stored retired discord and notification route-group switches', () => {
       expect(
         PolicyInterception.isExposureAvailable({
           coreDb: coreOwner,
-          policy: none,
           exposure: CHANNEL_EXPOSURE,
         })
       ).toBe(true);

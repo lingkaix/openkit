@@ -11,7 +11,7 @@ import type {
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { findActionReceiptOffMain } from '../capability/gateway-storage.js';
 import {
   checkConnectorProposal,
@@ -51,7 +51,6 @@ import type { OperationAdmissionOwner } from '../operation-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { registerLoadedServerPolicy } from '../policy/admitted-document.js';
 import { OPENKIT_GENERATIVE_MCP_ID } from '../runtime/built-in-tool-servers.js';
 import { workerEntry } from '../runtime/worker-operation-entry.js';
 import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
@@ -425,8 +424,6 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
   it('enforces Worker audience on zero-secret tools, mid-pagination revocation, unknown write after reopening storage, recovery without resend on identical or changed input, disclosure recheck, 412 precondition, and 302 redirect refusal', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
-    const { compiledServerPolicy } = (await openRuntimeConfig({ dataRoot })).current();
-    onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const digest = compileConnectorDeclaration(decl).digest;
 
@@ -832,8 +829,6 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
   it('cancels before send with zero external calls and invalidates pending consent on A -> B -> A version switch with zero stale sends', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
-    const { compiledServerPolicy } = (await openRuntimeConfig({ dataRoot })).current();
-    onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const declA = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const declB = makeDeclaration({ authKind: 'none', versionHeader: '2026-02' });
     const digestA = compileConnectorDeclaration(declA).digest;
@@ -1016,8 +1011,6 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
   it('produces real Worker connector pins through readWorkerConnectorSupply -> AEP -> workerEntry and denies unpinned or stale pins', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
-    const { compiledServerPolicy } = (await openRuntimeConfig({ dataRoot })).current();
-    onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const digest = compileConnectorDeclaration(decl).digest;
     const admin = await supplyAdministrator(dataRoot, team.administrator.userId);

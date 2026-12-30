@@ -1096,7 +1096,7 @@ describe('Policy Tier 1 storage contracts', () => {
         expect(() =>
           PolicyInterception.isConversationAvailable({
             coreDb: owner,
-            policy,
+            ...{ policy },
             store: threadStore,
             actor: localActor,
             workspaceId,
@@ -1106,7 +1106,7 @@ describe('Policy Tier 1 storage contracts', () => {
       expect(() =>
         PolicyInterception.isExposureAvailable({
           coreDb: owner,
-          policy: exposureSwitchPolicy,
+          ...{ policy: exposureSwitchPolicy },
           exposure: channelExposure,
         })
       ).toThrow(OperationError);
@@ -1122,7 +1122,7 @@ describe('Policy Tier 1 storage contracts', () => {
             expect(
               PolicyInterception.isConversationAvailable({
                 coreDb: owner,
-                policy,
+                ...{ policy },
                 store: threadStore,
                 actor: localActor,
                 workspaceId,
@@ -1132,7 +1132,7 @@ describe('Policy Tier 1 storage contracts', () => {
             expect(
               PolicyInterception.isExposureAvailable({
                 coreDb: owner,
-                policy,
+                ...{ policy },
                 exposure: channelExposure,
               })
             ).toBe(channel);
@@ -1629,7 +1629,11 @@ describe('Policy Tier 1 storage contracts', () => {
     ] as const;
     for (const [candidate, cached] of inputs) {
       await expect(
-        readAdmittedPolicyDocumentOffMain(dataRoot, candidate, cached)
+        Reflect.apply<undefined, [string, unknown, unknown], Promise<PolicyDocumentV1>>(
+          readAdmittedPolicyDocumentOffMain,
+          undefined,
+          [dataRoot, candidate, cached]
+        )
       ).rejects.toMatchObject({ code: 'policy_admission_unavailable', status: 503 });
     }
 
@@ -1655,7 +1659,11 @@ describe('Policy Tier 1 storage contracts', () => {
     );
     controlStoreFor(imported.sqlite).closeClean();
     for (const [candidate, cached] of inputs) {
-      const active = await readAdmittedPolicyDocumentOffMain(dataRoot, candidate, cached);
+      const active = await Reflect.apply<
+        undefined,
+        [string, unknown, unknown],
+        Promise<PolicyDocumentV1>
+      >(readAdmittedPolicyDocumentOffMain, undefined, [dataRoot, candidate, cached]);
       expect(active).toEqual(captured);
       expect(active.groups?.[0]?.members).toEqual([]);
     }

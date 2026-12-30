@@ -121,7 +121,6 @@ it('keeps Workspace use history after a move without waiting for holders at the 
       dataRoot,
       vaultUnlockState: createVaultUnlockState({ dataRoot }),
       policyInterception: new PolicyInterception(),
-      readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
       stopWorkersOf: async (launches) => {
         stopped.push(...launches);
         return new Map();

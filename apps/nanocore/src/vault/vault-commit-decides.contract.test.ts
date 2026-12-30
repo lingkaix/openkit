@@ -157,7 +157,6 @@ const operations = () => {
     dataRoot,
     vaultUnlockState: vault,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf: async (ids) => new Map(ids.map((id) => [id, 'proved' as const])),
     closeMcpCredentialGrants: async () => {},
   });

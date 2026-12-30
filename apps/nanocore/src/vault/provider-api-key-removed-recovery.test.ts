@@ -140,7 +140,6 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
         dataRoot,
         vaultUnlockState: vault,
         policyInterception: new PolicyInterception(),
-        readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
         stopWorkersOf: async (ids) => new Map(ids.map((id) => [id, 'proved' as const])),
         closeMcpCredentialGrants: async () => {},
       });
