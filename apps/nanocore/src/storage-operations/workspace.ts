@@ -215,6 +215,7 @@ import {
   channelsSettled,
   hasOpenChannelRefusal,
 } from '../workspace/channel-refusal.js';
+import { publicWorkspaceRepositoryUrl } from '../workspace/repository-source.js';
 import {
   DATABASE_CHECK,
   ServerWorkspaceBackupPurposeSchema,
@@ -10481,7 +10482,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             : {}),
           ...(record?.dataRoot !== undefined ? { dataRoot: record.dataRoot } : {}),
         });
-      if (!parsed.success || !isPublicGitHubRepositoryUrl(parsed.data.url)) {
+      if (!parsed.success || publicWorkspaceRepositoryUrl(parsed.data.url) !== parsed.data.url) {
         throw refusal('invalid_request', 'workspace-repository-supply-input', 'validate');
       }
       return { caller, ...parsed.data };
@@ -10602,7 +10603,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           only.repository?.role === 'primary' &&
           only.repository.worktreeMode === 'public-readonly' &&
           only.locator.kind === 'git' &&
-          isPublicGitHubRepositoryUrl(only.locator.url) &&
+          publicWorkspaceRepositoryUrl(only.locator.url) === only.locator.url &&
           only.locator.commit.length === 40;
         if (!isManagedAttachment || only.locator.kind !== 'git' || only.locator.url !== input.url) {
           throw refusal('conflict', 'workspace-repository-supply-unavailable', 'execute');
