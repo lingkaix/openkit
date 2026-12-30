@@ -16,6 +16,7 @@ import { mayUseThread } from '../history/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { readWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
 import { pageBytesContainCredentialPattern } from '../knowledge/credential-review.js';
+import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import {
   authorizedWorkspaceSet,
@@ -218,7 +219,8 @@ export function createAgentNativeEnvironmentService(input: {
 
   return {
     view,
-    async update(actor: Actor, unsafeRequest: unknown) {
+    async update(context: AdmittedOperationContext, unsafeRequest: unknown) {
+      const actor = publicOperationActor(context);
       const parsedRequest = UpdateAgentNativeEnvironmentRequestSchema.safeParse(unsafeRequest);
       if (!parsedRequest.success)
         throw new OperationError('invalid_request', 'Agent environment update is invalid.', 400);
@@ -269,6 +271,8 @@ export function createAgentNativeEnvironmentService(input: {
           requestId: randomUUID(),
           reason: `Update native environment for Agent ${manifest.id}`,
           actor: toStoragePolicyActor(actor),
+          actorRef: context.actorRef,
+          caller: context.caller,
           serverMode: input.mode === 'server',
         })
         .catch((error: unknown) => {

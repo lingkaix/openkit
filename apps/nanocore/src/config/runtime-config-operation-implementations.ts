@@ -14,7 +14,7 @@ export function createRuntimeConfigOperationImplementations(
     'runtime.agent-environment-read': (input, context) =>
       nativeEnvironment.view(publicOperationActor(context), input.agentId),
     'runtime.agent-environment-update': (input, context) =>
-      nativeEnvironment.update(publicOperationActor(context), input),
+      nativeEnvironment.update(context, input),
     'runtime.schemas': (_input, context) => {
       publicOperationActor(context);
       return RuntimeConfigSchemaCatalogResponseSchema.parse({
