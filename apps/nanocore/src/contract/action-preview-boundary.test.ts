@@ -327,7 +327,6 @@ it('A-POL-119/124: a restricted Workspace name holds shared re-entry even after 
     );
   const local = ok(await core.call('catalog.read', { workspaceId }, operator));
   const disabled = ok(await shared(true, local.readSet));
-  const held = ok(await core.call('catalog.read', { workspaceId }, operator)).readSet;
   await core.stop();
   await arrangePolicy(dataRoot, administrator.userId, [
     {
@@ -353,6 +352,7 @@ it('A-POL-119/124: a restricted Workspace name holds shared re-entry even after 
     },
   ]);
   core = await startCore({ dataRoot, mode: 'server' });
+  const held = ok(await core.call('catalog.read', { workspaceId }, operator)).readSet;
   const replay = await shared(false, held);
   expect(replay.status).toBe(403);
   expect(ok(await core.call('catalog.read', { workspaceId }, operator)).revision).toBe(

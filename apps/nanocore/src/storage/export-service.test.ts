@@ -20,6 +20,7 @@ import {
   readWorkspaceCatalogOffMain,
 } from '../catalog/supply-storage.js';
 import { legacyMixedServerConfigPath } from '../config/boot-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { artifactStorageOperations } from '../history/artifact-storage-operations.js';
@@ -44,13 +45,13 @@ import {
 } from '../workspace/export-service.js';
 import { WORKSPACE_EXPORT_MANIFEST_FILE } from '../workspace/workspace-archive.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
+import { prepareDatabases } from './boot-preparation.js';
 import { CONTENT_BODY_LIMITS } from './content-body.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
-import { applyMigrations } from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { workspaceTarget } from './workspace-target.js';
 
@@ -106,6 +107,10 @@ async function openWorkspace() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-export-'));
   roots.push(dataRoot);
   ensureLayout(dataRoot);
+  await prepareDatabases(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   const [ownerId, adminId, otherAdminId] = [
     allocateEntityId('usr'),
     allocateEntityId('usr'),
@@ -113,7 +118,6 @@ async function openWorkspace() {
   ];
   const core = openCoreDb(dataRoot);
   try {
-    applyMigrations(core);
     const user = core.sqlite.prepare(
       `INSERT INTO users
          (id, display_name, email, email_verified, kind, status, created_at, updated_at)
