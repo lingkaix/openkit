@@ -1100,9 +1100,6 @@ export class SettingsChangeStore {
         throw new UnfinishedSettingsChangeError(unfinished.changeId, unfinished.label);
       }
     }
-    const started = this.dispatch(changeId, { type: 'SEND_START' });
-    if (started.phase !== 'sending') return started;
-    return this.executeChange(changeId, client, started.change, started.attemptCount, options);
   }
 
   async reviewAndSend(
@@ -1120,21 +1117,6 @@ export class SettingsChangeStore {
     const reviewed = this.review(changeId, input, draftFingerprint);
     if (reviewed.phase !== 'reviewed') return reviewed;
     return this.send(changeId, client, options);
-  }
-
-  async repeatUnknown(
-    changeId: string,
-    client: CoreClient,
-    options?: {
-      readonly initialProviderApiKey?: string;
-      readonly onCommitted?: (state: Extract<SettingsChangeState, { phase: 'committed' }>) => void;
-      readonly onRefused?: (state: Extract<SettingsChangeState, { phase: 'refused' }>) => void;
-    }
-  ): Promise<SettingsChangeState> {
-    this.clearRepeatNoticesFor(changeId);
-    const started = this.dispatch(changeId, { type: 'REPEAT_SEND_START' });
-    if (started.phase !== 'sending') return started;
-    return this.executeChange(changeId, client, started.change, started.attemptCount, options);
   }
 
   /** Reads current head while remaining Unknown (never settles Unknown; used e.g. for key-set version display). */
