@@ -1,10 +1,14 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { dirname, join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   createDefaultWorkerMcpGateway,
   type WorkerMcpGatewayServerInput,
 } from '../capability/worker-mcp-gateway.js';
+import { openBoundMcpCredentials } from '../runtime/team-tool-credentials.js';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   type Core,
   copyRoot,
@@ -15,6 +19,9 @@ import {
 } from '../test-support/core-process.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
 import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
+import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
+import { getGrantedReferenceOffMain, getVaultGrantOffMain } from '../vault/vault-storage.js';
+import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 
 /**
  * Contract proofs for M3 Sprint (#955, #1116, and ordinary /mcp connector check):
@@ -30,6 +37,7 @@ let core: Core;
 
 beforeAll(async () => {
   team = await seedTeam();
+  await placeVaultKey(team.dataRoot);
   core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
 });
 
@@ -68,7 +76,70 @@ describe('M3 #1116 two personal accounts on one synthetic server', () => {
       },
     });
 
-    const gateway = createDefaultWorkerMcpGateway({ dataRoot: core.dataRoot });
+    const dataRoot = await copyRoot(team.dataRoot);
+    const caseCore = await startCore({ dataRoot, mode: 'server' });
+    const operator = await openOperator(caseCore, team.administrator);
+    const origin = new URL(stub.url).origin;
+    const createAccount = async (material: string) => {
+      const referenceId = ok(
+        await caseCore.call(
+          'vault.server-mcp-secret-create',
+          { material, destinations: [origin] },
+          operator
+        )
+      ).referenceId;
+      const grantId = ok(
+        await caseCore.call(
+          'vault.server-mcp-grant-create',
+          { referenceId, destination: origin },
+          operator
+        )
+      ).grantId;
+      return { referenceId, grantId };
+    };
+    const accountA = await createAccount(accountAToken);
+    const accountB = await createAccount(accountBToken);
+    await caseCore.stop();
+    const vault = createVaultUnlockState({ dataRoot });
+    await vault.unlock({ keyFilePath: join(dirname(team.dataRoot), 'vault-key') });
+    const openAccount = (grantId: string) =>
+      openBoundMcpCredentials(dataRoot, {
+        actor: { kind: 'user', id: team.administrator.userId },
+        requireCurrent: async (_slot, currentGrantId) => {
+          const grant = await getVaultGrantOffMain(
+            dataRoot,
+            { ownerScope: 'server' },
+            currentGrantId
+          );
+          const reference =
+            grant && (await getGrantedReferenceOffMain(dataRoot, grant, team.administrator.userId));
+          if (!grant || !reference) throw new Error('Server MCP grant is unavailable.');
+          return { grant, reference, backend: vault.backend() };
+        },
+        callId: allocateEntityId('cap'),
+        workspaceId: team.workspaceId,
+        isShared: true,
+        agentId: null,
+        launchId: null,
+        logEvent: 'test.m3-mcp',
+        refusalCode: 'forbidden',
+        refusalStatus: 403,
+        refusalMessage: 'MCP credential is unavailable.',
+        bindings: [
+          {
+            slot: 'token',
+            vaultGrantId: grantId,
+            sink: { kind: 'header', name: 'Authorization' },
+            presentation: 'bearer',
+          },
+        ],
+        endpoint: stub.url,
+        operation: 'mcp.list-tools',
+      });
+    const openedA = await openAccount(accountA.grantId);
+    const openedB = await openAccount(accountB.grantId);
+    if (!openedA.material || !openedB.material) throw new Error('Missing account material.');
+    const gateway = createDefaultWorkerMcpGateway({ dataRoot });
     const sharedServer: WorkerMcpGatewayServerInput['server'] = {
       id: 'shared-synthetic-mcp',
       scope: 'server',
@@ -87,6 +158,10 @@ describe('M3 #1116 two personal accounts on one synthetic server', () => {
       server: sharedServer,
       sessionPartition: 'person-action',
       accountPartition: 'usr_personal_a',
+      credentialGrantIds: openedA.grantIds,
+      credentialVersions: openedA.credentialVersions,
+      credentials: openedA.material,
+      recheckCredentials: openedA.recheckCredentials,
     };
 
     const accountBInput: WorkerMcpGatewayServerInput = {
@@ -94,6 +169,10 @@ describe('M3 #1116 two personal accounts on one synthetic server', () => {
       server: sharedServer,
       sessionPartition: 'person-action',
       accountPartition: 'usr_personal_b',
+      credentialGrantIds: openedB.grantIds,
+      credentialVersions: openedB.credentialVersions,
+      credentials: openedB.material,
+      recheckCredentials: openedB.recheckCredentials,
     };
 
     try {
@@ -106,6 +185,7 @@ describe('M3 #1116 two personal accounts on one synthetic server', () => {
       expect(accountBTools.tools.map((tool) => tool.name)).toContain('echo');
 
       // Revoke ONLY Account A's grant while Account A's refresh is still in flight.
+      const revokeA = gateway.closeCredentialGrants?.([accountA.grantId]) ?? Promise.resolve();
       releaseAccountARefresh();
       await Promise.allSettled([accountARefresh, revokeA]);
 
@@ -132,6 +212,8 @@ describe('M3 #1116 two personal accounts on one synthetic server', () => {
       releaseAccountARefresh();
       await gateway.close();
       await stub.close();
+      vault.lock();
+      await shutdownCoreStorageClient(dataRoot);
     }
   });
 });

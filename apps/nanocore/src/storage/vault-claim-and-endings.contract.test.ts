@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 import { WORKER_CREDENTIAL_FILE_REQUIREMENT } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { OpenAICompatibleProviderError } from '../llm/openai-compatible-client.js';
 import {
   createProviderCredentialAuthorityChecker,
@@ -13,7 +13,10 @@ import {
 import { readWorkerHolderEndProofsOffMain } from '../runtime/execution-turn-storage-ops.js';
 import { openWorkerSecrets, readWorkerSecretSupply } from '../runtime/worker-secrets.js';
 import { reviewedStorageRestore } from '../test-support/confirmed-workspace-restore.js';
-import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import {
+  createLocalWorkspaceFixture,
+  createWorkspaceFixture,
+} from '../test-support/workspace-fixture.js';
 import {
   type CredentialHoldersInspection,
   reconcileEmergencyHolders,
@@ -45,6 +48,7 @@ import {
   advanceVaultReferenceOffMain,
   checkServerProviderVaultEligibilityOffMain,
   clearStopRequestedUsesOffMain,
+  createVaultGrantCommandOffMain,
   createVaultGrantOffMain,
   createVaultReferenceOffMain,
   createVaultUseRecordOffMain,
@@ -53,15 +57,20 @@ import {
   getVaultReferenceOffMain,
   getVaultUseRecordOffMain,
   hasOpenStopRequestForLaunchOffMain,
+  inspectSession,
+  invalidateSession,
   listOpenStopRequestedUsesOffMain,
+  listVaultGrantsOffMain,
   listVaultUseRecordsOffMain,
   markUseIdsStopRequestedOffMain,
+  readVaultItem,
   revokeVaultReferenceOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
 import { restoreWorkspaceWithChoice } from '../workspace/workspace-restore-evidence.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { serverStoragePath } from './fs-layout.js';
@@ -2368,5 +2377,222 @@ describe('Vault single-step claim, one-commit endings and holder proofs', () => 
     expect(rereadB?.stopRequestedAt).toBe(reqTs);
     expect(rereadB?.holderEndedAt).toBe(tsB);
     expect(rereadB?.holderEndProof).toBe('later-epoch');
+  });
+
+  async function workspaceSession() {
+    const fixture = await createLocalWorkspaceFixture();
+    onTestFinished(() => fixture.close());
+    const actor = { kind: 'user', id: fixture.memberIds[0]! } as const;
+    const unlock = createVaultUnlockState({ dataRoot: fixture.dataRoot });
+    onTestFinished(() => {
+      unlock.lock();
+    });
+    const backend = await unlock.unlock({ masterKey: randomBytes(32) });
+    const wsOwner = { ownerScope: 'workspace' as const, workspaceId: fixture.workspaceId };
+    const refId = allocateEntityId('vault');
+    const created = await backend.storeFields!(
+      {
+        referenceId: refId,
+        declarations: [
+          { id: 'token', type: 'concealed' },
+          { id: 'session', type: 'concealed' },
+        ],
+        fields: [
+          { id: 'token', value: randomUUID() },
+          { id: 'session', value: randomUUID() },
+        ],
+        metadata: wsOwner,
+      },
+      async (_version, sealed) =>
+        (
+          await createVaultReferenceOffMain(fixture.dataRoot, {
+            ...wsOwner,
+            actor: { kind: 'user', id: fixture.memberIds[0]! },
+            referenceId: refId,
+            displayName: 'Workspace MCP session',
+            secretKind: 'mcp-credential',
+            fields: [
+              { id: 'token', type: 'concealed' },
+              { id: 'session', type: 'concealed' },
+            ],
+            workersMayHold: false,
+            peopleMaySee: false,
+            destinations: ['https://mcp.example.invalid'],
+            sealed,
+          })
+        ).reference
+    );
+    const grantId = allocateEntityId('grant');
+    await createVaultGrantOffMain(fixture.dataRoot, {
+      ...wsOwner,
+      grantId,
+      vaultReferenceId: created.referenceId,
+      allowedInjectionPaths: ['gateway-only'],
+      lifetime: 'workspace',
+      field: 'token',
+      destination: 'https://mcp.example.invalid',
+    });
+    const claim = (capabilityCallId = allocateEntityId('cap')) =>
+      claimVaultValue({
+        dataRoot: fixture.dataRoot,
+        backend: unlock.backend(),
+        owner: wsOwner,
+        referenceId: created.referenceId,
+        resolvingPath: 'grant',
+        grantId,
+        field: 'token',
+        injectionPath: 'gateway-only',
+        destination: 'https://mcp.example.invalid',
+        capabilityCallId,
+        actor,
+      });
+    const rotate = () =>
+      backend.rotateFields!(
+        {
+          reference: { ...created, currentVersion: 1 },
+          fields: [
+            { id: 'token', value: 'rotated-token' },
+            { id: 'session', value: 'rotated-session' },
+          ],
+        },
+        async (version, sealed) =>
+          advanceVaultReferenceOffMain(fixture.dataRoot, {
+            owner: wsOwner,
+            actor,
+            referenceId: created.referenceId,
+            currentVersion: version,
+            expectedWriterGeneration: 0,
+            sealed,
+          })
+      );
+
+    const deliver = async () => {
+      const capabilityCallId = allocateEntityId('cap');
+      const { use } = await claim(capabilityCallId);
+      await recordVaultUseDeliveredOffMain(fixture.dataRoot, wsOwner, { useIds: [use.useId] });
+      return {
+        owner: wsOwner,
+        referenceId: created.referenceId,
+        materialVersion: use.materialVersion!,
+        grantId,
+        capabilityCallId,
+        useId: use.useId,
+      };
+    };
+    return { fixture, wsOwner, actor, created, grantId, claim, deliver, rotate };
+  }
+
+  it('refuses unverified replacement on initial and repeated requests without changing ordinary delivery', async () => {
+    const { fixture, wsOwner, actor, created, deliver, rotate } = await workspaceSession();
+    const before = await listVaultGrantsOffMain(fixture.dataRoot, wsOwner, {
+      vaultReferenceId: created.referenceId,
+    });
+    // A delivery grant and a caller-supplied account do not establish a verified selection.
+    const replacementInput = {
+      ...wsOwner,
+      vaultReferenceId: created.referenceId,
+      allowedInjectionPaths: ['gateway-only'] as const,
+      lifetime: 'workspace' as const,
+      field: 'token',
+      destination: 'https://mcp.example.invalid',
+      caller: {
+        kind: 'user' as const,
+        userId: actor.id,
+        isDeploymentAdministrator: true,
+      },
+      actor,
+      commandName: 'vault.grant-create',
+      requestId: randomUUID(),
+      targetCapabilityId: 'connection.refresh',
+      expectedVersion: 1,
+      authorizingActor: { kind: 'local' as const, userId: actor.id },
+      replacement: {
+        program: 'program-1',
+        release: 'release-1',
+        connection: 'connection-1',
+        account: 'account-1',
+        author: actor.id,
+      },
+    };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(
+        createVaultGrantCommandOffMain(fixture.dataRoot, replacementInput)
+      ).rejects.toMatchObject({ status: 403 });
+    }
+    expect(
+      await listVaultGrantsOffMain(fixture.dataRoot, wsOwner, {
+        vaultReferenceId: created.referenceId,
+      })
+    ).toEqual(before);
+    const ordinaryCommand = await createVaultGrantCommandOffMain(fixture.dataRoot, {
+      ...wsOwner,
+      vaultReferenceId: created.referenceId,
+      allowedInjectionPaths: ['gateway-only'],
+      lifetime: 'workspace',
+      field: 'session',
+      destination: 'https://mcp.example.invalid',
+      caller: {
+        kind: 'user',
+        userId: actor.id,
+        isDeploymentAdministrator: true,
+      },
+      actor,
+      commandName: 'vault.grant-create',
+      requestId: randomUUID(),
+    });
+    expect(ordinaryCommand.grantId).toEqual(expect.any(String));
+    const claimed = await deliver();
+    expect(claimed.materialVersion).toBe(1);
+    expect(
+      (await getVaultUseRecordOffMain(fixture.dataRoot, wsOwner, claimed.useId))?.deliveredAt
+    ).toEqual(expect.any(String));
+    const rotated = await rotate();
+    expect(rotated.currentVersion).toBe(2);
+    expect((await deliver()).materialVersion).toBe(2);
+  });
+
+  it('distinguishes a failed session end from a lost acknowledgement and keeps the first end on replay', async () => {
+    const { fixture, wsOwner, created, grantId, claim, deliver } = await workspaceSession();
+    const evidence = await deliver();
+    const storedGrant = await getVaultGrantOffMain(fixture.dataRoot, wsOwner, grantId);
+    expect(storedGrant).not.toBeNull();
+    expect((await inspectSession(fixture.dataRoot, storedGrant!))?.status).toBe('usable');
+    const end = () => invalidateSession(fixture.dataRoot, evidence);
+    const client = getCoreStorageClient(fixture.dataRoot);
+    const write = client.write.bind(client);
+    const boundary = vi.spyOn(client, 'write');
+    try {
+      // Fail one write at the storage boundary, then lose just the acknowledgement of the next.
+      boundary.mockRejectedValueOnce(new ControlStoreWorkerError('unavailable', 'not-committed'));
+      await expect(end()).rejects.toMatchObject({ commit: 'not-committed' });
+      expect((await inspectSession(fixture.dataRoot, storedGrant!))?.status).toBe('usable');
+      boundary.mockImplementationOnce(async (...args) => {
+        await write(...args);
+        throw new ControlStoreWorkerError('commit-unknown', 'unknown');
+      });
+      await expect(end()).resolves.toBe('ended');
+      expect(boundary).toHaveBeenCalledTimes(2);
+    } finally {
+      boundary.mockRestore();
+    }
+    const first = (await readVaultItem(fixture.dataRoot, wsOwner, created.referenceId))?.session
+      ?.invalidatedAt;
+    expect(first).toEqual(expect.any(String));
+    await expect(end()).resolves.toBe('ended');
+    expect(
+      (await readVaultItem(fixture.dataRoot, wsOwner, created.referenceId))?.session?.invalidatedAt
+    ).toBe(first);
+    expect((await inspectSession(fixture.dataRoot, storedGrant!))?.status).toBe('login-required');
+    await expect(claim()).rejects.toMatchObject({ refusalCode: 'login-required' });
+  });
+
+  it('refuses stale use evidence after rotation and keeps the current session usable', async () => {
+    const { fixture, wsOwner, grantId, deliver, rotate } = await workspaceSession();
+    const prior = await deliver();
+    await rotate();
+    expect(await invalidateSession(fixture.dataRoot, prior)).toBe('stale');
+    expect((await deliver()).materialVersion).toBe(2);
+    const current = await getVaultGrantOffMain(fixture.dataRoot, wsOwner, grantId);
+    expect((await inspectSession(fixture.dataRoot, current!))?.status).toBe('usable');
   });
 });

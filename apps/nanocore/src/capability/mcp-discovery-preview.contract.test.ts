@@ -163,7 +163,7 @@ async function previewDiscovery(
   upstream: McpHttpStub,
   tool: RegisteredTool,
   credentialBindings: readonly PreviewCredentialBinding[],
-  overrides: { readonly expectedRevision?: number } = {}
+  overrides: { readonly expectedRevision?: number; readonly timeoutMs?: number } = {}
 ): Promise<{ readonly reply: Reply; readonly presented: readonly (string | null)[] }> {
   const before = upstream.observedHeaders.length;
   const reply = await core.call(
@@ -175,7 +175,7 @@ async function previewDiscovery(
       expectedRevision: overrides.expectedRevision ?? tool.revision,
       expectedBindingRevision: null,
       credentialBindings,
-      timeoutMs: 10_000,
+      timeoutMs: overrides.timeoutMs ?? 10_000,
     },
     caller
   );
@@ -1119,6 +1119,132 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       expect(
         wsCatalog.mcp.every((entry: { transportKind: string }) => entry.transportKind === 'http')
       ).toBe(true);
+    } finally {
+      await localUpstream.close();
+    }
+  });
+
+  async function previewWithGrant(localUpstream: McpHttpStub) {
+    const team = await seedTeam();
+    await placeVaultKey(team.dataRoot);
+    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+
+    const { workspaceId, administrator } = team;
+    const operator = await openOperator(core, administrator);
+    const origin = new URL(localUpstream.url).origin;
+    const token = `preview-token-${randomUUID()}`;
+    const wsTool = await registerTool(
+      core,
+      operator,
+      { kind: 'workspace', workspaceId },
+      localUpstream.url
+    );
+    const created = ok(
+      await core.call(
+        'vault.secret-create',
+        {
+          workspaceId,
+          secretKind: 'mcp-credential',
+          fields: [{ id: 'token', type: 'concealed', value: token }],
+          destinations: [origin],
+        },
+        administrator.session
+      )
+    );
+    const grant = ok(
+      await core.call(
+        'vault.grant-create',
+        {
+          workspaceId,
+          referenceId: created.referenceId,
+          field: 'token',
+          injectionPath: 'gateway-only',
+          destination: origin,
+        },
+        administrator.session
+      )
+    );
+    const bindings: PreviewCredentialBinding[] = [
+      {
+        slot: 'token',
+        vaultGrantId: grant.grantId,
+        sink: { kind: 'header', name: 'Authorization' },
+        presentation: 'bearer',
+      },
+    ];
+    const revoke = async () => {
+      ok(
+        await core.call(
+          'vault.grant-revoke',
+          { workspaceId, grantId: grant.grantId },
+          administrator.session
+        )
+      );
+    };
+    const preview = (options?: { timeoutMs: number }) =>
+      previewDiscovery(core, operator, localUpstream, wsTool, bindings, options);
+    return { token, preview, revoke };
+  }
+
+  it('refuses a later credentialed preview after grant withdrawal and sends no new material', async () => {
+    const localUpstream = await createMcpHttpStub();
+    try {
+      const { preview, revoke, token } = await previewWithGrant(localUpstream);
+      const first = await preview();
+      expect(first.reply.status).toBe(200);
+      await revoke();
+      const before = localUpstream.observedHeaders.length;
+      const refused = await preview();
+      expect(refused.reply.status).toBeGreaterThanOrEqual(400);
+      expect(refused.presented.some(Boolean)).toBe(false);
+      expect(
+        localUpstream.observedHeaders
+          .slice(before)
+          .some((headers) => headers.get('authorization') === `Bearer ${token}`)
+      ).toBe(false);
+      expect(refused.reply.raw.includes(token)).toBe(false);
+    } finally {
+      await localUpstream.close();
+    }
+  });
+
+  it('closes a preview locally when remote DELETE cannot be proved and reports unconfirmed cleanup', async () => {
+    const localUpstream = await createMcpHttpStub({ hangDelete: true });
+    try {
+      const { preview, token } = await previewWithGrant(localUpstream);
+      const { reply } = await preview({ timeoutMs: 1_000 });
+      expect(reply.status).toBe(409);
+      expect(reply.raw.includes('Inspect before another invocation')).toBe(true);
+      expect(reply.raw.includes(token)).toBe(false);
+    } finally {
+      await localUpstream.close();
+    }
+  });
+
+  it('refuses a credentialed preview DELETE after grant withdrawal and sends no later material', async () => {
+    let revoke: () => Promise<void>;
+    let withdrawn = false;
+    const localUpstream = await createMcpHttpStub({
+      beforeList: async () => {
+        await revoke();
+        withdrawn = true;
+      },
+    });
+    try {
+      const prepared = await previewWithGrant(localUpstream);
+      const { token, preview } = prepared;
+      revoke = prepared.revoke;
+      const before = localUpstream.observed.length;
+      const { reply } = await preview();
+      expect(withdrawn).toBe(true);
+      const sent = localUpstream.observed.slice(before);
+      expect(sent.some((entry) => entry === `Bearer ${token}||POST|tools/list`)).toBe(true);
+      expect(
+        sent.some((entry) => entry.includes('|DELETE|') && entry.startsWith(`Bearer ${token}|`))
+      ).toBe(false);
+      expect(reply.status).toBe(409);
+      expect(reply.body.code).toBe('recovery_required');
+      expect(reply.raw.includes(token)).toBe(false);
     } finally {
       await localUpstream.close();
     }
