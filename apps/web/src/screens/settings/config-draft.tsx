@@ -1517,7 +1517,7 @@ export function SettingsChangeNotices({
                 value={typedKey}
                 onChange={(value) => setEntryKeys((current) => ({ ...current, [changeId]: value }))}
                 isDisabled={disconnected || isRepeating}
-                description={`Applies only to the pending creation of provider ${frozenProviderId}; never shared with the form below.`}
+                description={`Applies only to the pending API-key change for provider ${frozenProviderId}; never shared with the form below.`}
               />
             ) : null}
             <div className="flex flex-wrap gap-2">

@@ -2239,6 +2239,144 @@ describe('Gateway deployment-admin workflow', () => {
     expect(document.body.textContent).not.toContain(API_KEY);
   });
 
+  it('adds a first API key to a keyless API-key provider card via one config.apply preserving other fields and clearing the input before send', async () => {
+    const user = userEvent.setup();
+    const providerKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'provider_demo',
+    };
+    const keylessDoc = {
+      schemaVersion: 2,
+      id: 'provider_demo',
+      displayName: 'Demo provider',
+      kind: 'custom',
+      vendor: 'openrouter',
+      baseUrl: 'https://openrouter.example/v1',
+      models: ['gpt-demo', 'gpt-backup'],
+      defaultModel: 'gpt-demo',
+      modelMetadata: {
+        'gpt-demo': { limit: { context: 131_072, output: 8_192 } },
+      },
+      credentialSource: { kind: 'none' },
+    };
+    let resolveApply!: (value: ReturnType<typeof configApplyResult>) => void;
+    const applyPending = new Promise<ReturnType<typeof configApplyResult>>((resolve) => {
+      resolveApply = resolve;
+    });
+    const configApply = vi.fn().mockReturnValueOnce(applyPending);
+    const providerApiKeySet = vi.fn();
+    const client = makeClient({
+      operations: {
+        'config.read': withGateway(async (key) => configRead(key, REV_PROVIDER, keylessDoc)),
+        'config.apply': configApply,
+        'vault.provider-api-key-set': providerApiKeySet,
+      },
+    });
+    const { queryClient } = renderScreen(client);
+
+    const keyField = await screen.findByLabelText('Provider API key');
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+
+    await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+    expect(keyField).toHaveValue('');
+    expect(providerApiKeySet).not.toHaveBeenCalled();
+    expect(
+      JSON.stringify(
+        queryClient
+          .getMutationCache()
+          .getAll()
+          .map((mutation) => mutation.state.variables)
+      )
+    ).not.toContain(API_KEY);
+    expect(document.body.textContent).not.toContain(API_KEY);
+
+    const sent = configApply.mock.calls[0]![0];
+    expect(sent).toMatchObject({
+      key: providerKey,
+      expectedReadSet: baseSet(REV_PROVIDER),
+      remove: false,
+      initialProviderApiKey: API_KEY,
+    });
+    expect(sent.text).not.toContain(API_KEY);
+    const parsedSent = JSON.parse(sent.text!) as Record<string, unknown>;
+    const { credentialSource: _beforeCred, ...expectedPreserved } = keylessDoc;
+    const { credentialSource: sentCred, ...actualPreserved } = parsedSent;
+    expect(actualPreserved).toEqual(expectedPreserved);
+    expect(sentCred).toEqual({
+      kind: 'vault-key',
+      secretRef: expect.stringMatching(
+        /^vault:\/\/vault_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+      ),
+    });
+
+    await act(async () => {
+      resolveApply(configApplyResult(providerKey, REV_2));
+    });
+    expect(await screen.findByText('API key saved.')).toBeVisible();
+  });
+
+  it('recreates a previously removed key-backed provider profile using its observed removal revision and initialProviderApiKey', async () => {
+    const user = userEvent.setup();
+    const removedRev = `sha256:${'8'.repeat(64)}`;
+    const recreatedKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'removed-provider',
+    };
+    const configApply = vi.fn().mockResolvedValue(configApplyResult(recreatedKey, REV_2));
+    const client = makeClient({
+      operations: {
+        'config.read': withGateway(async (key) => {
+          if (key.kind === 'provider' && key.instanceId === 'removed-provider') {
+            return {
+              key,
+              targetGeneration: TARGET_GEN,
+              readSet: baseSet(removedRev),
+              currentRevisionId: removedRev,
+              selectedRevision: makeRevision(key, removedRev, true),
+              document: null,
+            };
+          }
+          return configRead(key, null, null);
+        }),
+        'config.apply': configApply,
+      },
+    });
+    renderScreen(client);
+
+    await user.click(await screen.findByText('Add a Provider profile manually'));
+    await user.type(screen.getByLabelText('Provider id'), 'removed-provider');
+    await user.type(screen.getByLabelText('Provider display name'), 'Recreated Provider');
+    await user.type(screen.getByLabelText('Vendor'), 'openrouter');
+    await user.type(screen.getByLabelText('Base URL'), 'https://openrouter.example/v1');
+    await user.type(screen.getByLabelText('Provider models'), 'openai/gpt-5.1');
+    await user.type(screen.getByLabelText('Default model'), 'openai/gpt-5.1');
+    const initialKeyInput = screen.getByLabelText('Initial API key');
+    await user.type(initialKeyInput, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+
+    await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+    expect(initialKeyInput).toHaveValue('');
+    const sent = configApply.mock.calls[0]![0];
+    expect(sent).toMatchObject({
+      key: recreatedKey,
+      expectedReadSet: baseSet(removedRev),
+      remove: false,
+      initialProviderApiKey: API_KEY,
+    });
+    expect(JSON.parse(sent.text!).credentialSource).toEqual({
+      kind: 'vault-key',
+      secretRef: expect.stringMatching(
+        /^vault:\/\/vault_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+      ),
+    });
+    expect(await screen.findByText(new RegExp(`Provider saved.*${REV_2}`))).toBeVisible();
+  });
+
   it('surfaces non-blocking Worker model metadata warnings returned at Web route save', async () => {
     const user = userEvent.setup();
     const warning = {

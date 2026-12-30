@@ -3,6 +3,7 @@ import {
   type ProviderRegistryEntry,
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { allocateEntityId } from '@openkit/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { applyEdits, getNodeValue, modify, type ParseError, parse, parseTree } from 'jsonc-parser';
 import {
@@ -514,15 +515,31 @@ export function ProfileRemoval({
   );
 }
 
-function readProviderSecretRef(document: Record<string, unknown> | null): string | null {
-  const source = document?.credentialSource;
-  if (source && typeof source === 'object' && !Array.isArray(source)) {
-    const record = source as Record<string, unknown>;
-    if (record.kind === 'vault-key' && typeof record.secretRef === 'string') {
-      return record.secretRef;
-    }
+const API_KEY_PROVIDER_KINDS = new Set(['direct', 'llm-gateway', 'custom']);
+
+type ProviderKeyMode =
+  | { readonly kind: 'vault-key'; readonly secretRef: string }
+  | { readonly kind: 'keyless-api-key' }
+  | { readonly kind: 'unsupported' };
+
+function inspectProviderKeyMode(document: Record<string, unknown> | null): ProviderKeyMode {
+  if (!document) return { kind: 'unsupported' };
+  const source = document.credentialSource;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) {
+    return { kind: 'unsupported' };
   }
-  return null;
+  const record = source as Record<string, unknown>;
+  if (record.kind === 'vault-key' && typeof record.secretRef === 'string') {
+    return { kind: 'vault-key', secretRef: record.secretRef };
+  }
+  if (
+    record.kind === 'none' &&
+    typeof document.kind === 'string' &&
+    API_KEY_PROVIDER_KINDS.has(document.kind)
+  ) {
+    return { kind: 'keyless-api-key' };
+  }
+  return { kind: 'unsupported' };
 }
 
 async function readProviderConfigSource(
@@ -533,7 +550,7 @@ async function readProviderConfigSource(
   return source && source.exists ? source : null;
 }
 
-/** Submit-only API-key replacement at the current Vault reference via `SettingsChangeStore`. */
+/** Submit-only API-key save (first key via `config.apply` or rotation via `vault.provider-api-key-set`) through `SettingsChangeStore`. */
 export function KeyProviderCard({
   client,
   profile,
@@ -554,7 +571,7 @@ export function KeyProviderCard({
   const changeId = `provider:key-set:${profile.id}`;
   const { store, state: changeState } = useSettingsChange(client, changeId);
 
-  const acceptsKey = ['direct', 'llm-gateway', 'custom'].includes(profile.kind);
+  const acceptsKey = API_KEY_PROVIDER_KINDS.has(profile.kind);
   const sourceQuery = useQuery({
     queryKey: [...settingsKeys.aiInterface, 'provider-source', profile.id],
     queryFn: () => readProviderConfigSource(client, profile.id),
@@ -566,6 +583,8 @@ export function KeyProviderCard({
   });
   const current = sourceQuery.data ?? null;
   const [draft, setDraft] = useState<ConfigSource | null>(null);
+  const activeSource = draft ?? current;
+  const keyMode = inspectProviderKeyMode(activeSource?.document ?? null);
 
   const isSending = changeState.phase === 'sending';
   const isUnknown = changeState.phase === 'unknown';
@@ -576,8 +595,14 @@ export function KeyProviderCard({
   const isRefused = changeState.phase === 'refused';
   const referenceRemoved = isRefused && changeState.refusalKind === 'reference-removed';
   const conflictNeedsReload = isRefused && changeState.refusalKind === 'conflict';
+  const isKeyReplayRefusal =
+    isRefused &&
+    (changeState.refusalKind === 'initial-key-mismatch' ||
+      changeState.refusalKind === 'initial-key-unverifiable');
   const refusedNeedsReview =
-    isRefused && !referenceRemoved && changeState.reviewedCurrentSources === undefined;
+    isRefused &&
+    !referenceRemoved &&
+    (changeState.reviewedCurrentSources === undefined || isKeyReplayRefusal);
   const bindingChanged =
     conflictNeedsReload &&
     changeState.error instanceof ApiCallError &&
@@ -596,13 +621,58 @@ export function KeyProviderCard({
     const submittedKey = key;
     if (!submittedKey.trim()) return;
     const target = draft ?? current;
-    if (!target) return;
+    if (!target || !target.document) return;
+    const targetMode = inspectProviderKeyMode(target.document);
+    if (targetMode.kind === 'unsupported') return;
     setKey('');
     if (isUnknown && reloadedUnknown) {
       store.leaveUnknown(changeId, { recordNotice: false });
     }
     feedback?.setRefusal(profile.id, null);
     try {
+      if (targetMode.kind === 'keyless-api-key') {
+        const secretRef = `vault://${allocateEntityId('vault')}`;
+        const nextDocument: Record<string, unknown> = {
+          ...target.document,
+          credentialSource: { kind: 'vault-key', secretRef },
+        };
+        await store.reviewAndSend(
+          changeId,
+          client,
+          {
+            kind: 'config-write',
+            scopeKind: 'server',
+            ownerId: 'server',
+            entries: [
+              {
+                key: serverConfigKey('provider', profile.id),
+                remove: false,
+                text: formatConfigDocument(nextDocument),
+                source: target,
+              },
+            ],
+            reason: `Add initial API key for provider ${profile.id}`,
+            requiresInitialKey: true,
+            label: `API key for ${profile.displayName}`,
+            noticeScope: 'gateway',
+          },
+          `first-key:${target.currentRevisionId ?? 'none'}`,
+          {
+            initialProviderApiKey: submittedKey.trim(),
+            onCommitted: () => {
+              setDraft(null);
+              void sourceQuery.refetch();
+              onChanged();
+            },
+            onRefused: (refusedState) => {
+              if (refusedState.refusalKind === 'denied') {
+                feedback?.setRefusal(profile.id, 'The API key was not saved. Access denied.');
+              }
+            },
+          }
+        );
+        return;
+      }
       await store.reviewAndSend(
         changeId,
         client,
@@ -610,7 +680,7 @@ export function KeyProviderCard({
           kind: 'provider-key-set',
           requestId: null,
           providerId: profile.id,
-          expectedSecretRef: readProviderSecretRef(target.document),
+          expectedSecretRef: targetMode.secretRef,
           ...(target.providerKeyBinding ? { priorBinding: target.providerKeyBinding } : {}),
           targetGeneration: target.targetGeneration,
           expectedRevisionId: target.currentRevisionId,
@@ -640,7 +710,10 @@ export function KeyProviderCard({
 
   async function reloadProvider() {
     if (!refusedNeedsReview) return;
-    const reviewed = await store.reviewCurrentStateForRefusal(changeId, client);
+    const reviewed =
+      changeState.phase === 'refused' && changeState.reviewedCurrentSources !== undefined
+        ? changeState
+        : await store.reviewCurrentStateForRefusal(changeId, client);
     const result = await sourceQuery.refetch();
     if (result.isError) return;
     if (reviewed.phase === 'refused' && reviewed.reviewedCurrentSources) {
@@ -664,6 +737,12 @@ export function KeyProviderCard({
               onRetry={() => void sourceQuery.refetch()}
             />
           )
+        ) : acceptsKey && keyMode.kind === 'unsupported' ? (
+          <InlineAlert
+            variant="notice"
+            message="This provider configuration does not accept an API key here. Reload the provider or inspect its credentialSource in Configuration."
+            onRetry={() => void sourceQuery.refetch()}
+          />
         ) : acceptsKey ? (
           <>
             <TextField
@@ -671,6 +750,11 @@ export function KeyProviderCard({
               type="password"
               autoComplete="off"
               value={key}
+              description={
+                keyMode.kind === 'keyless-api-key'
+                  ? 'This provider has no API key yet. Saving assigns a new Vault reference and stores the key together without changing models or routes.'
+                  : undefined
+              }
               onChange={(value) => {
                 if (!draft && current) setDraft(current);
                 setKey(value);
@@ -684,6 +768,7 @@ export function KeyProviderCard({
                 isSending ||
                 (isUnknown && !reloadedUnknown) ||
                 conflictNeedsReload ||
+                isKeyReplayRefusal ||
                 referenceRemoved
               }
             />
@@ -694,6 +779,8 @@ export function KeyProviderCard({
               />
             ) : bindingChanged ? (
               <InlineAlert message={changeState.message} />
+            ) : isKeyReplayRefusal ? (
+              <InlineAlert variant="notice" message={changeState.message} />
             ) : referenceRemoved ? (
               <InlineAlert
                 message={`The API-key Vault reference for provider ${profile.id} was removed and cannot be reused. Remove this provider and create a new provider with an API key.`}
@@ -702,9 +789,15 @@ export function KeyProviderCard({
               <InlineAlert message={failureMessage(changeState.error, 'API-key replacement')} />
             ) : null}
             {changeState.phase === 'committed' ? (
-              <p role="status" className="text-xs text-positive-fg">
-                API key saved.
-              </p>
+              <>
+                <p role="status" className="text-xs text-positive-fg">
+                  API key saved.
+                </p>
+                <ActivationNotices
+                  horizons={changeState.horizons}
+                  warnings={changeState.warnings}
+                />
+              </>
             ) : null}
             <div className="flex flex-wrap gap-2">
               {refusedNeedsReview ? (
@@ -717,7 +810,7 @@ export function KeyProviderCard({
                   Reload provider
                 </Button>
               ) : null}
-              {!referenceRemoved && !conflictNeedsReload ? (
+              {!referenceRemoved && !conflictNeedsReload && !isKeyReplayRefusal ? (
                 <Button
                   size="sm"
                   isDisabled={
