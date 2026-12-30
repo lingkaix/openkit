@@ -252,6 +252,11 @@ mod tests {
         assert_eq!(tiny.max_slots, 1);
         assert_eq!(tiny.default_slots, 1);
 
+        let below_one_disk_slot =
+            compute_machine_sandbox_capacity(65_536, DISK_RESERVE_MIB + SANDBOX_DISK_MIB - 1);
+        assert_eq!(below_one_disk_slot.max_slots, 1);
+        assert_eq!(below_one_disk_slot.default_slots, 1);
+
         let medium_host = compute_machine_sandbox_capacity(23_552, 80_000);
         assert_eq!(medium_host.max_slots, 37);
         assert_eq!(medium_host.default_slots, 8);
@@ -309,18 +314,39 @@ mod tests {
             ),
             low_mem
         );
+        let low_disk = evaluate_resource_pressure(
+            low_mem,
+            ResourceAvailability {
+                available_ram_mib: PRESSURE_RELEASE_RAM_MIB,
+                free_disk_mib: PRESSURE_MIN_AVAILABLE_DISK_MIB - 1,
+            },
+        );
         assert_eq!(
-            evaluate_resource_pressure(
-                low_mem,
-                ResourceAvailability {
-                    available_ram_mib: PRESSURE_RELEASE_RAM_MIB,
-                    free_disk_mib: PRESSURE_MIN_AVAILABLE_DISK_MIB - 1,
-                }
-            ),
+            low_disk,
             HostResourcePressure {
                 memory_full: false,
                 disk_full: true,
             }
+        );
+        assert_eq!(
+            evaluate_resource_pressure(
+                low_disk,
+                ResourceAvailability {
+                    available_ram_mib: PRESSURE_RELEASE_RAM_MIB,
+                    free_disk_mib: PRESSURE_RELEASE_DISK_MIB - 1,
+                }
+            ),
+            low_disk
+        );
+        assert_eq!(
+            evaluate_resource_pressure(
+                low_disk,
+                ResourceAvailability {
+                    available_ram_mib: PRESSURE_RELEASE_RAM_MIB,
+                    free_disk_mib: PRESSURE_RELEASE_DISK_MIB,
+                }
+            ),
+            clear
         );
     }
 
