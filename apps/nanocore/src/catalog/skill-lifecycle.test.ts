@@ -1,5 +1,7 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -11,10 +13,20 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { digestOpenKitTree, hashOpenKitTreeEntries } from '@openkit/config-schema';
-import { describe, expect, it } from 'vitest';
+import {
+  digestOpenKitTree,
+  hashOpenKitTreeEntries,
+  type ResourceCatalogDocument,
+} from '@openkit/config-schema';
+import type { ActorRef } from '@openkit/protocol';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { readConfigHeadIdInTx } from '../config/config-spine-sql.js';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { workspaceGenerationPath } from '../storage/fs-layout.js';
+import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { projectCatalogExport } from './catalog-portability.js';
+import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import { projectCatalogExportFromDocument } from './catalog-portability.js';
 import {
   CatalogConflictError,
   CatalogContentUnavailableError,
@@ -23,32 +35,329 @@ import {
   CatalogIntegrityError,
   CatalogNotFoundError,
   CatalogRetentionError,
-  catalogDocumentPath,
-  decideWorkspaceSkillCandidate,
-  importWorkspaceSkill,
-  loadWorkspaceResourceCatalog,
-  purgeWorkspaceSkillVersion,
-  removeWorkspaceSkill,
-  selectWorkspaceSkillDefault,
-  setWorkspaceSkillPin,
+  decideWorkspaceSkillCandidate as decideWorkspaceSkillCandidateRaw,
+  importWorkspaceSkill as importWorkspaceSkillRaw,
+  purgeWorkspaceSkillVersionSync,
+  removeWorkspaceSkill as removeWorkspaceSkillRaw,
+  selectWorkspaceSkillDefault as selectWorkspaceSkillDefaultRaw,
+  setWorkspaceSkillPin as setWorkspaceSkillPinRaw,
   skillSnapshotPath,
-  submitWorkspaceSkillCandidate,
+  submitWorkspaceSkillCandidate as submitWorkspaceSkillCandidateRaw,
   validateCatalogTree,
 } from './resource-catalog.js';
 import {
-  diffWorkspaceSkillVersions,
-  readWorkspaceSkillContent,
-  readWorkspaceSkillVersion,
+  diffWorkspaceSkillVersions as diffWorkspaceSkillVersionsRaw,
+  readWorkspaceSkillContent as readWorkspaceSkillContentRaw,
+  readWorkspaceSkillVersion as readWorkspaceSkillVersionRaw,
 } from './skill-inspection.js';
+import {
+  markSkillPayloadPurgedInTx,
+  promoteSkillCandidateInTx,
+  proposeSkillCandidateInTx,
+  publishSupplyCatalogDocumentInTx,
+  readSkillCandidateInTx,
+  readSupplyCatalogDocumentInTx,
+  readSupplyCatalogHeadStateInTx,
+  rejectSkillCandidateInTx,
+  supplyCatalogConfigKey,
+  withdrawSkillCandidateInTx,
+} from './supply-catalog-sql.js';
+
+let template: { dataRoot: string; workspaceId: string; userId: `usr_${string}` };
+
+beforeAll(async () => {
+  const created = await createLocalWorkspaceFixture();
+  await shutdownCoreStorageClient(created.dataRoot);
+  template = {
+    dataRoot: created.dataRoot,
+    workspaceId: created.workspaceId,
+    userId: created.memberIds[0]! as `usr_${string}`,
+  };
+});
+
+afterAll(() => {
+  if (template) rmSync(template.dataRoot, { recursive: true, force: true });
+});
+
+function wsDbPath(dataRoot: string, workspaceId: string): string {
+  return workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
+}
+
+function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCatalogDocument {
+  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
+    readSupplyCatalogDocumentInTx(tx, { kind: 'workspace', workspaceId })
+  );
+}
+
+function readWorkspaceHeadId(dataRoot: string, workspaceId: string): string | null {
+  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
+    readConfigHeadIdInTx(tx, supplyCatalogConfigKey({ kind: 'workspace', workspaceId }))
+  );
+}
+
+function publishWorkspaceCatalog(
+  dataRoot: string,
+  workspaceId: string,
+  document: ResourceCatalogDocument
+): ResourceCatalogDocument {
+  const owner = { kind: 'workspace' as const, workspaceId };
+  return withStagedDatabaseWrite(wsDbPath(dataRoot, workspaceId), 'workspace', (tx) => {
+    const current = readSupplyCatalogHeadStateInTx(tx, owner);
+    return publishSupplyCatalogDocumentInTx(tx, {
+      owner,
+      document,
+      proposer: { kind: 'user', id: template.userId },
+      reason: 'test skill lifecycle catalog publication',
+      decisionId: `dec_${randomUUID()}`,
+      auditEventId: `aud_${randomUUID()}`,
+      publishedAt: '2026-10-16T00:00:00.000Z',
+      expectedReadSet: {
+        expectedRevision: current.revisionId,
+        targetGeneration: 'gen-skill-lifecycle',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
+      targetGeneration: 'gen-skill-lifecycle',
+      requestKey: `req_${randomUUID()}`,
+      inputHash: `sha256:${'0'.repeat(64)}`,
+      retainedSkillDigests: document.skills.versions
+        .filter((v) => v.contentState !== 'purged')
+        .map((v) => ({ entryId: v.entryId, digest: v.digest })),
+    }).catalog;
+  });
+}
+
+function importWorkspaceSkill(
+  input: Omit<Parameters<typeof importWorkspaceSkillRaw>[0], 'baseCatalog'>
+) {
+  const imported = importWorkspaceSkillRaw({
+    ...input,
+    baseCatalog: readWorkspaceCatalog(input.dataRoot, input.workspaceId),
+  });
+  const catalog = publishWorkspaceCatalog(input.dataRoot, input.workspaceId, imported.catalog);
+  return { ...imported, catalog };
+}
+
+function submitWorkspaceSkillCandidate(
+  input: Omit<Parameters<typeof submitWorkspaceSkillCandidateRaw>[0], 'baseCatalog'>,
+  options?: { readonly omitSubmitter?: boolean }
+) {
+  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+  const submitted = submitWorkspaceSkillCandidateRaw({
+    ...input,
+    baseCatalog: readWorkspaceCatalog(input.dataRoot, input.workspaceId),
+  });
+  const catalog = withStagedDatabaseWrite(
+    wsDbPath(input.dataRoot, input.workspaceId),
+    'workspace',
+    (tx) => {
+      const current = readSupplyCatalogHeadStateInTx(tx, owner);
+      publishSupplyCatalogDocumentInTx(tx, {
+        owner,
+        document: submitted.catalog,
+        proposer: { kind: 'user', id: template.userId },
+        reason: 'test skill candidate submission',
+        decisionId: `dec_${randomUUID()}`,
+        auditEventId: `aud_${randomUUID()}`,
+        publishedAt: input.createdAt,
+        expectedReadSet: {
+          expectedRevision: current.revisionId,
+          targetGeneration: 'gen-skill-lifecycle',
+          dependencies: [],
+        },
+        resolvedDependencies: [],
+        targetGeneration: 'gen-skill-lifecycle',
+        requestKey: `req_${randomUUID()}`,
+        inputHash: `sha256:${'0'.repeat(64)}`,
+        retainedSkillDigests: [
+          {
+            entryId: submitted.candidate.entryId,
+            digest: submitted.candidate.candidateDigest,
+          },
+        ],
+      });
+      if (options?.omitSubmitter) {
+        // write-time-exception: historical candidate stored without submitter fact
+        proposeSkillCandidateInTx(tx, {
+          id: submitted.candidate.id,
+          entryId: submitted.candidate.entryId,
+          producer: submitted.candidate.producer,
+          submitter: null,
+          summary: submitted.candidate.summary,
+          createdAt: submitted.candidate.createdAt,
+          baseDigest: submitted.candidate.baseDigest,
+          candidateDigest: submitted.candidate.candidateDigest,
+          evidenceRefs: submitted.candidate.evidenceRefs,
+        });
+      } else {
+        proposeSkillCandidateInTx(tx, {
+          id: submitted.candidate.id,
+          entryId: submitted.candidate.entryId,
+          producer: submitted.candidate.producer,
+          submitter: submitted.candidate.submitter,
+          summary: submitted.candidate.summary,
+          createdAt: submitted.candidate.createdAt,
+          baseDigest: submitted.candidate.baseDigest,
+          candidateDigest: submitted.candidate.candidateDigest,
+          evidenceRefs: submitted.candidate.evidenceRefs,
+        });
+      }
+      return readSupplyCatalogDocumentInTx(tx, owner);
+    }
+  );
+  return { ...submitted, catalog };
+}
+
+function decideWorkspaceSkillCandidate(
+  input: Omit<Parameters<typeof decideWorkspaceSkillCandidateRaw>[0], 'baseCatalog'>
+): ResourceCatalogDocument {
+  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+  decideWorkspaceSkillCandidateRaw({
+    ...input,
+    baseCatalog: readWorkspaceCatalog(input.dataRoot, input.workspaceId),
+  });
+  return withStagedDatabaseWrite(wsDbPath(input.dataRoot, input.workspaceId), 'workspace', (tx) => {
+    if (input.decision === 'promoted') {
+      const current = readSupplyCatalogHeadStateInTx(tx, owner);
+      const cand = readSkillCandidateInTx(tx, input.candidateId)!;
+      promoteSkillCandidateInTx(tx, {
+        workspaceId: input.workspaceId,
+        candidateId: input.candidateId,
+        expectedBaseDigest: cand.baseDigest,
+        candidatePayloadVerified: true,
+        actor: input.decisionContext.actor as ActorRef,
+        decisionId: `dec_${randomUUID()}`,
+        decisionAuditRef: input.decisionContext.auditRef,
+        publishedAt: input.decisionContext.decidedAt,
+        expectedReadSet: {
+          expectedRevision: current.revisionId,
+          targetGeneration: 'gen-skill-lifecycle',
+          dependencies: [],
+        },
+        resolvedDependencies: [],
+        targetGeneration: 'gen-skill-lifecycle',
+        requestKey: `req_${randomUUID()}`,
+      });
+    } else if (input.decision === 'rejected') {
+      rejectSkillCandidateInTx(tx, {
+        candidateId: input.candidateId,
+        actor: input.decisionContext.actor,
+        decisionAuditRef: input.decisionContext.auditRef,
+        decidedAt: input.decisionContext.decidedAt,
+      });
+    } else {
+      withdrawSkillCandidateInTx(tx, {
+        candidateId: input.candidateId,
+        actor: input.decisionContext.actor,
+        hasWriteAuthority: true,
+        isConfigurationOwner: Boolean(input.configurationOwner),
+        decisionAuditRef: input.decisionContext.auditRef,
+        decidedAt: input.decisionContext.decidedAt,
+      });
+    }
+    return readSupplyCatalogDocumentInTx(tx, owner);
+  });
+}
+
+function selectWorkspaceSkillDefault(
+  input: Omit<Parameters<typeof selectWorkspaceSkillDefaultRaw>[0], 'baseCatalog'>
+): ResourceCatalogDocument {
+  const next = selectWorkspaceSkillDefaultRaw({
+    ...input,
+    baseCatalog: readWorkspaceCatalog(input.dataRoot, input.workspaceId),
+  });
+  return publishWorkspaceCatalog(input.dataRoot, input.workspaceId, next);
+}
+
+function setWorkspaceSkillPin(
+  input: Omit<Parameters<typeof setWorkspaceSkillPinRaw>[0], 'baseCatalog'>
+): ResourceCatalogDocument {
+  const next = setWorkspaceSkillPinRaw({
+    ...input,
+    baseCatalog: readWorkspaceCatalog(input.dataRoot, input.workspaceId),
+  });
+  return publishWorkspaceCatalog(input.dataRoot, input.workspaceId, next);
+}
+
+function removeWorkspaceSkill(
+  input: Omit<Parameters<typeof removeWorkspaceSkillRaw>[0], 'baseCatalog'>
+): ResourceCatalogDocument {
+  const next = removeWorkspaceSkillRaw({
+    ...input,
+    baseCatalog: readWorkspaceCatalog(input.dataRoot, input.workspaceId),
+  });
+  return publishWorkspaceCatalog(input.dataRoot, input.workspaceId, next);
+}
+
+async function purgeWorkspaceSkillVersion(input: {
+  readonly admitDeletion?: () => void;
+  readonly dataRoot: string;
+  readonly digest: string;
+  readonly entryId: string;
+  readonly expectedRevision: number;
+  readonly retainedReferences: readonly string[] | null | (() => readonly string[] | null);
+  readonly workspaceId: string;
+}): Promise<ResourceCatalogDocument> {
+  purgeWorkspaceSkillVersionSync({
+    baseCatalog: readWorkspaceCatalog(input.dataRoot, input.workspaceId),
+    dataRoot: input.dataRoot,
+    workspaceId: input.workspaceId,
+    entryId: input.entryId,
+    digest: input.digest,
+    expectedRevision: input.expectedRevision,
+    retainedReferences: input.retainedReferences,
+    ...(input.admitDeletion ? { onAdmitted: () => input.admitDeletion!() } : {}),
+  });
+  return withStagedDatabaseWrite(wsDbPath(input.dataRoot, input.workspaceId), 'workspace', (tx) => {
+    markSkillPayloadPurgedInTx(tx, {
+      entryId: input.entryId,
+      digest: input.digest,
+      purgedAt: '2026-10-16T00:01:30.000Z',
+      purgeAuditRef: `aud_${randomUUID()}`,
+    });
+    return readSupplyCatalogDocumentInTx(tx, {
+      kind: 'workspace',
+      workspaceId: input.workspaceId,
+    });
+  });
+}
+
+function readWorkspaceSkillVersion(
+  input: Omit<Parameters<typeof readWorkspaceSkillVersionRaw>[0], 'catalog'>
+) {
+  return readWorkspaceSkillVersionRaw({
+    ...input,
+    catalog: readWorkspaceCatalog(input.dataRoot, input.workspaceId),
+  });
+}
+
+function readWorkspaceSkillContent(
+  input: Omit<Parameters<typeof readWorkspaceSkillContentRaw>[0], 'catalog'>
+) {
+  return readWorkspaceSkillContentRaw({
+    ...input,
+    catalog: readWorkspaceCatalog(input.dataRoot, input.workspaceId),
+  });
+}
+
+function diffWorkspaceSkillVersions(
+  input: Omit<Parameters<typeof diffWorkspaceSkillVersionsRaw>[0], 'catalog'>
+) {
+  return diffWorkspaceSkillVersionsRaw({
+    ...input,
+    catalog: readWorkspaceCatalog(input.dataRoot, input.workspaceId),
+  });
+}
 
 /** Disposable retained Skill authority with exact real bytes. */
 function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-skill-lifecycle-'));
+  cpSync(template.dataRoot, dataRoot, { recursive: true });
   const input = {
     createdAt: '2026-10-16T00:00:00.000Z',
     dataRoot,
-    producer: { id: testEntityId('usr', 'user_local'), kind: 'user' as const },
-    workspaceId: testEntityId('ws', 'ws_demo'),
+    producer: { id: template.userId, kind: 'user' as const },
+    workspaceId: template.workspaceId,
   };
   const imported = importWorkspaceSkill({
     ...input,
@@ -75,10 +384,10 @@ function tree(text: string) {
 
 /** Projects the catalog of a Workspace as an export of it does. */
 const exportCatalog = (f: { readonly dataRoot: string; readonly workspaceId: string }) =>
-  projectCatalogExport(join(f.dataRoot, 'workspaces', f.workspaceId, 'catalog'), {
-    kind: 'workspace',
-    workspaceId: f.workspaceId,
-  });
+  projectCatalogExportFromDocument(
+    readWorkspaceCatalog(f.dataRoot, f.workspaceId),
+    join(f.dataRoot, 'workspaces', f.workspaceId, 'catalog')
+  );
 
 describe('Skill catalog lifecycle', () => {
   it.each([
@@ -276,8 +585,7 @@ describe('Skill catalog lifecycle', () => {
     (_reason, invalidTree) => {
       const f = fixture();
       try {
-        const path = catalogDocumentPath(f.dataRoot, f.workspaceId);
-        const before = readFileSync(path, 'utf8');
+        const beforeHead = readWorkspaceHeadId(f.dataRoot, f.workspaceId);
         expect(() =>
           importWorkspaceSkill({
             ...f,
@@ -287,7 +595,7 @@ describe('Skill catalog lifecycle', () => {
             tree: invalidTree,
           })
         ).toThrow(CatalogInputError);
-        expect(readFileSync(path, 'utf8')).toBe(before);
+        expect(readWorkspaceHeadId(f.dataRoot, f.workspaceId)).toBe(beforeHead);
       } finally {
         rmSync(f.dataRoot, { recursive: true, force: true });
       }
@@ -334,7 +642,7 @@ describe('Skill catalog lifecycle', () => {
       expect(() => readWorkspaceSkillContent({ ...base, path: '../catalog.json' })).toThrow(
         CatalogNotFoundError
       );
-      expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)).toEqual(second.catalog);
+      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toEqual(second.catalog);
     } finally {
       rmSync(f.dataRoot, { recursive: true, force: true });
     }
@@ -351,9 +659,9 @@ describe('Skill catalog lifecycle', () => {
         summary: 'Improve instructions.',
         tree: tree('# Improved'),
       };
-      const before = readFileSync(catalogDocumentPath(f.dataRoot, f.workspaceId), 'utf8');
+      const beforeHead = readWorkspaceHeadId(f.dataRoot, f.workspaceId);
       expect(() => submitWorkspaceSkillCandidate(candidateInput)).toThrow(CatalogNotFoundError);
-      expect(readFileSync(catalogDocumentPath(f.dataRoot, f.workspaceId), 'utf8')).toBe(before);
+      expect(readWorkspaceHeadId(f.dataRoot, f.workspaceId)).toBe(beforeHead);
       const submitted = submitWorkspaceSkillCandidate({
         ...candidateInput,
         baseDigest: f.imported.version.digest,
@@ -361,7 +669,7 @@ describe('Skill catalog lifecycle', () => {
       expect(submitted.catalog.revision).toBe(f.imported.catalog.revision + 1);
       expect(submitted.catalog.skills.entries).toEqual(f.imported.catalog.skills.entries);
       expect(submitted.catalog.skills.pins).toEqual([]);
-      expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)).toEqual(submitted.catalog);
+      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toEqual(submitted.catalog);
     } finally {
       rmSync(f.dataRoot, { recursive: true, force: true });
     }
@@ -390,7 +698,7 @@ describe('Skill catalog lifecycle', () => {
       };
       expect(() => selectWorkspaceSkillDefault(input)).toThrow(CatalogIntegrityError);
       expect(() => setWorkspaceSkillPin(input)).toThrow(CatalogIntegrityError);
-      expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)).toEqual(f.imported.catalog);
+      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toEqual(f.imported.catalog);
     } finally {
       rmSync(f.dataRoot, { recursive: true, force: true });
     }
@@ -412,7 +720,7 @@ describe('Skill catalog lifecycle', () => {
       };
       expect(() => selectWorkspaceSkillDefault(input)).toThrow(CatalogNotFoundError);
       expect(() => setWorkspaceSkillPin(input)).toThrow(CatalogNotFoundError);
-      expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)).toEqual(removed);
+      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toEqual(removed);
     } finally {
       rmSync(f.dataRoot, { recursive: true, force: true });
     }
@@ -468,7 +776,7 @@ describe('Skill catalog lifecycle', () => {
       });
       expect(restored.skills.entries[0]?.currentDigest).toBe(f.imported.version.digest);
       expect(restored.skills.pins).toEqual(pin.skills.pins);
-      expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)).toEqual(restored);
+      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toEqual(restored);
     } finally {
       rmSync(f.dataRoot, { recursive: true, force: true });
     }
@@ -566,20 +874,19 @@ describe('Skill catalog lifecycle', () => {
   it('keeps missing historical submitter facts inspectable without granting withdrawal authority', () => {
     const f = fixture();
     try {
-      const submitted = submitWorkspaceSkillCandidate({
-        ...f,
-        entryId: f.imported.version.entryId,
-        baseDigest: f.imported.version.digest,
-        expectedRevision: f.imported.catalog.revision,
-        summary: 'A retained proposal.',
-        tree: tree('# Proposed'),
-      });
-      const path = catalogDocumentPath(f.dataRoot, f.workspaceId);
-      const historical = JSON.parse(readFileSync(path, 'utf8'));
-      delete historical.skills.candidates[0].submitter;
-      writeFileSync(path, JSON.stringify(historical));
+      const submitted = submitWorkspaceSkillCandidate(
+        {
+          ...f,
+          entryId: f.imported.version.entryId,
+          baseDigest: f.imported.version.digest,
+          expectedRevision: f.imported.catalog.revision,
+          summary: 'A retained proposal.',
+          tree: tree('# Proposed'),
+        },
+        { omitSubmitter: true }
+      );
       expect(
-        loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId).skills.candidates[0]?.submitter
+        readWorkspaceCatalog(f.dataRoot, f.workspaceId).skills.candidates[0]?.submitter
       ).toBeNull();
       const input = {
         ...f,
@@ -616,7 +923,7 @@ describe('Skill catalog lifecycle', () => {
       expect(() =>
         setWorkspaceSkillPin({ ...input, digest: null, expectedRevision: pinned.revision })
       ).toThrow(CatalogConflictError);
-      expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)).toEqual(pinned);
+      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toEqual(pinned);
       const cleared = setWorkspaceSkillPin({
         ...input,
         digest: null,
@@ -663,7 +970,7 @@ describe('Skill catalog lifecycle', () => {
         expectedRevision: current.catalog.revision,
       };
       expect(() => decideWorkspaceSkillCandidate(input)).toThrow(CatalogConflictError);
-      expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)).toEqual(current.catalog);
+      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toEqual(current.catalog);
       const rejected = decideWorkspaceSkillCandidate({ ...input, decision: 'rejected' });
       expect(rejected.skills.entries).toEqual(current.catalog.skills.entries);
       expect(rejected.skills.candidates[0]).toMatchObject({
@@ -810,7 +1117,7 @@ describe('Skill catalog lifecycle', () => {
       });
       expect(() => exportCatalog(f)).toThrow(CatalogContentUnavailableError);
       expect(
-        loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId).skills.versions.find(
+        readWorkspaceCatalog(f.dataRoot, f.workspaceId).skills.versions.find(
           (version) => version.digest === second.version.digest
         )?.contentState
       ).toBe('retained');
@@ -879,7 +1186,7 @@ describe('Skill catalog lifecycle', () => {
       ).toThrow();
       expect(existsSync(join(outsideStaging, 'sentinel'))).toBe(true);
       expect(readFileSync(join(outsideStaging, 'sentinel'), 'utf8')).toBe('Outside staging bytes.');
-      expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)).toEqual(second.catalog);
+      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toEqual(second.catalog);
     } finally {
       rmSync(f.dataRoot, { recursive: true, force: true });
     }

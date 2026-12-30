@@ -1,31 +1,155 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resolveWorkspaceMcpServer } from '@openkit/config-schema';
-import { afterEach, describe, expect, it } from 'vitest';
-import { testEntityId } from '../test-support/entity-ids.js';
 import {
-  catalogDocumentPath,
-  composeWorkspaceMcpCatalog,
+  EMPTY_RESOURCE_CATALOG,
+  type ResourceCatalogDocument,
+  resolveWorkspaceMcpServer,
+  type SupplyCatalogConfigV2,
+} from '@openkit/config-schema';
+import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { publishConfigRevisionInTx, readConfigHeadIdInTx } from '../config/config-spine-sql.js';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { workspaceGenerationPath } from '../storage/fs-layout.js';
+import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
+import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
+import { testEntityId } from '../test-support/entity-ids.js';
+import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import {
   createMcpConfig,
-  loadWorkspaceResourceCatalog,
+  joinMcpServers,
   projectEffectiveWorkspaceMcpCatalog,
   updateMcpBinding,
 } from './resource-catalog.js';
+import {
+  convertLegacyCatalogDocumentToSupplyV2,
+  publishSupplyCatalogDocumentInTx,
+  readSupplyCatalogDocumentInTx,
+  readSupplyCatalogHeadStateInTx,
+  supplyCatalogConfigKey,
+  supplyCatalogKindDescriptor,
+} from './supply-catalog-sql.js';
+import { readServerCatalogOffMain, readWorkspaceCatalogOffMain } from './supply-storage.js';
+
+let template: { dataRoot: string; workspaceId: string; userId: `usr_${string}` };
+
+beforeAll(async () => {
+  const fixture = await createLocalWorkspaceFixture();
+  await shutdownCoreStorageClient(fixture.dataRoot);
+  template = {
+    dataRoot: fixture.dataRoot,
+    workspaceId: fixture.workspaceId,
+    userId: fixture.memberIds[0]! as `usr_${string}`,
+  };
+});
+
+afterAll(() => {
+  if (template) rmSync(template.dataRoot, { recursive: true, force: true });
+});
 
 const roots: string[] = [];
-afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+afterEach(async () => {
+  for (const root of roots.splice(0)) {
+    await shutdownCoreStorageClient(root);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
+
+function cloneDataRoot(prefix: string): string {
+  const dataRoot = mkdtempSync(join(tmpdir(), prefix));
+  cpSync(template.dataRoot, dataRoot, { recursive: true });
+  roots.push(dataRoot);
+  return dataRoot;
+}
+
+function wsDbPath(dataRoot: string, workspaceId: string): string {
+  return workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
+}
+
+function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCatalogDocument {
+  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
+    readSupplyCatalogDocumentInTx(tx, { kind: 'workspace', workspaceId })
+  );
+}
+
+function readWorkspaceHeadId(dataRoot: string, workspaceId: string): string | null {
+  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
+    readConfigHeadIdInTx(tx, supplyCatalogConfigKey({ kind: 'workspace', workspaceId }))
+  );
+}
+
+function publishWorkspaceCatalog(
+  dataRoot: string,
+  workspaceId: string,
+  document: ResourceCatalogDocument
+): ResourceCatalogDocument {
+  const owner = { kind: 'workspace' as const, workspaceId };
+  return withStagedDatabaseWrite(wsDbPath(dataRoot, workspaceId), 'workspace', (tx) => {
+    const current = readSupplyCatalogHeadStateInTx(tx, owner);
+    return publishSupplyCatalogDocumentInTx(tx, {
+      owner,
+      document,
+      proposer: { kind: 'user', id: template.userId },
+      reason: 'test workspace catalog publication',
+      decisionId: `dec_${randomUUID()}`,
+      auditEventId: `aud_${randomUUID()}`,
+      publishedAt: '2026-10-16T00:00:00.000Z',
+      expectedReadSet: {
+        expectedRevision: current.revisionId,
+        targetGeneration: 'gen-scope-test',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
+      targetGeneration: 'gen-scope-test',
+      requestKey: `req_${randomUUID()}`,
+      inputHash: `sha256:${'0'.repeat(64)}`,
+    }).catalog;
+  });
+}
+
+function plantBadScopeWorkspaceRevision(
+  dataRoot: string,
+  workspaceId: string,
+  badStanding: Record<string, unknown>
+): string {
+  const owner = { kind: 'workspace' as const, workspaceId };
+  return withStagedDatabaseWrite(wsDbPath(dataRoot, workspaceId), 'workspace', (tx) => {
+    const current = readSupplyCatalogHeadStateInTx(tx, owner);
+    // write-time-exception: bypass schema validation to store a revision computed with missing or wrong scope
+    return publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
+      key: current.key,
+      document: badStanding as unknown as SupplyCatalogConfigV2,
+      proposer: { kind: 'user', id: template.userId },
+      reason: 'plant bad-scope catalog revision',
+      recordDecision: () => ({
+        decisionId: `dec_${randomUUID()}`,
+        auditEventId: `aud_${randomUUID()}`,
+      }),
+      publishedAt: '2026-10-16T00:00:00.000Z',
+      expectedReadSet: {
+        expectedRevision: current.revisionId,
+        targetGeneration: 'gen-scope-test',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
+      targetGeneration: 'gen-scope-test',
+      requestKey: `req_${randomUUID()}`,
+      inputHash: `sha256:${'0'.repeat(64)}`,
+    }).revision.revisionId;
+  });
+}
 
 /** Produces an explicitly scoped Workspace catalog and its independently fixed raw-binding digest. */
 function workspaceCatalog() {
-  const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-scope-'));
-  roots.push(dataRoot);
-  const workspaceId = testEntityId('ws', 'retained-workspace');
+  const dataRoot = cloneDataRoot('openkit-catalog-scope-');
+  const workspaceId = template.workspaceId;
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const initial = readWorkspaceCatalog(dataRoot, workspaceId);
   const created = createMcpConfig({
+    baseCatalog: initial,
     dataRoot,
-    owner: { kind: 'workspace', workspaceId },
+    owner,
     id: 'echo',
     displayName: 'Echo',
     expectedRevision: 0,
@@ -34,12 +158,14 @@ function workspaceCatalog() {
     allowedTools: ['echo'],
     declaration: { kind: 'http', endpoint: 'https://mcp.example.test/mcp' },
   });
-  const binding = created.catalog.mcp.bindings[0]!;
-  const catalog = updateMcpBinding({
+  const afterCreate = publishWorkspaceCatalog(dataRoot, workspaceId, created.catalog);
+  const binding = afterCreate.mcp.bindings[0]!;
+  const updated = updateMcpBinding({
+    baseCatalog: afterCreate,
     dataRoot,
-    owner: { kind: 'workspace', workspaceId },
+    owner,
     entryId: 'echo',
-    expectedRevision: created.catalog.revision,
+    expectedRevision: afterCreate.revision,
     binding: {
       ...binding,
       enabled: true,
@@ -53,32 +179,32 @@ function workspaceCatalog() {
       ],
     },
   });
-  const retained = JSON.parse(JSON.stringify(catalog));
-  retained.futureDescription = { retained: true };
-  const path = catalogDocumentPath(dataRoot, workspaceId);
-  const bytes = `${JSON.stringify(retained, null, 2)}\n`;
-  writeFileSync(path, bytes);
-  return { dataRoot, workspaceId, path, bytes, retained };
+  const catalog = publishWorkspaceCatalog(dataRoot, workspaceId, updated);
+  const headId = readWorkspaceHeadId(dataRoot, workspaceId);
+  return { dataRoot, workspaceId, catalog, headId };
 }
 
 describe('one scoped resource catalog owner', () => {
-  it('observes absent catalogs without creating a Workspace directory', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-read-only-'));
-    roots.push(dataRoot);
+  it('observes absent catalogs without creating a Workspace directory', async () => {
+    const dataRoot = cloneDataRoot('openkit-catalog-read-only-');
     const workspaceId = testEntityId('ws', 'deleted-workspace');
-    loadWorkspaceResourceCatalog(dataRoot, workspaceId);
-    composeWorkspaceMcpCatalog({
-      dataRoot,
-      workspaceId,
-      workspaceCatalog: { schemaVersion: 1, servers: [] },
-    });
+    await expect(
+      readWorkspaceCatalogOffMain(dataRoot, workspaceId, {
+        kind: 'user',
+        userId: template.userId,
+        isDeploymentAdministrator: false,
+        closed: EMPTY_CLOSED_THREADS,
+      })
+    ).rejects.toThrow();
+    const server = await readServerCatalogOffMain(dataRoot, CORE_CALLER);
+    joinMcpServers(EMPTY_RESOURCE_CATALOG, server, { schemaVersion: 1, servers: [] });
     expect(existsSync(join(dataRoot, 'workspaces', workspaceId))).toBe(false);
   });
 
   it('roundtrips explicit Workspace scope without rewriting reads or changing resource identity', () => {
     const f = workspaceCatalog();
-    const loaded = loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId);
-    expect(readFileSync(f.path, 'utf8')).toBe(f.bytes);
+    const loaded = readWorkspaceCatalog(f.dataRoot, f.workspaceId);
+    expect(readWorkspaceHeadId(f.dataRoot, f.workspaceId)).toBe(f.headId);
     expect(loaded).toHaveProperty('scope', 'workspace');
     expect(
       resolveWorkspaceMcpServer({
@@ -86,32 +212,21 @@ describe('one scoped resource catalog owner', () => {
         serverId: 'echo',
       }).catalogDigest
     ).toBe('sha256:395ed21496f3ffeb99bc4b56026828a206b359001c9872917591015aceba94e6');
-    updateMcpBinding({
+    const next = updateMcpBinding({
+      baseCatalog: loaded,
       dataRoot: f.dataRoot,
       owner: { kind: 'workspace', workspaceId: f.workspaceId },
       expectedRevision: loaded.revision,
       entryId: 'echo',
       binding: loaded.mcp.bindings[0]!,
     });
-    const written = JSON.parse(readFileSync(f.path, 'utf8'));
-    expect(written).toEqual({
-      ...f.retained,
-      revision: loaded.revision + 1,
-      mcp: {
-        ...f.retained.mcp,
-        bindings: [
-          {
-            ...f.retained.mcp.bindings[0],
-            revision: f.retained.mcp.bindings[0].revision + 1,
-          },
-        ],
-      },
-    });
+    publishWorkspaceCatalog(f.dataRoot, f.workspaceId, next);
+    const reopened = readWorkspaceCatalog(f.dataRoot, f.workspaceId);
+    expect(reopened.revision).toBe(loaded.revision + 1);
+    expect(reopened.mcp.bindings[0]?.revision).toBe(loaded.mcp.bindings[0]!.revision + 1);
     expect(
       resolveWorkspaceMcpServer({
-        catalog: projectEffectiveWorkspaceMcpCatalog(
-          loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)
-        ),
+        catalog: projectEffectiveWorkspaceMcpCatalog(reopened),
         serverId: 'echo',
       }).catalogDigest
     ).toBe('sha256:395ed21496f3ffeb99bc4b56026828a206b359001c9872917591015aceba94e6');
@@ -119,22 +234,46 @@ describe('one scoped resource catalog owner', () => {
 
   it('rejects missing Workspace scope without converting the catalog', () => {
     const f = workspaceCatalog();
-    const document = { ...f.retained };
-    delete document.scope;
-    const bytes = JSON.stringify(document);
-    writeFileSync(f.path, bytes);
-    expect(() => loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)).toThrow();
-    expect(readFileSync(f.path, 'utf8')).toBe(bytes);
+    const badCatalog = { ...f.catalog } as Record<string, unknown>;
+    delete badCatalog.scope;
+    expect(() =>
+      publishWorkspaceCatalog(
+        f.dataRoot,
+        f.workspaceId,
+        badCatalog as unknown as ResourceCatalogDocument
+      )
+    ).toThrow();
+    expect(readWorkspaceHeadId(f.dataRoot, f.workspaceId)).toBe(f.headId);
+
+    const badStanding = { ...convertLegacyCatalogDocumentToSupplyV2(f.catalog) } as Record<
+      string,
+      unknown
+    >;
+    delete badStanding.scope;
+    const plantedHeadId = plantBadScopeWorkspaceRevision(f.dataRoot, f.workspaceId, badStanding);
+    expect(() => readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toThrow();
+    expect(readWorkspaceHeadId(f.dataRoot, f.workspaceId)).toBe(plantedHeadId);
   });
 
   it.each(['server', 'unknown'])(
     'rejects a misplaced or unknown %s scope without rewriting it',
     (scope) => {
       const f = workspaceCatalog();
-      const bytes = JSON.stringify({ ...f.retained, scope });
-      writeFileSync(f.path, bytes);
-      expect(() => loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId)).toThrow();
-      expect(readFileSync(f.path, 'utf8')).toBe(bytes);
+      expect(() =>
+        publishWorkspaceCatalog(f.dataRoot, f.workspaceId, {
+          ...f.catalog,
+          scope: scope as ResourceCatalogDocument['scope'],
+        })
+      ).toThrow();
+      expect(readWorkspaceHeadId(f.dataRoot, f.workspaceId)).toBe(f.headId);
+
+      const badStanding = {
+        ...convertLegacyCatalogDocumentToSupplyV2(f.catalog),
+        scope,
+      } as Record<string, unknown>;
+      const plantedHeadId = plantBadScopeWorkspaceRevision(f.dataRoot, f.workspaceId, badStanding);
+      expect(() => readWorkspaceCatalog(f.dataRoot, f.workspaceId)).toThrow();
+      expect(readWorkspaceHeadId(f.dataRoot, f.workspaceId)).toBe(plantedHeadId);
     }
   );
 });

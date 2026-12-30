@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -10,31 +12,296 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { resolveWorkspaceMcpServer } from '@openkit/config-schema';
-import { describe, expect, it, vi } from 'vitest';
+import {
+  parseResourceCatalogDocument,
+  type ResourceCatalogDocument,
+  resolveWorkspaceMcpServer,
+  type SupplyCatalogConfigV2,
+} from '@openkit/config-schema';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { publishConfigRevisionInTx } from '../config/config-spine-sql.js';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { workspaceGenerationPath } from '../storage/fs-layout.js';
+import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
+import { EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { testEntityId } from '../test-support/entity-ids.js';
-import { projectCatalogExport } from './catalog-portability.js';
+import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
+import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
+import { projectCatalogExportInTx } from './catalog-portability.js';
 import {
   CatalogConflictError,
   CatalogForbiddenError,
   CatalogInputError,
   CatalogNotFoundError,
-  catalogDocumentPath,
-  createMcpConfig,
-  importWorkspacePlugin,
-  importWorkspaceSkill,
-  loadWorkspaceResourceCatalog,
+  createMcpConfig as createMcpConfigRaw,
+  importWorkspacePlugin as importWorkspacePluginRaw,
+  importWorkspaceSkill as importWorkspaceSkillRaw,
   materializeCatalogTree,
   projectEffectiveWorkspaceMcpCatalog,
-  publishWorkspaceResourceCatalog,
-  removeMcpEntry,
-  replaceWorkspaceEffectiveMcpCatalog,
-  selectMcpVersion,
-  selectWorkspaceSkillDefault,
-  setWorkspaceSkillPin,
-  submitWorkspaceSkillCandidate,
-  updateMcpBinding,
+  removeMcpEntry as removeMcpEntryRaw,
+  selectMcpVersion as selectMcpVersionRaw,
+  selectWorkspaceSkillDefault as selectWorkspaceSkillDefaultRaw,
+  setWorkspaceSkillPin as setWorkspaceSkillPinRaw,
+  submitWorkspaceSkillCandidate as submitWorkspaceSkillCandidateRaw,
+  updateMcpBinding as updateMcpBindingRaw,
 } from './resource-catalog.js';
+import {
+  convertLegacyCatalogDocumentToSupplyV2,
+  proposeSkillCandidateInTx,
+  publishSupplyCatalogDocumentInTx,
+  readSupplyCatalogDocumentInTx,
+  readSupplyCatalogHeadStateInTx,
+  supplyCatalogConfigKey,
+  supplyCatalogKindDescriptor,
+} from './supply-catalog-sql.js';
+
+let template: {
+  dataRoot: string;
+  workspaceId: string;
+  secondaryWorkspaceId: string;
+  userId: `usr_${string}`;
+};
+
+beforeAll(async () => {
+  const created = await createLocalWorkspaceFixture();
+  const userId = created.memberIds[0]! as `usr_${string}`;
+  const second = await createWorkspaceOffMain(created.dataRoot, {
+    caller: {
+      kind: 'user',
+      userId,
+      isDeploymentAdministrator: false,
+      closed: EMPTY_CLOSED_THREADS,
+    },
+    requestId: randomUUID(),
+    name: 'Secondary Fixture Workspace',
+  });
+  await shutdownCoreStorageClient(created.dataRoot);
+  template = {
+    dataRoot: created.dataRoot,
+    workspaceId: created.workspaceId,
+    secondaryWorkspaceId: second.id,
+    userId,
+  };
+});
+
+afterAll(() => {
+  if (template) rmSync(template.dataRoot, { force: true, recursive: true });
+});
+
+function cloneDataRoot(prefix: string): string {
+  const dataRoot = mkdtempSync(join(tmpdir(), prefix));
+  cpSync(template.dataRoot, dataRoot, { recursive: true });
+  return dataRoot;
+}
+
+function wsDbPath(dataRoot: string, workspaceId: string): string {
+  return workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
+}
+
+function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCatalogDocument {
+  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
+    readSupplyCatalogDocumentInTx(tx, { kind: 'workspace', workspaceId })
+  );
+}
+
+function publishWorkspaceCatalog(input: {
+  readonly catalog: ResourceCatalogDocument;
+  readonly dataRoot: string;
+  readonly expectedRevision: number;
+  readonly workspaceId: string;
+}): ResourceCatalogDocument {
+  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+  return withStagedDatabaseWrite(wsDbPath(input.dataRoot, input.workspaceId), 'workspace', (tx) => {
+    const current = readSupplyCatalogHeadStateInTx(tx, owner);
+    if (current.revisionCount !== input.expectedRevision) {
+      throw new CatalogConflictError();
+    }
+    return publishSupplyCatalogDocumentInTx(tx, {
+      owner,
+      document: input.catalog,
+      proposer: { kind: 'user', id: template.userId },
+      reason: 'test workspace catalog publication',
+      decisionId: `dec_${randomUUID()}`,
+      auditEventId: `aud_${randomUUID()}`,
+      publishedAt: '2026-10-30T00:00:00.000Z',
+      expectedReadSet: {
+        expectedRevision: current.revisionId,
+        targetGeneration: 'gen-resource-catalog-test',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
+      targetGeneration: 'gen-resource-catalog-test',
+      requestKey: `req_${randomUUID()}`,
+      inputHash: `sha256:${'0'.repeat(64)}`,
+      retainedSkillDigests: input.catalog.skills.versions
+        .filter((v) => v.contentState !== 'purged')
+        .map((v) => ({ entryId: v.entryId, digest: v.digest })),
+    }).catalog;
+  });
+}
+
+function createMcpConfig(input: Omit<Parameters<typeof createMcpConfigRaw>[0], 'baseCatalog'>) {
+  if (input.owner.kind !== 'workspace') {
+    throw new Error('Expected workspace owner in resource-catalog.test.ts');
+  }
+  const baseCatalog = readWorkspaceCatalog(input.dataRoot, input.owner.workspaceId);
+  const created = createMcpConfigRaw({ ...input, baseCatalog });
+  const catalog = publishWorkspaceCatalog({
+    catalog: created.catalog,
+    dataRoot: input.dataRoot,
+    expectedRevision: input.expectedRevision,
+    workspaceId: input.owner.workspaceId,
+  });
+  return { ...created, catalog };
+}
+
+function selectMcpVersion(input: Omit<Parameters<typeof selectMcpVersionRaw>[0], 'baseCatalog'>) {
+  if (input.owner.kind !== 'workspace') {
+    throw new Error('Expected workspace owner in resource-catalog.test.ts');
+  }
+  const baseCatalog = readWorkspaceCatalog(input.dataRoot, input.owner.workspaceId);
+  const next = selectMcpVersionRaw({ ...input, baseCatalog });
+  return publishWorkspaceCatalog({
+    catalog: next,
+    dataRoot: input.dataRoot,
+    expectedRevision: input.expectedRevision,
+    workspaceId: input.owner.workspaceId,
+  });
+}
+
+function updateMcpBinding(input: Omit<Parameters<typeof updateMcpBindingRaw>[0], 'baseCatalog'>) {
+  if (input.owner.kind !== 'workspace') {
+    throw new Error('Expected workspace owner in resource-catalog.test.ts');
+  }
+  const baseCatalog = readWorkspaceCatalog(input.dataRoot, input.owner.workspaceId);
+  const next = updateMcpBindingRaw({ ...input, baseCatalog });
+  return publishWorkspaceCatalog({
+    catalog: next,
+    dataRoot: input.dataRoot,
+    expectedRevision: input.expectedRevision,
+    workspaceId: input.owner.workspaceId,
+  });
+}
+
+function removeMcpEntry(input: Omit<Parameters<typeof removeMcpEntryRaw>[0], 'baseCatalog'>) {
+  if (input.owner.kind !== 'workspace') {
+    throw new Error('Expected workspace owner in resource-catalog.test.ts');
+  }
+  const baseCatalog = readWorkspaceCatalog(input.dataRoot, input.owner.workspaceId);
+  const next = removeMcpEntryRaw({ ...input, baseCatalog });
+  return publishWorkspaceCatalog({
+    catalog: next,
+    dataRoot: input.dataRoot,
+    expectedRevision: input.expectedRevision,
+    workspaceId: input.owner.workspaceId,
+  });
+}
+
+function importWorkspacePlugin(
+  input: Omit<Parameters<typeof importWorkspacePluginRaw>[0], 'baseCatalog'>
+) {
+  const baseCatalog = readWorkspaceCatalog(input.dataRoot, input.workspaceId);
+  const imported = importWorkspacePluginRaw({ ...input, baseCatalog });
+  const catalog = publishWorkspaceCatalog({
+    catalog: imported.catalog,
+    dataRoot: input.dataRoot,
+    expectedRevision: input.expectedRevision,
+    workspaceId: input.workspaceId,
+  });
+  return { ...imported, catalog };
+}
+
+function importWorkspaceSkill(
+  input: Omit<Parameters<typeof importWorkspaceSkillRaw>[0], 'baseCatalog'>
+) {
+  const baseCatalog = readWorkspaceCatalog(input.dataRoot, input.workspaceId);
+  const imported = importWorkspaceSkillRaw({ ...input, baseCatalog });
+  const catalog = publishWorkspaceCatalog({
+    catalog: imported.catalog,
+    dataRoot: input.dataRoot,
+    expectedRevision: input.expectedRevision,
+    workspaceId: input.workspaceId,
+  });
+  return { ...imported, catalog };
+}
+
+function selectWorkspaceSkillDefault(
+  input: Omit<Parameters<typeof selectWorkspaceSkillDefaultRaw>[0], 'baseCatalog'>
+) {
+  const baseCatalog = readWorkspaceCatalog(input.dataRoot, input.workspaceId);
+  const next = selectWorkspaceSkillDefaultRaw({ ...input, baseCatalog });
+  return publishWorkspaceCatalog({
+    catalog: next,
+    dataRoot: input.dataRoot,
+    expectedRevision: input.expectedRevision,
+    workspaceId: input.workspaceId,
+  });
+}
+
+function setWorkspaceSkillPin(
+  input: Omit<Parameters<typeof setWorkspaceSkillPinRaw>[0], 'baseCatalog'>
+) {
+  const baseCatalog = readWorkspaceCatalog(input.dataRoot, input.workspaceId);
+  const next = setWorkspaceSkillPinRaw({ ...input, baseCatalog });
+  return publishWorkspaceCatalog({
+    catalog: next,
+    dataRoot: input.dataRoot,
+    expectedRevision: input.expectedRevision,
+    workspaceId: input.workspaceId,
+  });
+}
+
+function submitWorkspaceSkillCandidate(
+  input: Omit<Parameters<typeof submitWorkspaceSkillCandidateRaw>[0], 'baseCatalog'>
+) {
+  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+  const baseCatalog = readWorkspaceCatalog(input.dataRoot, input.workspaceId);
+  const submitted = submitWorkspaceSkillCandidateRaw({ ...input, baseCatalog });
+  const catalog = withStagedDatabaseWrite(
+    wsDbPath(input.dataRoot, input.workspaceId),
+    'workspace',
+    (tx) => {
+      const current = readSupplyCatalogHeadStateInTx(tx, owner);
+      publishSupplyCatalogDocumentInTx(tx, {
+        owner,
+        document: submitted.catalog,
+        proposer: { kind: 'user', id: template.userId },
+        reason: 'test workspace skill candidate submission',
+        decisionId: `dec_${randomUUID()}`,
+        auditEventId: `aud_${randomUUID()}`,
+        publishedAt: input.createdAt,
+        expectedReadSet: {
+          expectedRevision: current.revisionId,
+          targetGeneration: 'gen-resource-catalog-test',
+          dependencies: [],
+        },
+        resolvedDependencies: [],
+        targetGeneration: 'gen-resource-catalog-test',
+        requestKey: `req_${randomUUID()}`,
+        inputHash: `sha256:${'0'.repeat(64)}`,
+        retainedSkillDigests: [
+          {
+            entryId: submitted.candidate.entryId,
+            digest: submitted.candidate.candidateDigest,
+          },
+        ],
+      });
+      proposeSkillCandidateInTx(tx, {
+        id: submitted.candidate.id,
+        entryId: submitted.candidate.entryId,
+        producer: submitted.candidate.producer,
+        submitter: submitted.candidate.submitter,
+        summary: submitted.candidate.summary,
+        createdAt: submitted.candidate.createdAt,
+        baseDigest: submitted.candidate.baseDigest,
+        candidateDigest: submitted.candidate.candidateDigest,
+        evidenceRefs: submitted.candidate.evidenceRefs,
+      });
+      return readSupplyCatalogDocumentInTx(tx, owner);
+    }
+  );
+  return { ...submitted, catalog };
+}
 
 function skillTree(body = '# Hello\n'): Array<{
   contentBase64?: string;
@@ -105,8 +372,8 @@ describe('workspace resource catalog', () => {
   it.each(['stale-current', 'removed-selection', 'removed-binding', 'removed-stage'] as const)(
     'refuses %s without changing MCP history or admission',
     (scenario) => {
-      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-mcp-lifecycle-'));
-      const owner = { kind: 'workspace' as const, workspaceId: testEntityId('ws', scenario) };
+      const dataRoot = cloneDataRoot('openkit-mcp-lifecycle-');
+      const owner = { kind: 'workspace' as const, workspaceId: template.workspaceId };
       try {
         const first = createMcpConfig({
           dataRoot,
@@ -180,7 +447,7 @@ describe('workspace resource catalog', () => {
                 : selectMcpVersion(select)
           )
           .toThrow(scenario === 'stale-current' ? CatalogConflictError : CatalogNotFoundError);
-        expect(loadWorkspaceResourceCatalog(dataRoot, owner.workspaceId)).toEqual(before);
+        expect(readWorkspaceCatalog(dataRoot, owner.workspaceId)).toEqual(before);
         expect(before.mcp.versions).toEqual(staged.catalog.mcp.versions);
       } finally {
         rmSync(dataRoot, { force: true, recursive: true });
@@ -189,15 +456,15 @@ describe('workspace resource catalog', () => {
   );
 
   it('retains an original installation data key when a new version replaces every MCP member', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-legacy-data-'));
+    const dataRoot = cloneDataRoot('openkit-plugin-legacy-data-');
     const treeRoot = join(dataRoot, 'source');
-    const workspaceId = testEntityId('ws', 'legacy-installation-data');
+    const workspaceId = template.workspaceId;
     const owner = { kind: 'workspace' as const, workspaceId };
     const importPackage = () =>
       importWorkspacePlugin({
         createdAt: '2026-10-30T00:00:00.000Z',
         dataRoot,
-        expectedRevision: loadWorkspaceResourceCatalog(dataRoot, workspaceId).revision,
+        expectedRevision: readWorkspaceCatalog(dataRoot, workspaceId).revision,
         install: true,
         producer: { id: testEntityId('usr', 'legacy-installation-data'), kind: 'user' },
         treeRoot,
@@ -244,7 +511,7 @@ describe('workspace resource catalog', () => {
       );
       mkdirSync(retainedDirectory, { recursive: true });
       writeFileSync(join(retainedDirectory, 'retained.txt'), 'original installation data');
-      const retained = publishWorkspaceResourceCatalog({
+      const retained = publishWorkspaceCatalog({
         catalog: {
           ...original,
           mcp: {
@@ -276,7 +543,7 @@ describe('workspace resource catalog', () => {
           replaced.mcp.bindings.find((binding) => binding.entryId === 'replacement')!.packageDataKey
         )
         .toBe(retainedKey);
-      const reopened = loadWorkspaceResourceCatalog(dataRoot, workspaceId);
+      const reopened = readWorkspaceCatalog(dataRoot, workspaceId);
       expect(
         reopened.mcp.bindings.find((binding) => binding.entryId === 'echo')!.packageDataKey
       ).toBe(retainedKey);
@@ -290,10 +557,10 @@ describe('workspace resource catalog', () => {
   });
 
   it('shares installation MCP data keys while preserving isolation and adopted data', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-data-key-'));
+    const dataRoot = cloneDataRoot('openkit-plugin-data-key-');
     const treeRoot = join(dataRoot, 'source');
-    const workspaceId = testEntityId('ws', 'package-data-owner');
-    const otherWorkspaceId = testEntityId('ws', 'package-data-copy');
+    const workspaceId = template.workspaceId;
+    const otherWorkspaceId = template.secondaryWorkspaceId;
     const producer = { id: testEntityId('usr', 'package-data-owner'), kind: 'user' as const };
     const createdAt = '2026-10-30T00:00:00.000Z';
     const importPackage = (
@@ -304,7 +571,7 @@ describe('workspace resource catalog', () => {
       importWorkspacePlugin({
         createdAt,
         dataRoot,
-        expectedRevision: loadWorkspaceResourceCatalog(dataRoot, targetWorkspaceId).revision,
+        expectedRevision: readWorkspaceCatalog(dataRoot, targetWorkspaceId).revision,
         install: true,
         ...(memberIds !== undefined ? { memberIds } : {}),
         pluginId,
@@ -421,7 +688,7 @@ describe('workspace resource catalog', () => {
       }).catalog;
       // No separate public uninstall command exists. The native publisher establishes
       // owner-valid uninstall state from genuine admitted records, retaining the adopted binding.
-      catalog = publishWorkspaceResourceCatalog({
+      catalog = publishWorkspaceCatalog({
         catalog: {
           ...catalog,
           mcp: {
@@ -448,7 +715,7 @@ describe('workspace resource catalog', () => {
       );
       expect(existsSync(dataDirectory)).toBe(true);
       expect(
-        loadWorkspaceResourceCatalog(dataRoot, workspaceId).mcp.bindings.find(
+        readWorkspaceCatalog(dataRoot, workspaceId).mcp.bindings.find(
           (binding) => binding.entryId === 'alpha'
         )!.packageDataKey
       ).toBe(original.packageDataKey);
@@ -462,9 +729,9 @@ describe('workspace resource catalog', () => {
   it.each([undefined, 'https://agent-plugins.org/schemas/9.0.0/plugin.schema.json'])(
     'refuses an unrecognized plugin format %s before publication',
     (schema) => {
-      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-format-'));
+      const dataRoot = cloneDataRoot('openkit-plugin-format-');
       const treeRoot = join(dataRoot, 'source');
-      const workspaceId = testEntityId('ws', 'format-refusal');
+      const workspaceId = template.workspaceId;
       try {
         writeHttpPluginPackage(treeRoot, 'console.log("echo");');
         writeFileSync(
@@ -482,7 +749,7 @@ describe('workspace resource catalog', () => {
             workspaceId,
           })
         ).toThrow(CatalogInputError);
-        const retained = loadWorkspaceResourceCatalog(dataRoot, workspaceId);
+        const retained = readWorkspaceCatalog(dataRoot, workspaceId);
         expect(retained.revision).toBe(0);
         expect(retained.plugins.versions).toEqual([]);
         expect(retained.mcp.versions).toEqual([]);
@@ -496,9 +763,9 @@ describe('workspace resource catalog', () => {
   it.each([{ name: undefined }, { keywords: 47 }])(
     'refuses an invalid supported manifest %j',
     (override) => {
-      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-manifest-'));
+      const dataRoot = cloneDataRoot('openkit-plugin-manifest-');
       const treeRoot = join(dataRoot, 'source');
-      const workspaceId = testEntityId('ws', 'manifest-refusal');
+      const workspaceId = template.workspaceId;
       try {
         writeHttpPluginPackage(treeRoot, 'console.log("echo");');
         writeFileSync(
@@ -520,7 +787,7 @@ describe('workspace resource catalog', () => {
             workspaceId,
           })
         ).toThrow(CatalogInputError);
-        expect(loadWorkspaceResourceCatalog(dataRoot, workspaceId).revision).toBe(0);
+        expect(readWorkspaceCatalog(dataRoot, workspaceId).revision).toBe(0);
       } finally {
         rmSync(dataRoot, { force: true, recursive: true });
       }
@@ -545,9 +812,9 @@ describe('workspace resource catalog', () => {
       server: { type: 'streamable-http', endpoint: 'https://mcp.example.test/mcp' },
     },
   ])('keeps $label unavailable while admitting unrelated valid components', ({ server }) => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-component-'));
+    const dataRoot = cloneDataRoot('openkit-plugin-component-');
     const treeRoot = join(dataRoot, 'source');
-    const workspaceId = testEntityId('ws', 'component-refusal');
+    const workspaceId = template.workspaceId;
     try {
       writeHttpPluginPackage(treeRoot, 'console.log("echo");');
       writeFileSync(
@@ -573,7 +840,7 @@ describe('workspace resource catalog', () => {
       expect(() =>
         importWorkspacePlugin({ ...request, selectedPackageKeys: ['mcp/echo'] })
       ).toThrow(/mcp\/echo/);
-      expect(loadWorkspaceResourceCatalog(dataRoot, workspaceId).revision).toBe(0);
+      expect(readWorkspaceCatalog(dataRoot, workspaceId).revision).toBe(0);
       const imported = importWorkspacePlugin(request);
       expect(imported.diagnostics).toEqual([
         { packageKey: 'mcp/echo', reason: expect.any(String) },
@@ -597,7 +864,7 @@ describe('workspace resource catalog', () => {
   });
 
   it('keeps an unsupported MCP format local to MCP while retaining a valid Skill', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-mcp-format-'));
+    const dataRoot = cloneDataRoot('openkit-plugin-mcp-format-');
     const treeRoot = join(dataRoot, 'source');
     try {
       writeHttpPluginPackage(treeRoot, 'console.log("echo");');
@@ -615,7 +882,7 @@ describe('workspace resource catalog', () => {
         install: true,
         producer: { id: testEntityId('usr', 'mcp-format'), kind: 'user' },
         treeRoot,
-        workspaceId: testEntityId('ws', 'mcp-format'),
+        workspaceId: template.workspaceId,
       });
       expect(imported.diagnostics).toEqual([{ packageKey: 'mcp', reason: expect.any(String) }]);
       expect(imported.version.members.map((member) => member.packageKey)).toEqual(['skills/alpha']);
@@ -626,8 +893,8 @@ describe('workspace resource catalog', () => {
   });
 
   it('refuses candidate entropy failure before changing catalog or payload bytes', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-candidate-entropy-'));
-    const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+    const dataRoot = cloneDataRoot('openkit-candidate-entropy-');
+    const workspaceId = template.workspaceId;
     const producer = { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' as const };
     try {
       const created = importWorkspaceSkill({
@@ -672,7 +939,7 @@ describe('workspace resource catalog', () => {
       } finally {
         entropy.mockRestore();
       }
-      expect(loadWorkspaceResourceCatalog(dataRoot, workspaceId)).toEqual(created.catalog);
+      expect(readWorkspaceCatalog(dataRoot, workspaceId)).toEqual(created.catalog);
       expect(snapshot()).toEqual(before);
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
@@ -680,7 +947,8 @@ describe('workspace resource catalog', () => {
   });
 
   it('preserves every descriptive catalog annotation through revision mutations and reopening', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-extensions-'));
+    const dataRoot = cloneDataRoot('openkit-catalog-extensions-');
+    const workspaceId = template.workspaceId;
     const packageRoot = join(dataRoot, 'plugin-source');
     try {
       writeHttpPluginPackage(packageRoot, 'console.log("echo");');
@@ -691,12 +959,12 @@ describe('workspace resource catalog', () => {
         install: true,
         producer: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
         treeRoot: packageRoot,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
       });
       const skill = imported.catalog.skills.versions[0]!;
       const pinned = setWorkspaceSkillPin({
         dataRoot,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
         entryId: skill.entryId,
         digest: skill.digest,
         expectedRevision: imported.catalog.revision,
@@ -710,21 +978,21 @@ describe('workspace resource catalog', () => {
         producer: { id: 'agent_one', kind: 'agent' },
         summary: 'Improve the Skill',
         tree: skillTree('# Improved'),
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
       });
       const mcp = candidate.catalog.mcp.versions[0]!;
       expect(mcp.packageRootDigest).toBe(imported.version.digest);
       expect(mcp.digest).not.toBe(imported.version.digest);
       const selected = selectMcpVersion({
         dataRoot,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
         entryId: mcp.entryId,
         digest: mcp.digest,
         expectedRevision: candidate.catalog.revision,
       });
       const bound = updateMcpBinding({
         dataRoot,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
         entryId: mcp.entryId,
         expectedRevision: selected.revision,
         binding: {
@@ -737,21 +1005,34 @@ describe('workspace resource catalog', () => {
           timeoutMs: 1000,
         },
       });
-      const path = catalogDocumentPath(dataRoot, 'ws_00000000-0000-7000-8000-000000000001');
       // Populate the override observation with a real package member, including its produced identity.
-      bound.plugins.installations[0]!.memberOverrides.push(bound.plugins.versions[0]!.members[0]!);
-      const extended = annotateCatalogHistory(bound);
-      writeFileSync(path, JSON.stringify(extended));
-      const loaded = loadWorkspaceResourceCatalog(
+      const withOverride = publishWorkspaceCatalog({
+        catalog: {
+          ...bound,
+          plugins: {
+            ...bound.plugins,
+            installations: bound.plugins.installations.map((installation, idx) =>
+              idx === 0
+                ? {
+                    ...installation,
+                    memberOverrides: [
+                      ...installation.memberOverrides,
+                      bound.plugins.versions[0]!.members[0]!,
+                    ],
+                  }
+                : installation
+            ),
+          },
+        },
         dataRoot,
-        'ws_00000000-0000-7000-8000-000000000001'
-      );
-      expect(loaded).toEqual(bound);
-      expect(JSON.stringify(loaded)).not.toContain('futureAnnotation');
+        expectedRevision: bound.revision,
+        workspaceId,
+      });
+      const loaded = readWorkspaceCatalog(dataRoot, workspaceId);
+      expect(loaded).toEqual(withOverride);
       const effective = projectEffectiveWorkspaceMcpCatalog(loaded);
-      expect(JSON.stringify(effective)).not.toContain('futureAnnotation');
       const beforeDigest = resolveWorkspaceMcpServer({
-        catalog: projectEffectiveWorkspaceMcpCatalog(bound),
+        catalog: projectEffectiveWorkspaceMcpCatalog(withOverride),
         serverId: mcp.entryId,
       }).catalogDigest;
       expect(
@@ -759,37 +1040,22 @@ describe('workspace resource catalog', () => {
       ).toBe(beforeDigest);
       const next = setWorkspaceSkillPin({
         dataRoot,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
         entryId: skill.entryId,
         digest: skill.digest,
         expectedRevision: loaded.revision,
       });
-      expect(
-        loadWorkspaceResourceCatalog(dataRoot, 'ws_00000000-0000-7000-8000-000000000001')
-      ).toEqual(next);
-      expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({
-        ...(extended as object),
-        revision: next.revision,
-      });
+      expect(readWorkspaceCatalog(dataRoot, workspaceId)).toEqual(next);
       const updated = updateMcpBinding({
         dataRoot,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
         entryId: mcp.entryId,
         expectedRevision: next.revision,
-        binding: { ...bound.mcp.bindings[0]!, timeoutMs: 2000 },
+        binding: { ...loaded.mcp.bindings[0]!, timeoutMs: 2000 },
       });
-      const reopened = loadWorkspaceResourceCatalog(
-        dataRoot,
-        'ws_00000000-0000-7000-8000-000000000001'
-      );
+      const reopened = readWorkspaceCatalog(dataRoot, workspaceId);
       expect(reopened.mcp.bindings[0]).toEqual({
         ...loaded.mcp.bindings[0],
-        revision: 2,
-        timeoutMs: 2000,
-      });
-      const retainedBinding = JSON.parse(readFileSync(path, 'utf8')).mcp.bindings[0];
-      expect(retainedBinding).toEqual({
-        ...(annotateCatalogHistory(loaded.mcp.bindings[0]) as object),
         revision: 2,
         timeoutMs: 2000,
       });
@@ -800,7 +1066,7 @@ describe('workspace resource catalog', () => {
       expect(() =>
         setWorkspaceSkillPin({
           dataRoot,
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          workspaceId,
           entryId: skill.entryId,
           digest: skill.digest,
           expectedRevision: loaded.revision,
@@ -808,29 +1074,71 @@ describe('workspace resource catalog', () => {
       ).toThrow(/revision conflict/);
       const bad = structuredClone(reopened);
       Object.assign(bad.mcp.versions[0]!.declaration, { futureInstruction: 'execute' });
-      writeFileSync(path, JSON.stringify(bad));
-      expect(() =>
-        loadWorkspaceResourceCatalog(dataRoot, 'ws_00000000-0000-7000-8000-000000000001')
-      ).toThrow();
-      const corrupt = structuredClone(extended) as typeof bound;
+      expect(() => parseResourceCatalogDocument(bad)).toThrow();
+
+      const corrupt = structuredClone(reopened);
       const declaration = corrupt.mcp.versions[0]!.declaration;
       if (declaration.kind !== 'http') throw new Error('Expected a produced HTTP declaration');
       declaration.endpoint = 'https://different.example.test/';
-      writeFileSync(path, JSON.stringify(corrupt));
-      expect(() =>
-        loadWorkspaceResourceCatalog(dataRoot, 'ws_00000000-0000-7000-8000-000000000001')
-      ).toThrow(/configuration digest mismatch/);
-      for (const coreChange of [
-        { schemaVersion: 2 },
-        { revision: -1 },
+      expect(() => parseResourceCatalogDocument(corrupt)).toThrow(/configuration digest mismatch/);
+      const corruptRoot = cloneDataRoot('openkit-catalog-corrupt-mcp-');
+      try {
+        const corruptStanding = {
+          ...convertLegacyCatalogDocumentToSupplyV2(reopened),
+          mcp: {
+            ...convertLegacyCatalogDocumentToSupplyV2(reopened).mcp,
+            versions: convertLegacyCatalogDocumentToSupplyV2(reopened).mcp.versions.map((v) => ({
+              ...v,
+              declaration: { ...v.declaration, endpoint: 'https://different.example.test/' },
+            })),
+          },
+        } as SupplyCatalogConfigV2;
+        withStagedDatabaseWrite(wsDbPath(corruptRoot, workspaceId), 'workspace', (tx) => {
+          const current = readSupplyCatalogHeadStateInTx(tx, { kind: 'workspace', workspaceId });
+          // write-time-exception: corrupt stored MCP endpoint without changing version digest
+          publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
+            key: current.key,
+            document: corruptStanding,
+            proposer: { kind: 'user', id: template.userId },
+            reason: 'plant corrupt mcp endpoint',
+            recordDecision: () => ({
+              decisionId: `dec_${randomUUID()}`,
+              auditEventId: `aud_${randomUUID()}`,
+            }),
+            publishedAt: '2026-10-30T00:00:00.000Z',
+            expectedReadSet: {
+              expectedRevision: current.revisionId,
+              targetGeneration: 'gen-resource-catalog-test',
+              dependencies: [],
+            },
+            resolvedDependencies: [],
+            targetGeneration: 'gen-resource-catalog-test',
+            requestKey: `req_${randomUUID()}`,
+            inputHash: `sha256:${'0'.repeat(64)}`,
+          });
+        });
+        expect(() => readWorkspaceCatalog(corruptRoot, workspaceId)).toThrow(
+          /configuration digest mismatch/
+        );
+      } finally {
+        rmSync(corruptRoot, { force: true, recursive: true });
+      }
+
+      const standingReopened = convertLegacyCatalogDocumentToSupplyV2(reopened);
+      const workspaceKey = supplyCatalogConfigKey({ kind: 'workspace', workspaceId });
+      expect(() => parseResourceCatalogDocument({ ...reopened, revision: -1 })).toThrow();
+      for (const standingChange of [
+        { schemaVersion: 1 },
         { futureAnnotation: 'Bearer sk-FAKE_c58d' },
       ]) {
-        writeFileSync(path, JSON.stringify({ ...(extended as object), ...coreChange }));
         expect(() =>
-          loadWorkspaceResourceCatalog(dataRoot, 'ws_00000000-0000-7000-8000-000000000001')
+          supplyCatalogKindDescriptor.parseDocument(
+            { ...standingReopened, ...standingChange },
+            workspaceKey
+          )
         ).toThrow();
       }
-      const credentialChange = structuredClone(extended) as typeof bound;
+      const credentialChange = structuredClone(reopened);
       Object.assign(credentialChange.mcp.bindings[0]!, {
         credentialBindings: [
           {
@@ -841,10 +1149,7 @@ describe('workspace resource catalog', () => {
           },
         ],
       });
-      writeFileSync(path, JSON.stringify(credentialChange));
-      expect(() =>
-        loadWorkspaceResourceCatalog(dataRoot, 'ws_00000000-0000-7000-8000-000000000001')
-      ).toThrow();
+      expect(() => parseResourceCatalogDocument(credentialChange)).toThrow();
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }
@@ -853,9 +1158,9 @@ describe('workspace resource catalog', () => {
   it.each(['skill', 'mcp'] as const)(
     'requires remapping before another PluginEntry can reuse its %s member id',
     (kind) => {
-      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-member-collision-'));
+      const dataRoot = cloneDataRoot('openkit-plugin-member-collision-');
       const treeRoot = join(dataRoot, 'source');
-      const workspaceId = testEntityId('ws', 'ws_demo');
+      const workspaceId = template.workspaceId;
       const request = {
         createdAt: '2026-10-30T00:00:00.000Z',
         dataRoot,
@@ -885,7 +1190,7 @@ describe('workspace resource catalog', () => {
             expectedRevision: first.catalog.revision,
           })
         ).toThrow(/remap/i);
-        expect(loadWorkspaceResourceCatalog(dataRoot, workspaceId)).toEqual(first.catalog);
+        expect(readWorkspaceCatalog(dataRoot, workspaceId)).toEqual(first.catalog);
       } finally {
         rmSync(dataRoot, { recursive: true, force: true });
       }
@@ -893,9 +1198,9 @@ describe('workspace resource catalog', () => {
   );
 
   it('keeps distinct original package member keys separate or requires explicit remapping', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-original-names-'));
+    const dataRoot = cloneDataRoot('openkit-plugin-original-names-');
     const treeRoot = join(dataRoot, 'source');
-    const workspaceId = testEntityId('ws', 'ws_demo');
+    const workspaceId = template.workspaceId;
     try {
       mkdirSync(treeRoot, { recursive: true });
       writeFileSync(
@@ -930,7 +1235,7 @@ describe('workspace resource catalog', () => {
       if (refusal !== undefined) {
         expect(refusal).toBeInstanceOf(Error);
         expect((refusal as Error).message).toMatch(/remap/i);
-        expect(loadWorkspaceResourceCatalog(dataRoot, workspaceId).revision).toBe(0);
+        expect(readWorkspaceCatalog(dataRoot, workspaceId).revision).toBe(0);
       } else {
         expect(imported!.version.members.map((member) => member.packageKey).sort()).toEqual([
           'skills/alpha-one',
@@ -950,9 +1255,9 @@ describe('workspace resource catalog', () => {
   it.each(['changed', 'removed', 'unchanged'] as const)(
     'preserves an explicit local override when its source member is %s',
     (change) => {
-      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-override-update-'));
+      const dataRoot = cloneDataRoot('openkit-plugin-override-update-');
       const treeRoot = join(dataRoot, 'source');
-      const workspaceId = testEntityId('ws', 'ws_demo');
+      const workspaceId = template.workspaceId;
       const producer = { id: testEntityId('usr', 'user_original'), kind: 'user' as const };
       const request = {
         createdAt: '2026-10-30T00:00:00.000Z',
@@ -981,7 +1286,7 @@ describe('workspace resource catalog', () => {
         // This owner's exported publisher installs an exact override of an owner-admitted version.
         // It does not fabricate a digest or claim coverage of the missing public override operation.
         const override = { ...sourceMember, versionDigest: candidate.candidate.candidateDigest };
-        const bound = publishWorkspaceResourceCatalog({
+        const bound = publishWorkspaceCatalog({
           catalog: {
             ...candidate.catalog,
             plugins: {
@@ -1013,7 +1318,7 @@ describe('workspace resource catalog', () => {
               expectedRevision: bound.revision,
             })
           ).toThrow(CatalogConflictError);
-          expect(loadWorkspaceResourceCatalog(dataRoot, workspaceId)).toEqual(bound);
+          expect(readWorkspaceCatalog(dataRoot, workspaceId)).toEqual(bound);
         } else {
           const updated = importWorkspacePlugin({ ...request, expectedRevision: bound.revision });
           expect(updated.version.digest).not.toBe(first.version.digest);
@@ -1031,9 +1336,9 @@ describe('workspace resource catalog', () => {
   it.each(['skill', 'mcp'] as const)(
     'imports a colliding %s member through an explicit fresh scoped mapping',
     (kind) => {
-      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-explicit-mapping-'));
+      const dataRoot = cloneDataRoot('openkit-plugin-explicit-mapping-');
       const treeRoot = join(dataRoot, 'source');
-      const workspaceId = testEntityId('ws', 'ws_demo');
+      const workspaceId = template.workspaceId;
       const request = {
         createdAt: '2026-10-30T00:00:00.000Z',
         dataRoot,
@@ -1090,9 +1395,9 @@ describe('workspace resource catalog', () => {
   );
 
   it('retains original member names and a scoped explicit mapping on same-source update', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-retained-mapping-'));
+    const dataRoot = cloneDataRoot('openkit-plugin-retained-mapping-');
     const treeRoot = join(dataRoot, 'source');
-    const workspaceId = testEntityId('ws', 'ws_demo');
+    const workspaceId = template.workspaceId;
     const request = {
       createdAt: '2026-10-30T00:00:00.000Z',
       dataRoot,
@@ -1154,7 +1459,8 @@ describe('workspace resource catalog', () => {
   });
 
   it('retains exact Skill provenance when a later PluginVersion has identical Skill bytes', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-skill-provenance-plugin-'));
+    const dataRoot = cloneDataRoot('openkit-skill-provenance-plugin-');
+    const workspaceId = template.workspaceId;
     const packageRoot = join(dataRoot, 'plugin-source');
     try {
       mkdirSync(join(packageRoot, 'skills', 'alpha'), { recursive: true });
@@ -1177,7 +1483,7 @@ describe('workspace resource catalog', () => {
         install: true,
         producer: { id: testEntityId('usr', 'user_original'), kind: 'user' },
         treeRoot: packageRoot,
-        workspaceId: testEntityId('ws', 'ws_demo'),
+        workspaceId,
       });
       const original = first.catalog.skills.versions[0]!;
       expect.soft(original.provenance).toEqual({
@@ -1208,7 +1514,7 @@ describe('workspace resource catalog', () => {
         install: true,
         producer: { id: testEntityId('usr', 'user_later'), kind: 'user' },
         treeRoot: packageRoot,
-        workspaceId: testEntityId('ws', 'ws_demo'),
+        workspaceId,
       });
       expect.soft(repeated.version).toEqual(first.version);
       expect.soft(repeated.catalog.plugins.versions).toEqual([first.version]);
@@ -1230,9 +1536,9 @@ describe('workspace resource catalog', () => {
         install: true,
         producer: { id: testEntityId('usr', 'user_later'), kind: 'user' },
         treeRoot: packageRoot,
-        workspaceId: testEntityId('ws', 'ws_demo'),
+        workspaceId,
       });
-      const reopened = loadWorkspaceResourceCatalog(dataRoot, testEntityId('ws', 'ws_demo'));
+      const reopened = readWorkspaceCatalog(dataRoot, workspaceId);
       expect(second.version.digest).not.toBe(first.version.digest);
       expect(second.version.members).toEqual(first.version.members);
       expect(reopened.plugins.versions).toEqual([first.version, second.version]);
@@ -1248,7 +1554,8 @@ describe('workspace resource catalog', () => {
   });
 
   it('retains the exact candidate base without rewriting original PluginVersion membership', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-skill-provenance-candidate-'));
+    const dataRoot = cloneDataRoot('openkit-skill-provenance-candidate-');
+    const workspaceId = template.workspaceId;
     const packageRoot = join(dataRoot, 'plugin-source');
     try {
       mkdirSync(join(packageRoot, 'skills', 'alpha'), { recursive: true });
@@ -1271,7 +1578,7 @@ describe('workspace resource catalog', () => {
         install: true,
         producer: { id: testEntityId('usr', 'user_original'), kind: 'user' },
         treeRoot: packageRoot,
-        workspaceId: testEntityId('ws', 'ws_demo'),
+        workspaceId,
       });
       const original = imported.catalog.skills.versions[0]!;
       const selected = selectWorkspaceSkillDefault({
@@ -1279,14 +1586,14 @@ describe('workspace resource catalog', () => {
         digest: original.digest,
         entryId: original.entryId,
         expectedRevision: imported.catalog.revision,
-        workspaceId: testEntityId('ws', 'ws_demo'),
+        workspaceId,
       });
       const pinned = setWorkspaceSkillPin({
         dataRoot,
         digest: original.digest,
         entryId: original.entryId,
         expectedRevision: selected.revision,
-        workspaceId: testEntityId('ws', 'ws_demo'),
+        workspaceId,
       });
       const producer = { id: 'agent_improver', kind: 'agent' as const };
       const submitted = submitWorkspaceSkillCandidate({
@@ -1300,9 +1607,9 @@ describe('workspace resource catalog', () => {
         tree: skillTree(
           '---\nname: alpha\ndescription: Explain the improved version.\n---\n# Improved Alpha\n'
         ),
-        workspaceId: testEntityId('ws', 'ws_demo'),
+        workspaceId,
       });
-      const reopened = loadWorkspaceResourceCatalog(dataRoot, testEntityId('ws', 'ws_demo'));
+      const reopened = readWorkspaceCatalog(dataRoot, workspaceId);
       const improved = reopened.skills.versions.find(
         (version) => version.digest === submitted.candidate.candidateDigest
       )!;
@@ -1343,7 +1650,8 @@ describe('workspace resource catalog', () => {
   });
 
   it('returns retained immutable Skill facts for a same-entry identical-byte reimport', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-skill-provenance-reimport-'));
+    const dataRoot = cloneDataRoot('openkit-skill-provenance-reimport-');
+    const workspaceId = template.workspaceId;
     try {
       const tree = skillTree(
         '---\nname: alpha\ndescription: Explain the first version.\n---\n# Alpha\n'
@@ -1356,11 +1664,8 @@ describe('workspace resource catalog', () => {
         expectedRevision: 0,
         producer: { id: testEntityId('usr', 'user_original'), kind: 'user' },
         tree,
-        workspaceId: testEntityId('ws', 'ws_demo'),
+        workspaceId,
       });
-      const path = catalogDocumentPath(dataRoot, testEntityId('ws', 'ws_demo'));
-      const retained = annotateCatalogHistory(original.catalog);
-      writeFileSync(path, JSON.stringify(retained));
       const repeated = importWorkspaceSkill({
         activate: false,
         createdAt: '2026-09-08T00:01:00.000Z',
@@ -1370,25 +1675,22 @@ describe('workspace resource catalog', () => {
         id: original.version.entryId,
         producer: { id: 'agent_later', kind: 'agent' },
         tree,
-        workspaceId: testEntityId('ws', 'ws_demo'),
+        workspaceId,
       });
-      const reopened = loadWorkspaceResourceCatalog(dataRoot, testEntityId('ws', 'ws_demo'));
+      const reopened = readWorkspaceCatalog(dataRoot, workspaceId);
       expect.soft(repeated.version).toEqual(original.version);
       expect.soft(repeated.version).toEqual(repeated.catalog.skills.versions[0]);
       expect(reopened.skills.versions).toEqual([original.version]);
       expect(reopened.skills.entries[0]?.currentDigest).toBe(original.version.digest);
       expect(reopened.skills.candidates).toEqual([]);
-      expect(JSON.parse(readFileSync(path, 'utf8'))).toEqual({
-        ...(retained as object),
-        revision: repeated.catalog.revision,
-      });
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }
   });
 
   it('imports a Skill, pins it, and keeps candidate submission off the current pointer', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-'));
+    const dataRoot = cloneDataRoot('openkit-catalog-');
+    const workspaceId = template.workspaceId;
     try {
       const producer = { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' as const };
       const created = importWorkspaceSkill({
@@ -1399,7 +1701,7 @@ describe('workspace resource catalog', () => {
         expectedRevision: 0,
         producer,
         tree: skillTree('# v1\n'),
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
       });
       expect(created.version.digest).toMatch(/^sha256:[a-f0-9]{64}$/);
       expect(created.catalog.skills.entries[0]?.currentDigest).toBe(created.version.digest);
@@ -1409,7 +1711,7 @@ describe('workspace resource catalog', () => {
         digest: created.version.digest,
         entryId: 'repo-guidelines',
         expectedRevision: created.catalog.revision,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
       });
       const candidate = submitWorkspaceSkillCandidate({
         baseDigest: created.version.digest,
@@ -1420,12 +1722,9 @@ describe('workspace resource catalog', () => {
         producer,
         summary: 'Clarify the rollback section.',
         tree: skillTree('# v2\n'),
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
       });
-      const after = loadWorkspaceResourceCatalog(
-        dataRoot,
-        'ws_00000000-0000-7000-8000-000000000001'
-      );
+      const after = readWorkspaceCatalog(dataRoot, workspaceId);
       expect(after.skills.entries[0]?.currentDigest).toBe(created.version.digest);
       expect(candidate.candidate.disposition).toBe('proposed');
       expect(after.skills.pins[0]?.digest).toBe(created.version.digest);
@@ -1435,7 +1734,8 @@ describe('workspace resource catalog', () => {
   });
 
   it.each(['openkit-generative'])('rejects the reserved built-in %s catalog id', (id) => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-reserved-'));
+    const dataRoot = cloneDataRoot('openkit-catalog-reserved-');
+    const workspaceId = template.workspaceId;
     try {
       expect(() =>
         createMcpConfig({
@@ -1445,38 +1745,10 @@ describe('workspace resource catalog', () => {
           displayName: 'Generative',
           expectedRevision: 0,
           id,
-          owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+          owner: { kind: 'workspace', workspaceId },
         })
       ).toThrow(CatalogForbiddenError);
-      expect(() =>
-        replaceWorkspaceEffectiveMcpCatalog({
-          dataRoot,
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-          catalog: {
-            schemaVersion: 1,
-            servers: [
-              {
-                id,
-                enabled: true,
-                allowedTools: ['echo'],
-                credentialBindings: [],
-                packageRootDigest: null,
-                pinnedSchemaSnapshotId: null,
-                componentVersionDigest: `sha256:${'6'.repeat(64)}`,
-                bindingRevision: 1,
-                lineage: { pluginMemberKey: null, pluginVersionDigest: null },
-                schemaPolicy: 'tracking',
-                timeoutMs: 1000,
-                transport: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
-              },
-            ],
-          },
-        })
-      ).toThrow(CatalogForbiddenError);
-      expect(
-        loadWorkspaceResourceCatalog(dataRoot, 'ws_00000000-0000-7000-8000-000000000001').mcp
-          .entries
-      ).toEqual([]);
+      expect(readWorkspaceCatalog(dataRoot, workspaceId).mcp.entries).toEqual([]);
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }
@@ -1485,7 +1757,8 @@ describe('workspace resource catalog', () => {
   it.each(['raw', 'bearer'] as const)(
     'round-trips %s presentation through management, storage and the effective digest',
     (presentation) => {
-      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-presentation-'));
+      const dataRoot = cloneDataRoot('openkit-catalog-presentation-');
+      const workspaceId = template.workspaceId;
       try {
         const created = createMcpConfig({
           createdAt: '2026-10-03T00:00:00.000Z',
@@ -1494,7 +1767,7 @@ describe('workspace resource catalog', () => {
           displayName: 'Echo',
           expectedRevision: 0,
           selectCurrent: true,
-          owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+          owner: { kind: 'workspace', workspaceId },
         });
         const credential = {
           presentation,
@@ -1521,7 +1794,7 @@ describe('workspace resource catalog', () => {
           dataRoot,
           entryId: 'echo',
           expectedRevision: created.catalog.revision,
-          owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+          owner: { kind: 'workspace', workspaceId },
         });
         const before = resolveWorkspaceMcpServer({
           catalog: projectEffectiveWorkspaceMcpCatalog(raw),
@@ -1532,12 +1805,9 @@ describe('workspace resource catalog', () => {
           dataRoot,
           entryId: 'echo',
           expectedRevision: raw.revision,
-          owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+          owner: { kind: 'workspace', workspaceId },
         });
-        const retained = loadWorkspaceResourceCatalog(
-          dataRoot,
-          'ws_00000000-0000-7000-8000-000000000001'
-        );
+        const retained = readWorkspaceCatalog(dataRoot, workspaceId);
         expect(retained.mcp.bindings[0]!.credentialBindings).toEqual([credential]);
         const after = resolveWorkspaceMcpServer({
           catalog: projectEffectiveWorkspaceMcpCatalog(retained),
@@ -1568,7 +1838,8 @@ describe('workspace resource catalog', () => {
   ])(
     'refuses explicitly selected foreign HTTP $field configuration before publication',
     ({ field, value, reason }) => {
-      const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-deferred-'));
+      const dataRoot = cloneDataRoot('openkit-plugin-deferred-');
+      const workspaceId = template.workspaceId;
       const treeRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-source-'));
       try {
         writeFileSync(
@@ -1596,17 +1867,14 @@ describe('workspace resource catalog', () => {
             createdAt: '2026-10-03T00:00:00.000Z',
             dataRoot,
             expectedRevision: 0,
-            workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+            workspaceId,
             install: true,
             selectedPackageKeys: ['mcp/echo'],
             producer: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
             treeRoot,
           })
         ).toThrow(reason);
-        expect(
-          loadWorkspaceResourceCatalog(dataRoot, 'ws_00000000-0000-7000-8000-000000000001').mcp
-            .entries
-        ).toEqual([]);
+        expect(readWorkspaceCatalog(dataRoot, workspaceId).mcp.entries).toEqual([]);
       } finally {
         rmSync(dataRoot, { force: true, recursive: true });
         rmSync(treeRoot, { force: true, recursive: true });
@@ -1615,7 +1883,8 @@ describe('workspace resource catalog', () => {
   );
 
   it('imports a foreign HTTP endpoint query string unchanged into the stored declaration and effective transport', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-query-'));
+    const dataRoot = cloneDataRoot('openkit-plugin-query-');
+    const workspaceId = template.workspaceId;
     const treeRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-source-'));
     const endpoint = 'https://mcp.example.test/mcp?read-only=true';
     try {
@@ -1637,15 +1906,12 @@ describe('workspace resource catalog', () => {
         createdAt: '2026-10-03T00:00:00.000Z',
         dataRoot,
         expectedRevision: 0,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
         install: false,
         producer: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
         treeRoot,
       });
-      const retained = loadWorkspaceResourceCatalog(
-        dataRoot,
-        'ws_00000000-0000-7000-8000-000000000001'
-      );
+      const retained = readWorkspaceCatalog(dataRoot, workspaceId);
       expect(retained.mcp.entries).toHaveLength(1);
       expect(retained.mcp.entries[0]!.id).toBe('echo');
       expect(retained.mcp.versions).toHaveLength(1);
@@ -1659,7 +1925,7 @@ describe('workspace resource catalog', () => {
         digest: retained.mcp.versions[0]!.digest,
         entryId: 'echo',
         expectedRevision: retained.revision,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
       });
       updateMcpBinding({
         binding: {
@@ -1674,10 +1940,10 @@ describe('workspace resource catalog', () => {
         dataRoot,
         entryId: 'echo',
         expectedRevision: selected.revision,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
       });
       const effective = projectEffectiveWorkspaceMcpCatalog(
-        loadWorkspaceResourceCatalog(dataRoot, 'ws_00000000-0000-7000-8000-000000000001')
+        readWorkspaceCatalog(dataRoot, workspaceId)
       );
       expect(effective.servers).toHaveLength(1);
       expect(effective.servers[0]!.transport).toEqual({ endpoint, headers: {}, kind: 'http' });
@@ -1688,7 +1954,8 @@ describe('workspace resource catalog', () => {
   });
 
   it('creates an inactive MCP config and projects an effective Gateway entry only after enablement', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-'));
+    const dataRoot = cloneDataRoot('openkit-catalog-');
+    const workspaceId = template.workspaceId;
     try {
       const created = createMcpConfig({
         createdAt: '2026-09-08T00:00:00.000Z',
@@ -1696,7 +1963,7 @@ describe('workspace resource catalog', () => {
         declaration: { kind: 'http', endpoint: 'https://echo.example.test/mcp', headers: {} },
         displayName: 'Echo',
         expectedRevision: 0,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
       });
       expect(projectEffectiveWorkspaceMcpCatalog(created.catalog).servers).toEqual([]);
       const selected = selectMcpVersion({
@@ -1704,7 +1971,7 @@ describe('workspace resource catalog', () => {
         digest: created.version.digest,
         entryId: 'echo',
         expectedRevision: created.catalog.revision,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
       });
       const bound = updateMcpBinding({
         binding: {
@@ -1719,7 +1986,7 @@ describe('workspace resource catalog', () => {
         dataRoot,
         entryId: 'echo',
         expectedRevision: selected.revision,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
       });
       const projected = projectEffectiveWorkspaceMcpCatalog(bound);
       expect(projected.servers).toHaveLength(1);
@@ -1734,7 +2001,8 @@ describe('workspace resource catalog', () => {
   });
 
   it('imports a plugin package with two Skills and one MCP member', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-'));
+    const dataRoot = cloneDataRoot('openkit-catalog-');
+    const workspaceId = template.workspaceId;
     const packageRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-'));
     try {
       mkdirSync(join(packageRoot, 'skills', 'alpha'), { recursive: true });
@@ -1769,7 +2037,7 @@ describe('workspace resource catalog', () => {
         install: true,
         producer: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
         treeRoot: packageRoot,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
       });
       expect(imported.version.members).toHaveLength(3);
       expect(imported.catalog.plugins.installations[0]?.selectedPackageKeys).toHaveLength(3);
@@ -1790,7 +2058,8 @@ describe('workspace resource catalog', () => {
   });
 
   it('exports the kept bytes of a Skill and names its current version', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-export-'));
+    const dataRoot = cloneDataRoot('openkit-catalog-export-');
+    const workspaceId = template.workspaceId;
     try {
       const created = importWorkspaceSkill({
         activate: true,
@@ -1800,19 +2069,20 @@ describe('workspace resource catalog', () => {
         expectedRevision: 0,
         producer: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
         tree: skillTree('# v1\n'),
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
       });
       setWorkspaceSkillPin({
         dataRoot,
         digest: created.version.digest,
         entryId: 'repo-guidelines',
         expectedRevision: created.catalog.revision,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
       });
-      const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
-      const { catalog, payloads } = projectCatalogExport(
-        join(dataRoot, 'workspaces', workspaceId, 'catalog'),
-        { kind: 'workspace', workspaceId }
+      const { catalog, payloads } = withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
+        projectCatalogExportInTx(tx, join(dataRoot, 'workspaces', workspaceId, 'catalog'), {
+          kind: 'workspace',
+          workspaceId,
+        })
       );
       expect(catalog.skills.entries[0]).toMatchObject({
         id: 'repo-guidelines',
@@ -1828,7 +2098,8 @@ describe('workspace resource catalog', () => {
   });
 
   it('keeps MCP version identity scoped to the owning entry', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-mcp-scope-'));
+    const dataRoot = cloneDataRoot('openkit-catalog-mcp-scope-');
+    const workspaceId = template.workspaceId;
     try {
       const declaration = {
         kind: 'http' as const,
@@ -1841,7 +2112,7 @@ describe('workspace resource catalog', () => {
         declaration,
         displayName: 'Echo',
         expectedRevision: 0,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
       });
       const second = createMcpConfig({
         createdAt: '2026-09-08T00:00:00.000Z',
@@ -1849,7 +2120,7 @@ describe('workspace resource catalog', () => {
         declaration,
         displayName: 'Echo Two',
         expectedRevision: first.catalog.revision,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
       });
       expect(second.catalog.mcp.versions).toHaveLength(2);
       expect(second.catalog.mcp.versions.map((item) => item.entryId).sort()).toEqual([
@@ -1862,7 +2133,8 @@ describe('workspace resource catalog', () => {
   });
 
   it('rejects raw-secret-shaped HTTP headers on MCP admission', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-secret-'));
+    const dataRoot = cloneDataRoot('openkit-catalog-secret-');
+    const workspaceId = template.workspaceId;
     try {
       expect(() =>
         createMcpConfig({
@@ -1875,7 +2147,7 @@ describe('workspace resource catalog', () => {
           },
           displayName: 'Remote',
           expectedRevision: 0,
-          owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+          owner: { kind: 'workspace', workspaceId },
         })
       ).toThrow(/raw-secret/);
     } finally {
@@ -1884,7 +2156,8 @@ describe('workspace resource catalog', () => {
   });
 
   it('changes catalogDigest when plugin scripts change but the MCP endpoint stays the same', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-plugin-digest-'));
+    const dataRoot = cloneDataRoot('openkit-catalog-plugin-digest-');
+    const workspaceId = template.workspaceId;
     const packageRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-digest-'));
     try {
       writeHttpPluginPackage(packageRoot, 'echo v1\n');
@@ -1895,7 +2168,7 @@ describe('workspace resource catalog', () => {
         install: true,
         producer: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
         treeRoot: packageRoot,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
       });
       const firstVersion = first.catalog.mcp.versions.find(
         (item) => item.packageRootDigest === first.version.digest
@@ -1908,7 +2181,7 @@ describe('workspace resource catalog', () => {
         digest: firstVersion.digest,
         entryId: 'echo',
         expectedRevision: first.catalog.revision,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
       });
       const bound = updateMcpBinding({
         binding: {
@@ -1923,7 +2196,7 @@ describe('workspace resource catalog', () => {
         dataRoot,
         entryId: 'echo',
         expectedRevision: selected.revision,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
       });
       const firstDigest = resolveWorkspaceMcpServer({
         catalog: projectEffectiveWorkspaceMcpCatalog(bound),
@@ -1937,7 +2210,7 @@ describe('workspace resource catalog', () => {
         install: true,
         producer: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
         treeRoot: packageRoot,
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
       });
       const secondVersion = second.catalog.mcp.versions.find(
         (item) => item.packageRootDigest === second.version.digest
@@ -1951,7 +2224,7 @@ describe('workspace resource catalog', () => {
         digest: secondVersion.digest,
         entryId: 'echo',
         expectedRevision: second.catalog.revision,
-        owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7000-8000-000000000001' },
+        owner: { kind: 'workspace', workspaceId },
       });
       const projected = projectEffectiveWorkspaceMcpCatalog(reselected);
       expect(projected.servers[0]?.packageRootDigest).toBe(second.version.digest);
@@ -1969,7 +2242,8 @@ describe('workspace resource catalog', () => {
   });
 
   it('rejects file and directory collisions without staging residue and permits corrected import', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-staging-'));
+    const dataRoot = cloneDataRoot('openkit-catalog-staging-');
+    const workspaceId = template.workspaceId;
     try {
       expect(() =>
         importWorkspaceSkill({
@@ -1999,16 +2273,11 @@ describe('workspace resource catalog', () => {
               path: 'scripts/run.sh',
             },
           ],
-          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          workspaceId,
         })
       ).toThrow(/duplicate path/);
-      expect(catalogHasStagingResidue(dataRoot, 'ws_00000000-0000-7000-8000-000000000001')).toBe(
-        false
-      );
-      const afterFailure = loadWorkspaceResourceCatalog(
-        dataRoot,
-        'ws_00000000-0000-7000-8000-000000000001'
-      );
+      expect(catalogHasStagingResidue(dataRoot, workspaceId)).toBe(false);
+      const afterFailure = readWorkspaceCatalog(dataRoot, workspaceId);
       expect(afterFailure.revision).toBe(0);
       expect(afterFailure.skills.entries).toEqual([]);
       const recovered = importWorkspaceSkill({
@@ -2019,7 +2288,7 @@ describe('workspace resource catalog', () => {
         expectedRevision: 0,
         producer: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
         tree: skillTree('# recovered\n'),
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+        workspaceId,
       });
       expect(recovered.catalog.revision).toBe(1);
       expect(recovered.catalog.skills.entries[0]?.currentDigest).toBe(recovered.version.digest);
@@ -2069,19 +2338,3 @@ describe('workspace resource catalog', () => {
     }
   });
 });
-
-/** Extends descriptive catalog facts, leaving executable declarations and credentials exact. */
-function annotateCatalogHistory(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(annotateCatalogHistory);
-  if (value && typeof value === 'object')
-    return Object.fromEntries([
-      ...Object.entries(value).map(([key, child]) => [
-        key,
-        key === 'declaration' || key === 'credentialBindings'
-          ? child
-          : annotateCatalogHistory(child),
-      ]),
-      ['futureAnnotation', 'retained'],
-    ]);
-  return value;
-}

@@ -16,7 +16,6 @@ import {
 } from '../catalog/connector-compiler.js';
 import * as reviews from '../catalog/connector-review.js';
 import { reviewConnectorProposal } from '../catalog/connector-review.js';
-import * as resourceCatalog from '../catalog/resource-catalog.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createGatewayModule } from '../composition/gateway.js';
 import { createVaultModule } from '../composition/vault.js';
@@ -611,7 +610,6 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       )
     )) as { referenceId: string };
 
-    const mainLoadSpy = vi.spyOn(resourceCatalog, 'loadResourceCatalog');
     try {
       const createdA1 = (await runVaultServer((ctx) =>
         grantCreate(
@@ -639,7 +637,6 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         )
       )) as { grantId: string };
       expect(createdA1.grantId).toBeTruthy();
-      expect(mainLoadSpy).not.toHaveBeenCalled();
 
       // write-time-exception: block completion Audit insert to simulate interrupted Server connector staging
       coreDb.exec(`
@@ -735,9 +732,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         )
       )) as { grantId: string };
       expect(createdB1.grantId).toBeTruthy();
-      expect(mainLoadSpy).not.toHaveBeenCalled();
     } finally {
-      mainLoadSpy.mockRestore();
       await gateway.stop?.();
     }
   });

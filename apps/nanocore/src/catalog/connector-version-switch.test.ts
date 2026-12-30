@@ -1,19 +1,96 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { cpSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { SupplyCatalogConfigV2 } from '@openkit/config-schema';
 import type {
   ConnectorConnection,
   ConnectorDeclaration,
 } from '@openkit/config-schema/action-declaration';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { validateActionReceiptExtension } from '../capability/gateway-storage.js';
+import { publishConfigRevisionInTx, readConfigHeadIdInTx } from '../config/config-spine-sql.js';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { coreDbPath } from '../storage/fs-layout.js';
+import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { actionRegistry } from './action-registry.js';
+import { connectorCatalog } from './resource-catalog.js';
 import {
-  connectorCatalog,
-  loadResourceCatalog,
-  resourceCatalogDocumentPath,
-} from './resource-catalog.js';
+  convertLegacyCatalogDocumentToSupplyV2,
+  publishSupplyCatalogDocumentInTx,
+  readSupplyCatalogDocumentInTx,
+  readSupplyCatalogHeadStateInTx,
+  supplyCatalogConfigKey,
+  supplyCatalogKindDescriptor,
+} from './supply-catalog-sql.js';
+
+let template: { dataRoot: string; userId: `usr_${string}` };
+
+beforeAll(async () => {
+  const fixture = await createLocalWorkspaceFixture();
+  await shutdownCoreStorageClient(fixture.dataRoot);
+  template = {
+    dataRoot: fixture.dataRoot,
+    userId: fixture.memberIds[0]! as `usr_${string}`,
+  };
+});
+
+afterAll(() => {
+  if (template) rmSync(template.dataRoot, { force: true, recursive: true });
+});
+
+function cloneDataRoot(prefix: string): string {
+  const dataRoot = mkdtempSync(join(tmpdir(), prefix));
+  cpSync(template.dataRoot, dataRoot, { recursive: true });
+  return dataRoot;
+}
+
+function readServerCatalog(dataRoot: string) {
+  return withReadOnlyTxInWorker(coreDbPath(dataRoot), (tx) =>
+    readSupplyCatalogDocumentInTx(tx, { kind: 'server' })
+  );
+}
+
+function readServerHeadId(dataRoot: string): string | null {
+  return withReadOnlyTxInWorker(coreDbPath(dataRoot), (tx) =>
+    readConfigHeadIdInTx(tx, supplyCatalogConfigKey({ kind: 'server' }))
+  );
+}
+
+function publishServerStep(
+  dataRoot: string,
+  step: (
+    baseCatalog: ReturnType<typeof readServerCatalog>
+  ) => ReturnType<typeof connectorCatalog.publishConnector>
+) {
+  const owner = { kind: 'server' as const };
+  return withStagedDatabaseWrite(coreDbPath(dataRoot), 'core', (tx) => {
+    const current = readSupplyCatalogHeadStateInTx(tx, owner);
+    const base = readSupplyCatalogDocumentInTx(tx, owner);
+    const next = step(base);
+    const published = publishSupplyCatalogDocumentInTx(tx, {
+      owner,
+      document: next,
+      proposer: { kind: 'user', id: template.userId },
+      reason: 'test server connector switch',
+      decisionId: `dec_${randomUUID()}`,
+      auditEventId: `aud_${randomUUID()}`,
+      publishedAt: '2026-12-28T00:00:00.000Z',
+      expectedReadSet: {
+        expectedRevision: current.revisionId,
+        targetGeneration: 'gen-connector-switch',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
+      targetGeneration: 'gen-connector-switch',
+      requestKey: `req_${randomUUID()}`,
+      inputHash: `sha256:${'0'.repeat(64)}`,
+    });
+    return { ...published.catalog, versionDigest: next.versionDigest };
+  });
+}
 
 function sampleDeclaration(purpose: string): ConnectorDeclaration {
   return {
@@ -62,7 +139,7 @@ function sampleDeclaration(purpose: string): ConnectorDeclaration {
 
 describe('connector version switch and Action write receipts', () => {
   it('increments binding revision across A -> B -> A version switches and rejects stale pins', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-connector-switch-'));
+    const dataRoot = cloneDataRoot('openkit-connector-switch-');
     const owner = { kind: 'server' as const };
     const workspaceId = testEntityId('ws', 'switch');
     const connection: ConnectorConnection = {
@@ -78,131 +155,181 @@ describe('connector version switch and Action write receipts', () => {
       },
     };
     try {
-      const stagedA = connectorCatalog.publishConnector({
-        dataRoot,
-        owner,
-        expectedRevision: 0,
-        entryId: 'ledger-connector',
-        kind: 'stage',
-        declaration: sampleDeclaration('List records v1'),
-      });
-      const stagedB = connectorCatalog.publishConnector({
-        dataRoot,
-        owner,
-        expectedRevision: stagedA.revision,
-        entryId: 'ledger-connector',
-        kind: 'stage',
-        declaration: sampleDeclaration('List records v2'),
-      });
+      const stagedA = publishServerStep(dataRoot, (baseCatalog) =>
+        connectorCatalog.publishConnector({
+          baseCatalog,
+          dataRoot,
+          owner,
+          expectedRevision: 0,
+          entryId: 'ledger-connector',
+          kind: 'stage',
+          declaration: sampleDeclaration('List records v1'),
+        })
+      );
+      const stagedB = publishServerStep(dataRoot, (baseCatalog) =>
+        connectorCatalog.publishConnector({
+          baseCatalog,
+          dataRoot,
+          owner,
+          expectedRevision: stagedA.revision,
+          entryId: 'ledger-connector',
+          kind: 'stage',
+          declaration: sampleDeclaration('List records v2'),
+        })
+      );
       expect(stagedA.versionDigest).toBeDefined();
       expect(stagedB.versionDigest).toBeDefined();
       expect(stagedA.versionDigest).not.toBe(stagedB.versionDigest);
 
-      const selA1 = connectorCatalog.publishConnector({
-        dataRoot,
-        owner,
-        expectedRevision: stagedB.revision,
-        entryId: 'ledger-connector',
-        kind: 'select',
-        versionDigest: stagedA.versionDigest!,
-        connection,
-        authorize: () => true,
-      });
+      const selA1 = publishServerStep(dataRoot, (baseCatalog) =>
+        connectorCatalog.publishConnector({
+          baseCatalog,
+          dataRoot,
+          owner,
+          expectedRevision: stagedB.revision,
+          entryId: 'ledger-connector',
+          kind: 'select',
+          versionDigest: stagedA.versionDigest!,
+          connection,
+          authorize: () => true,
+        })
+      );
       const entryAfterA1 = selA1.connectors!.entries[0]!;
       expect(entryAfterA1.binding?.revision).toBe(1);
 
       const pinA1 = [
-        ...actionRegistry.connectorActions(
-          loadResourceCatalog(dataRoot, owner),
-          owner,
-          workspaceId
-        ),
+        ...actionRegistry.connectorActions(readServerCatalog(dataRoot), owner, workspaceId),
       ][0]!;
-      expect(
-        actionRegistry.connectorStillBound(() => loadResourceCatalog(dataRoot, owner), pinA1)
-      ).toBe(true);
+      expect(actionRegistry.connectorStillBound(() => readServerCatalog(dataRoot), pinA1)).toBe(
+        true
+      );
 
       // Idempotent repeat of the exact same enabled version and connection keeps revision 1.
-      const selA1Repeat = connectorCatalog.publishConnector({
-        dataRoot,
-        owner,
-        expectedRevision: selA1.revision,
-        entryId: 'ledger-connector',
-        kind: 'select',
-        versionDigest: stagedA.versionDigest!,
-        connection,
-        authorize: () => true,
-      });
+      const selA1Repeat = publishServerStep(dataRoot, (baseCatalog) =>
+        connectorCatalog.publishConnector({
+          baseCatalog,
+          dataRoot,
+          owner,
+          expectedRevision: selA1.revision,
+          entryId: 'ledger-connector',
+          kind: 'select',
+          versionDigest: stagedA.versionDigest!,
+          connection,
+          authorize: () => true,
+        })
+      );
       expect(selA1Repeat.connectors!.entries[0]!.binding?.revision).toBe(1);
 
       // Switching A -> B bumps binding revision to 2.
-      const selB = connectorCatalog.publishConnector({
-        dataRoot,
-        owner,
-        expectedRevision: selA1Repeat.revision,
-        entryId: 'ledger-connector',
-        kind: 'select',
-        versionDigest: stagedB.versionDigest!,
-        connection,
-        authorize: () => true,
-      });
+      const selB = publishServerStep(dataRoot, (baseCatalog) =>
+        connectorCatalog.publishConnector({
+          baseCatalog,
+          dataRoot,
+          owner,
+          expectedRevision: selA1Repeat.revision,
+          entryId: 'ledger-connector',
+          kind: 'select',
+          versionDigest: stagedB.versionDigest!,
+          connection,
+          authorize: () => true,
+        })
+      );
       expect(selB.connectors!.entries[0]!.binding?.revision).toBe(2);
-      expect(
-        actionRegistry.connectorStillBound(() => loadResourceCatalog(dataRoot, owner), pinA1)
-      ).toBe(false);
+      expect(actionRegistry.connectorStillBound(() => readServerCatalog(dataRoot), pinA1)).toBe(
+        false
+      );
 
       // Switching B -> A bumps binding revision to 3 so prior pinA1 (revision 1) never revives.
-      const selA2 = connectorCatalog.publishConnector({
-        dataRoot,
-        owner,
-        expectedRevision: selB.revision,
-        entryId: 'ledger-connector',
-        kind: 'select',
-        versionDigest: stagedA.versionDigest!,
-        connection,
-        authorize: () => true,
-      });
+      const selA2 = publishServerStep(dataRoot, (baseCatalog) =>
+        connectorCatalog.publishConnector({
+          baseCatalog,
+          dataRoot,
+          owner,
+          expectedRevision: selB.revision,
+          entryId: 'ledger-connector',
+          kind: 'select',
+          versionDigest: stagedA.versionDigest!,
+          connection,
+          authorize: () => true,
+        })
+      );
       expect(selA2.connectors!.entries[0]!.binding?.revision).toBe(3);
-      expect(
-        actionRegistry.connectorStillBound(() => loadResourceCatalog(dataRoot, owner), pinA1)
-      ).toBe(false);
+      expect(actionRegistry.connectorStillBound(() => readServerCatalog(dataRoot), pinA1)).toBe(
+        false
+      );
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }
   });
 
   it('refuses a stored catalog containing the removed http connector kind, naming the entry without changing the file', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-removed-connector-'));
+    const dataRoot = cloneDataRoot('openkit-removed-connector-');
     const owner = { kind: 'server' as const };
-    const catalogPath = resourceCatalogDocumentPath(dataRoot, owner);
     try {
-      const staged = connectorCatalog.publishConnector({
-        dataRoot,
-        owner,
-        expectedRevision: 0,
-        entryId: 'healthy-ledger',
-        kind: 'stage',
-        declaration: sampleDeclaration('Healthy entry'),
+      const staged = publishServerStep(dataRoot, (baseCatalog) =>
+        connectorCatalog.publishConnector({
+          baseCatalog,
+          dataRoot,
+          owner,
+          expectedRevision: 0,
+          entryId: 'healthy-ledger',
+          kind: 'stage',
+          declaration: sampleDeclaration('Healthy entry'),
+        })
+      );
+      const standing = convertLegacyCatalogDocumentToSupplyV2(staged);
+      const damaged = {
+        ...standing,
+        connectors: {
+          entries: [
+            ...standing.connectors.entries,
+            {
+              id: 'retired-entry',
+              removed: false,
+              currentDigest: staged.versionDigest!,
+              binding: null,
+            },
+          ],
+          versions: [
+            ...standing.connectors.versions,
+            {
+              entryId: 'retired-entry',
+              digest: staged.versionDigest!,
+              createdAt: '2026-12-28T00:00:00.000Z',
+              declaration: { kind: 'http', authentication: 'custom', actions: [] },
+            },
+          ],
+        },
+      } as unknown as SupplyCatalogConfigV2;
+      const plantedHeadId = withStagedDatabaseWrite(coreDbPath(dataRoot), 'core', (tx) => {
+        const current = readSupplyCatalogHeadStateInTx(tx, owner);
+        // write-time-exception: stored by an earlier build with removed http connector kind
+        const published = publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
+          key: current.key,
+          document: damaged,
+          proposer: { kind: 'user', id: template.userId },
+          reason: 'plant removed http connector kind',
+          recordDecision: () => ({
+            decisionId: `dec_${randomUUID()}`,
+            auditEventId: `aud_${randomUUID()}`,
+          }),
+          publishedAt: '2026-12-28T00:00:00.000Z',
+          expectedReadSet: {
+            expectedRevision: current.revisionId,
+            targetGeneration: 'gen-connector-switch',
+            dependencies: [],
+          },
+          resolvedDependencies: [],
+          targetGeneration: 'gen-connector-switch',
+          requestKey: `req_${randomUUID()}`,
+          inputHash: `sha256:${'0'.repeat(64)}`,
+        });
+        return published.revision.revisionId;
       });
-      const stored = JSON.parse(readFileSync(catalogPath, 'utf8'));
-      stored.connectors.entries.push({
-        id: 'retired-entry',
-        removed: false,
-        currentDigest: staged.versionDigest,
-        binding: null,
-      });
-      stored.connectors.versions.push({
-        entryId: 'retired-entry',
-        digest: staged.versionDigest,
-        createdAt: '2026-12-28T00:00:00.000Z',
-        declaration: { kind: 'http', authentication: 'custom', actions: [] },
-      });
-      const serialized = `${JSON.stringify(stored, null, 2)}\n`;
-      writeFileSync(catalogPath, serialized, 'utf8');
 
-      expect(() => loadResourceCatalog(dataRoot, owner)).toThrow(/retired-entry/);
-      expect(() => loadResourceCatalog(dataRoot, owner)).toThrow(/removed.*http.*connector kind/i);
-      expect(readFileSync(catalogPath, 'utf8')).toBe(serialized);
+      expect(() => readServerCatalog(dataRoot)).toThrow(/retired-entry/);
+      expect(() => readServerCatalog(dataRoot)).toThrow(/removed.*http.*connector kind/i);
+      expect(readServerHeadId(dataRoot)).toBe(plantedHeadId);
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }

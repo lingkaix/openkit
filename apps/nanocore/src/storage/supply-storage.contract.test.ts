@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import {
   authorityActorFromActor,
@@ -15,7 +15,6 @@ import {
 } from '../catalog/catalog-operations.js';
 import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
-import * as resourceCatalog from '../catalog/resource-catalog.js';
 import {
   supplyCatalogConfigKey,
   supplyCatalogKindDescriptor,
@@ -1462,100 +1461,93 @@ describe('Supply storage and composition contract', () => {
   it('serves all catalog reads and post-mutation result projections off Main without synchronous Main catalog loads (A4)', async () => {
     const { fixture, members, ops } = setup(1);
     const [ownerId] = members as [string];
-    const mainLoadSpy = vi.spyOn(resourceCatalog, 'loadWorkspaceResourceCatalog');
 
-    try {
-      const ctx = makeContext(fixture.workspaceId, ownerId);
-      const initial = await ops['catalog.read']({ workspaceId: fixture.workspaceId }, ctx);
-      expect(initial.revision).toBe(0);
+    const ctx = makeContext(fixture.workspaceId, ownerId);
+    const initial = await ops['catalog.read']({ workspaceId: fixture.workspaceId }, ctx);
+    expect(initial.revision).toBe(0);
 
-      const imported = await runAs(fixture, ownerId, (admittedCtx) =>
-        ops['catalog.skill-import'](
+    const imported = await runAs(fixture, ownerId, (admittedCtx) =>
+      ops['catalog.skill-import'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedReadSet: initial.readSet,
+          displayName: 'Off Main Skill',
+          activate: true,
+          tree: skillTree('off-main-skill', 'v1 off main'),
+        },
+        admittedCtx
+      )
+    );
+    const imported2 = await runAs(fixture, ownerId, async (admittedCtx) =>
+      ops['catalog.skill-import'](
+        {
+          workspaceId: fixture.workspaceId,
+          requestId: randomUUID(),
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
+          displayName: 'Off Main Skill',
+          activate: false,
+          tree: skillTree('off-main-skill', 'v2 off main'),
+        },
+        admittedCtx
+      )
+    );
+
+    expect(
+      (await ops['catalog.skill-list']({ workspaceId: fixture.workspaceId }, ctx)).items
+    ).toHaveLength(1);
+    expect(
+      (
+        await ops['catalog.skill-version-list'](
+          { workspaceId: fixture.workspaceId, skillId: imported.entry.id },
+          ctx
+        )
+      ).items
+    ).toHaveLength(2);
+    expect(
+      (
+        await ops['catalog.skill-version-read'](
           {
             workspaceId: fixture.workspaceId,
-            requestId: randomUUID(),
-            expectedReadSet: initial.readSet,
-            displayName: 'Off Main Skill',
-            activate: true,
-            tree: skillTree('off-main-skill', 'v1 off main'),
+            skillId: imported.entry.id,
+            digest: imported.version.digest,
           },
-          admittedCtx
+          ctx
         )
-      );
-      const imported2 = await runAs(fixture, ownerId, async (admittedCtx) =>
-        ops['catalog.skill-import'](
+      ).version.digest
+    ).toBe(imported.version.digest);
+    expect(
+      (
+        await ops['catalog.skill-content-read'](
           {
             workspaceId: fixture.workspaceId,
-            requestId: randomUUID(),
-            expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
-            displayName: 'Off Main Skill',
-            activate: false,
-            tree: skillTree('off-main-skill', 'v2 off main'),
+            skillId: imported.entry.id,
+            digest: imported.version.digest,
+            path: 'SKILL.md',
           },
-          admittedCtx
+          ctx
         )
-      );
-
-      expect(
-        (await ops['catalog.skill-list']({ workspaceId: fixture.workspaceId }, ctx)).items
-      ).toHaveLength(1);
-      expect(
-        (
-          await ops['catalog.skill-version-list'](
-            { workspaceId: fixture.workspaceId, skillId: imported.entry.id },
-            ctx
-          )
-        ).items
-      ).toHaveLength(2);
-      expect(
-        (
-          await ops['catalog.skill-version-read'](
-            {
-              workspaceId: fixture.workspaceId,
-              skillId: imported.entry.id,
-              digest: imported.version.digest,
-            },
-            ctx
-          )
-        ).version.digest
-      ).toBe(imported.version.digest);
-      expect(
-        (
-          await ops['catalog.skill-content-read'](
-            {
-              workspaceId: fixture.workspaceId,
-              skillId: imported.entry.id,
-              digest: imported.version.digest,
-              path: 'SKILL.md',
-            },
-            ctx
-          )
-        ).path
-      ).toBe('SKILL.md');
-      expect(
-        (
-          await ops['catalog.skill-diff'](
-            {
-              workspaceId: fixture.workspaceId,
-              skillId: imported.entry.id,
-              baseDigest: imported.version.digest,
-              candidateDigest: imported2.version.digest,
-            },
-            ctx
-          )
-        ).changes
-      ).toHaveLength(1);
-      expect(
-        (await ops['catalog.mcp-list']({ workspaceId: fixture.workspaceId }, ctx)).items
-      ).toEqual([]);
-      expect(
-        (await ops['catalog.plugin-list']({ workspaceId: fixture.workspaceId }, ctx)).items
-      ).toEqual([]);
-
-      expect(mainLoadSpy).not.toHaveBeenCalled();
-    } finally {
-      mainLoadSpy.mockRestore();
-    }
+      ).path
+    ).toBe('SKILL.md');
+    expect(
+      (
+        await ops['catalog.skill-diff'](
+          {
+            workspaceId: fixture.workspaceId,
+            skillId: imported.entry.id,
+            baseDigest: imported.version.digest,
+            candidateDigest: imported2.version.digest,
+          },
+          ctx
+        )
+      ).changes
+    ).toHaveLength(1);
+    expect(
+      (await ops['catalog.mcp-list']({ workspaceId: fixture.workspaceId }, ctx)).items
+    ).toEqual([]);
+    expect(
+      (await ops['catalog.plugin-list']({ workspaceId: fixture.workspaceId }, ctx)).items
+    ).toEqual([]);
   });
 
   it('classifies used candidate decision and withdrawal keys with changed missing candidateId as idempotency_key_conflict before target lookup (round 3 A1)', async () => {
