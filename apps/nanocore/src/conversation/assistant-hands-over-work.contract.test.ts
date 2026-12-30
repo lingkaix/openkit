@@ -644,7 +644,7 @@ it('starts nothing when nobody answered in time, and the conversation shows it',
   expect(titled(await items(), 'Task Mode handoff')).toEqual([]);
 });
 
-it('stopping an active Assistant chat settles the waiting submission and replay as refused with interrupted provider_call_aborted, while a provider failure settles as failed', async () => {
+it('stopping an active Assistant chat answers the waiting submission and replay with 499 provider_call_aborted and stores the Turn as interrupted, while a provider failure settles as 200 refused', async () => {
   const { core } = await open(seed);
   const talking = await talk(core);
   const previousAnswer = provider.answer;
@@ -664,14 +664,9 @@ it('stopping an active Assistant chat settles the waiting submission and replay 
     ok(await talking.call('turn.interrupt', { threadId: talking.threadId, turnId: activeTurn.id }));
 
     const abortedResponse = await pendingSubmit;
-    expect(ok(abortedResponse)).toMatchObject({
-      outcome: 'refused',
-      turn: {
-        id: activeTurn.id,
-        status: 'interrupted',
-        error: { code: 'provider_call_aborted' },
-      },
-      item: { type: 'status', level: 'warning' },
+    expect(abortedResponse).toMatchObject({
+      status: 499,
+      body: { code: 'provider_call_aborted' },
     });
 
     const storedTurn = ok(
@@ -680,13 +675,15 @@ it('stopping an active Assistant chat settles the waiting submission and replay 
     expect(storedTurn.status).toBe('interrupted');
     expect(storedTurn.error?.code).toBe('provider_call_aborted');
 
-    // Replaying the exact same requestId returns the identical settled interrupted response.
+    // Replaying the exact same requestId returns the same typed 499 confirmation.
     const replayAborted = await talking.submit(
       'Draft a summary that I will stop mid-flight.',
       requestId
     );
-    expect(replayAborted.status).toBe(200);
-    expect(replayAborted.body).toEqual(abortedResponse.body);
+    expect(replayAborted).toMatchObject({
+      status: 499,
+      body: { code: 'provider_call_aborted' },
+    });
 
     // Negative control: a provider failure without a stop must NOT look like a stop.
     provider.answer = () => ({ status: 500, message: 'Upstream down' });

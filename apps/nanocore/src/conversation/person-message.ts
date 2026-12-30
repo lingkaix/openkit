@@ -8,6 +8,7 @@ import type { CoreServices } from '../composition/core-module.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
 import { openArtifactContent, readArtifact } from '../files/artifacts.js';
 import type { ConversationMessage } from '../history/conversation-turns.js';
+import { QUICK_CHAT_AGENT_ID } from '../history/core-agent-ids.js';
 import { openTurnFile } from '../history/turn-files.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { type AssistantRun, assistantResultItem } from '../internal-agents/assistant-turn.js';
@@ -188,13 +189,27 @@ function shownText(identity: string, text: string, byteLength: number): string {
  * `interrupted`, or `cancelled`), so every caller sees both that Core recorded the message and the
  * recorded run outcome. A repeat of the same request returns this exact response.
  *
- * Throws `409 recovery_required` if the stored terminal Turn is missing its recorded result Item.
+ * Preserves the explicit Assistant Stop refusal contract (`499 provider_call_aborted`) when the
+ * person interrupted an Assistant Turn so the composer retains the draft and stopped guidance.
+ * Throws `409 recovery_required` if a stored non-completed Turn is missing its recorded result Item.
  */
 export function settledNonCompletedResponse(
   turn: Turn,
   workspaceId: string,
   targetRef: string
 ): SubmitConversationResponse {
+  const code = turn.error?.code ?? 'internal_agent_aborted';
+  if (
+    turn.status === 'interrupted' &&
+    turn.agentId === QUICK_CHAT_AGENT_ID &&
+    (code === 'provider_call_aborted' || code === 'internal_agent_aborted')
+  ) {
+    throw new OperationError(
+      'provider_call_aborted',
+      turn.error?.message ?? 'The request ended without an answer.',
+      499
+    );
+  }
   const item = assistantResultItem(turn);
   if (!item) {
     throw new OperationError(

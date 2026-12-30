@@ -128,14 +128,9 @@ describe('a reply that the model provider did not finish', () => {
     ok(
       await core.call('turn.interrupt', { ...thread, turnId: running.turnId }, team.owner.session)
     );
-    expect(ok((await reply)!)).toMatchObject({
-      outcome: 'refused',
-      turn: {
-        id: running.turnId,
-        status: 'interrupted',
-        error: { code: 'provider_call_aborted' },
-      },
-      item: { type: 'status', level: 'warning' },
+    expect(await reply).toMatchObject({
+      status: 499,
+      body: { code: 'provider_call_aborted' },
     });
     await expectUnfinished(message);
   });

@@ -239,8 +239,9 @@ function withAcceptedStatus(
 
 /**
  * Tells the person what the Assistant did with the message: a running Turn (`202 accepted`), a
- * completed answer or handoff confirmation (`answered` / `202 clarification-needed`), or a recorded
- * non-completed Turn (`200 refused` with its stored Turn status, error, and warning Item).
+ * completed answer or handoff confirmation (`answered` / `202 clarification-needed`), an explicit
+ * Assistant Stop (`499 provider_call_aborted`), or a recorded non-completed Turn (`200 refused`
+ * with its stored Turn status, error, and warning Item).
  */
 function answered(turn: Turn, workspaceId: string, targetRef: string): SubmitConversationResponse {
   if (isTurnRunning(turn)) return acceptedTurnResponse(turn, workspaceId, targetRef);
