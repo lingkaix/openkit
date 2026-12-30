@@ -9,7 +9,6 @@ import type { WorkspaceAuthorityUserFact } from '../auth/workspace-membership-co
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
-import { uuidv5 } from '../generative-kernel/uuid.js';
 import { KNOWLEDGE_MANAGER_AGENT_ID } from '../history/core-run-turns.js';
 import type { TurnMetadata } from '../history/history-records.js';
 import { closedThreadsOf, policyAuthorFacts } from '../history/thread-access.js';
@@ -20,6 +19,7 @@ import {
   workspaceHistory,
 } from '../history/work-history.js';
 import { selectRoleModel } from '../internal-agents/assistant-answer.js';
+import { uuidv5 } from '../lib/uuid.js';
 import { OperationError, TurnStartValidationError } from '../operation-error.js';
 import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';
 import type { ContentOwner } from '../storage/content-body.js';

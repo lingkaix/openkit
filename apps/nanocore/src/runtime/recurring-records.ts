@@ -7,7 +7,7 @@ import {
 } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import type { z } from 'zod';
-import { uuidv5 } from '../generative-kernel/uuid.js';
+import { uuidv5 } from '../lib/uuid.js';
 import { recurringNominalMatches, validateRecurringRangeCoverage } from './recurring-cadence.js';
 import {
   StoredRecurringExpiredRangeV1Schema,

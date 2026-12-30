@@ -12,7 +12,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { uuidv5 } from '../generative-kernel/uuid.js';
+import { uuidv5 } from '../lib/uuid.js';
 import { StoredItemPayloadV1Schema } from './retained-work-items-v1.js';
 import {
   refineStoredArtifactV1,

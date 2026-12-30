@@ -7,7 +7,6 @@ import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-work
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
-import { uuidv5 } from '../generative-kernel/uuid.js';
 import { GOAL_COORDINATOR_AGENT_ID } from '../history/core-run-turns.js';
 import { deliverOutcomes } from '../history/gate-delivery.js';
 import { closedThreadsOf, mayUseThread } from '../history/thread-access.js';
@@ -18,6 +17,7 @@ import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.
 import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
 import { createOperationTool } from '../internal-agents/operation-tool.js';
 import { activeGoalRules, readNotebookPages } from '../knowledge/notebook-pages.js';
+import { uuidv5 } from '../lib/uuid.js';
 import { type AdmissionReaders, workspaceAuthority } from '../operation-admission.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import {

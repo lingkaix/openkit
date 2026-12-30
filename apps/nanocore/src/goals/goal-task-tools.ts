@@ -7,7 +7,6 @@ import { agentOptionalPlanRights, agentRequiredPlanRights } from '../agents/setu
 import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
-import { uuidv5 } from '../generative-kernel/uuid.js';
 import {
   createStructuredWorkerDelegationRequest,
   STRUCTURED_WORKER_DELEGATION_MAX_CONTEXT_TOKENS,
@@ -16,6 +15,7 @@ import {
 } from '../internal-agents/delegation.js';
 import type { AgentTool } from '../internal-agents/internal-agent-loop.js';
 import { createOperationTool, failed, succeeded } from '../internal-agents/operation-tool.js';
+import { uuidv5 } from '../lib/uuid.js';
 import type { NameNewThread } from '../llm/title-generation.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';

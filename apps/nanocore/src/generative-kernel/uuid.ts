@@ -1,3 +1,5 @@
+import { uuidBytes, uuidv5 } from '../lib/uuid.js';
+
 /**
  * Allocates the Kernel app identity for one create request.
  *

@@ -1,0 +1,12 @@
+[
+  {
+    "scope": "apps/nanocore/src/generative-kernel/uuid.ts",
+    "literal": "function uuidv5(",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/generative-kernel/uuid.ts",
+    "literal": "function uuidBytes(",
+    "allowedModules": []
+  }
+]

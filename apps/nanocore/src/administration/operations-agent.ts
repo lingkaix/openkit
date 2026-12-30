@@ -6,7 +6,6 @@ import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
-import { uuidv5 } from '../generative-kernel/uuid.js';
 import { serverHistory } from '../history/work-history.js';
 import { endTurn } from '../history/work-history-writes.js';
 import { readWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
@@ -34,6 +33,7 @@ import {
 import type { NotebookPage, NotebookPages } from '../knowledge/notebook-pages.js';
 import type { SubmitServerKnowledgeFinding } from '../knowledge/server-knowledge.js';
 import { findServerNotebookPages } from '../knowledge/server-knowledge-service.js';
+import { uuidv5 } from '../lib/uuid.js';
 import { OperationError } from '../operation-error.js';
 import {
   currentOperationsAgentOperation,

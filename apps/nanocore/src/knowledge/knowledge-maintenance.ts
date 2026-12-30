@@ -22,7 +22,6 @@ import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
 import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
-import { uuidv5 } from '../generative-kernel/uuid.js';
 import { contextIsExternallyInfluenced } from '../history/context-influence.js';
 import {
   conversationAnswerId,
@@ -57,6 +56,7 @@ import type {
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import type { AgentTool, AgentToolResult } from '../internal-agents/internal-agent-loop.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { uuidv5 } from '../lib/uuid.js';
 import { prepareOperation } from '../operation-admission.js';
 import {
   type AdmittedOperationContext,

@@ -10,7 +10,7 @@ import { policyDigest } from '@openkit/protocol/digest';
 import { ADMINISTRATION_AGENT_ID } from '../administration/conversation-identity.js';
 import { auditEventFromRow } from '../audit-events.js';
 import { verifyBoundAdministrationToolCallInTx } from '../capability/gateway-storage.js';
-import { uuidv5 } from '../generative-kernel/uuid.js';
+import { uuidv5 } from '../lib/uuid.js';
 import {
   type ProposalOrigin,
   policyProposalReviewHash,

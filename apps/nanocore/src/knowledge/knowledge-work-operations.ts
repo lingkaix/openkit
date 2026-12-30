@@ -14,7 +14,6 @@ import { z } from 'zod';
 import { ADMINISTRATION_AGENT_ID } from '../administration/conversation-identity.js';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { resolveDelegatedBy } from '../auth/audit-attribution.js';
-import { uuidv5 } from '../generative-kernel/uuid.js';
 import { KNOWLEDGE_MANAGER_AGENT_ID, knowledgeWorkItemId } from '../history/core-run-turns.js';
 import { putItems } from '../history/history-items.js';
 import {
@@ -33,6 +32,7 @@ import { createThread, createTurn, startTurn } from '../history/history-turns.js
 import { StoredCaptureCoverageV1Schema } from '../history/retained-work-metadata-v1.js';
 import { refuse, visibleThread } from '../history/thread-command-operations.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../history/thread-segmentation.js';
+import { uuidv5 } from '../lib/uuid.js';
 import type { ContentOwner } from '../storage/content-body.js';
 import {
   defineOwnerStorageOperations,

@@ -3,7 +3,7 @@ import {
   assistantHandoffTaskThreadId,
   deriveEntityId,
 } from '@openkit/protocol';
-import { uuidv5 } from '../generative-kernel/uuid.js';
+import { uuidv5 } from '../lib/uuid.js';
 
 /*
  * The work that the Assistant proposes and a person confirms.

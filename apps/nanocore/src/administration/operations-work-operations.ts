@@ -7,13 +7,13 @@ import {
   type Item,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { uuidv5 } from '../generative-kernel/uuid.js';
 import { operationsWorkItemId } from '../history/core-run-turns.js';
 import { putItems } from '../history/history-items.js';
 import { readThreadRow, readTurnRow, type TurnMetadata } from '../history/history-records.js';
 import { createThread, createTurn, startTurn } from '../history/history-turns.js';
 import { StoredCaptureCoverageV1Schema } from '../history/retained-work-metadata-v1.js';
 import { DEFAULT_THREAD_SEGMENTATION } from '../history/thread-segmentation.js';
+import { uuidv5 } from '../lib/uuid.js';
 import { readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
 import {
   defineOwnerStorageOperations,

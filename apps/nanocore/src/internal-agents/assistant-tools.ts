@@ -1,8 +1,8 @@
 import { type JsonOperationId, OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import type { AssistantHandoff } from '@openkit/protocol';
-import { uuidv5 } from '../generative-kernel/uuid.js';
 import { createAssistantGenerativeTools } from '../generative-ui/internal-tools.js';
 import type { ProposedHandoff } from '../history/assistant-handoff-operations.js';
+import { uuidv5 } from '../lib/uuid.js';
 import { createHandoffTools } from './handoff-tools.js';
 import { createHistoryReader, type HistoryToolScope } from './history-tool.js';
 import type { AgentTool } from './internal-agent-loop.js';
