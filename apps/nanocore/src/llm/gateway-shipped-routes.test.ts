@@ -42,7 +42,7 @@ import {
   publishGatewayPolicy,
   subscriptions,
 } from '../test-support/gateway-routing-fixture.js';
-import { readSubscriptionBase } from '../test-support/runtime-config.js';
+import { readSubscriptionBase, workspaceSettingsFixture } from '../test-support/runtime-config.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { planLogicalModel } from './gateway-execution.js';
 import { registerLlmGatewayRoutes, registerWorkerInferenceRoutes } from './gateway-routes.js';
@@ -1236,16 +1236,7 @@ it('keeps a running Worker Turn on its started capability contract when a smalle
     providerRegistry: midTurnRegistry,
     openKitConfig: { schemaVersion: 1 },
     agentManifests: [manifest],
-    workspaceConfigs: [
-      {
-        workspaceId,
-        path: 'workspace.jsonc',
-        config: {
-          schemaVersion: 1,
-          workspace: { id: workspaceId, displayName: 'Test', agents: [] },
-        },
-      },
-    ],
+    ...workspaceSettingsFixture(workspaceId, 'Test'),
   } as unknown as RuntimeConfigSnapshot;
 
   const controlGateway = new WorkerControlGateway({
@@ -1664,16 +1655,7 @@ function workerInference({
     providerRegistry: registry,
     openKitConfig: { schemaVersion: 1 },
     agentManifests: [manifest],
-    workspaceConfigs: [
-      {
-        workspaceId: fixture.workspaceId,
-        path: 'workspace.jsonc',
-        config: {
-          schemaVersion: 1,
-          workspace: { id: fixture.workspaceId, displayName: 'Test', agents: [] },
-        },
-      },
-    ],
+    ...workspaceSettingsFixture(fixture.workspaceId, 'Test'),
   } as unknown as RuntimeConfigSnapshot;
 
   const app = new Hono<{ Variables: AuthVariables }>();

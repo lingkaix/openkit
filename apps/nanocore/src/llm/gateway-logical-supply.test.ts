@@ -33,6 +33,7 @@ import {
   subscription,
   supply,
 } from '../test-support/gateway-routing-fixture.js';
+import { workspaceSettingsFixture } from '../test-support/runtime-config.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import {
   dispatchLogicalModel,
@@ -545,16 +546,7 @@ it('Worker Turn uses a recovered nested model allowed by the Agent and never rea
     providerRegistry: new ProviderRegistry(recoveredProfiles),
     openKitConfig: { schemaVersion: 1 },
     agentManifests: [manifest],
-    workspaceConfigs: [
-      {
-        workspaceId,
-        path: 'workspace.jsonc',
-        config: {
-          schemaVersion: 1,
-          workspace: { id: workspaceId, displayName: 'Test', agents: [] },
-        },
-      },
-    ],
+    ...workspaceSettingsFixture(workspaceId, 'Test'),
   } as unknown as RuntimeConfigSnapshot;
 
   const controlGateway = new WorkerControlGateway({
@@ -751,6 +743,7 @@ it('Worker Turn keeps using its started root model when removed from live Agent 
 
   // Mid-Turn, an administrator removes worker-root from the live Agent allowlist.
   let liveAllowedIds: string[] = ['nested-allowed'];
+  const settings = workspaceSettingsFixture(workspaceId, 'Test');
   const liveSnapshot = () =>
     ({
       gatewayConfig: config,
@@ -764,16 +757,7 @@ it('Worker Turn keeps using its started root model when removed from live Agent 
           },
         }),
       ],
-      workspaceConfigs: [
-        {
-          workspaceId,
-          path: 'workspace.jsonc',
-          config: {
-            schemaVersion: 1,
-            workspace: { id: workspaceId, displayName: 'Test', agents: [] },
-          },
-        },
-      ],
+      ...settings,
     }) as unknown as RuntimeConfigSnapshot;
 
   const controlGateway = new WorkerControlGateway({

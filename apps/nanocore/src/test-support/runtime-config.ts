@@ -5,20 +5,56 @@ import {
 } from '@openkit/app-api-schemas';
 import { formatSubscriptionInstanceId, type SubscriptionProviderId } from '@openkit/config-schema';
 import type { CoreClient } from '@openkit/core-client';
+import { allocateEntityId } from '@openkit/protocol';
 import type { BootProcessEnv } from '../config/boot-config.js';
+import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
+import {
+  configEntityRefKey,
+  deriveConfigInitialRevisionId,
+} from '../config/config-spine-contract.js';
 import {
   loadStartupBootAndConfig,
   type RuntimeConfigManager,
   type StartupConfigResolution,
   selectAdmittedTurnConfigRefs,
 } from '../config/runtime-config.js';
+import {
+  projectWorkspaceSettings,
+  type WorkspaceSettingsView,
+  workspaceSettingsKey,
+} from '../config/workspace-config-lookup.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 
 /** Test-only secret matching `test-support/core-process.ts` for server-mode roots without explicit `env`. */
 const FIXTURE_AUTH_SECRET = 'core-process-fixture-only-secret-at-least-32-characters';
+
+/** Isolated runtime views use the same typed settings and reference as an initial publication. No storage or grants. */
+export function workspaceSettingsFixture(
+  workspaceId: string,
+  name: string,
+  fields: Record<string, unknown> = {}
+): WorkspaceSettingsView {
+  const key = workspaceSettingsKey(workspaceId);
+  const descriptor = workspaceSettingsKindDescriptor;
+  const { document } = descriptor.parseDocument({ schemaVersion: 2, ...fields }, key);
+  const documentDigest = descriptor.computeDocumentDigest(document);
+  const revisionId = deriveConfigInitialRevisionId({
+    key,
+    documentDigest,
+    documentVersion: descriptor.documentVersion,
+    targetGeneration: '1',
+    origin: 'admitted-import',
+    auditEventId: allocateEntityId('aud'),
+  });
+  const ref = { key, documentDigest, revisionId };
+  return {
+    committedConfigRefs: new Map([[configEntityRefKey(key), ref]]),
+    workspaceConfigs: [projectWorkspaceSettings(ref, name, document)],
+  };
+}
 
 export interface OpenRuntimeConfigOptions {
   readonly dataRoot: string;
