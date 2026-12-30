@@ -1,7 +1,7 @@
 import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { KnowledgeBrowser } from '@openkit/knowledge-ui';
 import { type QueryClient, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-aria-components';
 import { useConnection } from '../../app/core-client';
 import {
@@ -316,18 +316,25 @@ export function KnowledgeScreen() {
   const addKnowledgeRef = useRef<HTMLButtonElement>(null);
   const editButtonRefs = useRef(new Map<string, HTMLButtonElement>());
 
+  // Cancel re-enables the opener in the next render.
+  const returnFocus = useRef<HTMLButtonElement | null>(null);
+  useLayoutEffect(() => {
+    returnFocus.current?.focus();
+    returnFocus.current = null;
+  });
+
   function resetForm(targetId: string) {
     const restoreAdd = targetId === workspaceId && addDraft.adding;
     clearAddDraft(targetId);
     adding.clear(targetId);
-    if (restoreAdd) addKnowledgeRef.current?.focus();
+    if (restoreAdd) returnFocus.current = addKnowledgeRef.current;
   }
 
   function settleEdit(targetId: string) {
     const pageId = targetId === workspaceId ? editing?.id : undefined;
     clearEditDraft(targetId);
     changing.clear(targetId);
-    if (pageId) editButtonRefs.current.get(pageId)?.focus();
+    if (pageId) returnFocus.current = editButtonRefs.current.get(pageId) ?? null;
   }
 
   /** Create one page, or replay the exact Workspace-bound command after unknown failure. */
