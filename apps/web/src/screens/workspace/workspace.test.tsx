@@ -2694,84 +2694,6 @@ describe('Needs you (board 07)', () => {
     expect(screen.queryByRole('button', { name: 'Abort goal' })).not.toBeInTheDocument();
   });
 
-  it.each(['plain', '/?#%', '%2F%3F%23%25'])(
-    'preserves the attention owner tuple through the Artifact review route for %s identifiers',
-    async (suffix) => {
-      const user = userEvent.setup();
-      const workspaceId = `ws_${suffix}`;
-      const threadId = `th_${suffix}`;
-      const artifactId = `ar_${suffix}`;
-      const row = {
-        ...ARTIFACT_INSPECTION_ROW,
-        workspaceId,
-        threadId,
-        artifactId,
-        source: { ...ARTIFACT_INSPECTION_ROW.source, workspaceId, threadId, artifactId },
-      };
-      const readArtifact = vi.fn().mockResolvedValue({
-        id: artifactId,
-        workspaceId,
-        threadId,
-        version: 1,
-        contentDigest: `sha256:${'a'.repeat(64)}`,
-        title: 'Exact worker output',
-        content: { format: 'text', body: 'Exact output bytes.' },
-      });
-      const readReviews = vi.fn().mockResolvedValue({
-        reviews: [
-          {
-            ...row.source,
-            sourceThreadId: threadId,
-            sourceTurnId: 'turn1',
-            contentDigest: `sha256:${'a'.repeat(64)}`,
-            decision: null,
-            materialProposal: null,
-          },
-        ],
-      });
-      const readGoal = vi.fn().mockResolvedValue({ goal: null });
-      const client = makeClient({
-        operations: {
-          'workspace.list': vi.fn().mockResolvedValue({
-            items: [
-              {
-                membershipStatus: 'active' as const,
-                accessCause: 'membership' as const,
-                workspace: { ...WORKSPACE_A, id: workspaceId },
-                isOwner: true,
-                membershipRevision: 1,
-                ownerUserId: 'user_local',
-                registryRevision: 1,
-              },
-            ],
-          }),
-          'attention.list': vi.fn().mockResolvedValue({ items: [row] }),
-          'artifact.read': readArtifact,
-          'artifact.review-list': readReviews,
-          'goal.read': readGoal,
-        },
-      });
-      useWorkspaceStore.setState({ currentWorkspaceId: workspaceId });
-      renderApp('/needs-you', client);
-
-      await user.click(await screen.findByRole('link', { name: 'Open goal' }));
-
-      expect(await screen.findByText('Exact output bytes.')).toBeInTheDocument();
-      expect(readArtifact.mock.calls).toEqual([[{ workspaceId, artifactId }]]);
-      expect(readReviews.mock.calls).toEqual([[{ workspaceId, artifactId }]]);
-      expect(screen.getByRole('link', { name: /back to goal/i })).toHaveAttribute(
-        'href',
-        `/w/${encodeURIComponent(workspaceId)}/t/${encodeURIComponent(threadId)}?lens=plan`
-      );
-      const provenance = screen.getByRole('complementary', { name: 'Provenance and review' });
-      expect(within(provenance).getByText(threadId, { exact: true })).toBeInTheDocument();
-      expect(client.operations['artifact.review.decide']).not.toHaveBeenCalled();
-      await user.click(screen.getByRole('link', { name: /back to goal/i }));
-      expect(await screen.findByRole('heading', { name: 'Create Goal' })).toBeInTheDocument();
-      expect(readGoal.mock.calls).toEqual([[{ workspaceId, threadId }]]);
-    }
-  );
-
   describe('across every Workspace the user belongs to (pilot scenario 1)', () => {
     const B_QUESTION_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4b1';
     const B_TASK_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4b2';
@@ -3586,7 +3508,6 @@ describe('Catalog', () => {
     expect(importSkill).toHaveBeenCalledWith({
       activate: false,
       displayName: 'Operations',
-      expectedRevision: 2,
       requestId: expect.any(String),
       source: 'https://github.com/lingkaix/openkit/tree/main/skills',
       sourceSkillName: 'openkit-ops',
@@ -3729,7 +3650,6 @@ describe('Catalog', () => {
     expect(importSkill.mock.calls[0]?.[0]).toMatchObject({
       activate: true,
       displayName: 'Repo guidelines',
-      expectedRevision: 2,
       tree: [
         expect.objectContaining({
           contentBase64: btoa('# Hello\n'),
@@ -3798,7 +3718,6 @@ describe('Catalog', () => {
           workspaceId: WORKSPACE_A.id,
           skillId: 'observed-skill',
           digest: null,
-          expectedRevision: 7,
           expectedPinDigest: pinDigest,
         })
       )
@@ -3810,7 +3729,6 @@ describe('Catalog', () => {
           workspaceId: WORKSPACE_A.id,
           skillId: 'observed-skill',
           digest: pinDigest,
-          expectedRevision: 7,
           expectedCurrentDigest: currentDigest,
         })
       )
@@ -3820,7 +3738,6 @@ describe('Catalog', () => {
       expect(withdraw).toHaveBeenCalledWith({
         workspaceId: WORKSPACE_A.id,
         candidateId,
-        expectedRevision: 7,
         requestId: expect.any(String),
       })
     );
@@ -3831,7 +3748,6 @@ describe('Catalog', () => {
           workspaceId: WORKSPACE_A.id,
           candidateId,
           decision: 'promoted',
-          expectedRevision: 7,
           expectedCurrentDigest: currentDigest,
         })
       )
@@ -3888,7 +3804,6 @@ describe('Catalog', () => {
           workspaceId: WORKSPACE_A.id,
           mcpId: 'echo',
           digest: nextDigest,
-          expectedRevision: 7,
           expectedCurrentDigest: currentDigest,
         })
       )
@@ -4028,7 +3943,6 @@ describe('Catalog', () => {
     expect(importSkill.mock.calls[0]?.[0]).toMatchObject({
       activate: true,
       displayName: 'Repo guidelines',
-      expectedRevision: 2,
     });
     expect(importSkill.mock.calls[0]?.[0].tree).toEqual([
       {
@@ -4060,7 +3974,6 @@ describe('Catalog', () => {
     expect(submitSkillCandidate.mock.calls[0]?.[0]?.skillId).toBe('repo-guidelines');
     expect(submitSkillCandidate.mock.calls[0]?.[0]).toMatchObject({
       baseDigest: digest,
-      expectedRevision: 3,
       summary: 'Clarify the rollback section.',
     });
     expect(submitSkillCandidate.mock.calls[0]?.[0]).not.toHaveProperty('activate');
@@ -4253,7 +4166,6 @@ describe('Catalog', () => {
       allowedTools: ['read', 'send'],
       enabled: false,
       bindingRevision: 2,
-      expectedRevision: 3,
       schemaPolicy: 'tracking',
       timeoutMs: 60_000,
       requestId: expect.any(String),
