@@ -1100,9 +1100,7 @@ export class SettingsChangeStore {
         throw new UnfinishedSettingsChangeError(unfinished.changeId, unfinished.label);
       }
     }
-    const started = this.dispatch(changeId, { type: 'SEND_START' });
-    if (started.phase !== 'sending') return started;
-    return this.executeChange(changeId, client, started.change, started.attemptCount, options);
+    return this.executeChange(changeId, client, 'SEND_START', options);
   }
 
   async reviewAndSend(
@@ -1131,10 +1129,7 @@ export class SettingsChangeStore {
       readonly onRefused?: (state: Extract<SettingsChangeState, { phase: 'refused' }>) => void;
     }
   ): Promise<SettingsChangeState> {
-    this.clearRepeatNoticesFor(changeId);
-    const started = this.dispatch(changeId, { type: 'REPEAT_SEND_START' });
-    if (started.phase !== 'sending') return started;
-    return this.executeChange(changeId, client, started.change, started.attemptCount, options);
+    return this.executeChange(changeId, client, 'REPEAT_SEND_START', options);
   }
 
   /** Reads current head while remaining Unknown (never settles Unknown; used e.g. for key-set version display). */
@@ -1173,8 +1168,7 @@ export class SettingsChangeStore {
   private async executeChange(
     changeId: string,
     client: CoreClient,
-    change: FrozenSettingsChange,
-    attemptCount: number,
+    type: 'SEND_START' | 'REPEAT_SEND_START',
     options?: {
       readonly initialProviderApiKey?: string;
       readonly apiKey?: string;
@@ -1182,6 +1176,12 @@ export class SettingsChangeStore {
       readonly onRefused?: (state: Extract<SettingsChangeState, { phase: 'refused' }>) => void;
     }
   ): Promise<SettingsChangeState> {
+    const current = this.getState(changeId);
+    if (current.phase === 'sending') return current;
+    if (type === 'REPEAT_SEND_START') this.clearRepeatNoticesFor(changeId);
+    const started = this.dispatch(changeId, { type });
+    if (started.phase !== 'sending') return started;
+    const { change, attemptCount } = started;
     let prepared: PreparedWrite | undefined;
     try {
       if (change.kind === 'provider-key-set') {
