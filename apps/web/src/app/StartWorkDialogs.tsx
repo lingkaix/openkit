@@ -369,19 +369,6 @@ export function NewTaskDialog({
         open={open}
         onOpenChange={setOpen}
       >
-        <label
-          className="flex flex-col gap-1 ok-field-label text-fg-muted"
-          htmlFor="new-task-brief"
-        >
-          Brief
-          <textarea
-            id="new-task-brief"
-            value={brief}
-            onChange={(event) => setBrief(event.target.value)}
-            disabled={draftLocked}
-            className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm font-normal text-fg outline-none focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-          />
-        </label>
         <Picker
           label="Model"
           items={(selected?.logicalModels ?? []).map((item) => ({
@@ -659,15 +646,6 @@ export function NewGoalDialog({
       open={open}
       onOpenChange={setOpen}
     >
-      <label className="flex flex-col gap-1 ok-field-label text-fg-muted" htmlFor="new-goal-intent">
-        Goal intent
-        <textarea
-          id="new-goal-intent"
-          value={intent}
-          onChange={(event) => setIntent(event.target.value)}
-          className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm font-normal text-fg outline-none focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-        />
-      </label>
       <GoalCreatePermissionPicker
         key={pickerKey}
         workspaceId={workspaceId}
