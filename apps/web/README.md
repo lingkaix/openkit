@@ -48,6 +48,8 @@ focused-growth/       one Playwright check of timeline scrolling, with its own c
 
 `src/screens/settings/WorkspaceRestoreScreen.tsx` lets a deployment administrator choose a Workspace or enter its ID if it is missing from the list. The page displays NanoCore's comparison and result, cancels by default, and repeats the same confirmed request after a lost reply. It shows the saved secrets paragraph under **Kept** when NanoCore supplies it, separately from permissions to use those secrets. If inspection fails or the damage changes before replacement, **Try again** repeats the comparison without carrying over consent. Run `pnpm --filter @openkit/web exec vitest run src/screens/settings/WorkspaceRestoreScreen.test.tsx src/screens/settings/workspace-restore.test.tsx` to check the flow and the administrator command.
 
+`src/screens/workspace/KnowledgeScreen.tsx` starts a new [Knowledge browser](../../packages/knowledge-ui/README.md) when the Workspace changes. Within a Workspace, `knowledge-client.ts` keeps the loaded pages at one notebook revision. A save or a revision change during pagination refreshes the loaded range so reopening a page shows its current text and version.
+
 ## Add or change something
 
 - The standalone `/oauth/authorize` page in `src/screens/account/McpAuthorization.tsx` keeps the request across sign-in. The signed approval and return code stay outside the query cache.
