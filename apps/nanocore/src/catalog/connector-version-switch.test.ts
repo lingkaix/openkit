@@ -9,7 +9,12 @@ import type {
 } from '@openkit/config-schema/action-declaration';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { validateActionReceiptExtension } from '../capability/gateway-storage.js';
-import { publishConfigRevisionInTx } from '../config/config-spine-sql.js';
+import {
+  type ConfigSqlHandle,
+  publishConfigRevisionInTx,
+  readConfigHeadIdInTx,
+} from '../config/config-spine-sql.js';
+import type { StorageReadTx } from '../storage/control-store.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { coreDbPath } from '../storage/fs-layout.js';
 import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
@@ -22,6 +27,7 @@ import {
   publishSupplyCatalogDocumentInTx,
   readSupplyCatalogDocumentInTx,
   readSupplyCatalogHeadStateInTx,
+  supplyCatalogConfigKey,
   supplyCatalogKindDescriptor,
 } from './supply-catalog-sql.js';
 
@@ -52,10 +58,21 @@ function readServerCatalog(dataRoot: string) {
   );
 }
 
+function toReadOnlyConfigSql(tx: StorageReadTx): ConfigSqlHandle {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.get<T>(sql, ...params),
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.all<T>(sql, ...params),
+    run: () => {
+      throw new Error('Read-only config SQL handle cannot mutate.');
+    },
+  };
+}
+
 function readServerHeadId(dataRoot: string): string | null {
-  return withReadOnlyTxInWorker(
-    coreDbPath(dataRoot),
-    (tx) => readSupplyCatalogHeadStateInTx(tx, { kind: 'server' }).revisionId
+  return withReadOnlyTxInWorker(coreDbPath(dataRoot), (tx) =>
+    readConfigHeadIdInTx(toReadOnlyConfigSql(tx), supplyCatalogConfigKey({ kind: 'server' }))
   );
 }
 

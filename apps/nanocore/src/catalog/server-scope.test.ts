@@ -9,7 +9,12 @@ import {
   type SupplyCatalogConfigV2,
 } from '@openkit/config-schema';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { publishConfigRevisionInTx } from '../config/config-spine-sql.js';
+import {
+  type ConfigSqlHandle,
+  publishConfigRevisionInTx,
+  readConfigHeadIdInTx,
+} from '../config/config-spine-sql.js';
+import type { StorageReadTx } from '../storage/control-store.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
@@ -27,6 +32,7 @@ import {
   publishSupplyCatalogDocumentInTx,
   readSupplyCatalogDocumentInTx,
   readSupplyCatalogHeadStateInTx,
+  supplyCatalogConfigKey,
   supplyCatalogKindDescriptor,
 } from './supply-catalog-sql.js';
 import { readServerCatalogOffMain, readWorkspaceCatalogOffMain } from './supply-storage.js';
@@ -72,10 +78,24 @@ function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCa
   );
 }
 
+function toReadOnlyConfigSql(tx: StorageReadTx): ConfigSqlHandle {
+  return {
+    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.get<T>(sql, ...params),
+    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
+      tx.all<T>(sql, ...params),
+    run: () => {
+      throw new Error('Read-only config SQL handle cannot mutate.');
+    },
+  };
+}
+
 function readWorkspaceHeadId(dataRoot: string, workspaceId: string): string | null {
-  return withReadOnlyTxInWorker(
-    wsDbPath(dataRoot, workspaceId),
-    (tx) => readSupplyCatalogHeadStateInTx(tx, { kind: 'workspace', workspaceId }).revisionId
+  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
+    readConfigHeadIdInTx(
+      toReadOnlyConfigSql(tx),
+      supplyCatalogConfigKey({ kind: 'workspace', workspaceId })
+    )
   );
 }
 
