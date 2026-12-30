@@ -1936,6 +1936,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unproved_stage_removal_invalidates_otherwise_successful_completion() {
+        let root = crate::boundary_tests::session_test_peer::FixtureRoot::new("failed-cleanup");
+        let stage = StagedTempDir::create(&root.0, "stage").unwrap();
+        stage.stage_file("data", b"payload").unwrap();
+        let path = stage.path().to_owned();
+
+        // Replace the directory with its own file. A missing path would count as removed.
+        let displaced = root.0.join("displaced");
+        std::fs::rename(&path, &displaced).unwrap();
+        std::fs::rename(displaced.join("data"), &path).unwrap();
+
+        let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(1, 1));
+        let grant = test_grant(1, "transfer");
+        let key = grant.key.clone();
+        let outcome = runtime.spawn(
+            grant,
+            AttemptLoans::empty(),
+            move |_grant, _loans, handle| async move {
+                let ticket = handle.cleanup(stage).expect("schedule stage cleanup");
+                drop(ticket);
+                AttemptWorkResult::simple(
+                    ExecutorOutcome::Succeeded { result: json!({}) },
+                    AttemptResidue::None,
+                )
+            },
+        );
+        assert!(matches!(outcome, SpawnOutcome::Registered { .. }));
+        let notice = tokio::time::timeout(std::time::Duration::from_secs(3), done_rx.recv())
+            .await
+            .expect("cleanup and exit")
+            .expect("exit notice");
+        assert_eq!(notice.key(), &key);
+        assert!(path.is_file());
+        assert!(matches!(notice.outcome(), ExecutorOutcome::Unknown { .. }));
+        assert_eq!(notice.residue(), AttemptResidue::Unknown);
+    }
+
+    #[tokio::test]
     async fn l1_exec_lane_permit_is_released_before_exit_notice_is_sent() {
         // 0 slots -> exec:aggregate = 2 lanes.
         let (runtime, mut done_rx, _reaper_rx) = AttemptRuntime::new(LaneConfig::new(0, 1));
