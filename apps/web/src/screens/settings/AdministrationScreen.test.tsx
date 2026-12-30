@@ -79,13 +79,15 @@ const AUTHORED_CANDIDATE = {
   artifactVersion: 1 as const,
   contentDigest: `sha256:${'e'.repeat(64)}`,
 };
+const configurationReview = {
+  expectedRevision: CONFIG_REVISION,
+  targetGeneration: TARGET_GENERATION,
+  dependencies: [],
+};
 const CANDIDATE_PAYLOAD = {
   affectedStorage: [{ storageRef: STORAGE_REF, expectedRevision: 2 }],
   authoredCandidate: AUTHORED_CANDIDATE,
-  configuration: {
-    expectedRevision: CONFIG_REVISION,
-    targetGeneration: TARGET_GENERATION,
-  },
+  configuration: configurationReview,
   image: {
     digest: `sha256:${'f'.repeat(64)}`,
     environmentDefaults: {
@@ -1084,6 +1086,7 @@ describe('Administration', () => {
               configuration: {
                 expectedRevision: CONFIG_REVISION,
                 targetGeneration: TARGET_GENERATION,
+                dependencies: [],
               },
               replaceNow: {
                 prompt: 'Continue from the retained files with the prepared environment.',
@@ -1098,6 +1101,7 @@ describe('Administration', () => {
             configuration: {
               expectedRevision: CONFIG_REVISION,
               targetGeneration: TARGET_GENERATION,
+              dependencies: [],
             },
             image: CANDIDATE_PAYLOAD.image,
             preparedAt: TIMESTAMP,
@@ -1143,6 +1147,11 @@ describe('Administration', () => {
           key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'codex' },
           targetGeneration: TARGET_GENERATION,
           currentRevisionId: CONFIG_REVISION,
+          readSet: {
+            expectedRevision: CONFIG_REVISION,
+            targetGeneration: TARGET_GENERATION,
+            dependencies: [],
+          },
           selectedRevision: {
             key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'codex' },
             revisionId: CONFIG_REVISION,
@@ -1211,6 +1220,7 @@ describe('Administration', () => {
       configuration: {
         expectedRevision: CONFIG_REVISION,
         targetGeneration: TARGET_GENERATION,
+        dependencies: [],
       },
       declaration: {
         kind: 'reference',
@@ -1237,6 +1247,7 @@ describe('Administration', () => {
       configuration: {
         expectedRevision: CONFIG_REVISION,
         targetGeneration: TARGET_GENERATION,
+        dependencies: [],
       },
       replaceNow: {
         prompt: 'Continue from the retained files with the prepared environment.',
@@ -1279,6 +1290,7 @@ describe('Administration', () => {
               configuration: {
                 expectedRevision: CONFIG_REVISION,
                 targetGeneration: OTHER_TARGET_GENERATION,
+                dependencies: [],
               },
               replaceNow: null,
               resolvedCandidate: RESOLVED_CANDIDATE,
@@ -1289,6 +1301,7 @@ describe('Administration', () => {
             configuration: {
               expectedRevision: CONFIG_REVISION,
               targetGeneration: TARGET_GENERATION,
+              dependencies: [],
             },
             image: CANDIDATE_PAYLOAD.image,
             preparedAt: TIMESTAMP,
@@ -1340,6 +1353,11 @@ describe('Administration', () => {
           key: agentSummary.key,
           targetGeneration: TARGET_GENERATION,
           currentRevisionId: CONFIG_REVISION,
+          readSet: {
+            expectedRevision: CONFIG_REVISION,
+            targetGeneration: TARGET_GENERATION,
+            dependencies: [],
+          },
           selectedRevision: agentSummary,
           document: {
             schemaVersion: 2,
@@ -1432,6 +1450,11 @@ describe('Administration', () => {
           key: agentSummary.key,
           targetGeneration: TARGET_GENERATION,
           currentRevisionId: CONFIG_REVISION,
+          readSet: {
+            expectedRevision: CONFIG_REVISION,
+            targetGeneration: TARGET_GENERATION,
+            dependencies: [],
+          },
           selectedRevision: agentSummary,
           document: {
             schemaVersion: 2,

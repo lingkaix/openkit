@@ -1,4 +1,5 @@
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
+import { type ConfigReadSet, sameConfigReadSet } from '@openkit/app-api-schemas';
 import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -222,7 +223,7 @@ export function OutsideSystemsScreen() {
   const [disableUnknown, setDisableUnknown] = useState(false);
   const disableRequestRef = useRef<{
     readonly entryId: string;
-    readonly expectedRevision: number;
+    readonly expectedReadSet: ConfigReadSet;
     readonly requestId: string;
   } | null>(null);
 
@@ -599,14 +600,14 @@ export function OutsideSystemsScreen() {
   async function readLiveServerCatalogContext(targetEntryId: string): Promise<{
     readonly status: ServerInspectStatus;
     readonly inspect: ConnectorInspectOutput | null;
-    readonly serverRevision: number | null;
+    readonly serverReadSet: ConfigReadSet | null;
   }> {
     try {
       const inspectResult = await client.operations['administration.connector-inspect']({
         catalogScope: { kind: 'server' },
         entryId: targetEntryId,
       });
-      return { status: 'found', inspect: inspectResult, serverRevision: inspectResult.revision };
+      return { status: 'found', inspect: inspectResult, serverReadSet: inspectResult.readSet };
     } catch (error) {
       if (error instanceof ApiCallError && [401, 403].includes(error.status)) {
         throw error;
@@ -614,15 +615,15 @@ export function OutsideSystemsScreen() {
       if (error instanceof ApiCallError && error.status === 404) {
         try {
           const connectorList = await client.operations['administration.connector-list']({});
-          return { status: 'not-found', inspect: null, serverRevision: connectorList.revision };
+          return { status: 'not-found', inspect: null, serverReadSet: connectorList.readSet };
         } catch (listError) {
           if (listError instanceof ApiCallError && [401, 403].includes(listError.status)) {
             throw listError;
           }
-          return { status: 'failed', inspect: null, serverRevision: null };
+          return { status: 'failed', inspect: null, serverReadSet: null };
         }
       }
-      return { status: 'failed', inspect: null, serverRevision: null };
+      return { status: 'failed', inspect: null, serverReadSet: null };
     }
   }
 
@@ -693,13 +694,15 @@ export function OutsideSystemsScreen() {
       if (seq !== checkSeqRef.current) return;
 
       let inspect: ConnectorInspectOutput | null = null;
-      let serverRevision: number | null = rawPreview.catalogRevision;
       try {
         const live = await readLiveServerCatalogContext(parsed.entryId);
         if (seq !== checkSeqRef.current) return;
         if (live.status === 'found') inspect = live.inspect;
-        if (serverRevision === null) serverRevision = live.serverRevision;
-        if (live.serverRevision !== null && serverRevision !== live.serverRevision) {
+        if (
+          live.serverReadSet &&
+          rawPreview.readSet &&
+          !sameConfigReadSet(live.serverReadSet, rawPreview.readSet)
+        ) {
           setDirtySinceCheck(true);
           setCheckError('The Server changed during the check. Check the proposal again.');
           return;
@@ -712,7 +715,6 @@ export function OutsideSystemsScreen() {
 
       if (seq !== checkSeqRef.current) return;
       const projected = projectConnectorPreview(rawPreview, {
-        catalogRevision: serverRevision,
         currentSelection: currentSelectionFromInspect(inspect),
       });
       if (switchedTarget || projected.authentication.kind === 'none') clearSecretField();
@@ -745,7 +747,6 @@ export function OutsideSystemsScreen() {
             (item) => item.referenceId === selectedSecretRefId
           )?.currentVersion,
           inspect,
-          fallbackCatalogRevision: serverRevision,
           connectionCheckedByCore: Boolean(checkConnection),
           audiences: nextAudiences,
         })
@@ -808,14 +809,13 @@ export function OutsideSystemsScreen() {
       ]);
       if (seq !== reconcileSeqRef.current) return;
       const freshPreview = projectConnectorPreview(rawPreview, {
-        catalogRevision: rawPreview.catalogRevision ?? live.serverRevision,
         currentSelection: currentSelectionFromInspect(live.inspect),
       });
       const checked = reconcileActivationFromLiveState(review, {
         preview: freshPreview,
         inspect: live.inspect,
         inspectStatus: live.status,
-        serverCatalogRevision: live.serverRevision,
+        serverReadSet: live.serverReadSet,
         expectedWorkspaceIds: selectedWorkspaceIds,
         expectedAccountId: accountId.trim(),
         expectedConnectionId: connectionId.trim(),
@@ -925,7 +925,8 @@ export function OutsideSystemsScreen() {
     // Step 1: Stage definition version (never changes the serving version).
     if (replay ? unknownStep === 'stage' : current.steps.stage.status === 'pending') {
       const stageRequestId = current.steps.stage.requestId ?? createRequestId();
-      if (expectedRevision === null || expectedPolicyWrites === null) {
+      const expectedReadSet = current.observedReadSet;
+      if (expectedReadSet === null) {
         setActivationError(
           'Only a Server administrator can turn on an outside system. Run Check proposal as a Server administrator.'
         );
@@ -940,12 +941,30 @@ export function OutsideSystemsScreen() {
         const staged = await client.operations['administration.connector-stage']({
           catalogScope: { kind: 'server' },
           entryId: preview.entryId,
+          expectedReadSet,
           expectedProposalDigest: preview.proposalDigest,
           proposedEndpoint: preview.endpoint,
           requestId: stageRequestId,
           declaration: checkedDeclaration,
         });
         if (!writingRef.current) return;
+        if (
+          staged.versionDigest !== preview.declarationDigest ||
+          !staged.readSet.expectedRevision ||
+          staged.readSet.expectedRevision === expectedReadSet.expectedRevision ||
+          !sameConfigReadSet(
+            { ...expectedReadSet, expectedRevision: staged.readSet.expectedRevision },
+            staged.readSet
+          )
+        ) {
+          setResent(true);
+          updateStep('stage', {
+            status: 'unknown',
+            detail: 'The Server result does not match the reviewed definition.',
+          });
+          clearSecretField();
+          return;
+        }
         updateStep(
           'stage',
           {
@@ -955,6 +974,7 @@ export function OutsideSystemsScreen() {
           },
           {
             stagedVersionDigest: staged.versionDigest,
+            observedReadSet: staged.readSet,
           }
         );
         if (replay) return handleCheckCurrentState(current);
@@ -1107,7 +1127,8 @@ export function OutsideSystemsScreen() {
     // Step 4: Turn on the reviewed version and connection together for the chosen audiences.
     if (replay ? unknownStep === 'select' : current.steps.select.status === 'pending') {
       const selectRequestId = current.steps.select.requestId ?? createRequestId();
-      if (expectedRevision === null || expectedPolicyWrites === null) {
+      const expectedReadSet = current.observedReadSet;
+      if (expectedReadSet === null) {
         setActivationError(
           'Only a Server administrator can turn on an outside system. Run Check proposal as a Server administrator.'
         );
@@ -1147,6 +1168,7 @@ export function OutsideSystemsScreen() {
         const selected = await client.operations['administration.connector-select']({
           catalogScope: { kind: 'server' },
           entryId: preview.entryId,
+          expectedReadSet,
           expectedProposalDigest: preview.proposalDigest,
           confirmedVersionHeaders: uniqueConfirmedVersionHeaders(preview),
           requestId: selectRequestId,
@@ -1163,14 +1185,11 @@ export function OutsideSystemsScreen() {
           },
         });
         if (!writingRef.current) return;
-        updateStep(
-          'select',
-          {
-            status: 'saved',
-            requestId: selectRequestId,
-            detail: `Turned on at catalog revision ${selected.revision}. Policy still decides each call.`,
-          },
-        );
+        updateStep('select', {
+          status: 'saved',
+          requestId: selectRequestId,
+          detail: `Turned on at catalog revision ${selected.revision}. Policy still decides each call.`,
+        });
         setInspectEntryId(preview.entryId);
         resetReadVerification();
         if (selectedWorkspaceIds[0]) setReadWorkspaceId(selectedWorkspaceIds[0]);
@@ -1205,7 +1224,7 @@ export function OutsideSystemsScreen() {
       if (
         disableRequestRef.current &&
         (disableRequestRef.current.entryId !== result.entry.id ||
-          disableRequestRef.current.expectedRevision !== result.revision ||
+          !sameConfigReadSet(disableRequestRef.current.expectedReadSet, result.readSet) ||
           !result.entry.binding?.enabled)
       ) {
         disableRequestRef.current = null;
@@ -1232,12 +1251,12 @@ export function OutsideSystemsScreen() {
     const requestId =
       existing &&
       existing.entryId === inspected.entry.id &&
-      existing.expectedRevision === inspected.revision
+      sameConfigReadSet(existing.expectedReadSet, inspected.readSet)
         ? existing.requestId
         : createRequestId();
     disableRequestRef.current = {
       entryId: inspected.entry.id,
-      expectedRevision: inspected.revision,
+      expectedReadSet: inspected.readSet,
       requestId,
     };
 
@@ -1246,7 +1265,7 @@ export function OutsideSystemsScreen() {
       const result = await client.operations['administration.connector-disable']({
         catalogScope: { kind: 'server' },
         entryId: inspected.entry.id,
-        expectedRevision: inspected.revision,
+        expectedReadSet: inspected.readSet,
         requestId,
       });
       disabledRevision = result.revision;

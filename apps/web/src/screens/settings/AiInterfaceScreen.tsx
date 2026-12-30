@@ -36,6 +36,7 @@ import {
   serverConfigKey,
   UnfinishedSettingsChangeError,
   useSettingsChange,
+  useSubscriptionCreationBase,
 } from './config-draft';
 import {
   type ConnectedAppCodexHeldReason,
@@ -730,13 +731,16 @@ function ProviderAccounts({
   const [slotId, setSlotId] = useState('');
   const [displayName, setDisplayName] = useState('');
   const headingId = `provider-${provider.subscriptionProviderId}`;
+  const slotReview = useSubscriptionCreationBase(
+    client,
+    provider.subscriptionProviderId,
+    slotId.trim(),
+    !disconnected
+  );
   const create = useMutation({
-    mutationFn: () =>
-      client.operations['provider-subscription.account-create']({
-        subscriptionProviderId: provider.subscriptionProviderId,
-        accountSlotId: slotId.trim(),
-        ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
-      }),
+    mutationFn: (
+      input: Parameters<CoreClient['operations']['provider-subscription.account-create']>[0]
+    ) => client.operations['provider-subscription.account-create'](input),
     onSuccess: () => {
       setSlotId('');
       setDisplayName('');
@@ -792,17 +796,36 @@ function ProviderAccounts({
             onChange={setDisplayName}
             isDisabled={disconnected || create.isPending}
           />
+          {slotReview.isError ? (
+            <InlineAlert
+              message="Could not confirm an available account slot."
+              onRetry={() => void slotReview.refetch()}
+            />
+          ) : null}
           {create.isError ? (
             <InlineAlert
               message={dependencyMessage(create.error, "Couldn't create that account slot.")}
-              onRetry={() => create.mutate()}
+              onRetry={() => create.mutate(create.variables!)}
             />
           ) : null}
           <div className="flex min-w-0 w-full flex-wrap justify-end gap-2">
             <Button
               size="sm"
-              isDisabled={disconnected || create.isPending || !slotId.trim()}
-              onPress={() => create.mutate()}
+              isDisabled={
+                disconnected ||
+                create.isPending ||
+                !slotId.trim() ||
+                !slotReview.isSuccess ||
+                slotReview.isFetching
+              }
+              onPress={() =>
+                create.mutate({
+                  subscriptionProviderId: provider.subscriptionProviderId,
+                  accountSlotId: slotId.trim(),
+                  ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
+                  expectedReadSet: slotReview.data!,
+                })
+              }
             >
               Create account slot
             </Button>
@@ -836,7 +859,10 @@ function AccountControls({
   diagnosticsRetained?: boolean;
 }) {
   const queryClient = useQueryClient();
-  const [displayName, setDisplayName] = useState(account.displayName);
+  const [renameDraft, setRenameDraft] = useState<{
+    displayName: string;
+    expectedReadSet: ConnectedAppRow['readSet'];
+  } | null>(null);
   const [costsOpen, setCostsOpen] = useState(false);
   const statusKey = [
     ...settingsKeys.aiInterface,
@@ -879,6 +905,7 @@ function AccountControls({
       : quotaData
   )[0]!.accounts[0]!;
   const live = overlayConnectedAppAccount(quotaAccount, statusData);
+  const displayName = renameDraft?.displayName ?? live.displayName;
   const establishedStatusObserved = useRef(false);
   useEffect(() => {
     if (status.kind === 'observed' && status.data.status !== 'pending')
@@ -905,17 +932,23 @@ function AccountControls({
   }, [live.status, onAccountsChanged]);
 
   const rename = useMutation({
-    mutationFn: () =>
+    mutationFn: (draft: NonNullable<typeof renameDraft>) =>
       client.operations['provider-subscription.account-update']({
         subscriptionProviderId: providerId,
         accountSlotId: account.accountSlotId,
-        displayName: displayName.trim(),
+        displayName: draft.displayName.trim(),
+        expectedReadSet: draft.expectedReadSet,
       }),
-    onSuccess: onAccountsChanged,
+    onSuccess: (next) => {
+      setRenameDraft(null);
+      queryClient.setQueryData(statusKey, next);
+      onAccountsChanged();
+    },
   });
   const remove = useMutation({
-    mutationFn: () =>
+    mutationFn: (expectedReadSet: ConnectedAppRow['readSet']) =>
       client.operations['provider-subscription.account-delete']({
+        expectedReadSet,
         subscriptionProviderId: providerId,
         accountSlotId: account.accountSlotId,
       }),
@@ -1291,19 +1324,35 @@ function AccountControls({
                   className="min-w-0 w-full"
                   label="Account display name"
                   value={displayName}
-                  onChange={setDisplayName}
+                  onChange={(name) =>
+                    setRenameDraft((prev) => ({
+                      displayName: name,
+                      expectedReadSet: prev?.expectedReadSet ?? live.readSet,
+                    }))
+                  }
                   isDisabled={disconnected}
                 />
                 {rename.isError ? (
                   <InlineAlert
                     message={dependencyMessage(rename.error, "Couldn't rename this account.")}
-                    onRetry={() => rename.mutate()}
+                    onRetry={() => {
+                      if (isAccountReviewConflict(rename.error)) {
+                        setRenameDraft(null);
+                        rename.reset();
+                        void status.refetch();
+                      } else rename.mutate(rename.variables!);
+                    }}
                   />
                 ) : null}
                 {remove.isError ? (
                   <InlineAlert
                     message={dependencyMessage(remove.error, "Couldn't delete this account.")}
-                    onRetry={() => remove.mutate()}
+                    onRetry={() => {
+                      if (isAccountReviewConflict(remove.error)) {
+                        remove.reset();
+                        void status.refetch();
+                      } else remove.mutate(remove.variables!);
+                    }}
                   />
                 ) : null}
                 {logout.isError ? (
@@ -1317,7 +1366,9 @@ function AccountControls({
                     size="sm"
                     variant="secondary"
                     isDisabled={disconnected || rename.isPending || !displayName.trim()}
-                    onPress={() => rename.mutate()}
+                    onPress={() =>
+                      rename.mutate(renameDraft ?? { displayName, expectedReadSet: live.readSet })
+                    }
                   >
                     Rename account
                   </Button>
@@ -1336,7 +1387,7 @@ function AccountControls({
                     isDisabled={disconnected || remove.isPending}
                     onPress={() => {
                       if (!window.confirm('Delete this account slot?')) return;
-                      remove.mutate();
+                      remove.mutate(live.readSet);
                     }}
                   >
                     Remove account
@@ -1570,11 +1621,14 @@ function CodexSubscriptionControls({
   const [resetOutcome, setResetOutcome] = useState<ProviderSubscriptionResetResponse | null>(null);
   const settings = effectiveCodexSubscriptionSettings(account);
   const updateSettings = useMutation({
-    mutationFn: (body: CodexSubscriptionSettings) =>
+    mutationFn: (body: {
+      settings: CodexSubscriptionSettings;
+      expectedReadSet: ConnectedAppRow['readSet'];
+    }) =>
       client.operations['provider-subscription.codex-settings']({
         subscriptionProviderId: providerId,
         accountSlotId: account.accountSlotId,
-        settings: body,
+        ...body,
       }),
     onSuccess: (next) => {
       if (queryClient.getQueryCache().find({ queryKey: statusKey, exact: true })) {
@@ -1619,21 +1673,36 @@ function CodexSubscriptionControls({
       <p className="text-wrap text-sm font-bold text-fg-strong">Codex reset and auto-use</p>
       <Switch
         isSelected={settings.codexAutoUseWeeklyReset}
-        onChange={(selected) => updateSettings.mutate({ codexAutoUseWeeklyReset: selected })}
+        onChange={(selected) =>
+          updateSettings.mutate({
+            settings: { codexAutoUseWeeklyReset: selected },
+            expectedReadSet: account.readSet,
+          })
+        }
         isDisabled={settingsBusy}
       >
         Auto-use weekly reset
       </Switch>
       <Switch
         isSelected={settings.codexAutoUseExpiringReset}
-        onChange={(selected) => updateSettings.mutate({ codexAutoUseExpiringReset: selected })}
+        onChange={(selected) =>
+          updateSettings.mutate({
+            settings: { codexAutoUseExpiringReset: selected },
+            expectedReadSet: account.readSet,
+          })
+        }
         isDisabled={settingsBusy}
       >
         Auto-use expiring reset
       </Switch>
       <Switch
         isSelected={settings.codexUseCredits}
-        onChange={(selected) => updateSettings.mutate({ codexUseCredits: selected })}
+        onChange={(selected) =>
+          updateSettings.mutate({
+            settings: { codexUseCredits: selected },
+            expectedReadSet: account.readSet,
+          })
+        }
         isDisabled={settingsBusy}
       >
         Use credits
@@ -1641,7 +1710,12 @@ function CodexSubscriptionControls({
       {updateSettings.isError ? (
         <InlineAlert
           message={dependencyMessage(updateSettings.error, "Couldn't update Codex settings.")}
-          onRetry={() => updateSettings.mutate(updateSettings.variables ?? {})}
+          onRetry={() => {
+            if (isAccountReviewConflict(updateSettings.error)) {
+              updateSettings.reset();
+              onStatusRefresh();
+            } else updateSettings.mutate(updateSettings.variables!);
+          }}
         />
       ) : null}
       <div className="flex min-w-0 w-full flex-wrap gap-2">
@@ -1836,6 +1910,10 @@ function ProviderProfiles({
       ) : null}
     </section>
   );
+}
+
+function isAccountReviewConflict(error: unknown): boolean {
+  return error instanceof ApiCallError && error.code === 'config_revision_conflict';
 }
 
 /** Labels typed denial without displaying private error payloads; every caller supplies its own retry. */

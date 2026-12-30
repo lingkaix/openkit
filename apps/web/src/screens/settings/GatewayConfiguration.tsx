@@ -36,6 +36,7 @@ import {
   ActivationNotices,
   type ConfigApplyResult,
   type ConfigProviderKeyBinding,
+  type ConfigReadSet,
   type ConfigSource,
   formatConfigDocument,
   formatProviderKeyBinding,
@@ -45,6 +46,7 @@ import {
   UnfinishedSettingsChangeError,
   useConfigDraft,
   useSettingsChange,
+  useSubscriptionCreationBase,
 } from './config-draft';
 import type { ConnectedAppProviderRow } from './data';
 import { settingsKeys } from './data';
@@ -747,6 +749,7 @@ export function KeyProviderCard({
 
 const VENDORS = { 'openai-codex': 'openai_codex', xai: 'xai' } as const;
 type SetupRequest = {
+  slotBase?: ConfigReadSet;
   provider: keyof typeof VENDORS;
   id: string;
   slot: string;
@@ -796,6 +799,12 @@ export function GuidedSubscriptionSetup({
   const [models, setModels] = useState('');
   const [existing, setExisting] = useState(false);
   const [request, setRequest] = useState<SetupRequest | null>(null);
+  const slotReview = useSubscriptionCreationBase(
+    client,
+    provider,
+    slot.trim(),
+    !request && !existing && !disconnected
+  );
   const profileChangeId = request ? `guided-setup:profile:${request.id}` : null;
   const { store: profileStore, state: profileChangeState } = useSettingsChange(
     client,
@@ -831,6 +840,7 @@ export function GuidedSubscriptionSetup({
           }
           if (!input.existing) {
             await client.operations['provider-subscription.account-create']({
+              expectedReadSet: input.slotBase!,
               subscriptionProviderId: input.provider,
               accountSlotId: input.slot,
             });
@@ -1108,6 +1118,12 @@ export function GuidedSubscriptionSetup({
             Retry {STEP_NAMES[failedStep]!.toLowerCase()}
           </Button>
         ) : null}
+        {!request && !existing && slotReview.isError ? (
+          <InlineAlert
+            message="Could not confirm an available account slot."
+            onRetry={() => void slotReview.refetch()}
+          />
+        ) : null}
         {!request ? (
           <Button
             size="sm"
@@ -1115,6 +1131,7 @@ export function GuidedSubscriptionSetup({
               disconnected ||
               !ProviderApiKeyProfileIdSchema.safeParse(id.trim()).success ||
               !slot.trim() ||
+              (!existing && (!slotReview.isSuccess || slotReview.isFetching)) ||
               !models.trim()
             }
             onPress={() => {
@@ -1127,6 +1144,7 @@ export function GuidedSubscriptionSetup({
                   .map((model) => model.trim())
                   .filter(Boolean),
                 existing,
+                ...(!existing && slotReview.data ? { slotBase: slotReview.data } : {}),
               };
               profileOnlyAfterRefusalRef.current = false;
               setEndedAtUnknown(false);

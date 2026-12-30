@@ -481,8 +481,7 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
       const runtimeHead = await coreClient.operations['config.read']({ key: runtimeKey });
       await coreClient.operations['config.apply']({
         key: runtimeKey,
-        expectedRevisionId: runtimeHead.currentRevisionId,
-        targetGeneration: runtimeHead.targetGeneration,
+        expectedReadSet: runtimeHead.readSet,
         text: JSON.stringify({
           schemaVersion: 1,
           auth: { signup: { enabled: true } },
@@ -934,10 +933,9 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   await coreClient.operations['administration.connector-stage']({
     catalogScope: { kind: 'server' },
     entryId: 'concurrent-other',
-    expectedRevision: currentList.revision,
+    expectedReadSet: currentList.readSet,
     expectedProposalDigest: concurrentCheck.proposalDigest,
     proposedEndpoint: concurrentProposal.endpoint,
-    expectedPolicyWrites: concurrentCheck.policyWrites ?? 0,
     requestId: randomUUID(),
     declaration: concurrentProposal.declaration,
   });
@@ -978,10 +976,9 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   const heldStaged = await coreClient.operations['administration.connector-stage']({
     catalogScope: { kind: 'server' },
     entryId: 'unsent-tracker',
-    expectedRevision: heldCheck.catalogRevision!,
+    expectedReadSet: heldCheck.readSet!,
     expectedProposalDigest: heldCheck.proposalDigest,
     proposedEndpoint: renamedProposal.endpoint,
-    expectedPolicyWrites: heldCheck.policyWrites!,
     requestId: randomUUID(),
     declaration: renamedProposal.declaration,
   });
@@ -996,9 +993,8 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
       body: JSON.stringify({
         catalogScope: { kind: 'server' },
         entryId: 'unsent-tracker',
-        expectedRevision: heldStaged.revision,
+        expectedReadSet: heldStaged.readSet,
         expectedProposalDigest: heldCheck.proposalDigest,
-        expectedPolicyWrites: heldCheck.policyWrites!,
         confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
         versionDigest: heldStaged.versionDigest,
         connection: {
@@ -1075,9 +1071,8 @@ test('replacing a Server secret by command keeps confirmed accounts and unrelate
     const staged = await ops['administration.connector-stage']({
       entryId,
       catalogScope: { kind: 'server' },
-      expectedRevision: checked.catalogRevision!,
+      expectedReadSet: checked.readSet!,
       expectedProposalDigest: checked.proposalDigest,
-      expectedPolicyWrites: checked.policyWrites!,
       proposedEndpoint: proposal.endpoint,
       declaration: proposal.declaration,
       requestId: randomUUID(),
@@ -1513,9 +1508,8 @@ test.describe('Review and current state', () => {
         const check = await other['action.connector-check']({ workspaceId, ...candidate });
         return other['administration.connector-stage']({
           ...target,
-          expectedRevision: check.catalogRevision!,
+          expectedReadSet: check.readSet!,
           expectedProposalDigest: check.proposalDigest,
-          expectedPolicyWrites: check.policyWrites!,
           proposedEndpoint: candidate.endpoint,
           declaration: candidate.declaration,
           requestId: randomUUID(),
@@ -1532,9 +1526,8 @@ test.describe('Review and current state', () => {
       const check = await other['action.connector-check']({ workspaceId, ...alternate });
       const selected = await other['administration.connector-select']({
         ...target,
-        expectedRevision: check.catalogRevision!,
+        expectedReadSet: check.readSet!,
         expectedProposalDigest: check.proposalDigest,
-        expectedPolicyWrites: check.policyWrites!,
         versionDigest: different.versionDigest,
         confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-02' }],
         connection: {
@@ -1750,24 +1743,17 @@ test('proves explicit Worker supply grants, Base Agent confirmation, phone write
     catalogScope: { kind: 'server' },
     entryId: peopleOnlyEntryId,
     requestId: randomUUID(),
-    expectedRevision: poCheck1.catalogRevision ?? 0,
-    expectedPolicyWrites: poCheck1.policyWrites ?? undefined,
+    expectedReadSet: poCheck1.readSet!,
     expectedProposalDigest: poCheck1.proposalDigest,
     proposedEndpoint: peopleOnlyProposal.endpoint,
     declaration: peopleOnlyProposal.declaration,
-  });
-  const poCheck2 = await stack.client.operations['action.connector-check']({
-    workspaceId: stack.primaryWorkspaceId,
-    ...peopleOnlyProposal,
-    connection: peopleOnlyConnection,
   });
   await stack.client.operations['administration.connector-select']({
     catalogScope: { kind: 'server' },
     entryId: peopleOnlyEntryId,
     requestId: randomUUID(),
-    expectedRevision: poCheck2.catalogRevision ?? poStage.revision,
-    expectedPolicyWrites: poCheck2.policyWrites ?? undefined,
-    expectedProposalDigest: poCheck2.proposalDigest,
+    expectedReadSet: poStage.readSet,
+    expectedProposalDigest: poCheck1.proposalDigest,
     versionDigest: poStage.versionDigest,
     connection: peopleOnlyConnection,
     confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
@@ -2256,26 +2242,17 @@ test('proves live-Core empty-body HTTP 202 accepted against HTTP 204 finished th
     catalogScope: { kind: 'server' },
     entryId,
     requestId: randomUUID(),
-    expectedRevision: check1.catalogRevision ?? 0,
-    expectedPolicyWrites: check1.policyWrites ?? undefined,
+    expectedReadSet: check1.readSet!,
     expectedProposalDigest: check1.proposalDigest,
     proposedEndpoint: connection.endpoint,
     declaration,
-  });
-  const check2 = await stack.client.operations['action.connector-check']({
-    workspaceId: stack.primaryWorkspaceId,
-    entryId,
-    endpoint: connection.endpoint,
-    declaration,
-    connection,
   });
   await stack.client.operations['administration.connector-select']({
     catalogScope: { kind: 'server' },
     entryId,
     requestId: randomUUID(),
-    expectedRevision: check2.catalogRevision ?? staged.revision,
-    expectedPolicyWrites: check2.policyWrites ?? undefined,
-    expectedProposalDigest: check2.proposalDigest,
+    expectedReadSet: staged.readSet,
+    expectedProposalDigest: check1.proposalDigest,
     versionDigest: staged.versionDigest,
     connection,
     confirmedVersionHeaders: [],

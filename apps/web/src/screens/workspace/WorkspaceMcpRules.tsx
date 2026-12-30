@@ -1,4 +1,4 @@
-import type { OperationOutput } from '@openkit/app-api-schemas';
+import type { ConfigReadSet, OperationOutput } from '@openkit/app-api-schemas';
 import { useState } from 'react';
 import { Button, InlineAlert, TextField } from '../../primitives';
 import { useUpdateMcpBinding } from './data';
@@ -6,14 +6,14 @@ import { useUpdateMcpBinding } from './data';
 /** Edits existing Workspace rules at their observed binding and catalog revisions. */
 export function WorkspaceMcpRules({
   workspaceId,
-  revision,
+  readSet,
   server,
   blocked,
   onRefresh,
   refreshBlocked,
 }: {
   workspaceId: string;
-  revision: number;
+  readSet: ConfigReadSet;
   server: OperationOutput<'catalog.read'>['mcp'][number];
   blocked: boolean;
   onRefresh: () => Promise<boolean>;
@@ -47,7 +47,7 @@ export function WorkspaceMcpRules({
           change.mutate({
             workspaceId,
             mcpId: server.id,
-            expectedRevision: revision,
+            expectedReadSet: readSet,
             bindingRevision: server.bindingRevision,
             enabled: server.enabled,
             allowedTools: tools(allowed),

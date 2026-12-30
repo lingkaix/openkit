@@ -21,6 +21,9 @@ const REV_1 = 'sha256:1111111111111111111111111111111111111111111111111111111111
 const REV_2 = 'sha256:2222222222222222222222222222222222222222222222222222222222222222';
 const REV_GATEWAY = 'sha256:3333333333333333333333333333333333333333333333333333333333333333';
 const REV_PROVIDER = 'sha256:4444444444444444444444444444444444444444444444444444444444444444';
+function baseSet(expectedRevision: string | null) {
+  return { expectedRevision, targetGeneration: TARGET_GEN, dependencies: [] };
+}
 
 function makeRevision(key: ConfigEntityKey, revisionId: string, removed = false) {
   const version = key.kind === 'provider' || key.kind === 'agent' ? 2 : 1;
@@ -53,6 +56,7 @@ function configRead(
   return {
     key,
     targetGeneration: TARGET_GEN,
+    readSet: baseSet(revisionId),
     currentRevisionId: revisionId,
     selectedRevision: revisionId ? makeRevision(key, revisionId, false) : null,
     document,
@@ -73,6 +77,7 @@ function configApplyResult(
 ) {
   return {
     outcome: 'active' as const,
+    readSet: baseSet(revisionId),
     key,
     revisionId,
     predecessorId: REV_1,
@@ -106,6 +111,7 @@ const PROVIDERS = {
   ],
 };
 const CODEX_ACCOUNT = {
+  readSet: baseSet(REV_1),
   subscriptionProviderId: 'openai-codex' as const,
   accountSlotId: 'primary',
   displayName: 'Codex primary',
@@ -1023,10 +1029,14 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(within(codex).getByText('Add account slot'));
     await user.type(within(codex).getByLabelText('Account slot id'), 'secondary');
     await user.type(within(codex).getByLabelText('Display name'), 'Codex secondary');
+    await waitFor(() =>
+      expect(within(codex).getByRole('button', { name: 'Create account slot' })).toBeEnabled()
+    );
     await user.click(within(codex).getByRole('button', { name: 'Create account slot' }));
 
     await waitFor(() =>
       expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledWith({
+        expectedReadSet: baseSet(null),
         subscriptionProviderId: 'openai-codex',
         ...{
           accountSlotId: 'secondary',
@@ -1042,6 +1052,7 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(within(codex).getByRole('button', { name: 'Rename account' }));
     await waitFor(() =>
       expect(client.operations['provider-subscription.account-update']).toHaveBeenCalledWith({
+        expectedReadSet: baseSet(REV_1),
         subscriptionProviderId: 'openai-codex',
         accountSlotId: 'primary',
         ...{ displayName: 'Renamed Codex' },
@@ -1052,11 +1063,86 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(within(codex).getByRole('button', { name: 'Remove account' }));
     await waitFor(() =>
       expect(client.operations['provider-subscription.account-delete']).toHaveBeenCalledWith({
+        expectedReadSet: baseSet(REV_1),
         subscriptionProviderId: 'openai-codex',
         accountSlotId: 'primary',
       })
     );
   });
+
+  it.each(['rename', 'delete', 'settings'] as const)(
+    'keeps the reviewed account through %s and refreshes on conflict without another write',
+    async (action) => {
+      const user = userEvent.setup();
+      const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' };
+      const updated = {
+        ...LOGGED_IN_ACCOUNT,
+        displayName: 'Renamed elsewhere',
+        readSet: baseSet(REV_2),
+      };
+      const status = vi.fn().mockResolvedValue(LOGGED_IN_ACCOUNT);
+      const submit = vi
+        .fn()
+        .mockRejectedValue(
+          new ApiCallError(409, 'Review the account again.', { code: 'config_revision_conflict' })
+        );
+      if (action === 'settings') submit.mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'));
+      const client = makeConnectedClient({
+        operations: {
+          'provider-subscription.account-status': status,
+          'provider-subscription.account-update': submit,
+          'provider-subscription.account-delete': submit,
+          'provider-subscription.codex-settings': submit,
+        },
+      });
+      const { queryClient } = renderScreen(client);
+      const card = within(await screen.findByRole('region', { name: 'OpenAI Codex' }));
+      await user.click(card.getByText('Account settings'));
+      const name = card.getByLabelText('Account display name');
+      await waitFor(() => expect(name).toHaveValue('Codex primary'));
+      const key = [
+        ...settingsKeys.aiInterface,
+        'status',
+        pair.subscriptionProviderId,
+        pair.accountSlotId,
+      ];
+      const review = { ...pair, expectedReadSet: baseSet(REV_1) };
+      const retry = async () => user.click(await card.findByRole('button', { name: 'Try again' }));
+      if (action === 'rename') {
+        await user.clear(name);
+        await user.type(name, 'My draft');
+        act(() => {
+          queryClient.setQueryData(key, updated);
+        });
+        await user.type(name, ' name');
+        await user.click(card.getByRole('button', { name: 'Rename account' }));
+        expect(submit).toHaveBeenCalledExactlyOnceWith({ ...review, displayName: 'My draft name' });
+      } else if (action === 'delete') {
+        vi.spyOn(window, 'confirm').mockImplementation(() => {
+          queryClient.setQueryData(key, updated);
+          return true;
+        });
+        await user.click(card.getByRole('button', { name: 'Remove account' }));
+        expect(submit).toHaveBeenCalledExactlyOnceWith(review);
+      } else {
+        const change = { ...review, settings: { codexUseCredits: true } };
+        await user.click(card.getByRole('switch', { name: 'Use credits' }));
+        expect(submit).toHaveBeenCalledExactlyOnceWith(change);
+        act(() => {
+          queryClient.setQueryData(key, updated);
+        });
+        await waitFor(() => expect(name).toHaveValue(updated.displayName));
+        await retry();
+        expect(submit).toHaveBeenNthCalledWith(2, change);
+      }
+      status.mockClear().mockResolvedValue(updated);
+      await retry();
+      await waitFor(() => expect(status).toHaveBeenCalledExactlyOnceWith(pair));
+      await waitFor(() => expect(name).toHaveValue(updated.displayName));
+      expect(card.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+      expect(submit).toHaveBeenCalledTimes(action === 'settings' ? 2 : 1);
+    }
+  );
 
   it('starts device-code login, shows the verification URL and user code, polls status, and can cancel', async () => {
     const user = userEvent.setup();
@@ -1372,6 +1458,7 @@ describe('Gateway deployment-admin workflow', () => {
     const created = vi.mocked(client.operations['config.apply']).mock.calls[0]?.[0];
     expect(created).toMatchObject({
       key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'codex-work' },
+      expectedReadSet: baseSet(null),
       remove: false,
     });
     const doc = JSON.parse(created!.text!);
@@ -1461,6 +1548,7 @@ describe('Gateway deployment-admin workflow', () => {
     const created = vi.mocked(client.operations['config.apply']).mock.calls[0]?.[0];
     expect(created).toMatchObject({
       key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'openrouter' },
+      expectedReadSet: baseSet(null),
       remove: false,
       initialProviderApiKey: API_KEY,
     });
@@ -1582,6 +1670,100 @@ describe('Gateway deployment-admin workflow', () => {
     const removedRev = `sha256:${'9'.repeat(64)}`;
     const afterCoreRemovalRev = `sha256:${'e'.repeat(64)}`;
     let gatewayReadMode: 'live-preset' | 'core-removed' | 'absent' | 'removed' = 'live-preset';
+    const bundleOperation = vi.mocked(client.operations['config.bundle-apply']);
+    const publish = vi.fn<CoreClient['operations']['config.bundle-apply']>(
+      bundleOperation.getMockImplementation()!
+    );
+    const routeReviews = [
+      ['bundled-local', 'core', REV_GATEWAY],
+      ['absent-gw-local', 'bundled-tier', null],
+      ['removed-gw-local', 'restored-tier', removedRev],
+      ['stale-preset-local', 'core', REV_GATEWAY],
+      ['stale-preset-local', 'core', afterCoreRemovalRev],
+    ] as const;
+    const previews = vi.fn<CoreClient['operations']['config.bundle-apply']>();
+    for (const [provider, model, revision] of routeReviews) {
+      previews.mockResolvedValueOnce({
+        dryRun: true,
+        scopeKind: 'server',
+        ownerId: 'server',
+        missingBindings: [],
+        reviewDigest: REV_2,
+        results: [
+          {
+            key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: provider },
+            readSet: baseSet(null),
+            revisionId: null,
+            documentDigest: REV_PROVIDER,
+            horizons: [],
+            warnings: [],
+          },
+          {
+            key: { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+            readSet: {
+              ...baseSet(revision),
+              dependencies: [
+                {
+                  kind: 'gateway-provider-route',
+                  target: JSON.stringify([
+                    'logicalModels',
+                    model,
+                    `${provider}-llama-3`,
+                    provider,
+                    'llama-3',
+                  ]),
+                  status: 'resolved',
+                  revisionId: null,
+                  digest: REV_PROVIDER,
+                },
+              ],
+            },
+            revisionId: revision,
+            documentDigest: REV_GATEWAY,
+            horizons: [],
+            warnings: [],
+          },
+        ],
+      });
+    }
+    bundleOperation.mockImplementation((input) =>
+      input.dryRun ? previews(input) : publish(input)
+    );
+    function checkPair(previewIndex: number, liveIndex: number) {
+      const [provider, model, revision] = routeReviews[previewIndex]!;
+      const bases = {
+        [`provider/${provider}`]: baseSet(null),
+        'gateway/default': baseSet(revision),
+      };
+      const preview = previews.mock.calls[previewIndex]![0];
+      expect(preview.expectedReadSets).toEqual(bases);
+      expect(publish.mock.calls[liveIndex]![0]).toEqual({
+        ...preview,
+        dryRun: false,
+        expectedReadSets: {
+          ...bases,
+          'gateway/default': {
+            ...baseSet(revision),
+            dependencies: [
+              {
+                kind: 'gateway-provider-route',
+                target: JSON.stringify([
+                  'logicalModels',
+                  model,
+                  `${provider}-llama-3`,
+                  provider,
+                  'llama-3',
+                ]),
+                status: 'resolved',
+                revisionId: null,
+                digest: REV_PROVIDER,
+              },
+            ],
+          },
+        },
+        reviewDigest: REV_2,
+      });
+    }
     vi.mocked(client.operations['config.read']).mockImplementation(async ({ key }) => {
       if (key.kind === 'gateway') {
         if (gatewayReadMode === 'absent') {
@@ -1599,6 +1781,7 @@ describe('Gateway deployment-admin workflow', () => {
           return {
             key,
             targetGeneration: TARGET_GEN,
+            readSet: baseSet(removedRev),
             currentRevisionId: removedRev,
             selectedRevision: {
               key,
@@ -1665,9 +1848,10 @@ describe('Gateway deployment-admin workflow', () => {
     );
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
-    await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
-    const presetReplaceReq = vi.mocked(client.operations['config.bundle-apply']).mock.calls[0]![0];
+    const presetReplaceReq = publish.mock.calls[0]![0];
+    checkPair(0, 0);
     const replacedGatewayDoc = JSON.parse(presetReplaceReq.files['gateway/default.json']!);
     expect(replacedGatewayDoc.logicalModels[0]).toMatchObject({
       id: 'core',
@@ -1694,8 +1878,9 @@ describe('Gateway deployment-admin workflow', () => {
     await user.type(screen.getByLabelText('Model setup display name (optional)'), 'Bundled Tier');
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
-    await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(2));
-    const absentGwReq = vi.mocked(client.operations['config.bundle-apply']).mock.calls[1]![0];
+    await waitFor(() => expect(publish).toHaveBeenCalledTimes(2));
+    const absentGwReq = publish.mock.calls[1]![0];
+    checkPair(1, 1);
     const absentGwDoc = JSON.parse(absentGwReq.files['gateway/default.json']!);
     expect(absentGwDoc.requiredFeatures).toEqual(['gateway.routing.v1']);
     expect(absentGwDoc.logicalModels).toContainEqual(
@@ -1719,8 +1904,9 @@ describe('Gateway deployment-admin workflow', () => {
     await user.type(screen.getByLabelText('Add to model setup id (optional)'), 'restored-tier');
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
-    await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(3));
-    const removedGwReq = vi.mocked(client.operations['config.bundle-apply']).mock.calls[2]![0];
+    await waitFor(() => expect(publish).toHaveBeenCalledTimes(3));
+    const removedGwReq = publish.mock.calls[2]![0];
+    checkPair(2, 2);
     expect(JSON.parse(removedGwReq.files['gateway/default.json']!).requiredFeatures).toEqual([
       'gateway.routing.v1',
     ]);
@@ -1729,7 +1915,7 @@ describe('Gateway deployment-admin workflow', () => {
     //    by a 409 conflict on repeat still requires reviewing current state and MUST show the
     //    reviewed removal summary at the decision point before enabling Create.
     gatewayReadMode = 'live-preset';
-    const staleBundleApply = vi.mocked(client.operations['config.bundle-apply']);
+    const staleBundleApply = publish;
     staleBundleApply
       .mockRejectedValueOnce(new TypeError('Failed to fetch'))
       .mockRejectedValueOnce(
@@ -1787,12 +1973,16 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
     await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(4));
+    checkPair(3, 3);
+    const unanswered = structuredClone(staleBundleApply.mock.calls[3]![0]);
     // First reply lost -> repeat from the above-list notice returns 409 conflict.
     await user.click(await screen.findByRole('button', { name: 'Try the same change again' }));
     await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(5));
     expect(staleBundleApply.mock.calls[4]![0].requestId).toBe(
       staleBundleApply.mock.calls[3]![0].requestId
     );
+    expect(staleBundleApply.mock.calls[4]![0]).toEqual(unanswered);
+    expect(previews).toHaveBeenCalledTimes(4);
     expect(
       await screen.findByText(
         /The repeated provider creation was refused, so the original outcome cannot be confirmed\. Review the current state below\./i
@@ -1836,6 +2026,8 @@ describe('Gateway deployment-admin workflow', () => {
     gatewayReadMode = 'absent';
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
     await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(6));
+    checkPair(4, 5);
+    expect(previews).toHaveBeenCalledTimes(5);
   });
 
   it('rejects provider ids that cannot form a writable redacted API-key profile', async () => {
@@ -2399,6 +2591,7 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(within(codex).getByRole('switch', { name: 'Use credits' }));
     await waitFor(() =>
       expect(updateCodexSettings).toHaveBeenCalledExactlyOnceWith({
+        expectedReadSet: baseSet(REV_1),
         subscriptionProviderId: 'openai-codex',
         accountSlotId: 'primary',
         settings: { codexUseCredits: true },
@@ -2935,6 +3128,7 @@ describe('Unified Gateway acceptance', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     await user.click(within(card).getByRole('button', { name: 'Remove account' }));
     expect(client.operations['provider-subscription.account-delete']).toHaveBeenCalledWith({
+      expectedReadSet: baseSet(REV_1),
       subscriptionProviderId: 'openai-codex',
       accountSlotId: 'primary',
     });
@@ -3090,6 +3284,7 @@ describe('Unified Gateway acceptance', () => {
     expect(screen.getByText(`Profile saved revision: ${REV_2}`)).toBeInTheDocument();
     expect(screen.getByText('Device login: not started')).toBeInTheDocument();
     expect(screen.getByText(/account card.*sign in if needed/i)).toBeVisible();
+    expect(apply.mock.calls[1]?.[0]?.expectedReadSet).toEqual(baseSet(removedRev));
     expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
     expect(client.operations['provider-subscription.account-status']).not.toHaveBeenCalledWith(
       expect.objectContaining({ accountSlotId: 'secondary' })
@@ -3381,6 +3576,7 @@ describe('Unified Gateway acceptance', () => {
         expect(apply).toHaveBeenCalledWith(
           expect.objectContaining({
             key: providerKey,
+            expectedReadSet: baseSet(REV_PROVIDER),
             text: null,
             remove: true,
             expectedProviderKey: {
@@ -3450,6 +3646,7 @@ describe('Unified Gateway acceptance', () => {
     await waitFor(() => expect(apply).toHaveBeenCalled());
     const request = apply.mock.calls[0]![0];
     expect(request.key).toEqual(catalogKey);
+    expect(request.expectedReadSet).toEqual(baseSet(null));
     expect(request.text).toContain('"gpt-demo"');
     expect(request.text).toContain('"input": 0');
     expect(client.operations['config.validate']).toHaveBeenCalledBefore(apply);
@@ -3696,6 +3893,7 @@ describe('Gateway save feedback during verification', () => {
     expect(save).toBeEnabled();
     await user.click(save);
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+    expect(apply.mock.calls[1]?.[0].expectedReadSet).toEqual(baseSet(REV_2));
     expect(JSON.parse(apply.mock.calls[1]?.[0].text)).not.toHaveProperty('titleLogicalModelId');
   });
 
@@ -3821,6 +4019,7 @@ describe('Authored Gateway settings (A-STO-43, DESIGN §9.12)', () => {
       const request = apply.mock.calls[0]![0];
       expect(request).toMatchObject({
         key: gatewayKey,
+        expectedReadSet: baseSet(REV_1),
       });
       expect(JSON.parse(request.text)).toEqual(expected);
     }
@@ -3918,6 +4117,7 @@ describe('Authored Gateway settings (A-STO-43, DESIGN §9.12)', () => {
       await user.click(save);
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
       const request = apply.mock.calls[0]![0];
+      expect(request.expectedReadSet).toEqual(baseSet(REV_1));
       expect(JSON.parse(request.text)).toEqual(
         authored ? original : { ...original, titleLogicalModelId: 'off' }
       );
@@ -3996,6 +4196,7 @@ describe('Gateway dependency and routing completion', () => {
       const request = apply.mock.calls[0]![0];
       expect(request).toMatchObject({
         key: gatewayKey,
+        expectedReadSet: baseSet(REV_1),
       });
       expect(JSON.parse(request.text).logicalModels[0]).toMatchObject({
         routes: edited,
@@ -4142,6 +4343,7 @@ describe('Gateway dependency and routing completion', () => {
     await waitFor(() => expect(apply).toHaveBeenCalled());
     expect(apply.mock.calls[0]![0]).toMatchObject({
       key: presetKey,
+      expectedReadSet: baseSet(REV_1),
     });
     const savedPreset = JSON.parse(apply.mock.calls[0]![0].text);
     expect(savedPreset.tiers.core).toEqual([
@@ -4192,6 +4394,7 @@ describe('Gateway dependency and routing completion', () => {
             return {
               key: presetKey,
               targetGeneration: TARGET_GEN,
+              readSet: baseSet(headRevisionId),
               currentRevisionId: headRevisionId,
               selectedRevision: {
                 key: presetKey,
@@ -4222,6 +4425,7 @@ describe('Gateway dependency and routing completion', () => {
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
       expect(apply.mock.calls[0]![0]).toMatchObject({
         key: presetKey,
+        expectedReadSet: baseSet(headRevisionId),
         remove: false,
       });
       expect(JSON.parse(apply.mock.calls[0]![0].text).tiers.core).toEqual([
@@ -4415,9 +4619,11 @@ describe('Gateway dependency and routing completion', () => {
         expect(readPreset).toHaveBeenCalledTimes(observation === 'automatic read' ? 2 : 3)
       );
       expect(apply).toHaveBeenCalledTimes(1);
+      expect(apply.mock.calls[0]![0].expectedReadSet).toEqual(baseSet(revA));
       expect(JSON.parse(apply.mock.calls[0]![0].text).tiers.core).toEqual([backup, first]);
       await waitFor(() => expect(screen.getByRole('dialog')).toHaveTextContent(revC));
       await user.click(save());
+      expect(apply.mock.calls.map(([request]) => request.expectedReadSet)).toEqual([baseSet(revA)]);
       expect(save()).toBeDisabled();
       expect(screen.getByLabelText('Provider, Primary')).toHaveValue(backup.provider);
       expect(screen.getByLabelText('Model, Primary')).toHaveValue(backup.model);
@@ -4436,6 +4642,7 @@ describe('Gateway dependency and routing completion', () => {
       await user.click(save());
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
       const saved = apply.mock.calls[1]![0];
+      expect(saved.expectedReadSet).toEqual(baseSet(revC));
       expect(JSON.parse(saved.text).tiers).toEqual({
         core: [{ ...other, model: 'gemini-4-neon' }],
         pro: [backup],
@@ -4487,6 +4694,7 @@ describe('Gateway dependency and routing completion', () => {
     readCatalog.mockResolvedValue(source(readRev2, 350000));
     await user.click(save());
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+    expect(apply.mock.calls[0]![0].expectedReadSet).toEqual(baseSet(readRev1));
     expect(JSON.parse(apply.mock.calls[0]![0].text).providers).toEqual({
       openai: { models: { 'gpt-demo': JSON.parse(draft) } },
       other: { models: { 'other-model': { limit: { context: 150000 } } } },
@@ -4509,6 +4717,7 @@ describe('Gateway dependency and routing completion', () => {
     await user.paste('{"reasoning":false}');
     await user.click(save());
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+    expect(apply.mock.calls[1]![0].expectedReadSet).toEqual(baseSet(readRev2));
     expect(JSON.parse(apply.mock.calls[1]![0].text).providers).toEqual({
       openai: { models: { 'gpt-demo': { reasoning: false } } },
       other: { models: { 'other-model': { limit: { context: 350000 } } } },
@@ -4577,6 +4786,7 @@ describe('Gateway dependency and routing completion', () => {
     await user.click(save);
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
     const submitted = apply.mock.calls[0]![0];
+    expect(submitted.expectedReadSet).toEqual(baseSet(REV_1));
     expect(JSON.parse(submitted.text)).toEqual({
       schemaVersion: 1,
       requiredFeatures: ['openkit.gateway-routing.v1'],
@@ -4662,6 +4872,7 @@ describe('Gateway dependency and routing completion', () => {
       await user.click(save());
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
       const saved = apply.mock.calls[0]![0];
+      expect(saved.expectedReadSet).toEqual(baseSet(REV_2));
       const expected = structuredClone(source(REV_2, 'replacement').document!);
       (routing
         ? (expected.logicalModels as Array<{ routes: unknown }>)[0]!
@@ -4980,6 +5191,7 @@ describe('Round 2 Gateway dependency recovery', () => {
     expect(within(absentCard).getByRole('button', { name: 'Remove Provider' })).toBeEnabled();
     expect(within(absentCard).getByRole('button', { name: 'Retry account slots' })).toBeEnabled();
     expect(deleteAccount).toHaveBeenCalledExactlyOnceWith({
+      expectedReadSet: baseSet(REV_1),
       subscriptionProviderId: 'openai-codex',
       accountSlotId: 'primary',
     });

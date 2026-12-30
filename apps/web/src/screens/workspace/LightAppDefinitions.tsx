@@ -1,3 +1,4 @@
+import type { ConfigReadSet } from '@openkit/app-api-schemas';
 import { LightAppDefinitionExportSchema, type OperationOutput } from '@openkit/app-api-schemas';
 import { createRequestId } from '@openkit/core-client';
 import { LightAppSchemaInputSchema } from '@openkit/protocol/retained';
@@ -97,7 +98,7 @@ export function LightAppDefinitions({
         {list.isSuccess && !list.data.entries.length ? <p>No Light App definitions.</p> : null}
         <DefinitionImport
           workspaceId={workspaceId}
-          revision={list.data?.revision}
+          readSet={list.data?.readSet}
           parent={parent}
           blocked={writeBlocked}
         />
@@ -118,12 +119,12 @@ export function LightAppDefinitions({
 /** Retains the selected file and authored names until an explicit successful import. */
 function DefinitionImport({
   workspaceId,
-  revision,
+  readSet,
   parent,
   blocked,
 }: {
   workspaceId: string;
-  revision: number | undefined;
+  readSet: ConfigReadSet | undefined;
   parent: DefinitionParent | null;
   blocked: boolean;
 }) {
@@ -139,7 +140,7 @@ function DefinitionImport({
   const readingFile = useRef(false);
   const latest = useRef({
     blocked,
-    revision,
+    readSet,
     file,
     historyFile,
     entryId,
@@ -149,7 +150,7 @@ function DefinitionImport({
   });
   latest.current = {
     blocked,
-    revision,
+    readSet,
     file,
     historyFile,
     entryId,
@@ -170,7 +171,7 @@ function DefinitionImport({
   /** Reads only the selected declarative JSON, with a byte bound before parsing. */
   async function importFile(history: boolean) {
     const selected = history ? historyFile : file;
-    if (!selected || disabled || readingFile.current || revision === undefined) return;
+    if (!selected || disabled || readingFile.current || readSet === undefined) return;
     setInputError(null);
     if (!history && selected.size > 256 * 1024) {
       setInputError('Choose a JSON file no larger than 256 KiB.');
@@ -180,12 +181,12 @@ function DefinitionImport({
     setReading(true);
     try {
       const value: unknown = JSON.parse(await selected.text());
-      // File reads can finish after navigation, disconnection, or a refreshed revision. Such reads never submit.
+      // File reads can finish after navigation, disconnection, or a refreshed review. Such reads never submit.
       const now = latest.current;
       if (
         !active.current ||
         now.blocked ||
-        now.revision !== revision ||
+        now.readSet !== readSet ||
         now.entryId !== entryId ||
         now.historyEntryId !== historyEntryId ||
         now.displayName !== displayName ||
@@ -203,7 +204,7 @@ function DefinitionImport({
           run: () =>
             client.operations['catalog.light-app-history-import']({
               workspaceId,
-              expectedRevision: revision,
+              expectedReadSet: readSet,
               requestId: createRequestId(),
               export: parsed.data,
               ...(historyEntryId ? { entryId: historyEntryId } : {}),
@@ -224,7 +225,7 @@ function DefinitionImport({
           run: () =>
             client.operations['catalog.light-app-import']({
               workspaceId,
-              expectedRevision: revision,
+              expectedReadSet: readSet,
               requestId: createRequestId(),
               entryId,
               displayName,
@@ -357,7 +358,7 @@ function DefinitionDetails({
   const version = read.data?.versions.find((item) => item.digest === digest);
   const disabled = blocked || read.isFetching || !read.isSuccess || change.isPending;
   const unavailable = read.data?.entry.availability !== 'available';
-  const revision = read.data?.revision;
+  const readSet = read.data?.readSet;
   const [exportError, setExportError] = useState(false);
   const exportRead = useMutation({
     mutationFn: () => client.operations['catalog.light-app-export']({ workspaceId, entryId }),
@@ -444,13 +445,13 @@ function DefinitionDetails({
                 disabled || unavailable || version.digest === read.data?.entry.currentDigest
               }
               onPress={() => {
-                if (revision === undefined) return;
+                if (readSet === undefined) return;
                 change.mutate({
                   run: () =>
                     client.operations['catalog.light-app-select']({
                       workspaceId,
                       entryId,
-                      expectedRevision: revision,
+                      expectedReadSet: readSet,
                       requestId: createRequestId(),
                       digest: version.digest,
                       expectedCurrentDigest: read.data?.entry.currentDigest ?? null,
@@ -464,13 +465,13 @@ function DefinitionDetails({
               size="sm"
               isDisabled={disabled || unavailable || version.digest === read.data?.pin?.digest}
               onPress={() => {
-                if (revision === undefined) return;
+                if (readSet === undefined) return;
                 change.mutate({
                   run: () =>
                     client.operations['catalog.light-app-pin']({
                       workspaceId,
                       entryId,
-                      expectedRevision: revision,
+                      expectedReadSet: readSet,
                       requestId: createRequestId(),
                       digest: version.digest,
                       expectedPinDigest: read.data?.pin?.digest ?? null,
@@ -484,13 +485,13 @@ function DefinitionDetails({
               size="sm"
               isDisabled={disabled || !read.data?.pin}
               onPress={() => {
-                if (revision === undefined) return;
+                if (readSet === undefined) return;
                 change.mutate({
                   run: () =>
                     client.operations['catalog.light-app-pin']({
                       workspaceId,
                       entryId,
-                      expectedRevision: revision,
+                      expectedReadSet: readSet,
                       requestId: createRequestId(),
                       digest: null,
                       expectedPinDigest: read.data?.pin?.digest ?? null,
