@@ -1396,7 +1396,7 @@
     "thread.dashboard": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:5f04208bb361c72a8e11db5e4bd51185b58961391497a2feb2a082bfdad58765"
+      "digest": "sha256:31615aed3d5094e9b5a4fd3d2b630c8b1b9601059dded3782ed7dba562c212a2"
     },
     "thread.item-body": {
       "stability": "release-coupled",
@@ -1537,7 +1537,7 @@
     "vault.grant-issue": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:87985a8e1e3d2719b4606a9ae94e57cd7d5a6384ef241ea91015b52f64130424"
+      "digest": "sha256:5dcf0b7a5dab30b7d5c44a70e1a5af6a6c853d038387167ee2ca019832372434"
     },
     "vault.grant-list": {
       "stability": "settled",
@@ -1552,12 +1552,12 @@
     "vault.grant-request": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:8724585255526ce8c2339ed7aaa85c3d72d5230e72c45f949824b586c8c95dc8"
+      "digest": "sha256:0ed1214f9df0beb0d05bd829d1eb12940d25b162eeeb3bc2a8c2f7d198411da6"
     },
     "vault.grant-request-list": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:61bf5d5d69dda5972c6c62b5f713674a73b6b79538f204863782a8c3ecd50ef7"
+      "digest": "sha256:ecf310a8f946fc96b0cf170c524dbbed7f27ab3e008e833d94352a553a83f4cf"
     },
     "vault.grant-revoke": {
       "stability": "settled",
