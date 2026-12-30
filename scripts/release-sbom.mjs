@@ -43,7 +43,8 @@ export function bomFromOsv(report, { stripPrefix = '' } = {}) {
         !/^pkg:[a-z][a-z0-9.+-]*\//u.test(value.purl)
       )
         throw new SbomRefusal('Incomplete native package identity');
-      if (purlVersion(value.purl) !== value.version)
+      const version = purlVersion(value.purl);
+      if (!matchesNativeVersion(value, version))
         throw new SbomRefusal('Native purl version mismatch');
       let component = components.get(value.purl);
       if (!component) {
@@ -51,7 +52,7 @@ export function bomFromOsv(report, { stripPrefix = '' } = {}) {
           type: 'library',
           'bom-ref': value.purl,
           name: value.os_package_name ?? value.name,
-          version: value.version,
+          version,
           purl: value.purl,
           evidence: { occurrences: [] },
         };
@@ -66,6 +67,27 @@ export function bomFromOsv(report, { stripPrefix = '' } = {}) {
   for (const component of ordered)
     component.evidence.occurrences.sort((a, b) => a.location.localeCompare(b.location));
   return { bomFormat: 'CycloneDX', specVersion: '1.6', version: 1, components: ordered };
+}
+
+/** OSV's Debian purl names the installed binary. Its source qualifiers describe the lookup pair. */
+function matchesNativeVersion(value, version) {
+  if (!value.purl.startsWith('pkg:deb/debian/')) return value.version === version;
+  const url = new URL(value.purl);
+  const binary = /^deb\/debian\/([^/@]+)@[^/@]+$/u.exec(url.pathname);
+  if (
+    !value.ecosystem?.startsWith('Debian:') ||
+    !binary ||
+    decodeURIComponent(binary[1]) !== value.os_package_name
+  )
+    return false;
+  const names = url.searchParams.getAll('source');
+  const versions = url.searchParams.getAll('sourceversion');
+  return (
+    names.length <= 1 &&
+    versions.length <= 1 &&
+    (names[0] ?? value.os_package_name) === value.name &&
+    (versions[0] ?? version) === value.version
+  );
 }
 
 const sha256 = /^sha256:[a-f0-9]{64}$/u;
