@@ -114,15 +114,20 @@ const POST_LOGOUT_BODY = {
  */
 function scriptedFetcher(script) {
   let index = 0;
+  let readKey;
   let validated;
   const fetcher = async (url, init) => {
     assert.ok(index < script.length, `unexpected extra request: ${url}`);
     const [suffix, status, body] = script[index];
     index += 1;
     assert.ok(String(url).endsWith(suffix), `expected ${suffix}, received ${url}`);
-    if (suffix.endsWith('config.read')) assert.deepEqual(JSON.parse(init.body), { key: body.key });
+    if (suffix.endsWith('config.read')) {
+      readKey = body.key;
+      assert.deepEqual(JSON.parse(init.body), { key: readKey });
+    }
     if (suffix.endsWith('config.validate')) {
       validated = JSON.parse(init.body);
+      assert.deepEqual(validated.key, readKey);
       assert.equal(validated.expectedRevisionId, body.currentReadSet.expectedRevision);
       assert.equal(validated.remove, false);
     }
@@ -131,7 +136,16 @@ function scriptedFetcher(script) {
       assert.equal(init.headers['content-type'], 'application/json');
       assert.ok(typeof init.headers['x-openkit-request-id'] === 'string');
       const input = JSON.parse(init.body);
+      assert.deepEqual(Object.keys(input).sort(), [
+        'expectedReadSet',
+        'key',
+        'reason',
+        'remove',
+        'requestId',
+        'text',
+      ]);
       assert.equal(input.requestId, init.headers['x-openkit-request-id']);
+      assert.deepEqual(input.key, readKey);
       assert.deepEqual(input.key, validated.key);
       assert.equal(input.text, validated.text);
       assert.equal(input.remove, false);

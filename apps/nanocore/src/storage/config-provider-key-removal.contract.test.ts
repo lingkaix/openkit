@@ -1831,21 +1831,27 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     });
     const before = await ops['config.read']({ key });
     expect(await canOpenServerKey(boot.vault, referenceId)).toBe(true);
+    const removal = await ops['config.validate']({
+      key,
+      expectedRevisionId: before.currentRevisionId,
+      text: null,
+      remove: true,
+    });
+    expect(removal.valid).toBe(true);
+    expect(removal.unavailableDependents).toEqual(['gateway.logicalModels.core.routes.r1']);
     const erase = vi
       .spyOn(boot.vault.backend(), 'erase')
       .mockRejectedValueOnce(new Error('timeout'));
     try {
-      const removed = await ops['config.apply'](
-        await reviewConfigWrite(ops, {
-          key,
-          expectedReadSet: before.readSet,
-          expectedProviderKey: before.providerKeyBinding,
-          text: null,
-          remove: true,
-          reason: 'Retire the bound Provider.',
-          requestId: randomUUID(),
-        })
-      );
+      const removed = await ops['config.apply']({
+        key,
+        expectedReadSet: selectReviewedWriteReadSet(before.readSet, removal),
+        expectedProviderKey: before.providerKeyBinding,
+        text: null,
+        remove: true,
+        reason: 'Retire the bound Provider.',
+        requestId: randomUUID(),
+      });
       expect(removed.externalErasure).toEqual({ status: 'unknown', referenceId });
       expect(await ops['config.read']({ key })).toMatchObject({
         currentRevisionId: removed.revisionId,

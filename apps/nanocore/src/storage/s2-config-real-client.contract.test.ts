@@ -2202,16 +2202,26 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         requiredFeatures: [marker],
         connectors: ['issues', 'orders'],
       });
-      const rev3 = await inst1.client.operations['config.apply'](
-        await reviewConfigWrite(inst1.client.operations, {
-          requestId: randomUUID(),
-          key: agentKey,
-          expectedReadSet: rev2.readSet!,
-          text: orderedText,
-          remove: false,
-          reason: 'Select ordered Server connectors',
-        })
-      );
+      const validateOrdered = await inst1.client.operations['config.validate']({
+        key: agentKey,
+        expectedRevisionId: rev2.revisionId,
+        text: orderedText,
+        remove: false,
+      });
+      expect(validateOrdered.valid).toBe(true);
+      expect(validateOrdered.widening).toBe(true);
+      expect(validateOrdered.horizons).toContainEqual({
+        fieldPath: 'connectors',
+        horizon: 'turn-admission',
+      });
+      const rev3 = await inst1.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: agentKey,
+        expectedReadSet: selectReviewedWriteReadSet(rev2.readSet!, validateOrdered),
+        text: orderedText,
+        remove: false,
+        reason: 'Select ordered Server connectors',
+      });
       finalRevisionId = rev3.revisionId;
 
       const readAfter = await inst1.client.operations['config.read']({ key: agentKey });

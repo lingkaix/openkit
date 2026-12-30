@@ -2,7 +2,7 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import type { ConfigReadSet } from '@openkit/app-api-schemas';
+import { type ConfigReadSet, selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 import { formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangePolicy, restrictionOf } from '../test-support/conversation-policy.js';
@@ -2193,14 +2193,32 @@ it('round-trips preset extensions, empty requiredFeatures, and empty gateway cha
       ),
       extensions: { schemaVersion: 1, teamTag: 'fixture' },
     };
-    const readExt = await applyStandingConfig(
-      core,
-      administrator.session,
-      presetsKey,
-      presetWithExtDoc,
-      presetPrior,
-      'Round-trip preset extensions.'
+    const edit = { key: presetsKey, text: JSON.stringify(presetWithExtDoc), remove: false };
+    const checked = ok(
+      await core.call(
+        'config.validate',
+        { ...edit, expectedRevisionId: presetPrior.currentRevisionId },
+        administrator.session
+      )
     );
+    expect(checked.valid).toBe(true);
+    const published = ok(
+      await callBound(
+        core,
+        'config.apply',
+        {
+          ...edit,
+          expectedReadSet: selectReviewedWriteReadSet(presetPrior.readSet, checked),
+          requestId: randomUUID(),
+          reason: 'Round-trip preset extensions.',
+        },
+        administrator.session
+      )
+    );
+    expect(published.outcome).toBe('active');
+    expect(published.warnings).toMatchObject([{ key: 'teamTag', path: 'extensions.teamTag' }]);
+    const readExt = await readStandingConfig(core, administrator.session, presetsKey);
+    expect(readExt.currentRevisionId).toBe(published.revisionId);
     presetExtRevision = assertOnlyHeadChanged(
       headsBeforeExt,
       await snapshotScopeHeads(core, administrator.session, 'server', 'server'),

@@ -6,6 +6,7 @@ import { selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, expect, it } from 'vitest';
 import {
+  applyStandingConfig,
   type Core,
   disposeCores,
   fixtureRoot,
@@ -80,33 +81,55 @@ it('exports only a credential placeholder and imports both members only with an 
       requestId
     )
   );
-  const exported = ok(
-    await source.call('config.bundle-export', {
-      ...server,
-      keys: [gateway, provider].map(({ kind, instanceId }) => ({ kind, instanceId })),
-    })
-  );
+  const exportPair = async () =>
+    ok(
+      await source.call('config.bundle-export', {
+        ...server,
+        keys: [gateway, provider].map(({ kind, instanceId }) => ({ kind, instanceId })),
+      })
+    );
+  const exported = await exportPair();
   const slot = 'provider:portable.credentialSource:secretRef';
   expect(exported.unboundCredentials).toEqual([slot]);
   expect(JSON.stringify(exported)).not.toContain(sourceRef);
   expect(
     JSON.parse(exported.files['documents/provider/portable.json']).credentialSource.secretRef
   ).toEqual({ unboundCredential: slot });
+  const original = await readStandingConfig(source, {}, provider);
+  await applyStandingConfig(
+    source,
+    {},
+    provider,
+    { ...original.document, displayName: 'Renamed Provider' },
+    original,
+    'Rename the independent member before exporting again.'
+  );
+  const renamed = await exportPair();
   await source.stop();
 
   const targetRoot = join(await fixtureRoot(), 'data');
   await placeVaultKey(targetRoot);
   const target = await startCore({ dataRoot: targetRoot, mode: 'local' });
-  const destination = await readStandingConfig(target, {}, { ...provider, instanceId: 'openai' });
-  const targetRef = destination.document.credentialSource.secretRef;
+  const activateKey = async (providerId: string) => {
+    const destination = await readStandingConfig(
+      target,
+      {},
+      { ...provider, instanceId: providerId }
+    );
+    const expectedSecretRef = destination.document.credentialSource.secretRef;
+    ok(
+      await target.call('vault.provider-api-key-set', {
+        providerId,
+        expectedSecretRef,
+        apiKey: randomUUID(),
+      })
+    );
+    return expectedSecretRef;
+  };
+  const targetRef = await activateKey('openai');
   expect(targetRef).not.toBe(sourceRef);
-  ok(
-    await target.call('vault.provider-api-key-set', {
-      providerId: 'openai',
-      expectedSecretRef: targetRef,
-      apiKey: randomUUID(),
-    })
-  );
+  const otherRef = await activateKey('openrouter');
+  expect(otherRef).not.toBe(targetRef);
   const prior = await readStandingConfig(target, {}, gateway);
   const absent = await readStandingConfig(target, {}, provider);
   expect(absent.currentRevisionId).toBeNull();
@@ -124,6 +147,34 @@ it('exports only a credential placeholder and imports both members only with an 
   const { preview, command } = await reviewBundle(target, {}, bound);
   expect(preview.missingBindings).toEqual([]);
   expect((await submitBundle(target, { ...command, bindings: {} })).status).toBe(400);
+  const changedMember = await reviewBundle(
+    target,
+    {},
+    {
+      ...bound,
+      manifest: renamed.manifest,
+      files: renamed.files,
+    }
+  );
+  expect(changedMember.command.expectedReadSets).toEqual(command.expectedReadSets);
+  const changedBinding = await reviewBundle(
+    target,
+    {},
+    {
+      ...bound,
+      bindings: { credentials: { [slot]: otherRef } },
+    }
+  );
+  for (const alternative of [changedMember, changedBinding]) {
+    expect(alternative.preview.missingBindings).toEqual([]);
+    expect(alternative.preview.results).toHaveLength(2);
+    expect(alternative.preview.reviewDigest).not.toBe(preview.reviewDigest);
+    const refused = await submitBundle(target, {
+      ...alternative.command,
+      reviewDigest: preview.reviewDigest,
+    });
+    expect(refused.status, refused.raw).toBe(409);
+  }
   expect((await readStandingConfig(target, {}, gateway)).currentRevisionId).toBe(
     prior.currentRevisionId
   );
