@@ -458,7 +458,8 @@ function inspectPolicyRevisionForRestoreInTx(tx: StorageReadTx, scope: RevisionS
     }
     if (check === 'policy-revision-document-validation') {
       const cause = error.cause;
-      if (cause instanceof UnavailablePolicyFeature) throw cause;
+      if (cause instanceof UnavailablePolicyFeature)
+        throw new UnavailablePolicyFeature(cause.message, { cause: error });
       if (cause instanceof z.ZodError) {
         if (cause.issues.every(isUnavailableWorkspaceOperation))
           throw new Error(`${label} operation is unavailable in this release.`, { cause: error });
