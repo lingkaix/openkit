@@ -69,6 +69,7 @@ import {
   stillReadableWorkspaces,
 } from '../operation-contract.js';
 import {
+  IdempotencyKeyConflictError,
   OperationError,
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
@@ -80,7 +81,6 @@ import {
   isWorkspaceOperationAuthorized,
 } from '../policy/operation-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { fileWorkerListNotebookPageOrigins } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type UserStorageCaller } from '../storage/storage-caller.js';
@@ -311,6 +311,22 @@ function inviterCanManage(dataRoot: string, invitation: WorkspaceInvitation): bo
       undefined,
       { retainedPolicyAuthor: true, dependencyFailure: 'throw' }
     )
+  );
+}
+
+/** Only a rejected command can undo its provisional block. A failed write cannot. */
+function rejectedWorkspaceUpdate(error: unknown): boolean {
+  if (error instanceof IdempotencyKeyConflictError) return true;
+  if (!(error instanceof OperationError)) return false;
+  if (error.storageCheck === 'authority') {
+    return error.code === WORKSPACE_ACCESS_DENIED.code || error.code === 'forbidden';
+  }
+  return (
+    error.code === 'invalid_request' &&
+    (error.storageCheck === 'workspace-record-update' ||
+      error.storageCheck === 'workspace-name-empty' ||
+      error.storageCheck === 'workspace-kind-immutable' ||
+      error.storageCheck === 'text')
   );
 }
 
@@ -875,6 +891,7 @@ export function createWorkspaceOperations(
               signal: context.signal,
             });
             const priorHold = shutdownFence.hasLiveOnlyRefusal(workspaceId);
+            const priorBlock = runtimeConfig.isBlockingChannels(workspaceId);
             // Block pending releases before the write, even when this may be a repeat.
             if (channels === 'off') {
               runtimeConfig.blockChannels(workspaceId);
@@ -900,14 +917,16 @@ export function createWorkspaceOperations(
             );
             const committed = await write.catch((error: unknown) => {
               if (channels !== 'off') throw error;
-              if (error instanceof StorageOperationRefusalError) {
-                // A definitive pre-commit refusal cannot settle an earlier unknown write.
+              const failure = projectOperationError(error);
+              if (rejectedWorkspaceUpdate(error) || failure?.code === 'workspace_frozen') {
+                // Roll back only what this request added, not a startup or live-only refusal.
                 if (!priorHold) shutdownFence.markDurableRefusalRecorded(workspaceId);
+                if (!priorBlock && !priorHold) runtimeConfig.unblockChannels(workspaceId);
                 throw error;
               }
               // Without a durable record of the request, keep both the live block and the
               // live-only shutdown hold observable so cutover cannot drop this refusal.
-              const { code, status } = projectOperationError(error) ?? {
+              const { code, status } = failure ?? {
                 code: 'recovery_required',
                 status: 409,
               };
@@ -927,13 +946,6 @@ export function createWorkspaceOperations(
                   409
                 );
               }
-              // The current head can confirm a lost refusal. An old receipt alone cannot.
-              if (
-                channels === 'off' &&
-                (!priorHold || settingsRevision?.document.channels === 'off')
-              ) {
-                shutdownFence.markDurableRefusalRecorded(workspaceId);
-              }
               // recordUpdate projects the current settings head even for an older request.
               // Never patch it with that request's Channels choice or replay an old name.
               const rename = name !== undefined && !committed.replayed;
@@ -949,8 +961,33 @@ export function createWorkspaceOperations(
                   }
                 );
               }
-              if (channels !== undefined && !shutdownFence.hasLiveOnlyRefusal(workspaceId)) {
-                runtimeConfig.unblockChannels(workspaceId);
+              if (channels !== undefined && settingsRevision) {
+                // A new choice settles prior refusals only after installation. A repeat can
+                // confirm a saved refusal but cannot discharge an unrecorded one with an allow.
+                if (
+                  !committed.replayed ||
+                  (channels === 'off' &&
+                    (!priorHold || settingsRevision.document.channels === 'off'))
+                ) {
+                  shutdownFence.markDurableRefusalRecorded(workspaceId);
+                }
+                if (
+                  !shutdownFence.hasLiveOnlyRefusal(workspaceId) &&
+                  runtimeConfig.isBlockingChannels(workspaceId)
+                ) {
+                  // Startup also blocks on unresolved Audit evidence, independently of the head.
+                  if (
+                    !committed.replayed ||
+                    (await client.read(
+                      target,
+                      workspaceStorageOperations.ops.openChannelRefusal,
+                      { workspaceId },
+                      { signal: context.signal }
+                    )) === false
+                  ) {
+                    runtimeConfig.unblockChannels(workspaceId);
+                  }
+                }
               }
               if (rename) {
                 await publishActiveWorkspace(workspaceId, context.signal).catch(
