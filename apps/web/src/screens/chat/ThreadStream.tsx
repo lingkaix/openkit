@@ -2521,12 +2521,6 @@ export function ThreadStream({
                       {timelineCopy.stillNew}
                     </p>
                   ) : null}
-                  {placement?.turnId === group.turnId && placement.afterItemId === null ? (
-                    <CatchUpDivider
-                      digest={timelineWindow.data?.digest ?? null}
-                      onActivate={jumpToCatchUpDivider}
-                    />
-                  ) : null}
                   <RunEntry
                     entry={entry}
                     items={group.items}
@@ -2571,12 +2565,6 @@ export function ThreadStream({
                             </p>
                           ) : null}
                           {node}
-                          {placement?.afterItemId === item.id ? (
-                            <CatchUpDivider
-                              digest={timelineWindow.data?.digest ?? null}
-                              onActivate={jumpToCatchUpDivider}
-                            />
-                          ) : null}
                         </>
                       );
                     }}
