@@ -348,21 +348,6 @@ function resolveOwnedTargetPath(
   return { subjectId, expectedPath, normalizedGeneration };
 }
 
-/**
- * Closed internal `StorageErrorDiagnostic.check` tokens emitted ONLY when `storage-worker.ts`
- * proves a local database fault at a Workspace or User target file boundary (after shared Core
- * selection / registry admission has succeeded). Never stamped for Core reads/writes, shared
- * worker failures, cancellation, transient busy/no-space, or unknown/catch-all errors.
- */
-export const SCOPED_TARGET_DB_FAULT_CHECK = {
-  workspace: 'scoped-workspace-db-fault',
-  user: 'scoped-user-db-fault',
-} as const;
-
-export type ScopedTargetDbFaultScope = keyof typeof SCOPED_TARGET_DB_FAULT_CHECK;
-export type ScopedTargetDbFaultCheck =
-  (typeof SCOPED_TARGET_DB_FAULT_CHECK)[ScopedTargetDbFaultScope];
-
 const SCOPED_BOOT_CONFIG_WORKER_CODES = new Set<ControlWorkerFailureCode>([
   'migration_missing',
   'migration_failed',
@@ -372,25 +357,12 @@ const SCOPED_BOOT_CONFIG_WORKER_CODES = new Set<ControlWorkerFailureCode>([
   'migration_unsupported_app',
 ]);
 
-function scopedTargetDbFaultCheck(scope: StorageScope): ScopedTargetDbFaultCheck | undefined {
-  if (scope === 'workspace') return SCOPED_TARGET_DB_FAULT_CHECK.workspace;
-  if (scope === 'user') return SCOPED_TARGET_DB_FAULT_CHECK.user;
-  return undefined;
-}
-
-/**
- * Re-throws `error`, attaching a closed target-scope `diagnostic.check` ONLY for proved local
- * Workspace/User SQLite corruption (`SQLITE_CORRUPT`/`NOTADB`/`FORMAT`) or open-stage ledger
- * `BootConfigError`. Leaves all Core, transient, capacity, unknown driver, and unexpected errors
- * unattributed so callers fail closed on shared/unknown faults (A-FLT-64/65/66/68).
- */
 function rethrowWithLocalTargetDbAttribution(
   error: unknown,
   scope: StorageScope,
   stage: 'open' | 'execute'
 ): never {
-  const scopedCheck = scopedTargetDbFaultCheck(scope);
-  if (!scopedCheck || error instanceof ControlStoreWorkerError) {
+  if ((scope !== 'workspace' && scope !== 'user') || error instanceof ControlStoreWorkerError) {
     throw error;
   }
   if (stage === 'open' && error instanceof BootConfigError) {
@@ -401,14 +373,14 @@ function rethrowWithLocalTargetDbAttribution(
       : 'migration_failed';
     throw new ControlStoreWorkerError(code, 'not-committed', undefined, undefined, null, {
       cause: error,
-      diagnostic: { check: scopedCheck, stage: 'open' },
+      diagnostic: { stage: 'open' },
     });
   }
   const driverCode = controlStoreDriverFailure(error);
   if (typeof driverCode === 'string' && /^SQLITE_(CORRUPT|NOTADB|FORMAT)(_|$)/.test(driverCode)) {
     throw new ControlStoreWorkerError('integrity', 'not-committed', undefined, undefined, null, {
       cause: error,
-      diagnostic: { check: scopedCheck, stage },
+      diagnostic: { stage },
     });
   }
   throw error;
@@ -447,16 +419,10 @@ function admitExistingFileReadOnly(
   deadline?: AbsoluteMonotonicDeadline,
   dataRoot?: string | null
 ): void {
-  const scopedCheck = scopedTargetDbFaultCheck(scope);
   if (statSync(canonicalPath).size === 0) {
-    throw new ControlStoreWorkerError(
-      'not-open',
-      'not-committed',
-      undefined,
-      undefined,
-      null,
-      scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
-    );
+    throw new ControlStoreWorkerError('not-open', 'not-committed', undefined, undefined, null, {
+      diagnostic: { stage: 'open' },
+    });
   }
   const timeoutMs = remainingDeadlineTimeoutMs(deadline, 5);
   try {
@@ -1031,7 +997,6 @@ export function wireStorageWorker(
       }
       // An emptied file is a lost database. Its open connection would still accept writes, and
       // nothing could read them after it closes.
-      const scopedCheck = scopedTargetDbFaultCheck(scope);
       if (statSync(current.canonicalPath).size === 0) {
         throw new ControlStoreWorkerError(
           scope === 'server-knowledge' ? 'integrity' : 'not-open',
@@ -1039,7 +1004,7 @@ export function wireStorageWorker(
           undefined,
           undefined,
           null,
-          scopedCheck ? { diagnostic: { check: scopedCheck, stage: 'open' } } : undefined
+          { diagnostic: { stage: 'open' } }
         );
       }
       return existing;
@@ -1053,25 +1018,14 @@ export function wireStorageWorker(
     if (scope === 'nanohost') admitNanoHostDatabase(deadline);
     if (scope === 'server-knowledge') admitServerKnowledgeDatabase(access, deadline);
 
-    const scopedCheck = scopedTargetDbFaultCheck(scope);
     let existingPhysical: { readonly canonicalPath: string; readonly fileIdentity: string };
     try {
       existingPhysical = canonicalizeExistingPath(expectedPath, canonicalRoot, configuredRoot!);
     } catch (error) {
       if (error instanceof ControlStoreWorkerError) throw error;
-      const fsCode =
-        typeof error === 'object' && error !== null && 'code' in error
-          ? (error as { readonly code?: unknown }).code
-          : undefined;
-      const missingTarget = scopedCheck !== undefined && fsCode === 'ENOENT';
-      if (missingTarget) {
-        throw new ControlStoreWorkerError('not-open', 'not-committed', undefined, undefined, null, {
-          cause: error,
-          diagnostic: { check: scopedCheck, stage: 'open' },
-        });
-      }
       throw new ControlStoreWorkerError('not-open', 'not-committed', undefined, undefined, null, {
         cause: error,
+        diagnostic: { stage: 'open' },
       });
     }
     if (!isPathInsideRoot(canonicalRoot, existingPhysical.canonicalPath)) {

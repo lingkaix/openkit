@@ -866,14 +866,13 @@ export async function retireQuarantinedWorkspace(
   if (request.confirmation !== confirmation)
     throw new OperationError('invalid_request', `The confirmation must be ${confirmation}.`, 400);
   return withWorkspaceMembershipGate(dataRoot, workspaceId, async () => {
-    const check = scopeAuthorityFailure(dataRoot, 'workspace', workspaceId)?.check;
     const { value } = await getCoreStorageClient(dataRoot).write(
       coreTarget(dataRoot),
       workspaceStorageOperations.ops.retireQuarantined,
       {
         caller,
         request,
-        failedCheck: !check || check === 'retired' || check === 'index' ? null : check,
+        failedCheck: null,
       }
     );
     refuseScope(dataRoot, { scope: 'workspace', id: workspaceId, check: 'retired' });

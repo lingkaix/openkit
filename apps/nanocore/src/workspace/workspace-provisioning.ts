@@ -14,6 +14,7 @@ import {
   type WorkspaceMemberRowData,
 } from '../auth/identity.js';
 import {
+  assertScopeAdmitted,
   refuseScope,
   type ScopeAdmissionFailure,
   scopeAdmissionFailures,
@@ -242,19 +243,6 @@ async function abortRestoringBestEffort(
   }
 }
 
-function unpublishedWorkspaceHeldError(failure: ScopeAdmissionFailure): OperationError {
-  const detail =
-    failure.reasonCategory === 'unsupported'
-      ? 'This Workspace could not be checked because it uses a newer storage format, and its files are kept. Ask an administrator to check storage readiness; your other Workspaces remain available.'
-      : 'This Workspace could not be checked and its files are kept. Ask an administrator to check storage readiness; your other Workspaces remain available.';
-  return new OperationError(
-    'recovery_required',
-    detail,
-    409,
-    failure.cause !== undefined ? { cause: failure.cause } : undefined
-  );
-}
-
 async function finishRestoringProvision(input: {
   readonly dataRoot: string;
   readonly record: CoreWorkspaceRegistryRecord;
@@ -297,15 +285,7 @@ async function finishRestoringProvision(input: {
         reasonCategory,
         detail: 'unpublished-candidate-kept',
       });
-      throw unpublishedWorkspaceHeldError(
-        scopeAuthorityFailure(input.dataRoot, 'workspace', input.record.workspaceId) ?? {
-          scope: 'workspace',
-          id: input.record.workspaceId,
-          check: 'recovery',
-          reasonCategory,
-          detail: 'unpublished-candidate-kept',
-        }
-      );
+      assertScopeAdmitted(input.dataRoot, 'workspace', input.record.workspaceId);
     }
     if (staged.value.outcome === 'incomplete') {
       mayAbortOnFailure = true;
@@ -381,10 +361,7 @@ export async function ensurePersonalWorkspace(
     );
     let record = reserved.value;
     if (record.lifecycleState === 'restoring') {
-      const held = scopeAuthorityFailure(dataRoot, 'workspace', record.workspaceId);
-      if (held) {
-        throw unpublishedWorkspaceHeldError(held);
-      }
+      assertScopeAdmitted(dataRoot, 'workspace', record.workspaceId);
       record = await finishRestoringProvision({
         dataRoot,
         record,
@@ -394,10 +371,7 @@ export async function ensurePersonalWorkspace(
       });
       await options?.publishActiveWorkspace?.(record.workspaceId);
     } else if (record.lifecycleState === 'active') {
-      const held = scopeAuthorityFailure(dataRoot, 'workspace', record.workspaceId);
-      if (held) {
-        throw unpublishedWorkspaceHeldError(held);
-      }
+      assertScopeAdmitted(dataRoot, 'workspace', record.workspaceId);
       if (
         options?.publishActiveWorkspace &&
         !(options.isWorkspacePublished?.(record.workspaceId) ?? false)
@@ -477,10 +451,7 @@ export async function createWorkspaceOffMain(
         409
       );
     }
-    const held = scopeAuthorityFailure(dataRoot, 'workspace', record.workspaceId);
-    if (held) {
-      throw unpublishedWorkspaceHeldError(held);
-    }
+    assertScopeAdmitted(dataRoot, 'workspace', record.workspaceId);
     record = await finishRestoringProvision({
       dataRoot,
       record,

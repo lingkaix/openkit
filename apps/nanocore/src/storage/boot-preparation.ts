@@ -49,7 +49,6 @@ import {
   readServerOwnerJournal,
   readWorkspaceCopyDatabase,
   ServerOwnerAdmissionError,
-  StoppedSqliteInspectionUnavailableError,
   withStoppedSqliteInspection,
 } from './migrate.js';
 import { removeTree } from './stored-trees.js';
@@ -328,10 +327,7 @@ const BOOT_SCOPE_DEADLINE_MS = 250;
 function remainingBootTimeoutMs(deadlineAtMs: number): number {
   const remaining = Math.floor(deadlineAtMs - performance.now());
   if (remaining <= 0) {
-    throw new StoppedSqliteInspectionUnavailableError(
-      'busy',
-      'Boot scope inspection deadline expired.'
-    );
+    throw new Error('Boot scope inspection deadline expired.');
   }
   return Math.max(1, remaining);
 }

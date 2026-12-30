@@ -1,5 +1,4 @@
 import { isSealedTurnTerminal, RequestIdSchema } from '@openkit/protocol';
-import { scopeAdmissionFailures } from '../bootstrap/readiness.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import type { AdmissionReaders } from '../operation-admission.js';
 import { type OperationImplementations, publicOperationActor } from '../operation-contract.js';
@@ -12,9 +11,6 @@ import { type AbandonAttemptInput, stoppedWorkStorageOperations } from './stoppe
 import { withNanoHostStore } from './worker-backend-session-storage-ops.js';
 
 const { abandon, attemptWorkspace, cleanupView } = stoppedWorkStorageOperations.ops;
-
-/** The checks whose failure an administrator can see on a quarantined Workspace. */
-const QUARANTINE_CHECKS = ['layout', 'database', 'records', 'recovery'] as const;
 
 /**
  * Lets an administrator see what a stopped Worker left behind, and end it (A-FLT-30, A-FLT-54,
@@ -61,10 +57,10 @@ export function createStoppedWorkOperations(
   return {
     operations: {
       'administration.cleanup-read': async (_input, { caller }) => {
-        const quarantined = scopeAdmissionFailures(dataRoot).flatMap(({ scope, id, check }) => {
-          const failed = QUARANTINE_CHECKS.find((name) => name === check);
-          return scope === 'workspace' && failed ? [{ workspaceId: id, check: failed }] : [];
-        });
+        const quarantined: {
+          readonly workspaceId: string;
+          readonly check: 'layout' | 'database' | 'records' | 'recovery';
+        }[] = [];
         const connectedHosts = (readConnectedHosts() ?? []).map(({ targetId, physicalEpoch }) => ({
           targetId,
           physicalEpoch,

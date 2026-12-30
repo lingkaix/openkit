@@ -13,7 +13,7 @@ import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
-import { isScopeAdmitted, refuseScope, type ScopeFailureCategory } from '../bootstrap/readiness.js';
+import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import { projectCommittedSupplyMcpSnapshot } from '../catalog/supply-catalog-sql.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { evaluateConfigScopeAuthority } from '../operation-admission.js';
@@ -30,13 +30,8 @@ import {
   resolveConfigScopeAuthority,
 } from '../policy/config-scope-authority.js';
 import { toStoragePolicyActor } from '../policy/policy-storage.js';
-import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
 import { coreDbPath, userDbPath } from '../storage/fs-layout.js';
-import {
-  SCOPED_TARGET_DB_FAULT_CHECK,
-  type ScopedTargetDbFaultScope,
-} from '../storage/storage-worker.js';
 import {
   coreTarget,
   userTarget,
@@ -1083,51 +1078,6 @@ export function createConfigOperationImplementations(
 }
 
 /**
- * Classifies ONLY proved, worker-attributed local database failures encountered while opening or
- * reading a single Workspace or User SQLite database during startup hydration
- * (`A-FLT-64`, `A-FLT-65`, `A-FLT-68`).
- *
- * Requires positive `diagnostic.check === SCOPED_TARGET_DB_FAULT_CHECK[expectedScope]` stamped by
- * `storage-worker.ts` at the target database boundary after Core selection/admission succeeded.
- * Returns `null` for unattributed or mismatched-scope errors, catch-all `sql-failed`, cancelled
- * reads, shared/transient worker failures (`busy`, `no-space`, `unavailable`, `commit-unknown`),
- * non-inspection stages, Core/enumeration errors, or unknown errors so those always propagate and
- * stop startup fail-closed (`A-FLT-66`).
- */
-function classifyScopedInspectionDatabaseFailure(
-  error: unknown,
-  expectedScope: ScopedTargetDbFaultScope,
-  signal?: AbortSignal
-): ScopeFailureCategory | null {
-  if (signal?.aborted) return null;
-  if (!(error instanceof ControlStoreWorkerError)) return null;
-  if (error.commit !== 'not-committed') return null;
-  if (error.diagnostic?.check !== SCOPED_TARGET_DB_FAULT_CHECK[expectedScope]) {
-    return null;
-  }
-
-  const stage = error.diagnostic.stage;
-  if (error.code === 'integrity' && (stage === 'open' || stage === 'execute')) {
-    return 'corrupt';
-  }
-  if (stage !== 'open') return null;
-
-  switch (error.code) {
-    case 'not-open':
-      return 'corrupt';
-    case 'owner-unsupported':
-    case 'migration_unsupported_user':
-    case 'migration_unsupported_workspace':
-      return 'unsupported';
-    case 'migration_missing':
-    case 'migration_failed':
-      return 'migration-failed';
-    default:
-      return null;
-  }
-}
-
-/**
  * Single configuration-owner publication path whenever a Workspace becomes active (create,
  * unarchive, restore, recovery, and legitimate active replay).
  *
@@ -1355,39 +1305,27 @@ export async function hydrateRuntimeConfigFromS2Storage(
       });
       continue;
     }
-    try {
-      const identity = await client.read(
-        wsTarget,
-        configStorageOperations.ops.readWorkspaceIdentity,
-        { workspaceId: ws.workspaceId },
-        { signal }
-      );
-      if (!identity) {
-        refuseScope(dataRoot, {
-          scope: 'workspace',
-          id: ws.workspaceId,
-          check: 'database',
-          reasonCategory: 'missing',
-          cause: new OperationError(
-            'recovery_required',
-            `Workspace ${ws.workspaceId} is missing its authoritative control_workspaces record.`,
-            409
-          ),
-        });
-        continue;
-      }
-      await hydrateScope(wsTarget, 'workspace', ws.workspaceId, identity.name);
-    } catch (error) {
-      const reasonCategory = classifyScopedInspectionDatabaseFailure(error, 'workspace', signal);
-      if (!reasonCategory) throw error;
+    const identity = await client.read(
+      wsTarget,
+      configStorageOperations.ops.readWorkspaceIdentity,
+      { workspaceId: ws.workspaceId },
+      { signal }
+    );
+    if (!identity) {
       refuseScope(dataRoot, {
         scope: 'workspace',
         id: ws.workspaceId,
         check: 'database',
-        reasonCategory,
-        cause: error,
+        reasonCategory: 'missing',
+        cause: new OperationError(
+          'recovery_required',
+          `Workspace ${ws.workspaceId} is missing its authoritative control_workspaces record.`,
+          409
+        ),
       });
+      continue;
     }
+    await hydrateScope(wsTarget, 'workspace', ws.workspaceId, identity.name);
   }
 
   const usersDir = join(dataRoot, 'users');
@@ -1397,19 +1335,7 @@ export async function hydrateRuntimeConfigFromS2Storage(
       .sort()) {
       if (!isScopeAdmitted(dataRoot, 'user', userId)) continue;
       if (!existsSync(userDbPath(dataRoot, userId))) continue;
-      try {
-        await hydrateScope(userTarget(dataRoot, userId), 'user', userId);
-      } catch (error) {
-        const reasonCategory = classifyScopedInspectionDatabaseFailure(error, 'user', signal);
-        if (!reasonCategory) throw error;
-        refuseScope(dataRoot, {
-          scope: 'user',
-          id: userId,
-          check: 'database',
-          reasonCategory,
-          cause: error,
-        });
-      }
+      await hydrateScope(userTarget(dataRoot, userId), 'user', userId);
     }
   }
 
