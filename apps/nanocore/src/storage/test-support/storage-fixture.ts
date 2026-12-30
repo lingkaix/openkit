@@ -1,9 +1,15 @@
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
+import { auditAuthenticationFromActor } from '../../auth/audit-attribution.js';
 import { applyControlBetterAuthInTx } from '../../auth/better-auth-native.js';
+import {
+  insertOpenKitAccessTokenRecordInTx,
+  resolveSessionDeploymentAdminTokenIdInTx,
+} from '../../auth/identity-tx.js';
 import { readResourceCatalogOffMain } from '../../catalog/supply-storage.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
@@ -83,6 +89,63 @@ export function seedFixtureUsers(
   } finally {
     core.close();
   }
+}
+
+/** Create a real session and derive its administrator grant through the identity owner. */
+export function seedFixtureSession(
+  core: Database.Database,
+  userId: string,
+  role: 'administrator' | 'member'
+) {
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 3_600_000);
+  const sessionId = allocateEntityId('auth');
+  const adminTokenId = controlStoreFor(core).write((tx) => {
+    const created = applyControlBetterAuthInTx(
+      tx,
+      {
+        kind: 'session-create',
+        record: {
+          id: sessionId,
+          userId,
+          token: randomUUID(),
+          createdAt: now,
+          updatedAt: now,
+          expiresAt,
+        },
+      },
+      now
+    );
+    if (!created.ok) throw new Error('Fixture session refused.');
+    if (role === 'administrator') {
+      insertOpenKitAccessTokenRecordInTx(tx, {
+        tokenId: allocateEntityId('tok'),
+        ownerUserId: userId,
+        tokenHash: randomBytes(32).toString('hex'),
+        scope: 'server-admin',
+        workspaceIds: [],
+        issuerRef: null,
+        issuedAt: now.toISOString(),
+        expiresAt: expiresAt.toISOString(),
+      });
+    }
+    return resolveSessionDeploymentAdminTokenIdInTx(tx, userId, now);
+  });
+  const actor = {
+    kind: 'session',
+    userId,
+    sessionId,
+    ...(adminTokenId ? { adminTokenId } : {}),
+  } as const;
+  return {
+    kind: 'public',
+    modelRole: null,
+    actor,
+    actorRef: { kind: 'user', id: userId },
+    authentication: auditAuthenticationFromActor(actor),
+    caller: { kind: 'user', userId, isDeploymentAdministrator: adminTokenId !== null },
+    scope: { kind: 'server' },
+  } as const;
 }
 
 /** Initializes both scopes after the Users exist. Keep the fixture's arrangement handles separate. */

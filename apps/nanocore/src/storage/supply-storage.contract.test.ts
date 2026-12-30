@@ -4,10 +4,15 @@ import { dirname, join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
-import type { Actor } from '../auth/identity.js';
-import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import {
+  authorityActorFromActor,
+  withWorkerWorkspaceMembership,
+} from '../auth/workspace-membership-worker-read.js';
 import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
-import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
+import {
+  commandSender,
+  createCatalogOperationImplementations,
+} from '../catalog/catalog-operations.js';
 import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import * as resourceCatalog from '../catalog/resource-catalog.js';
@@ -40,6 +45,8 @@ import {
   initializeFixturePolicy,
   readFixtureSupplySet,
   type StorageFixture,
+  seedFixtureSession,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
@@ -81,36 +88,6 @@ function pluginTree(pluginName: string, skillBody: string) {
   ];
 }
 
-function seedCanonicalUsers(fixture: StorageFixture, userIds: readonly string[]) {
-  for (const userId of userIds) {
-    fixture.core
-      .prepare(
-        `INSERT OR IGNORE INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
-         VALUES (?, ?, ?, 1, 'human', 'active', ?, ?)`
-      )
-      .run(userId, userId, `${userId}@example.test`, 1_766_361_600_000, 1_766_361_600_000);
-  }
-}
-
-function makeContext(
-  workspaceId: string,
-  userId: string,
-  isDeploymentAdministrator = false
-): AdmittedOperationContext {
-  const actor: Actor = {
-    kind: 'local',
-    userId,
-  };
-  return {
-    kind: 'public',
-    modelRole: null,
-    actor,
-    actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator },
-    scope: { kind: 'workspace', workspaceId },
-  };
-}
-
 function makeRuntimeConfigStub(matches = true) {
   let reloads = 0;
   return {
@@ -127,18 +104,33 @@ function makeRuntimeConfigStub(matches = true) {
 
 describe('Supply storage and composition contract', () => {
   const fixtures: StorageFixture[] = [];
+  const sessions = new Map<string, ReturnType<typeof seedFixtureSession>>();
+  function makeContext(workspaceId: string, userId: string) {
+    return { ...sessions.get(userId)!, scope: { kind: 'workspace' as const, workspaceId } };
+  }
 
   afterEach(async () => {
+    sessions.clear();
     while (fixtures.length > 0) {
       await fixtures.pop()!.close();
     }
   });
 
-  function setup(memberCount = 2) {
+  function setup(memberCount = 2, administrators = 1) {
     const members = Array.from({ length: memberCount }, () => allocateEntityId('usr'));
     const fixture = createStorageFixture(members);
     fixtures.push(fixture);
-    seedCanonicalUsers(fixture, members);
+    seedFixtureUsers(fixture);
+    for (const [index, userId] of members.entries()) {
+      sessions.set(
+        userId,
+        seedFixtureSession(
+          fixture.core,
+          userId,
+          index < administrators ? 'administrator' : 'member'
+        )
+      );
+    }
     initializeFixturePolicy(fixture);
     const runtimeConfig = makeRuntimeConfigStub(true);
     const ops = createCatalogOperationImplementations({
@@ -159,7 +151,7 @@ describe('Supply storage and composition contract', () => {
       {
         mode: 'workspace',
         workspaceId: fixture.workspaceId,
-        actor: { kind: 'local', userId },
+        actor: authorityActorFromActor(context.actor),
         memberUserIds: [userId],
       },
       () => fn(context)
@@ -167,10 +159,11 @@ describe('Supply storage and composition contract', () => {
   }
 
   it('supports Skill import, replay, idempotency conflict, cross-user refusal, select, pin, remove, and purge with retention checks', async () => {
-    const { fixture, members, ops } = setup(2);
+    const { fixture, members, ops } = setup(2, 2);
     const [ownerId, memberId] = members as [string, string];
     const outsiderId = allocateEntityId('usr');
-    seedCanonicalUsers(fixture, [outsiderId]);
+    seedFixtureUsers(fixture, [outsiderId]);
+    sessions.set(outsiderId, seedFixtureSession(fixture.core, outsiderId, 'member'));
 
     const importReqId = randomUUID();
     const v1Tree = skillTree('lint-helper', 'Version one body.');
@@ -1743,9 +1736,7 @@ describe('Supply storage and composition contract', () => {
       userId: ownerId,
       isDeploymentAdministrator: true,
     };
-    const sender = {
-      actor: { kind: 'user' as const, id: ownerId },
-    };
+    const sender = commandSender(sessions.get(ownerId)!);
     const client = getCoreStorageClient(fixture.dataRoot);
 
     // 1. A2 interrupted Server MCP publication: Commit 1 admission without Commit 2 refuses recovery_required
@@ -1883,12 +1874,12 @@ describe('Supply storage and composition contract', () => {
   });
 
   it('scopes Server command request keys by initiating actor across live and expired receipts and replays Workspace revision-only commands', async () => {
-    const { fixture, members, ops } = setup(2);
+    const { fixture, members, ops } = setup(2, 2);
     const [adminA, adminB] = members as [string, string];
     const callerA = { kind: 'user' as const, userId: adminA, isDeploymentAdministrator: true };
     const callerB = { kind: 'user' as const, userId: adminB, isDeploymentAdministrator: true };
-    const senderA = { actor: { kind: 'user' as const, id: adminA } };
-    const senderB = { actor: { kind: 'user' as const, id: adminB } };
+    const senderA = commandSender(sessions.get(adminA)!);
+    const senderB = commandSender(sessions.get(adminB)!);
     const sharedReqId = randomUUID();
 
     // Two distinct administrators may use the same Server request UUID independently.
@@ -2012,7 +2003,7 @@ describe('Supply storage and composition contract', () => {
     const { fixture, members, ops } = setup(2);
     const [adminA] = members as [string, string];
     const callerA = { kind: 'user' as const, userId: adminA, isDeploymentAdministrator: true };
-    const senderA = { actor: { kind: 'user' as const, id: adminA } };
+    const senderA = commandSender(sessions.get(adminA)!);
 
     // 1. Server scope: create entry (rev 1), update binding (rev 2), replay, later update (rev 3), replay, remove (rev 4), replay.
     const createdServer = await createServerMcpOffMain(fixture.dataRoot, {
@@ -2188,7 +2179,7 @@ describe('Supply storage and composition contract', () => {
     const { fixture, members } = setup(2);
     const [adminA] = members as [string, string];
     const callerA = { kind: 'user' as const, userId: adminA, isDeploymentAdministrator: true };
-    const senderA = { actor: { kind: 'user' as const, id: adminA } };
+    const senderA = commandSender(sessions.get(adminA)!);
     const makeDeclaration = (purpose: string) => ({
       kind: 'http-openapi' as const,
       authentication: { kind: 'none' as const },
@@ -2513,7 +2504,7 @@ describe('Supply storage and composition contract', () => {
       closeServerMcpSessions: async () => {},
     });
     const serverAdminCtx: AdmittedOperationContext = {
-      ...makeContext(fixture.workspaceId, ownerId, true),
+      ...makeContext(fixture.workspaceId, ownerId),
       scope: { kind: 'server' },
     };
 
@@ -2682,7 +2673,7 @@ describe('Supply storage and composition contract', () => {
       closeServerMcpSessions: async () => {},
     });
     const damagedSrvCtx: AdmittedOperationContext = {
-      ...makeContext(damagedSrv.fixture.workspaceId, damagedSrvAdminId, true),
+      ...makeContext(damagedSrv.fixture.workspaceId, damagedSrvAdminId),
       scope: { kind: 'server' },
     };
 
@@ -2844,7 +2835,7 @@ describe('Supply storage and composition contract', () => {
       declaration,
     });
     const srvCtx: AdmittedOperationContext = {
-      ...makeContext(fixture.workspaceId, adminId, true),
+      ...makeContext(fixture.workspaceId, adminId),
       scope: { kind: 'server' },
     };
     const stagedServer = await serverOps['administration.connector-stage'](

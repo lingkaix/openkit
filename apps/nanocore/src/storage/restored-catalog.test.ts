@@ -6,11 +6,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, expect, it } from 'vitest';
+import { commandSender } from '../catalog/catalog-operations.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import { resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
 import {
   readWorkspaceCatalogOffMain,
-  type SupplyCommandSender,
   selectConnectorOffMain,
   stageConnectorOffMain,
 } from '../catalog/supply-storage.js';
@@ -32,6 +32,7 @@ import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
+import { seedFixtureSession } from './test-support/storage-fixture.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 
 const roots: string[] = [];
@@ -101,12 +102,10 @@ async function openWorkspace() {
   controlStoreFor(core.sqlite).write((tx) =>
     ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
   );
+  const session = seedFixtureSession(core.sqlite, userId, 'administrator');
   core.sqlite.close();
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: true };
-  const sender: SupplyCommandSender = {
-    actor: { kind: 'user', id: userId },
-    authentication: { credentialKind: 'session', credentialId: null },
-  };
+  const { caller } = session;
+  const sender = commandSender(session);
   const { id: workspaceId } = await createWorkspaceOffMain(dataRoot, {
     caller,
     requestId: randomUUID(),
