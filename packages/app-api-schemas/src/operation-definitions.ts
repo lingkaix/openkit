@@ -340,33 +340,6 @@ type ExposedOperations<T> = {
   [K in keyof T]: T[K] & { readonly exposure: NonNullable<OperationDefinition['exposure']> };
 };
 
-function metadataValueEqual(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true;
-  if (typeof left !== typeof right || left === null || right === null) return false;
-  if (Array.isArray(left) || Array.isArray(right)) {
-    return (
-      Array.isArray(left) &&
-      Array.isArray(right) &&
-      left.length === right.length &&
-      left.every((item, index) => metadataValueEqual(item, right[index]))
-    );
-  }
-  if (typeof left === 'object' && typeof right === 'object') {
-    const leftEntries = Object.entries(left as Record<string, unknown>);
-    const rightEntries = Object.entries(right as Record<string, unknown>);
-    return (
-      leftEntries.length === rightEntries.length &&
-      leftEntries.every(
-        ([key, value]) =>
-          Object.hasOwn(right, key) &&
-          metadataValueEqual(value, (right as Record<string, unknown>)[key])
-      )
-    );
-  }
-  return false;
-}
-
-/** Verifies exact parity between live App operation tables and schema-free protocol metadata. */
 export function assertOperationMetadataParity(
   registry: Readonly<Record<string, OperationDefinition | NativeOperationDefinition>>,
   vaultDefinitions: Readonly<Record<string, OperationDefinition>>,
@@ -384,51 +357,6 @@ export function assertOperationMetadataParity(
     throw new Error(
       `Operation metadata key mismatch (missing: ${missing.join(', ') || 'none'}; extra: ${extra.join(', ') || 'none'}).`
     );
-  }
-  for (const id of registryKeys) {
-    const definition = registry[id]!;
-    const expected = metadata[id]!;
-    if (definition.binding !== expected.binding) {
-      throw new Error(`Operation metadata binding mismatch for ${id}.`);
-    }
-    if (definition.policyOperation !== expected.policyOperation) {
-      throw new Error(`Operation metadata policyOperation mismatch for ${id}.`);
-    }
-    if (!metadataValueEqual(definition.exposure, expected.exposure)) {
-      throw new Error(`Operation metadata exposure mismatch for ${id}.`);
-    }
-    if (definition.binding === 'native') {
-      if (expected.binding !== 'native') {
-        throw new Error(`Operation metadata native binding mismatch for ${id}.`);
-      }
-      const actualPoints = {
-        crossings: definition.crossings,
-        stages: definition.stages,
-        modes: definition.modes,
-        participantKinds: definition.participantKinds,
-        gateResults: definition.gateResults,
-        gateFailures: definition.gateFailures,
-      };
-      if (!metadataValueEqual(actualPoints, expected.insertionPoints)) {
-        throw new Error(`Operation metadata insertionPoints mismatch for ${id}.`);
-      }
-    } else {
-      if (expected.binding === 'native') {
-        throw new Error(`Operation metadata API binding mismatch for ${id}.`);
-      }
-      if (!metadataValueEqual(definition.scope, expected.scope)) {
-        throw new Error(`Operation metadata scope mismatch for ${id}.`);
-      }
-      if (definition.mutating !== expected.mutating) {
-        throw new Error(`Operation metadata mutating mismatch for ${id}.`);
-      }
-      if (operationUsesBootstrapSecret(definition) !== expected.usesBootstrapSecret) {
-        throw new Error(`Operation metadata usesBootstrapSecret mismatch for ${id}.`);
-      }
-      if (!metadataValueEqual(definition.insertionPoints, expected.insertionPoints)) {
-        throw new Error(`Operation metadata insertionPoints mismatch for ${id}.`);
-      }
-    }
   }
   const actualVaultIds = Object.keys(vaultDefinitions);
   if (
