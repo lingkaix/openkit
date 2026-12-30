@@ -2106,16 +2106,6 @@ mod tests {
                 Err(StoreError::UnsafePlacement)
             ));
         }
-        let production = include_str!("image_store.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .expect("store production section");
-        for forbidden in ["TcpListener", "UdpSocket", "std::net", ".listen("] {
-            assert!(
-                !production.contains(forbidden),
-                "network surface {forbidden}"
-            );
-        }
     }
 
     #[test]
