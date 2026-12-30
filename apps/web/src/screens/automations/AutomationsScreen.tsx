@@ -19,7 +19,13 @@ import {
   TextAreaField,
   TextField,
 } from '../../primitives';
-import { threadPath, useCurrentWorkspaceId, useThreads, useWorkspaces } from '../chat/data';
+import {
+  threadPath,
+  useCurrentWorkspaceId,
+  useThreads,
+  useWorkspaceAcceptsChanges,
+  useWorkspaces,
+} from '../chat/data';
 import {
   type Automation,
   automationError,
@@ -80,6 +86,7 @@ export function AutomationsScreen() {
 
 /** A Workspace switch unmounts drafts, action outcomes, and history observers together. */
 function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
+  const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId);
   const listed = useAutomations(workspaceId);
   const threads = useThreads(workspaceId);
   const connection = useConnection();
@@ -96,7 +103,12 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
   }, [createdId]);
   const unknown = create.isError && automationOutcomeUnknown(create.error);
   const blocked =
-    create.isPending || unknown || connection.failed || listed.isError || !listed.isSuccess;
+    !acceptsChanges ||
+    create.isPending ||
+    unknown ||
+    connection.failed ||
+    listed.isError ||
+    !listed.isSuccess;
   const refresh = async () => {
     const result = await listed.refetch();
     await threads.refetch();
@@ -137,7 +149,11 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
           <EmptyState
             icon="automations"
             title="No automations"
-            hint="Create a paused schedule for an existing Thread."
+            hint={
+              acceptsChanges
+                ? 'Create a paused schedule for an existing Thread.'
+                : 'This Workspace is archived, read only.'
+            }
           />
         ) : (
           listed.data.map((record) => (
@@ -146,6 +162,7 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
               record={record}
               headingRef={record.id === createdId ? createdHeading : null}
               disconnected={connection.failed}
+              readOnly={!acceptsChanges}
               onRefresh={async () => !(await listed.refetch()).error}
               targets={targets.map((t) => ({ id: t.id, label: t.name || t.preview }))}
             />
@@ -158,7 +175,7 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
         ) : null}
         {create.isError ? <InlineAlert message={automationError(create.error, true)} /> : null}
       </div>
-      {listed.isSuccess && !listed.isError ? (
+      {acceptsChanges && listed.isSuccess && !listed.isError ? (
         <aside className="w-full shrink-0 lg:max-w-sm">
           <Card className="flex flex-col gap-3.5">
             <Eyebrow>New automation</Eyebrow>
@@ -220,12 +237,14 @@ function AutomationRow({
   record,
   headingRef,
   disconnected,
+  readOnly = false,
   targets,
   onRefresh,
 }: {
   record: Automation;
   headingRef: Ref<HTMLHeadingElement>;
   disconnected: boolean;
+  readOnly?: boolean;
   onRefresh: () => Promise<boolean>;
   targets: { id: string; label: string }[];
 }) {
@@ -240,7 +259,7 @@ function AutomationRow({
   const [showHistory, setShowHistory] = useState(false);
   const [result, setResult] = useState('');
   const blocked =
-    disconnected || command.isPending || command.isError || record.status === 'deleted';
+    readOnly || disconnected || command.isPending || command.isError || record.status === 'deleted';
   const submit = (input: Parameters<typeof command.submit>[0], outcome: string) => {
     if (blocked) return;
     setResult(outcome);
@@ -309,7 +328,7 @@ function AutomationRow({
         </p>
       ) : null}
       <div className="flex flex-wrap gap-2">
-        {record.status === 'active' ? (
+        {!readOnly && record.status === 'active' ? (
           <Button
             size="sm"
             variant="secondary"
@@ -331,7 +350,7 @@ function AutomationRow({
           >
             Pause
           </Button>
-        ) : record.status === 'paused' ? (
+        ) : !readOnly && record.status === 'paused' ? (
           <>
             {!isHidden ? (
               <Button
@@ -375,7 +394,7 @@ function AutomationRow({
             {showHistory ? 'Hide history' : 'History'}
           </ActionButton>
         ) : null}
-        {record.status !== 'deleted' ? (
+        {!readOnly && record.status !== 'deleted' ? (
           <Modal
             trigger={
               <Button
@@ -416,7 +435,7 @@ function AutomationRow({
           </Modal>
         ) : null}
       </div>
-      {mode === 'edit' && record.status === 'paused' ? (
+      {!readOnly && mode === 'edit' && record.status === 'paused' ? (
         <div className="flex flex-col gap-3">
           {isHidden ? (
             <CadenceFields fields={fields} setFields={setFields} disabled={blocked} editing />
@@ -469,7 +488,7 @@ function AutomationRow({
           </div>
         </div>
       ) : null}
-      {mode === 'resume' && record.status === 'paused' && !isHidden ? (
+      {!readOnly && mode === 'resume' && record.status === 'paused' && !isHidden ? (
         <div className="flex flex-col gap-3">
           <p className="text-xs text-fg-muted">
             Starting this schedule makes you the person it runs for. Its runs use your ordinary

@@ -4,22 +4,36 @@ import { useMutation } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { Button, Card, InlineAlert, TextField } from '../../primitives';
+import {
+  useWorkspaceAcceptsChanges,
+  type WorkspaceChangeStateProjection,
+  type WorkspaceKnownLifecycleCommandState,
+} from '../chat/data';
 
 type RepositorySupply = NonNullable<OperationOutput<'workspace.read'>['repositorySupply']>;
 
 /** Edits the one Workspace repository using the loaded catalog revision. */
 export function WorkspaceRepositoryCard({
   workspaceId,
+  directWorkspace,
+  knownCommandState,
   repository,
   disconnected,
   refresh,
 }: {
   workspaceId: string;
+  directWorkspace?: WorkspaceChangeStateProjection | null;
+  knownCommandState?: WorkspaceKnownLifecycleCommandState | null;
   repository: RepositorySupply;
   disconnected: boolean;
   refresh: () => Promise<unknown>;
 }) {
   const client = useCoreClient();
+  const acceptsChanges = useWorkspaceAcceptsChanges(
+    workspaceId,
+    directWorkspace,
+    knownCommandState
+  );
   const [urlDraft, setUrlDraft] = useState('');
   const [branch, setBranch] = useState('');
   const url = repository.state === 'configured' ? repository.url : urlDraft.trim();
@@ -30,7 +44,7 @@ export function WorkspaceRepositoryCard({
     onSettled: () => refresh(),
   });
 
-  const disabled = disconnected || mutation.isPending;
+  const disabled = disconnected || !acceptsChanges || mutation.isPending;
   return (
     <section className="flex flex-col gap-3" aria-labelledby="settings-repository">
       <h2
@@ -82,14 +96,15 @@ export function WorkspaceRepositoryCard({
               <Button
                 size="sm"
                 isDisabled={disabled || !url}
-                onPress={() =>
+                onPress={() => {
+                  if (disabled || !url) return;
                   mutation.mutate({
                     workspaceId,
                     expectedReadSet: repository.readSet,
                     url,
                     ...(branch.trim() ? { branch: branch.trim() } : {}),
-                  })
-                }
+                  });
+                }}
               >
                 {mutation.isPending
                   ? 'Saving repository…'

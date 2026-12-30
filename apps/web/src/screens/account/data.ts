@@ -190,6 +190,45 @@ function needsAccessCheck(error: WorkspaceSharingFailure) {
   );
 }
 
+/** Preserves projected labels across pending/accepted mutation replies while clearing terminal ones. */
+function mergeProjectedInvitation(
+  previous: AccountWorkspaceInvitation,
+  incoming: AccountWorkspaceInvitation
+): AccountWorkspaceInvitation {
+  if (incoming.effectiveStatus === 'pending' || incoming.effectiveStatus === 'accepted') {
+    return {
+      ...incoming,
+      workspaceName:
+        incoming.workspaceName !== undefined ? incoming.workspaceName : previous.workspaceName,
+      inviterName: incoming.inviterName !== undefined ? incoming.inviterName : previous.inviterName,
+      inviteeName: incoming.inviteeName !== undefined ? incoming.inviteeName : previous.inviteeName,
+    };
+  }
+  return {
+    ...incoming,
+    workspaceName: null,
+    inviterName: null,
+    inviteeName: null,
+  };
+}
+
+/** Preserves projected active member displayName across raw mutation replies while clearing removed ones. */
+function mergeProjectedMember(
+  previous: AccountWorkspaceMember,
+  incoming: AccountWorkspaceMember
+): AccountWorkspaceMember {
+  if (incoming.status === 'active') {
+    return {
+      ...incoming,
+      displayName: incoming.displayName !== undefined ? incoming.displayName : previous.displayName,
+    };
+  }
+  return {
+    ...incoming,
+    displayName: null,
+  };
+}
+
 /** Replaces one exact invitation row while preserving collection order and siblings. */
 function replaceInvitation(
   current: MyInvitationCollection | undefined,
@@ -198,7 +237,9 @@ function replaceInvitation(
   return current
     ? {
         items: current.items.map((item) =>
-          item.invitationId === invitation.invitationId ? invitation : item
+          item.invitationId === invitation.invitationId
+            ? mergeProjectedInvitation(item, invitation)
+            : item
         ),
       }
     : current;
@@ -321,7 +362,9 @@ export function useWorkspaceMemberManagement() {
         current
           ? {
               items: current.items.map((item) =>
-                item.invitationId === invitation.invitationId ? invitation : item
+                item.invitationId === invitation.invitationId
+                  ? mergeProjectedInvitation(item, invitation)
+                  : item
               ),
             }
           : current
@@ -343,7 +386,9 @@ export function useWorkspaceMemberManagement() {
         current
           ? {
               items: current.items.map((item) =>
-                item.invitationId === invitation.invitationId ? invitation : item
+                item.invitationId === invitation.invitationId
+                  ? mergeProjectedInvitation(item, invitation)
+                  : item
               ),
             }
           : current
@@ -377,7 +422,9 @@ export function useWorkspaceMemberManagement() {
       >(queryKey, (current) =>
         current
           ? {
-              items: current.items.map((item) => (item.userId === member.userId ? member : item)),
+              items: current.items.map((item) =>
+                item.userId === member.userId ? mergeProjectedMember(item, member) : item
+              ),
             }
           : current
       );
@@ -397,7 +444,9 @@ export function useWorkspaceMemberManagement() {
       >(memberManagementKeys.members(variables.workspaceId), (current) =>
         current
           ? {
-              items: current.items.map((item) => (item.userId === member.userId ? member : item)),
+              items: current.items.map((item) =>
+                item.userId === member.userId ? mergeProjectedMember(item, member) : item
+              ),
             }
           : current
       );

@@ -19,6 +19,7 @@ import {
   TextAreaField,
   TextField,
 } from '../../primitives';
+import { useWorkspaceAcceptsChanges } from '../chat/data';
 import { artifactInventoryPath } from '../operations/data';
 import { ArtifactCandidateSets } from './ArtifactCandidateSets';
 import { ArtifactVersionHistory } from './ArtifactVersionHistory';
@@ -132,6 +133,7 @@ export function ArtifactsScreen() {
     ? Number(requestedVersionRaw)
     : null;
   const workspaceId = useCurrentWorkspaceId(requestedWorkspaceId);
+  const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId);
   const workspaceIdRef = useRef(workspaceId);
   workspaceIdRef.current = workspaceId;
   const requestedWorkspaceUnknown = Boolean(
@@ -474,6 +476,7 @@ export function ArtifactsScreen() {
       null)
     : null;
   const writeBlocked =
+    !acceptsChanges ||
     disconnected ||
     artifacts.isError ||
     artifacts.isFetching ||
@@ -523,19 +526,23 @@ export function ArtifactsScreen() {
         actions={
           <>
             {disconnected ? <StatusLight tone="notice">Status may be stale</StatusLight> : null}
-            <Button size="sm" variant="secondary" onPress={() => setComparisonOpen(true)}>
-              Compare candidates
-            </Button>
-            {importing ? null : (
-              <Button
-                ref={importButtonRef}
-                size="sm"
-                isDisabled={importActionBlocked}
-                onPress={() => setImporting(true)}
-              >
-                Import
-              </Button>
-            )}
+            {acceptsChanges ? (
+              <>
+                <Button size="sm" variant="secondary" onPress={() => setComparisonOpen(true)}>
+                  Compare candidates
+                </Button>
+                {importing ? null : (
+                  <Button
+                    ref={importButtonRef}
+                    size="sm"
+                    isDisabled={importActionBlocked}
+                    onPress={() => setImporting(true)}
+                  >
+                    Import
+                  </Button>
+                )}
+              </>
+            ) : null}
           </>
         }
       />
@@ -555,7 +562,7 @@ export function ArtifactsScreen() {
         />
       ) : null}
 
-      {importing ? (
+      {acceptsChanges && importing ? (
         <Card className="flex flex-col gap-3">
           <FileTrigger
             onSelect={(files) => {
@@ -628,7 +635,7 @@ export function ArtifactsScreen() {
         </Card>
       ) : null}
 
-      {comparisonOpen ? (
+      {acceptsChanges && comparisonOpen ? (
         <Card>
           <ArtifactCandidateSets
             workspaceId={workspaceId}
@@ -655,11 +662,15 @@ export function ArtifactsScreen() {
         }
       >
         {showList ? (
-          items.length === 0 && !importing ? (
+          items.length === 0 && !(acceptsChanges && importing) ? (
             <EmptyState
               icon="file"
-              title="No artifacts yet"
-              hint="Import a file or ask an agent to submit a document or report as an artifact."
+              title={acceptsChanges ? 'No artifacts yet' : 'No artifacts'}
+              hint={
+                acceptsChanges
+                  ? 'Import a file or ask an agent to submit a document or report as an artifact.'
+                  : 'This Workspace is archived, read only.'
+              }
             />
           ) : (
             <div className="flex min-w-0 flex-col gap-3">
@@ -738,59 +749,63 @@ export function ArtifactsScreen() {
                   head to add it to a conversation.
                 </p>
               ) : null}
-              {detail ? (
-                <p className="text-sm text-fg-muted">
-                  {detail.origin.kind === 'turn-output'
-                    ? 'This output is already linked to its producing conversation. To ask an agent to use it, attach it in the conversation composer.'
-                    : 'Add a reference to this imported file in the selected conversation. This does not send a message to an agent or start work.'}
-                </p>
+              {acceptsChanges ? (
+                <>
+                  {detail ? (
+                    <p className="text-sm text-fg-muted">
+                      {detail.origin.kind === 'turn-output'
+                        ? 'This output is already linked to its producing conversation. To ask an agent to use it, attach it in the conversation composer.'
+                        : 'Add a reference to this imported file in the selected conversation. This does not send a message to an agent or start work.'}
+                    </p>
+                  ) : null}
+                  {threads.isError ? (
+                    <InlineAlert
+                      message="Couldn't load conversations."
+                      onRetry={() => void threads.refetch()}
+                    />
+                  ) : threads.isLoading && threads.data === undefined ? (
+                    <Skeleton lines={2} />
+                  ) : !threads.data?.length ? (
+                    <p className="text-sm text-fg-muted">No conversations in this Workspace.</p>
+                  ) : (
+                    <Picker
+                      label="Conversation"
+                      placeholder=""
+                      items={threads.data.map((thread) => ({
+                        id: thread.id,
+                        label: thread.name ?? 'Untitled thread',
+                      }))}
+                      selectedKey={threadId || null}
+                      isDisabled={introduceActionBlocked}
+                      onSelectionChange={(key) => setThreadId(key == null ? '' : String(key))}
+                    />
+                  )}
+                  {introduceBound && introduceArtifact.isError ? (
+                    <fieldset disabled={disconnected} className="contents">
+                      <InlineAlert
+                        message={artifactIntroduceErrorMessage(introduceArtifact.error)}
+                        onRetry={
+                          isRetryableIntroduceError(introduceArtifact.error)
+                            ? retryIntroduce
+                            : undefined
+                        }
+                      />
+                    </fieldset>
+                  ) : null}
+                  {introducedThreadName ? (
+                    <p className="text-sm text-fg">Added to {introducedThreadName}.</p>
+                  ) : null}
+                  <Button
+                    size="sm"
+                    isDisabled={introduceActionBlocked || !canIntroduce}
+                    onPress={() => {
+                      if (listedItem) tryIntroduce(listedItem);
+                    }}
+                  >
+                    Add to conversation
+                  </Button>
+                </>
               ) : null}
-              {threads.isError ? (
-                <InlineAlert
-                  message="Couldn't load conversations."
-                  onRetry={() => void threads.refetch()}
-                />
-              ) : threads.isLoading && threads.data === undefined ? (
-                <Skeleton lines={2} />
-              ) : !threads.data?.length ? (
-                <p className="text-sm text-fg-muted">No conversations in this Workspace.</p>
-              ) : (
-                <Picker
-                  label="Conversation"
-                  placeholder=""
-                  items={threads.data.map((thread) => ({
-                    id: thread.id,
-                    label: thread.name ?? 'Untitled thread',
-                  }))}
-                  selectedKey={threadId || null}
-                  isDisabled={introduceActionBlocked}
-                  onSelectionChange={(key) => setThreadId(key == null ? '' : String(key))}
-                />
-              )}
-              {introduceBound && introduceArtifact.isError ? (
-                <fieldset disabled={disconnected} className="contents">
-                  <InlineAlert
-                    message={artifactIntroduceErrorMessage(introduceArtifact.error)}
-                    onRetry={
-                      isRetryableIntroduceError(introduceArtifact.error)
-                        ? retryIntroduce
-                        : undefined
-                    }
-                  />
-                </fieldset>
-              ) : null}
-              {introducedThreadName ? (
-                <p className="text-sm text-fg">Added to {introducedThreadName}.</p>
-              ) : null}
-              <Button
-                size="sm"
-                isDisabled={introduceActionBlocked || !canIntroduce}
-                onPress={() => {
-                  if (listedItem) tryIntroduce(listedItem);
-                }}
-              >
-                Add to conversation
-              </Button>
             </Card>
           </div>
         ) : null}

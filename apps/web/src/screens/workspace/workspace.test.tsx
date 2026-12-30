@@ -8065,3 +8065,114 @@ describe('New workspace (board 07)', () => {
     );
   });
 });
+
+describe('Archived Workspace Knowledge read-only posture', () => {
+  it('withholds Add knowledge and page write controls on an archived Workspace while keeping reading, notebook history, and listed Source views available', async () => {
+    const user = userEvent.setup();
+    const archivedWorkspace = { ...WORKSPACE_A, status: 'archived' as const };
+    const archivedAdmission = {
+      items: [
+        {
+          membershipStatus: 'active' as const,
+          accessCause: 'membership' as const,
+          workspace: archivedWorkspace,
+          isOwner: true,
+          membershipRevision: 1,
+          ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+          registryRevision: 1,
+        },
+      ],
+    };
+
+    useWorkspaceStore.setState({ currentWorkspaceId: archivedWorkspace.id });
+    renderApp(
+      '/knowledge',
+      makeClient({
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue(archivedAdmission),
+        },
+      })
+    );
+    const main = await screen.findByRole('main', { name: 'Workspace' });
+    expect(await within(main).findByText('No notebook pages')).toBeInTheDocument();
+    expect(within(main).getByText('This Workspace is archived, read only.')).toBeInTheDocument();
+    expect(within(main).queryByText(/Add a notebook page/i)).not.toBeInTheDocument();
+    expect(within(main).queryByRole('button', { name: 'Add knowledge' })).not.toBeInTheDocument();
+    expect(within(main).getByRole('button', { name: 'Notebook history' })).toBeInTheDocument();
+
+    document.body.innerHTML = '';
+    useWorkspaceStore.setState({ currentWorkspaceId: archivedWorkspace.id });
+    const registerKnowledgeSource = vi.fn();
+    const readKnowledgeSource = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(500, 'Temporary source read failure.'))
+      .mockResolvedValueOnce({
+        source: KNOWLEDGE_SOURCE,
+        derivedRepresentations: [SOURCE_DERIVED_REPRESENTATION],
+      });
+    renderApp(
+      '/knowledge',
+      makeClient({
+        core: {
+          'knowledge.notebook.list': vi.fn().mockResolvedValue({
+            knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+            notebookRevision: 'notebook-fixture-revision',
+            pages: [KNOWLEDGE_LIST_PAGE],
+          }),
+        },
+        app: {
+          'knowledge.source.list': vi.fn().mockResolvedValue({ items: [KNOWLEDGE_SOURCE] }),
+          'knowledge.source.read': readKnowledgeSource,
+          'knowledge.source.register': registerKnowledgeSource,
+        },
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue(archivedAdmission),
+        },
+      })
+    );
+    const populatedMain = await screen.findByRole('main', { name: 'Workspace' });
+    expect(
+      await within(populatedMain).findByText('Write in English; keep answers concise')
+    ).toBeInTheDocument();
+    expect(
+      within(populatedMain).queryByRole('button', { name: 'Add knowledge' })
+    ).not.toBeInTheDocument();
+    expect(
+      within(populatedMain).queryByRole('button', { name: /^Edit /i })
+    ).not.toBeInTheDocument();
+    expect(
+      within(populatedMain).queryByRole('button', { name: /^Remove /i })
+    ).not.toBeInTheDocument();
+    expect(
+      within(populatedMain).getByRole('button', { name: /^Details for /i })
+    ).toBeInTheDocument();
+
+    openKnowledgeMaintain();
+    const sources = knowledgePanel('Sources');
+    expect(await within(sources).findByText(KNOWLEDGE_SOURCE.title)).toBeInTheDocument();
+    expect(within(sources).getByLabelText('Source title')).toBeDisabled();
+    expect(within(sources).getByLabelText('Source content')).toBeDisabled();
+    expect(within(sources).getByRole('button', { name: 'Register source' })).toBeDisabled();
+    expect(registerKnowledgeSource).not.toHaveBeenCalled();
+
+    const viewButton = within(sources).getByRole('button', {
+      name: `View ${KNOWLEDGE_SOURCE.title}`,
+    });
+    expect(viewButton).toBeEnabled();
+    await user.click(viewButton);
+    expect(await within(sources).findByText("Couldn't load that source.")).toBeInTheDocument();
+    const retryRead = within(sources).getByRole('button', { name: 'Try again' });
+    expect(retryRead).toBeEnabled();
+    await user.click(retryRead);
+    expect(await within(sources).findByText('Text')).toBeInTheDocument();
+    expect(readKnowledgeSource).toHaveBeenCalledTimes(2);
+    expect(readKnowledgeSource).toHaveBeenNthCalledWith(1, {
+      workspaceId: archivedWorkspace.id,
+      sourceId: KNOWLEDGE_SOURCE.id,
+    });
+    expect(readKnowledgeSource).toHaveBeenNthCalledWith(2, {
+      workspaceId: archivedWorkspace.id,
+      sourceId: KNOWLEDGE_SOURCE.id,
+    });
+  });
+});

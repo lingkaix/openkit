@@ -139,7 +139,11 @@ const FILTERS: { id: ThreadTypeFilter; label: string }[] = [
 ];
 
 /** The group ⋯ menu (DESIGN.md §3.1): Workspace places, new work here, and the type filter. */
-function groupMenuSections(kind: string, filter: ThreadTypeFilter): MenuSection[] {
+function groupMenuSections(
+  kind: string,
+  filter: ThreadTypeFilter,
+  archived = false
+): MenuSection[] {
   const places = surfacesInGroup('workspace-compact', kind);
   return [
     {
@@ -156,15 +160,19 @@ function groupMenuSections(kind: string, filter: ThreadTypeFilter): MenuSection[
         })),
       ],
     },
-    {
-      id: 'new',
-      items: [
-        { id: 'new:thread', label: 'New Thread here', icon: 'add' },
-        // Until B3's composer mode control, New Task and New Goal start from here.
-        { id: 'new:task', label: 'New Task', icon: 'agents' },
-        { id: 'new:goal', label: 'New Goal', icon: 'goal' },
-      ],
-    },
+    ...(archived
+      ? []
+      : [
+          {
+            id: 'new',
+            items: [
+              { id: 'new:thread', label: 'New Thread here', icon: 'add' as const },
+              // Until B3's composer mode control, New Task and New Goal start from here.
+              { id: 'new:task', label: 'New Task', icon: 'agents' as const },
+              { id: 'new:goal', label: 'New Goal', icon: 'goal' as const },
+            ],
+          },
+        ]),
     {
       id: 'show',
       title: 'Show',
@@ -177,6 +185,7 @@ function groupMenuSections(kind: string, filter: ThreadTypeFilter): MenuSection[
 /**
  * Workspace groups (DESIGN.md §3.1): one Thread list each. The selected Workspace is first and
  * open; the others follow alphabetically, closed, and load their Threads when opened.
+ * Archived Workspaces stay behind one count-labelled disclosure entry.
  */
 function WorkspaceGroups({ onStart }: { onStart: (request: StartRequest) => void }) {
   const navigate = useNavigate();
@@ -185,69 +194,102 @@ function WorkspaceGroups({ onStart }: { onStart: (request: StartRequest) => void
   const setWorkspaceId = useWorkspaceStore((state) => state.setCurrentWorkspaceId);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [filters, setFilters] = useState<Record<string, ThreadTypeFilter>>({});
-  const workspaces = (summaries.data ?? [])
+  const [archivedOpen, setArchivedOpen] = useState<boolean | null>(null);
+  const memberWorkspaces = (summaries.data ?? [])
     .filter((item) => workspaceBelongsToCaller(item))
-    .map((item) => item.workspace)
-    .toSorted((a, b) =>
+    .map((item) => item.workspace);
+  const sortWorkspaces = (items: typeof memberWorkspaces) =>
+    items.toSorted((a, b) =>
       a.id === workspaceId ? -1 : b.id === workspaceId ? 1 : a.name.localeCompare(b.name)
     );
+  const activeWorkspaces = sortWorkspaces(
+    memberWorkspaces.filter((workspace) => workspace.status !== 'archived')
+  );
+  const archivedWorkspaces = sortWorkspaces(
+    memberWorkspaces.filter((workspace) => workspace.status === 'archived')
+  );
+  const selectedIsArchived = archivedWorkspaces.some((workspace) => workspace.id === workspaceId);
+  const showArchived = archivedOpen ?? selectedIsArchived;
+
+  function renderGroup(workspace: (typeof memberWorkspaces)[number]) {
+    const expanded = open[workspace.id] ?? workspace.id === workspaceId;
+    const filter = filters[workspace.id] ?? 'all';
+    const bodyId = `workspace-group-${workspace.id}`;
+    const archived = workspace.status === 'archived';
+    return (
+      <section key={workspace.id} aria-label={workspace.name} className="flex flex-col gap-0.5">
+        <div className="flex min-w-0 items-center gap-1 pl-1">
+          <ActionButton
+            isQuiet
+            size="sm"
+            aria-expanded={expanded}
+            aria-controls={expanded ? bodyId : undefined}
+            className="min-w-0 flex-1 justify-start gap-1 px-2 text-eyebrow font-bold text-fg-muted"
+            onPress={() => setOpen({ ...open, [workspace.id]: !expanded })}
+          >
+            <span className="min-w-0 truncate">{workspace.name}</span>
+            <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size="sm" />
+          </ActionButton>
+          <Menu
+            icon="more"
+            label={`${workspace.name} options`}
+            sections={groupMenuSections(workspace.kind, filter, archived)}
+            onAction={(key) => {
+              const [kind, value] = String(key).split(/:(.*)/s);
+              if (kind === 'show') {
+                setFilters({ ...filters, [workspace.id]: value as ThreadTypeFilter });
+                setOpen({ ...open, [workspace.id]: true });
+                return;
+              }
+              setWorkspaceId(workspace.id);
+              if (kind === 'place' && value) navigate(value);
+              else if (value === 'thread') navigate('/new');
+              else if (value === 'task' || value === 'goal') {
+                onStart({
+                  kind: value,
+                  workspaceId: workspace.id,
+                  workspaceName: workspace.name,
+                });
+              }
+            }}
+          />
+        </div>
+        {expanded ? (
+          <div id={bodyId}>
+            <WorkspaceThreadTree
+              workspaceId={workspace.id}
+              workspaceName={workspace.name}
+              filter={filter}
+            />
+          </div>
+        ) : null}
+      </section>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-2 pt-3">
-      {workspaces.map((workspace) => {
-        const expanded = open[workspace.id] ?? workspace.id === workspaceId;
-        const filter = filters[workspace.id] ?? 'all';
-        const bodyId = `workspace-group-${workspace.id}`;
-        return (
-          <section key={workspace.id} aria-label={workspace.name} className="flex flex-col gap-0.5">
-            <div className="flex min-w-0 items-center gap-1 pl-1">
-              <ActionButton
-                isQuiet
-                size="sm"
-                aria-expanded={expanded}
-                aria-controls={expanded ? bodyId : undefined}
-                className="min-w-0 flex-1 justify-start gap-1 px-2 text-eyebrow font-bold text-fg-muted"
-                onPress={() => setOpen({ ...open, [workspace.id]: !expanded })}
-              >
-                <span className="min-w-0 truncate">{workspace.name}</span>
-                <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size="sm" />
-              </ActionButton>
-              <Menu
-                icon="more"
-                label={`${workspace.name} options`}
-                sections={groupMenuSections(workspace.kind, filter)}
-                onAction={(key) => {
-                  const [kind, value] = String(key).split(/:(.*)/s);
-                  if (kind === 'show') {
-                    setFilters({ ...filters, [workspace.id]: value as ThreadTypeFilter });
-                    setOpen({ ...open, [workspace.id]: true });
-                    return;
-                  }
-                  setWorkspaceId(workspace.id);
-                  if (kind === 'place' && value) navigate(value);
-                  else if (value === 'thread') navigate('/new');
-                  else if (value === 'task' || value === 'goal') {
-                    onStart({
-                      kind: value,
-                      workspaceId: workspace.id,
-                      workspaceName: workspace.name,
-                    });
-                  }
-                }}
-              />
+      {activeWorkspaces.map(renderGroup)}
+      {archivedWorkspaces.length > 0 ? (
+        <div className="flex flex-col gap-1.5 border-t border-separator/60 pt-2">
+          <ActionButton
+            isQuiet
+            size="sm"
+            aria-expanded={showArchived}
+            aria-controls={showArchived ? 'archived-workspace-groups' : undefined}
+            className="w-full justify-start gap-1 px-3 text-xs font-bold text-fg-muted"
+            onPress={() => setArchivedOpen(!showArchived)}
+          >
+            <span className="min-w-0 truncate">{`Archived Workspaces (${archivedWorkspaces.length})`}</span>
+            <Icon name={showArchived ? 'chevron-down' : 'chevron-right'} size="sm" />
+          </ActionButton>
+          {showArchived ? (
+            <div id="archived-workspace-groups" className="flex flex-col gap-2">
+              {archivedWorkspaces.map(renderGroup)}
             </div>
-            {expanded ? (
-              <div id={bodyId}>
-                <WorkspaceThreadTree
-                  workspaceId={workspace.id}
-                  workspaceName={workspace.name}
-                  filter={filter}
-                />
-              </div>
-            ) : null}
-          </section>
-        );
-      })}
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -372,11 +414,23 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
             <div className="my-2">
               <Menu
                 fill
-                label={workspace?.name ?? 'Select workspace'}
+                label={
+                  workspace
+                    ? workspace.status === 'archived'
+                      ? `${workspace.name} (archived)`
+                      : workspace.name
+                    : 'Select workspace'
+                }
                 selectedKey={workspaceId}
                 items={(summaries.data ?? [])
                   .filter((item) => workspaceBelongsToCaller(item))
-                  .map((item) => ({ id: item.workspace.id, label: item.workspace.name }))}
+                  .map((item) => ({
+                    id: item.workspace.id,
+                    label:
+                      item.workspace.status === 'archived'
+                        ? `${item.workspace.name} (archived)`
+                        : item.workspace.name,
+                  }))}
                 onAction={(key) => setWorkspaceId(String(key))}
               />
             </div>

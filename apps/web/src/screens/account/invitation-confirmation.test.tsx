@@ -146,4 +146,46 @@ describe('workspace.my-invitation-accept and workspace.my-invitation-decline · 
       expect(list).toHaveBeenCalledTimes(3);
     }
   );
+
+  it('displays Core-projected Workspace and inviter names on an unfamiliar pending invitation and retains them after accepting', async () => {
+    const projectedPending = {
+      ...pending,
+      workspaceName: 'Trail Team',
+      inviterName: 'Ada Lovelace',
+    };
+    const operations = {
+      'workspace.my-invitation-list': vi.fn().mockResolvedValue({ items: [projectedPending] }),
+      'workspace.my-invitation-accept': vi.fn().mockResolvedValue({ invitation: accepted }),
+      'workspace.my-invitation-decline': vi.fn(),
+      'workspace.list': vi.fn().mockResolvedValue({ items: [] }),
+    };
+    const client = {
+      operations,
+      core: { meta: vi.fn().mockResolvedValue({}) },
+    } as unknown as CoreClient;
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <CoreClientProvider client={client}>
+            <InvitationsPanel />
+          </CoreClientProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+    const user = userEvent.setup();
+    expect(await screen.findByText('Trail Team')).toBeVisible();
+    expect(screen.getByText('Invited by Ada Lovelace')).toBeVisible();
+    expect(screen.getByText(pending.workspaceId)).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: 'Accept' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveTextContent('Join Trail Team as a full member?');
+    expect(dialog.textContent?.includes(pending.workspaceId)).toBe(false);
+    await user.click(within(dialog).getByRole('button', { name: 'Confirm' }));
+
+    expect(await screen.findByText('accepted')).toBeVisible();
+    expect(screen.getByText('Trail Team')).toBeVisible();
+    expect(screen.getByText('Invited by Ada Lovelace')).toBeVisible();
+  });
 });

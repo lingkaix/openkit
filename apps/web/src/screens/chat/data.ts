@@ -451,6 +451,81 @@ export function useWorkspaceSummaries() {
   });
 }
 
+export type WorkspaceChangeStateProjection = {
+  readonly status?: string | null;
+  readonly deletionPending?: boolean;
+  readonly updatedAt?: string | null;
+};
+
+export type WorkspaceKnownLifecycleCommandState = 'archiving' | 'archived';
+
+/** Single owner decision for whether a Workspace currently accepts new work or content changes. */
+export function workspaceAcceptsChanges(
+  workspace: WorkspaceChangeStateProjection | null | undefined
+): boolean {
+  if (!workspace) return true;
+  return workspace.status !== 'archived' && workspace.deletionPending !== true;
+}
+
+/**
+ * Reconciles a direct `workspace.read` projection against the discovered `workspace.list`
+ * projection and any settled archive/draining command outcome before invalidation refreshes finish.
+ */
+export function resolveWorkspaceAcceptsChanges(
+  directWorkspace: WorkspaceChangeStateProjection | null | undefined,
+  discoveredWorkspace: WorkspaceChangeStateProjection | null | undefined,
+  knownCommandState?: WorkspaceKnownLifecycleCommandState | null
+): boolean {
+  if (
+    knownCommandState === 'archiving' ||
+    knownCommandState === 'archived' ||
+    directWorkspace?.deletionPending === true ||
+    discoveredWorkspace?.deletionPending === true
+  ) {
+    return false;
+  }
+  if (directWorkspace && discoveredWorkspace) {
+    const directUpdatedAt = directWorkspace.updatedAt
+      ? Date.parse(directWorkspace.updatedAt)
+      : Number.NaN;
+    const discoveredUpdatedAt = discoveredWorkspace.updatedAt
+      ? Date.parse(discoveredWorkspace.updatedAt)
+      : Number.NaN;
+    if (
+      Number.isFinite(directUpdatedAt) &&
+      Number.isFinite(discoveredUpdatedAt) &&
+      directUpdatedAt !== discoveredUpdatedAt
+    ) {
+      return workspaceAcceptsChanges(
+        directUpdatedAt > discoveredUpdatedAt ? directWorkspace : discoveredWorkspace
+      );
+    }
+    return workspaceAcceptsChanges(directWorkspace) && workspaceAcceptsChanges(discoveredWorkspace);
+  }
+  return workspaceAcceptsChanges(directWorkspace ?? discoveredWorkspace);
+}
+
+/**
+ * Reads whether the Workspace currently accepts changes from the shared discovery projections
+ * (plus an optional direct Workspace read and known archive command state) without extra requests.
+ */
+export function useWorkspaceAcceptsChanges(
+  workspaceId: string | null,
+  directWorkspace?: WorkspaceChangeStateProjection | null,
+  knownCommandState?: WorkspaceKnownLifecycleCommandState | null
+): boolean {
+  const queryClient = useQueryClient();
+  const summaries = useWorkspaceSummaries();
+  if (!workspaceId) return resolveWorkspaceAcceptsChanges(directWorkspace, null, knownCommandState);
+  const summary = summaries.data?.find((entry) => entry.workspace.id === workspaceId);
+  const listed =
+    summary?.workspace ??
+    queryClient
+      .getQueryData<WorkspaceAdmission['workspace'][]>(chatKeys.workspaces)
+      ?.find((entry) => entry.id === workspaceId);
+  return resolveWorkspaceAcceptsChanges(directWorkspace, listed, knownCommandState);
+}
+
 /** True only for an active caller membership, regardless of administrator eligibility. */
 export function workspaceBelongsToCaller(item: WorkspaceAdmission): boolean {
   return (

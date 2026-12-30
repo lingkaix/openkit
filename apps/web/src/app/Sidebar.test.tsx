@@ -13,6 +13,7 @@ import {
   useSendTurn,
 } from '../screens/chat/data';
 import { useWorkspaceStore } from '../screens/workspace-store';
+import { AppShell } from './AppShell';
 import { AssistantRoute } from './AssistantRoute';
 import { CoreClientProvider } from './core-client';
 import { Sidebar } from './Sidebar';
@@ -710,5 +711,118 @@ describe('B2 top block, account and settings', () => {
     renderSidebar();
     await user.click(await screen.findByRole('button', { name: 'Search' }));
     expect(screen.getByLabelText('Location')).toHaveTextContent('/search');
+  });
+
+  it('tucks archived Workspaces behind one count entry and omits creation controls from their menu', async () => {
+    const user = userEvent.setup();
+    const ARCHIVED_ONE = 'ws_00000000-0000-7000-8000-0000000000a1';
+    const ARCHIVED_TWO = 'ws_00000000-0000-7000-8000-0000000000a2';
+    renderSidebar({
+      workspaces: [
+        ...DEFAULT_WORKSPACES,
+        {
+          ...admission(ARCHIVED_ONE, 'Legacy launch', 'general'),
+          workspace: {
+            id: ARCHIVED_ONE,
+            name: 'Legacy launch',
+            kind: 'general',
+            status: 'archived',
+          },
+        },
+        {
+          ...admission(ARCHIVED_TWO, 'Q1 archive', 'general'),
+          workspace: { id: ARCHIVED_TWO, name: 'Q1 archive', kind: 'general', status: 'archived' },
+        },
+      ],
+    });
+    const nav = await primaryNavigation();
+    await within(nav).findByRole('region', { name: 'Market research' });
+    expect(within(nav).queryByRole('region', { name: 'Legacy launch' })).not.toBeInTheDocument();
+    expect(within(nav).queryByRole('region', { name: 'Q1 archive' })).not.toBeInTheDocument();
+
+    const toggle = within(nav).getByRole('button', { name: 'Archived Workspaces (2)' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(await within(nav).findByRole('region', { name: 'Legacy launch' })).toBeInTheDocument();
+    expect(within(nav).getByRole('region', { name: 'Q1 archive' })).toBeInTheDocument();
+
+    await user.click(within(nav).getByRole('button', { name: 'Legacy launch options' }));
+    const menu = await screen.findByRole('menu', { name: 'Legacy launch options' });
+    expect(within(menu).getByRole('menuitem', { name: 'Workspace settings' })).toBeInTheDocument();
+    expect(within(menu).queryByRole('menuitem', { name: 'New Thread here' })).toBeNull();
+    expect(within(menu).queryByRole('menuitem', { name: 'New Task' })).toBeNull();
+    expect(within(menu).queryByRole('menuitem', { name: 'New Goal' })).toBeNull();
+  });
+
+  it('shows the archived read-only notice on direct Workspace routes with Reopen only for authorized callers', async () => {
+    const user = userEvent.setup();
+    const ARCHIVED_WS = 'ws_00000000-0000-7000-8000-0000000000b1';
+    const unarchive = vi.fn().mockResolvedValue({ workspaceId: ARCHIVED_WS, state: 'active' });
+    const mountShell = (isOwner: boolean) => {
+      const client = {
+        core: {
+          meta: async () => ({ protocolVersion: '0.4.0', capabilities: [], eventFamilies: [] }),
+        },
+        app: {},
+        auth: { email: { getSession: vi.fn(async () => null), signOut: vi.fn() } },
+        operations: {
+          'workspace.list': async () => ({
+            items: [
+              ...DEFAULT_WORKSPACES,
+              {
+                ...admission(ARCHIVED_WS, 'Legacy launch', 'general', { isOwner }),
+                workspace: {
+                  id: ARCHIVED_WS,
+                  name: 'Legacy launch',
+                  kind: 'general',
+                  status: 'archived',
+                },
+              },
+            ],
+          }),
+          'conversation.navigation': async () => ({ items: [] }),
+          'attention.list': async () => ({ items: [] }),
+          'workspace.unarchive': unarchive,
+        },
+      } as unknown as CoreClient;
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      return render(
+        <QueryClientProvider client={queryClient}>
+          <CoreClientProvider client={client}>
+            <MemoryRouter initialEntries={[`/w/${ARCHIVED_WS}/t/${CHAT}`]}>
+              <Routes>
+                <Route element={<AppShell />}>
+                  <Route path="*" element={<p>Archived thread content</p>} />
+                </Route>
+              </Routes>
+            </MemoryRouter>
+          </CoreClientProvider>
+        </QueryClientProvider>
+      );
+    };
+
+    const ownerView = mountShell(true);
+    const banner = await screen.findByRole('region', { name: 'Archived Workspace' });
+    expect(within(banner).getByText(/Legacy launch/)).toBeInTheDocument();
+    expect(within(banner).getByText(/archived, read only/i)).toBeInTheDocument();
+    await user.click(within(banner).getByRole('button', { name: 'Reopen' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
+    await user.click(within(dialog).getByRole('button', { name: 'Reopen Workspace' }));
+    await waitFor(() =>
+      expect(unarchive).toHaveBeenCalledWith(
+        { workspaceId: ARCHIVED_WS },
+        expect.objectContaining({ requestId: expect.any(String) })
+      )
+    );
+    ownerView.unmount();
+
+    const memberView = mountShell(false);
+    const memberBanner = await screen.findByRole('region', { name: 'Archived Workspace' });
+    expect(within(memberBanner).getByText(/archived, read only/i)).toBeInTheDocument();
+    expect(within(memberBanner).queryByRole('button', { name: 'Reopen' })).toBeNull();
+    memberView.unmount();
   });
 });

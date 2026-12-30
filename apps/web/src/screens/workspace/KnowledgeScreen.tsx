@@ -24,6 +24,7 @@ import {
   TextField,
 } from '../../primitives';
 import { capInlineOutput, utf8ByteLength } from '../../primitives/inline-output';
+import { useWorkspaceAcceptsChanges } from '../chat/data';
 import { selectAgentProfile } from '../chat/timeline/profiles';
 import {
   type AnswerKnowledgeManagerCommand,
@@ -263,6 +264,7 @@ const EMPTY_EDIT_DRAFT: EditDraft = {
  */
 export function KnowledgeScreen() {
   const workspaceId = useCurrentWorkspaceId();
+  const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId);
   const knowledge = useKnowledge(workspaceId);
   const knowledgeClient = useOpenKitKnowledgeClient(workspaceId);
   const [maintainOpen, setMaintainOpen] = useState(false);
@@ -290,6 +292,7 @@ export function KnowledgeScreen() {
   const writePending =
     create.isPending || update.isPending || remove.isPending || proposalDecision.isPending;
   const entryWriteBlocked =
+    !acceptsChanges ||
     checking ||
     failed ||
     writePending ||
@@ -507,30 +510,32 @@ export function KnowledgeScreen() {
           title="Knowledge"
           subtitle="What OpenKit saves and supplies to agents. Everything here is explicit — you can edit or remove any of it."
           actions={
-            <Button
-              ref={addKnowledgeRef}
-              className="shrink-0 whitespace-nowrap"
-              size="sm"
-              isDisabled={entryWriteBlocked || addDraft.adding}
-              onPress={() => {
-                const baseRevision = knowledge.data?.notebookRevision;
-                if (!baseRevision) return;
-                setAddDraft((current) => ({
-                  ...current,
-                  adding: true,
-                  baseRevision,
-                  pagePath: `notes/${createRequestId()}.md`,
-                }));
-              }}
-            >
-              Add knowledge
-            </Button>
+            acceptsChanges ? (
+              <Button
+                ref={addKnowledgeRef}
+                className="shrink-0 whitespace-nowrap"
+                size="sm"
+                isDisabled={entryWriteBlocked || addDraft.adding}
+                onPress={() => {
+                  const baseRevision = knowledge.data?.notebookRevision;
+                  if (!baseRevision) return;
+                  setAddDraft((current) => ({
+                    ...current,
+                    adding: true,
+                    baseRevision,
+                    pagePath: `notes/${createRequestId()}.md`,
+                  }));
+                }}
+              >
+                Add knowledge
+              </Button>
+            ) : undefined
           }
         />
       )}
       <div className={pagePending ? 'hidden' : undefined}>
         <NotebookHistoryPanel workspaceId={workspaceId} />
-        {addDraft.adding ? (
+        {acceptsChanges && addDraft.adding ? (
           <Card className="flex flex-col gap-3">
             <Eyebrow>New notebook page</Eyebrow>
             <TextField
@@ -644,11 +649,16 @@ export function KnowledgeScreen() {
 
         {!workspaceId || (knowledge.isLoading && knowledge.data === undefined) ? (
           <Skeleton lines={4} />
-        ) : knowledge.data === undefined ? null : pages.length === 0 && !addDraft.adding ? (
+        ) : knowledge.data === undefined ? null : pages.length === 0 &&
+          !(acceptsChanges && addDraft.adding) ? (
           <EmptyState
             icon="book"
-            title="No notebook pages yet"
-            hint="Add a notebook page so agents start with what you already know."
+            title={acceptsChanges ? 'No notebook pages yet' : 'No notebook pages'}
+            hint={
+              acceptsChanges
+                ? 'Add a notebook page so agents start with what you already know.'
+                : 'This Workspace is archived, read only.'
+            }
           />
         ) : (
           <section className="flex flex-col gap-2">
@@ -673,64 +683,68 @@ export function KnowledgeScreen() {
                         State: {display.state ?? 'unstated'}
                       </p>
                       <div className="flex flex-wrap gap-2">
-                        <ActionButton
-                          ref={(node) => {
-                            if (node) editButtonRefs.current.set(page.id, node);
-                            else editButtonRefs.current.delete(page.id);
-                          }}
-                          size="sm"
-                          isQuiet
-                          aria-label={`Edit ${display.title}`}
-                          isDisabled={entryWriteBlocked || !!changing.retry || changing.saved}
-                          onPress={() => startEditing(page)}
-                        >
-                          {'Edit '}
-                        </ActionButton>
-                        <Modal
-                          trigger={
-                            <Button
+                        {acceptsChanges ? (
+                          <>
+                            <ActionButton
+                              ref={(node) => {
+                                if (node) editButtonRefs.current.set(page.id, node);
+                                else editButtonRefs.current.delete(page.id);
+                              }}
                               size="sm"
-                              variant="negative"
-                              fillStyle="outline"
-                              aria-label={`Remove ${display.title}`}
-                              isDisabled={entryWriteBlocked}
+                              isQuiet
+                              aria-label={`Edit ${display.title}`}
+                              isDisabled={entryWriteBlocked || !!changing.retry || changing.saved}
+                              onPress={() => startEditing(page)}
                             >
-                              {'Remove '}
-                            </Button>
-                          }
-                        >
-                          <Dialog title="Remove knowledge">
-                            <p className="text-sm text-fg-muted">
-                              This removes the page from the workspace knowledge notebook.
-                            </p>
-                            <DialogFooter>
-                              <Button slot="close" variant="secondary">
-                                Cancel
-                              </Button>
-                              <Button
-                                slot="close"
-                                variant="negative"
-                                isDisabled={entryWriteBlocked}
-                                onPress={() => {
-                                  if (!workspaceId || !knowledge.data?.notebookRevision) return;
-                                  removeEntry({
-                                    workspaceId,
-                                    input: {
-                                      requestId: createRequestId(),
-                                      baseRevision: knowledge.data.notebookRevision,
-                                      path: page.path,
-                                      expectedContentDigest: page.contentDigest,
-                                      confirmRemoval: true,
-                                      summary: `Remove ${page.path}`,
-                                    },
-                                  });
-                                }}
-                              >
-                                Remove
-                              </Button>
-                            </DialogFooter>
-                          </Dialog>
-                        </Modal>
+                              {'Edit '}
+                            </ActionButton>
+                            <Modal
+                              trigger={
+                                <Button
+                                  size="sm"
+                                  variant="negative"
+                                  fillStyle="outline"
+                                  aria-label={`Remove ${display.title}`}
+                                  isDisabled={entryWriteBlocked}
+                                >
+                                  {'Remove '}
+                                </Button>
+                              }
+                            >
+                              <Dialog title="Remove knowledge">
+                                <p className="text-sm text-fg-muted">
+                                  This removes the page from the workspace knowledge notebook.
+                                </p>
+                                <DialogFooter>
+                                  <Button slot="close" variant="secondary">
+                                    Cancel
+                                  </Button>
+                                  <Button
+                                    slot="close"
+                                    variant="negative"
+                                    isDisabled={entryWriteBlocked}
+                                    onPress={() => {
+                                      if (!workspaceId || !knowledge.data?.notebookRevision) return;
+                                      removeEntry({
+                                        workspaceId,
+                                        input: {
+                                          requestId: createRequestId(),
+                                          baseRevision: knowledge.data.notebookRevision,
+                                          path: page.path,
+                                          expectedContentDigest: page.contentDigest,
+                                          confirmRemoval: true,
+                                          summary: `Remove ${page.path}`,
+                                        },
+                                      });
+                                    }}
+                                  >
+                                    Remove
+                                  </Button>
+                                </DialogFooter>
+                              </Dialog>
+                            </Modal>
+                          </>
+                        ) : null}
                         <ActionButton
                           size="sm"
                           isQuiet
@@ -742,7 +756,7 @@ export function KnowledgeScreen() {
                         >
                           Details
                         </ActionButton>
-                        {masks.isSuccess ? (
+                        {acceptsChanges && masks.isSuccess ? (
                           <Button
                             size="sm"
                             variant="secondary"
@@ -900,16 +914,18 @@ export function KnowledgeScreen() {
           <section aria-label="Maintain" hidden={!maintainOpen}>
             <KnowledgeSourcesPanel
               connectionBlocked={connectionBlocked}
+              writeBlocked={!acceptsChanges}
               workspaceId={workspaceId}
             />
             <KnowledgeRetrievalPanel
               connectionBlocked={connectionBlocked}
+              writeBlocked={!acceptsChanges}
               workspaceId={workspaceId}
               knowledgeBaseId={knowledge.data?.knowledgeBaseId}
               currentEntries={knowledge.isSuccess ? pages : []}
             />
             <KnowledgeManagerPanel
-              connectionBlocked={connectionBlocked}
+              connectionBlocked={connectionBlocked || !acceptsChanges}
               workspaceId={workspaceId}
               knowledgeBaseId={knowledge.data?.knowledgeBaseId}
               currentEntries={knowledge.isSuccess ? pages : []}
@@ -920,7 +936,12 @@ export function KnowledgeScreen() {
         {attention.isLoading ? (
           <Skeleton lines={2} />
         ) : attention.isError ? (
-          <fieldset disabled={entryWriteBlocked || attention.isFetching} className="contents">
+          <fieldset
+            disabled={
+              (acceptsChanges && entryWriteBlocked) || connectionBlocked || attention.isFetching
+            }
+            className="contents"
+          >
             <InlineAlert
               message="Couldn't refresh knowledge proposals."
               onRetry={() => void attention.refetch()}
@@ -962,9 +983,11 @@ export function KnowledgeScreen() {
 function KnowledgeSourcesPanel({
   workspaceId,
   connectionBlocked,
+  writeBlocked = false,
 }: {
   workspaceId: string | null;
   connectionBlocked: boolean;
+  writeBlocked?: boolean;
 }) {
   const queryClient = useQueryClient();
   const sources = useKnowledgeSources(workspaceId);
@@ -973,7 +996,7 @@ function KnowledgeSourcesPanel({
   const [draft, setDraft, clearDraft] = useWorkspaceScoped(workspaceId, EMPTY_SOURCE_DRAFT);
   const [awaiting, setAwaiting] = useState<Record<string, true>>({});
   const catalogRetryBlocked = connectionBlocked || sources.isFetching;
-  const fieldBlocked = connectionBlocked || !workspaceId || sources.isFetching;
+  const fieldBlocked = connectionBlocked || writeBlocked || !workspaceId || sources.isFetching;
   const awaitingThisWorkspace = Boolean(workspaceId && awaiting[workspaceId]);
   const submitBlocked =
     fieldBlocked ||
@@ -1167,11 +1190,13 @@ function KnowledgeSourcesPanel({
 function KnowledgeRetrievalPanel({
   workspaceId,
   connectionBlocked,
+  writeBlocked = false,
   knowledgeBaseId,
   currentEntries,
 }: {
   workspaceId: string | null;
   connectionBlocked: boolean;
+  writeBlocked?: boolean;
   knowledgeBaseId: string | undefined;
   currentEntries: KnowledgeNotebookPage[];
 }) {
@@ -1184,7 +1209,7 @@ function KnowledgeRetrievalPanel({
       ? workspaceKnowledgePageScopeId(workspaceId, knowledgeBaseId)
       : null;
   const retrieveBlocked = connectionBlocked || !workspaceId || retrieve.isPending;
-  const prepareBlocked = connectionBlocked || !workspaceId || prepare.isPending;
+  const prepareBlocked = connectionBlocked || writeBlocked || !workspaceId || prepare.isPending;
 
   /** Retrieve ranked candidates for the current Workspace query. */
   function submitRetrieve(command?: RetrieveKnowledgeCommand) {
