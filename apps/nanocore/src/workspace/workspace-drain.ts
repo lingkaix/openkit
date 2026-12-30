@@ -343,7 +343,7 @@ export function settleWorkspaceWork(writer: HistoryWriter, input: Drain) {
   return turns.map(({ turn }) => turn.id).sort();
 }
 
-function assertSingleWorkspaceRestoreTerminalWork(tx: StorageReadTx, workspaceId: string): void {
+function assertSingleWorkspaceRestoreTerminalTasks(tx: StorageReadTx, workspaceId: string): void {
   for (const { threadId, entries } of tx.all<{ threadId: string; entries: string }>(
     `SELECT id AS threadId,task_instances_json AS entries FROM control_threads WHERE task_instances_json <> '{}'`
   )) {
@@ -368,13 +368,6 @@ function assertSingleWorkspaceRestoreTerminalWork(tx: StorageReadTx, workspaceId
         unreadable();
     }
   }
-  if (listUnfinishedTurnRows(tx, { kind: 'workspace', workspaceId }).length > 0) unreadable();
-  if (
-    tx.get(
-      `SELECT 1 FROM pending_requests WHERE state = 'pending' OR (claim = 'claimed' AND disposition IS NULL) LIMIT 1`
-    ) !== undefined
-  )
-    unreadable();
 }
 
 export function settleRestoredWork(
@@ -389,7 +382,7 @@ export function settleRestoredWork(
     allowedObjects: ['Turn', 'Item', 'Gate', 'Agent', 'Goal', 'Task'],
   });
   if (mode === 'single-workspace-restore') {
-    assertSingleWorkspaceRestoreTerminalWork(writer.tx, workspaceId);
+    assertSingleWorkspaceRestoreTerminalTasks(writer.tx, workspaceId);
   }
   const effectiveWriter: HistoryWriter =
     mode === 'whole-deployment-restore'

@@ -13,9 +13,10 @@ import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { goalOperations } from '../goals/goal-commands.js';
 import { StoredGoalCardV1Schema, StoredGoalV1Schema } from '../goals/goal-retained-v1.js';
 import { settleGoal, stopGoal } from '../goals/goal-stop.js';
-import { createTask } from '../goals/goal-tasks.js';
+import { createTask, stopTask } from '../goals/goal-tasks.js';
 import { readProjectedGoal } from '../goals/index.js';
 import { stopAgent } from '../history/agent-stop.js';
+import { selectGateRow } from '../history/gate-records.js';
 import { readThreadRow, readTurnRow } from '../history/history-records.js';
 import { createTurn } from '../history/history-turns.js';
 import { threadCommandOperations } from '../history/thread-command-operations.js';
@@ -1362,7 +1363,7 @@ it('restores a backup whose terminal Failed Task carries historical cleanup_unre
   }
 });
 
-it('single-workspace-restore refuses contradictory non-terminal Task, unfinished Turn, or pending Gate with recovery_required before sanitizing', async () => {
+it('single-workspace-restore refuses an Active or Stopping Goal Task with recovery_required before sanitizing', async () => {
   const caller = {
     kind: 'user' as const,
     userId: ownerId,
@@ -1371,7 +1372,7 @@ it('single-workspace-restore refuses contradictory non-terminal Task, unfinished
   };
   const actor = { kind: 'session' as const, userId: ownerId };
 
-  // (a) Contradictory non-terminal Active Task in a single-Workspace backup.
+  // (a) Active Goal Task in a single-Workspace backup.
   {
     const { dataRoot, workspaceId, workspace } = fixture;
     const client = getCoreStorageClient(dataRoot);
@@ -1413,7 +1414,7 @@ it('single-workspace-restore refuses contradictory non-terminal Task, unfinished
       })
     ).value;
     const taskKey = { workspaceId, threadId: taskThread.id, taskId: taskThread.id };
-    const cond7TurnId = allocateEntityId('tu');
+    const activeTurnId = allocateEntityId('tu');
     controlStoreFor(workspace).write((tx) => {
       createTask(
         {
@@ -1429,7 +1430,7 @@ it('single-workspace-restore refuses contradictory non-terminal Task, unfinished
           goalId,
           cardId,
           threadId: taskThread.id,
-          turnId: cond7TurnId,
+          turnId: activeTurnId,
           continuesTurnId: null,
           dependencies: [],
           taskSequence: 1,
@@ -1441,7 +1442,7 @@ it('single-workspace-restore refuses contradictory non-terminal Task, unfinished
           cadenceTickAt: null,
           attempts: [
             {
-              turnId: cond7TurnId,
+              turnId: activeTurnId,
               continuesTurnId: null,
               dependencies: [],
               taskSequence: 1,
@@ -1482,81 +1483,11 @@ it('single-workspace-restore refuses contradictory non-terminal Task, unfinished
     }
   }
 
-  // (b) Contradictory unfinished Turn in a single-Workspace backup.
+  // (b) Stopping Goal Task in a single-Workspace backup.
   {
     await fixture.close();
     fixture = createStorageFixture([ownerId, adminId]);
     const { dataRoot, workspaceId, workspace } = fixture;
-    const client = getCoreStorageClient(dataRoot);
-    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
-    const thread = (
-      await client.write(target, threadCommandOperations.ops.open, {
-        owner: { kind: 'workspace', workspaceId },
-        contentRoot: dataRoot,
-        caller,
-        actor: { kind: 'user', id: ownerId },
-        authentication: null,
-        userId: ownerId,
-        requestId: randomUUID(),
-        name: 'Contradictory unfinished Turn Thread',
-        visibility: 'workspace',
-        conversationId: null,
-      })
-    ).value;
-    const turnId = allocateEntityId('tu');
-    controlStoreFor(workspace).write((tx) => {
-      const owner = { kind: 'workspace' as const, workspaceId };
-      const row = readThreadRow(tx, owner, thread.id)!;
-      createTurn({ tx, owner, contentRoot: null, now: AT, requestId: null, generation: 1 }, row, {
-        turn: {
-          id: turnId,
-          threadId: thread.id,
-          owner,
-          triggerActor: { kind: 'user', id: ownerId },
-          error: null,
-          configVersion: null,
-          startedAt: AT,
-          completedAt: null,
-          durationMs: null,
-        },
-        preview: 'Unfinished turn',
-        start: false,
-        captureCoverage: null,
-      });
-    });
-    await expect(
-      runStagedWorkspaceWrite((tx) => {
-        settleRestoredWork(
-          {
-            tx,
-            owner: { kind: 'workspace', workspaceId },
-            contentRoot: null,
-            now: AT,
-            requestId: null,
-          },
-          workspaceId,
-          ADMIN_ACTOR,
-          'single-workspace-restore'
-        );
-      })
-    ).rejects.toMatchObject({ code: 'recovery_required' });
-    const verifyDb = new Database(wsDbPath(), { fileMustExist: true });
-    try {
-      expect(
-        controlStoreFor(verifyDb).read(
-          (tx) => readTurnRow(tx, { kind: 'workspace', workspaceId }, turnId)?.state
-        )
-      ).toBe('Queued');
-    } finally {
-      verifyDb.close();
-    }
-  }
-
-  // (c) Contradictory pending Gate in a single-Workspace backup.
-  {
-    await fixture.close();
-    fixture = createStorageFixture([ownerId, adminId]);
-    const { dataRoot, workspaceId } = fixture;
     const client = getCoreStorageClient(dataRoot);
     const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
     const created = await client.write(target, goalOperations.ops['goal.create'], {
@@ -1565,22 +1496,84 @@ it('single-workspace-restore refuses contradictory non-terminal Task, unfinished
       actor,
       operation: 'goal.create',
       requestId: randomUUID(),
-      intent: 'Contradictory pending Gate on single-Workspace restore',
+      intent: 'Contradictory stopping Task on single-Workspace restore',
     });
     const { goalId, threadId } = created.value.goal!;
-    const proposed = await client.write(target, goalOperations.ops['goal.change.propose'], {
-      workspaceId,
-      threadId,
-      goalId,
-      caller,
-      actor,
-      operation: 'goal.change.propose',
-      requestId: randomUUID(),
-      summary: 'Pending board change',
-      applyDirectly: false,
-      operations: [{ op: 'card.create', description: 'Pending card', disposition: 'selected' }],
+    const cardId = (
+      await client.write(target, goalOperations.ops['goal.card.create'], {
+        workspaceId,
+        threadId,
+        goalId,
+        caller,
+        actor,
+        operation: 'goal.card.create',
+        requestId: randomUUID(),
+        description: 'Stopping Task lacks staged NanoHost proof on single-Workspace restore',
+        disposition: 'selected',
+      })
+    ).value.cards[0]!.cardId;
+    const taskThread = (
+      await client.write(target, threadCommandOperations.ops.open, {
+        owner: { kind: 'workspace', workspaceId },
+        contentRoot: dataRoot,
+        caller,
+        actor: { kind: 'user', id: ownerId },
+        authentication: null,
+        userId: ownerId,
+        requestId: randomUUID(),
+        name: 'Contradictory Stopping Task',
+        visibility: 'workspace',
+        conversationId: null,
+      })
+    ).value;
+    const taskKey = { workspaceId, threadId: taskThread.id, taskId: taskThread.id };
+    const stoppingTurnId = allocateEntityId('tu');
+    controlStoreFor(workspace).write((tx) => {
+      const writer = {
+        tx,
+        owner: { kind: 'workspace' as const, workspaceId },
+        contentRoot: null,
+        now: AT,
+        requestId: null,
+        generation: 1,
+      };
+      createTask(writer, workspaceId, {
+        goalId,
+        cardId,
+        threadId: taskThread.id,
+        turnId: stoppingTurnId,
+        continuesTurnId: null,
+        dependencies: [],
+        taskSequence: 1,
+        cardRevision: 1,
+        intentRevision: 1,
+        role: 'worker',
+        deliveryItemId: null,
+        requirementRevision: 0,
+        cadenceTickAt: null,
+        attempts: [
+          {
+            turnId: stoppingTurnId,
+            continuesTurnId: null,
+            dependencies: [],
+            taskSequence: 1,
+            cardRevision: 1,
+            intentRevision: 1,
+            role: 'worker',
+            deliveryItemId: null,
+            requirementRevision: 0,
+            cadenceTickAt: null,
+          },
+        ],
+      });
+      const createdTask = readTask(tx, taskKey)!;
+      stopTask(writer, createdTask, {
+        actor: { kind: 'user', id: ownerId },
+        reason: 'Cancelled before cut',
+        target: 'Cancelled',
+      });
+      expect(readTask(tx, taskKey)?.fact.state).toBe('Stopping');
     });
-    const gateId = proposed.value.requests.find((r) => r.state === 'pending')!.requestId;
     await expect(
       runStagedWorkspaceWrite((tx) => {
         settleRestoredWork(
@@ -1599,14 +1592,125 @@ it('single-workspace-restore refuses contradictory non-terminal Task, unfinished
     ).rejects.toMatchObject({ code: 'recovery_required' });
     const verifyDb = new Database(wsDbPath(), { fileMustExist: true });
     try {
-      expect(
-        verifyDb
-          .prepare('SELECT state FROM pending_requests WHERE request_id = ?')
-          .pluck()
-          .get(gateId)
-      ).toBe('pending');
+      expect(controlStoreFor(verifyDb).read((tx) => readTask(tx, taskKey)?.fact.state)).toBe(
+        'Stopping'
+      );
     } finally {
       verifyDb.close();
     }
+  }
+});
+
+it('single-workspace-restore seals unfinished Turns and pending Gates via W1 when no non-terminal Goal Task exists', async () => {
+  const caller = {
+    kind: 'user' as const,
+    userId: ownerId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
+  const actor = { kind: 'session' as const, userId: ownerId };
+  const { dataRoot, workspaceId, workspace } = fixture;
+  const client = getCoreStorageClient(dataRoot);
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+
+  const chatThread = (
+    await client.write(target, threadCommandOperations.ops.open, {
+      owner: { kind: 'workspace', workspaceId },
+      contentRoot: dataRoot,
+      caller,
+      actor: { kind: 'user', id: ownerId },
+      authentication: null,
+      userId: ownerId,
+      requestId: randomUUID(),
+      name: 'Historical unfinished Turn Thread',
+      visibility: 'workspace',
+      conversationId: null,
+    })
+  ).value;
+  const turnId = allocateEntityId('tu');
+  controlStoreFor(workspace).write((tx) => {
+    const owner = { kind: 'workspace' as const, workspaceId };
+    const row = readThreadRow(tx, owner, chatThread.id)!;
+    createTurn({ tx, owner, contentRoot: null, now: AT, requestId: null, generation: 1 }, row, {
+      turn: {
+        id: turnId,
+        threadId: chatThread.id,
+        owner,
+        triggerActor: { kind: 'user', id: ownerId },
+        error: null,
+        configVersion: null,
+        startedAt: AT,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Unfinished turn in historical backup',
+      start: false,
+      captureCoverage: null,
+    });
+  });
+
+  const created = await client.write(target, goalOperations.ops['goal.create'], {
+    workspaceId,
+    caller,
+    actor,
+    operation: 'goal.create',
+    requestId: randomUUID(),
+    intent: 'Open Goal with pending Gate and no non-terminal Task',
+  });
+  const { goalId, threadId } = created.value.goal!;
+  const proposed = await client.write(target, goalOperations.ops['goal.change.propose'], {
+    workspaceId,
+    threadId,
+    goalId,
+    caller,
+    actor,
+    operation: 'goal.change.propose',
+    requestId: randomUUID(),
+    summary: 'Pending board change in historical backup',
+    applyDirectly: false,
+    operations: [{ op: 'card.create', description: 'Pending card', disposition: 'selected' }],
+  });
+  const gateId = proposed.value.requests.find((r) => r.state === 'pending')!.requestId;
+
+  let interruptedTurnIds: string[] = [];
+  await runStagedWorkspaceWrite((tx) => {
+    interruptedTurnIds = settleRestoredWork(
+      {
+        tx,
+        owner: { kind: 'workspace', workspaceId },
+        contentRoot: null,
+        now: AT,
+        requestId: null,
+      },
+      workspaceId,
+      ADMIN_ACTOR,
+      'single-workspace-restore'
+    );
+  });
+  expect(interruptedTurnIds).toEqual([turnId]);
+
+  const verifyDb = new Database(wsDbPath(), { fileMustExist: true });
+  try {
+    controlStoreFor(verifyDb).read((tx) => {
+      expect(countUnfinishedWorkInTx(tx, workspaceId)).toBe(0);
+      expect(readTurnRow(tx, { kind: 'workspace', workspaceId }, turnId)).toMatchObject({
+        state: 'Failed',
+        turn: { error: { code: 'restored_from_snapshot' } },
+      });
+      expect(selectGateRow(tx, gateId)).toMatchObject({
+        state: 'ended',
+        invalidating_event: 'workspace-restored',
+        disposition_reason: 'workspace-restored',
+      });
+      expect(readGoal(tx, { workspaceId, goalId })?.goal).toMatchObject({
+        stopping: null,
+        disposition: {
+          kind: 'failed',
+          reason: 'restored_from_snapshot',
+        },
+      });
+    });
+  } finally {
+    verifyDb.close();
   }
 });
