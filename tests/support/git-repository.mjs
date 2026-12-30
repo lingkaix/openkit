@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { administratorCliCommand } from '../../scripts/check-generated-files.mjs';
 
 /** A local history with an initial main commit and a fixture-only author. */
 export function repository(t) {
@@ -34,7 +35,18 @@ export function repository(t) {
 
 /** Give a synthetic release its own buildable CLI source, using the real bundle arguments. */
 export function prepareOperationsSource(dir) {
+  const [bin, ...args] = administratorCliCommand();
   const options = { cwd: dir, stdio: 'pipe' };
+  const { packageManager } = JSON.parse(
+    readFileSync(new URL('../../package.json', import.meta.url), 'utf8')
+  );
+  writeFileSync(
+    join(dir, 'package.json'),
+    JSON.stringify({
+      packageManager,
+      scripts: { 'bundle:openkit': `'${bin.replaceAll("'", "'\\''")}' ${args.join(' ')}` },
+    })
+  );
   execFileSync('pnpm', ['install', '--lockfile-only', '--offline', '--ignore-scripts'], options);
   mkdirSync(join(dir, 'skills/openkit-ops'), { recursive: true });
   writeFileSync(
