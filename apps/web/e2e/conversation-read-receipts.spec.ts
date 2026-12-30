@@ -95,3 +95,85 @@ test('records an actually displayed reply and retains it after Core restart', as
     await stack.stop();
   }
 });
+
+/** Keeps the message timestamp on one line while a long Agent name wraps on a 360 px phone. */
+test('keeps the message time on one line while a long Agent name wraps at 360 px', async ({
+  page,
+}) => {
+  const longAgentName = '负责调查问题的团队成员 Alexandra Thomas – coordinator for operations';
+  const stack = await startWorkerWebStack();
+  const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
+
+  try {
+    const workspaceId = stack.demo?.workspaceId;
+    if (!workspaceId) throw new Error('The server stack created no Demo Workspace.');
+    const thread = await client.operations['thread.create']({
+      workspaceId,
+      name: 'Phone message header wrap',
+      visibility: 'workspace',
+    });
+    const selector = { workspaceId, threadId: thread.id };
+    const turn = await client.operations['turn.start']({
+      ...selector,
+      agentId: 'agent_codex_host',
+      modelId: STAND_IN_LOGICAL_MODEL.id,
+      input: 'Reply briefly for the 360 px header check.',
+    });
+    await expect
+      .poll(
+        async () => {
+          const { items } = await client.operations['thread.items'](selector);
+          return items.some(
+            (item) =>
+              item.turnId === turn.id &&
+              item.type === 'assistant-message' &&
+              item.status === 'completed' &&
+              item.text.trim().length > 0
+          );
+        },
+        { timeout: 20_000 }
+      )
+      .toBe(true);
+
+    await page.route('**/api/app/operations/thread.dashboard', async (route) => {
+      const response = await route.fetch();
+      const dashboard = (await response.json()) as {
+        participants?: { kind?: string; displayName?: string }[];
+      };
+      for (const participant of dashboard.participants ?? []) {
+        if (participant.kind === 'agent') participant.displayName = longAgentName;
+      }
+      await route.fulfill({ response, json: dashboard });
+    });
+
+    await page.setViewportSize({ width: 360, height: 800 });
+    await signInStandInOwner(stack, page);
+    await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
+
+    const message = page.getByRole('article', { name: `Message from ${longAgentName}` });
+    await expect(message).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+
+    const layout = await message.evaluate((article, expectedAuthor) => {
+      const time = article.querySelector('time[datetime]');
+      const author = Array.from(article.querySelectorAll('span')).find(
+        (span) => span.textContent === expectedAuthor
+      );
+      if (!time || !author) throw new Error('Message header is missing author or time.');
+      const timeRect = time.getBoundingClientRect();
+      return {
+        authorLines: author.getClientRects().length,
+        timeLines: time.getClientRects().length,
+        timeRight: timeRect.right,
+        timeText: time.textContent ?? '',
+      };
+    }, longAgentName);
+
+    expect(layout.authorLines).toBeGreaterThan(1);
+    expect(layout.timeLines).toBe(1);
+    expect(layout.timeRight).toBeLessThanOrEqual(360);
+    expect(layout.timeText.trim().length).toBeGreaterThan(0);
+  } finally {
+    await stack.stop();
+  }
+});

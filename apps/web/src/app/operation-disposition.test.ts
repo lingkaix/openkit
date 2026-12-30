@@ -79,6 +79,15 @@ describe('operation disposition guard', () => {
     });
   });
 
+  it('publishes workspace.archive and workspace.unarchive through selected Workspace settings', () => {
+    for (const key of ['workspace.archive', 'workspace.unarchive'] as const) {
+      expect(OPERATION_DISPOSITIONS.find((row) => row.key === key)).toEqual({
+        key,
+        disposition: { kind: 'live', surface: 'settings' },
+      });
+    }
+  });
+
   it('fails a missing key, a duplicate key, and an unknown disposition', () => {
     const [sample, ...rest] = OPERATION_DISPOSITIONS;
     expect(sample).toBeDefined();
