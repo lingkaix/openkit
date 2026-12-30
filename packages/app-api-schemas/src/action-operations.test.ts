@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import { supplyReadSet } from '../test-support/supply.js';
 import { ACTION_OPERATION_DEFINITIONS } from './action-operations.js';
 import { CATALOG_OPERATION_DEFINITIONS } from './catalog-operations.js';
 import { SERVER_MCP_OPERATION_DEFINITIONS } from './server-mcp-operations.js';
@@ -181,7 +182,7 @@ describe('external Actions operation schemas', () => {
       allowedTools: ['search_issues'],
       bindingRevision: 1,
       enabled: true,
-      expectedRevision: 2,
+      expectedReadSet: supplyReadSet(2),
       requestId: REQUEST_ID,
       schemaPolicy: 'pinned' as const,
       personActions: {

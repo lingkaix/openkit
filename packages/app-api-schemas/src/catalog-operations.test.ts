@@ -1,5 +1,6 @@
 import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
+import { supplyReadSet } from '../test-support/supply.js';
 import { AGENT_OPERATION_DEFINITIONS } from './agent-operations.js';
 import { CATALOG_OPERATION_DEFINITIONS } from './catalog-operations.js';
 import {
@@ -11,13 +12,15 @@ import { SERVER_MCP_OPERATION_DEFINITIONS } from './server-mcp-operations.js';
 import { WORKER_OPERATION_DEFINITIONS } from './worker-operations.js';
 
 describe('Agent, Worker and resource catalog definitions', () => {
+  const expectedReadSet = supplyReadSet(1);
+
   it('bounds public Skill import IDs at 255 ASCII characters', () => {
     const schema = CATALOG_OPERATION_DEFINITIONS['catalog.skill-import'].inputSchema;
     const input = {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       requestId: '00000000-0000-4000-8000-000000000001',
       displayName: 'Proof',
-      expectedRevision: 1,
+      expectedReadSet,
       tree: [{ kind: 'file', path: 'SKILL.md', contentBase64: 'cHJvb2Y=' }],
     };
     expect(schema.safeParse({ ...input, id: 'a'.repeat(255) }).success).toBe(true);
@@ -31,7 +34,7 @@ describe('Agent, Worker and resource catalog definitions', () => {
       const input = {
         workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
         requestId: '00000000-0000-4000-8000-000000000001',
-        expectedRevision: 1,
+        expectedReadSet,
         ...(command === 'select' ? { digest, expectedCurrentDigest: null } : {}),
         ...(command === 'pin' ? { digest: null, expectedPinDigest: null } : {}),
         ...(command === 'purge' ? { digest } : {}),
@@ -50,7 +53,7 @@ describe('Agent, Worker and resource catalog definitions', () => {
     const input = {
       workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
       requestId: '00000000-0000-4000-8000-000000000001',
-      expectedRevision: 1,
+      expectedReadSet,
       tree: [{ kind: 'file', path: 'SKILL.md', contentBase64: 'cHJvb2Y=' }],
     };
     expect(schema.safeParse({ ...input, displayName: character.repeat(256) }).success).toBe(true);
@@ -96,13 +99,13 @@ describe('Agent, Worker and resource catalog definitions', () => {
       'catalog.skill-update-check': { skillId: 'proof', digest },
       'catalog.skill-content-read': { skillId: 'proof', digest, path: 'SKILL.md' },
       'catalog.skill-diff': { skillId: 'proof', baseDigest: digest, candidateDigest: digest },
-      'catalog.skill-remove': { skillId: 'proof', expectedRevision: 1 },
-      'catalog.skill-purge': { skillId: 'proof', digest, expectedRevision: 1 },
-      'catalog.skill-import': { displayName: 'Proof', expectedRevision: 1, tree },
+      'catalog.skill-remove': { skillId: 'proof', expectedReadSet },
+      'catalog.skill-purge': { skillId: 'proof', digest, expectedReadSet },
+      'catalog.skill-import': { displayName: 'Proof', expectedReadSet, tree },
       'catalog.skill-candidate-submit': {
         skillId: 'proof',
         baseDigest: digest,
-        expectedRevision: 1,
+        expectedReadSet,
         summary: 'Proof candidate',
         tree,
       },
@@ -110,55 +113,55 @@ describe('Agent, Worker and resource catalog definitions', () => {
         candidateId: 'cand_00000000-0000-755a-9cf1-f372129db2e4',
         decision: 'promoted',
         expectedCurrentDigest: digest,
-        expectedRevision: 1,
+        expectedReadSet,
       },
       'catalog.skill-candidate-withdraw': {
         candidateId: allocateEntityId('cand'),
-        expectedRevision: 1,
+        expectedReadSet,
       },
       'catalog.skill-select': {
         skillId: 'proof',
         digest,
         expectedCurrentDigest: digest,
-        expectedRevision: 1,
+        expectedReadSet,
       },
       'catalog.skill-pin': {
         skillId: 'proof',
         digest: null,
         expectedPinDigest: null,
-        expectedRevision: 1,
+        expectedReadSet,
       },
       'catalog.mcp-list': {},
       'catalog.mcp-create': {
         displayName: 'Proof MCP',
-        expectedRevision: 1,
+        expectedReadSet,
         allowedTools: ['proof'],
         declaration: { kind: 'http', endpoint: 'https://example.com/mcp' },
       },
       'catalog.mcp-stage-version': {
         mcpId: 'proof',
         displayName: 'Proof MCP',
-        expectedRevision: 1,
+        expectedReadSet,
         allowedTools: ['proof'],
         declaration: { kind: 'http', endpoint: 'https://example.com/mcp' },
       },
-      'catalog.mcp-remove': { mcpId: 'proof', expectedRevision: 1 },
+      'catalog.mcp-remove': { mcpId: 'proof', expectedReadSet },
       'catalog.mcp-select': {
         mcpId: 'proof',
         digest,
         expectedCurrentDigest: null,
-        expectedRevision: 1,
+        expectedReadSet,
       },
       'catalog.mcp-binding': {
         mcpId: 'proof',
         allowedTools: ['proof'],
         bindingRevision: 1,
         enabled: false,
-        expectedRevision: 1,
+        expectedReadSet,
         schemaPolicy: 'tracking',
       },
       'catalog.plugin-list': {},
-      'catalog.plugin-import': { expectedRevision: 1, tree },
+      'catalog.plugin-import': { expectedReadSet, tree },
     } satisfies Record<keyof typeof definitions, unknown>;
     for (const id of Object.keys(definitions)) {
       const definition = OPERATION_DEFINITIONS[id as keyof typeof definitions];
@@ -195,7 +198,7 @@ describe('Agent, Worker and resource catalog definitions', () => {
       CATALOG_OPERATION_DEFINITIONS['catalog.mcp-select'].inputSchema,
       ['workspaceId', 'requestId']
     );
-    expect(model.safeParse({ mcpId: 'proof', digest, expectedRevision: 1 }).success).toBe(false);
+    expect(model.safeParse({ mcpId: 'proof', digest, expectedReadSet }).success).toBe(false);
   });
 
   it('admits null pin removal and refuses null default selection through complete and model inputs', () => {
@@ -204,7 +207,7 @@ describe('Agent, Worker and resource catalog definitions', () => {
       skillId: 'proof',
       digest: null,
       expectedPinDigest: null,
-      expectedRevision: 1,
+      expectedReadSet,
       requestId: '00000000-0000-4000-8000-000000000001',
     };
     expect(
@@ -216,7 +219,7 @@ describe('Agent, Worker and resource catalog definitions', () => {
         skillId: input.skillId,
         digest: null,
         expectedCurrentDigest: null,
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         requestId: input.requestId,
       }).success
     ).toBe(false);
@@ -229,7 +232,7 @@ describe('Agent, Worker and resource catalog definitions', () => {
         skillId: 'proof',
         digest: null,
         expectedCurrentDigest: null,
-        expectedRevision: 1,
+        expectedReadSet,
       }).success
     ).toBe(false);
     expect(
@@ -237,7 +240,7 @@ describe('Agent, Worker and resource catalog definitions', () => {
         skillId: 'proof',
         digest: `sha256:${'a'.repeat(64)}`,
         expectedCurrentDigest: null,
-        expectedRevision: 1,
+        expectedReadSet,
       }).success
     ).toBe(true);
   });

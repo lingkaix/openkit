@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { supplyReadSet } from '../test-support/supply.js';
 import { McpCatalogEntrySchema, UpdateMcpBindingRequestSchema } from './resource-catalog.js';
 import { WorkspaceWorkerMcpServerSchema } from './workers.js';
 
@@ -10,7 +11,7 @@ const shapes = [
       allowedTools: ['echo'],
       bindingRevision: 1,
       enabled: true,
-      expectedRevision: 2,
+      expectedReadSet: supplyReadSet(2),
       requestId: '00000000-0000-4000-8000-000000000019',
       schemaPolicy: 'tracking',
     },
