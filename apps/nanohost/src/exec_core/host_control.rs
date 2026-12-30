@@ -2172,10 +2172,6 @@ impl HostControl {
                         });
                     }
                 }
-                KernelAction::EndGeneration { reason } => {
-                    let invalidations = self.close_epoch(reason);
-                    out.extend(invalidations);
-                }
             }
         }
         #[cfg(test)]

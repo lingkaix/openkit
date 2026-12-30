@@ -436,10 +436,6 @@ pub(super) enum KernelAction {
     PriorEpochReconciledOmitted {
         id: String,
     },
-    #[allow(dead_code)]
-    EndGeneration {
-        reason: &'static str,
-    },
 }
 
 /// Distinguishes primary object execution from Sandbox Stop execution inside the reducer (I8, I9).
@@ -3589,23 +3585,15 @@ mod tests {
         } else {
             (finish, absent)
         };
-        let ended = |work: &[KernelAction]| matches!(work, [KernelAction::EndGeneration { .. }]);
         let mut actions = work_actions(kernel.decide(first, 300_002));
-        if ended(&actions) {
-            return;
-        }
         if absent_first {
             assert!(actions.is_empty(), "Create has not joined: {actions:?}");
         }
         actions.extend(work_actions(kernel.decide(second, 300_003)));
-        if ended(&actions) {
-            return;
-        }
         assert!(
             matches!(actions.as_slice(), [KernelAction::StopObject {
                 id, kind: HostObjectKind::Sandbox, spec, attempt, ..
             }] if id == &original.id && spec == &original.spec && *attempt > create_id),
-            "A1: expected one exact Stop or Epoch end after Create cancellation, got {actions:?}"
         );
 
         // A real Stop with an unknown result still owns its slot and volume.
@@ -3621,9 +3609,6 @@ mod tests {
             300_004,
         );
         let stopped = work_actions(stopped);
-        if ended(&stopped) {
-            return;
-        }
         assert!(stopped.is_empty(), "T21: no proof of release: {stopped:?}");
         let mut pending = withdraw();
         pending.push(sandbox_obj("free-a", "other-a", Run));
@@ -3673,8 +3658,6 @@ mod tests {
         assert!(
             release.iter().any(|action| matches!(action,
                 KernelAction::StopObject { id, .. } if id == "old"
-            ) || matches!(action, KernelAction::EndGeneration { .. })),
-            "B9: absent must drive exact release or end the Epoch: {release:?}"
         );
     }
 
@@ -4434,11 +4417,6 @@ mod tests {
         let mut t = 2_000;
         while t < 60_000 {
             let actions = kernel.decide(KernelEvent::Tick, t);
-            assert!(
-                !actions
-                    .iter()
-                    .any(|a| matches!(a, KernelAction::EndGeneration { .. }))
-            );
             t += 2_000;
         }
         let actions = kernel.decide(KernelEvent::Tick, 60_000);
