@@ -1748,10 +1748,10 @@ jobs:
         with:
           cache: false
           install_args: node
-      - name: Install the checksum-bound inventory scanner
+      - name: Install checksum-bound inventory and workflow tools
         if: github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.direct != 'true'
         run: |
-          node scripts/install-security-tools.mjs --tool osv-scanner --directory "${RUNNER_TEMP}/security-tools"
+          node scripts/install-security-tools.mjs --all --directory "${RUNNER_TEMP}/security-tools"
           echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
