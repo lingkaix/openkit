@@ -1,3 +1,4 @@
+import { AgentEnvironmentBuildEgressSchema } from '@openkit/config-schema/build-egress';
 import {
   ArtifactIdSchema,
   compareCodeUnits,
@@ -274,6 +275,7 @@ function createWorkerEnvironmentImageDeclarationSchema(
           arguments: z.record(z.string().regex(BuildArgumentNamePattern), z.string()).default({}),
           contextDigest: z.literal(EmptyBuildContextDigest),
           contextRef: z.literal(EmptyBuildContextRef),
+          egress: AgentEnvironmentBuildEgressSchema,
           input: z
             .object({
               content: contentSchema,

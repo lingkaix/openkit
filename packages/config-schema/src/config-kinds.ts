@@ -21,7 +21,6 @@ import {
 import { AuthoredAgentMcpEntrySchema, AuthoredAgentSkillEntrySchema } from './agent.js';
 import {
   AgentEnvironmentBinarySchema,
-  AgentEnvironmentBuildEgressSchema,
   AgentEnvironmentCredentialDeclarationSchema,
   AgentEnvironmentCredentialRequirementSchema,
   AgentEnvironmentDockerfileInputSchema,
@@ -32,6 +31,7 @@ import {
   WorkerSandboxAccessSchema,
 } from './agent-environment.js';
 import { SECRET_SHAPED_BUILD_ARGUMENT_PATTERN } from './build-argument-pattern.js';
+import { AgentEnvironmentBuildEgressSchema } from './build-egress.js';
 import {
   ClosedAuthorityExtensionEnvelopeSchema,
   CONFIG_KIND_IDS,

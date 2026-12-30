@@ -26,6 +26,7 @@ import {
 import { z } from 'zod';
 import { ConnectorDigestSchema, ConnectorIdSchema } from './action-declaration.js';
 import { SECRET_SHAPED_BUILD_ARGUMENT_PATTERN } from './build-argument-pattern.js';
+import { AgentEnvironmentBuildEgressSchema } from './build-egress.js';
 import { NativeLogMaxBytesSchema } from './server.js';
 import { WORKER_RUNTIME_CREDENTIAL_FILE_PATH_SCHEMA } from './worker-credentials.js';
 

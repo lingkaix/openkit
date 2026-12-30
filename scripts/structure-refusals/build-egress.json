@@ -1,0 +1,12 @@
+[
+  {
+    "scope": "packages/config-schema/src/agent-environment.ts",
+    "literal": "const AgentEnvironmentBuildEgressSchema =",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/worker-environment.ts",
+    "literal": "host: z.union([z.hostname(), z.ipv4(), z.ipv6()])",
+    "allowedModules": []
+  }
+]

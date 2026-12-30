@@ -1,6 +1,7 @@
 export * from './agent.js';
 export * from './agent-environment.js';
 export * from './boot.js';
+export * from './build-egress.js';
 export * from './catalog.js';
 export * from './config-bundle.js';
 export * from './config-kinds.js';

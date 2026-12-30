@@ -12,6 +12,10 @@
       "types": "./dist/action-declaration.d.ts",
       "default": "./dist/action-declaration.js"
     },
+    "./build-egress": {
+      "types": "./dist/build-egress.d.ts",
+      "default": "./dist/build-egress.js"
+    },
     "./config-bundle": {
       "types": "./dist/config-bundle.d.ts",
       "default": "./dist/config-bundle.js"

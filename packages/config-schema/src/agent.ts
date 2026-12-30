@@ -7,7 +7,6 @@ import { z } from 'zod';
 import { ConnectorIdSchema } from './action-declaration.js';
 import {
   AgentEnvironmentBinarySchema,
-  AgentEnvironmentBuildEgressSchema,
   AgentEnvironmentCredentialDeclarationSchema,
   AgentEnvironmentCredentialRequirementSchema,
   AgentEnvironmentDockerfileInputSchema,
@@ -18,6 +17,7 @@ import {
   WorkerSandboxAccessSchema,
 } from './agent-environment.js';
 import { SECRET_SHAPED_BUILD_ARGUMENT_PATTERN } from './build-argument-pattern.js';
+import { AgentEnvironmentBuildEgressSchema } from './build-egress.js';
 import { ProviderReadinessSchema } from './provider.js';
 import { ResourceDigestSchema } from './resource-catalog.js';
 import { AGENT_CONNECTORS_FEATURE, isRegisteredRequiredFeature } from './schema-evolution.js';
