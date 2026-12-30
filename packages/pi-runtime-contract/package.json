@@ -14,5 +14,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "biome check .",
     "format": "biome check --write ."
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12"
   }
 }

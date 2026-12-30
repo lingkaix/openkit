@@ -16,7 +16,7 @@
 - `src/bin/openkit-pi-runtime-host.ts`: the entry. It takes no arguments and turns off Pi's update check, telemetry and online features.
 - `src/host.ts`: `PiRuntimeHost`, the states of the session and the Turn, setup and cancellation.
 - `src/channel.ts`: requests, responses, events, framing and redaction.
-- `src/identity.ts`: the session path, the handle, its digest and the resume proof.
+- `src/identity.ts`: session file allocation and resume proof. The private contract encodes and checks the handle and its digest.
 - `src/outcome.ts`: the outcome of a Turn and the closed list of failure reasons.
 - `src/capability-mcp.ts`: the managed MCP servers over the servers of the user, their setup state, redaction, and longer wait times for the managed Knowledge calls.
 - `src/test-support/`: loopback inference and capability servers and a process client for tests.

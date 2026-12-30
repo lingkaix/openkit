@@ -1,0 +1,37 @@
+[
+  {
+    "scope": "packages/pi-runtime-host/src/identity.ts",
+    "literal": "interface PiSessionHandle {",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/pi-runtime-host/src/identity.ts",
+    "literal": "function encodePiSessionHandle(",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/pi-runtime-host/src/identity.ts",
+    "literal": "function digestPiSessionHandle(",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/pi-runtime-host/src/identity.ts",
+    "literal": "function requirePiSessionPath(",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/pi-runtime-host/src/identity.ts",
+    "literal": "const PI_SESSION_HEADER_MAX_BYTES =",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/worker-shim/src/adapters/pi.ts",
+    "literal": "function requireHandlePath(",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/worker-shim/src/adapters/pi.ts",
+    "literal": "const HEADER_MAX_BYTES =",
+    "allowedModules": []
+  }
+]

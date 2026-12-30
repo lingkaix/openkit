@@ -2,11 +2,10 @@
 import { mkdir, mkdtemp, realpath, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { digestPiSessionHandle, encodePiSessionHandle } from '@openkit/pi-runtime-contract';
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   allocatePiSessionPath,
-  digestPiSessionHandle,
-  encodePiSessionHandle,
   PiSessionIdentityError,
   parsePiSessionHandle,
   provePiSessionHeader,

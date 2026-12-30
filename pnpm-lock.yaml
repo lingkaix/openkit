@@ -500,7 +500,11 @@ importers:
         specifier: ^3.3.1
         version: 3.3.1
 
-  packages/pi-runtime-contract: {}
+  packages/pi-runtime-contract:
+    devDependencies:
+      '@types/node':
+        specifier: ^26.6.12
+        version: 26.6.12
 
   packages/pi-runtime-host:
     dependencies:

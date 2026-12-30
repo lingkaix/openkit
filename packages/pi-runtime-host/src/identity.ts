@@ -1,5 +1,13 @@
 import { O_NOFOLLOW, O_NONBLOCK, O_RDONLY } from 'node:constants';
 import { lstat, mkdir, mkdtemp, open } from 'node:fs/promises';
+import { dirname, join, relative, resolve, sep } from 'node:path';
+import {
+  decodePiSessionHandle,
+  decodePiSessionHeader,
+  isPiSessionPath,
+  PI_SESSION_HEADER_MAX_BYTES,
+  type PiSessionHandle,
+} from '@openkit/pi-runtime-contract';
 
 /** Failure of an exact identity proof; the message never carries file content. */
 export class PiSessionIdentityError extends Error {
@@ -7,6 +15,17 @@ export class PiSessionIdentityError extends Error {
     super(message);
     this.name = 'PiSessionIdentityError';
   }
+}
+
+/** Maps the retained handle checks to the host's identity failures before opening a session. */
+export function parsePiSessionHandle(encoded: string, stateRoot: string): PiSessionHandle {
+  const handle = decodePiSessionHandle(encoded, stateRoot);
+  if (handle === 'malformed') throw new PiSessionIdentityError('Pi session handle is malformed.');
+  if (handle === 'noncanonical')
+    throw new PiSessionIdentityError('Pi session handle is not canonical.');
+  if (handle === 'outside')
+    throw new PiSessionIdentityError('Pi session path is outside its retained state root.');
+  return handle;
 }
 
 /**
@@ -73,10 +92,10 @@ export async function provePiSessionHeader(
     file = await open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     const stats = await file.stat();
     if (!stats.isFile() || stats.size <= 0) throw new Error('not a nonempty file');
+    const bytes = Buffer.alloc(Math.min(stats.size, PI_SESSION_HEADER_MAX_BYTES + 1));
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+    const header = decodePiSessionHeader(bytes.subarray(0, bytesRead));
     if (
-      !isRecord(header) ||
-      header.type !== 'session' ||
-      typeof header.id !== 'string' ||
       header.id.trim().length === 0 ||
       header.cwd !== expectedCwd ||
       (expectedSessionId !== undefined && header.id !== expectedSessionId)
@@ -94,9 +113,11 @@ export async function provePiSessionHeader(
 /** Rejects symbolic-link or non-directory ancestors beneath the admitted state root. */
 async function requirePiSessionAncestors(stateRoot: string, path: string): Promise<void> {
   const root = resolve(stateRoot);
-  const selected = requirePiSessionPath(root, path);
+  if (!isPiSessionPath(root, path)) {
+    throw new PiSessionIdentityError('Pi session path is outside its retained state root.');
+  }
   await requirePiDirectory(root);
-  const child = relative(root, dirname(selected));
+  const child = relative(root, dirname(path));
   let current = root;
   if (!child) return;
   for (const segment of child.split(sep)) {

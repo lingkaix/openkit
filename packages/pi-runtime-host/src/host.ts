@@ -20,10 +20,13 @@ import {
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
 import {
+  digestPiSessionHandle,
+  encodePiSessionHandle,
   type HostErrorCode,
   PI_FAILED_REASONS,
   PI_INTERRUPT_REASON,
   type PiFailureReason,
+  type PiSessionHandle,
 } from '@openkit/pi-runtime-contract';
 import {
   REASONING_EFFORT_LEVELS,
@@ -43,9 +46,6 @@ import {
 } from './channel.ts';
 import {
   allocatePiSessionPath,
-  digestPiSessionHandle,
-  encodePiSessionHandle,
-  type PiSessionHandle,
   PiSessionIdentityError,
   parsePiSessionHandle,
   provePiSessionHeader,

@@ -4,6 +4,9 @@ import { lstat, open } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { type Duplex, PassThrough } from 'node:stream';
 import {
+  decodePiSessionHandle,
+  decodePiSessionHeader,
+  digestPiSessionHandle,
   PI_CHANNEL_FRAME_MAX_BYTES,
   PI_CHANNEL_REQUEST_MAX_BYTES,
   PI_FAILED_REASONS,
@@ -11,6 +14,8 @@ import {
   PI_PROMPT_MAX_BYTES,
   PI_RESULT_CONTENT_MAX_BYTES,
   PI_SESSION_HANDLE_MAX_BYTES,
+  PI_SESSION_HEADER_MAX_BYTES,
+  type PiSessionHandle,
 } from '@openkit/pi-runtime-contract';
 import { isRecord, type ReasoningEffort, ReasoningEffortSchema } from '@openkit/protocol';
 import {
@@ -110,7 +115,7 @@ interface PiModel {
 }
 
 /** Canonical handle proved before a resume is allowed to spawn or prompt. */
-interface ProvedResume {
+interface ProvedResume extends PiSessionHandle {
   readonly text: string;
 }
 
@@ -1663,15 +1668,17 @@ async function proveResumeReference(
   ) {
     throw new PiAdapterError('Pi resume handle is malformed.');
   }
+  const handle = decodePiSessionHandle(text, stateRoot);
+  if (handle === 'malformed') throw new PiAdapterError('Pi resume handle is malformed.');
+  if (handle === 'noncanonical') throw new PiAdapterError('Pi resume handle is not canonical.');
+  if (handle === 'outside')
+    throw new PiAdapterError('Pi resume handle is outside its retained state root.');
   await proveHeader(stateRoot, handle);
-  return { ...handle, text: canonical };
+  return { ...handle, text };
 }
 
 /** Proves the session header id and cwd without reading the retained history. */
-async function proveHeader(
-  stateRoot: string,
-  handle: { cwd: string; path: string; sessionId: string }
-): Promise<void> {
+async function proveHeader(stateRoot: string, handle: PiSessionHandle): Promise<void> {
   await requireAncestors(resolve(stateRoot), handle.path);
   let file: Awaited<ReturnType<typeof open>> | null = null;
   try {
@@ -1680,9 +1687,9 @@ async function proveHeader(
     if (!stats.isFile() || stats.size <= 0) {
       throw new PiAdapterError('Pi session header proof failed.');
     }
-    if (!isRecord(header) || header.type !== 'session' || typeof header.id !== 'string') {
-      throw new PiAdapterError('Pi session header proof failed.');
-    }
+    const bytes = Buffer.alloc(Math.min(stats.size, PI_SESSION_HEADER_MAX_BYTES + 1));
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+    const header = decodePiSessionHeader(bytes.subarray(0, bytesRead));
     if (header.id !== handle.sessionId) {
       throw new PiAdapterError('Pi resume handle names another conversation.');
     }
@@ -1907,6 +1914,7 @@ function readReadyText(
   if (!HANDLE_DIGEST.test(value.digest)) {
     return { identity: true, pending: false, text: null, trusted: false };
   }
+  const digest = digestPiSessionHandle(value.handle);
   if (digest !== value.digest || (expected !== null && value.handle !== expected)) {
     return { identity: true, pending: false, text: null, trusted: false };
   }
