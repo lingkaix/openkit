@@ -13,7 +13,7 @@ import {
   selectConnectorOffMain,
   stageConnectorOffMain,
 } from '../catalog/supply-storage.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import { createAuditOperations } from '../entry/audit-operations.js';
 import { createActionCalls } from '../generative-kernel/action-calls.js';
 import { createActionOperations } from '../generative-kernel/action-operations.js';
@@ -127,11 +127,7 @@ async function setup() {
     });
     const owner = {
       dataRoot,
-      runtimeConfig: createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: startup.initialSnapshot,
-        s2ConfigActive: startup.s2ConfigActive,
-      }),
+      runtimeConfig: startup.runtimeConfig,
       readers: {},
     };
     const actions = createActionCalls(owner, {

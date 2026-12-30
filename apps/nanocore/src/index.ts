@@ -134,15 +134,13 @@ const boot = await runBootPhases({
       critical: true,
       run: async () => {
         bootReleaseIdentity = readBootReleaseIdentity();
-        const startup = loadStartupBootAndConfig({
-          dataRoot,
-          env: process.env,
-        });
+        const startup = loadStartupBootAndConfig({ dataRoot, env: process.env, facts });
         mode = startup.mode;
         configureCoreStorageMode(dataRoot, mode);
         resolveBetterAuthSecret(process.env, mode);
         const initialSnapshot = startup.initialSnapshot;
         listeners = await prepareListeners(process.env, mode, initialSnapshot.openKitConfig);
+        runtimeConfig = startup.runtimeConfig;
         for (const { message } of initialSnapshot.diagnostics) console.warn(message);
         return { status: 'ok' };
       },

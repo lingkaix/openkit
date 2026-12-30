@@ -25,7 +25,7 @@ import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readine
 import { composeCore } from '../composition/compose.js';
 import { providerKindDescriptor } from '../config/config-kind-descriptors.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -122,11 +122,7 @@ async function bootRealComposedCore(mode: 'local' | 'server' = 'local') {
       ...(mode === 'server' ? { BETTER_AUTH_SECRET: '0'.repeat(32) } : {}),
     },
   });
-  const runtimeConfig = createRuntimeConfigManager({
-    dataRoot,
-    initialSnapshot: startup.initialSnapshot,
-    s2ConfigActive: startup.s2ConfigActive,
-  });
+  const { runtimeConfig } = startup;
 
   const composition = composeCore(
     {

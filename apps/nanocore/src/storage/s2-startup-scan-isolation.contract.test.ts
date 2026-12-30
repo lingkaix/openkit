@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { isScopeAdmitted, scopeAuthorityFailure } from '../bootstrap/readiness.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   applyStandingConfig,
   copyRoot,
@@ -45,16 +45,10 @@ function wsDbPathFor(dataRoot: string, workspaceId: string): string {
 }
 
 function createHydrationRuntime(dataRoot: string) {
-  const { initialSnapshot } = loadStartupBootAndConfig({
+  return loadStartupBootAndConfig({
     dataRoot,
-    hasActiveS2Config: true,
     env: { BETTER_AUTH_SECRET: 's2-startup-scan-isolation-secret-0123456789abcdef' },
-  });
-  return createRuntimeConfigManager({
-    dataRoot,
-    initialSnapshot,
-    s2ConfigActive: true,
-  });
+  }).runtimeConfig;
 }
 
 async function copySeededRoot(): Promise<string> {

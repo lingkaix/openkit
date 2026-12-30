@@ -18,7 +18,7 @@ import { createDiagnosticsModule } from '../composition/diagnostics.js';
 import { createGatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -152,11 +152,7 @@ const operations = () => {
   const { dataRoot } = fixture;
   const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
   return createVaultOperationImplementations({
-    runtimeConfigManager: createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
-    }),
+    runtimeConfigManager: startup.runtimeConfig,
     coreDb: { dataRoot },
     dataRoot,
     vaultUnlockState: vault,

@@ -8,7 +8,9 @@ import type { CoreClient } from '@openkit/core-client';
 import type { BootProcessEnv } from '../config/boot-config.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import {
+  loadStartupBootAndConfig,
   type RuntimeConfigManager,
+  type StartupConfigResolution,
   selectAdmittedTurnConfigRefs,
 } from '../config/runtime-config.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
@@ -18,10 +20,10 @@ import { configStorageOperations } from '../storage-operations/config.js';
 /** Test-only secret matching `test-support/core-process.ts` for server-mode roots without explicit `env`. */
 const FIXTURE_AUTH_SECRET = 'core-process-fixture-only-secret-at-least-32-characters';
 
-export interface OpenRuntimeConfigOptions extends ManagerOptions {
+export interface OpenRuntimeConfigOptions {
   readonly dataRoot: string;
   readonly env?: BootProcessEnv | undefined;
-  readonly mode?: StartupMode | undefined;
+  readonly mode?: StartupConfigResolution['mode'] | undefined;
   /** Hydrate committed S2 SQLite standing configuration revisions after opening (default: true). */
   readonly hydrate?: boolean | undefined;
   readonly signal?: AbortSignal | undefined;
@@ -35,7 +37,7 @@ export interface OpenRuntimeConfigOptions extends ManagerOptions {
 export async function openRuntimeConfig(
   options: OpenRuntimeConfigOptions
 ): Promise<RuntimeConfigManager> {
-  const { dataRoot, env, mode, hydrate = true, signal, ...managerOptions } = options;
+  const { dataRoot, env, mode, hydrate = true, signal } = options;
   const resolvedEnv: BootProcessEnv =
     env !== undefined
       ? mode !== undefined
@@ -46,6 +48,7 @@ export async function openRuntimeConfig(
           BETTER_AUTH_SECRET: process.env.BETTER_AUTH_SECRET ?? FIXTURE_AUTH_SECRET,
           ...(mode !== undefined ? { OPENKIT_CORE_MODE: mode } : {}),
         };
+  const { runtimeConfig } = loadStartupBootAndConfig({ dataRoot, env: resolvedEnv });
   if (hydrate) {
     await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig, signal);
   }

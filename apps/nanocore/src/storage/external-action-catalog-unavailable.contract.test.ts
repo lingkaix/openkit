@@ -19,7 +19,7 @@ import {
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
 import { composeCore } from '../composition/compose.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -120,11 +120,7 @@ describe('External Action fail-closed 503 when Workspace SQLite Supply catalog i
       dataRoot,
       env: { OPENKIT_CORE_MODE: 'local' },
     });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
-    });
+    const { runtimeConfig } = startup;
 
     const composition = composeCore(
       {

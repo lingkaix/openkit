@@ -155,11 +155,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       dataRoot,
       env: { OPENKIT_CORE_MODE: 'local' },
     });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
-    });
+    const { runtimeConfig } = startup;
     let tlsRenewCount = 0;
 
     try {
@@ -443,11 +439,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const bootId = createBootId();
       const stopping = new AbortController();
       const vault = createVaultUnlockState({ dataRoot });
-      const runtimeConfig = createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: startup.initialSnapshot,
-        s2ConfigActive: startup.s2ConfigActive,
-      });
+      const { runtimeConfig } = startup;
       const composition = composeCore(
         {
           dataRoot,
@@ -614,11 +606,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     const bootId = createBootId();
     const stopping = new AbortController();
     const vault = createVaultUnlockState({ dataRoot });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
-    });
+    const { runtimeConfig } = startup;
     const composition = composeCore(
       {
         dataRoot,
@@ -832,11 +820,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const bootId = createBootId();
       const stopping = new AbortController();
       const vault = createVaultUnlockState({ dataRoot });
-      const runtimeConfig = createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: startup.initialSnapshot,
-        s2ConfigActive: startup.s2ConfigActive,
-      });
+      const { runtimeConfig } = startup;
       const composition = composeCore(
         {
           dataRoot,
@@ -1538,11 +1522,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     const bootId = createBootId();
     const stopping = new AbortController();
     const vault = createVaultUnlockState({ dataRoot });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
-    });
+    const { runtimeConfig } = startup;
     const composition = composeCore(
       {
         dataRoot,
@@ -1808,11 +1788,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     const bootId = createBootId();
     const stopping = new AbortController();
     const vault = createVaultUnlockState({ dataRoot });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
-    });
+    const { runtimeConfig } = startup;
     const composition = composeCore(
       {
         dataRoot,
@@ -2015,11 +1991,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         dataRoot,
         env: { OPENKIT_CORE_MODE: 'local' },
       });
-      const runtimeConfig = createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: startup.initialSnapshot,
-        s2ConfigActive: startup.s2ConfigActive,
-      });
+      const { runtimeConfig } = startup;
       const composition = composeCore(
         {
           dataRoot,
@@ -2277,11 +2249,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       dataRoot: serverRoot,
       env: { OPENKIT_CORE_MODE: 'server', BETTER_AUTH_SECRET: 's'.repeat(40) },
     });
-    const srvRuntime = createRuntimeConfigManager({
-      dataRoot: serverRoot,
-      initialSnapshot: srvStartup.initialSnapshot,
-      s2ConfigActive: srvStartup.s2ConfigActive,
-    });
+    const srvRuntime = srvStartup.runtimeConfig;
     try {
       const srvComp = composeCore(
         {
@@ -2517,11 +2485,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
     };
 
     try {
-      const seedRuntime = createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: startup.initialSnapshot,
-        s2ConfigActive: startup.s2ConfigActive,
-      });
+      const seedRuntime = startup.runtimeConfig;
       const seeded = openClientForRuntime(seedRuntime);
       for (const module of seeded.composition.modules) await module.recover?.();
 

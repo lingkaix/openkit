@@ -12,7 +12,7 @@ import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import { ADMINISTRATION_TOOL_NAMES } from '../administration/administration-tools.js';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { composeCore } from '../composition/compose.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -334,11 +334,7 @@ function composeUnavailableOperations(): readonly JsonOperationId[] {
         bootId,
         releaseIdentity: readBootReleaseIdentity().build,
         releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-        runtimeConfig: createRuntimeConfigManager({
-          dataRoot,
-          initialSnapshot: startup.initialSnapshot,
-          s2ConfigActive: startup.s2ConfigActive,
-        }),
+        runtimeConfig: startup.runtimeConfig,
         vault,
         fileAdmission: new FileStorageAdmission(dataRoot, () => BigInt(DEFAULT_FILE_RESERVE_BYTES)),
         readiness: () => computeBootReadinessSnapshot({ bootId }),

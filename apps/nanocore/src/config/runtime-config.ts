@@ -616,30 +616,44 @@ export interface StartupConfigResolution {
   readonly mode: CoreMode;
   readonly boot: ResolvedBootConfig | null;
   readonly initialSnapshot: RuntimeConfigSnapshot;
+  readonly runtimeConfig: RuntimeConfigManager;
   readonly s2ConfigActive: boolean;
 }
 
 /**
- * Real NanoCore startup entry point for pre-database boot configuration (S2 §§4.6, 5.4).
- *
- * Refuses any Data Root that still carries an earlier-release marker, then loads Boot and the
- * S2 SQLite standing-configuration snapshot. This release never boots a legacy file root.
+ * Resolve Boot and construct its unhydrated manager before opening storage. Recovery installs
+ * the committed revisions later. NanoHost facts become available only after composition.
  */
 export function loadStartupBootAndConfig(options: {
   readonly dataRoot: string;
   readonly env?: BootProcessEnv | undefined;
-  readonly hasActiveS2Config?: boolean | undefined;
+  readonly facts?: Pick<
+    RuntimeConfigManagerOptions,
+    'readNanoHostResidentTurnLimit' | 'readNanoHostSandboxCapacity'
+  >;
 }): StartupConfigResolution {
   const { dataRoot, env = process.env as BootProcessEnv } = options;
   assertEarlierReleaseRootRefused(dataRoot);
   const boot = loadBootConfig({ dataRoot, env });
   const initialSnapshot = createBootRuntimeConfigSnapshot(dataRoot, boot);
+  const runtimeConfig = createRuntimeConfigManager({
+    dataRoot,
+    initialSnapshot,
+    s2ConfigActive: true,
+    get readNanoHostResidentTurnLimit() {
+      return options.facts?.readNanoHostResidentTurnLimit;
+    },
+    get readNanoHostSandboxCapacity() {
+      return options.facts?.readNanoHostSandboxCapacity;
+    },
+  });
   return {
     authority: 's2-sqlite',
     mode: boot.launchView.mode,
     boot,
     initialSnapshot,
-    s2ConfigActive: true,
+    runtimeConfig,
+    s2ConfigActive: runtimeConfig.hasActiveS2Config(),
   };
 }
 
