@@ -8,16 +8,12 @@ import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
 } from '../auth/access-token.js';
-import { readAuthSecurityPostureOffMain } from '../auth/identity-storage.js';
 import {
-  insertOpenKitAccessTokenRecordInTx,
-  revokeOpenKitAccessTokenRecordInTx,
-  rotateOpenKitAccessTokenRecordInTx,
-} from '../auth/identity-tx.js';
-import { controlStoreFor } from '../storage/control-store.js';
+  applyAccessTokenLifecycleOffMain,
+  readAuthSecurityPostureOffMain,
+} from '../auth/identity-storage.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { createStorageFixture, seedFixtureUsers } from '../storage/test-support/storage-fixture.js';
 import {
   disposeCores,
   ok,
@@ -25,6 +21,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import {
   isBackupInspectionEnvironmentError,
   summarizeDataRootBackups,
@@ -79,49 +76,49 @@ describe('security posture backup environment classification and token inventory
 
   // A-IDN-7. The administrator needs to see every usable token during rotation.
   it('counts active tokens and predecessors in grace, excluding ended and revoked tokens', async () => {
-    const ownerUserId = allocateEntityId('usr');
-    const fixture = createStorageFixture([ownerUserId]);
+    const fixture = await createLocalWorkspaceFixture();
     try {
-      seedFixtureUsers(fixture);
-      const store = controlStoreFor(fixture.core);
-      const tokenId = allocateEntityId('tok');
-      const successorId = allocateEntityId('tok');
-      const at = (seconds: number) => new Date(Date.UTC(2027, 0, 1, 12, 0, seconds));
-      const usable = async (seconds: number) => {
-        const posture = await readAuthSecurityPostureOffMain(fixture.dataRoot, {
-          serverMode: true,
-          now: at(seconds),
-        });
+      const { dataRoot, memberIds } = fixture;
+      const actor = { kind: 'local', userId: memberIds[0]! } as const;
+      const token = () => ({
+        tokenId: allocateEntityId('tok'),
+        tokenHash: hashOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret()),
+      });
+      const usable = async (now: Date) => {
+        const posture = await readAuthSecurityPostureOffMain(dataRoot, { serverMode: true, now });
         return posture.accessTokens.usableCount;
       };
-      store.write((tx) =>
-        insertOpenKitAccessTokenRecordInTx(tx, {
-          tokenId,
-          tokenHash: hashOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret()),
-          ownerUserId,
-          issuerRef: { kind: 'user', id: ownerUserId },
-          principalRef: { kind: 'integration', id: tokenId },
-          scope: 'user',
-          workspaceIds: [],
-          issuedAt: at(0).toISOString(),
-          expiresAt: at(3600).toISOString(),
-        })
-      );
-      expect(await usable(1)).toBe(1);
-      store.write((tx) =>
-        rotateOpenKitAccessTokenRecordInTx(tx, tokenId, {
-          graceSeconds: 60,
-          now: at(10),
-          successor: {
-            tokenId: successorId,
-            tokenHash: hashOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret()),
-          },
-        })
-      );
-      expect(await usable(69)).toBe(2);
-      expect(await usable(71)).toBe(1);
-      store.write((tx) => revokeOpenKitAccessTokenRecordInTx(tx, successorId, at(72)));
-      expect(await usable(73)).toBe(0);
+      const original = token();
+      const issued = await applyAccessTokenLifecycleOffMain(dataRoot, {
+        kind: 'issue',
+        actor,
+        token: original,
+        ownerUserId: actor.userId,
+        scope: 'user',
+        workspaceIds: [],
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      });
+      expect(issued.kind).toBe('issue');
+      expect(await usable(new Date())).toBe(1);
+      const successor = token();
+      const rotated = await applyAccessTokenLifecycleOffMain(dataRoot, {
+        kind: 'rotate',
+        actor,
+        tokenId: original.tokenId,
+        graceSeconds: 60,
+        successor,
+      });
+      if (rotated.kind !== 'rotate') throw new Error('Expected a rotation.');
+      const started = Date.parse(rotated.value.record.issuedAt);
+      expect(await usable(new Date(started + 59_000))).toBe(2);
+      expect(await usable(new Date(started + 61_000))).toBe(1);
+      const revoked = await applyAccessTokenLifecycleOffMain(dataRoot, {
+        kind: 'revoke',
+        actor,
+        tokenId: successor.tokenId,
+      });
+      expect(revoked.kind).toBe('revoke');
+      expect(await usable(new Date(started + 62_000))).toBe(0);
     } finally {
       await fixture.close();
     }
