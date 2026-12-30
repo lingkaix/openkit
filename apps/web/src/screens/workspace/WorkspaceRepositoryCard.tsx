@@ -4,24 +4,26 @@ import { useMutation } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { Button, Card, InlineAlert, TextField } from '../../primitives';
-import { useWorkspaceAcceptsChanges } from '../chat/data';
+import { useWorkspaceAcceptsChanges, type WorkspaceChangeStateProjection } from '../chat/data';
 
 type RepositorySupply = NonNullable<OperationOutput<'workspace.read'>['repositorySupply']>;
 
 /** Edits the one Workspace repository using the loaded catalog revision. */
 export function WorkspaceRepositoryCard({
   workspaceId,
+  directWorkspace,
   repository,
   disconnected,
   refresh,
 }: {
   workspaceId: string;
+  directWorkspace?: WorkspaceChangeStateProjection | null;
   repository: RepositorySupply;
   disconnected: boolean;
   refresh: () => Promise<unknown>;
 }) {
   const client = useCoreClient();
-  const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId);
+  const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId, directWorkspace);
   const [urlDraft, setUrlDraft] = useState('');
   const [branch, setBranch] = useState('');
   const url = repository.state === 'configured' ? repository.url : urlDraft.trim();
@@ -84,14 +86,15 @@ export function WorkspaceRepositoryCard({
               <Button
                 size="sm"
                 isDisabled={disabled || !url}
-                onPress={() =>
+                onPress={() => {
+                  if (disabled || !url) return;
                   mutation.mutate({
                     workspaceId,
                     expectedReadSet: repository.readSet,
                     url,
                     ...(branch.trim() ? { branch: branch.trim() } : {}),
-                  })
-                }
+                  });
+                }}
               >
                 {mutation.isPending
                   ? 'Saving repository…'

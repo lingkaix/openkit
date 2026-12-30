@@ -63,6 +63,7 @@ export function GeneralSettingsScreen() {
   const { failed: disconnected } = useConnection();
 
   const [displayName, setDisplayName] = useState('');
+  const [archivingWorkspaceId, setArchivingWorkspaceId] = useState<string | null>(null);
 
   useEffect(() => {
     if (workspace.data?.name) {
@@ -75,12 +76,25 @@ export function GeneralSettingsScreen() {
   const workspaceSummary = summaries.data?.find((item) => item.workspace.id === workspaceId);
   const deletionOutcome = deleteWorkspace.isSuccess ? deleteWorkspace.data.deletion : null;
   const deletionVariables = deleteWorkspace.variables ?? null;
+  const rawAcceptsChanges = useWorkspaceAcceptsChanges(workspaceId, workspace.data);
+  const deletionPending = Boolean(workspace.data?.deletionPending);
+  const settledArchived = !deletionPending && !rawAcceptsChanges;
+  const archiving =
+    !settledArchived &&
+    !deletionPending &&
+    Boolean(workspaceId && archivingWorkspaceId === workspaceId);
+  const acceptsChanges = rawAcceptsChanges && !archiving;
+  const effectiveWorkspace =
+    archiving && workspace.data
+      ? { ...workspace.data, status: 'archived' as const }
+      : workspace.data;
 
   function retry() {
     void workspace.refetch();
   }
 
   function save() {
+    if (!acceptsChanges || expired || disconnected || updateName.isPending) return;
     const next = displayName.trim();
     if (!next || !workspaceId) return;
     updateName.mutate(next);
@@ -91,7 +105,6 @@ export function GeneralSettingsScreen() {
   }
 
   const dirty = Boolean(workspace.data && displayName.trim() !== workspace.data.name);
-  const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId, workspace.data);
   const saveDisabled =
     !acceptsChanges ||
     expired ||
@@ -174,7 +187,10 @@ export function GeneralSettingsScreen() {
                   }
                 />
               ) : updateName.isError ? (
-                <InlineAlert message="Couldn't save that display name." onRetry={save} />
+                <InlineAlert
+                  message="Couldn't save that display name."
+                  onRetry={acceptsChanges ? save : undefined}
+                />
               ) : null}
               <div className="flex justify-end gap-2">
                 <ActionButton
@@ -195,6 +211,7 @@ export function GeneralSettingsScreen() {
             <WorkspaceRepositoryCard
               key={workspace.data.id}
               workspaceId={workspace.data.id}
+              directWorkspace={effectiveWorkspace}
               repository={workspace.data.repositorySupply}
               disconnected={disconnected}
               refresh={workspace.refetch}
@@ -205,8 +222,12 @@ export function GeneralSettingsScreen() {
             disconnected={disconnected}
           />
           <WorkspaceLifecycleSection
+            archived={settledArchived}
+            archiving={archiving}
             disconnected={disconnected}
             deleteWorkspace={deleteWorkspace}
+            onArchiving={() => setArchivingWorkspaceId(workspace.data.id)}
+            onReopened={() => setArchivingWorkspaceId(null)}
             registryRevision={workspaceSummary?.registryRevision ?? null}
             relation={workspaceSummary ?? null}
             workspace={workspace.data}
@@ -287,14 +308,22 @@ export function useCanManageWorkspaceLifecycle(
 
 /** Selected-Workspace lifecycle controls governed by the multi-user Workspace owner. */
 function WorkspaceLifecycleSection({
+  archived,
+  archiving,
   deleteWorkspace,
   disconnected,
+  onArchiving,
+  onReopened,
   registryRevision,
   relation,
   workspace,
 }: {
+  archived: boolean;
+  archiving: boolean;
   deleteWorkspace: ReturnType<typeof useDeleteWorkspace>;
   disconnected: boolean;
+  onArchiving: () => void;
+  onReopened: () => void;
   registryRevision: number | null;
   relation: WorkspaceLifecycleRelation | null;
   workspace: ExtendedWorkspaceRecord;
@@ -302,10 +331,8 @@ function WorkspaceLifecycleSection({
   const personal = workspace.kind === 'personal';
   const canManage = useCanManageWorkspaceLifecycle(relation ?? workspace);
   const refreshLifecycleState = useRefreshWorkspaceLifecycleState(workspace.id);
-  const [archivingWorkspaceId, setArchivingWorkspaceId] = useState<string | null>(null);
   const deletionPending = Boolean(workspace.deletionPending);
-  const archived = workspace.status === 'archived';
-  const archiving = !archived && !deletionPending && archivingWorkspaceId === workspace.id;
+  const lifecycleWorkspace = archived ? { ...workspace, status: 'archived' as const } : workspace;
 
   return (
     <section className="flex flex-col gap-3" aria-labelledby="settings-lifecycle">
@@ -354,7 +381,7 @@ function WorkspaceLifecycleSection({
                 key={`reopen-archiving:${workspace.id}`}
                 archiving
                 disconnected={disconnected}
-                onReopened={() => setArchivingWorkspaceId(null)}
+                onReopened={onReopened}
                 triggerLabel="Reopen Workspace"
                 workspace={workspace}
               />
@@ -365,9 +392,9 @@ function WorkspaceLifecycleSection({
             <ReopenWorkspaceDialog
               key={`reopen:${workspace.id}`}
               disconnected={disconnected}
-              onReopened={() => setArchivingWorkspaceId(null)}
+              onReopened={onReopened}
               triggerLabel="Reopen Workspace"
-              workspace={workspace}
+              workspace={lifecycleWorkspace}
             />
           ) : (
             <StatusLight tone="neutral">Archived, read only</StatusLight>
@@ -376,7 +403,7 @@ function WorkspaceLifecycleSection({
           <ArchiveWorkspaceDialog
             key={`archive:${workspace.id}`}
             disconnected={disconnected}
-            onArchiving={() => setArchivingWorkspaceId(workspace.id)}
+            onArchiving={onArchiving}
             workspace={workspace}
           />
         ) : (

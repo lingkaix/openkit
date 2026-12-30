@@ -1351,4 +1351,191 @@ describe('Workspace lifecycle settings', () => {
     ).toBeInTheDocument();
     expect(reopenDialog.textContent).not.toMatch(/0 Automations/i);
   });
+
+  it('applies one read-only judgment across Display name and Repository under opposite fresh and stale reads and stops failed rename retry after archiving', async () => {
+    const user = userEvent.setup();
+    const repositoryReadSet = {
+      expectedRevision: `sha256:${'7'.repeat(64)}`,
+      targetGeneration: `sha256:${'e'.repeat(64)}`,
+      dependencies: [],
+    };
+    const repositorySupply = {
+      state: 'empty' as const,
+      revision: repositoryReadSet.expectedRevision,
+      readSet: repositoryReadSet,
+    };
+    const idlePreview = {
+      workspaceId: WORKSPACE_ID,
+      action: 'workspace.archive' as const,
+      confirmationRequired: false,
+      confirmationDigest: `sha256:${'8'.repeat(64)}`,
+      affected: {
+        goals: [],
+        cards: [],
+        tasks: [],
+        threads: [],
+        turns: [],
+        workers: [],
+        pendingRequests: [],
+        totalAffectedCount: 0,
+        runningCount: 0,
+        hasRunningDescendants: false,
+        enabledAutomationCount: 0,
+        connectedChannelCount: 0,
+      },
+    };
+    let listedWorkspace: WorkspaceRecord = {
+      ...WORKSPACE,
+      status: 'active',
+      updatedAt: '2026-12-01T00:00:00.000Z',
+    };
+    let directWorkspace: WorkspaceRecord = {
+      ...WORKSPACE,
+      status: 'archived',
+      updatedAt: '2026-12-02T00:00:00.000Z',
+    };
+    const supplyRepository = vi.fn();
+    const updateWorkspace = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(500, 'Temporary rename failure.'))
+      .mockImplementation((input: { name: string }) => {
+        const updated: WorkspaceRecord = {
+          ...WORKSPACE,
+          name: input.name,
+          status: 'active',
+          updatedAt: '2026-12-06T00:00:00.000Z',
+        };
+        listedWorkspace = updated;
+        directWorkspace = updated;
+        return Promise.resolve(updated);
+      });
+    const archiveWorkspace = vi.fn().mockImplementation(() => {
+      const archived: WorkspaceRecord = {
+        ...WORKSPACE,
+        status: 'archived',
+        updatedAt: '2026-12-05T00:00:00.000Z',
+      };
+      listedWorkspace = archived;
+      directWorkspace = archived;
+      return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'archived' as const });
+    });
+    const unarchiveWorkspace = vi.fn().mockImplementation(() => {
+      directWorkspace = {
+        ...WORKSPACE,
+        status: 'active',
+        updatedAt: '2026-12-05T00:10:00.000Z',
+      };
+      listedWorkspace = {
+        ...WORKSPACE,
+        status: 'archived',
+        updatedAt: '2026-12-05T00:00:00.000Z',
+      };
+      return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'active' as const });
+    });
+
+    useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
+    const { queryClient } = renderSettings(
+      makeClient({
+        'work.cascade-preview': vi.fn().mockResolvedValue(idlePreview),
+        'workspace.archive': archiveWorkspace,
+        'workspace.unarchive': unarchiveWorkspace,
+        'workspace.update': updateWorkspace,
+        'workspace.repository-supply': supplyRepository,
+        'workspace.list': vi
+          .fn()
+          .mockImplementation(() =>
+            Promise.resolve({ items: [workspaceSummary(listedWorkspace)] })
+          ),
+        'workspace.read': vi
+          .fn()
+          .mockImplementation(() => Promise.resolve({ ...directWorkspace, repositorySupply })),
+      })
+    );
+
+    // 1. Newer direct workspace.read is archived while workspace.list is stale active -> both write entries disabled, Reopen available.
+    expect(await screen.findByLabelText('Display name')).toBeDisabled();
+    expect(screen.getByLabelText('Repository URL')).toBeDisabled();
+    expect(screen.getByLabelText('Branch')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Attach repository' })).toBeDisabled();
+    expect(
+      within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' })
+    ).toBeEnabled();
+
+    // 2. Opposite fresh/stale direction: newer workspace.list is archived while direct workspace.read is stale active -> both disabled, Reopen available.
+    directWorkspace = {
+      ...WORKSPACE,
+      status: 'active',
+      updatedAt: '2026-12-02T00:00:00.000Z',
+    };
+    listedWorkspace = {
+      ...WORKSPACE,
+      status: 'archived',
+      updatedAt: '2026-12-03T00:00:00.000Z',
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: settingsKeys.workspace(WORKSPACE_ID) });
+      await queryClient.invalidateQueries({ queryKey: chatKeys.workspaces });
+    });
+    expect(screen.getByLabelText('Display name')).toBeDisabled();
+    expect(screen.getByLabelText('Repository URL')).toBeDisabled();
+    expect(screen.getByLabelText('Branch')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Attach repository' })).toBeDisabled();
+    expect(
+      within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' })
+    ).toBeEnabled();
+
+    // 3. Active Workspace: rename fails -> same-page archive blocks Try again and new workspace.update calls -> Reopen restores active editing even while list is still stale archived.
+    directWorkspace = {
+      ...WORKSPACE,
+      status: 'active',
+      updatedAt: '2026-12-04T00:00:00.000Z',
+    };
+    listedWorkspace = {
+      ...WORKSPACE,
+      status: 'active',
+      updatedAt: '2026-12-04T00:00:00.000Z',
+    };
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: settingsKeys.workspace(WORKSPACE_ID) });
+      await queryClient.invalidateQueries({ queryKey: chatKeys.workspaces });
+    });
+    await waitFor(() => expect(screen.getByLabelText('Display name')).toBeEnabled());
+    expect(screen.getByLabelText('Repository URL')).toBeEnabled();
+
+    await user.clear(screen.getByLabelText('Display name'));
+    await user.type(screen.getByLabelText('Display name'), 'Renamed Trail');
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByText("Couldn't save that display name.")).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled();
+    expect(updateWorkspace).toHaveBeenCalledTimes(1);
+
+    await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Archive Workspace' }));
+    const archiveDialog = await screen.findByRole('dialog', { name: 'Archive Workspace' });
+    await waitFor(() =>
+      expect(within(archiveDialog).getByRole('button', { name: 'Archive Workspace' })).toBeEnabled()
+    );
+    await user.click(within(archiveDialog).getByRole('button', { name: 'Archive Workspace' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Archive Workspace' })).toBeNull()
+    );
+
+    await waitFor(() => expect(screen.getByLabelText('Display name')).toBeDisabled());
+    expect(screen.getByLabelText('Repository URL')).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    expect(updateWorkspace).toHaveBeenCalledTimes(1);
+    expect(supplyRepository).not.toHaveBeenCalled();
+
+    await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' }));
+    const reopenDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
+    await user.click(within(reopenDialog).getByRole('button', { name: 'Reopen Workspace' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Reopen Workspace' })).toBeNull()
+    );
+
+    await waitFor(() => expect(screen.getByLabelText('Display name')).toBeEnabled());
+    expect(screen.getByLabelText('Repository URL')).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    await waitFor(() => expect(updateWorkspace).toHaveBeenCalledTimes(2));
+  });
 });

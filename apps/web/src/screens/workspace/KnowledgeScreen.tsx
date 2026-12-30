@@ -913,7 +913,8 @@ export function KnowledgeScreen() {
           {/* Stay mounted while collapsed. These catalogs use refetchOnMount always, so unmounting would read them again on open. */}
           <section aria-label="Maintain" hidden={!maintainOpen}>
             <KnowledgeSourcesPanel
-              connectionBlocked={connectionBlocked || !acceptsChanges}
+              connectionBlocked={connectionBlocked}
+              writeBlocked={!acceptsChanges}
               workspaceId={workspaceId}
             />
             <KnowledgeRetrievalPanel
@@ -935,7 +936,12 @@ export function KnowledgeScreen() {
         {attention.isLoading ? (
           <Skeleton lines={2} />
         ) : attention.isError ? (
-          <fieldset disabled={entryWriteBlocked || attention.isFetching} className="contents">
+          <fieldset
+            disabled={
+              (acceptsChanges && entryWriteBlocked) || connectionBlocked || attention.isFetching
+            }
+            className="contents"
+          >
             <InlineAlert
               message="Couldn't refresh knowledge proposals."
               onRetry={() => void attention.refetch()}
@@ -977,9 +983,11 @@ export function KnowledgeScreen() {
 function KnowledgeSourcesPanel({
   workspaceId,
   connectionBlocked,
+  writeBlocked = false,
 }: {
   workspaceId: string | null;
   connectionBlocked: boolean;
+  writeBlocked?: boolean;
 }) {
   const queryClient = useQueryClient();
   const sources = useKnowledgeSources(workspaceId);
@@ -988,7 +996,7 @@ function KnowledgeSourcesPanel({
   const [draft, setDraft, clearDraft] = useWorkspaceScoped(workspaceId, EMPTY_SOURCE_DRAFT);
   const [awaiting, setAwaiting] = useState<Record<string, true>>({});
   const catalogRetryBlocked = connectionBlocked || sources.isFetching;
-  const fieldBlocked = connectionBlocked || !workspaceId || sources.isFetching;
+  const fieldBlocked = connectionBlocked || writeBlocked || !workspaceId || sources.isFetching;
   const awaitingThisWorkspace = Boolean(workspaceId && awaiting[workspaceId]);
   const submitBlocked =
     fieldBlocked ||

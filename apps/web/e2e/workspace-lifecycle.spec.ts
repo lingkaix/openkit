@@ -26,12 +26,6 @@ test('refuses direct deletion of an Active Workspace after exact confirmation an
       },
       [demo.workspaceId, demo.personalWorkspaceId]
     );
-    // Initialize the notebook while active so archived Knowledge opens on an empty read-only notebook.
-    await fetch(`${stack.coreUrl}/api/app/operations/knowledge.notebook.list`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ workspaceId: demo.workspaceId, limit: 50 }),
-    });
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(`${stack.webUrl}/settings/general`);
 
@@ -163,11 +157,15 @@ test('archives a Workspace from General settings, groups it under Archived Works
       [demo.workspaceId, demo.personalWorkspaceId]
     );
     // Initialize the notebook while active so archived Knowledge opens on an empty read-only notebook.
-    await fetch(`${stack.coreUrl}/api/app/operations/knowledge.notebook.list`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ workspaceId: demo.workspaceId, limit: 50 }),
-    });
+    const notebookInit = await fetch(
+      `${stack.coreUrl}/api/app/operations/knowledge.notebook.list`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workspaceId: demo.workspaceId, limit: 50 }),
+      }
+    );
+    expect(notebookInit.status, await notebookInit.text()).toBe(200);
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(`${stack.webUrl}/settings/general`);
 

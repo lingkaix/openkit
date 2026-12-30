@@ -451,18 +451,50 @@ export function useWorkspaceSummaries() {
   });
 }
 
+export type WorkspaceChangeStateProjection = {
+  readonly status?: string | null;
+  readonly deletionPending?: boolean;
+  readonly updatedAt?: string | null;
+};
+
 /** Single owner decision for whether a Workspace currently accepts new work or content changes. */
 export function workspaceAcceptsChanges(
-  workspace:
-    | {
-        readonly status?: string | null;
-        readonly deletionPending?: boolean;
-      }
-    | null
-    | undefined
+  workspace: WorkspaceChangeStateProjection | null | undefined
 ): boolean {
   if (!workspace) return true;
   return workspace.status !== 'archived' && workspace.deletionPending !== true;
+}
+
+/**
+ * Reconciles a direct `workspace.read` projection against the discovered `workspace.list`
+ * projection when one read is newer than the other, failing closed on deletion or equal timestamps.
+ */
+export function resolveWorkspaceAcceptsChanges(
+  directWorkspace: WorkspaceChangeStateProjection | null | undefined,
+  discoveredWorkspace: WorkspaceChangeStateProjection | null | undefined
+): boolean {
+  if (directWorkspace?.deletionPending === true || discoveredWorkspace?.deletionPending === true) {
+    return false;
+  }
+  if (directWorkspace && discoveredWorkspace) {
+    const directUpdatedAt = directWorkspace.updatedAt
+      ? Date.parse(directWorkspace.updatedAt)
+      : Number.NaN;
+    const discoveredUpdatedAt = discoveredWorkspace.updatedAt
+      ? Date.parse(discoveredWorkspace.updatedAt)
+      : Number.NaN;
+    if (
+      Number.isFinite(directUpdatedAt) &&
+      Number.isFinite(discoveredUpdatedAt) &&
+      directUpdatedAt !== discoveredUpdatedAt
+    ) {
+      return workspaceAcceptsChanges(
+        directUpdatedAt > discoveredUpdatedAt ? directWorkspace : discoveredWorkspace
+      );
+    }
+    return workspaceAcceptsChanges(directWorkspace) && workspaceAcceptsChanges(discoveredWorkspace);
+  }
+  return workspaceAcceptsChanges(directWorkspace ?? discoveredWorkspace);
 }
 
 /**
@@ -471,21 +503,18 @@ export function workspaceAcceptsChanges(
  */
 export function useWorkspaceAcceptsChanges(
   workspaceId: string | null,
-  directWorkspace?: {
-    readonly status?: string | null;
-    readonly deletionPending?: boolean;
-  } | null
+  directWorkspace?: WorkspaceChangeStateProjection | null
 ): boolean {
   const queryClient = useQueryClient();
   const summaries = useWorkspaceSummaries();
-  if (directWorkspace && !workspaceAcceptsChanges(directWorkspace)) return false;
-  if (!workspaceId) return true;
+  if (!workspaceId) return workspaceAcceptsChanges(directWorkspace);
   const summary = summaries.data?.find((entry) => entry.workspace.id === workspaceId);
-  if (summary) return workspaceAcceptsChanges(summary.workspace);
-  const listed = queryClient
-    .getQueryData<WorkspaceAdmission['workspace'][]>(chatKeys.workspaces)
-    ?.find((entry) => entry.id === workspaceId);
-  return workspaceAcceptsChanges(listed);
+  const listed =
+    summary?.workspace ??
+    queryClient
+      .getQueryData<WorkspaceAdmission['workspace'][]>(chatKeys.workspaces)
+      ?.find((entry) => entry.id === workspaceId);
+  return resolveWorkspaceAcceptsChanges(directWorkspace, listed);
 }
 
 /** True only for an active caller membership, regardless of administrator eligibility. */
