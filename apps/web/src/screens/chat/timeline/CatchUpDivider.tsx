@@ -62,7 +62,7 @@ export function CatchUpDivider({
       data-digest-coverage={shown?.coverage}
       className={
         compact
-          ? '@container absolute inset-x-0 top-full m-0 flex h-7 min-w-0 items-center gap-2 border-0 p-0 text-xs text-fg-muted'
+          ? '@container absolute inset-x-0 top-full m-0 flex h-7 pointer-coarse:mt-2 min-w-0 items-center gap-2 border-0 p-0 text-xs text-fg-muted'
           : 'ok-catch-up ok-voice-fact m-0 min-w-0 border-0 p-0'
       }
       aria-label={timelineCopy.newSinceHere}
@@ -72,9 +72,7 @@ export function CatchUpDivider({
           to={{ pathname: catchUp.pathname, search: catchUp.search }}
           replace
           className={
-            compact
-              ? 'flex h-7 items-center gap-2 whitespace-nowrap after:h-px after:flex-1 after:bg-border-strong'
-              : 'inline-flex items-center'
+            compact ? 'flex h-7 items-center gap-2 whitespace-nowrap' : 'inline-flex items-center'
           }
           aria-keyshortcuts="Control+Shift+3"
           onClick={onActivate}
@@ -82,6 +80,7 @@ export function CatchUpDivider({
           <span className={compact ? 'sr-only @2xs:not-sr-only' : undefined}>
             {timelineCopy.newSinceHere}
           </span>
+          {compact ? <span className="h-px flex-1 bg-border-strong" /> : null}
         </Link>
       </p>
       {compact && shown && (shown.lines.length > 0 || shown.coverage === 'partial') ? (
@@ -112,7 +111,7 @@ function DigestLines({ digest, onJump }: { digest: TimelineDigest; onJump?: () =
       {view.lines.length > 0 ? (
         <ul
           data-digest-lines=""
-          className="m-0 flex w-full basis-full list-none flex-col gap-1 p-0"
+          className="m-0 flex w-full basis-full list-none flex-col gap-1 p-0 pointer-coarse:gap-3.5"
         >
           {view.lines.map((line) => (
             <li key={line.kind}>

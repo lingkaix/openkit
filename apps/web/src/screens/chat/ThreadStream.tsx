@@ -2481,7 +2481,7 @@ export function ThreadStream({
                         : selectedRunLabel(selectedTurn?.status ?? timelineRun?.status)}
                     </p>
                   ) : null}
-                  <div className={assistant ? 'relative mb-5' : undefined}>
+                  <div className={assistant ? 'relative mb-5 pointer-coarse:mb-11' : undefined}>
                     <TurnSeparator
                       label={runSeparatorCopy(timelineRun?.admissionOrder ?? index + 1)}
                     />
@@ -2522,7 +2522,11 @@ export function ThreadStream({
                       const showMark = message && marks.ids.has(item.id);
                       const hidden = showMark && marks.hidden.has(item.id);
                       return (
-                        <div className={assistant && message ? 'relative mb-5' : 'relative'}>
+                        <div
+                          className={
+                            assistant && message ? 'relative mb-5 pointer-coarse:mb-11' : 'relative'
+                          }
+                        >
                           {showMark ? (
                             <span
                               data-unread="true"

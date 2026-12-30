@@ -239,7 +239,7 @@ test('every answer stays in place when two earlier replies are marked unread', a
         await route.fulfill({
           json: {
             scope: 'window',
-            readItemIds: itemIds.filter((id) => !unread.includes(id)),
+            readItemIds: itemIds.filter((id) => ids.includes(id) && !unread.includes(id)),
             unreadItemIds: itemIds.filter((id) => unread.includes(id)),
           },
         });
