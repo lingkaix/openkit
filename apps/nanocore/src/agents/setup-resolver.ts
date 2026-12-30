@@ -532,9 +532,6 @@ type PlanRightSnapshot = {
 function findAgentSetupInputs(snapshot: PlanRightSnapshot, workspaceId: string, agentId: string) {
   const manifest = snapshot.agentManifests.find((candidate) => candidate.id === agentId);
   if (!manifest) return null;
-  const workspaceBinding = snapshot.workspaceConfigs
-    .find((entry) => entry.workspaceId === workspaceId)
-    ?.config.workspace.agents.find((binding) => binding.agentId === agentId);
   return { manifest, workspaceBinding };
 }
 

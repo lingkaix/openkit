@@ -578,9 +578,6 @@ function resolveLiveAgentSetupLimits(
   const snapshot = owner.runtimeConfig.current();
   const manifest = snapshot.agentManifests?.find((entry) => entry.id === agentId);
   if (!manifest) return null;
-  const workspaceConfig = snapshot.workspaceConfigs?.find(
-    (entry) => entry.workspaceId === workspaceId
-  )?.config;
   const workspaceBinding = workspaceConfig?.workspace?.agents?.find(
     (entry) => entry.agentId === agentId
   );
