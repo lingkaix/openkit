@@ -5800,7 +5800,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ? channelsRequested(input.update.channels)
           : 'Workspace metadata updated.',
       });
-      appendAuditEvent(ctx.tx, updateAudit);
       if (input.update.channels !== undefined && channelsDecisionId !== null) {
         const { channels: _prevChannels, ...baseSettings } = identity.settingsHead.document;
         const nextSettingsDoc: WorkspaceSettingsConfigV2 = WorkspaceSettingsConfigV2Schema.parse({
@@ -5827,33 +5826,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             kind: 'workspace',
             workspaceId: input.update.workspaceId,
           }) ?? 'initial';
-        recordProductPermissionDecisionInTx(ctx.tx, {
-          ownerScope: 'workspace',
-          workspaceId: input.update.workspaceId,
-          decision: {
-            decisionId: channelsDecisionId,
-            action: 'workspace.configure',
-            result: 'allow',
-            reasonCode: 'granted',
-            policyEngineVersion: 'nanocore-policy:v1',
-            policySnapshotId,
-            subjectSummary: { principal: { kind: 'human', id: input.caller.userId } },
-            resourceSummary: {
-              kind: 'config',
-              scope: 'workspace',
-              workspaceId: input.update.workspaceId,
-              configKind: 'workspace.settings',
-            },
-            contextSummary: {
-              operation: 'workspace.update',
-              requestId: input.update.requestId,
-              channels: input.update.channels,
-            },
-            enforcementPoint: 'workspace.update@decide',
-            auditEventId: updateAudit.id,
-            now: input.update.updatedAt,
-          },
-        });
         const targetGeneration = readTrustedGenerationDigestInTx(
           ctx,
           'workspace',
@@ -5875,7 +5847,37 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           document: nextSettingsDoc,
           proposer: { kind: 'user', id: input.caller.userId },
           reason: channelsRequested(input.update.channels),
-          recordDecision: () => ({ decisionId: channelsDecisionId, auditEventId: updateAudit.id }),
+          recordDecision: () => {
+            appendAuditEvent(ctx.tx, updateAudit);
+            recordProductPermissionDecisionInTx(ctx.tx, {
+              ownerScope: 'workspace',
+              workspaceId: input.update.workspaceId,
+              decision: {
+                decisionId: channelsDecisionId,
+                action: 'workspace.configure',
+                result: 'allow',
+                reasonCode: 'granted',
+                policyEngineVersion: 'nanocore-policy:v1',
+                policySnapshotId,
+                subjectSummary: { principal: { kind: 'human', id: input.caller.userId } },
+                resourceSummary: {
+                  kind: 'config',
+                  scope: 'workspace',
+                  workspaceId: input.update.workspaceId,
+                  configKind: 'workspace.settings',
+                },
+                contextSummary: {
+                  operation: 'workspace.update',
+                  requestId: input.update.requestId,
+                  channels: input.update.channels,
+                },
+                enforcementPoint: 'workspace.update@decide',
+                auditEventId: updateAudit.id,
+                now: input.update.updatedAt,
+              },
+            });
+            return { decisionId: channelsDecisionId, auditEventId: updateAudit.id };
+          },
           publishedAt: input.update.updatedAt,
           targetGeneration,
           requestKey: `workspace.update:${input.update.workspaceId}:${input.update.requestId}`,
@@ -5885,6 +5887,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             expectedReadSet,
           }),
         });
+      } else {
+        appendAuditEvent(ctx.tx, updateAudit);
       }
       appendAuditEvent(
         ctx.tx,
@@ -10641,57 +10645,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       });
 
       const decisionId = allocateEntityId('pd');
-      const changedFields = existingAttached
-        ? ['locator']
-        : ['id', 'kind', 'locator', 'access', 'sensitivity', 'allowedSlotKinds', 'status'];
-      const audit = prepareAuditEvent({
-        workspaceId: input.workspaceId,
-        category: 'system',
-        action: 'data_source_catalog.authority.update',
-        actor: { kind: 'user', id: input.caller.userId },
-        ...(input.authentication
-          ? {
-              authentication: input.authentication as Parameters<
-                typeof prepareAuditEvent
-              >[0]['authentication'],
-            }
-          : {}),
-        resource: `data-source-catalog:${WORKSPACE_REPOSITORY_SOURCE_ID}`,
-        outcome: 'succeeded',
-        severity: 'info',
-        permissionDecisionId: decisionId,
-        summary: `Workspace data source catalog authority changed for ${WORKSPACE_REPOSITORY_SOURCE_ID}: ${changedFields.join(', ')}. Public commit: ${input.commit}.`,
-      });
-      appendAuditEvent(ctx.tx, audit);
-      recordProductPermissionDecisionInTx(ctx.tx, {
-        ownerScope: 'workspace',
-        workspaceId: input.workspaceId,
-        decision: {
-          decisionId,
-          action: 'workspace.configure',
-          result: 'allow',
-          reasonCode: 'granted',
-          policyEngineVersion: 'nanocore-policy:v1',
-          policySnapshotId: grant.policySnapshotId,
-          ...(grant.evaluatedRules !== undefined ? { evaluatedRules: grant.evaluatedRules } : {}),
-          subjectSummary: { principal: { kind: 'human', id: input.caller.userId } },
-          resourceSummary: {
-            kind: 'config',
-            scope: 'workspace',
-            workspaceId: input.workspaceId,
-            configKind: 'workspace.data-sources',
-          },
-          contextSummary: {
-            operation: 'workspace.repository-supply',
-            repositoryUrl: input.url,
-            commit: input.commit,
-            targetGeneration: grant.generationDigest,
-          },
-          enforcementPoint: 'workspace.repository-supply@decide',
-          auditEventId: audit.id,
-          now: ctx.now,
-        },
-      });
       publishConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
         key: dsKey,
         expectedReadSet: input.expectedReadSet,
@@ -10701,7 +10654,62 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         reason: existingAttached
           ? `Refresh Workspace repository commit to ${input.commit}`
           : `Attach Workspace repository at ${input.commit}`,
-        recordDecision: () => ({ decisionId, auditEventId: audit.id }),
+        recordDecision: () => {
+          const changedFields = existingAttached
+            ? ['locator']
+            : ['id', 'kind', 'locator', 'access', 'sensitivity', 'allowedSlotKinds', 'status'];
+          const audit = prepareAuditEvent({
+            workspaceId: input.workspaceId,
+            category: 'system',
+            action: 'data_source_catalog.authority.update',
+            actor: { kind: 'user', id: input.caller.userId },
+            ...(input.authentication
+              ? {
+                  authentication: input.authentication as Parameters<
+                    typeof prepareAuditEvent
+                  >[0]['authentication'],
+                }
+              : {}),
+            resource: `data-source-catalog:${WORKSPACE_REPOSITORY_SOURCE_ID}`,
+            outcome: 'succeeded',
+            severity: 'info',
+            permissionDecisionId: decisionId,
+            summary: `Workspace data source catalog authority changed for ${WORKSPACE_REPOSITORY_SOURCE_ID}: ${changedFields.join(', ')}. Public commit: ${input.commit}.`,
+          });
+          appendAuditEvent(ctx.tx, audit);
+          recordProductPermissionDecisionInTx(ctx.tx, {
+            ownerScope: 'workspace',
+            workspaceId: input.workspaceId,
+            decision: {
+              decisionId,
+              action: 'workspace.configure',
+              result: 'allow',
+              reasonCode: 'granted',
+              policyEngineVersion: 'nanocore-policy:v1',
+              policySnapshotId: grant.policySnapshotId,
+              ...(grant.evaluatedRules !== undefined
+                ? { evaluatedRules: grant.evaluatedRules }
+                : {}),
+              subjectSummary: { principal: { kind: 'human', id: input.caller.userId } },
+              resourceSummary: {
+                kind: 'config',
+                scope: 'workspace',
+                workspaceId: input.workspaceId,
+                configKind: 'workspace.data-sources',
+              },
+              contextSummary: {
+                operation: 'workspace.repository-supply',
+                repositoryUrl: input.url,
+                commit: input.commit,
+                targetGeneration: grant.generationDigest,
+              },
+              enforcementPoint: 'workspace.repository-supply@decide',
+              auditEventId: audit.id,
+              now: ctx.now,
+            },
+          });
+          return { decisionId, auditEventId: audit.id };
+        },
         publishedAt: ctx.now,
         targetGeneration: grant.generationDigest,
         requestKey: `workspace.repository-supply:${input.workspaceId}:${decisionId}`,
@@ -10894,59 +10902,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ? { kind: 'user', id: input.caller.userId }
           : { kind: 'system', id: 'nanocore', responsibleUserId: null });
       const decisionId = allocateEntityId('pd');
-      const audit = prepareAuditEvent({
-        workspaceId: input.workspaceId,
-        category: 'knowledge',
-        action:
-          input.mode === 'import'
-            ? 'workspace.knowledge-mounts.import'
-            : 'workspace.knowledge-mounts.rollback',
-        actor: actorRef,
-        requestId: input.requestId,
-        outcome: 'succeeded',
-        resource: `workspace:${input.workspaceId}`,
-        severity: 'info',
-        permissionDecisionId: decisionId,
-        summary:
-          input.mode === 'import'
-            ? 'Updated Workspace Knowledge mounts for package import.'
-            : 'Restored prior Workspace Knowledge mounts after aborted package import.',
-      });
-      appendAuditEvent(ctx.tx, audit);
-      recordProductPermissionDecisionInTx(ctx.tx, {
-        ownerScope: 'workspace',
-        workspaceId: input.workspaceId,
-        decision: {
-          decisionId,
-          action: 'knowledge.write',
-          result: 'allow',
-          reasonCode: 'granted',
-          policyEngineVersion: 'nanocore-policy:v1',
-          policySnapshotId: grant.policySnapshotId,
-          ...(grant.evaluatedRules !== undefined ? { evaluatedRules: grant.evaluatedRules } : {}),
-          subjectSummary: {
-            principal:
-              actorRef.kind === 'user'
-                ? { kind: 'human', id: actorRef.id }
-                : { kind: actorRef.kind, id: actorRef.id },
-          },
-          resourceSummary: {
-            kind: 'config',
-            scope: 'workspace',
-            workspaceId: input.workspaceId,
-            configKind: 'workspace.settings',
-          },
-          contextSummary: {
-            operation: 'knowledge.package.import',
-            requestId: input.requestId,
-            mode: input.mode,
-            targetGeneration: grant.generationDigest,
-          },
-          enforcementPoint: 'knowledge.package.import@decide',
-          auditEventId: audit.id,
-          now: ctx.now,
-        },
-      });
       publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
         key: settingsKey,
         expectedReadSet: input.expectedReadSet,
@@ -10963,7 +10918,64 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           input.mode === 'import'
             ? 'Update Workspace Knowledge mounts during package import'
             : 'Restore Workspace Knowledge mounts after aborted package import',
-        recordDecision: () => ({ decisionId, auditEventId: audit.id }),
+        recordDecision: () => {
+          const audit = prepareAuditEvent({
+            workspaceId: input.workspaceId,
+            category: 'knowledge',
+            action:
+              input.mode === 'import'
+                ? 'workspace.knowledge-mounts.import'
+                : 'workspace.knowledge-mounts.rollback',
+            actor: actorRef,
+            requestId: input.requestId,
+            outcome: 'succeeded',
+            resource: `workspace:${input.workspaceId}`,
+            severity: 'info',
+            permissionDecisionId: decisionId,
+            summary:
+              input.mode === 'import'
+                ? 'Updated Workspace Knowledge mounts for package import.'
+                : 'Restored prior Workspace Knowledge mounts after aborted package import.',
+          });
+          appendAuditEvent(ctx.tx, audit);
+          recordProductPermissionDecisionInTx(ctx.tx, {
+            ownerScope: 'workspace',
+            workspaceId: input.workspaceId,
+            decision: {
+              decisionId,
+              action: 'knowledge.write',
+              result: 'allow',
+              reasonCode: 'granted',
+              policyEngineVersion: 'nanocore-policy:v1',
+              policySnapshotId: grant.policySnapshotId,
+              ...(grant.evaluatedRules !== undefined
+                ? { evaluatedRules: grant.evaluatedRules }
+                : {}),
+              subjectSummary: {
+                principal:
+                  actorRef.kind === 'user'
+                    ? { kind: 'human', id: actorRef.id }
+                    : { kind: actorRef.kind, id: actorRef.id },
+              },
+              resourceSummary: {
+                kind: 'config',
+                scope: 'workspace',
+                workspaceId: input.workspaceId,
+                configKind: 'workspace.settings',
+              },
+              contextSummary: {
+                operation: 'knowledge.package.import',
+                requestId: input.requestId,
+                mode: input.mode,
+                targetGeneration: grant.generationDigest,
+              },
+              enforcementPoint: 'knowledge.package.import@decide',
+              auditEventId: audit.id,
+              now: ctx.now,
+            },
+          });
+          return { decisionId, auditEventId: audit.id };
+        },
         publishedAt: ctx.now,
         targetGeneration: grant.generationDigest,
         requestKey: `knowledge.package.import:${input.workspaceId}:${input.requestId}:${input.mode}:${decisionId}`,
