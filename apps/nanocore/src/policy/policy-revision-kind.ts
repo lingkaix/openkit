@@ -1871,17 +1871,6 @@ export function readActiveCompiledPolicyInTx(
       stage: 'load',
     });
   }
-  if (scope.kind === 'server') {
-    try {
-      for (const statement of revision.document.statements) groupWithoutSwitch(statement);
-    } catch (error) {
-      throw new StorageOperationRefusalError(
-        'recovery_required',
-        { owner: 'Policy', check: 'policy-revision-document-validation', stage: 'validate' },
-        { cause: error }
-      );
-    }
-  }
   const compiled = getCachedCompiledPolicyDocument(
     scope.kind,
     revision.documentSchemaVersion,

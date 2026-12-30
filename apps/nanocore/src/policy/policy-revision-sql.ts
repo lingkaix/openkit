@@ -23,6 +23,7 @@ import { StorageOperationRefusalError } from '../storage/storage-operation-refus
 import { type CompiledPolicyDocument, compiledPolicyDocument } from './compiled-policy.js';
 import { corruptPolicyError, readPolicyHeadIdInTx, scopeKey } from './policy-head-read.js';
 import { readAuditEventRowV1, readPermissionDecisionRowV1 } from './retained-records-v1.js';
+import { groupWithoutSwitch } from './statements.js';
 
 export { readPolicyHeadIdInTx };
 
@@ -762,6 +763,9 @@ function reconstructRevisionRowInTx(
   let document: PolicyDocumentV1;
   try {
     document = parsePolicyDocumentForScope(scope, rawDocument);
+    if (scope.kind === 'server') {
+      for (const statement of document.statements) groupWithoutSwitch(statement);
+    }
   } catch (error) {
     throw new StorageOperationRefusalError(
       'recovery_required',

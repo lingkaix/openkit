@@ -174,6 +174,9 @@ function isWorkspaceContainer(
 /** A named feature can be absent from this release even in a well-formed document. */
 export class UnavailablePolicyFeature extends Error {}
 
+/** Reserved Server controls must satisfy exact permission, scope, and lifetime invariants. */
+export class InvalidServerControlError extends Error {}
+
 /** Derives supported points from the same operation definition, without another registry. */
 export function policyOperationDefinition(operation: string): {
   readonly policyOperation: OperationPolicy;
@@ -288,7 +291,7 @@ function serverControl(statement: PolicyDocumentV1['statements'][number]):
   const kind = kinds.has('context-preset') ? 'context-preset' : 'route-group-switch';
   const label = kind === 'context-preset' ? 'Context presets' : 'Route-group switches';
   if (statement.kind !== 'permission')
-    return new Error(`${label} require an ordinary human permission.`);
+    return new InvalidServerControlError(`${label} require an ordinary human permission.`);
   const subject = statement.scope.subjects[0];
   const resource = statement.scope.resources[0];
   const anchor = statement.lifetime.anchor;
@@ -315,7 +318,9 @@ function serverControl(statement: PolicyDocumentV1['statements'][number]):
     (kind === 'route-group-switch' && statement.lifetime.notAfter !== undefined) ||
     statement.lifetime.uses !== undefined
   )
-    return new Error(`${label} require exact human Server control scope and lifetime.`);
+    return new InvalidServerControlError(
+      `${label} require exact human Server control scope and lifetime.`
+    );
   const id = resource.container.id;
   if (kind === 'context-preset') {
     if (!SHIPPED_CONTEXT_PRESETS.some((preset) => preset === id))
