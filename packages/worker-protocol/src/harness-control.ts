@@ -339,19 +339,6 @@ export const HarnessExhaustedBoundSchema = z.enum([
 ]);
 
 /**
- * One fixed warning that stored refusals of earlier releases can carry. No current producer writes it: an MCP entry of the person no longer refuses a Turn.
- * The two literals are retained data, so a stored refusal stays readable only while they are unchanged.
- */
-const HarnessConfigCollisionDiagnosticSchema = z
-  .object({
-    code: z.literal('native_config_collision'),
-    message: z.literal(
-      'Warning: an authored MCP entry conflicts with a protected OpenKit id. Rename the authored entry before retrying this Turn.'
-    ),
-  })
-  .strict();
-
-/**
  * Why the runtime does not work with the configuration of the person: the MCP entry at fault, when it is known, and one closed problem. It never holds text of the runtime, because that text can repeat a value of the configuration.
  */
 export const HarnessNativeConfigurationRefusalSchema = z
@@ -403,12 +390,10 @@ export type HarnessSkillSupplyRefusal = z.infer<typeof HarnessSkillSupplyRefusal
  * Refusal body. `startupFailure` is the value-free pre-native stage and reason that a dependency-failed `turn.start` or workspace-materialization `session.open` refusal may carry.
  * `nativeConfiguration` says which part of the person's configuration a dependency-failed `session.open` or `turn.start` could not work with.
  * `skillSupply` says which supplied Skill a dependency-failed `session.open` or `turn.start` could not place or load.
- * `diagnostics` is read only from stored refusals of earlier releases.
  */
 export const HarnessRefusedBodySchema = z
   .object({
     reasonCode: HarnessRefusalReasonSchema,
-    diagnostics: z.tuple([HarnessConfigCollisionDiagnosticSchema]).optional(),
     exhaustedBound: HarnessExhaustedBoundSchema.optional(),
     nativeConfiguration: HarnessNativeConfigurationRefusalSchema.optional(),
     skillSupply: HarnessSkillSupplyRefusalSchema.optional(),
@@ -534,8 +519,6 @@ export function isHarnessResultBodyValid(
     const refused = HarnessRefusedBodySchema.safeParse(result.body);
     return (
       refused.success &&
-      (refused.data.diagnostics === undefined ||
-        (operation === 'turn.start' && refused.data.reasonCode === 'dependency_failed')) &&
       (refused.data.nativeConfiguration === undefined ||
         (refused.data.reasonCode === 'dependency_failed' &&
           (operation === 'session.open' || operation === 'turn.start'))) &&
@@ -563,7 +546,6 @@ export const WorkerStartupFailureReaderSchema = WorkerStartupFailureSchema.safeE
 }).strip();
 
 const HarnessRefusedBodyReaderSchema = HarnessRefusedBodySchema.extend({
-  diagnostics: z.tuple([HarnessConfigCollisionDiagnosticSchema.strip()]).optional(),
   nativeConfiguration: HarnessNativeConfigurationRefusalSchema.strip().optional(),
   skillSupply: HarnessSkillSupplyRefusalSchema.strip().optional(),
   startupFailure: WorkerStartupFailureReaderSchema.optional(),
@@ -595,18 +577,11 @@ export function parseHarnessResultBody(
   operation: HarnessOperation,
   result: Pick<HarnessResultEnvelope, 'body' | 'disposition'>
 ): Record<string, unknown> {
-  if (
-    result.body.diagnostics !== undefined &&
-    (result.disposition !== 'refused' || operation !== 'turn.start')
-  )
-    throw new Error('Harness configuration warning requires a turn.start dependency refusal.');
   if (result.body.startupFailure !== undefined && result.disposition !== 'refused')
     throw new Error('Harness startup failure requires a dependency refusal.');
   if (result.disposition === 'unknown') return HarnessUnknownBodyReaderSchema.parse(result.body);
   if (result.disposition === 'refused') {
     const body = HarnessRefusedBodyReaderSchema.parse(result.body);
-    if (body.diagnostics !== undefined && body.reasonCode !== 'dependency_failed')
-      throw new Error('Harness configuration warning requires a turn.start dependency refusal.');
     if (
       body.nativeConfiguration !== undefined &&
       (body.reasonCode !== 'dependency_failed' ||
