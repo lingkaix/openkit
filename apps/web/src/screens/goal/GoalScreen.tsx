@@ -2429,6 +2429,7 @@ function GoalScreenContent({
         workspaceId={workspaceId}
         threadId={goal.threadId}
         narrativeOnly
+        restoreScroll={!acceptedHere}
         mode="goal"
         mentionDeliveries={mentionDeliveries}
         emptyTitle={timelineCopy.emptyGoalTitle}

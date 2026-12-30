@@ -398,6 +398,8 @@ export interface ThreadStreamProps {
    * This stream does not add a second one, and it has no Steer control.
    */
   narrativeOnly?: boolean;
+  /** A decision made on the board takes precedence over the old history offset. */
+  restoreScroll?: boolean;
   /** URL-backed sheets. Desktop ignores the inspector here. Steps open on both. */
   sheets?: TimelineSheets;
   /** Host for the new-updates control, outside the scrolling entries. */
@@ -450,6 +452,7 @@ export function ThreadStream({
   onOpeningSettle,
   onOpen,
   narrativeOnly,
+  restoreScroll = true,
   sheets,
   updatesHost,
   chromeHost,
@@ -2379,7 +2382,7 @@ export function ThreadStream({
               windowAnchor.kind === 'catch-up' &&
               restoredNavigation.current == null
             }
-            restoreTop={restoredNavigation.current?.scrollTop ?? null}
+            restoreTop={restoreScroll ? (restoredNavigation.current?.scrollTop ?? null) : null}
             canEarlier={!retainedOlder && Boolean(timelineWindow.data?.beforeCursor)}
             canLater={Boolean(timelineWindow.data?.afterCursor)}
             paging={timelineWindow.paging}
