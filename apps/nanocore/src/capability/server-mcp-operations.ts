@@ -5,11 +5,11 @@ import type {
 } from '@openkit/app-api-schemas';
 import type { ConnectorSelection } from '@openkit/config-schema/action-declaration';
 import { z } from 'zod';
-import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
+import { commandSender } from '../catalog/catalog-operations.js';
 import {
   connectorGrants,
   readSupplyPolicy,
@@ -33,7 +33,6 @@ import {
   readServerCatalogOffMain,
   readWorkspaceCatalogOffMain,
   removeServerMcpOffMain,
-  type SupplyCommandSender,
   selectConnectorOffMain,
   selectServerMcpVersionOffMain,
   setSharedMcpDisabledOffMain,
@@ -177,16 +176,6 @@ export function createServerMcpOperationImplementations(
       );
     }
     return { value, vault };
-  };
-
-  const commandSender = (context: AdmittedOperationContext): SupplyCommandSender => {
-    const actor = publicOperationActor(context);
-    const authentication = context.authentication ?? auditAuthenticationFromActor(actor);
-    return {
-      actor: context.actorRef,
-      ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-      ...(authentication ? { authentication } : {}),
-    };
   };
 
   const makeAuthorityCheck = (

@@ -15,6 +15,7 @@ import {
   currentAccessTokenActor,
   isWorkspaceOperationAuthorized,
 } from '../policy/operation-authorizer.js';
+import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { isPersonActionGrantEligible } from '../runtime/team-tool-credentials.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActionMcpCapabilityId } from '../vault/server-mcp-authority.js';
@@ -93,11 +94,13 @@ export interface SupplyOperationDependencies {
   readonly vaultUnlockState?: VaultUnlockState | undefined;
 }
 
-function commandSender(context: AdmittedOperationContext): SupplyCommandSender {
+/** Carry the actual credential and its Audit attribution through the same command. */
+export function commandSender(context: AdmittedOperationContext): SupplyCommandSender {
   const actor = publicOperationActor(context);
   const authentication = context.authentication ?? auditAuthenticationFromActor(actor);
   return {
     actor: context.actorRef,
+    policyActor: toStoragePolicyActor(actor),
     ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
     ...(authentication ? { authentication } : {}),
   };

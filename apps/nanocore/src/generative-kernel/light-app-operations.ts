@@ -8,7 +8,7 @@ import {
   ResourceDigestSchema,
 } from '@openkit/config-schema';
 import { ConfigReadSetSchema } from '@openkit/config-schema/config-identity';
-import { AccessTokenIdSchema, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { LightAppSchemaInputSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
@@ -17,10 +17,17 @@ import {
   publishSupplyCatalogDocumentInTx,
   readSupplyCatalogDocumentInTx,
   reviewedSupplyHistoryInTx,
+  supplyCatalogConfigKey,
   supplyReadSetInTx,
 } from '../catalog/supply-catalog-sql.js';
 import { assertS2ConfigWriteAdmitted } from '../config/boot-config.js';
 import { OperationError } from '../operation-error-core.js';
+import {
+  authorizeSupplyPublicationInTx,
+  recheckSupplyPublication,
+} from '../policy/config-publication-authority.js';
+import type { SupplyPublicationOperation } from '../policy/config-scope-authority.js';
+import { type StoragePolicyActor, StoragePolicyActorSchema } from '../policy/policy-storage.js';
 import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
@@ -123,12 +130,12 @@ function read<I extends Scope, O>(
 }
 
 export interface SupplyWrite<I> extends Write<I> {
-  delegatedCredentialId: string | null;
+  actor: StoragePolicyActor;
 }
 
 /** The Workspace receipt locates the entry. Its Audit fact identifies the immutable version, even after a new default. */
 function mutation<I extends Command>(
-  op: string,
+  op: Extract<SupplyPublicationOperation, `catalog.light-app-${string}`>,
   schema: z.ZodType<I>,
   id: (input: I) => string,
   prepare: (
@@ -137,6 +144,16 @@ function mutation<I extends Command>(
     now: string
   ) => { catalog: ResourceCatalogDocument; digest?: string }
 ) {
+  function admit(ctx: StorageReadContext, { input, sender, actor, caller }: SupplyWrite<I>) {
+    return authorizeSupplyPublicationInTx(ctx, {
+      operation: op,
+      actor,
+      sender,
+      caller,
+      requestId: input.requestId,
+      key: supplyCatalogConfigKey({ kind: 'workspace', workspaceId: input.workspaceId }),
+    });
+  }
   function event(tx: StorageReadTx, input: I) {
     return tx.get<{ resource: string; revision: number }>(
       'SELECT resource,resource_revision AS revision FROM audit_events WHERE workspace_id=? AND request_id=? AND action=?',
@@ -151,15 +168,13 @@ function mutation<I extends Command>(
     families: ['workspace'],
     readsCore: true,
     bindSubject: workspaceSubject,
-    authorize: authorizeSupply,
+    authorize: admit,
+    beforeCommit: recheckSupplyPublication,
     validateInput: (value: unknown): SupplyWrite<I> => {
-      const parsed = z
-        .object({ delegatedCredentialId: AccessTokenIdSchema.nullable() })
-        .passthrough()
-        .safeParse(value);
+      const parsed = z.object({ actor: StoragePolicyActorSchema }).passthrough().safeParse(value);
       if (!parsed.success) throw new StorageOperationRefusalError('forbidden');
-      const { delegatedCredentialId, ...request } = parsed.data;
-      return { ...parseWrite(schema, request), delegatedCredentialId };
+      const { actor, ...request } = parsed.data;
+      return { ...parseWrite(schema, request), actor };
     },
     validateOutput: (value: unknown) => published.parse(value),
     receipt: {
@@ -172,7 +187,7 @@ function mutation<I extends Command>(
         responseKind: 'light_app_definition',
         responseId: id(input),
       }),
-      authorizeReplay: authorizeSupply,
+      authorizeReplay: admit,
       checkPriorEffectOnMiss: (tx: StorageReadTx, { input }: Write<I>) => {
         // The event proves the change. It keeps a digest of the result, not what was asked.
         if (event(tx, input)) return 'key-used';

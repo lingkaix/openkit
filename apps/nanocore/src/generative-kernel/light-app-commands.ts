@@ -3,8 +3,13 @@ import {
   type LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS,
   sameConfigReadSet,
 } from '@openkit/app-api-schemas';
-import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
+import {
+  type AdmittedOperationContext,
+  type FamilyImplementations,
+  publicOperationActor,
+} from '../operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
+import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StorageWriteOperationToken } from '../storage/core-write-operation-table.js';
@@ -48,18 +53,11 @@ export function createDefinitionOperations(dataRoot: string) {
     context: AdmittedOperationContext
   ) {
     const db = await target(input, context, 'write');
-    // Admission has checked both entry ceilings. Carry the exact delegated credential, never its value.
-    const delegatedCredentialId =
-      context.kind === 'public' &&
-      context.actor.kind === 'token' &&
-      context.actor.tokenScope === 'server-admin'
-        ? (context.actor.tokenId ?? null)
-        : null;
     const payload = {
       caller: context.caller,
       sender: appSender(context),
       input,
-      delegatedCredentialId,
+      actor: toStoragePolicyActor(publicOperationActor(context)),
     };
     try {
       return (await client().write(db, op, payload, { signal: context.signal })).value;
