@@ -33,7 +33,6 @@ import type { z } from 'zod';
 import {
   compiledPolicyDocument,
   getValidatedPolicyDocument,
-  RETIRED_SWITCH_ALIASES,
   registerValidatedPolicyDocument,
 } from './compiled-policy.js';
 import { isExactDelegatedRefreshAllowance, statementAuthorApplies } from './default-policy.js';
@@ -175,6 +174,9 @@ function isWorkspaceContainer(
 /** A named feature can be absent from this release even in a well-formed document. */
 export class UnavailablePolicyFeature extends Error {}
 
+/** Reserved Server controls must satisfy exact permission, scope, and lifetime invariants. */
+export class InvalidServerControlError extends Error {}
+
 /** Derives supported points from the same operation definition, without another registry. */
 export function policyOperationDefinition(operation: string): {
   readonly policyOperation: OperationPolicy;
@@ -267,17 +269,6 @@ export function groupWithoutSwitch(
     : null;
 }
 
-/** The retired switch group that a statement names and the successor group it still closes, or null. */
-export function retiredSwitchGroup(
-  statement: PolicyDocumentV1['statements'][number]
-): { readonly group: string; readonly closes: string } | null {
-  const control = serverControl(statement);
-  if (control instanceof Error) throw control;
-  if (control?.kind !== 'route-group-switch') return null;
-  const closes = RETIRED_SWITCH_ALIASES[control.id];
-  return closes ? { group: control.id, closes } : null;
-}
-
 /** Reserved Server controls activate fixed narrowing templates, never a requesting Agent grant. */
 function serverControl(statement: PolicyDocumentV1['statements'][number]):
   | {
@@ -300,7 +291,7 @@ function serverControl(statement: PolicyDocumentV1['statements'][number]):
   const kind = kinds.has('context-preset') ? 'context-preset' : 'route-group-switch';
   const label = kind === 'context-preset' ? 'Context presets' : 'Route-group switches';
   if (statement.kind !== 'permission')
-    return new Error(`${label} require an ordinary human permission.`);
+    return new InvalidServerControlError(`${label} require an ordinary human permission.`);
   const subject = statement.scope.subjects[0];
   const resource = statement.scope.resources[0];
   const anchor = statement.lifetime.anchor;
@@ -327,14 +318,15 @@ function serverControl(statement: PolicyDocumentV1['statements'][number]):
     (kind === 'route-group-switch' && statement.lifetime.notAfter !== undefined) ||
     statement.lifetime.uses !== undefined
   )
-    return new Error(`${label} require exact human Server control scope and lifetime.`);
+    return new InvalidServerControlError(
+      `${label} require exact human Server control scope and lifetime.`
+    );
   const id = resource.container.id;
   if (kind === 'context-preset') {
     if (!SHIPPED_CONTEXT_PRESETS.some((preset) => preset === id))
       return new UnavailablePolicyFeature('Context preset is unavailable.');
   } else if (
     !GROUPS_WITHOUT_SWITCH.has(id) &&
-    !Object.hasOwn(RETIRED_SWITCH_ALIASES, id) &&
     ![...Object.values(OPERATION_METADATA), ...Object.values(NON_API_EXPOSURE_METADATA)].some(
       (descriptor) =>
         descriptor.exposure.kind === 'switchable' &&

@@ -46,11 +46,7 @@ import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import type { z } from 'zod';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import type { ThreadPolicyActor } from '../auth/identity.js';
-import {
-  compiledPolicyDocument,
-  getValidatedPolicyDocument,
-  RETIRED_SWITCH_ALIASES,
-} from './compiled-policy.js';
+import { compiledPolicyDocument, getValidatedPolicyDocument } from './compiled-policy.js';
 import {
   credentialPresets,
   IDENTITY_OPERATIONS,
@@ -185,7 +181,7 @@ export { WORKSPACE_MEMBER_OPERATIONS };
 
 /** Whether a stored route-group switch closes the given exposure group. */
 function switchClosesGroup(switchGroupId: string, exposureGroup: string): boolean {
-  return switchGroupId === exposureGroup || RETIRED_SWITCH_ALIASES[switchGroupId] === exposureGroup;
+  return switchGroupId === exposureGroup;
 }
 
 /** Existing Goal-domain delegation statement shape consumed by Goal/Task access compilation. */

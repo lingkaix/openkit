@@ -39,7 +39,11 @@ import {
 } from '../policy/policy-revision-sql.js';
 import { copyPermissionDecisionRowInTx } from '../policy/policy-storage.js';
 import { readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
-import { checkPolicyDocument, UnavailablePolicyFeature } from '../policy/statements.js';
+import {
+  checkPolicyDocument,
+  InvalidServerControlError,
+  UnavailablePolicyFeature,
+} from '../policy/statements.js';
 import { restorePolicyHistoryInTx } from '../policy/work-policy-grants.js';
 import { pauseRestoredAutomations } from '../runtime/automation-storage-ops.js';
 import { nanoHostStoreStatusInCoreTx } from '../runtime/execution-barrier.js';
@@ -454,13 +458,16 @@ function inspectPolicyRevisionForRestoreInTx(tx: StorageReadTx, scope: RevisionS
     }
     if (check === 'policy-revision-document-validation') {
       const cause = error.cause;
+      if (cause instanceof UnavailablePolicyFeature)
+        throw new UnavailablePolicyFeature(cause.message, { cause: error });
       if (cause instanceof z.ZodError) {
         if (cause.issues.every(isUnavailableWorkspaceOperation))
           throw new Error(`${label} operation is unavailable in this release.`, { cause: error });
       } else if (
         !(
-          cause instanceof Error &&
-          cause.message === 'Workspace Policy belongs to a different owner.'
+          cause instanceof InvalidServerControlError ||
+          (cause instanceof Error &&
+            cause.message === 'Workspace Policy belongs to a different owner.')
         )
       )
         throw error;

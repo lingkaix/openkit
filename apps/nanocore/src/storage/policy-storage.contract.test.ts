@@ -21,7 +21,7 @@ import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { recordUserAuditEvent } from '../audit-events.js';
+import { appendAuditEvent, prepareAuditEvent, recordUserAuditEvent } from '../audit-events.js';
 import { listUsableDeploymentAdminsOffMain } from '../auth/identity-storage.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { loadBootPolicyKernel } from '../bootstrap/policy.js';
@@ -61,6 +61,8 @@ import {
   ensureInitialPolicyRevisionInTx,
   policyRevisionKind,
 } from '../policy/policy-revision-kind.js';
+import { writeInitialPolicyRevisionInTx } from '../policy/policy-revision-sql.js';
+import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { readPermissionDecisionRowV1 } from '../policy/retained-records-v1.js';
 import {
   currentWorkerLineageWorkspaceAuthority,
@@ -72,6 +74,7 @@ import { configureOwnedSqlite } from './control-store-config.js';
 import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
 import { bindWorkspaceSqlite, openCoreDb, openUserDb, openWorkspaceDb, type UserDb } from './db.js';
 import { userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { writeInstallationAuditIdInTx } from './installation-audit.js';
 import { applyMigrations, applyNativeScopeMigrations, applyScopedMigrations } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 
@@ -1667,5 +1670,130 @@ describe('Policy Tier 1 storage contracts', () => {
       expect(active).toEqual(captured);
       expect(active.groups?.[0]?.members).toEqual([]);
     }
+  });
+
+  // A-POL-33: stored Server Policy controls validate against shipped switchable groups before compilation.
+  it('a stored Server Policy that closes an unknown group is refused before compilation', async () => {
+    const storeServerSwitchRoot = async (prefix: string, group: string) => {
+      const dataRoot = createRoot(prefix);
+      const coreDb = openCoreDb(dataRoot);
+      handles.push(coreDb.sqlite);
+      applyMigrations(coreDb);
+      const adminUserId = allocateEntityId('usr');
+      const nowDate = new Date('2026-12-26T00:00:00.000Z');
+      const nowIso = nowDate.toISOString();
+      const document: PolicyDocumentV1 = {
+        schemaVersion: 1,
+        statements: [
+          {
+            id: `close-${group}`,
+            kind: 'permission',
+            state: 'active',
+            effect: 'prohibit',
+            author: { kind: 'human', id: adminUserId },
+            authority: { kind: 'human', userId: adminUserId },
+            authoredAt: nowIso,
+            grant: { kind: 'ordinary' },
+            lifetime: {
+              anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' },
+            },
+            scope: {
+              subjects: [{ kind: 'human', id: adminUserId }],
+              actions: ['workspace.configure'],
+              resources: [
+                {
+                  kind: 'container',
+                  container: {
+                    owner: { kind: 'server' },
+                    kind: 'route-group-switch',
+                    id: group,
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      };
+      const contentDigest = policyDigest(document);
+      const sourceIdentity = policyDigest(['policy-initial', 'server', contentDigest]);
+      const auditEvent = prepareAuditEvent({
+        workspaceId: null,
+        category: 'system',
+        action: 'core.initialize',
+        actor: { kind: 'system', id: 'nanocore-policy-init', responsibleUserId: null },
+        resource: 'policy:server',
+        outcome: 'succeeded',
+        severity: 'info',
+        summary: `Stored Server Policy switch fixture (${group}).`,
+        occurredAt: nowDate,
+        now: nowDate,
+      });
+      const revisionId = policyDigest([
+        'policy-revision',
+        'server',
+        sourceIdentity,
+        contentDigest,
+        auditEvent.id,
+      ]);
+      controlStoreFor(coreDb.sqlite).write((tx) => {
+        appendAuditEvent(tx, auditEvent);
+        writeInstallationAuditIdInTx(tx, { auditEventId: auditEvent.id, now: nowIso });
+        // write-time-exception: stored by an earlier build; current publish refuses this group
+        writeInitialPolicyRevisionInTx(
+          tx,
+          { kind: 'server' },
+          {
+            scope: { kind: 'server' },
+            revisionId,
+            predecessorRevisionId: null,
+            origin: 'admitted-import',
+            contentDigest,
+            documentSchemaVersion: 1,
+            requiredFormatVersion: 1,
+            document,
+            initial: {
+              sourceIdentity,
+              sourceFormat: 'legacy-server-jsonc-v1',
+              sourceDigest: contentDigest,
+              sourceReason: null,
+              sourceActor: { kind: 'user', id: adminUserId },
+              sourceDecisionId: null,
+            },
+            publication: null,
+            auditEventId: auditEvent.id,
+            publishedAt: nowIso,
+            extensions: null,
+          }
+        );
+      });
+      controlStoreFor(coreDb.sqlite).closeClean();
+      await shutdownCoreStorageClient(dataRoot);
+      return { dataRoot, document, contentDigest, revisionId };
+    };
+
+    const known = await storeServerSwitchRoot('openkit-pol-known-switch-', 'channel');
+    const knownRead = await readActiveServerPolicyOffMain(known.dataRoot, CORE_CALLER);
+    expect(knownRead).toMatchObject({
+      initialized: true,
+      headRevisionId: known.revisionId,
+      contentDigest: known.contentDigest,
+      document: known.document,
+    });
+
+    const unknown = await storeServerSwitchRoot('openkit-pol-unknown-switch-', 'unshipped-group');
+    await expect(
+      readActiveServerPolicyOffMain(unknown.dataRoot, CORE_CALLER)
+    ).rejects.toMatchObject({
+      code: 'recovery_required',
+      status: 409,
+      storageCheck: 'policy-revision-document-validation',
+    });
+    await expect(
+      readActiveServerPolicyOffMain(unknown.dataRoot, CORE_CALLER)
+    ).rejects.toMatchObject({
+      code: 'recovery_required',
+      status: 409,
+      storageCheck: 'policy-revision-document-validation',
+    });
   });
 });
