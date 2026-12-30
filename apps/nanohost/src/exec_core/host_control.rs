@@ -2661,6 +2661,36 @@ mod tests {
     }
 
     #[test]
+    fn publication_refuses_cancelled_run_after_grace_until_worker_exit() {
+        let (mut ctrl, clock) = make_control();
+        let desired = desired_image_build("obj-1", 1, 5, HostObjectWant::Run);
+        let grant = ctrl
+            .step(ControlEvent::DesiredReceived { desired }, clock.now())
+            .into_iter()
+            .find_map(|action| match action {
+                ControlAction::SpawnAttempt { grant, .. } => Some(grant),
+                _ => None,
+            })
+            .expect("image build started");
+        assert_eq!(ctrl.check_publication_gate(&grant.key, clock.now()), Ok(()));
+
+        clock.advance_ms(5_000);
+        ctrl.step(ControlEvent::Tick, clock.now());
+        clock.advance_ms(crate::contract::Contract::CANCEL_JOIN_GRACE_MS);
+        ctrl.step(ControlEvent::Tick, clock.now());
+        let inventory = ctrl.snapshot_inventory(clock.now_ms()).unwrap();
+        assert!(matches!(
+            inventory.objects.as_slice(),
+            [HostObjectStatus::Unknown { id, what, .. }]
+                if id == &grant.key.object_id && what == "cancel_unjoined"
+        ));
+        assert_eq!(
+            ctrl.check_publication_gate(&grant.key, clock.now()),
+            Err(PublicationRefusal::ObjectCancelling)
+        );
+    }
+
+    #[test]
     fn queued_object_expires_under_t24_and_never_starts_when_slot_frees() {
         let (mut ctrl, clock) = make_control();
         // Occupy exec:image with obj-a (10s budget) and queue obj-b (1s budget).
