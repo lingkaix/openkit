@@ -10,6 +10,8 @@ import {
   loadVerifiedShippedCoreDefaults,
 } from '../config/fresh-core-defaults.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import { withAdmittedPolicySnapshot } from '../policy/admitted-document.js';
+import { PolicyInterception } from '../policy/interception.js';
 import {
   ensureInitialPolicyRevisionInTx,
   readActiveCompiledPolicyInTx,
@@ -60,6 +62,7 @@ import {
 } from '../test-support/outside-host.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
 import { controlStoreFor } from './control-store.js';
+import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { ensureLayout, readDataRootLayoutMarker } from './fs-layout.js';
 import { requireInstallationAuditIdInTx } from './installation-audit.js';
@@ -370,34 +373,34 @@ describe('a stored switch of a group that Core cannot turn off', () => {
 
 const RETIRED_TO_CHANNEL = ['discord', 'notification'] as const;
 
-describe('a stored switch of a retired group closing channel', () => {
-  it.each(RETIRED_TO_CHANNEL)(
-    'stays readable and shown, keeps other entries open, refuses edits, and can be removed: %s',
-    async (group) => {
-      const { core, admin } = await coreWithStoredSwitches(group);
-      expect(await switchedOff(core, admin)).toEqual([group]);
-
-      // Adding an unrelated switch keeps the stored retired switch intact.
-      const added = switchOf(admin.userId, 'thread');
-      await change(core, (statements) => [...statements, added], admin);
-      expect(await switchedOff(core, admin)).toEqual([group, 'thread']);
-
-      // Modifying the retired switch is refused.
-      const editRefusal = await refusalOf(
-        core,
-        (statements) =>
-          statements.map((one) => (groupOf(one) === group ? { ...one, state: 'inactive' } : one)),
-        admin
-      );
-      const { id } = switchOf(admin.userId, group);
-      for (const told of ['policy_switch_not_offered', group, id])
-        expect(editRefusal).toContain(told);
-
-      // Removing the retired switch succeeds.
-      await change(core, (statements) => statements.filter((one) => groupOf(one) !== group), admin);
-      expect(await switchedOff(core, admin)).toEqual(['thread']);
+describe('a switch closing channel', () => {
+  it('closes channel and leaves an unrelated switchable group open', async () => {
+    const root = await copyRoot(seed.team.dataRoot);
+    const coreDb = { dataRoot: root };
+    const channelExposure = { kind: 'switchable' as const, owner: 'channel', group: 'channel' };
+    const mcpExposure = { kind: 'switchable' as const, owner: 'mcp', group: 'mcp' };
+    try {
+      await withAdmittedPolicySnapshot(root, () => {
+        expect(PolicyInterception.isExposureAvailable({ coreDb, exposure: channelExposure })).toBe(
+          true
+        );
+        expect(PolicyInterception.isExposureAvailable({ coreDb, exposure: mcpExposure })).toBe(
+          true
+        );
+      });
+      await arrangeSwitchedOff(root, administrator.userId, 'channel');
+      await withAdmittedPolicySnapshot(root, () => {
+        expect(PolicyInterception.isExposureAvailable({ coreDb, exposure: channelExposure })).toBe(
+          false
+        );
+        expect(PolicyInterception.isExposureAvailable({ coreDb, exposure: mcpExposure })).toBe(
+          true
+        );
+      });
+    } finally {
+      await shutdownCoreStorageClient(root);
     }
-  );
+  });
 });
 
 describe('a new switch', () => {
