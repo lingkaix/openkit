@@ -3,7 +3,7 @@ import { SubmitConversationResponseSchema } from '@openkit/app-api-schemas';
 import { createCoreClient } from '@openkit/core-client';
 import { ThreadSchema } from '@openkit/protocol';
 import { expect, test } from '@playwright/test';
-import { comparisonReport, stageOriginal } from './_lib/retained-artifact.js';
+import { comparisonReport, labelHandoffSource, stageOriginal } from './_lib/retained-artifact.js';
 import { startIsolatedWebStack } from './_lib/servers.js';
 
 /** Real UI comparison keeps an older selected version in the ordinary explicit Send command. */
@@ -81,6 +81,7 @@ test('compares two retained versions and sends the selected older candidate expl
         { timeout: 15_000 }
       )
       .toBe('task');
+    await labelHandoffSource(client, workspace.id, createdThread.id);
     const submitsBeforeReview = submissions.length;
     await page.goto(
       `${stack.webUrl}/artifacts?workspaceId=${workspace.id}&artifact=${imported.artifactId}`

@@ -45,6 +45,20 @@ export async function comparisonReport(client: CoreClient, stack: IsolatedWebSta
   return { workspace, original, bytes, contentDigest, imported, revised };
 }
 
+/** The new Task takes its title from the brief. Keep the source distinct in the picker. */
+export async function labelHandoffSource(
+  client: CoreClient,
+  workspaceId: string,
+  threadId: string
+) {
+  await client.operations['thread.update']({
+    workspaceId,
+    threadId,
+    name: 'Comparison source',
+    requestId: createRequestId(),
+  });
+}
+
 /** Create a receiving Task for journeys that start on the Artifact page. */
 export async function receivingTask(client: CoreClient, workspaceId: string) {
   const handoffThread = await client.operations['thread.create']({
@@ -84,6 +98,7 @@ export async function receivingTask(client: CoreClient, workspaceId: string) {
     )
     .toBe('task');
 
+  await labelHandoffSource(client, workspaceId, handoffThread.id);
   return handoff;
 }
 
