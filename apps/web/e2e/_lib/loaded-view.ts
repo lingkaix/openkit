@@ -39,3 +39,9 @@ export async function openLoadedView(page: Page, url: string): Promise<void> {
     page.off('request', onRequest).off('requestfinished', onEnd).off('requestfailed', onEnd);
   }
 }
+
+/** Measure gallery controls only after the specimen and its route have loaded. */
+export async function openGallery(page: Page, webUrl: string) {
+  await openLoadedView(page, `${webUrl}/settings/appearance/components`);
+  await expect(page.getByRole('heading', { level: 3, name: 'Generative UI' })).toBeVisible();
+}

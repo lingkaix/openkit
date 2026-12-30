@@ -1,5 +1,6 @@
 import { type Browser, expect, type Page, test } from '@playwright/test';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
+import { openGallery } from './_lib/loaded-view.js';
 import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
 
 let stack: IsolatedWebStack | null = null;
@@ -42,7 +43,7 @@ for (const touch of [false, true]) {
     browser,
   }) => {
     const page = await newPage(browser, touch);
-    await openGallery(page);
+    await openGallery(page, stack!.webUrl);
     const row = page.getByRole('group', { name: 'Field row' });
     await row.scrollIntoViewIfNeeded();
     const heights = [
@@ -81,7 +82,7 @@ for (const touch of [false, true]) {
     browser,
   }) => {
     const page = await newPage(browser, touch);
-    await openGallery(page);
+    await openGallery(page, stack!.webUrl);
     const control = page.getByRole('switch', { name: 'Ask before spending' });
     const label = page.getByText('Ask before spending', { exact: true });
     await label.evaluate((node) => node.scrollIntoView({ block: 'center' }));
@@ -98,7 +99,7 @@ for (const touch of [false, true]) {
 /** S2 Tooltip: React Aria on hover and focus, 160px wide at most on desktop. */
 test('shows the S2 tooltip on keyboard focus within its maximum width', async ({ browser }) => {
   const page = await newPage(browser, false);
-  await openGallery(page);
+  await openGallery(page, stack!.webUrl);
   const trigger = page.getByRole('button', { name: 'What is a Turn?' });
   await trigger.scrollIntoViewIfNeeded();
   await trigger.focus();
@@ -117,7 +118,7 @@ test('shows the S2 tooltip on keyboard focus within its maximum width', async ({
 test('draws the S2 focus outline on every control reached by Tab', async ({ browser }) => {
   test.setTimeout(120_000);
   const page = await newPage(browser, false);
-  await openGallery(page);
+  await openGallery(page, stack!.webUrl);
   const focusColor = await page.evaluate(() => {
     const probe = document.createElement('span');
     probe.style.color = 'var(--color-focus)';
@@ -177,7 +178,7 @@ test('passes axe on a settings form and the field specimens', async ({ browser }
   await page.goto(`${stack!.webUrl}/settings/general`);
   await expect(page.getByRole('textbox', { name: 'Display name' })).toBeVisible();
   await expectNoSeriousAxeViolations(page, 'A4 settings form');
-  await openGallery(page);
+  await openGallery(page, stack!.webUrl);
   await page.getByRole('group', { name: 'Field row' }).scrollIntoViewIfNeeded();
   await expectNoSeriousAxeViolations(page, 'A4 gallery fields and status');
 });

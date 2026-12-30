@@ -27,6 +27,19 @@ async function layoutShift(page: Page): Promise<number> {
   return page.evaluate(() => (window as unknown as { __cls: { value: number } }).__cls.value);
 }
 
+// DESIGN.md §§6, 12. Measure after the browser has laid out the rendered content.
+async function settleLayout(page: Page) {
+  await page.evaluate(async () => {
+    if (!PerformanceObserver.supportedEntryTypes.includes('layout-shift')) {
+      throw new Error('This browser cannot observe layout shifts.');
+    }
+    await document.fonts.ready;
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+    );
+  });
+}
+
 /**
  * U8: first paint and a short reserved-height stream stay within the shift budget.
  * The fixture route is the same dev-only surface the other timeline checks open.
@@ -40,12 +53,15 @@ test('keeps first load and a short stream within the shift budget', async ({ pag
     await expect(page.getByRole('heading', { name: 'Timeline fixture' })).toBeVisible({
       timeout: 20_000,
     });
+    await expect(page.getByText('Run accepted')).toBeVisible();
+    await settleLayout(page);
     expect(await layoutShift(page)).toBeLessThanOrEqual(0.05);
 
     await page.goto(`${stack.webUrl}/__timeline-fixture?stream=1`);
     await expect(
       page.getByText('The first run appeared with its plan and progress.')
     ).toBeVisible();
+    await settleLayout(page);
     expect(await layoutShift(page)).toBeLessThanOrEqual(0.05);
   } finally {
     await stack.stop();
@@ -53,12 +69,7 @@ test('keeps first load and a short stream within the shift budget', async ({ pag
 });
 
 async function phonePositions(page: Page) {
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-      )
-  );
+  await settleLayout(page);
   const position = (selector: string) =>
     page.locator(selector).evaluate((node) => {
       const { x, y } = node.getBoundingClientRect();

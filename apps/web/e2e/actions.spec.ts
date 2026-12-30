@@ -3,7 +3,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { type Browser, expect, type Page, test } from '@playwright/test';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
 import { postWhenCaptureAllows } from './_lib/capture-fence.js';
-import { openLoadedView } from './_lib/loaded-view.js';
+import { openGallery, openLoadedView } from './_lib/loaded-view.js';
 import {
   type IsolatedWebStack,
   ownerCookie,
@@ -131,7 +131,7 @@ test('shows the Actions specimen with S2 action sizes and keyboard toggles', asy
   browser,
 }) => {
   const page = await newPage(browser, false);
-  await openGallery(page);
+  await openGallery(page, stack!.webUrl);
   const buttons = page
     .getByRole('heading', { level: 4, name: 'Buttons', exact: true })
     .locator('..');
@@ -178,7 +178,7 @@ test('shows the Actions specimen with S2 action sizes and keyboard toggles', asy
  */
 test('keeps S action controls apart on touch so hit areas do not overlap', async ({ browser }) => {
   const page = await newPage(browser, true);
-  await openGallery(page);
+  await openGallery(page, stack!.webUrl);
   const row = page.getByRole('group', { name: 'Row actions' });
   await row.scrollIntoViewIfNeeded();
   const controls = await row.getByRole('button').evaluateAll((elements) =>
