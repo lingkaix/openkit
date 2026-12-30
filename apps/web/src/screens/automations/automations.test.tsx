@@ -691,6 +691,9 @@ it('creates only the admitted monthly UTC rule and rejects day 29 before submiss
   expect(
     await screen.findByText('Monthly UTC · day 28 at 09:30:00 · revision 1')
   ).toBeInTheDocument();
+  await waitFor(() =>
+    expect(screen.getByRole('heading', { name: 'Monthly review' })).toHaveFocus()
+  );
 });
 
 it('keeps monthly edit values and rejects a resume instant outside the recorded UTC rule', async () => {
