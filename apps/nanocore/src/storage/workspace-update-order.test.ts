@@ -7,11 +7,14 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
+import { workspaceSettingsKey } from '../config/workspace-config-lookup.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { configStorageOperations } from '../storage-operations/config.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { getChannelRefusalShutdownFence } from '../workspace/channel-refusal.js';
 import { createWorkspaceOperations } from '../workspace/workspace-operations.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import { prepareDatabases } from './boot-preparation.js';
@@ -218,6 +221,49 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
       expect(await readName()).toBe('Later name');
     }
   );
+
+  it('blocks before the write and keeps an unconfirmed refusal across older completed requests', async () => {
+    const { dataRoot, ws, runUpdate, runtimeConfig } = await setupWorkspaceFixture();
+    const workspaceId = ws.id;
+    const client = getCoreStorageClient(dataRoot);
+    const fence = getChannelRefusalShutdownFence(dataRoot);
+    const off = { workspaceId, requestId: randomUUID(), channels: 'off' } as const;
+    await runUpdate(off);
+    const { readSet } = await client.read(
+      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+      configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
+      { key: workspaceSettingsKey(workspaceId) }
+    );
+    const on = {
+      workspaceId,
+      requestId: randomUUID(),
+      channels: 'on',
+      expectedReadSet: readSet,
+    } as const;
+    await runUpdate(on);
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(false);
+
+    let atWrite: { blocked: boolean; held: boolean } | undefined;
+    const write = vi.spyOn(client, 'write').mockImplementationOnce(async () => {
+      atWrite = {
+        blocked: runtimeConfig.refusesChannels(workspaceId),
+        held: fence.hasLiveOnlyRefusal(workspaceId),
+      };
+      throw new Error('Cannot confirm the Workspace update');
+    });
+    const pending = { ...off, requestId: randomUUID() };
+    await expect(runUpdate(pending)).rejects.toThrow('Refuse Channels again.');
+    expect(write.mock.calls[0]?.[1].op).toBe(workspaceStorageOperations.ops.recordUpdate.op);
+    expect(atWrite).toEqual({ blocked: true, held: true });
+    for (const earlier of [on, off]) {
+      expect.soft((await runUpdate(earlier)).channels).toBe('off');
+      expect.soft(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+      expect.soft(fence.hasLiveOnlyRefusal(workspaceId)).toBe(true);
+    }
+    await runUpdate(pending);
+    expect(fence.hasLiveOnlyRefusal(workspaceId)).toBe(false);
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+  });
 
   it('completes an update without a name in its commit', async () => {
     const { ws, wsRoot, runUpdate, readName } = await setupWorkspaceFixture();
