@@ -396,7 +396,11 @@ function DeleteWorkspaceDialog({
           description={`Enter ${workspace.name} exactly.`}
         />
         {errorForWorkspace ? (
-          <LifecycleFailure error={errorForWorkspace} onRefresh={refreshAfterConflict} />
+          <LifecycleFailure
+            active={workspace.status === 'active'}
+            error={errorForWorkspace}
+            onRefresh={refreshAfterConflict}
+          />
         ) : null}
         <DialogFooter>
           <Button slot="close" variant="secondary" isDisabled={deleteWorkspace.isPending}>
@@ -643,10 +647,12 @@ function isTerminalDeleteRefusal(error: unknown): boolean {
 
 /** Safe lifecycle failure projection; raw transport and server text never render. */
 function LifecycleFailure({
+  active,
   error,
   onRefresh,
   onRetry,
 }: {
+  active: boolean;
   error: unknown;
   onRefresh?: () => void;
   onRetry?: () => void;
@@ -705,6 +711,11 @@ function LifecycleFailure({
     return <InlineAlert message="Recovery requires operator inspection." />;
   }
   if (error instanceof ApiCallError && error.status === 409) {
+    if (active && error.code === 'workspace_lifecycle_conflict') {
+      return (
+        <InlineAlert message="Ask an operator to archive this Workspace first. Then return here to delete it." />
+      );
+    }
     return <InlineAlert message="Deletion conflicts with the current Workspace state." />;
   }
   return <InlineAlert message="Couldn't delete that Workspace." onRetry={onRetry} />;

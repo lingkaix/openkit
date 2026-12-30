@@ -5,7 +5,7 @@ import {
 import { ApiCallError } from '@openkit/core-client';
 import { useMutation } from '@tanstack/react-query';
 import { useState } from 'react';
-import { useCoreClient } from '../../app/core-client';
+import { useConnection, useCoreClient } from '../../app/core-client';
 import {
   Button,
   Card,
@@ -33,6 +33,7 @@ function backupSummary(response: DataRootBackupCreateResponse) {
 /** Create and verify deployment backups; server authority is checked on each operation. */
 export function DataRootBackupScreen() {
   const client = useCoreClient();
+  const { failed: disconnected } = useConnection();
   const [knownBackupId, setKnownBackupId] = useState('');
   const backup = useMutation({
     mutationFn: async (action: { kind: 'create' } | { kind: 'verify'; backupId: string }) => {
@@ -55,6 +56,7 @@ export function DataRootBackupScreen() {
   const backupId = knownBackupId.trim();
   const validId = DataRootBackupVerifyRequestSchema.safeParse({ backupId }).success;
   const summary = backup.data;
+  const actionsPaused = backup.isPending || disconnected;
 
   return (
     <Page>
@@ -89,6 +91,9 @@ export function DataRootBackupScreen() {
             />
           ) : null}
           <Card className="flex flex-col gap-4">
+            <Button isDisabled={actionsPaused} onPress={() => backup.mutate({ kind: 'create' })}>
+              Create backup
+            </Button>
             <TextField
               label="Backup ID"
               description="Use the ID returned by creation or enter a known backup ID."
@@ -96,6 +101,13 @@ export function DataRootBackupScreen() {
               onChange={setKnownBackupId}
               isDisabled={backup.isPending}
             />
+            <Button
+              variant="secondary"
+              isDisabled={!validId || actionsPaused}
+              onPress={() => backup.mutate({ kind: 'verify', backupId })}
+            >
+              Verify backup
+            </Button>
           </Card>
           {backup.isPending ? (
             <p role="status" className="text-sm text-fg-muted">
