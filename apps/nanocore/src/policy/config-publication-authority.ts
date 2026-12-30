@@ -41,7 +41,11 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import { readRevisionGenerationContextInTx } from '../storage/installation-audit.js';
-import { readActiveMemberRevision, type StorageCaller } from '../storage/storage-caller.js';
+import {
+  authorizeWorkspaceCaller,
+  readActiveMemberRevision,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
 import {
   type AuthorityFactReader,
   evaluateWithClientAuthority,
@@ -614,6 +618,16 @@ export function authorizeSupplyPublicationInTx(
     requestId: input.requestId,
   };
   const check = () => {
+    // Keep the Workspace invisible to outsiders before checking command-specific rights.
+    if (authority.scopeKind === 'workspace') {
+      const access = authorizeWorkspaceCaller(ctx, authority.ownerId, authority.caller);
+      if (!access.allowed)
+        throw new StorageOperationRefusalError(access.refusal, {
+          owner: 'Policy',
+          check: 'supply-publication-workspace',
+          stage: 'authorize',
+        });
+    }
     const current = currentAuthority(ctx, authority);
     if (!isDeepStrictEqual(input.sender.authentication, current.authentication))
       refuse('supply-publication-authentication');
