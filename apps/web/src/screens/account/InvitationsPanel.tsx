@@ -126,27 +126,13 @@ function CallerInvitations() {
             >
               <tbody>
                 {myInvitations.invitations.data.items.map((invitation) => {
-                  const authorizedName = authorizedWorkspaces.find(
-                    (item) => item.workspace.id === invitation.workspaceId
-                  )?.workspace.name;
-                  const workspaceName =
-                    authorizedName && authorizedName.trim() !== '' ? authorizedName : null;
                   return (
                     <tr
-                      key={JSON.stringify([
-                        invitation.invitationId,
-                        invitation.revision,
-                        workspaceName,
-                      ])}
+                      key={JSON.stringify([invitation.invitationId, invitation.revision])}
                       className="align-top"
                     >
                       <td className="min-w-0 py-3 pr-3">
-                        <p className="text-sm font-bold text-fg-strong">
-                          {workspaceName ?? invitation.workspaceId}
-                        </p>
-                        {workspaceName ? (
-                          <p className="mt-1 text-xs text-fg-muted">{invitation.workspaceId}</p>
-                        ) : null}
+                        <p className="text-sm font-bold text-fg-strong">{invitation.workspaceId}</p>
                         <div className="mt-2 flex flex-wrap items-center gap-2">
                           <StatusLight
                             tone={invitation.effectiveStatus === 'pending' ? 'notice' : 'neutral'}
@@ -186,8 +172,8 @@ function CallerInvitations() {
                                   >
                                     <p className="wrap-anywhere">
                                       {accepting
-                                        ? `Join ${workspaceName ?? 'this Workspace'} as a full member?`
-                                        : `Decline this invitation to ${workspaceName ?? 'the Workspace'}? You will need another invitation to join.`}
+                                        ? 'Join this Workspace as a full member?'
+                                        : 'Decline this invitation to the Workspace? You will need another invitation to join.'}
                                     </p>
                                     <p>Expires {new Date(invitation.expiresAt).toLocaleString()}</p>
                                     <DialogFooter>

@@ -168,11 +168,6 @@ test('archives a Workspace from General settings, groups it under Archived Works
     await expect(archiveDialog).toBeVisible();
     await expect(
       archiveDialog.getByText(
-        /0 running Goals, 0 running Tasks, and 0 running work items will stop, and open Sandboxes will close\./
-      )
-    ).toBeVisible();
-    await expect(
-      archiveDialog.getByText(
         /archived, read only.*earlier Threads, Knowledge pages, and Artifacts/i
       )
     ).toBeVisible();

@@ -90,14 +90,8 @@ export function GeneralSettingsScreen() {
   }
 
   const dirty = Boolean(workspace.data && displayName.trim() !== workspace.data.name);
-  const archivedWorkspace = workspace.data?.status === 'archived';
   const saveDisabled =
-    archivedWorkspace ||
-    expired ||
-    disconnected ||
-    !dirty ||
-    updateName.isPending ||
-    !displayName.trim();
+    expired || disconnected || !dirty || updateName.isPending || !displayName.trim();
 
   return (
     <Page>
@@ -146,7 +140,7 @@ export function GeneralSettingsScreen() {
                 label="Display name"
                 value={displayName}
                 onChange={setDisplayName}
-                isDisabled={disconnected || archivedWorkspace}
+                isDisabled={disconnected}
                 description="Shown in the sidebar and in Needs you for this Workspace."
               />
               <p className="text-xs text-fg-muted">
@@ -179,7 +173,7 @@ export function GeneralSettingsScreen() {
                 <ActionButton
                   isQuiet
                   size="sm"
-                  isDisabled={disconnected || archivedWorkspace || !dirty || updateName.isPending}
+                  isDisabled={disconnected || !dirty || updateName.isPending}
                   onPress={() => setDisplayName(workspace.data?.name ?? '')}
                 >
                   Reset
@@ -262,11 +256,6 @@ type WorkspaceLifecycleRelation = {
   readonly isOwner?: boolean;
   readonly membershipStatus?: string | null;
   readonly accessCause?: string;
-};
-
-type ExtendedCascadeSummary = CascadeAffectedSummary & {
-  readonly enabledAutomationCount?: number;
-  readonly connectedChannelCount?: number;
 };
 
 type ExtendedWorkspaceRecord = WorkspaceRecord & {
@@ -415,46 +404,13 @@ function WorkspaceLifecycleSection({
 }
 
 /** Summarizes Core's numeric archive preview plus who can still read the Workspace afterwards. */
-function ArchiveConsequencesSummary({ affected }: { readonly affected?: ExtendedCascadeSummary }) {
-  const runningGoalCount = affected ? affected.goals.filter((goal) => goal.running).length : null;
-  const runningTaskCount = affected ? affected.tasks.filter((task) => task.running).length : null;
-  const runningWorkCount = affected ? affected.runningCount : null;
-  const waitingRequestCount = affected ? affected.pendingRequests.length : null;
-  const enabledAutomations = affected?.enabledAutomationCount;
-  const connectedChannels = affected?.connectedChannelCount;
-
-  let automationAndChannelLine = 'Enabled Automations and connected Channels will stop.';
-  if (typeof enabledAutomations === 'number') {
-    const automationWords = `${enabledAutomations} enabled ${enabledAutomations === 1 ? 'Automation' : 'Automations'} will stop`;
-    if (typeof connectedChannels === 'number') {
-      automationAndChannelLine = `${automationWords}, and ${connectedChannels} connected ${connectedChannels === 1 ? 'Channel' : 'Channels'} will stop.`;
-    } else {
-      automationAndChannelLine = `${automationWords}. The number of connected Channels is not known; connected Channels will also stop.`;
-    }
-  }
-
+function ArchiveConsequencesSummary({ affected }: { readonly affected?: CascadeAffectedSummary }) {
+  void affected;
   return (
     <section
       aria-label="What archiving changes"
       className="flex flex-col gap-1.5 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
     >
-      {affected !== undefined &&
-      runningGoalCount !== null &&
-      runningTaskCount !== null &&
-      runningWorkCount !== null &&
-      waitingRequestCount !== null ? (
-        <ul className="flex list-disc flex-col gap-1 pl-4 text-fg">
-          <li>
-            {`${runningGoalCount} running ${runningGoalCount === 1 ? 'Goal' : 'Goals'}, ${runningTaskCount} running ${runningTaskCount === 1 ? 'Task' : 'Tasks'}, and ${runningWorkCount} running work ${runningWorkCount === 1 ? 'item' : 'items'} will stop, and open Sandboxes will close.`}
-          </li>
-          <li>
-            {`${waitingRequestCount} waiting ${waitingRequestCount === 1 ? 'request' : 'requests'} will end.`}
-          </li>
-          <li>{automationAndChannelLine}</li>
-        </ul>
-      ) : (
-        <p className="text-fg">{automationAndChannelLine} Open Sandboxes will also close.</p>
-      )}
       <p>
         After archiving, this Workspace is archived, read only. Members and administrators who have
         access can still read earlier Threads, Knowledge pages, and Artifacts.
@@ -665,8 +621,7 @@ export function ReopenWorkspaceDialog({
     { workspaceId: workspace.id, action: 'workspace.archive' },
     open && workspace.status === 'archived'
   );
-  const enabledAutomations = (reopenPreview.data?.affected as ExtendedCascadeSummary | undefined)
-    ?.enabledAutomationCount;
+  const enabledAutomations = reopenPreview.data?.affected.enabledAutomationCount;
 
   const isPending = unarchiveWorkspace.isPending || sharedUnarchive.isPending;
   const unknownRequestId = sharedUnarchive.unresolvedUnknownRequestId;
