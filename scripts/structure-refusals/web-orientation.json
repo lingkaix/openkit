@@ -4,5 +4,11 @@
     "literal": "record.runsForUserId ?? 'Paused'",
     "allowedModules": [],
     "message": "A paused schedule has no current runner. Keep status separate from the person."
+  },
+  {
+    "scope": "apps/web/src/screens/chat/ThreadStream.tsx",
+    "symbol": "pendingAnswers",
+    "allowedModules": [],
+    "message": "Unread marks come from confirmed receipts. Never predict their positions from the count."
   }
 ]

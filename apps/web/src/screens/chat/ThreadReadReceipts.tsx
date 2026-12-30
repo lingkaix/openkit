@@ -62,7 +62,7 @@ export async function readThreadWindowState(
 }
 
 /** Eligibility key shared by the receipt banner and the timeline unread marks. */
-export function readStateQueryKey(
+function readStateQueryKey(
   workspaceId: string | null,
   threadId: string,
   viewerUserId: string | null | undefined,
@@ -103,12 +103,13 @@ export function useThreadUnreadIds(
   viewerUserId: string | null | undefined,
   items: readonly ThreadItem[],
   disabled: boolean
-): ReadonlySet<string> {
+) {
   const state = useWindowReadState(workspaceId, threadId, viewerUserId, items, disabled);
-  return useMemo(
+  const unreadIds = useMemo(
     () => new Set(state.isSuccess && !disabled ? state.data.unreadItemIds : []),
     [disabled, state.data, state.isSuccess]
   );
+  return { unreadIds, readSuccess: state.isSuccess, readFailed: state.isError };
 }
 
 /** Display callbacks exist only beneath the current authenticated Thread receipt read. */

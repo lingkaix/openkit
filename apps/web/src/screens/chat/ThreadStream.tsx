@@ -42,7 +42,7 @@ import {
 } from './data';
 import { GenerativePresentationView } from './GenerativePresentationView';
 import { type GoalMentionDelivery, ItemView } from './ItemView';
-import { readStateQueryKey, ThreadReadReceipts, useThreadUnreadIds } from './ThreadReadReceipts';
+import { ThreadReadReceipts, useThreadUnreadIds } from './ThreadReadReceipts';
 import { AlignmentHeader } from './timeline/AlignmentHeader';
 import { CatchUpDivider, EarlierMessages } from './timeline/CatchUpDivider';
 import {
@@ -1049,7 +1049,7 @@ export function ThreadStream({
     stepsSheetId,
   ]);
   const controlsReadOnly = Boolean(readOnly || !workspaceId || !connection.connected);
-  const unreadIds = useThreadUnreadIds(
+  const { unreadIds, readSuccess, readFailed } = useThreadUnreadIds(
     workspaceId,
     threadId,
     dashboard?.viewerUserId,
@@ -1063,7 +1063,7 @@ export function ThreadStream({
   } | null>(null);
   const visitMarks = useRef<{ key: string; ids: Set<string>; hidden: Set<string> } | null>(null);
   const settledUnread = useRef<ReadonlySet<string>>(new Set());
-  const [markHideVersion, setMarkHideVersion] = useState(0);
+  const [, setMarkHideVersion] = useState(0);
   const marks =
     visitMarks.current?.key === visitKey
       ? visitMarks.current
@@ -2298,9 +2298,18 @@ export function ThreadStream({
   if (dividerReady && frozenDivider.current?.key !== visitKey) {
     frozenDivider.current = {
       key: visitKey,
-      placement: catchUpDividerAvailable() ? place() : null,
+      placement: catchUpDividerAvailable()
+        ? dividerPlacement({ runs: windowRuns ?? [], items: catchUpRefs, catchUp })
+        : null,
     };
   }
+  const placement =
+    frozenDivider.current?.key === visitKey ? frozenDivider.current.placement : null;
+  const assistant = profileId === 'assistant';
+  const divider = placement ? (
+    <CatchUpDivider compact={assistant} digest={digest} onActivate={jumpToCatchUpDivider} />
+  ) : null;
+
   return (
     <TimelineNowProvider now={clock}>
       {placedChrome}
@@ -2472,17 +2481,19 @@ export function ThreadStream({
                         : selectedRunLabel(selectedTurn?.status ?? timelineRun?.status)}
                     </p>
                   ) : null}
-                  <TurnSeparator
-                    label={runSeparatorCopy(timelineRun?.admissionOrder ?? index + 1)}
-                  />
-                  {staysNew ? (
-                    <p data-still-new="true" data-voice="fact" className="ok-voice-fact ok-meta">
-                      {timelineCopy.stillNew}
-                    </p>
-                  ) : null}
-                  {placement?.turnId === group.turnId && placement.afterItemId === null
-                    ? divider
-                    : null}
+                  <div className={assistant ? 'relative mb-5' : undefined}>
+                    <TurnSeparator
+                      label={runSeparatorCopy(timelineRun?.admissionOrder ?? index + 1)}
+                    />
+                    {staysNew ? (
+                      <p data-still-new="true" data-voice="fact" className="ok-voice-fact ok-meta">
+                        {timelineCopy.stillNew}
+                      </p>
+                    ) : null}
+                    {placement?.turnId === group.turnId && placement.afterItemId === null
+                      ? divider
+                      : null}
+                  </div>
                   <RunEntry
                     entry={entry}
                     items={group.items}
@@ -2506,9 +2517,26 @@ export function ThreadStream({
                     renderItem={(item) => {
                       const node = renderTimelineItem(item);
                       if (node == null) return node;
-                      const showMark =
-                        (item.type === 'assistant-message' || item.type === 'user-message') &&
-                        visitMarks.current?.ids.has(item.id) === true;
+                      const message =
+                        item.type === 'assistant-message' || item.type === 'user-message';
+                      const showMark = message && marks.ids.has(item.id);
+                      const hidden = showMark && marks.hidden.has(item.id);
+                      return (
+                        <div className={assistant && message ? 'relative mb-5' : 'relative'}>
+                          {showMark ? (
+                            <span
+                              data-unread="true"
+                              className="absolute -left-4 top-1 size-2.5 overflow-hidden rounded-full bg-accent indent-8"
+                              aria-hidden={hidden || undefined}
+                              style={hidden ? { visibility: 'hidden' } : undefined}
+                            >
+                              {timelineCopy.unreadMark}
+                            </span>
+                          ) : null}
+                          {node}
+                          {placement?.afterItemId === item.id ? divider : null}
+                        </div>
+                      );
                     }}
                     inspectRef={activeInspectId === group.turnId ? inspectButtonRef : undefined}
                     inspected={activeInspectId === group.turnId}

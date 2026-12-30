@@ -118,7 +118,7 @@ function Body({ id }: { id: string }) {
   return <div ref={ref} data-item-id={id} />;
 }
 function UnreadProbe({ items }: { items: ThreadItem[] }) {
-  const ids = useThreadUnreadIds(WS, THREAD, USER, items, false);
+  const { unreadIds: ids } = useThreadUnreadIds(WS, THREAD, USER, items, false);
   return <output data-testid="unread-ids">{JSON.stringify([...ids].sort())}</output>;
 }
 function NavigationObserver() {

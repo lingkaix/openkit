@@ -1,4 +1,5 @@
 import type { ThreadTimelineResponse } from '@openkit/app-api-schemas';
+import { Button, Dialog, DialogTrigger, Popover } from 'react-aria-components';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ActionButton } from '../../../primitives';
 import { timelineCopy } from './copy';
@@ -32,6 +33,7 @@ export function EarlierMessages({
 /** One reading boundary and the server digest. Unknown history is not a count. */
 export function CatchUpDivider({
   digest = null,
+  compact = false,
   onActivate,
 }: {
   /** Accepted so existing callers still typecheck. It does not paint a count. */
@@ -40,6 +42,7 @@ export function CatchUpDivider({
   onEarlierUnread?: () => void;
   /** Digest from the timeline window that renders this divider. */
   digest?: TimelineDigest | null;
+  compact?: boolean;
   /** Accepted so existing callers still typecheck. Omission is already unknown. */
   earlierUnreadUnresolved?: boolean;
   /** Marks the visible jump so focus lands on this divider after navigation. */
@@ -54,26 +57,52 @@ export function CatchUpDivider({
   });
   return (
     <fieldset
+      data-catch-up-divider=""
       data-voice="fact"
       data-digest-coverage={shown?.coverage}
+      className={
+        compact
+          ? '@container absolute inset-x-0 top-full m-0 flex h-7 min-w-0 items-center gap-2 border-0 p-0 text-xs text-fg-muted'
+          : 'ok-catch-up ok-voice-fact m-0 min-w-0 border-0 p-0'
+      }
       aria-label={timelineCopy.newSinceHere}
     >
-      <p className="ok-meta">
+      <p className={compact ? 'min-w-0 flex-1' : 'ok-meta'}>
         <Link
           to={{ pathname: catchUp.pathname, search: catchUp.search }}
           replace
-          className="inline-flex items-center"
+          className={
+            compact
+              ? 'flex h-7 items-center gap-2 whitespace-nowrap after:h-px after:flex-1 after:bg-border-strong'
+              : 'inline-flex items-center'
+          }
+          aria-keyshortcuts="Control+Shift+3"
           onClick={onActivate}
         >
-          {timelineCopy.newSinceHere}
+          <span className={compact ? 'sr-only @2xs:not-sr-only' : undefined}>
+            {timelineCopy.newSinceHere}
+          </span>
         </Link>
       </p>
-      {shown ? <DigestLines digest={shown} /> : null}
+      {compact && shown && (shown.lines.length > 0 || shown.coverage === 'partial') ? (
+        <DialogTrigger>
+          <Button className="h-full shrink-0 font-bold text-accent-content underline">
+            {timelineCopy['digest-line']}
+          </Button>
+          <Popover className="ok-popover z-20 max-h-72 w-64 overflow-auto text-fg">
+            <Dialog aria-label={timelineCopy['digest-line']}>
+              {({ close }) => <DigestLines digest={shown} onJump={close} />}
+            </Dialog>
+          </Popover>
+        </DialogTrigger>
+      ) : shown ? (
+        <DigestLines digest={shown} />
+      ) : null}
     </fieldset>
   );
 }
 
-function DigestLines({ digest }: { digest: TimelineDigest }) {
+function DigestLines({ digest, onJump }: { digest: TimelineDigest; onJump?: () => void }) {
   const view = visibleDigest(digest);
   const navigate = useNavigate();
   const location = useLocation();
@@ -97,6 +126,7 @@ function DigestLines({ digest }: { digest: TimelineDigest }) {
                     search: location.search,
                     anchor: line.anchor,
                   });
+                  onJump?.();
                   navigate({ pathname: target.pathname, search: target.search }, { replace: true });
                 }}
               >
