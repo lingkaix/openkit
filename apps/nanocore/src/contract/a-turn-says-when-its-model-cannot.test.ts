@@ -176,8 +176,16 @@ it.each([
         { workspaceId, threadId, targetRef: 'internal-role:assistant', input: 'Say hello.' },
         person.session
       );
-      expect(submission.status).toBe(502);
-      expect(submission.body.message).toBe(reason);
+      expect(ok(submission)).toMatchObject({
+        outcome: 'refused',
+        explanation: reason,
+        turn: {
+          status: 'failed',
+          error: { message: reason, presentation: { summary: reason } },
+        },
+        item: { type: 'status', level: 'warning', summary: reason },
+      });
+      expect(submission.raw).not.toContain('private-provider-detail-523');
       const { runs } = ok(
         await core.call('thread.timeline', { workspaceId, threadId, view: 'runs' }, person.session)
       );

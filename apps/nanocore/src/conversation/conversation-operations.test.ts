@@ -259,3 +259,71 @@ it('explains why new-task-worker is unavailable when neither Workspace nor serve
     )
   ).toMatchObject({ status: 409, body: { code: 'target_unavailable' } });
 });
+
+it('settles a recorded message with outcome refused when the model provider answers HTTP 400, and replays that exact answer', async () => {
+  const upstreamSecret = 'private-http-400-upstream-detail-8812';
+  provider.answer = () => ({ status: 400, message: upstreamSecret });
+  const requestId = randomUUID();
+  const prompt = 'Summarize after a bad request from the provider.';
+  const first = await submit({ input: prompt }, requestId);
+  expect(first.status, first.raw).toBe(200);
+  expect(first.raw).not.toContain(upstreamSecret);
+  expect(first.body).toMatchObject({
+    outcome: 'refused',
+    originatingWorkspaceId: own.workspaceId,
+    originatingThreadId: own.threadId,
+    receivingWorkspaceId: own.workspaceId,
+    receivingThreadId: own.threadId,
+    targetRef,
+    turn: {
+      status: 'failed',
+      agentId: 'quick-chat',
+      error: {
+        code: expect.any(String),
+        message: expect.any(String),
+        presentation: { summary: expect.any(String) },
+      },
+    },
+    item: { type: 'status', level: 'warning' },
+  });
+  expect(first.body.turn.items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ type: 'user-message', text: prompt }),
+      expect.objectContaining({ id: first.body.item.id, type: 'status', level: 'warning' }),
+    ])
+  );
+  expect(first.body.explanation).toBe(first.body.turn.error.message);
+
+  // Repeating the same requestId returns the exact settled response without calling the provider again.
+  const asked = provider.requests.length;
+  provider.answer = () => ({ text: 'Should never be called on replay.' });
+  const replay = await submit({ input: prompt }, requestId);
+  expect(replay.status, replay.raw).toBe(200);
+  expect(replay.body).toEqual(first.body);
+  expect(provider.requests).toHaveLength(asked);
+
+  // A changed message with the same requestId is still refused as an idempotency conflict.
+  expect(await submit({ input: 'Different prompt on failed requestId.' }, requestId)).toMatchObject(
+    {
+      status: 409,
+      body: { code: 'idempotency_key_conflict' },
+    }
+  );
+
+  // A new request in the same Thread succeeds normally without altering the failed Turn.
+  provider.answer = () => ({ text: 'Recovered answer.' });
+  const next = await submit({ input: 'Follow-up after HTTP 400.' });
+  expect(next.status, next.raw).toBe(200);
+  expect(next.body).toMatchObject({
+    outcome: 'answered',
+    turn: { status: 'completed' },
+    item: { type: 'assistant-message', text: 'Recovered answer.' },
+  });
+  expect(
+    ok(await core.call('turn.read', { ...own, turnId: first.body.turn.id }, team.owner.session))
+  ).toMatchObject({
+    id: first.body.turn.id,
+    status: 'failed',
+    error: { code: first.body.turn.error.code, message: first.body.turn.error.message },
+  });
+});

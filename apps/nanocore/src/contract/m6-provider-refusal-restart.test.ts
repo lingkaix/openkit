@@ -92,9 +92,19 @@ it('A-MED-19, A-MED-20 (#900): preserves closed provider refusal codes and safe 
       { workspaceId, threadId, targetRef: 'internal-role:assistant', input: 'Say hello.' },
       owner.session
     );
-    expect(submission.status).toBe(502);
-    expect(submission.body.code).toBe(testCase.code);
-    expect(submission.body.message).toBe(testCase.summary);
+    expect(ok(submission)).toMatchObject({
+      outcome: 'refused',
+      explanation: testCase.summary,
+      turn: {
+        status: 'failed',
+        error: {
+          code: testCase.code,
+          message: testCase.summary,
+          presentation: { class: testCase.presentationClass, summary: testCase.summary },
+        },
+      },
+      item: { type: 'status', level: 'warning', summary: testCase.summary },
+    });
     expect(submission.raw).not.toContain(testCase.secret);
 
     const { runs } = ok(
@@ -203,17 +213,27 @@ it('A-PRT-105: replays the same failure after a restart without calling the prov
   const before = provider.requests.length;
   provider.answer = () => ({ status: 404, message: CASES[2].providerBody });
   const first = await core.call('conversation.submit', input, owner.session, requestId);
-  expect(first.status).toBe(502);
-  expect(first.body.code).toBe(CASES[2].code);
+  expect(ok(first)).toMatchObject({
+    outcome: 'refused',
+    explanation: CASES[2].summary,
+    turn: {
+      status: 'failed',
+      error: {
+        code: CASES[2].code,
+        message: CASES[2].summary,
+        presentation: { class: CASES[2].presentationClass, summary: CASES[2].summary },
+      },
+    },
+    item: { type: 'status', level: 'warning', summary: CASES[2].summary },
+  });
   expect(provider.requests.length).toBeGreaterThan(before);
   await core.kill();
   const calls = provider.requests.length;
   provider.answer = () => ({ text: 'A second answer would be wrong.' });
   const later = await startCore({ dataRoot, mode: 'server', identified: true });
   const replay = await later.call('conversation.submit', input, owner.session, requestId);
-  expect(replay.status).toBe(first.status);
-  expect(replay.body.code).toBe(first.body.code);
-  expect(replay.body.message).toBe(first.body.message);
+  expect(replay.status).toBe(200);
+  expect(replay.body).toEqual(first.body);
   expect(provider.requests).toHaveLength(calls);
   await later.stop();
 }, 90_000);

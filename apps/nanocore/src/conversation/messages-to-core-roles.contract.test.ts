@@ -169,11 +169,16 @@ it('A-FLT-60: a message to the Knowledge Manager that has no answer says why, on
   provider.answer = () => ({ text: 'I will not use the Tool.' });
   const requestId = randomUUID();
   const failed = await say(message, requestId);
-  expect(failed).toMatchObject({ status: 502, body: { code: 'knowledge_query_failed' } });
+  expect(ok(failed)).toMatchObject({
+    outcome: 'refused',
+    receivingThreadId: threadId,
+    turn: { status: 'failed', error: { code: 'knowledge_query_failed' } },
+    item: { type: 'status', level: 'warning' },
+  });
   const asked = questions().length;
   expect(await say(message, requestId)).toMatchObject({
-    status: 502,
-    body: { code: failed.body.code, message: failed.body.message },
+    status: 200,
+    body: failed.body,
   });
   expect(questions()).toHaveLength(asked);
   expect((await itemsOf(threadId)).at(-1)).toMatchObject({ level: 'warning' });
@@ -187,7 +192,12 @@ it('A-FLT-60: a message to the Knowledge Manager that has no answer says why, on
   // A person who stops the message stops the question.
   const { turnId } = (await itemsOf(threadId)).at(-1);
   ok(await call('turn.interrupt', { threadId, turnId }));
-  expect(await stopped).toMatchObject({ status: 409 });
+  expect(ok(await stopped)).toMatchObject({
+    outcome: 'refused',
+    receivingThreadId: threadId,
+    turn: { id: turnId, status: 'interrupted', error: { code: 'internal_agent_aborted' } },
+    item: { type: 'status', level: 'warning' },
+  });
   expect(provider.waiting()).toBe(0);
   expect(await targetIn(threadId, 'knowledge-manager')).toMatchObject({
     availability: 'available',
@@ -205,9 +215,11 @@ it('A-FLT-60: a question that a stopped server left is not asked again', async (
   await lost;
   core = await start();
   const asked = questions().length;
-  expect(await say(message, requestId)).toMatchObject({
-    status: 409,
-    body: { code: 'server_stopped' },
+  expect(ok(await say(message, requestId))).toMatchObject({
+    outcome: 'refused',
+    receivingThreadId: threadId,
+    turn: { status: 'interrupted', error: { code: 'server_stopped' } },
+    item: { type: 'status', level: 'warning' },
   });
   expect(questions()).toHaveLength(asked);
   expect(await targetIn(threadId, 'knowledge-manager')).toMatchObject({
@@ -322,6 +334,33 @@ it('A-FLT-60: a status question in a linked conversation does not replace the Go
   expect(await say(message, requestId)).toMatchObject(replay);
   expect(await read()).toMatchObject({ intent: later });
   await settled();
+
+  // A provider failure in a linked Goal conversation settles with outcome refused and replays once.
+  const failedRequestId = randomUUID();
+  const failedMessage = {
+    threadId: linked,
+    targetRef: target.targetRef,
+    input: 'Did the map draft finish?',
+  };
+  provider.answer = () => ({ status: 400, message: 'private-goal-provider-400' });
+  const failedGoalReply = await say(failedMessage, failedRequestId);
+  expect(ok(failedGoalReply)).toMatchObject({
+    outcome: 'refused',
+    receivingThreadId: linked,
+    turn: {
+      status: 'failed',
+      error: { code: expect.any(String), presentation: { summary: expect.any(String) } },
+    },
+    item: { type: 'status', level: 'warning' },
+  });
+  expect(failedGoalReply.raw).not.toContain('private-goal-provider-400');
+  const goalRequestsAfterFail = provider.requests.length;
+  provider.answer = answer;
+  expect(await say(failedMessage, failedRequestId)).toMatchObject({
+    status: 200,
+    body: failedGoalReply.body,
+  });
+  expect(provider.requests).toHaveLength(goalRequestsAfterFail);
 
   // A Goal that has ended takes no message. What it took before keeps its result.
   const { changeRevision: expectedRevision } = await read();
