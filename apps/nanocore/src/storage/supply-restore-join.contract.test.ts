@@ -1952,9 +1952,9 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
    * marked damage helper, then proves the pending refusal through public Core operations after
    * restart.
    */
-  async function arrangeUnresolvedChannelRefusal() {
+  async function arrangeUnresolvedChannelRefusal(team: Awaited<ReturnType<typeof seedTeam>>) {
     const dataRoot = await copyRoot(team.dataRoot);
-    roots.push(team.dataRoot, dataRoot);
+    roots.push(dataRoot);
     const { owner, administrator, workspaceId } = team;
     let core: Core = await startCore({ dataRoot, mode: 'server' });
     const backupId = allocateEntityId('wsbak');
@@ -1976,7 +1976,7 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
     await leaveChannelRefusalUnresolved(dataRoot, workspaceId);
     core = await startCore({ dataRoot, mode: 'server' });
     await assertUnresolvedChannelRefusal(core, workspaceId, owner.session, administrator.session);
-    return { team, dataRoot, core, backupId };
+    return { dataRoot, core, backupId };
   }
 
   it('keeps an unresolved Channel refusal across Core restart and single-Workspace restore and records the Workspace-named Audit only when the restore adds a refusal', async () => {
@@ -2038,9 +2038,9 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
     }
 
     // Positive proof: unresolved refusal survives Core restart and single-Workspace restore with Workspace-named Audit.
-    const { team, core, backupId } = await arrangeUnresolvedChannelRefusal();
+    const { core, backupId } = await arrangeUnresolvedChannelRefusal(cleanTeam);
     try {
-      const { owner, administrator, workspaceId } = team;
+      const { owner, administrator, workspaceId } = cleanTeam;
       expect(ok(await core.call('workspace.read', { workspaceId }, owner.session))).toMatchObject({
         channels: 'off',
       });
@@ -2069,7 +2069,9 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
   }, 60_000);
 
   it('settles an unresolved Channel refusal after a later authorized allow across Core restart and single-Workspace restore', async () => {
-    const { team, dataRoot, core: initialCore, backupId } = await arrangeUnresolvedChannelRefusal();
+    const team = await seedTeam();
+    roots.push(team.dataRoot);
+    const { dataRoot, core: initialCore, backupId } = await arrangeUnresolvedChannelRefusal(team);
     let core = initialCore;
     try {
       const { owner, administrator, workspaceId } = team;
