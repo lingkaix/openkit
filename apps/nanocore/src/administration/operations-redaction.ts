@@ -1,5 +1,5 @@
-import { redactInternalAgentValue } from '../internal-agents/redaction.js';
 import { CREDENTIAL_PATTERN } from '../knowledge/credential-patterns.mjs';
+import { redactInternalAgentValue } from '../lib/redaction.js';
 
 const CREDENTIAL_SCRUB = new RegExp(CREDENTIAL_PATTERN);
 

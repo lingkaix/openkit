@@ -1,5 +1,5 @@
 import { type RetrievalTraceReference, RetrievalTraceReferenceSchema } from '@openkit/protocol';
-import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { redactInternalAgentText } from '../lib/redaction.js';
 import { OperationError } from '../operation-error.js';
 import type { WorkspaceDb } from '../storage/db.js';
 import { deriveWorkerCheckpointStage } from './worker-checkpoint-stage.js';

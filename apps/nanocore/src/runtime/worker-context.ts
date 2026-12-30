@@ -35,7 +35,6 @@ import {
   workspaceHistory,
 } from '../history/work-history.js';
 import { objectiveOf } from '../internal-agents/delegation.js';
-import { redactInternalAgentText } from '../internal-agents/redaction.js';
 import { givenPagesOf, recordGivenPages } from '../knowledge/knowledge-given.js';
 import {
   receiveNotebookInfluence,
@@ -48,6 +47,7 @@ import {
   readNotebookPages,
 } from '../knowledge/notebook-pages.js';
 import { retrievalTraceRelativePath } from '../knowledge/retrieval-traces.js';
+import { redactInternalAgentText } from '../lib/redaction.js';
 import { OperationError } from '../operation-error.js';
 import {
   currentSchedulerAdmissionWorkspaceAuthority,

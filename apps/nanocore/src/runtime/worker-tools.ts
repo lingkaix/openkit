@@ -64,10 +64,7 @@ import type { CapturedCall } from '../history/approved-commands.js';
 import type { GateRecord } from '../history/gate.js';
 import { type ShownCall, serverCallDecisionId } from '../history/server-call-item.js';
 import { closedThreadsOf, policyAuthorFacts } from '../history/thread-access.js';
-import {
-  redactInternalAgentBeginning,
-  redactInternalAgentText,
-} from '../internal-agents/redaction.js';
+import { redactInternalAgentBeginning, redactInternalAgentText } from '../lib/redaction.js';
 import { serveStatelessMcp } from '../mcp-stateless-http.js';
 import {
   ActionLoginRequiredError,

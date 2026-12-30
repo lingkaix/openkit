@@ -34,10 +34,10 @@ import {
   workspaceHistory,
 } from '../history/work-history.js';
 import { endTurn } from '../history/work-history-writes.js';
+import { redactInternalAgentText } from '../lib/redaction.js';
 import { OperationError } from '../operation-error.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { redactInternalAgentText } from './redaction.js';
 
 /** One accepted message while its answer is made. */
 export interface AssistantRun {

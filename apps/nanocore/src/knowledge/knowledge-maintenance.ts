@@ -55,7 +55,7 @@ import type {
 } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import type { AgentTool, AgentToolResult } from '../internal-agents/internal-agent-loop.js';
-import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { redactInternalAgentText } from '../lib/redaction.js';
 import { uuidv5 } from '../lib/uuid.js';
 import { prepareOperation } from '../operation-admission.js';
 import {

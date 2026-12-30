@@ -2,10 +2,10 @@ import type { OperationOutput } from '@openkit/app-api-schemas';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import { decodeCursor, encodeCursor, takeBounded } from '../lib/bounded-text.js';
+import { redactInternalAgentText } from '../lib/redaction.js';
 import { OperationError } from '../operation-error.js';
 import type { AgentTool, AgentToolResult } from './internal-agent-loop.js';
 import { failed } from './operation-tool.js';
-import { redactInternalAgentText } from './redaction.js';
 
 /** Most text of one page, in its JSON form. The whole result stays below what a Tool may show. */
 const PAGE_BYTES = 32 * 1024;

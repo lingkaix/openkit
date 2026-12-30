@@ -1,6 +1,6 @@
 # Internal Core Roles
 
-This directory owns the deterministic Workflow Coordinator, Internal Role Execution Profile resolution, the bounded shared Internal Agent Loop, structured worker delegation payloads, and shared redaction helpers used by NanoCore services.
+This directory owns the deterministic Workflow Coordinator, Internal Role Execution Profile resolution, the bounded shared Internal Agent Loop, and structured worker delegation payloads.
 
 ## Boundaries
 
@@ -25,7 +25,7 @@ This directory owns the deterministic Workflow Coordinator, Internal Role Execut
 
 - Configured product and worker agents belong to `../agents/`; governed worker execution and recovery belong to `../runtime/`.
 
-- Keep shared redaction helpers free of workflow or diagnostics ownership. Sanitize decoded JSON string values and property names while preserving valid structure and unchanged safe bytes; opaque text retains its existing credential filters.
+- Generic credential redaction lives in `../lib/redaction.ts`, free of workflow or diagnostics ownership. Sanitize decoded JSON string values and property names while preserving valid structure and unchanged safe bytes; opaque text retains its existing credential filters.
 
 ## What a person or an operator can rely on
 

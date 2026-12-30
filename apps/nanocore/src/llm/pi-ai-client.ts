@@ -28,7 +28,7 @@ import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completio
 import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
 import type { ProviderProfile } from '@openkit/config-schema';
 import { ReasoningEffortSchema } from '@openkit/protocol';
-import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { redactInternalAgentText } from '../lib/redaction.js';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
 import { publicGatewayUsage } from './gateway-usage.js';
 import { mergeAdapterCostRates, resolveEffectiveModelMetadata } from './logical-models.js';
