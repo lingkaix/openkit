@@ -254,7 +254,11 @@ test('native environment administration maps exact public reads and revision-bou
   const readInput = read.inputSchema.parse({ agentId: 'agent_codex' });
   const updateInput = update.inputSchema.parse({
     ...readInput,
-    expectedRevision: `sha256:${'a'.repeat(64)}`,
+    expectedReadSet: {
+      expectedRevision: `sha256:${'a'.repeat(64)}`,
+      targetGeneration: `sha256:${'f'.repeat(64)}`,
+      dependencies: [],
+    },
     imageDigest: `sha256:${'b'.repeat(64)}`,
     defaultsDigest: `sha256:${'c'.repeat(64)}`,
     environment: { COLOR: 'always', OPTIONAL: null },
@@ -778,21 +782,21 @@ test('one catalog covers the checked App API and public Core projection', async 
         'provider-subscription.account-create',
         'operations.provider-subscription.account-create',
         true,
-        ['accountSlotId', 'displayName', 'subscriptionProviderId'],
+        ['accountSlotId', 'displayName', 'expectedReadSet', 'subscriptionProviderId'],
       ],
       [
         'provider-subscription.account-update',
         'provider-subscription.account-update',
         'operations.provider-subscription.account-update',
         true,
-        ['accountSlotId', 'displayName', 'subscriptionProviderId'],
+        ['accountSlotId', 'displayName', 'expectedReadSet', 'subscriptionProviderId'],
       ],
       [
         'provider-subscription.codex-settings',
         'provider-subscription.codex-settings',
         'operations.provider-subscription.codex-settings',
         true,
-        ['accountSlotId', 'settings', 'subscriptionProviderId'],
+        ['accountSlotId', 'expectedReadSet', 'settings', 'subscriptionProviderId'],
       ],
       [
         'provider-subscription.account-use-reset',
@@ -806,7 +810,7 @@ test('one catalog covers the checked App API and public Core projection', async 
         'provider-subscription.account-delete',
         'operations.provider-subscription.account-delete',
         true,
-        ['accountSlotId', 'subscriptionProviderId'],
+        ['accountSlotId', 'expectedReadSet', 'subscriptionProviderId'],
       ],
       [
         'provider-subscription.account-status',
@@ -3646,6 +3650,11 @@ test('the bundled CLI accepts current subscription account observations', async 
     boundProviderIds: ['provider_primary'],
     createdAt: observedAt,
     updatedAt: observedAt,
+    readSet: {
+      expectedRevision: `sha256:${'a'.repeat(64)}`,
+      targetGeneration: `sha256:${'f'.repeat(64)}`,
+      dependencies: [],
+    },
     status: 'logged_in',
   };
   const input = JSON.stringify({
@@ -5031,6 +5040,18 @@ test('outside systems CLI operations check proposals with zero contact and valid
         endpoint: 'https://api.example.test',
         authentication: { kind: 'none' },
         catalogRevision: 0,
+        readSet: {
+          expectedRevision: null,
+          targetGeneration: `sha256:${'f'.repeat(64)}`,
+          dependencies: [
+            {
+              kind: 'policy',
+              target: 'server',
+              status: 'resolved',
+              revisionId: `sha256:${'b'.repeat(64)}`,
+            },
+          ],
+        },
         policyWrites: 0,
         summary: 'issue-tracker -> https://api.example.test: 0 write Action(s), 1 read Action(s).',
         actions: [],
