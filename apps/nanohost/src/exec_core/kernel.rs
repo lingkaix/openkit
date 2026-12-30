@@ -4427,6 +4427,20 @@ mod tests {
             HostObjectStatus::Absent { id, proof: HostObjectAbsenceProof::NeverStarted, .. } if id == "pull-2"
         )));
 
+        // A newer snapshot cannot restore Run while the withdrawn pull still holds exec:image.
+        let restore = desired_event(
+            3,
+            vec![
+                image_acquire_obj("pull-1", HostObjectWant::Run),
+                image_acquire_obj("pull-2", HostObjectWant::Absent),
+                image_acquire_obj("pull-3", HostObjectWant::Run),
+            ],
+        );
+        assert!(kernel.decide(restore, 210).is_empty());
+        let after = kernel.snapshot_inventory(210).unwrap();
+        assert_eq!(after.applied_revision, 2);
+        assert_eq!(after.objects, inv.objects);
+
         kernel.decide(
             KernelEvent::ExecutorFinished {
                 id: "pull-1".to_string(),
