@@ -5,6 +5,7 @@ import {
   RETAINED_FORMAT_VERSION,
   VaultGrantIdSchema,
 } from '@openkit/protocol';
+import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 
 import { z } from 'zod';
 import {

@@ -1,0 +1,22 @@
+[
+  {
+    "scope": "packages/config-schema/src/workspace.ts",
+    "symbol": "MaterializedWorkspaceRootBase",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/config-schema/src/workspace.ts",
+    "symbol": "MaterializedLocalWorkspaceRoot",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/config-schema/src/workspace.ts",
+    "symbol": "MaterializedRemoteGitWorkspaceRoot",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/config-schema/src/workspace.ts",
+    "literal": "type MaterializedWorkspaceRoot =",
+    "allowedModules": []
+  }
+]
