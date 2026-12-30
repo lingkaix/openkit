@@ -6046,6 +6046,39 @@ mod tests {
         assert!(above_bound.objects.is_empty());
     }
 
+    #[test]
+    fn invalid_desired_header_or_id_rejects_the_entire_revision() {
+        let neighbor = image_inspect_obj("neighbor", HostObjectWant::Run);
+        let mut unsupported = desired_event(1, vec![neighbor.clone()]);
+        let KernelEvent::DesiredReceived { desired } = &mut unsupported else {
+            unreachable!();
+        };
+        desired.schema_version = OBJECT_SCHEMA_VERSION + 1;
+        let duplicate = desired_event(
+            1,
+            vec![
+                neighbor.clone(),
+                image_inspect_obj("duplicate", HostObjectWant::Run),
+                image_inspect_obj("duplicate", HostObjectWant::Absent),
+            ],
+        );
+        let overlong = desired_event(
+            1,
+            vec![
+                neighbor,
+                image_inspect_obj(&"x".repeat(257), HostObjectWant::Run),
+            ],
+        );
+
+        for invalid in [unsupported, duplicate, overlong] {
+            let mut kernel = connected_kernel(0);
+            assert!(kernel.decide(invalid, 1).is_empty());
+            let inventory = kernel.snapshot_inventory(1).unwrap();
+            assert_eq!(inventory.applied_revision, 0);
+            assert!(inventory.objects.is_empty());
+        }
+    }
+
     /// Deterministic model-based property tests over the single pure `HostKernel::decide` decision
     /// function (M4): exercises 25 seeded 80-step sequences of Create, Stop, Image, Storage,
     /// Transfer, Deadlines, CancelGrace, Pressure, GatewayHealth, Disconnected/Reconnected, and
