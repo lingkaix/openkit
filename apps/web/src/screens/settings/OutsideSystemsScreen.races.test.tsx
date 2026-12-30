@@ -2,6 +2,7 @@ import { ApiCallError } from '@openkit/core-client';
 import { act, fireEvent, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
+import { deferred } from '../../test/deferred';
 import {
   DECLARATION_DIGEST,
   GRANT_ID,
@@ -25,7 +26,7 @@ async function review() {
 }
 
 it('keeps the reviewed inputs with a pending save and its outcome', async () => {
-  const stage = pendingReply();
+  const stage = deferred();
   setup({
     'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
     'administration.connector-stage': vi.fn().mockReturnValue(stage.promise),
@@ -90,7 +91,7 @@ it.each(['recovery_required', 'idempotency_key_conflict', 'different version'])(
 );
 
 it('waits for a new review before accepting another confirmation', async () => {
-  const check = pendingReply();
+  const check = deferred();
   const { operations } = setup({
     'action.connector-check': vi
       .fn()
@@ -107,7 +108,7 @@ it('waits for a new review before accepting another confirmation', async () => {
 });
 
 it('keeps a checked proposal and its source together when an earlier upload finishes', async () => {
-  const text = pendingReply();
+  const text = deferred();
   const file = new File([], 'second.json');
   const read = vi.fn().mockReturnValue(text.promise);
   Object.defineProperty(file, 'text', { value: read });
@@ -136,8 +137,8 @@ it('keeps a checked proposal and its source together when an earlier upload fini
 });
 
 it('allows a new check when an Artifact replaces an unfinished proposal check', async () => {
-  const artifact = pendingReply();
-  const check = pendingReply();
+  const artifact = deferred();
+  const check = deferred();
   setup(
     {
       'artifact.version-read': vi.fn().mockReturnValue(artifact.promise),
@@ -383,7 +384,7 @@ it('keeps the saved people grant and never selects when the Workers grant reply 
 });
 
 it('discards a read from the earlier Workspace when selection finishes', async () => {
-  const delayed = pendingReply();
+  const delayed = deferred();
   setup({
     'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
     'administration.connector-list': listedRead(),
@@ -403,7 +404,7 @@ it('discards a read from the earlier Workspace when selection finishes', async (
 });
 
 it.each(['search', 'result', 'denial'])('keeps a late %s out of another proposal', async (kind) => {
-  const delayed = pendingReply();
+  const delayed = deferred();
   const check = vi
     .fn()
     .mockResolvedValueOnce(publicPreview())

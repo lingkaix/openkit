@@ -4,6 +4,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
 import { AppUpdateScreen } from './AppUpdateScreen';
 
 const COMMIT = 'a'.repeat(40);

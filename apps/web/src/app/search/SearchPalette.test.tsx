@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { operationsKeys } from '../../screens/operations/data';
+import { deferred } from '../../test/deferred';
 import { CoreClientProvider } from '../core-client';
 import { SearchPalette } from './SearchPalette';
 

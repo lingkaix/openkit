@@ -12,16 +12,15 @@ import {
   client,
   dashboard,
   EARLY,
-  Frame,
   note,
   page,
-  queryOwner,
   run,
   THREAD,
   TURN,
   USER,
   WS,
 } from './__fixtures__/tw9verify';
+import { Harness, queryOwner } from './__fixtures__/tw57fix';
 
 const owners: ReturnType<typeof queryOwner>[] = [];
 const releases: Array<() => void> = [];
@@ -64,10 +63,10 @@ function renderChat(
   leading?: ReactNode
 ) {
   render(
-    <Frame api={client(operations)} cache={cache} entry={`/w/${WS}/t/${THREAD}`}>
+    <Harness api={client(operations)} cache={cache} entry={`/w/${WS}/t/${THREAD}`}>
       {leading}
       <ThreadStream workspaceId={WS} threadId={THREAD} mode="chat" anchor={{ kind: 'catch-up' }} />
-    </Frame>
+    </Harness>
   );
 }
 
@@ -127,14 +126,14 @@ it('keeps a recorded message separate from a later Worker completion on reload',
         'thread.dashboard': async () => ({ ...dashboard(), turns: [runs.at(-1)] }),
       });
       const visit = render(
-        <Frame api={api} cache={ownedCache()} entry={`/w/${WS}/t/${THREAD}`}>
+        <Harness api={api} cache={ownedCache()} entry={`/w/${WS}/t/${THREAD}`}>
           <ThreadStream
             workspaceId={WS}
             threadId={THREAD}
             mode={mode}
             anchor={{ kind: 'latest' }}
           />
-        </Frame>
+        </Harness>
       );
       const entry = await waitFor(() => {
         const row = screen.getByText(text).closest<HTMLElement>('[data-timeline-entry]');

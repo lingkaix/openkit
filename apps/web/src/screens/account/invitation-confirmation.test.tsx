@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
-import { deferred } from '../chat/timeline/__fixtures__/tw57fix';
+import { deferred } from '../../test/deferred';
 import { InvitationsPanel } from './InvitationsPanel';
 import { myInvitationsKey } from './session';
 

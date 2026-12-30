@@ -23,6 +23,7 @@ import { Link, MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { deferred } from '../../test/deferred';
 import { useWorkspaceStore } from '../workspace-store';
 import { operationsKeys, pathForSearchHit } from './data';
 
@@ -752,8 +753,8 @@ describe('Recovery and search', () => {
 
   it('keeps generic stale recovery observations inspectable while read retry blocks new effects', async () => {
     const user = userEvent.setup();
-    const retryWorkers = createDeferred<{ items: unknown[] }>();
-    const retryAdmissions = createDeferred<{ items: unknown[] }>();
+    const retryWorkers = deferred<{ items: unknown[] }>();
+    const retryAdmissions = deferred<{ items: unknown[] }>();
     const workersRead = vi
       .fn()
       .mockResolvedValueOnce({ items: ALL_WORKERS })
@@ -813,7 +814,7 @@ describe('Recovery and search', () => {
 
   it('preserves an unknown worker command identity through denied-read inspection and authorized retry', async () => {
     const user = userEvent.setup();
-    const deniedRead = createDeferred<{ items: unknown[] }>();
+    const deniedRead = deferred<{ items: unknown[] }>();
     const workersRead = vi
       .fn()
       .mockResolvedValueOnce({ items: ALL_WORKERS })
@@ -822,7 +823,7 @@ describe('Recovery and search', () => {
     const release = vi
       .fn()
       .mockRejectedValueOnce(new Error('response lost'))
-      .mockReturnValue(createDeferred<unknown>().promise);
+      .mockReturnValue(deferred<unknown>().promise);
     const client = makeClient({
       'recovery.worker-list': workersRead,
       'recovery.checkpoint-retry': release,
@@ -942,8 +943,8 @@ describe('Recovery and search', () => {
 
   it('keeps the original worker recovery lock after a canceled settlement read while another Workspace is selected', async () => {
     const user = userEvent.setup();
-    const departedRead = createDeferred<{ items: unknown[] }>();
-    const currentRead = createDeferred<{ items: unknown[] }>();
+    const departedRead = deferred<{ items: unknown[] }>();
+    const currentRead = deferred<{ items: unknown[] }>();
     const workersRead = vi
       .fn()
       .mockResolvedValueOnce({ items: ALL_WORKERS })
@@ -1008,8 +1009,8 @@ describe('Recovery and search', () => {
 
   it('keeps recorded Recovery observations inspectable while a paused current read blocks effects until resume completes', async () => {
     const user = userEvent.setup();
-    const workersReread = createDeferred<{ items: unknown[] }>();
-    const admissionsReread = createDeferred<{ items: unknown[] }>();
+    const workersReread = deferred<{ items: unknown[] }>();
+    const admissionsReread = deferred<{ items: unknown[] }>();
     const workersRead = vi
       .fn()
       .mockResolvedValueOnce({ items: ALL_WORKERS })
@@ -1085,10 +1086,10 @@ describe('Recovery and search', () => {
     'does not settle a pending %s command from a read retry started before its result',
     async (subject) => {
       const user = userEvent.setup();
-      const command = createDeferred<unknown>();
-      const firstRead = createDeferred<{ items: unknown[] }>();
-      const pendingRead = createDeferred<{ items: unknown[] }>();
-      const postResultRead = createDeferred<{ items: unknown[] }>();
+      const command = deferred<unknown>();
+      const firstRead = deferred<{ items: unknown[] }>();
+      const pendingRead = deferred<{ items: unknown[] }>();
+      const postResultRead = deferred<{ items: unknown[] }>();
       const rows = subject === 'worker' ? ALL_WORKERS : [DENIED_ADMISSION];
       const read = vi
         .fn()
@@ -1195,11 +1196,11 @@ describe('Recovery and search', () => {
     const workersRead = vi
       .fn()
       .mockResolvedValueOnce({ items: ALL_WORKERS })
-      .mockReturnValue(createDeferred<{ items: unknown[] }>().promise);
+      .mockReturnValue(deferred<{ items: unknown[] }>().promise);
     const admissionsRead = vi
       .fn()
       .mockResolvedValueOnce({ items: [DENIED_ADMISSION] })
-      .mockReturnValue(createDeferred<{ items: unknown[] }>().promise);
+      .mockReturnValue(deferred<{ items: unknown[] }>().promise);
     const client = makeClient({
       'recovery.worker-list': workersRead,
       'scheduler.list': admissionsRead,
@@ -1227,10 +1228,10 @@ describe('Recovery and search', () => {
 
   it('does not use departed pending recovery reads to authorize a later mount', async () => {
     const user = userEvent.setup();
-    const departedWorkers = createDeferred<{ items: unknown[] }>();
-    const departedAdmissions = createDeferred<{ items: unknown[] }>();
-    const currentWorkers = createDeferred<{ items: unknown[] }>();
-    const currentAdmissions = createDeferred<{ items: unknown[] }>();
+    const departedWorkers = deferred<{ items: unknown[] }>();
+    const departedAdmissions = deferred<{ items: unknown[] }>();
+    const currentWorkers = deferred<{ items: unknown[] }>();
+    const currentAdmissions = deferred<{ items: unknown[] }>();
     const workersRead = vi
       .fn()
       .mockReturnValueOnce(departedWorkers.promise)
@@ -1338,8 +1339,8 @@ describe('Recovery and search', () => {
 
   it('keeps cached recovery actions disabled across route remount until authoritative reads succeed', async () => {
     const user = userEvent.setup();
-    const workerReread = createDeferred<{ items: unknown[] }>();
-    const schedulerReread = createDeferred<{ items: unknown[] }>();
+    const workerReread = deferred<{ items: unknown[] }>();
+    const schedulerReread = deferred<{ items: unknown[] }>();
     const listInterruptedWorkers = vi
       .fn()
       .mockResolvedValueOnce({ items: ALL_WORKERS })
@@ -1394,7 +1395,7 @@ describe('Recovery and search', () => {
 
   it('verifies cached scheduler admissions per Workspace after route remount', async () => {
     const user = userEvent.setup();
-    const workspaceBReread = createDeferred<{ items: unknown[] }>();
+    const workspaceBReread = deferred<{ items: unknown[] }>();
     let workspaceAReads = 0;
     let workspaceBReads = 0;
     const listSchedulerAdmissions = vi
@@ -1451,7 +1452,7 @@ describe('Recovery and search', () => {
 
   it('filters recovery rows to the selected Workspace and retries with that row lineage after switch', async () => {
     const user = userEvent.setup();
-    const workspaceBScheduler = createDeferred<{ items: unknown[] }>();
+    const workspaceBScheduler = deferred<{ items: unknown[] }>();
     const retryInterruptedWorkerCheckpoint = vi.fn().mockResolvedValue(WORKSPACE_B_WORKER_RETRY);
     const listSchedulerAdmissions = vi
       .fn()
@@ -1520,8 +1521,8 @@ describe('Recovery and search', () => {
 
   it('cancels through the typed client then settles from an authoritative refetch', async () => {
     const user = userEvent.setup();
-    const workerRead = createDeferred<{ items: unknown[] }>();
-    const cancelRead = createDeferred<{ items: unknown[] }>();
+    const workerRead = deferred<{ items: unknown[] }>();
+    const cancelRead = deferred<{ items: unknown[] }>();
     const listInterruptedWorkers = vi
       .fn()
       .mockResolvedValueOnce({ items: ALL_WORKERS })
@@ -1619,7 +1620,7 @@ describe('Recovery and search', () => {
     'keeps stale worker retry hidden after recovery_required until the returned row $name',
     async (scenario) => {
       const user = userEvent.setup();
-      const recoveryRead = createDeferred<{ items: unknown[] }>();
+      const recoveryRead = deferred<{ items: unknown[] }>();
       const listInterruptedWorkers = vi
         .fn()
         .mockResolvedValueOnce({ items: ALL_WORKERS })
@@ -2143,19 +2144,19 @@ describe('Recovery and search', () => {
   it.each([
     {
       name: 'recovery_required',
-      settle: async (deferred: ReturnType<typeof createDeferred<unknown>>) => {
-        deferred.reject(
+      settle: async (pending: ReturnType<typeof deferred<unknown>>) => {
+        pending.reject(
           new ApiCallError(409, 'recovery-private failure', { code: 'recovery_required' })
         );
-        await deferred.promise.catch(() => undefined);
+        await pending.promise.catch(() => undefined);
       },
       forbidden: ['Recovery required', 'recovery-private failure'],
     },
     {
       name: 'successful release plus refetch failure',
-      settle: async (deferred: ReturnType<typeof createDeferred<unknown>>) => {
-        deferred.resolve(WORKER_RETRY_MUTATION);
-        await deferred.promise;
+      settle: async (pending: ReturnType<typeof deferred<unknown>>) => {
+        pending.resolve(WORKER_RETRY_MUTATION);
+        await pending.promise;
       },
       forbidden: [
         WORKER_RETRY_MUTATION.turnId,
@@ -2166,9 +2167,9 @@ describe('Recovery and search', () => {
     },
     {
       name: 'generic worker failure',
-      settle: async (deferred: ReturnType<typeof createDeferred<unknown>>) => {
-        deferred.reject(new Error('worker-private failure'));
-        await deferred.promise.catch(() => undefined);
+      settle: async (pending: ReturnType<typeof deferred<unknown>>) => {
+        pending.reject(new Error('worker-private failure'));
+        await pending.promise.catch(() => undefined);
       },
       forbidden: ["Couldn't retry interrupted worker.", 'worker-private failure'],
     },
@@ -2176,7 +2177,7 @@ describe('Recovery and search', () => {
     'does not apply old-Workspace $name callbacks to a newly selected Workspace',
     async (scenario) => {
       const user = userEvent.setup();
-      const mutation = createDeferred<unknown>();
+      const mutation = deferred<unknown>();
       const retryInterruptedWorkerCheckpoint = vi.fn().mockReturnValue(mutation.promise);
       const listInterruptedWorkers = vi
         .fn()
@@ -2218,7 +2219,7 @@ describe('Recovery and search', () => {
 
   it('does not apply old-Workspace scheduler error callbacks to a newly selected Workspace', async () => {
     const user = userEvent.setup();
-    const mutation = createDeferred<unknown>();
+    const mutation = deferred<unknown>();
     const cancelSchedulerAdmission = vi.fn().mockReturnValue(mutation.promise);
     const client = makeClient({ 'scheduler.cancel': cancelSchedulerAdmission });
     renderApp('/recovery', client);
@@ -2603,7 +2604,7 @@ describe('Recovery and search', () => {
     'keeps $name stale through a rejected authoritative refetch then settles from advertised Try again',
     async (scenario) => {
       const user = userEvent.setup();
-      const settled = createDeferred<{ items: unknown[] }>();
+      const settled = deferred<{ items: unknown[] }>();
       const workerMutation =
         scenario.mutation === 'recovery_required'
           ? vi
@@ -2746,7 +2747,7 @@ describe('Recovery and search', () => {
 
   it('keeps a scheduler cancel row locked after a post-mutation cancel failure until the admissions reread', async () => {
     const user = userEvent.setup();
-    const settled = createDeferred<{ items: unknown[] }>();
+    const settled = deferred<{ items: unknown[] }>();
     const failure = new ApiCallError(400, 'scheduler-private failure', {
       code: 'scheduler_admission_cancel_failed',
     });
@@ -3083,8 +3084,8 @@ describe('Recovery and search', () => {
 
   it('keeps returning worker A locked until the first authoritative settlement restores eligibility', async () => {
     const user = userEvent.setup();
-    const firstARefetch = createDeferred<{ items: unknown[] }>();
-    const secondAMutation = createDeferred<unknown>();
+    const firstARefetch = deferred<{ items: unknown[] }>();
+    const secondAMutation = deferred<unknown>();
     const listInterruptedWorkers = vi
       .fn()
       .mockResolvedValueOnce({ items: ALL_WORKERS })
@@ -3159,8 +3160,8 @@ describe('Recovery and search', () => {
 
   it('keeps returning scheduler A locked until the first authoritative settlement restores eligibility', async () => {
     const user = userEvent.setup();
-    const firstARefetch = createDeferred<{ items: unknown[] }>();
-    const secondAMutation = createDeferred<unknown>();
+    const firstARefetch = deferred<{ items: unknown[] }>();
+    const secondAMutation = deferred<unknown>();
     let workspaceAReads = 0;
     const listSchedulerAdmissions = vi
       .fn()
@@ -3293,7 +3294,7 @@ describe('Recovery and search', () => {
 
   it('settles an in-flight Workspace A worker release against A only while B is selected', async () => {
     const user = userEvent.setup();
-    const mutation = createDeferred<unknown>();
+    const mutation = deferred<unknown>();
     const listInterruptedWorkers = vi
       .fn()
       .mockResolvedValueOnce({ items: ALL_WORKERS })
@@ -3367,7 +3368,7 @@ describe('Recovery and search', () => {
     },
   ])('preserves Workspace A scheduler $name', async (scenario) => {
     const user = userEvent.setup();
-    const mutation = createDeferred<unknown>();
+    const mutation = deferred<unknown>();
     let workspaceAReads = 0;
     const listSchedulerAdmissions = vi
       .fn()
@@ -3487,7 +3488,7 @@ describe('Recovery and search', () => {
 
   it('allows an independent Workspace B worker release while Workspace A remains unsettled', async () => {
     const user = userEvent.setup();
-    const pendingA = createDeferred<typeof WORKER_RETRY_MUTATION>();
+    const pendingA = deferred<typeof WORKER_RETRY_MUTATION>();
     const retryInterruptedWorkerCheckpoint = vi
       .fn()
       .mockImplementation(({ workspaceId }: { workspaceId: string }) =>
@@ -3590,9 +3591,9 @@ describe('Recovery and search', () => {
     'closes a pending Workspace A worker $name after Workspace B starts and completes an independent release',
     async (scenario) => {
       const user = userEvent.setup();
-      const pendingA = createDeferred<unknown>();
-      const pendingB = createDeferred<unknown>();
-      const aSettlement = createDeferred<{ items: unknown[] }>();
+      const pendingA = deferred<unknown>();
+      const pendingB = deferred<unknown>();
+      const aSettlement = deferred<{ items: unknown[] }>();
       let workerReads = 0;
       const listInterruptedWorkers = vi.fn().mockImplementation(() => {
         workerReads += 1;
@@ -3846,9 +3847,9 @@ describe('Recovery and search', () => {
     'closes a pending Workspace A scheduler $name after Workspace B starts and completes an independent $action',
     async (scenario) => {
       const user = userEvent.setup();
-      const pendingA = createDeferred<unknown>();
-      const pendingB = createDeferred<unknown>();
-      const aSettlement = createDeferred<{ items: unknown[] }>();
+      const pendingA = deferred<unknown>();
+      const pendingB = deferred<unknown>();
+      const aSettlement = deferred<{ items: unknown[] }>();
       let aReads = 0;
       let bReads = 0;
       const listSchedulerAdmissions = vi
@@ -4010,7 +4011,7 @@ describe('Recovery and search', () => {
     'does not navigate or read a $name under the wrong Workspace while authorized discovery is pending',
     async (scenario) => {
       const user = userEvent.setup();
-      const discovery = createDeferred<{
+      const discovery = deferred<{
         items: Array<{ workspace: { id: string; name: string } }>;
       }>();
       const events: string[] = [];
@@ -4185,7 +4186,7 @@ describe('Recovery and search', () => {
     },
   ])('disables Search palette hits for a $name', async (scenario) => {
     const user = userEvent.setup();
-    const discovery = createDeferred<{
+    const discovery = deferred<{
       items: Array<{ workspace: { id: string; name: string } }>;
     }>();
     const client = makeClient(

@@ -22,6 +22,7 @@ import { CoreClientProvider } from '../../app/core-client';
 import { isSurfaceLive } from '../../app/flags';
 import { AppRoutes } from '../../app/routes';
 import { SURFACES } from '../../app/surfaces';
+import { deferred } from '../../test/deferred';
 import { useWorkspaceStore } from '../workspace-store';
 import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from './__fixtures__/ordinary-diff';
 
@@ -1013,7 +1014,7 @@ describe('Workspace changes', () => {
 
   it('binds mutation, pending, and error state to the selected workspaceId', async () => {
     const user = userEvent.setup();
-    const workspaceADecision = createDeferred<{
+    const workspaceADecision = deferred<{
       review: typeof ACCEPTED_REVIEW.review;
       workspaceApplyResult: typeof APPLY_RESULT;
     }>();

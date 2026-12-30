@@ -6,6 +6,7 @@ import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { ObservedState, useObservedQueries, useObservedQuery } from '../primitives';
+import { deferred } from '../test/deferred';
 import { CoreClientProvider, useCoreClient } from './core-client';
 
 const WORKSPACE_A = 'ws_00000000-0000-7000-8000-00000000000a';

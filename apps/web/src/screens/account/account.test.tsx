@@ -14,6 +14,7 @@ import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { useThemeStore } from '../../app/theme-store';
+import { deferred } from '../../test/deferred';
 import { useWorkspaceStore } from '../workspace-store';
 import { useMyWorkspaceInvitations } from './data';
 import { AccountBoundary } from './SignInScreen';

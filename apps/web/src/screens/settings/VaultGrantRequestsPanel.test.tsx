@@ -7,6 +7,7 @@ import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
 import { useAccountMutation } from '../account/session';
 import { approval, dashboard, ITEM } from '../chat/timeline/__fixtures__/tw57fix';
 import { VaultGrantRequestsPanel } from './VaultGrantRequestsPanel';
@@ -291,9 +292,9 @@ it('rechecks private request reads after account transition and cached remount w
   const currentThreads = {
     items: [{ id: currentThreadId, name: 'Current authorized Thread', status: 'active' }],
   };
-  const issue = held<typeof previous>();
-  let threadRead = held<typeof currentThreads>();
-  let requestRead = held<typeof currentRows>();
+  const issue = deferred<typeof previous>();
+  let threadRead = deferred<typeof currentThreads>();
+  let requestRead = deferred<typeof currentRows>();
   let currentAccount = false;
   const operations = {
     'workspace.resources': vi.fn().mockResolvedValue({
@@ -372,8 +373,8 @@ it('rechecks private request reads after account transition and cached remount w
 
   // A departed pending read cannot satisfy another mount, even with fresh Thread cache data.
   const departedRead = requestRead;
-  threadRead = held<typeof currentThreads>();
-  requestRead = held<typeof currentRows>();
+  threadRead = deferred<typeof currentThreads>();
+  requestRead = deferred<typeof currentRows>();
   currentView.unmount();
   mount();
   await waitFor(() => expect(operations['thread.list']).toHaveBeenCalledTimes(3));

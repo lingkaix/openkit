@@ -9,6 +9,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { deferred } from '../../test/deferred';
 import { useWorkspaceStore } from '../workspace-store';
 import { chatKeys } from './data';
 
@@ -401,7 +402,7 @@ describe.each([
     'retains the entire %s request across a catalog refresh and exact retry',
     async (_kind, error) => {
       const user = userEvent.setup();
-      const pending = createDeferred<unknown>();
+      const pending = deferred<unknown>();
       const submitConversation = vi
         .fn()
         .mockReturnValueOnce(pending.promise)

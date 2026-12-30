@@ -16,6 +16,7 @@ import { MemoryRouter, useNavigate } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { deferred } from '../../test/deferred';
 import { useWorkspaceStore } from '../workspace-store';
 import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from '../workspace-sync/__fixtures__/ordinary-diff';
 import { chatKeys } from './data';
@@ -586,7 +587,7 @@ describe.each([
 ])('successful %s submission selection', (_surface, path, threadId) => {
   it('retains the chosen agent and model for a fresh second request', async () => {
     const user = userEvent.setup();
-    const first = createDeferred<typeof CHAT_MODE_RESPONSE>();
+    const first = deferred<typeof CHAT_MODE_RESPONSE>();
     const logicalModels = [
       { id: 'worker-default', label: 'Worker default', capabilities: ['chat'] },
       { id: 'orcarouter', label: 'OrcaRouter', capabilities: ['chat'] },
@@ -834,7 +835,7 @@ describe('chat starter (board 01)', () => {
 
   it('falls back from an unavailable selected Workspace before loading threads', async () => {
     useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-7afd-8124-c249cdaf069a' });
-    const workspaces = createDeferred<{
+    const workspaces = deferred<{
       items: AuthorizedWorkspaceSummary[];
     }>();
     const listConversationNavigation = vi.fn().mockResolvedValue({ items: [] });
@@ -898,10 +899,10 @@ describe('chat starter (board 01)', () => {
   });
 
   it('shows Recent empty only after Workspace discovery and navigation succeed', async () => {
-    const workspaces = createDeferred<{
+    const workspaces = deferred<{
       items: AuthorizedWorkspaceSummary[];
     }>();
-    const navigation = createDeferred<{ items: [] }>();
+    const navigation = deferred<{ items: [] }>();
     const listWorkspaces = vi.fn().mockReturnValue(workspaces.promise);
     const listConversationNavigation = vi.fn().mockReturnValue(navigation.promise);
     renderApp(
@@ -1450,7 +1451,7 @@ describe('chat starter (board 01)', () => {
 
   it('opens the created Chat and exposes its running Turn before first submission settles', async () => {
     const user = userEvent.setup();
-    const started = createDeferred<typeof STARTER_CHAT_MODE_RESPONSE>();
+    const started = deferred<typeof STARTER_CHAT_MODE_RESPONSE>();
     const createdThread = {
       ...THREAD,
       id: 'th_00000000-0000-75c2-bada-0a01c17d153e',
@@ -1513,7 +1514,7 @@ describe('chat starter (board 01)', () => {
     'follows the accepted receiving Workspace and Thread %s after a deferred first submit',
     async (receivingThreadId) => {
       const user = userEvent.setup();
-      const started = createDeferred<typeof STARTER_CHAT_MODE_RESPONSE>();
+      const started = deferred<typeof STARTER_CHAT_MODE_RESPONSE>();
       // The listed origin is the caller's private Assistant Timeline.
       const origin = {
         ...THREAD,
@@ -1587,7 +1588,7 @@ describe('chat starter (board 01)', () => {
 
   it('keeps a late first-submit handoff and draft out of another Workspace with a colliding Thread id', async () => {
     const user = userEvent.setup();
-    const started = createDeferred<typeof STARTER_CHAT_MODE_RESPONSE>();
+    const started = deferred<typeof STARTER_CHAT_MODE_RESPONSE>();
     const origin = {
       ...THREAD,
       id: 'th_00000000-0000-75c2-bada-0a01c17d153e',
@@ -1734,8 +1735,8 @@ describe('chat starter (board 01)', () => {
 
   it('does not open a workspace A starter result after the current workspace switches to B', async () => {
     const user = userEvent.setup();
-    const started = createDeferred<typeof STARTER_CHAT_MODE_RESPONSE>();
-    const created = createDeferred<typeof THREAD>();
+    const started = deferred<typeof STARTER_CHAT_MODE_RESPONSE>();
+    const created = deferred<typeof THREAD>();
     const createThread = vi.fn().mockReturnValue(created.promise);
     const getThread = vi.fn();
     const submitConversation = vi.fn().mockReturnValue(started.promise);
@@ -2149,7 +2150,7 @@ describe('chat thread (boards 02/03)', () => {
   });
 
   it('shows pending approval and retries a failed decision with the same request identity', async () => {
-    const pending = createDeferred<unknown>();
+    const pending = deferred<unknown>();
     const respondApproval = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue({});
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
@@ -2194,7 +2195,7 @@ describe('chat thread (boards 02/03)', () => {
   });
 
   it('waits for authoritative task status before exposing approval actions', async () => {
-    const dashboard = createDeferred<Pick<ThreadDashboardResponse, 'turns' | 'pendingRequests'>>();
+    const dashboard = deferred<Pick<ThreadDashboardResponse, 'turns' | 'pendingRequests'>>();
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
@@ -2486,7 +2487,7 @@ describe('chat thread (boards 02/03)', () => {
 
   it('keeps Gate answers pending, exposes failure, and retries the same complete map', async () => {
     const user = userEvent.setup();
-    const pending = createDeferred<unknown>();
+    const pending = deferred<unknown>();
     const answerUserInput = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce({
       requestId: 'uir1',
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
@@ -2870,7 +2871,7 @@ describe('thread lifecycle and attribution (S7)', () => {
 
   it('keeps the authoritative title through a failed rename and adopts the retry result', async () => {
     const user = userEvent.setup();
-    const firstRename = createDeferred<typeof THREAD>();
+    const firstRename = deferred<typeof THREAD>();
     const updateThread = vi
       .fn()
       .mockReturnValueOnce(firstRename.promise)
@@ -2920,7 +2921,7 @@ describe('thread lifecycle and attribution (S7)', () => {
 
   it('does not project an archive until Core returns the archived thread', async () => {
     const user = userEvent.setup();
-    const archiveResult = createDeferred<typeof THREAD>();
+    const archiveResult = deferred<typeof THREAD>();
     const archiveThread = vi.fn().mockReturnValue(archiveResult.promise);
     const client = makeClient({ 'thread.archive': archiveThread });
 
@@ -2942,7 +2943,7 @@ describe('thread lifecycle and attribution (S7)', () => {
 
   it('does not project interruption until Core returns the interrupted turn', async () => {
     const user = userEvent.setup();
-    const interruptResult = createDeferred<Record<string, unknown>>();
+    const interruptResult = deferred<Record<string, unknown>>();
     const interruptTurn = vi.fn().mockReturnValue(interruptResult.promise);
     const subscribeTurnEvents = vi.fn().mockReturnValue({
       [Symbol.asyncIterator]() {
@@ -3003,7 +3004,7 @@ describe('thread lifecycle and attribution (S7)', () => {
     'keeps a pending %s command bound to its original workspace owner',
     async (command) => {
       const user = userEvent.setup();
-      const pending = createDeferred<unknown>();
+      const pending = deferred<unknown>();
       const mutation = vi.fn().mockReturnValue(pending.promise);
       const workspaceBThread = {
         ...THREAD,
@@ -3169,8 +3170,8 @@ describe('thread lifecycle and attribution (S7)', () => {
       // Null delay skips the per-keystroke timer. A loaded runner otherwise spends the 10s test
       // budget on those waits before the owner-bound retry is reached.
       const user = userEvent.setup({ delay: null });
-      const workspaceARequest = createDeferred<unknown>();
-      const workspaceBRequest = createDeferred<unknown>();
+      const workspaceARequest = deferred<unknown>();
+      const workspaceBRequest = deferred<unknown>();
       const workspaceBThread = {
         ...THREAD,
         owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6' },
@@ -3412,7 +3413,7 @@ describe('thread lifecycle and attribution (S7)', () => {
 
   it('does not attach a rejected interrupt history to a newer active turn', async () => {
     const user = userEvent.setup();
-    const secondInterrupt = createDeferred<unknown>();
+    const secondInterrupt = deferred<unknown>();
     const interruptTurn = vi
       .fn()
       .mockRejectedValueOnce(new Error('t1 interrupt rejected'))
@@ -4092,7 +4093,7 @@ describe('live turn subscription (S6)', () => {
   });
 
   it('projects authoritative turn completion into active controls', async () => {
-    const completion = createDeferred<void>();
+    const completion = deferred<void>();
     async function* stream() {
       await completion.promise;
       yield turnStreamEvent(1, 'turn.completed', {
@@ -4159,8 +4160,8 @@ describe('live turn subscription (S6)', () => {
   ] as const)(
     'projects an authoritative %s Turn without touching the items cache',
     async (status, stopReason) => {
-      const release = createDeferred<void>();
-      const processed = createDeferred<void>();
+      const release = deferred<void>();
+      const processed = deferred<void>();
       const terminalTurn = TurnSchema.parse({ ...COMPLETED_TURN, status });
       async function* stream() {
         await release.promise;
@@ -4979,7 +4980,7 @@ describe('open thread external activity', () => {
           ],
         })
       );
-      const completion = createDeferred<void>();
+      const completion = deferred<void>();
       async function* stream() {
         await completion.promise;
         yield turnStreamEvent(1, 'turn.completed', {
@@ -5172,7 +5173,7 @@ describe('open thread external activity', () => {
         expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
       }
 
-      const recovery = createDeferred<typeof initialDashboard>();
+      const recovery = deferred<typeof initialDashboard>();
       getThreadDashboard.mockImplementation(() => recovery.promise);
       await user.click(screen.getByRole('button', { name: 'Try again' }));
       await waitFor(() =>
@@ -5244,7 +5245,7 @@ describe('open thread external activity', () => {
       taskInputs: verified ? [{ itemId: item.id, objective }] : [],
     }));
     const listThreadItems = vi.fn(async () => ({ items: [item], nextCursor: null }));
-    const completed = createDeferred<void>();
+    const completed = deferred<void>();
     async function* stream() {
       await completed.promise;
       yield turnStreamEvent(1, 'turn.completed', {
@@ -5285,7 +5286,7 @@ describe('open thread external activity', () => {
     ).toBe(true);
     expect(screen.getByRole('button', { name: 'Stop run' })).toBeInTheDocument();
 
-    const late = createDeferred<Awaited<ReturnType<typeof getThreadDashboard>>>();
+    const late = deferred<Awaited<ReturnType<typeof getThreadDashboard>>>();
     getThreadDashboard.mockImplementationOnce(() => late.promise);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000);
@@ -5915,7 +5916,7 @@ describe('mode entry and feedback (S8)', () => {
 
   it('refreshes only the submitted composer owner after a workspace switch', async () => {
     const user = userEvent.setup();
-    const started = createDeferred<typeof CHAT_MODE_RESPONSE>();
+    const started = deferred<typeof CHAT_MODE_RESPONSE>();
     const submitConversation = vi.fn().mockReturnValue(started.promise);
     const workspaceBThread = {
       ...THREAD,
