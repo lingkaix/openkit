@@ -33,6 +33,8 @@ const RETIRED_CONFIG_RPC =
 const retiredBundleBases = /\bexpectedRevisions\b/u;
 const retiredPublicationChecks = new Map([
   ['apps/nanocore/src/config/config-bundle.ts', retiredBundleBases],
+  ['apps/nanocore/src/catalog/supply-storage.ts', /\bhasConfigurationAuthority:\s*true\b/u],
+  ['apps/nanocore/src/generative-kernel/light-app-operations.ts', /\bauthorizeSupply\b/u],
   ['apps/nanocore/src/config/config-operation-implementations.ts', retiredBundleBases],
   ['apps/nanocore/src/storage-operations/config.ts', retiredBundleBases],
   ['packages/app-api-schemas/src/config-operations.ts', retiredBundleBases],
