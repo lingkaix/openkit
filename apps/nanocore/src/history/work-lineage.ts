@@ -494,7 +494,7 @@ export function planUnfilteredCascadeInTx(
   const isWorkspaceAction =
     input.action === 'workspace.archive' || input.action === 'workspace.delete';
   let enabledAutomationIds: readonly string[] = [];
-  let connectedChannelIds: readonly string[] = [];
+  let connectedChannelIds: readonly string[] | null = null;
   if (isWorkspaceAction) {
     enabledAutomationIds = tx
       .all<{ readonly id: string }>(
@@ -502,25 +502,14 @@ export function planUnfilteredCascadeInTx(
         input.workspaceId
       )
       .map((row) => row.id);
-    if (!options?.dataRoot) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'History',
-        check: 'cascade-channels-unreadable',
-        stage: 'read',
-      });
-    }
-    try {
-      connectedChannelIds = readWorkspaceConnectedChannelIds(options.dataRoot, input.workspaceId);
-    } catch (error) {
-      throw new StorageOperationRefusalError(
-        'recovery_required',
-        {
-          owner: 'History',
-          check: 'cascade-channels-unreadable',
-          stage: 'read',
-        },
-        { cause: error }
-      );
+    if (options?.dataRoot) {
+      try {
+        connectedChannelIds = readWorkspaceConnectedChannelIds(options.dataRoot, input.workspaceId);
+      } catch {
+        // Unreadable Channel configuration must not block archiving or deleting a Workspace:
+        // leave connectedChannelCount omitted and record the unavailable state in the digest.
+        connectedChannelIds = null;
+      }
     }
   }
 
@@ -538,7 +527,9 @@ export function planUnfilteredCascadeInTx(
     ...(isWorkspaceAction
       ? {
           enabledAutomationCount: enabledAutomationIds.length,
-          connectedChannelCount: connectedChannelIds.length,
+          ...(connectedChannelIds !== null
+            ? { connectedChannelCount: connectedChannelIds.length }
+            : {}),
         }
       : {}),
   };
@@ -987,7 +978,7 @@ export function computeCascadeConfirmationDigest(
   affected: CascadeAffectedSummary,
   workspaceBindings?: {
     readonly enabledAutomationIds: readonly string[];
-    readonly connectedChannelIds: readonly string[];
+    readonly connectedChannelIds: readonly string[] | null;
   }
 ): string {
   const sorted = (values: readonly string[]) => [...new Set(values)].sort();
@@ -1005,7 +996,11 @@ export function computeCascadeConfirmationDigest(
     ...(isWorkspaceAction
       ? {
           enabledAutomationIds: sorted(workspaceBindings?.enabledAutomationIds ?? []),
-          connectedChannelIds: sorted(workspaceBindings?.connectedChannelIds ?? []),
+          connectedChannelIds:
+            workspaceBindings?.connectedChannelIds === null ||
+            workspaceBindings?.connectedChannelIds === undefined
+              ? 'unavailable'
+              : sorted(workspaceBindings.connectedChannelIds),
         }
       : {}),
   })}`;
