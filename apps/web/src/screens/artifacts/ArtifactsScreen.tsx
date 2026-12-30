@@ -1,5 +1,6 @@
 import type { EvaluationCandidate } from '@openkit/protocol/retained';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { FileTrigger } from 'react-aria-components';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
 import {
@@ -15,6 +16,7 @@ import {
   Skeleton,
   StatusLight,
   type StatusTone,
+  TextAreaField,
   TextField,
 } from '../../primitives';
 import { artifactInventoryPath } from '../operations/data';
@@ -584,6 +586,29 @@ export function ArtifactsScreen() {
             isDisabled={importActionBlocked}
           />
           {file || content.trim() ? <p className="text-sm text-fg-muted">{mediaType}</p> : null}
+          {!file ? (
+            <TextAreaField
+              label="Content"
+              rows={5}
+              value={content}
+              onChange={(value) => {
+                setContent(value);
+                setMediaType(value.trim() ? inferImportMediaType(value) : '');
+              }}
+              isDisabled={importActionBlocked}
+            />
+          ) : (
+            <ActionButton
+              isQuiet
+              isDisabled={importActionBlocked}
+              onPress={() => {
+                setFile(null);
+                setMediaType(content.trim() ? inferImportMediaType(content) : '');
+              }}
+            >
+              Remove selected file
+            </ActionButton>
+          )}
           {importBound && importArtifact.isError ? (
             <fieldset disabled={disconnected} className="contents">
               <InlineAlert

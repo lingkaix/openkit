@@ -10,6 +10,7 @@ import {
   InlineAlert,
   Modal,
   Picker,
+  TextAreaField,
   ToggleButton,
 } from '../primitives';
 import type { ComposerWorkerEnvironmentOption } from '../primitives/Composer';
@@ -369,6 +370,7 @@ export function NewTaskDialog({
         open={open}
         onOpenChange={setOpen}
       >
+        <TextAreaField label="Brief" value={brief} onChange={setBrief} isDisabled={draftLocked} />
         <Picker
           label="Model"
           items={(selected?.logicalModels ?? []).map((item) => ({
@@ -646,6 +648,7 @@ export function NewGoalDialog({
       open={open}
       onOpenChange={setOpen}
     >
+      <TextAreaField label="Goal intent" value={intent} onChange={setIntent} />
       <GoalCreatePermissionPicker
         key={pickerKey}
         workspaceId={workspaceId}

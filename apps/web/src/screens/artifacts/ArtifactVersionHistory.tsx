@@ -1,6 +1,7 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import type { EvaluationCandidate } from '@openkit/protocol/retained';
 import { useEffect, useState } from 'react';
+import { Link as AriaLink, FileTrigger } from 'react-aria-components';
 import { Link } from 'react-router-dom';
 import { useCoreClient } from '../../app/core-client';
 import {
@@ -10,6 +11,7 @@ import {
   Picker,
   Skeleton,
   StatusLight,
+  TextAreaField,
   TextField,
   ToggleButton,
 } from '../../primitives';
@@ -517,6 +519,13 @@ function ArtifactVersionCreate(props: {
             onSelectionChange={(key) => {
               if (key === 'markdown' || key === 'text' || key === 'json') setFormat(key);
             }}
+            isDisabled={blocked}
+          />
+          <TextAreaField
+            label="Version content"
+            rows={5}
+            value={body}
+            onChange={setBody}
             isDisabled={blocked}
           />
         </>

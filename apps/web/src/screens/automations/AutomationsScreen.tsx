@@ -16,6 +16,7 @@ import {
   Picker,
   Skeleton,
   StatusLight,
+  TextAreaField,
   TextField,
 } from '../../primitives';
 import { threadPath, useCurrentWorkspaceId, useThreads, useWorkspaces } from '../chat/data';
@@ -562,6 +563,13 @@ function DefinitionFields({
         label={editing ? 'Edit name' : 'Name'}
         value={fields.name}
         onChange={(v) => change('name', v)}
+        isDisabled={disabled}
+      />
+      <TextAreaField
+        label={editing ? 'Edit worker input' : 'Worker input'}
+        rows={4}
+        value={fields.prompt}
+        onChange={(v) => change('prompt', v)}
         isDisabled={disabled}
       />
       <CadenceFields fields={fields} setFields={setFields} disabled={disabled} editing={editing} />

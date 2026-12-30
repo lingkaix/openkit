@@ -122,6 +122,13 @@ function MaterialAssessment(props: Parameters<typeof MaterialJudgements>[0]) {
         }
       />
       <TextAreaField
+        label="Replacement text"
+        rows={4}
+        value={replacementText}
+        onChange={setReplacement}
+        isDisabled={disabled}
+      />
+      <TextAreaField
         label="Correction note"
         value={note}
         onChange={setNote}
