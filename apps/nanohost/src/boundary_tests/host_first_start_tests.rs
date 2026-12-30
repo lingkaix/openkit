@@ -127,6 +127,69 @@ async fn reopening_requires_the_original_deployment_and_identity() {
 }
 
 #[tokio::test]
+async fn interrupted_or_unreadable_receipt_is_unknown_after_writer_restart() {
+    use crate::exec_core::{GuardedReceiptAdmission, ReceiptKey, SharedReceiptStore};
+
+    let root = FixtureRoot::new("receipt-recovery");
+    let inputs = crate::tests::loopback_session_inputs(&root.0, "http://127.0.0.1:1");
+    let (host, _) = EpochCoordinator::collection_fixture(&root.0);
+    let request_id = "1".repeat(64);
+    let incarnation = "sbxi_019af584-0000-7abc-8123-456789abcdef";
+    let key = ReceiptKey::Stop {
+        delete_request_id: request_id.clone(),
+        sandbox_id: incarnation.to_owned(),
+        incarnation_id: incarnation.to_owned(),
+    };
+    for (name, staged) in [("interrupted", true), ("unreadable", false)] {
+        let receipts = root.0.join(name);
+        let open = || {
+            ReceiptStore::open(
+                &receipts,
+                &root.0.join("no-volumes"),
+                &inputs.rebuild_marker,
+                &inputs.selection_context,
+                host.physical_epoch(),
+            )
+        };
+        let writer = SharedReceiptStore::try_new(open().unwrap()).unwrap();
+        assert!(matches!(
+            writer.seed_admitted_for_test(&key).unwrap(),
+            GuardedReceiptAdmission::First(_)
+        ));
+        assert_eq!(writer.snapshot().lookup(&request_id).0, "admitted");
+        drop(writer);
+
+        // Wait for the real writer to relinquish its lock before damaging its receipt.
+        let store = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                match open() {
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        tokio::task::yield_now().await;
+                    }
+                    result => break result.expect("reopen after writer exit"),
+                }
+            }
+        })
+        .await
+        .expect("writer released the store");
+        drop(store);
+
+        let committed = receipts.join(format!("{request_id}.json"));
+        if staged {
+            fs::rename(committed, receipts.join(format!(".{request_id}.tmp"))).unwrap();
+        } else {
+            OpenOptions::new().write(true).open(committed).unwrap().set_len(0).unwrap();
+        }
+
+        let recovered = SharedReceiptStore::try_new(open().unwrap()).unwrap();
+        let snapshot = recovered.snapshot();
+        assert_eq!(snapshot.lookup(&request_id), ("unknown", None), "{name}");
+        assert_eq!(snapshot.lookup(&"2".repeat(64)), ("absent", None));
+        assert!(snapshot.readback(&key).is_err());
+    }
+}
+
+#[tokio::test]
 async fn a_new_host_starts_beside_what_an_earlier_installation_left() {
     let root = FixtureRoot::new("host-beside-earlier");
     let inputs = crate::tests::loopback_session_inputs(&root.0, "http://127.0.0.1:1");
