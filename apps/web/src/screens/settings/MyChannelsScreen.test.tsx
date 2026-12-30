@@ -1724,6 +1724,42 @@ describe('My channels', () => {
       ).toBeVisible();
     });
 
+    it('preselects the first eligible desktop agent that arrives while accepting a pair', async () => {
+      const incoming: DesktopOffer = {
+        ...pendingOffer,
+        owner: SOMEBODY,
+        first: { user: SOMEBODY, grant: PEER_GRANT },
+        peerUser: ME,
+      };
+      const page = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
+        pairs: { pairs: [], offers: [incoming] },
+      });
+      page.show();
+      await screen.findByText(/You do not have a desktop agent connected yet/);
+
+      const refresh = held<CredentialList>();
+      page.core.credentials.mockImplementationOnce(() => refresh.promise);
+      await press(page, 'Refresh');
+      await press(page, /^Accept pair:/);
+      const accept = dialog().getByRole('button', { name: 'Accept pair' });
+      expect(accept).toBeDisabled();
+
+      await act(async () => {
+        refresh.resolve({
+          items: [accessTokenItem(MY_GRANT, ME, 'workspace', [ALPHA!])],
+          canManageServerCredentials: false,
+        });
+      });
+      const agent = await dialog().findByRole('radio', { name: new RegExp(MY_GRANT) });
+      await waitFor(() => expect(agent).toBeChecked());
+      expect(accept).toBeEnabled();
+      await page.user.click(accept);
+      expect(page.core.pairAccept).toHaveBeenCalledWith(
+        expect.objectContaining({ id: incoming.id, grantId: MY_GRANT }),
+        expect.anything()
+      );
+    });
+
     it('pins the reviewed desktop grant across credential refreshes on accept, propose, and renew (A-COM-39, A-COM-17)', async () => {
       const incoming: DesktopOffer = {
         ...pendingOffer,
