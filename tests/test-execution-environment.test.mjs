@@ -988,7 +988,7 @@ test('gates that compile or import a workspace package build its dependencies fi
 
   const graph = readWorkspaceGraph();
   const exercisedPackages = {
-    'test:e2e:nano': ['@openkit/nanocore'],
+    'test:e2e:nano': ['@openkit/nanocore', '@openkit/worker-shim'],
     'test:e2e:web': ['@openkit/nanocore', '@openkit/web'],
     'test:smoke': ['@openkit/nanocore', '@openkit/web'],
   };
