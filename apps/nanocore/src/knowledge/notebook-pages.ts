@@ -743,19 +743,18 @@ export function openNotebook(
     page: NotebookPage,
     states: readonly PageState[]
   ): Promise<PageExclusion | null> {
-    const { document } = page;
+    if (!page.isOpen) return { reason: 'policy_excluded', contentDigest: null };
+    const { document, contentDigest } = page;
     if (page.isSensitive) return { reason: 'sensitive_content', contentDigest: null };
-    const contentDigest = page.isOpen ? page.contentDigest : null;
     const lower = (
       eligibilityReason: NonNullable<PageExclusion['eligibilityReason']>
     ): PageExclusion => ({
       reason: 'lower_conformance',
       contentDigest,
-      ...(contentDigest ? { eligibilityReason } : {}),
+      eligibilityReason,
     });
     if (!document) return lower('parse_invalid');
     if (page.conformance !== 'scope-schema-valid') return lower('scope_conformance_failed');
-    if (!page.isOpen) return { reason: 'policy_excluded', contentDigest: null };
     // The file worker already checked the profile and the Scope Schema of these bytes.
     const errors = [
       ...page.validationErrors,
@@ -764,7 +763,7 @@ export function openNotebook(
         registeredSources,
         knowledgeIds,
         // Whatever an open page cites was found.
-        new Set(page.isOpen ? page.sourceReferences : []),
+        new Set(page.sourceReferences),
         pageScopeId
       ),
     ];
@@ -795,8 +794,8 @@ export function openNotebook(
     if (suppressions.hidesPage(pageId)) throw new NotebookPageRefused('this page is not available');
     const current = pageId === OVERVIEW_PAGE_ID ? overview : (all.get(pageId) ?? null);
     if (!current) throw new NotebookPageRefused('this page was deleted');
-    if (current.isSensitive) throw new NotebookPageRefused('this page is marked sensitive');
     if (!current.isOpen) throw new NotebookPageRefused('this page is closed');
+    if (current.isSensitive) throw new NotebookPageRefused('this page is marked sensitive');
     let content = current.content;
     if (revision !== stored.revision) {
       const past = await notebook.readRevisionWithSourcesAsync(revision, {
