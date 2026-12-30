@@ -3378,7 +3378,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           displayName: publicInput.displayName,
           expectedRevision: current.revision,
           id: payload.entryId,
-          persist: false,
           producer: { kind: 'user', id: producerUserId },
           uploadedSourceId: publicInput.requestId,
           ...(payload.sourceLocator === undefined ? {} : { sourceLocator: payload.sourceLocator }),
@@ -3493,7 +3492,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: current.revision,
           expectedCurrentDigest: input.expectedCurrentDigest,
           missingAsIntegrity: true,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -3602,7 +3600,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: current.revision,
           expectedPinDigest: input.expectedPinDigest,
           missingAsIntegrity: true,
-          persist: false,
           pinAuditRef: admissionAuditId,
         })
       );
@@ -3707,7 +3704,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           workspaceId: input.workspaceId,
           entryId: input.skillId,
           expectedRevision: current.revision,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -3841,7 +3837,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           entryId: input.skillId,
           digest: input.digest,
           expectedRevision: current.revision,
-          persist: false,
           retainedReferences,
         });
       });
@@ -4002,7 +3997,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           entryId: input.skillId,
           evidenceRefs: payload.evidenceRefs ?? [],
           expectedRevision: current.revision,
-          persist: false,
           producer: payload.producer!,
           submitter: { kind: 'user', id: submitterUserId },
           summary: input.summary,
@@ -4501,7 +4495,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           displayName: input.displayName,
           expectedRevision: current.revision,
           id: payload.entryId,
-          persist: false,
           selectCurrent: true,
           owner,
         })
@@ -4632,7 +4625,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           displayName: input.displayName,
           expectedRevision: current.revision,
           id: input.mcpId,
-          persist: false,
           selectCurrent: false,
           owner,
         });
@@ -4732,7 +4724,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           owner,
           mcpId: input.mcpId,
           expectedRevision: current.revision,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -4833,7 +4824,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: current.revision,
           expectedCurrentDigest: input.expectedCurrentDigest,
           owner,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -4958,7 +4948,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           entryId: input.mcpId,
           expectedRevision: current.revision,
           owner,
-          persist: false,
         });
         return { nextCatalog: updated, downgradedWriteTools: inspected.downgradedWriteTools };
       });
@@ -5131,7 +5120,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
             install: input.install,
             ...(input.pluginId ? { pluginId: input.pluginId } : {}),
             ...(input.memberIds ? { memberIds: input.memberIds } : {}),
-            persist: false,
             producer: { kind: 'user', id: producerUserId },
             ...(input.selectedPackageKeys
               ? { selectedPackageKeys: input.selectedPackageKeys }
@@ -5516,7 +5504,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: current.revision,
           kind: 'stage',
           declaration: input.declaration,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -5626,7 +5613,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           versionDigest: input.versionDigest,
           connection: input.connection,
           authorize: () => payload.authorized,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -5732,7 +5718,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           entryId: input.entryId,
           expectedRevision: current.revision,
           kind: 'disable',
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -5838,7 +5823,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           entryId: input.entryId,
           expectedRevision: current.revision,
           kind: 'remove',
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -5945,7 +5929,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: current.revision,
           kind: 'stage',
           declaration: input.declaration,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -6059,7 +6042,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           connection: input.connection,
           authorize: (selection) =>
             payload.authorized && serverSelectionGrantsCurrent(ctx.readTx, selection),
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -6166,7 +6148,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           entryId: input.entryId,
           expectedRevision: current.revision,
           kind: 'disable',
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -6273,7 +6254,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           entryId: input.entryId,
           expectedRevision: current.revision,
           kind: 'remove',
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -6383,7 +6363,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: current.revision,
           id: payload.entryId,
           owner,
-          persist: false,
           selectCurrent: true,
         })
       );
@@ -6491,7 +6470,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           expectedRevision: current.revision,
           id: input.mcpId,
           owner,
-          persist: false,
           selectCurrent: false,
         });
       });
@@ -6616,7 +6594,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           entryId: input.mcpId,
           digest: input.digest,
           expectedRevision: current.revision,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -6774,7 +6751,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
             owner,
             entryId: input.mcpId,
             expectedRevision: current.revision,
-            persist: false,
             binding: bindingInput,
           });
           return { nextCatalog: updated, downgradedWriteTools: inspected.downgradedWriteTools };
@@ -6881,7 +6857,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           owner,
           mcpId: input.mcpId,
           expectedRevision: current.revision,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -7005,7 +6980,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           mcpId: input.mcpId,
           expectedRevision: local.revision,
           disabled: input.disabled,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {

@@ -6,13 +6,12 @@ import type {
 import {
   CatalogInputError,
   CatalogNotFoundError,
-  loadWorkspaceResourceCatalog,
   readWorkspaceSkillSnapshot,
 } from './resource-catalog.js';
 
 /** Exact retained Skill identity within one Workspace catalog. */
 export interface WorkspaceSkillVersionInput {
-  readonly catalog?: ResourceCatalogDocument;
+  readonly catalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
@@ -22,8 +21,7 @@ export interface WorkspaceSkillVersionInput {
 
 /** Returns immutable metadata, including unavailable and removed historical versions. */
 export function readWorkspaceSkillVersion(input: WorkspaceSkillVersionInput): SkillVersionRecord {
-  const catalog = input.catalog ?? loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  const version = catalog.skills.versions.find(
+  const version = input.catalog.skills.versions.find(
     (item) => item.entryId === input.entryId && item.digest === input.digest
   );
   if (!version)
@@ -88,7 +86,7 @@ export function diffWorkspaceSkillVersions(
  * that the person of the Turn names comes first, then that of the Agent, a pin, and the current one.
  */
 export function readWorkerSkill(input: {
-  readonly catalog?: ResourceCatalogDocument;
+  readonly catalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly workspaceId: string;
   readonly entryId: string;
@@ -101,8 +99,7 @@ export function readWorkerSkill(input: {
   readonly pinAuditRef: string | null;
   readonly files: readonly OpenKitTreeEntry[];
 } {
-  const { skills } =
-    input.catalog ?? loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  const { skills } = input.catalog;
   const entry = skills.entries.find(({ id }) => id === input.entryId);
   const pin = skills.pins.find(({ entryId }) => entryId === input.entryId);
   const choices = [
