@@ -13,6 +13,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { deferred } from '../../test/deferred';
 import { credentialsKey } from '../account/session';
 import { chatKeys } from '../chat/data';
 import { anchorFromSearch } from '../chat/timeline/window';
@@ -627,17 +628,6 @@ async function inspectKnowledgeProposal(user: ReturnType<typeof userEvent.setup>
 
 type MethodOverrides = Partial<Record<string, unknown>>;
 
-/** Creates a caller-controlled promise for proving pre-settlement UI state. */
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
-
 /** Build a fake CoreClient; per-test overrides replace individual methods. */
 function makeClient(
   overrides: { operations?: MethodOverrides; core?: MethodOverrides; app?: MethodOverrides } = {}
@@ -1175,7 +1165,7 @@ describe('Needs you (board 07)', () => {
   });
 
   it('waits for complete exact detail before enabling an attention grant', async () => {
-    const detail = createDeferred<unknown>();
+    const detail = deferred<unknown>();
     const effectDetail = JSON.stringify({
       operation: 'goal.change.propose',
       goalId: 'goal_report',
@@ -5192,7 +5182,7 @@ describe('Knowledge (board 14)', () => {
 
   it('keeps a new edit available when a discarded edit fails late', async () => {
     const user = userEvent.setup();
-    const pending = createDeferred<never>();
+    const pending = deferred<never>();
     renderApp(
       '/knowledge',
       makeClient({
@@ -5277,7 +5267,7 @@ describe('Knowledge (board 14)', () => {
 
   it('edits exact server bytes, submits only changed non-empty fields, and waits for the authoritative refetch', async () => {
     const user = userEvent.setup();
-    const authoritativeRead = createDeferred<{
+    const authoritativeRead = deferred<{
       knowledgeBaseId: string;
       notebookRevision: string;
       pages: (typeof KNOWLEDGE_LIST_PAGE)[];
@@ -5615,7 +5605,7 @@ describe('Knowledge (board 14)', () => {
 
   it('confirms removal and keeps the row until the authoritative refetch removes it', async () => {
     const user = userEvent.setup();
-    const authoritativeRead = createDeferred<{
+    const authoritativeRead = deferred<{
       knowledgeBaseId: string;
       notebookRevision: string;
       pages: (typeof KNOWLEDGE_LIST_PAGE)[];
@@ -5911,7 +5901,7 @@ describe('Knowledge (board 14)', () => {
   it('blocks a failed mutation retry while a different Knowledge mutation is pending', async () => {
     const user = userEvent.setup();
     const deleteKnowledge = vi.fn().mockRejectedValue(new Error('delete failed'));
-    const pendingUpdate = createDeferred<unknown>();
+    const pendingUpdate = deferred<unknown>();
     const updateKnowledge = vi.fn().mockReturnValue(pendingUpdate.promise);
     renderApp(
       '/knowledge',
@@ -5988,7 +5978,7 @@ describe('Knowledge (board 14)', () => {
     'disables all Knowledge writes while a %s mutation is pending',
     async (operation) => {
       const user = userEvent.setup();
-      const pending = createDeferred<unknown>();
+      const pending = deferred<unknown>();
       renderApp(
         '/knowledge',
         makeClient({
@@ -6069,7 +6059,7 @@ describe('Knowledge (board 14)', () => {
   });
 
   it('keeps a Loading skeleton visible until the attention read settles', async () => {
-    const attentionRead = createDeferred<{ items: [] }>();
+    const attentionRead = deferred<{ items: [] }>();
     renderApp(
       '/knowledge',
       makeClient({
@@ -6223,14 +6213,14 @@ describe('Knowledge (board 14)', () => {
 
   it('keeps proposal visibility authoritative until attention refetch settles', async () => {
     const user = userEvent.setup();
-    const authoritativeRead = createDeferred<{ items: (typeof KNOWLEDGE_PROPOSAL_ROW)[] }>();
-    const successfulRead = createDeferred<{ items: (typeof KNOWLEDGE_PROPOSAL_ROW)[] }>();
+    const authoritativeRead = deferred<{ items: (typeof KNOWLEDGE_PROPOSAL_ROW)[] }>();
+    const successfulRead = deferred<{ items: (typeof KNOWLEDGE_PROPOSAL_ROW)[] }>();
     const listHumanAttention = vi
       .fn()
       .mockResolvedValueOnce({ items: [KNOWLEDGE_PROPOSAL_ROW] })
       .mockReturnValueOnce(authoritativeRead.promise)
       .mockReturnValueOnce(successfulRead.promise);
-    const decisionPost = createDeferred<unknown>();
+    const decisionPost = deferred<unknown>();
     const submitKnowledgeProposalDecision = vi.fn().mockReturnValue(decisionPost.promise);
     renderApp(
       '/knowledge',
@@ -6412,7 +6402,7 @@ describe('Knowledge (board 14)', () => {
 
   it('registers a source from the Sources panel, refetches the list, and reads the selected source', async () => {
     const user = userEvent.setup();
-    const authoritativeSources = createDeferred<{ items: (typeof KNOWLEDGE_SOURCE)[] }>();
+    const authoritativeSources = deferred<{ items: (typeof KNOWLEDGE_SOURCE)[] }>();
     const listKnowledgeSources = vi
       .fn()
       .mockResolvedValueOnce({ items: [KNOWLEDGE_SOURCE] })
@@ -6791,7 +6781,7 @@ describe('Knowledge (board 14)', () => {
 
   it('does not compose a late Workspace A retrieval with Workspace B current content', async () => {
     const user = userEvent.setup();
-    const pending = createDeferred<typeof KNOWLEDGE_RETRIEVAL>();
+    const pending = deferred<typeof KNOWLEDGE_RETRIEVAL>();
     const collidingB = { ...KNOWLEDGE_LIST_PAGE_B, id: KNOWLEDGE_LIST_PAGE.id };
     const retrieveKnowledge = vi.fn().mockReturnValue(pending.promise);
     const queryClient = renderApp(
@@ -7309,7 +7299,7 @@ describe('Knowledge (board 14)', () => {
 
   it('keeps an in-flight Workspace A Knowledge write attributed to A without resetting Workspace B drafts', async () => {
     const user = userEvent.setup();
-    const pendingRegister = createDeferred<{
+    const pendingRegister = deferred<{
       source: typeof REGISTERED_SOURCE;
       derivedRepresentations: [];
     }>();
@@ -7417,8 +7407,8 @@ describe('Knowledge (board 14)', () => {
     'rereads only the Workspace A knowledge query when an in-flight A $operation completes in B',
     async (testCase) => {
       const user = userEvent.setup();
-      const pending = createDeferred<unknown>();
-      const authoritativeA = createDeferred<{
+      const pending = deferred<unknown>();
+      const authoritativeA = deferred<{
         knowledgeBaseId: string;
         notebookRevision: string;
         pages: (typeof KNOWLEDGE_LIST_PAGE)[];
@@ -7549,8 +7539,8 @@ describe('Knowledge (board 14)', () => {
 
   it('rereads only the Workspace A attention query when an in-flight A proposal decision completes in B', async () => {
     const user = userEvent.setup();
-    const pendingDecision = createDeferred<unknown>();
-    const authoritativeA = createDeferred<{ items: unknown[] }>();
+    const pendingDecision = deferred<unknown>();
+    const authoritativeA = deferred<{ items: unknown[] }>();
     let aReads = 0;
     const listHumanAttention = vi
       .fn()
@@ -7918,7 +7908,7 @@ describe('First run (board 18)', () => {
       canManageServerCredentials: false,
       canManageOperationsDelegation: false,
     };
-    const refresh = createDeferred<typeof member>();
+    const refresh = deferred<typeof member>();
     const list = vi.mocked(client.operations['credential.list']);
     list.mockClear().mockReturnValue(refresh.promise);
     await act(async () => {

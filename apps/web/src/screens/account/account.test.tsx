@@ -14,6 +14,7 @@ import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { useThemeStore } from '../../app/theme-store';
+import { deferred } from '../../test/deferred';
 import { useWorkspaceStore } from '../workspace-store';
 import { useMyWorkspaceInvitations } from './data';
 import { AccountBoundary } from './SignInScreen';
@@ -247,17 +248,6 @@ function poisonAuthFailure() {
     path: ['credentials', EMAIL],
     requestId: `request-${RESPONSE_TOKEN}`,
   });
-}
-
-/** A promise whose settlement remains under the test's control. */
-function deferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
 }
 
 /** Serializes retained state, including enumerable Error fields that JSON normally drops. */

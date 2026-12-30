@@ -7,6 +7,7 @@ import { Profiler, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
 import { accountGeneration, advanceAccountGeneration } from '../account/generation';
 import { accountAdmissionKey, useAccountMutation } from '../account/session';
 import { MyChannelsScreen } from './MyChannelsScreen';
@@ -151,16 +152,6 @@ const listOf = (part: Partial<ChannelList> = {}): ChannelList => ({
   ],
   ...part,
 });
-
-function held<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((onResolve, onReject) => {
-    resolve = onResolve;
-    reject = onReject;
-  });
-  return { promise, resolve, reject };
-}
 
 /** Does something and lets everything arrive on the page that follows from it at once. */
 const settle = (does: () => void) =>
@@ -410,7 +401,7 @@ describe('My channels', () => {
       const page = setup(listOf());
       page.show();
       await unlocked();
-      const early = held<ChannelList>();
+      const early = deferred<ChannelList>();
       page.core.list.mockImplementationOnce(() => early.promise);
       await press(page, 'Refresh');
       page.core.list.mockRejectedValueOnce(new ApiCallError(503, 'Down'));
@@ -430,19 +421,19 @@ describe('My channels', () => {
       const page = setup(listOf());
       page.show();
       await unlocked();
-      const early = held<ChannelList>();
+      const early = deferred<ChannelList>();
       page.core.list.mockImplementationOnce(() => early.promise);
       await press(page, 'Refresh');
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.open.mockImplementationOnce(() => answer.promise);
       await actions.open(page);
-      const check = held<Awaited<ReturnType<typeof page.core.caller>>>();
+      const check = deferred<Awaited<ReturnType<typeof page.core.caller>>>();
       page.core.caller.mockImplementationOnce(() => check.promise);
       await page.checkIdentity();
       await waitFor(() => expect(screen.queryByText('Channels')).toBeNull());
       await settle(() => answer.resolve({ channel: waiting, code: CODE }));
       await settle(() => early.resolve(listOf()));
-      const newer = held<ChannelList>();
+      const newer = deferred<ChannelList>();
       page.core.list.mockImplementationOnce(() => newer.promise);
       await settle(() => check.resolve({ userId: ME, credential: { kind: 'local', scope: null } }));
       expect(await screen.findByText(/Checking the current list/)).toBeVisible();
@@ -457,7 +448,7 @@ describe('My channels', () => {
         const page = setup(listOf());
         const first = page.show();
         await unlocked();
-        const answer = held<unknown>();
+        const answer = deferred<unknown>();
         page.core.add.mockImplementationOnce(() => answer.promise);
         await actions.add(page);
         if (reason === 'the page was left') {
@@ -474,7 +465,7 @@ describe('My channels', () => {
         expect(button(`Actions for ${BRIDGE}`)).toBeVisible();
         expect(screen.queryByRole('dialog')).toBeNull();
         expect(button('Add connection')).toBeDisabled();
-        const newer = held<ChannelList>();
+        const newer = deferred<ChannelList>();
         page.core.list.mockImplementationOnce(() => newer.promise);
         await settle(() => answer.resolve({ connection: bridge, key: KEY }));
         expect(button('Add connection')).toBeDisabled();
@@ -490,12 +481,12 @@ describe('My channels', () => {
       const page = setup(listOf({ channels: [open] }));
       page.show();
       await screen.findByText('dm:42');
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.update.mockImplementationOnce(() => answer.promise);
       await choose(page, ON_BRIDGE, 'Pause');
       const status = () => screen.getAllByRole('status').map((item) => item.textContent);
       expect(status()).toContain('Sending your change. Waiting for the answer.');
-      const list = held<ChannelList>();
+      const list = deferred<ChannelList>();
       page.core.list.mockImplementationOnce(() => list.promise);
       await settle(() => answer.resolve({ channel: open, code: null }));
       await waitFor(() => expect(status()).toContain('Checking the current list…'));
@@ -660,13 +651,13 @@ describe('My channels', () => {
       const page = setup(listOf({ channels: [waiting], connections: [bridge, mailer] }));
       page.show();
       await unlocked();
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.open.mockImplementationOnce(() => answer.promise);
       await press(page, 'Open channel');
       await page.user.click(dialog().getByRole('radio', { name: BRIDGE }));
       await send(page, 'Start confirmation');
 
-      const check = held<Awaited<ReturnType<typeof page.core.caller>>>();
+      const check = deferred<Awaited<ReturnType<typeof page.core.caller>>>();
       page.core.caller.mockImplementationOnce(() => check.promise);
       await page.checkIdentity();
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -696,7 +687,7 @@ describe('My channels', () => {
         await unlocked();
         await press(page, opener);
         const pressed = dialog().getByRole('button', { name: submit });
-        const check = held<Awaited<ReturnType<typeof page.core.caller>>>();
+        const check = deferred<Awaited<ReturnType<typeof page.core.caller>>>();
         page.core.caller.mockImplementationOnce(() => check.promise);
         await settle(() => {
           void page.queryClient.invalidateQueries({ queryKey: ['account', 'session-user'] });
@@ -724,7 +715,7 @@ describe('My channels', () => {
       const page = setup(listOf());
       page.show();
       await unlocked();
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.open.mockImplementationOnce(() => answer.promise);
       await press(page, 'Open channel');
       await send(page, 'Start confirmation');
@@ -752,7 +743,7 @@ describe('My channels', () => {
       const page = setup(listOf());
       page.show();
       await unlocked();
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.open.mockImplementationOnce(() => answer.promise);
       await press(page, 'Open channel');
       await send(page, 'Start confirmation');
@@ -772,7 +763,7 @@ describe('My channels', () => {
     it('says nothing about an answer once the account has changed', async () => {
       const page = setup(listOf({ channels: [open] }));
       page.show();
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.update.mockImplementationOnce(() => answer.promise);
       await choose(page, ON_BRIDGE, 'Pause');
       advanceAccountGeneration();
@@ -985,7 +976,7 @@ describe('My channels', () => {
       await press(page, 'Open channel');
       const submit = () => dialog().getByRole('button', { name: 'Start confirmation' });
       const pressed = submit();
-      const newer = held<ChannelList>();
+      const newer = deferred<ChannelList>();
       page.core.list.mockImplementationOnce(() => newer.promise);
       await settle(() => {
         void page.queryClient.invalidateQueries({ queryKey: ['settings', 'my-channels'] });
@@ -1006,7 +997,7 @@ describe('My channels', () => {
       const row: Channel = { ...waiting, connection: mailer.id, outside: open.outside };
       const page = setup(listOf({ connections: [mailer], channels: [row] }));
       page.show();
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.confirm.mockImplementationOnce(() => answer.promise);
       await page.user.click(
         await screen.findByRole('button', { name: /^Enter confirmation code/ })
@@ -1387,7 +1378,7 @@ describe('My channels', () => {
     });
 
     it('handles a lost reply at confirm as outcome not known without creating a second confirmation', async () => {
-      const confirmAnswer = held<unknown>();
+      const confirmAnswer = deferred<unknown>();
       const page = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
         pairs: { pairs: [], offers: [acceptedOffer] },
         credentials: {
@@ -1407,7 +1398,7 @@ describe('My channels', () => {
 
       // Simulate Core having committed the pair while the HTTP reply is dropped on the network.
       page.core.nowPairs = { pairs: [openPair], offers: [] };
-      const freshRead = held<PairList>();
+      const freshRead = deferred<PairList>();
       page.core.pairList.mockImplementationOnce(() => freshRead.promise);
 
       await act(async () => {

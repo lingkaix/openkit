@@ -2,17 +2,9 @@ import { ApiCallError } from '@openkit/core-client';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DisconnectedBanner } from '../../../app/DisconnectedBanner';
+import { deferred } from '../../../test/deferred';
 import { useLiveThreadItems } from '../data';
-import {
-  client,
-  deferred,
-  Harness,
-  page,
-  queryOwner,
-  THREAD,
-  TURN,
-  WS,
-} from './__fixtures__/tw57fix';
+import { client, Harness, page, queryOwner, THREAD, TURN, WS } from './__fixtures__/tw57fix';
 import { useRunItemWindow, useTimelineWindow } from './use-timeline-window';
 
 const owners: ReturnType<typeof queryOwner>[] = [];

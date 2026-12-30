@@ -6,17 +6,16 @@ import {
   B,
   client,
   EARLY,
-  Frame,
   note,
   OUTSIDE,
   page,
-  queryOwner,
   RECENT,
   run,
   THREAD,
   TURN,
   WS,
 } from '../chat/timeline/__fixtures__/tw9verify';
+import { Harness, queryOwner } from '../chat/timeline/__fixtures__/tw57fix';
 import { GoalScreen } from './GoalScreen';
 
 vi.mock('../chat/data', async (load) => ({
@@ -91,7 +90,7 @@ describe('TW9VERIFY Goal narrative links', () => {
         }),
       });
       render(
-        <Frame api={api} cache={owner} entry={`/w/${WS}/t/${THREAD}`}>
+        <Harness api={api} cache={owner} entry={`/w/${WS}/t/${THREAD}`}>
           <Routes>
             <Route
               path="/w/:workspaceId/t/:threadId"
@@ -103,7 +102,7 @@ describe('TW9VERIFY Goal narrative links', () => {
               }
             />
           </Routes>
-        </Frame>
+        </Harness>
       );
       await screen.findByText('Boundary note B');
       await screen.findByRole('button', { name: 'Mark read' });

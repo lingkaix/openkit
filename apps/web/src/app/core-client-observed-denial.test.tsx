@@ -6,22 +6,13 @@ import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { ObservedState, useObservedQueries, useObservedQuery } from '../primitives';
+import { deferred } from '../test/deferred';
 import { CoreClientProvider, useCoreClient } from './core-client';
 
 const WORKSPACE_A = 'ws_00000000-0000-7000-8000-00000000000a';
 const WORKSPACE_B = 'ws_00000000-0000-7000-8000-00000000000b';
 
 type Scope = { kind: 'server' } | { kind: 'user' } | { kind: 'workspace'; workspaceId?: string };
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((done, fail) => {
-    resolve = done;
-    reject = fail;
-  });
-  return { promise, resolve, reject };
-}
 
 function ObservedProbe({
   queryKey,

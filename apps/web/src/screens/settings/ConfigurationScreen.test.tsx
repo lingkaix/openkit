@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
 import { ConfigurationScreen } from './ConfigurationScreen';
 import {
   type ConfigEntityKey,
@@ -104,16 +105,6 @@ const DEFAULT_PROVIDER_DOC = {
   models: ['gpt-5'],
   credentialSource: { kind: 'vault-key', secretRef: 'vault://vault_1' },
 };
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((done, fail) => {
-    resolve = done;
-    reject = fail;
-  });
-  return { promise, resolve, reject };
-}
 
 function makeClient(
   listConfigs: CoreClient['operations']['config.list'] = vi.fn().mockResolvedValue(DEFAULT_LIST)

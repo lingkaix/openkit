@@ -22,6 +22,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { deferred } from '../../test/deferred';
 import { useWorkspaceStore } from '../workspace-store';
 import { isAuthoritativeIntroduceItem } from './data';
 
@@ -238,17 +239,6 @@ const INTRODUCE_MUTATION_V2 = IntroduceWorkspaceArtifactResponseSchema.parse({
 });
 
 type MethodOverrides = Partial<Record<string, unknown>>;
-
-/** Creates a caller-controlled promise for proving pre-settlement UI state. */
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
 
 function artifactsFor(workspaceId: string) {
   return workspaceId === WORKSPACE_B.id ? [ARTIFACT_B] : [ARTIFACT, IMPORTED_ARTIFACT];
@@ -542,7 +532,7 @@ async function submitMultilineImport(
 
 /** Starts one imported-Artifact introduction whose authoritative Turn is still pending. */
 async function startImportedIntroduction(user: ReturnType<typeof userEvent.setup>) {
-  const turnRead = createDeferred<ReturnType<typeof introduceTurn>>();
+  const turnRead = deferred<ReturnType<typeof introduceTurn>>();
   const getTurn = vi.fn().mockReturnValue(turnRead.promise);
   const introduceWorkspaceArtifact = vi.fn().mockResolvedValue(INTRODUCE_MUTATION);
   renderApp(
@@ -950,7 +940,7 @@ describe('Artifacts', () => {
 
   it('imports through the current schema then settles from an authoritative list refetch', async () => {
     const user = userEvent.setup();
-    const importRead = createDeferred<ReturnType<typeof ListArtifactsResponseSchema.parse>>();
+    const importRead = deferred<ReturnType<typeof ListArtifactsResponseSchema.parse>>();
     const listArtifacts = vi
       .fn()
       .mockResolvedValueOnce(ListArtifactsResponseSchema.parse({ items: [ARTIFACT] }))
@@ -993,7 +983,7 @@ describe('Artifacts', () => {
 
   it('introduces from listed Threads at the selected Artifact version and settles from the completed Turn item', async () => {
     const user = userEvent.setup();
-    const turnRead = createDeferred<ReturnType<typeof introduceTurn>>();
+    const turnRead = deferred<ReturnType<typeof introduceTurn>>();
     const listArtifacts = vi
       .fn()
       .mockResolvedValue(ListArtifactsResponseSchema.parse({ items: [IMPORTED_ARTIFACT] }));
@@ -1484,7 +1474,7 @@ describe('Artifacts', () => {
 
   it('keeps a pending import settlement bound to its source Workspace across a switch', async () => {
     const user = userEvent.setup();
-    const importRead = createDeferred<typeof IMPORT_MUTATION>();
+    const importRead = deferred<typeof IMPORT_MUTATION>();
     const importWorkspaceArtifact = vi.fn().mockReturnValue(importRead.promise);
     const { client } = renderApp(
       '/artifacts',
@@ -1974,8 +1964,7 @@ describe('Artifacts', () => {
 
   it('fail-closes cached Artifact content after a denied list refetch and recovers through Workspace discovery', async () => {
     const user = userEvent.setup();
-    const recoveredArtifacts =
-      createDeferred<ReturnType<typeof ListArtifactsResponseSchema.parse>>();
+    const recoveredArtifacts = deferred<ReturnType<typeof ListArtifactsResponseSchema.parse>>();
     const listWorkspaces = vi.fn().mockResolvedValue({
       items: [WORKSPACE, WORKSPACE_B].map((workspace) => ({
         membershipStatus: 'active' as const,

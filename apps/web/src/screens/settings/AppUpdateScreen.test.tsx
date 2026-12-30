@@ -4,6 +4,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
 import { AppUpdateScreen } from './AppUpdateScreen';
 
 const COMMIT = 'a'.repeat(40);
@@ -622,15 +623,6 @@ describe('App update administration', () => {
     expect(subtitle.textContent).not.toMatch(/closed source|helper/i);
   });
 });
-
-/** Hold a transport response independently of query cancellation. */
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
 
 it('retains marked diagnostics and update receipts with their original fetch times after refresh failure', async () => {
   const user = userEvent.setup();

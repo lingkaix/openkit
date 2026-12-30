@@ -6,10 +6,6 @@ import {
 import type { CoreClient } from '@openkit/core-client';
 import { ItemSchema } from '@openkit/protocol';
 import { GoalViewSchema } from '@openkit/protocol/retained';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import type { ReactNode } from 'react';
-import { MemoryRouter } from 'react-router-dom';
-import { CoreClientProvider } from '../../../../app/core-client';
 import { boardDefaults } from '../../../../test/goal-fixtures';
 
 export const WS = 'ws_00000000-0000-7000-8000-000000000001';
@@ -192,30 +188,4 @@ export function client(operations: Record<string, unknown> = {}): CoreClient {
       ...operations,
     },
   } as unknown as CoreClient;
-}
-
-export function queryOwner() {
-  return new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-}
-
-export function Frame({
-  api,
-  cache,
-  children,
-  entry = `/w/${WS}/t/${THREAD}`,
-}: {
-  api: CoreClient;
-  cache: QueryClient;
-  children: ReactNode;
-  entry?: string;
-}) {
-  return (
-    <QueryClientProvider client={cache}>
-      <CoreClientProvider client={api}>
-        <MemoryRouter initialEntries={[entry]}>{children}</MemoryRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
 }

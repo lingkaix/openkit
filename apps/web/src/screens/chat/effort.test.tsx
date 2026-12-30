@@ -9,6 +9,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { deferred } from '../../test/deferred';
 import { useWorkspaceStore } from '../workspace-store';
 import { chatKeys } from './data';
 
@@ -58,15 +59,6 @@ const CONVERSATION_TARGET = {
 
 type CoreOverrides = Partial<Record<string, unknown>>;
 type AppOverrides = Partial<Record<string, unknown>>;
-
-/** Holds command settlement so tests observe the complete pending request. */
-function createDeferred<T>() {
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((_resolvePromise, rejectPromise) => {
-    reject = rejectPromise;
-  });
-  return { promise, reject };
-}
 
 /** Build a fake CoreClient; per-test overrides replace individual methods. */
 function makeClient(core: CoreOverrides = {}, app: AppOverrides = {}): CoreClient {
@@ -410,7 +402,7 @@ describe.each([
     'retains the entire %s request across a catalog refresh and exact retry',
     async (_kind, error) => {
       const user = userEvent.setup();
-      const pending = createDeferred<unknown>();
+      const pending = deferred<unknown>();
       const submitConversation = vi
         .fn()
         .mockReturnValueOnce(pending.promise)

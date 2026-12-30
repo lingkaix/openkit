@@ -7,12 +7,12 @@ import type { ComponentProps } from 'react';
 import { Link, MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../../app/core-client';
+import { deferred } from '../../../test/deferred';
 import { chatKeys } from '../data';
 import { ThreadStream } from '../ThreadStream';
 import {
   approval,
   client,
-  deferred,
   Harness,
   ITEM,
   queryOwner,

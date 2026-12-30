@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
 import { chatKeys, type ThreadItem, useConversationNavigation } from './data';
 import {
   ThreadReadReceipts,
@@ -47,16 +48,6 @@ function message(index: number, status: 'completed' | 'in_progress' = 'completed
 function messages(count: number) {
   return Array.from({ length: count }, (_, index) => message(index + 1));
 }
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: Error) => void;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return { promise, resolve, reject };
-}
-
 const queryClients: QueryClient[] = [];
 afterEach(() => {
   cleanup();

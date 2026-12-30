@@ -14,6 +14,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { deferred } from '../../test/deferred';
 import { chatKeys } from '../chat/data';
 import { settingsKeys } from '../settings/data';
 import { useWorkspaceStore } from '../workspace-store';
@@ -163,17 +164,6 @@ const REBIND_MUTATION = VaultAdminRebindWorkspaceReferenceResponseSchema.parse({
 });
 
 type MethodOverrides = Partial<Record<string, unknown>>;
-
-/** Creates a caller-controlled promise for proving pre-settlement UI state. */
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
 
 /** Typed failure whose private message must never reach the DOM. */
 function privateFailure(status: number, code: string) {
@@ -416,7 +406,7 @@ describe('Portability', () => {
   it('is a reachable administration surface for export and vault rebind', async () => {
     const user = userEvent.setup();
     useWorkspaceStore.getState().setCurrentWorkspaceId('ws_00000000-0000-72a2-a815-916a363a02e2');
-    const discovery = createDeferred<void>();
+    const discovery = deferred<void>();
     const listWorkspaces = vi
       .fn()
       .mockRejectedValueOnce(new Error('ws_00000000-0000-7b14-af76-27f19ffc88fa failure'))
@@ -544,7 +534,7 @@ describe('Portability', () => {
 
   it('exports the selected Workspace and rebinds from an authoritative refetch', async () => {
     const user = userEvent.setup();
-    const reboundVault = createDeferred<typeof REBOUND_LIST>();
+    const reboundVault = deferred<typeof REBOUND_LIST>();
     const listWorkspaces = vi
       .fn()
       .mockResolvedValueOnce({
@@ -894,7 +884,7 @@ describe('Portability', () => {
     ['rebind', 'failure'],
   ] as const)('keeps a late Workspace rebind scoped for %s %s', async (_operation, settlement) => {
     const user = userEvent.setup();
-    const pending = createDeferred<unknown>();
+    const pending = deferred<unknown>();
     const listWorkspaces = vi.fn().mockResolvedValue({
       items: [WORKSPACE, WORKSPACE_B].map((workspace) => ({
         membershipStatus: 'active' as const,
@@ -1147,7 +1137,7 @@ describe('Portability', () => {
 
   it('blocks an open rebind confirmation while the current Vault read is pending or denied', async () => {
     const user = userEvent.setup();
-    const reread = createDeferred<typeof VAULT_LIST>();
+    const reread = deferred<typeof VAULT_LIST>();
     const referencesRead = vi
       .fn()
       .mockResolvedValueOnce(VAULT_LIST)
@@ -1224,8 +1214,8 @@ describe('Portability', () => {
 
   it('does not expose a departed pending Vault read in a later Portability mount', async () => {
     const user = userEvent.setup();
-    const departedRead = createDeferred<typeof VAULT_LIST>();
-    const currentRead = createDeferred<typeof VAULT_LIST>();
+    const departedRead = deferred<typeof VAULT_LIST>();
+    const currentRead = deferred<typeof VAULT_LIST>();
     const referencesRead = vi
       .fn()
       .mockReturnValueOnce(departedRead.promise)

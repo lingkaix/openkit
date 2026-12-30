@@ -6,7 +6,7 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
-import { deferred } from '../chat/timeline/__fixtures__/tw57fix';
+import { deferred } from '../../test/deferred';
 
 function Address() {
   const { pathname, search, hash } = useLocation();

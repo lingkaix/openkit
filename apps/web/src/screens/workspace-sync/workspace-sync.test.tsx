@@ -22,6 +22,7 @@ import { CoreClientProvider } from '../../app/core-client';
 import { isSurfaceLive } from '../../app/flags';
 import { AppRoutes } from '../../app/routes';
 import { SURFACES } from '../../app/surfaces';
+import { deferred } from '../../test/deferred';
 import { useWorkspaceStore } from '../workspace-store';
 import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from './__fixtures__/ordinary-diff';
 
@@ -458,17 +459,6 @@ const MISSING_PATCH_REVIEW = WorkspaceSyncReviewItemSchema.parse({
 
 type OperationOverrides = Partial<CoreClient['operations']>;
 type CoreOverrides = Partial<CoreClient['core'] & CoreClient['operations']>;
-
-/** Creates a caller-controlled promise for proving pre-settlement UI state. */
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
 
 /** Build a fake CoreClient; per-test overrides replace individual methods. */
 function makeClient(
@@ -1024,7 +1014,7 @@ describe('Workspace changes', () => {
 
   it('binds mutation, pending, and error state to the selected workspaceId', async () => {
     const user = userEvent.setup();
-    const workspaceADecision = createDeferred<{
+    const workspaceADecision = deferred<{
       review: typeof ACCEPTED_REVIEW.review;
       workspaceApplyResult: typeof APPLY_RESULT;
     }>();

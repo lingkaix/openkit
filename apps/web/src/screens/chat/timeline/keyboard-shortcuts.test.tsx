@@ -3,7 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Composer } from '../../../primitives';
 import { ThreadStream } from '../ThreadStream';
-import { Frame, queryOwner, THREAD, WS } from './__fixtures__/tw9verify';
+import { THREAD, WS } from './__fixtures__/tw9verify';
+import { Harness, queryOwner } from './__fixtures__/tw57fix';
 import { timelineCopy } from './copy';
 import {
   SHORTCUT_QUESTION_ITEM,
@@ -26,14 +27,14 @@ function cache() {
 
 function renderTimeline(includeComposer = false) {
   return render(
-    <Frame api={shortcutApi()} cache={cache()}>
+    <Harness api={shortcutApi()} cache={cache()}>
       <ThreadStream workspaceId={WS} threadId={THREAD} mode="task" anchor={{ kind: 'catch-up' }} />
       {includeComposer ? (
         <div data-composer-dock="true">
           <Composer />
         </div>
       ) : null}
-    </Frame>
+    </Harness>
   );
 }
 

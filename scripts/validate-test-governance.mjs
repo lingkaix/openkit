@@ -148,9 +148,45 @@ export function validateTestGovernance(root) {
       ) {
         errors.push(`${file}: retired synthetic timeline test. Allowed modules: []`);
       } else if (path.startsWith('timeline/')) {
+        const text = readFileSync(file, 'utf8');
+        const retiredExports =
+          path === 'timeline/__fixtures__/tw9verify.tsx'
+            ? ['Frame', 'queryOwner']
+            : path === 'timeline/__fixtures__/tw57fix.tsx'
+              ? ['deferred']
+              : [];
+        if (retiredExports.length) {
+          const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+          for (const statement of source.statements) {
+            let names;
+            if (
+              ts.isExportDeclaration(statement) &&
+              statement.exportClause &&
+              ts.isNamedExports(statement.exportClause)
+            ) {
+              names = statement.exportClause.elements.map((entry) => entry.name);
+            } else if (statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+              names = ts.isVariableStatement(statement)
+                ? statement.declarationList.declarations.map((entry) => entry.name)
+                : [statement.name];
+            } else continue;
+            for (const name of names) {
+              if (retiredExports.includes(name?.text)) {
+                errors.push(
+                  finding(
+                    file,
+                    source,
+                    name,
+                    `retired fixture export ${name.text}. Allowed modules: []`
+                  )
+                );
+              }
+            }
+          }
+        }
         const retired =
           /\b(?:textFrames|admissionGaps|settledOpeningAnchor|keepsUnreadMark|TIMELINE_READ_GAPS|classifyRunError|referenceTitle)\b/u.exec(
-            readFileSync(file, 'utf8')
+            text
           );
         if (retired)
           errors.push(`${file}: retired timeline helper ${retired[0]}. Allowed modules: []`);

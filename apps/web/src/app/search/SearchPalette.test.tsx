@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { operationsKeys } from '../../screens/operations/data';
+import { deferred } from '../../test/deferred';
 import { CoreClientProvider } from '../core-client';
 import { SearchPalette } from './SearchPalette';
 
@@ -12,15 +13,6 @@ const QUERY = 'planning';
 const RESPONSE = {
   items: [{ kind: 'thread', id: 'private-thread', workspaceId: 'ws1', title: 'Private plan' }],
 };
-
-/** Controls transport completion independently of query cancellation. */
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  const promise = new Promise<T>((complete) => {
-    resolve = complete;
-  });
-  return { promise, resolve };
-}
 
 /** Uses the published search and discovery hooks with the production stale time (the AppSearch rules the palette keeps). */
 function searchHarness(search = vi.fn().mockResolvedValue(RESPONSE)) {

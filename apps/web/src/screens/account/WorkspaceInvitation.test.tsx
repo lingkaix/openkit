@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { AppProviders } from '../../app/providers';
 import { AppRoutes } from '../../app/routes';
-import { deferred } from '../chat/timeline/__fixtures__/tw57fix';
+import { deferred } from '../../test/deferred';
 
 const offer = { workspaceName: 'Field studies', inviterName: 'Sam', membershipStatus: null };
 const unavailable = new ApiCallError(403, 'Internal diagnostic', {

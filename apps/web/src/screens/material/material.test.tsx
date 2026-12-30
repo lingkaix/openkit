@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { SURFACES } from '../../app/surfaces';
+import { deferred } from '../../test/deferred';
 import type { ArtifactReview } from '../goal/data';
 import { useWorkspaceStore } from '../workspace-store';
 import { materialKeys, useSaveWorkspaceMaterialRevision } from './data';
@@ -93,17 +94,6 @@ const NULL_THREAD_MATERIAL = {
 };
 
 type MethodOverrides = Partial<Record<string, unknown>>;
-
-/** Creates a caller-controlled promise for proving pre-settlement UI state. */
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
 
 /** Build a fake Core Client whose Material operations remain individually observable. */
 function makeClient(
@@ -337,7 +327,7 @@ describe('S19-F Material Workspace discovery barrier', () => {
   ])(
     'waits for discovery before projecting the $settlement settlement',
     async ({ settlement, workspaces }) => {
-      const discovery = createDeferred<{ items: { workspace: { id: string; name: string } }[] }>();
+      const discovery = deferred<{ items: { workspace: { id: string; name: string } }[] }>();
       const client = makeClient({
         core: {},
 
@@ -587,7 +577,7 @@ describe('Workspace Material Plane 1 S11', () => {
 
   it('keeps a dirty draft when a held material.list response arrives', async () => {
     const user = userEvent.setup();
-    const pendingList = createDeferred<{ materials: (typeof MATERIAL)[] }>();
+    const pendingList = deferred<{ materials: (typeof MATERIAL)[] }>();
     const listWorkspaceMaterials = vi.fn().mockReturnValue(pendingList.promise);
     const client = makeClient({
       operations: { 'material.list': listWorkspaceMaterials },
@@ -735,7 +725,7 @@ describe('Workspace Material Plane 1 S11', () => {
   it('advances the draft base after a successful save without a self-conflict banner', async () => {
     const user = userEvent.setup();
     const acceptedId = 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d4';
-    const pendingSave = createDeferred<{ materialId: string; revisionId: string }>();
+    const pendingSave = deferred<{ materialId: string; revisionId: string }>();
     let material = MATERIAL;
     let saveCalls = 0;
     const saveWorkspaceMaterialRevision = vi.fn(
@@ -810,7 +800,7 @@ describe('Workspace Material Plane 1 S11', () => {
       const user = userEvent.setup();
       const firstAcceptedId = 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d4';
       const secondAcceptedId = 'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d5';
-      const staleDetail = createDeferred<{ material: typeof MATERIAL }>();
+      const staleDetail = deferred<{ material: typeof MATERIAL }>();
       const revisionsById = new Map(
         [REVISION_1, REVISION_2].map((revision) => [revision.revisionId, revision])
       );
@@ -892,8 +882,8 @@ describe('Workspace Material Plane 1 S11', () => {
         'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d5',
         'mrev_00000000-0000-7d6b-9c3a-1a2dc21c80d6',
       ];
-      const pendingDetail = createDeferred<{ material: typeof MATERIAL }>();
-      const secondGate = createDeferred<void>();
+      const pendingDetail = deferred<{ material: typeof MATERIAL }>();
+      const secondGate = deferred<void>();
       const revisionsById = new Map(
         [REVISION_1, REVISION_2].map((revision) => [revision.revisionId, revision])
       );
@@ -976,10 +966,10 @@ describe('Workspace Material Plane 1 S11', () => {
       string,
       Omit<typeof REVISION_2, 'parentRevisionId'> & { parentRevisionId: string | null }
     >();
-    const pendingDetail = createDeferred<{ material: typeof empty }>();
+    const pendingDetail = deferred<{ material: typeof empty }>();
     let head: string | null = null;
     let holdDetail = false;
-    let saveGate: ReturnType<typeof createDeferred<void>> | null = null;
+    let saveGate: ReturnType<typeof deferred<void>> | null = null;
     const read = vi.fn(async () =>
       holdDetail ? pendingDetail.promise : { material: { ...empty, currentRevisionId: head } }
     );
@@ -1021,7 +1011,7 @@ describe('Workspace Material Plane 1 S11', () => {
     const editor = await screen.findByRole('textbox', { name: 'Release notes' });
     expect(editor).toHaveValue('');
     holdDetail = true;
-    const pendingSave = createDeferred<void>();
+    const pendingSave = deferred<void>();
     saveGate = pendingSave;
     await user.type(editor, 'First revision.');
     await user.click(screen.getByRole('button', { name: 'Save' }));
@@ -1128,8 +1118,8 @@ describe('Workspace Material Plane 1 S11', () => {
       judgements: [],
     };
     const pendingApply =
-      createDeferred<Awaited<ReturnType<CoreClient['operations']['material.range-correct']>>>();
-    const pendingHead = createDeferred<{ material: typeof MATERIAL }>();
+      deferred<Awaited<ReturnType<CoreClient['operations']['material.range-correct']>>>();
+    const pendingHead = deferred<{ material: typeof MATERIAL }>();
     const rangeCorrect = vi.fn().mockReturnValueOnce(pendingApply.promise);
     let applyAccepted = false;
     const materialRead = vi
@@ -1723,7 +1713,7 @@ function renderProposal(
 describe('exact Material proposal text', () => {
   it('downloads the exact file-backed proposal and preserves inline text without another download', async () => {
     const fixture = proposalFixture();
-    const pending = createDeferred<ReturnType<typeof fixture.downloaded>>();
+    const pending = deferred<ReturnType<typeof fixture.downloaded>>();
     const download = vi.fn().mockReturnValue(pending.promise);
     const view = renderProposal(download, fixture);
     expect(await screen.findByText('Loading reviewed proposal text.')).toBeInTheDocument();
@@ -1777,7 +1767,7 @@ describe('exact Material proposal text', () => {
       2,
       'sha256:5a7910d2e791c67a96a395727195787e828ec3ea3f8648e22eecb5123aea9116'
     );
-    const pending = createDeferred<ReturnType<typeof next.downloaded>>();
+    const pending = deferred<ReturnType<typeof next.downloaded>>();
     const download = vi
       .fn()
       .mockResolvedValueOnce(first.downloaded())
