@@ -1,0 +1,8 @@
+[
+  {
+    "scope": "packages/knowledge-ui/src/",
+    "symbol": "editBody",
+    "allowedModules": [],
+    "message": "Retired editBody reconstruction. Use editedKnowledgeText."
+  }
+]
