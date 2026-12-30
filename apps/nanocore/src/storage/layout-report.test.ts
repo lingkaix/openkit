@@ -67,6 +67,8 @@ describe('storage layout report', () => {
         'workspace_0014_s2_runtime_config_spine',
         'workspace_0015_administration_tool_invocation',
         'workspace_0016_work_policy_grant_authority_occurrence',
+        'workspace_0017_vault_session',
+        'workspace_0018_vault_session_fields',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
@@ -86,6 +88,8 @@ describe('storage layout report', () => {
         'core_0014_s3_storage_formats_and_lifetime',
         'core_0015_s2_runtime_config_spine',
         'core_0016_policy_restore_narrowing',
+        'core_0017_vault_session',
+        'core_0018_vault_session_fields',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(report.serverDb.appliedMigrations).not.toContain(
@@ -133,6 +137,8 @@ describe('storage layout report', () => {
         'core_0014_s3_storage_formats_and_lifetime',
         'core_0015_s2_runtime_config_spine',
         'core_0016_policy_restore_narrowing',
+        'core_0017_vault_session',
+        'core_0018_vault_session_fields',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
@@ -152,6 +158,8 @@ describe('storage layout report', () => {
                 'user_0008_vault_creation_request',
                 'user_0009_s3_storage_formats_and_lifetime',
                 'user_0010_s2_runtime_config_spine',
+                'user_0011_vault_session',
+                'user_0012_vault_session_fields',
               ],
             }),
           },
@@ -181,6 +189,8 @@ describe('storage layout report', () => {
               'workspace_0014_s2_runtime_config_spine',
               'workspace_0015_administration_tool_invocation',
               'workspace_0016_work_policy_grant_authority_occurrence',
+              'workspace_0017_vault_session',
+              'workspace_0018_vault_session_fields',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),
