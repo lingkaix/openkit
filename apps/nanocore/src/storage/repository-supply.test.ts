@@ -800,4 +800,71 @@ describe('workspace repository supply repair (review2-n1-c4ff08127 A1-A3, B1)', 
       )
     ).rejects.toMatchObject({ code: 'workspace_repository_policy_blocked', status: 409 });
   });
+
+  it.each([
+    ['missing a .git suffix', 'https://github.com/openkit-example/demo-repo'],
+    [
+      'using mixed-case owner or repository names',
+      'https://github.com/OpenKit-Example/Demo-Repo.git',
+    ],
+    ['pointing to a non-GitHub host', 'https://gitlab.com/openkit-example/demo-repo.git'],
+  ])(
+    'refuses a non-canonical repository publish URL %s without recording supply or Audit',
+    async (_, nonCanonicalUrl) => {
+      const ownerId = allocateEntityId('usr');
+      const fixture = createStorageFixture([ownerId]);
+      fixtures.push(fixture);
+      const runtimeConfig = await seedSupplyConfig(fixture, ownerId);
+      const supply = createWorkspaceRepositoryOperations({
+        dataRoot: fixture.dataRoot,
+        runtimeConfig,
+        releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+      });
+      const ctx = makeContext(ownerId);
+      const seedSet = await readRepositorySet(fixture);
+      const wsTarget = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
+        access: 'write',
+      });
+
+      await expect(
+        getCoreStorageClient(fixture.dataRoot).write(
+          wsTarget,
+          workspaceStorageOperations.ops.publishRepositorySupply,
+          {
+            caller: { kind: 'user', userId: ownerId, isDeploymentAdministrator: false },
+            workspaceId: fixture.workspaceId,
+            expectedReadSet: seedSet,
+            url: nonCanonicalUrl,
+            commit: COMMIT_1,
+            dataRoot: fixture.dataRoot,
+          }
+        )
+      ).rejects.toMatchObject({
+        name: 'StorageOperationRefusalError',
+        code: 'invalid_request',
+        status: 400,
+        diagnostic: expect.objectContaining({
+          owner: 'Workspace',
+          check: 'workspace-repository-supply-input',
+          stage: 'validate',
+        }),
+      });
+
+      const view = await withWorkerWorkspaceMembership(
+        { dataRoot: fixture.dataRoot },
+        {
+          mode: 'workspace',
+          workspaceId: fixture.workspaceId,
+          actor: { kind: 'local', userId: ownerId },
+        },
+        () => supply.read(fixture.workspaceId, ctx)
+      );
+      expect(view).toEqual({
+        state: 'empty',
+        revision: seedSet.expectedRevision,
+        readSet: seedSet,
+      });
+      expect(readWorkspaceAuditRows(fixture)).toEqual([]);
+    }
+  );
 });
