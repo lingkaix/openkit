@@ -4254,6 +4254,32 @@ mod tests {
     }
 
     #[test]
+    fn desired_revision_requires_both_parts_of_the_current_session() {
+        let mut kernel = connected_kernel(0);
+        let first = image_inspect_obj("first", HostObjectWant::Run);
+        kernel.decide(desired_event(1, vec![first.clone()]), 1);
+        kernel.decide(KernelEvent::SessionDisconnected, 2);
+        kernel.decide(successor_connected(TEST_EPOCH), 3);
+        kernel.note_exchange_sent(3);
+        let retained = kernel.snapshot_inventory(3).unwrap().objects;
+        let objects = vec![first, image_inspect_obj("next", HostObjectWant::Run)];
+        let other_epoch = "hepoch_01950000-0000-7000-8000-000000000002";
+        for wrong in [
+            successor_snapshot(other_epoch, 2, objects.clone()),
+            desired_event(2, objects.clone()),
+        ] {
+            assert!(kernel.decide(wrong, 4).is_empty());
+            let inventory = kernel.snapshot_inventory(4).unwrap();
+            assert_eq!(inventory.applied_revision, 1);
+            assert_eq!(inventory.objects, retained);
+        }
+
+        let current = successor_snapshot(TEST_EPOCH, 2, objects);
+        assert_eq!(starts(&kernel.decide(current, 5)), ["next"]);
+        assert_eq!(kernel.applied_revision(), 2);
+    }
+
+    #[test]
     fn omission_never_cancels_in_flight_objects_and_revokes_future_queued_starts() {
         let mut kernel = connected_kernel(100);
         let actions = kernel.decide(
