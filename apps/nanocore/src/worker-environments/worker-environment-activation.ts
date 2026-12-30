@@ -813,6 +813,8 @@ async function requireExactResolvedCandidate(
   const resolvedFacts = canonicalCandidateFacts(candidate.resolved);
   const authoredFacts = canonicalCandidateFacts(candidate.authored);
   if (
+    !sameConfigReadSet(request.configuration, candidate.resolved.configuration) ||
+    !sameConfigReadSet(candidate.resolved.configuration, candidate.authored.configuration) ||
     JSON.stringify(requestFacts) !== JSON.stringify(resolvedFacts) ||
     JSON.stringify(resolvedFacts) !== JSON.stringify(authoredFacts) ||
     JSON.stringify(candidate.resolved.authoredCandidate) !==
@@ -829,7 +831,6 @@ async function requireExactResolvedCandidate(
 
 function canonicalCandidateFacts(input: {
   readonly affectedStorage: readonly WorkerEnvironmentAffectedStorage[];
-  readonly configuration: WorkerEnvironmentConfiguration;
   readonly replaceNow: WorkerEnvironmentReplaceNow | null;
   readonly target: WorkerEnvironmentTarget;
 }) {

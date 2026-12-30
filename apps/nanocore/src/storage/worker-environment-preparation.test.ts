@@ -766,6 +766,22 @@ describe('The preparation of a Worker environment', () => {
       })
     );
 
+    // A new confirmation of the live dependency cannot change the prepared Artifact's review.
+    const preparedDependency = reviewed.dependencies[0]!;
+    reviewed.dependencies = [{ ...preparedDependency, revisionId: `sha256:${'8'.repeat(64)}` }];
+    const substituted = { ...activationRequest, configuration: reviewed, requestId: randomUUID() };
+    await expect(
+      activation.activate(
+        { actor, caller },
+        {
+          ...substituted,
+          confirmation: workerEnvironmentActivationConfirmation({ ...substituted, image }),
+        }
+      )
+    ).rejects.toMatchObject({ code: 'candidate_conflict' });
+    expect(publishAgentConfig).toHaveBeenCalledTimes(1);
+    reviewed.dependencies = [preparedDependency];
+
     // A later superseding or removed head during reconciliation never authorizes resident replacement.
     seedCoreAgentInSqlite(fixture, sampleAgentV2());
     controlStoreFor(fixture.workspace).write((tx) =>
