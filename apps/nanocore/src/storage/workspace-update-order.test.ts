@@ -240,8 +240,17 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
       channels: 'on',
       expectedReadSet: readSet,
     } as const;
+    // Lose the reply after the allow commits. Repeating it must install the saved setting.
+    const original = client.write.bind(client);
+    const lost = vi.spyOn(client, 'write').mockImplementationOnce(async (...args) => {
+      await original(...args);
+      throw new Error('Lost Workspace update reply');
+    });
+    await expect(runUpdate(on)).rejects.toThrow('Lost Workspace update reply');
+    lost.mockRestore();
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
     await runUpdate(on);
-    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(false);
+    expect.soft(runtimeConfig.refusesChannels(workspaceId)).toBe(false);
 
     let atWrite: { blocked: boolean; held: boolean } | undefined;
     const write = vi.spyOn(client, 'write').mockImplementationOnce(async () => {
