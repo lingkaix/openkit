@@ -9,7 +9,7 @@ import {
   type SupplyCatalogConfigV2,
 } from '@openkit/config-schema';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { publishConfigRevisionInTx, readConfigHeadIdInTx } from '../config/config-spine-sql.js';
+import { publishConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
@@ -27,7 +27,6 @@ import {
   publishSupplyCatalogDocumentInTx,
   readSupplyCatalogDocumentInTx,
   readSupplyCatalogHeadStateInTx,
-  supplyCatalogConfigKey,
   supplyCatalogKindDescriptor,
 } from './supply-catalog-sql.js';
 import { readServerCatalogOffMain, readWorkspaceCatalogOffMain } from './supply-storage.js';
@@ -74,8 +73,9 @@ function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCa
 }
 
 function readWorkspaceHeadId(dataRoot: string, workspaceId: string): string | null {
-  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
-    readConfigHeadIdInTx(tx, supplyCatalogConfigKey({ kind: 'workspace', workspaceId }))
+  return withReadOnlyTxInWorker(
+    wsDbPath(dataRoot, workspaceId),
+    (tx) => readSupplyCatalogHeadStateInTx(tx, { kind: 'workspace', workspaceId }).revisionId
   );
 }
 

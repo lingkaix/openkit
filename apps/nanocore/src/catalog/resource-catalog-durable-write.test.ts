@@ -16,7 +16,6 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { EMPTY_RESOURCE_CATALOG, type ResourceCatalogDocument } from '@openkit/config-schema';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { readConfigHeadIdInTx } from '../config/config-spine-sql.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
@@ -32,7 +31,6 @@ import {
   publishSupplyCatalogDocumentInTx,
   readSupplyCatalogDocumentInTx,
   readSupplyCatalogHeadStateInTx,
-  supplyCatalogConfigKey,
 } from './supply-catalog-sql.js';
 
 const durability = vi.hoisted(() => ({
@@ -115,8 +113,9 @@ function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCa
 }
 
 function readWorkspaceHeadId(dataRoot: string, workspaceId: string): string | null {
-  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
-    readConfigHeadIdInTx(tx, supplyCatalogConfigKey({ kind: 'workspace', workspaceId }))
+  return withReadOnlyTxInWorker(
+    wsDbPath(dataRoot, workspaceId),
+    (tx) => readSupplyCatalogHeadStateInTx(tx, { kind: 'workspace', workspaceId }).revisionId
   );
 }
 

@@ -9,7 +9,7 @@ import type {
 } from '@openkit/config-schema/action-declaration';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { validateActionReceiptExtension } from '../capability/gateway-storage.js';
-import { publishConfigRevisionInTx, readConfigHeadIdInTx } from '../config/config-spine-sql.js';
+import { publishConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { coreDbPath } from '../storage/fs-layout.js';
 import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
@@ -22,7 +22,6 @@ import {
   publishSupplyCatalogDocumentInTx,
   readSupplyCatalogDocumentInTx,
   readSupplyCatalogHeadStateInTx,
-  supplyCatalogConfigKey,
   supplyCatalogKindDescriptor,
 } from './supply-catalog-sql.js';
 
@@ -54,8 +53,9 @@ function readServerCatalog(dataRoot: string) {
 }
 
 function readServerHeadId(dataRoot: string): string | null {
-  return withReadOnlyTxInWorker(coreDbPath(dataRoot), (tx) =>
-    readConfigHeadIdInTx(tx, supplyCatalogConfigKey({ kind: 'server' }))
+  return withReadOnlyTxInWorker(
+    coreDbPath(dataRoot),
+    (tx) => readSupplyCatalogHeadStateInTx(tx, { kind: 'server' }).revisionId
   );
 }
 

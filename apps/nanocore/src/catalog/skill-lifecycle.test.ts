@@ -20,7 +20,6 @@ import {
 } from '@openkit/config-schema';
 import type { ActorRef } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { readConfigHeadIdInTx } from '../config/config-spine-sql.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
@@ -59,7 +58,6 @@ import {
   readSupplyCatalogDocumentInTx,
   readSupplyCatalogHeadStateInTx,
   rejectSkillCandidateInTx,
-  supplyCatalogConfigKey,
   withdrawSkillCandidateInTx,
 } from './supply-catalog-sql.js';
 
@@ -90,8 +88,9 @@ function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCa
 }
 
 function readWorkspaceHeadId(dataRoot: string, workspaceId: string): string | null {
-  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
-    readConfigHeadIdInTx(tx, supplyCatalogConfigKey({ kind: 'workspace', workspaceId }))
+  return withReadOnlyTxInWorker(
+    wsDbPath(dataRoot, workspaceId),
+    (tx) => readSupplyCatalogHeadStateInTx(tx, { kind: 'workspace', workspaceId }).revisionId
   );
 }
 
