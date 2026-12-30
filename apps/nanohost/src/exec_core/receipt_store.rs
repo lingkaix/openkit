@@ -996,55 +996,6 @@ impl ReceiptStore {
         key: &ReceiptKey,
         current_physical_epoch: &str,
     ) -> Result<GuardedReceiptAdmission, String> {
-        match key {
-            ReceiptKey::Create {
-                attempt_id,
-                sandbox_id,
-                incarnation_id,
-                storage_ref,
-                attachment_generation,
-                ..
-            } => {
-                if previous.operation != "sandbox.create"
-                    || previous.origin_physical_epoch != current_physical_epoch
-                    || previous.attempt_id != *attempt_id
-                    || previous.sandbox_id != *sandbox_id
-                    || previous.incarnation_id != *incarnation_id
-                    || previous.storage_ref != *storage_ref
-                    || previous.attachment_generation != *attachment_generation
-                {
-                    return Err("create receipt key mismatch".to_owned());
-                }
-                if previous.outcome.is_none() {
-                    Ok(GuardedReceiptAdmission::PendingInFlight)
-                } else {
-                    decode_settled_record(previous)
-                        .map(GuardedReceiptAdmission::Replay)
-                        .map_err(str::to_owned)
-                }
-            }
-            ReceiptKey::Stop {
-                sandbox_id,
-                incarnation_id,
-                ..
-            } => {
-                if previous.operation != "sandbox.delete"
-                    || previous.origin_physical_epoch != current_physical_epoch
-                    || previous.sandbox_id != *sandbox_id
-                    || previous.incarnation_id != *incarnation_id
-                    || previous.attempt_id != *incarnation_id
-                {
-                    return Err("stop receipt key mismatch".to_owned());
-                }
-                if previous.outcome.is_none() {
-                    Ok(GuardedReceiptAdmission::PendingInFlight)
-                } else {
-                    decode_settled_record(previous)
-                        .map(GuardedReceiptAdmission::Replay)
-                        .map_err(str::to_owned)
-                }
-            }
-        }
     }
 
     /// Pure-memory admission record builder (Clean Room 3 Rule 1 — zero disk calls).
