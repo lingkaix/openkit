@@ -4,7 +4,6 @@ import type { ConnectorDeclaration } from '@openkit/config-schema/action-declara
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { Actor } from '../auth/identity.js';
 import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
@@ -26,11 +25,14 @@ import { claimVaultValue } from '../vault/vault-claim.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath } from './fs-layout.js';
+import { expectZeroMainSqlitePrepares } from './test-support/main-sqlite-prepare-guard.js';
 import {
   createStorageFixture,
   initializeFixturePolicy,
   readFixtureSupplySet,
   type StorageFixture,
+  seedFixtureSession,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 
 const PLACEMENT_ENDPOINT = 'https://records.example.invalid/api';
@@ -75,21 +77,6 @@ function connectorDeclaration(summary: string): ConnectorDeclaration {
   };
 }
 
-function makeServerContext(userId: string): Extract<AdmittedOperationContext, { kind: 'public' }> {
-  const actor: Actor = {
-    kind: 'local',
-    userId,
-  };
-  return {
-    kind: 'public',
-    modelRole: null,
-    actor,
-    actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator: true },
-    scope: { kind: 'server' },
-  };
-}
-
 describe('Server connector version lookup off-Main placement (internal)', () => {
   const fixtures: StorageFixture[] = [];
 
@@ -100,13 +87,9 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
   });
 
   async function setup(fixture: StorageFixture, adminA: string) {
-    fixture.core
-      .prepare(
-        `INSERT OR IGNORE INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
-         VALUES (?, ?, ?, 1, 'human', 'active', ?, ?)`
-      )
-      .run(adminA, adminA, `${adminA}@example.test`, 1_766_361_600_000, 1_766_361_600_000);
+    seedFixtureUsers(fixture, [adminA]);
     initializeFixturePolicy(fixture);
+    const adminContext = seedFixtureSession(fixture.dataRoot, adminA, 'administrator');
 
     const serverOps = createServerMcpOperationImplementations({
       dataRoot: fixture.dataRoot,
@@ -140,28 +123,36 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
     }
 
     const runVaultServer = <T>(fn: (ctx: AdmittedOperationContext) => T | Promise<T>) => {
-      const ctx = makeServerContext(adminA);
       return withWorkerWorkspaceMembership(
         { dataRoot: fixture.dataRoot },
-        { mode: 'all', actor: authorityActorFromActor(ctx.actor) },
-        async () => await fn(ctx)
+        { mode: 'all', actor: authorityActorFromActor(adminContext.actor) },
+        async () => await fn(adminContext)
       );
     };
 
-    return { serverOps, vaultOps, gateway, secretCreate, grantCreate, runVaultServer, unlockState };
+    return {
+      adminContext,
+      serverOps,
+      vaultOps,
+      gateway,
+      secretCreate,
+      grantCreate,
+      runVaultServer,
+      unlockState,
+    };
   }
 
   async function stageAudienceGrant(
     fixture: StorageFixture,
-    admin: string,
     {
+      adminContext,
       serverOps,
       secretCreate,
       runVaultServer,
       unlockState,
     }: Pick<
       Awaited<ReturnType<typeof setup>>,
-      'serverOps' | 'secretCreate' | 'runVaultServer' | 'unlockState'
+      'adminContext' | 'serverOps' | 'secretCreate' | 'runVaultServer' | 'unlockState'
     >
   ) {
     const scope = { kind: 'server' } as const;
@@ -224,7 +215,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         expectedProposalDigest: review.proposalDigest,
         proposedEndpoint: endpoint,
       },
-      makeServerContext(admin)
+      adminContext
     );
     const { referenceId, currentVersion } = await runVaultServer((ctx) =>
       secretCreate(
@@ -268,8 +259,15 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
       const admin = allocateEntityId('usr');
       const fixture = createStorageFixture([admin]);
       fixtures.push(fixture);
-      const { vaultOps, gateway, secretCreate, grantCreate, runVaultServer, unlockState } =
-        await setup(fixture, admin);
+      const {
+        adminContext,
+        vaultOps,
+        gateway,
+        secretCreate,
+        grantCreate,
+        runVaultServer,
+        unlockState,
+      } = await setup(fixture, admin);
       const serverOps = createServerMcpOperationImplementations({
         dataRoot: fixture.dataRoot,
         vaultUnlockState: unlockState,
@@ -285,7 +283,8 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
           currentVersion,
           connection,
           target,
-        } = await stageAudienceGrant(fixture, admin, {
+        } = await stageAudienceGrant(fixture, {
+          adminContext,
           serverOps,
           secretCreate,
           runVaultServer,
@@ -309,7 +308,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         const recheck = () =>
           serverOps['administration.connector-inspect'](
             { catalogScope: scope, entryId },
-            makeServerContext(admin)
+            adminContext
           );
         const before = await recheck();
         expect(before.entry.binding == null).toBe(true);
@@ -351,7 +350,7 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
               connection: binding,
               confirmedVersionHeaders: [],
             },
-            makeServerContext(admin)
+            adminContext
           );
         let crossed = false;
         if (ordering === 'before') await revoke();
@@ -400,8 +399,16 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
     const admin = allocateEntityId('usr');
     const fixture = createStorageFixture([admin]);
     fixtures.push(fixture);
-    const { serverOps, vaultOps, gateway, secretCreate, grantCreate, runVaultServer, unlockState } =
-      await setup(fixture, admin);
+    const {
+      adminContext,
+      serverOps,
+      vaultOps,
+      gateway,
+      secretCreate,
+      grantCreate,
+      runVaultServer,
+      unlockState,
+    } = await setup(fixture, admin);
     try {
       const {
         scope,
@@ -413,7 +420,8 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         currentVersion,
         connection,
         target,
-      } = await stageAudienceGrant(fixture, admin, {
+      } = await stageAudienceGrant(fixture, {
+        adminContext,
         serverOps,
         secretCreate,
         runVaultServer,
@@ -563,79 +571,87 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         await originalClose();
       },
     });
-    const { serverOps, gateway, secretCreate, grantCreate, runVaultServer } = await setup(
-      fixture,
-      adminA
-    );
+    const { adminContext, serverOps, gateway, secretCreate, grantCreate, runVaultServer } =
+      await setup(fixture, adminA);
     await openRuntimeConfig({ dataRoot: fixture.dataRoot, mode: 'local', hydrate: false });
     const declA1 = connectorDeclaration('Version 1 of A');
-    const stagedA1 = await serverOps['administration.connector-stage'](
-      {
-        catalogScope: { kind: 'server' },
-        entryId: 'srv-conn-a',
-        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
-        expectedProposalDigest: computeConnectorProposalDigest({
-          entryId: 'srv-conn-a',
-          endpoint: PLACEMENT_ENDPOINT,
-          declaration: declA1,
-        }),
-        proposedEndpoint: PLACEMENT_ENDPOINT,
-        requestId: randomUUID(),
-        declaration: declA1,
-      },
-      makeServerContext(adminA)
+    const initialReadSet = await readFixtureSupplySet(fixture, 'server');
+    const { stagedA1, stagedB1, secretRef } = await expectZeroMainSqlitePrepares(
+      [coreDb, fixture.workspace],
+      async () => {
+        const firstStage = await serverOps['administration.connector-stage'](
+          {
+            catalogScope: { kind: 'server' },
+            entryId: 'srv-conn-a',
+            expectedReadSet: initialReadSet,
+            expectedProposalDigest: computeConnectorProposalDigest({
+              entryId: 'srv-conn-a',
+              endpoint: PLACEMENT_ENDPOINT,
+              declaration: declA1,
+            }),
+            proposedEndpoint: PLACEMENT_ENDPOINT,
+            requestId: randomUUID(),
+            declaration: declA1,
+          },
+          adminContext
+        );
+        const declB1 = connectorDeclaration('Version 1 of B');
+        const secondStage = await serverOps['administration.connector-stage'](
+          {
+            catalogScope: { kind: 'server' },
+            entryId: 'srv-conn-b',
+            expectedReadSet: firstStage.readSet,
+            expectedProposalDigest: computeConnectorProposalDigest({
+              entryId: 'srv-conn-b',
+              endpoint: PLACEMENT_ENDPOINT,
+              declaration: declB1,
+            }),
+            proposedEndpoint: PLACEMENT_ENDPOINT,
+            requestId: randomUUID(),
+            declaration: declB1,
+          },
+          adminContext
+        );
+        const createdSecret = (await runVaultServer((ctx) =>
+          secretCreate(
+            { requestId: randomUUID(), material: 'connector-placement-secret-material' },
+            ctx
+          )
+        )) as { referenceId: string };
+        return { stagedA1: firstStage, stagedB1: secondStage, secretRef: createdSecret };
+      }
     );
-    const declB1 = connectorDeclaration('Version 1 of B');
-    const stagedB1 = await serverOps['administration.connector-stage'](
-      {
-        catalogScope: { kind: 'server' },
-        entryId: 'srv-conn-b',
-        expectedReadSet: stagedA1.readSet,
-        expectedProposalDigest: computeConnectorProposalDigest({
-          entryId: 'srv-conn-b',
-          endpoint: PLACEMENT_ENDPOINT,
-          declaration: declB1,
-        }),
-        proposedEndpoint: PLACEMENT_ENDPOINT,
-        requestId: randomUUID(),
-        declaration: declB1,
-      },
-      makeServerContext(adminA)
-    );
-
-    const secretRef = (await runVaultServer((ctx) =>
-      secretCreate(
-        { requestId: randomUUID(), material: 'connector-placement-secret-material' },
-        ctx
-      )
-    )) as { referenceId: string };
 
     try {
-      const createdA1 = (await runVaultServer((ctx) =>
-        grantCreate(
-          {
-            requestId: randomUUID(),
-            referenceId: secretRef.referenceId,
-            connectorTarget: {
-              entryId: 'srv-conn-a',
-              versionDigest: stagedA1.versionDigest,
-              slot: 'secret',
-              audience: 'people',
-              authentication: PLACEMENT_AUTH,
-              expectedVersion: 1,
-              connection: {
-                kind: 'http-openapi',
-                connectionId: 'conn-primary',
-                endpoint: PLACEMENT_ENDPOINT,
-                accountId: 'acct-1',
-                connectionValues: { orgSlug: 'org-1' },
-                workspaceIds: [fixture.workspaceId],
+      const createdA1 = await expectZeroMainSqlitePrepares(
+        [coreDb, fixture.workspace],
+        async () =>
+          (await runVaultServer((ctx) =>
+            grantCreate(
+              {
+                requestId: randomUUID(),
+                referenceId: secretRef.referenceId,
+                connectorTarget: {
+                  entryId: 'srv-conn-a',
+                  versionDigest: stagedA1.versionDigest,
+                  slot: 'secret',
+                  audience: 'people',
+                  authentication: PLACEMENT_AUTH,
+                  expectedVersion: 1,
+                  connection: {
+                    kind: 'http-openapi',
+                    connectionId: 'conn-primary',
+                    endpoint: PLACEMENT_ENDPOINT,
+                    accountId: 'acct-1',
+                    connectionValues: { orgSlug: 'org-1' },
+                    workspaceIds: [fixture.workspaceId],
+                  },
+                },
               },
-            },
-          },
-          ctx
-        )
-      )) as { grantId: string };
+              ctx
+            )
+          )) as { grantId: string }
+      );
       expect(createdA1.grantId).toBeTruthy();
 
       // write-time-exception: block completion Audit insert to simulate interrupted Server connector staging
@@ -663,9 +679,11 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
         requestId: failedA2ReqId,
         declaration: declA2,
       };
-      await expect(
-        serverOps['administration.connector-stage'](stageA2Input, makeServerContext(adminA))
-      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+      await expectZeroMainSqlitePrepares([coreDb, fixture.workspace], async () => {
+        await expect(
+          serverOps['administration.connector-stage'](stageA2Input, adminContext)
+        ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+      });
       coreDb.exec('DROP TRIGGER fail_srv_conn_a_v2_complete;');
       if (fixture.workspace.open) fixture.workspace.close();
       coreDb.close();
@@ -674,21 +692,49 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
 
       // Retrying the interrupted staging command stays fail-closed (recovery_required), while
       // atomic single-tx rollback means v2 was never published and cannot be granted.
-      await expect(
-        serverOps['administration.connector-stage'](stageA2Input, makeServerContext(adminA))
-      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+      await expectZeroMainSqlitePrepares([coreDb], async () => {
+        await expect(
+          serverOps['administration.connector-stage'](stageA2Input, adminContext)
+        ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
 
-      await expect(
-        runVaultServer((ctx) =>
+        await expect(
+          runVaultServer((ctx) =>
+            grantCreate(
+              {
+                requestId: randomUUID(),
+                referenceId: secretRef.referenceId,
+                connectorTarget: {
+                  entryId: 'srv-conn-a',
+                  versionDigest: v2Digest,
+                  slot: 'secret',
+                  audience: 'workers',
+                  authentication: PLACEMENT_AUTH,
+                  expectedVersion: 1,
+                  connection: {
+                    kind: 'http-openapi',
+                    connectionId: 'conn-primary',
+                    endpoint: PLACEMENT_ENDPOINT,
+                    accountId: 'acct-1',
+                    connectionValues: { orgSlug: 'org-1' },
+                    workspaceIds: [fixture.workspaceId],
+                  },
+                },
+              },
+              ctx
+            )
+          )
+        ).rejects.toMatchObject({ code: 'not_found' });
+
+        const createdB1 = (await runVaultServer((ctx) =>
           grantCreate(
             {
               requestId: randomUUID(),
               referenceId: secretRef.referenceId,
               connectorTarget: {
-                entryId: 'srv-conn-a',
-                versionDigest: v2Digest,
+                entryId: 'srv-conn-b',
+                versionDigest: stagedB1.versionDigest,
                 slot: 'secret',
-                audience: 'workers',
+                audience: 'people',
                 authentication: PLACEMENT_AUTH,
                 expectedVersion: 1,
                 connection: {
@@ -703,35 +749,9 @@ describe('Server connector version lookup off-Main placement (internal)', () => 
             },
             ctx
           )
-        )
-      ).rejects.toMatchObject({ code: 'not_found' });
-
-      const createdB1 = (await runVaultServer((ctx) =>
-        grantCreate(
-          {
-            requestId: randomUUID(),
-            referenceId: secretRef.referenceId,
-            connectorTarget: {
-              entryId: 'srv-conn-b',
-              versionDigest: stagedB1.versionDigest,
-              slot: 'secret',
-              audience: 'people',
-              authentication: PLACEMENT_AUTH,
-              expectedVersion: 1,
-              connection: {
-                kind: 'http-openapi',
-                connectionId: 'conn-primary',
-                endpoint: PLACEMENT_ENDPOINT,
-                accountId: 'acct-1',
-                connectionValues: { orgSlug: 'org-1' },
-                workspaceIds: [fixture.workspaceId],
-              },
-            },
-          },
-          ctx
-        )
-      )) as { grantId: string };
-      expect(createdB1.grantId).toBeTruthy();
+        )) as { grantId: string };
+        expect(createdB1.grantId).toBeTruthy();
+      });
     } finally {
       await gateway.stop?.();
     }

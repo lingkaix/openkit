@@ -9,13 +9,17 @@ import {
   type SupplyCatalogConfigV2,
 } from '@openkit/config-schema';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { publishConfigRevisionInTx, readConfigHeadIdInTx } from '../config/config-spine-sql.js';
-import type { StorageReadTx } from '../storage/control-store.js';
+import { publishConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
-import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
+import { withStagedDatabaseWrite } from '../storage/migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import {
+  publishStoppedWorkspaceCatalog,
+  readStoppedWorkspaceCatalog,
+  readStoppedWorkspaceCatalogHeadId,
+  stoppedWorkspaceDbPath,
+} from '../test-support/stopped-supply-catalog.js';
 import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import {
   createMcpConfig,
@@ -25,10 +29,7 @@ import {
 } from './resource-catalog.js';
 import {
   convertLegacyCatalogDocumentToSupplyV2,
-  publishSupplyCatalogDocumentInTx,
-  readSupplyCatalogDocumentInTx,
   readSupplyCatalogHeadStateInTx,
-  supplyCatalogConfigKey,
   supplyCatalogKindDescriptor,
 } from './supply-catalog-sql.js';
 import { readServerCatalogOffMain, readWorkspaceCatalogOffMain } from './supply-storage.js';
@@ -64,65 +65,14 @@ function cloneDataRoot(prefix: string): string {
   return dataRoot;
 }
 
-function wsDbPath(dataRoot: string, workspaceId: string): string {
-  return workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
-}
-
-function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCatalogDocument {
-  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
-    readSupplyCatalogDocumentInTx(tx, { kind: 'workspace', workspaceId })
-  );
-}
-
-function toReadOnlyConfigSql(tx: StorageReadTx): Parameters<typeof readConfigHeadIdInTx>[0] {
-  return {
-    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
-      tx.get<T>(sql, ...params),
-    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
-      tx.all<T>(sql, ...params),
-    run: () => {
-      throw new Error('Read-only config SQL handle cannot mutate.');
-    },
-  };
-}
-
-function readWorkspaceHeadId(dataRoot: string, workspaceId: string): string | null {
-  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
-    readConfigHeadIdInTx(
-      toReadOnlyConfigSql(tx),
-      supplyCatalogConfigKey({ kind: 'workspace', workspaceId })
-    )
-  );
-}
-
-function publishWorkspaceCatalog(
+const wsDbPath = stoppedWorkspaceDbPath;
+const readWorkspaceCatalog = readStoppedWorkspaceCatalog;
+const readWorkspaceHeadId = readStoppedWorkspaceCatalogHeadId;
+const publishWorkspaceCatalog = (
   dataRoot: string,
   workspaceId: string,
   document: ResourceCatalogDocument
-): ResourceCatalogDocument {
-  const owner = { kind: 'workspace' as const, workspaceId };
-  return withStagedDatabaseWrite(wsDbPath(dataRoot, workspaceId), 'workspace', (tx) => {
-    const current = readSupplyCatalogHeadStateInTx(tx, owner);
-    return publishSupplyCatalogDocumentInTx(tx, {
-      owner,
-      document,
-      proposer: { kind: 'user', id: template.userId },
-      reason: 'test workspace catalog publication',
-      decisionId: `dec_${randomUUID()}`,
-      auditEventId: `aud_${randomUUID()}`,
-      publishedAt: '2026-10-16T00:00:00.000Z',
-      expectedReadSet: {
-        expectedRevision: current.revisionId,
-        targetGeneration: 'gen-scope-test',
-        dependencies: [],
-      },
-      resolvedDependencies: [],
-      targetGeneration: 'gen-scope-test',
-      requestKey: `req_${randomUUID()}`,
-      inputHash: `sha256:${'0'.repeat(64)}`,
-    }).catalog;
-  });
-}
+) => publishStoppedWorkspaceCatalog({ dataRoot, workspaceId, userId: template.userId, document });
 
 function plantBadScopeWorkspaceRevision(
   dataRoot: string,

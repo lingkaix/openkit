@@ -15,19 +15,27 @@ import { join } from 'node:path';
 import {
   parseResourceCatalogDocument,
   type ResourceCatalogDocument,
+  ResourceCatalogDocumentViewSchema,
   resolveWorkspaceMcpServer,
   type SupplyCatalogConfigV2,
 } from '@openkit/config-schema';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { publishConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
 import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
 import { EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import {
+  publishStoppedWorkspaceCatalog,
+  readStoppedWorkspaceCatalog,
+  stoppedWorkspaceDbPath,
+} from '../test-support/stopped-supply-catalog.js';
 import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
-import { projectCatalogExportInTx } from './catalog-portability.js';
+import {
+  projectCatalogExportFromDocument,
+  projectCatalogExportInTx,
+} from './catalog-portability.js';
 import {
   CatalogConflictError,
   CatalogForbiddenError,
@@ -37,7 +45,10 @@ import {
   importWorkspacePlugin as importWorkspacePluginRaw,
   importWorkspaceSkill as importWorkspaceSkillRaw,
   materializeCatalogTree,
+  mcpEntries,
+  pluginEntries,
   projectEffectiveWorkspaceMcpCatalog,
+  publicSkillVersion,
   removeMcpEntry as removeMcpEntryRaw,
   selectMcpVersion as selectMcpVersionRaw,
   selectWorkspaceSkillDefault as selectWorkspaceSkillDefaultRaw,
@@ -94,15 +105,8 @@ function cloneDataRoot(prefix: string): string {
   return dataRoot;
 }
 
-function wsDbPath(dataRoot: string, workspaceId: string): string {
-  return workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
-}
-
-function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCatalogDocument {
-  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
-    readSupplyCatalogDocumentInTx(tx, { kind: 'workspace', workspaceId })
-  );
-}
+const wsDbPath = stoppedWorkspaceDbPath;
+const readWorkspaceCatalog = readStoppedWorkspaceCatalog;
 
 function publishWorkspaceCatalog(input: {
   readonly catalog: ResourceCatalogDocument;
@@ -110,33 +114,12 @@ function publishWorkspaceCatalog(input: {
   readonly expectedRevision: number;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
-  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
-  return withStagedDatabaseWrite(wsDbPath(input.dataRoot, input.workspaceId), 'workspace', (tx) => {
-    const current = readSupplyCatalogHeadStateInTx(tx, owner);
-    if (current.revisionCount !== input.expectedRevision) {
-      throw new CatalogConflictError();
-    }
-    return publishSupplyCatalogDocumentInTx(tx, {
-      owner,
-      document: input.catalog,
-      proposer: { kind: 'user', id: template.userId },
-      reason: 'test workspace catalog publication',
-      decisionId: `dec_${randomUUID()}`,
-      auditEventId: `aud_${randomUUID()}`,
-      publishedAt: '2026-10-30T00:00:00.000Z',
-      expectedReadSet: {
-        expectedRevision: current.revisionId,
-        targetGeneration: 'gen-resource-catalog-test',
-        dependencies: [],
-      },
-      resolvedDependencies: [],
-      targetGeneration: 'gen-resource-catalog-test',
-      requestKey: `req_${randomUUID()}`,
-      inputHash: `sha256:${'0'.repeat(64)}`,
-      retainedSkillDigests: input.catalog.skills.versions
-        .filter((v) => v.contentState !== 'purged')
-        .map((v) => ({ entryId: v.entryId, digest: v.digest })),
-    }).catalog;
+  return publishStoppedWorkspaceCatalog({
+    dataRoot: input.dataRoot,
+    workspaceId: input.workspaceId,
+    userId: template.userId,
+    document: input.catalog,
+    expectedRevision: input.expectedRevision,
   });
 }
 
@@ -1063,6 +1046,66 @@ describe('workspace resource catalog', () => {
       expect(reopened.skills.versions).toEqual(loaded.skills.versions);
       expect(reopened.plugins.versions).toEqual(loaded.plugins.versions);
       expect(updated.revision).toBe(next.revision + 1);
+
+      // Retained ResourceCatalogDocument reader preserves owned descriptive additions across
+      // revision-checked domain pin/binding rewrites while keeping public/Gateway projections and digests clean.
+      const annotatedExpected = annotateCatalogHistory(withOverride);
+      const annotatedBase = parseResourceCatalogDocument(annotatedExpected);
+      expect(annotatedBase).toEqual(annotatedExpected);
+      expect(ResourceCatalogDocumentViewSchema.parse(annotatedBase)).toEqual(withOverride);
+      expect(JSON.stringify(ResourceCatalogDocumentViewSchema.parse(annotatedBase))).not.toContain(
+        'futureAnnotation'
+      );
+      expect(mcpEntries(annotatedBase)).toEqual(mcpEntries(withOverride));
+      expect(JSON.stringify(mcpEntries(annotatedBase))).not.toContain('futureAnnotation');
+      expect(pluginEntries(annotatedBase)).toEqual(pluginEntries(withOverride));
+      expect(JSON.stringify(pluginEntries(annotatedBase))).not.toContain('futureAnnotation');
+      const annotatedEffective = projectEffectiveWorkspaceMcpCatalog(annotatedBase);
+      expect(annotatedEffective).toEqual(effective);
+      expect(JSON.stringify(annotatedEffective)).not.toContain('futureAnnotation');
+      expect(
+        resolveWorkspaceMcpServer({ catalog: annotatedEffective, serverId: mcp.entryId })
+          .catalogDigest
+      ).toBe(beforeDigest);
+
+      const annotatedPinned = setWorkspaceSkillPinRaw({
+        baseCatalog: annotatedBase,
+        dataRoot,
+        workspaceId,
+        entryId: skill.entryId,
+        digest: skill.digest,
+        expectedRevision: annotatedBase.revision,
+      });
+      expect(annotatedPinned).toEqual(annotatedExpected);
+      expect(
+        ResourceCatalogDocumentViewSchema.parse({ ...annotatedPinned, revision: next.revision })
+      ).toEqual(next);
+
+      const annotatedUpdated = updateMcpBindingRaw({
+        baseCatalog: { ...annotatedPinned, revision: next.revision },
+        dataRoot,
+        owner: { kind: 'workspace', workspaceId },
+        entryId: mcp.entryId,
+        expectedRevision: next.revision,
+        binding: { ...loaded.mcp.bindings[0]!, timeoutMs: 2000 },
+      });
+      expect((annotatedUpdated as Record<string, unknown>).futureAnnotation).toBe('retained');
+      expect(annotatedUpdated.skills).toEqual(annotatedBase.skills);
+      expect(annotatedUpdated.plugins).toEqual(annotatedBase.plugins);
+      expect(annotatedUpdated.mcp.versions).toEqual(annotatedBase.mcp.versions);
+      expect(annotatedUpdated.mcp.entries).toEqual(annotatedBase.mcp.entries);
+      expect(
+        ResourceCatalogDocumentViewSchema.parse({
+          ...annotatedUpdated,
+          revision: reopened.revision,
+        })
+      ).toEqual(reopened);
+      const updatedEffective = projectEffectiveWorkspaceMcpCatalog(annotatedUpdated);
+      expect(JSON.stringify(updatedEffective)).not.toContain('futureAnnotation');
+      expect(updatedEffective).toEqual(projectEffectiveWorkspaceMcpCatalog(reopened));
+      expect(JSON.stringify(mcpEntries(annotatedUpdated))).not.toContain('futureAnnotation');
+      expect(mcpEntries(annotatedUpdated)).toEqual(mcpEntries(reopened));
+
       expect(() =>
         setWorkspaceSkillPin({
           dataRoot,
@@ -1683,6 +1726,37 @@ describe('workspace resource catalog', () => {
       expect(reopened.skills.versions).toEqual([original.version]);
       expect(reopened.skills.entries[0]?.currentDigest).toBe(original.version.digest);
       expect(reopened.skills.candidates).toEqual([]);
+
+      const annotatedExpected = annotateCatalogHistory(original.catalog);
+      const annotatedOriginal = parseResourceCatalogDocument(annotatedExpected);
+      expect(annotatedOriginal).toEqual(annotatedExpected);
+      const annotatedRepeated = importWorkspaceSkillRaw({
+        activate: false,
+        baseCatalog: annotatedOriginal,
+        createdAt: '2026-09-08T00:01:00.000Z',
+        dataRoot,
+        displayName: 'Alpha',
+        expectedRevision: annotatedOriginal.revision,
+        id: original.version.entryId,
+        producer: { id: 'agent_later', kind: 'agent' },
+        tree,
+        workspaceId,
+      });
+      expect(annotatedRepeated.catalog).toEqual(annotatedOriginal);
+      expect(annotatedRepeated.version.digest).toBe(original.version.digest);
+      const viewRepeated = ResourceCatalogDocumentViewSchema.parse(annotatedRepeated.catalog);
+      expect(viewRepeated).toEqual(original.catalog);
+      expect(JSON.stringify(viewRepeated)).not.toContain('futureAnnotation');
+      expect(publicSkillVersion(viewRepeated.skills.versions[0]!)).toEqual(
+        publicSkillVersion(original.version)
+      );
+      const catalogRoot = join(dataRoot, 'workspaces', workspaceId, 'catalog');
+      expect(projectCatalogExportFromDocument(viewRepeated, catalogRoot)).toEqual(
+        projectCatalogExportFromDocument(original.catalog, catalogRoot)
+      );
+      expect(
+        JSON.stringify(projectCatalogExportFromDocument(viewRepeated, catalogRoot))
+      ).not.toContain('futureAnnotation');
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }
@@ -2338,3 +2412,19 @@ describe('workspace resource catalog', () => {
     }
   });
 });
+
+/** Extends descriptive catalog facts, leaving executable declarations and credentials exact. */
+function annotateCatalogHistory(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(annotateCatalogHistory);
+  if (value && typeof value === 'object')
+    return Object.fromEntries([
+      ...Object.entries(value).map(([key, child]) => [
+        key,
+        key === 'declaration' || key === 'credentialBindings'
+          ? child
+          : annotateCatalogHistory(child),
+      ]),
+      ['futureAnnotation', 'retained'],
+    ]);
+  return value;
+}

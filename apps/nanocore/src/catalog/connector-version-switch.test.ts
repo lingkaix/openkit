@@ -9,21 +9,22 @@ import type {
 } from '@openkit/config-schema/action-declaration';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { validateActionReceiptExtension } from '../capability/gateway-storage.js';
-import { publishConfigRevisionInTx, readConfigHeadIdInTx } from '../config/config-spine-sql.js';
-import type { StorageReadTx } from '../storage/control-store.js';
+import { publishConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { coreDbPath } from '../storage/fs-layout.js';
-import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
+import { withStagedDatabaseWrite } from '../storage/migrate.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import {
+  publishStoppedServerCatalog,
+  readStoppedServerCatalog,
+  readStoppedServerCatalogHeadId,
+} from '../test-support/stopped-supply-catalog.js';
 import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { actionRegistry } from './action-registry.js';
 import { connectorCatalog } from './resource-catalog.js';
 import {
   convertLegacyCatalogDocumentToSupplyV2,
-  publishSupplyCatalogDocumentInTx,
-  readSupplyCatalogDocumentInTx,
   readSupplyCatalogHeadStateInTx,
-  supplyCatalogConfigKey,
   supplyCatalogKindDescriptor,
 } from './supply-catalog-sql.js';
 
@@ -48,29 +49,8 @@ function cloneDataRoot(prefix: string): string {
   return dataRoot;
 }
 
-function readServerCatalog(dataRoot: string) {
-  return withReadOnlyTxInWorker(coreDbPath(dataRoot), (tx) =>
-    readSupplyCatalogDocumentInTx(tx, { kind: 'server' })
-  );
-}
-
-function toReadOnlyConfigSql(tx: StorageReadTx): Parameters<typeof readConfigHeadIdInTx>[0] {
-  return {
-    get: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
-      tx.get<T>(sql, ...params),
-    all: <T = Record<string, unknown>>(sql: string, ...params: unknown[]) =>
-      tx.all<T>(sql, ...params),
-    run: () => {
-      throw new Error('Read-only config SQL handle cannot mutate.');
-    },
-  };
-}
-
-function readServerHeadId(dataRoot: string): string | null {
-  return withReadOnlyTxInWorker(coreDbPath(dataRoot), (tx) =>
-    readConfigHeadIdInTx(toReadOnlyConfigSql(tx), supplyCatalogConfigKey({ kind: 'server' }))
-  );
-}
+const readServerCatalog = readStoppedServerCatalog;
+const readServerHeadId = readStoppedServerCatalogHeadId;
 
 function publishServerStep(
   dataRoot: string,
@@ -78,31 +58,13 @@ function publishServerStep(
     baseCatalog: ReturnType<typeof readServerCatalog>
   ) => ReturnType<typeof connectorCatalog.publishConnector>
 ) {
-  const owner = { kind: 'server' as const };
-  return withStagedDatabaseWrite(coreDbPath(dataRoot), 'core', (tx) => {
-    const current = readSupplyCatalogHeadStateInTx(tx, owner);
-    const base = readSupplyCatalogDocumentInTx(tx, owner);
-    const next = step(base);
-    const published = publishSupplyCatalogDocumentInTx(tx, {
-      owner,
-      document: next,
-      proposer: { kind: 'user', id: template.userId },
-      reason: 'test server connector switch',
-      decisionId: `dec_${randomUUID()}`,
-      auditEventId: `aud_${randomUUID()}`,
-      publishedAt: '2026-12-28T00:00:00.000Z',
-      expectedReadSet: {
-        expectedRevision: current.revisionId,
-        targetGeneration: 'gen-connector-switch',
-        dependencies: [],
-      },
-      resolvedDependencies: [],
-      targetGeneration: 'gen-connector-switch',
-      requestKey: `req_${randomUUID()}`,
-      inputHash: `sha256:${'0'.repeat(64)}`,
-    });
-    return { ...published.catalog, versionDigest: next.versionDigest };
+  const next = step(readServerCatalog(dataRoot));
+  const catalog = publishStoppedServerCatalog({
+    dataRoot,
+    userId: template.userId,
+    document: next,
   });
+  return { ...catalog, versionDigest: next.versionDigest };
 }
 
 function sampleDeclaration(purpose: string): ConnectorDeclaration {

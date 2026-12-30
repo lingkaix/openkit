@@ -20,11 +20,6 @@ import {
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import { connectorCatalog, resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
 import { evaluateSupplyRestrictionHold } from '../catalog/restriction-hold.js';
-import {
-  publishSupplyCatalogDocumentInTx,
-  readSupplyCatalogDocumentInTx,
-  readSupplyCatalogHeadStateInTx,
-} from '../catalog/supply-catalog-sql.js';
 import { projectCatalogToolResetInTx } from '../catalog/supply-copy.js';
 import {
   projectServerCatalogToolResetOffMain,
@@ -56,13 +51,15 @@ import { OPENKIT_GENERATIVE_MCP_ID } from '../runtime/built-in-tool-servers.js';
 import { workerEntry } from '../runtime/worker-operation-entry.js';
 import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { coreDbPath } from '../storage/fs-layout.js';
-import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { seedActionRequesters } from '../test-support/action-requester.js';
 import { copyRoot, disposeCores } from '../test-support/core-process.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import {
+  publishStoppedServerCatalog,
+  readStoppedServerCatalog,
+} from '../test-support/stopped-supply-catalog.js';
 import { supplyAdministrator } from '../test-support/stored-credentials.js';
 import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-unlock-state.js';
 
@@ -351,38 +348,20 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
     // Stage A, preserve serving state until selected, verify A -> B -> A increments bindingRevision 1 -> 2 -> 3.
     const owner = { kind: 'server' as const };
-    const serverDb = coreDbPath(dataRoot);
-    const readServerCatalog = () =>
-      withReadOnlyTxInWorker(serverDb, (tx) => readSupplyCatalogDocumentInTx(tx, owner));
+    const readServerCatalog = () => readStoppedServerCatalog(dataRoot);
     const publishServerConnector = (
       step: (
         baseCatalog: ReturnType<typeof readServerCatalog>
       ) => ReturnType<typeof connectorCatalog.publishConnector>
-    ) =>
-      withStagedDatabaseWrite(serverDb, 'core', (tx) => {
-        const current = readSupplyCatalogHeadStateInTx(tx, owner);
-        const base = readSupplyCatalogDocumentInTx(tx, owner);
-        const next = step(base);
-        const published = publishSupplyCatalogDocumentInTx(tx, {
-          owner,
-          document: next,
-          proposer: { kind: 'user', id: team.administrator.userId },
-          reason: 'test server connector publication',
-          decisionId: `dec_${randomUUID()}`,
-          auditEventId: `aud_${randomUUID()}`,
-          publishedAt: '2026-10-30T00:00:00.000Z',
-          expectedReadSet: {
-            expectedRevision: current.revisionId,
-            targetGeneration: 'gen-m3-test',
-            dependencies: [],
-          },
-          resolvedDependencies: [],
-          targetGeneration: 'gen-m3-test',
-          requestKey: `req_${randomUUID()}`,
-          inputHash: `sha256:${'0'.repeat(64)}`,
-        });
-        return { ...published.catalog, versionDigest: next.versionDigest };
+    ) => {
+      const next = step(readServerCatalog());
+      const catalog = publishStoppedServerCatalog({
+        dataRoot,
+        userId: team.administrator.userId as `usr_${string}`,
+        document: next,
       });
+      return { ...catalog, versionDigest: next.versionDigest };
+    };
 
     const stageA = publishServerConnector((baseCatalog) =>
       connectorCatalog.publishConnector({

@@ -21,9 +21,14 @@ import {
 import type { ActorRef } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
-import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
+import { withStagedDatabaseWrite } from '../storage/migrate.js';
 import { testEntityId } from '../test-support/entity-ids.js';
+import {
+  publishStoppedWorkspaceCatalog,
+  readStoppedWorkspaceCatalog,
+  readStoppedWorkspaceCatalogHeadId,
+  stoppedWorkspaceDbPath,
+} from '../test-support/stopped-supply-catalog.js';
 import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { projectCatalogExportFromDocument } from './catalog-portability.js';
 import {
@@ -77,54 +82,14 @@ afterAll(() => {
   if (template) rmSync(template.dataRoot, { recursive: true, force: true });
 });
 
-function wsDbPath(dataRoot: string, workspaceId: string): string {
-  return workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
-}
-
-function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCatalogDocument {
-  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
-    readSupplyCatalogDocumentInTx(tx, { kind: 'workspace', workspaceId })
-  );
-}
-
-function readWorkspaceHeadId(dataRoot: string, workspaceId: string): string | null {
-  return withReadOnlyTxInWorker(
-    wsDbPath(dataRoot, workspaceId),
-    (tx) => readSupplyCatalogHeadStateInTx(tx, { kind: 'workspace', workspaceId }).revisionId
-  );
-}
-
-function publishWorkspaceCatalog(
+const wsDbPath = stoppedWorkspaceDbPath;
+const readWorkspaceCatalog = readStoppedWorkspaceCatalog;
+const readWorkspaceHeadId = readStoppedWorkspaceCatalogHeadId;
+const publishWorkspaceCatalog = (
   dataRoot: string,
   workspaceId: string,
   document: ResourceCatalogDocument
-): ResourceCatalogDocument {
-  const owner = { kind: 'workspace' as const, workspaceId };
-  return withStagedDatabaseWrite(wsDbPath(dataRoot, workspaceId), 'workspace', (tx) => {
-    const current = readSupplyCatalogHeadStateInTx(tx, owner);
-    return publishSupplyCatalogDocumentInTx(tx, {
-      owner,
-      document,
-      proposer: { kind: 'user', id: template.userId },
-      reason: 'test skill lifecycle catalog publication',
-      decisionId: `dec_${randomUUID()}`,
-      auditEventId: `aud_${randomUUID()}`,
-      publishedAt: '2026-10-16T00:00:00.000Z',
-      expectedReadSet: {
-        expectedRevision: current.revisionId,
-        targetGeneration: 'gen-skill-lifecycle',
-        dependencies: [],
-      },
-      resolvedDependencies: [],
-      targetGeneration: 'gen-skill-lifecycle',
-      requestKey: `req_${randomUUID()}`,
-      inputHash: `sha256:${'0'.repeat(64)}`,
-      retainedSkillDigests: document.skills.versions
-        .filter((v) => v.contentState !== 'purged')
-        .map((v) => ({ entryId: v.entryId, digest: v.digest })),
-    }).catalog;
-  });
-}
+) => publishStoppedWorkspaceCatalog({ dataRoot, workspaceId, userId: template.userId, document });
 
 function importWorkspaceSkill(
   input: Omit<Parameters<typeof importWorkspaceSkillRaw>[0], 'baseCatalog'>

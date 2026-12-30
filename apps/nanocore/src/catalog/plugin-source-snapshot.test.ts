@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto';
 import {
   cpSync,
   existsSync,
@@ -14,8 +13,10 @@ import { join } from 'node:path';
 import type { ResourceCatalogDocument } from '@openkit/config-schema';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
-import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
+import {
+  publishStoppedWorkspaceCatalog,
+  readStoppedWorkspaceCatalog,
+} from '../test-support/stopped-supply-catalog.js';
 import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import {
   CatalogInputError,
@@ -23,11 +24,6 @@ import {
   importWorkspacePlugin,
 } from './resource-catalog.js';
 import { readWorkspaceSkillContent } from './skill-inspection.js';
-import {
-  publishSupplyCatalogDocumentInTx,
-  readSupplyCatalogDocumentInTx,
-  readSupplyCatalogHeadStateInTx,
-} from './supply-catalog-sql.js';
 
 const mutation = vi.hoisted(() => ({ path: null as string | null, replacement: '' }));
 
@@ -62,48 +58,12 @@ afterAll(() => {
   if (template) rmSync(template.dataRoot, { recursive: true, force: true });
 });
 
-function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCatalogDocument {
-  return withReadOnlyTxInWorker(
-    workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1),
-    (tx) => readSupplyCatalogDocumentInTx(tx, { kind: 'workspace', workspaceId })
-  );
-}
-
-function publishWorkspaceCatalog(
+const readWorkspaceCatalog = readStoppedWorkspaceCatalog;
+const publishWorkspaceCatalog = (
   dataRoot: string,
   workspaceId: string,
   document: ResourceCatalogDocument
-): ResourceCatalogDocument {
-  const owner = { kind: 'workspace' as const, workspaceId };
-  return withStagedDatabaseWrite(
-    workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1),
-    'workspace',
-    (tx) => {
-      const current = readSupplyCatalogHeadStateInTx(tx, owner);
-      return publishSupplyCatalogDocumentInTx(tx, {
-        owner,
-        document,
-        proposer: { kind: 'user', id: template.userId },
-        reason: 'test plugin source snapshot publication',
-        decisionId: `dec_${randomUUID()}`,
-        auditEventId: `aud_${randomUUID()}`,
-        publishedAt: '2026-10-16T00:00:00.000Z',
-        expectedReadSet: {
-          expectedRevision: current.revisionId,
-          targetGeneration: 'gen-plugin-snapshot-test',
-          dependencies: [],
-        },
-        resolvedDependencies: [],
-        targetGeneration: 'gen-plugin-snapshot-test',
-        requestKey: `req_${randomUUID()}`,
-        inputHash: `sha256:${'0'.repeat(64)}`,
-        retainedSkillDigests: document.skills.versions
-          .filter((v) => v.contentState !== 'purged')
-          .map((v) => ({ entryId: v.entryId, digest: v.digest })),
-      }).catalog;
-    }
-  );
-}
+) => publishStoppedWorkspaceCatalog({ dataRoot, workspaceId, userId: template.userId, document });
 
 /** Real package bytes with a valid independently versioned Skill. */
 function fixture(content: string) {

@@ -1,5 +1,4 @@
 // openkit-test-platform: posix
-import { randomUUID } from 'node:crypto';
 import {
   cpSync,
   existsSync,
@@ -17,8 +16,13 @@ import { dirname, join } from 'node:path';
 import { EMPTY_RESOURCE_CATALOG, type ResourceCatalogDocument } from '@openkit/config-schema';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
-import { workspaceGenerationPath } from '../storage/fs-layout.js';
-import { withReadOnlyTxInWorker, withStagedDatabaseWrite } from '../storage/migrate.js';
+import { withReadOnlyTxInWorker } from '../storage/migrate.js';
+import {
+  publishStoppedWorkspaceCatalog,
+  readStoppedWorkspaceCatalog,
+  readStoppedWorkspaceCatalogHeadId,
+  stoppedWorkspaceDbPath,
+} from '../test-support/stopped-supply-catalog.js';
 import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { projectCatalogExportInTx } from './catalog-portability.js';
 import {
@@ -27,11 +31,6 @@ import {
   importWorkspaceSkill,
   updateMcpBinding,
 } from './resource-catalog.js';
-import {
-  publishSupplyCatalogDocumentInTx,
-  readSupplyCatalogDocumentInTx,
-  readSupplyCatalogHeadStateInTx,
-} from './supply-catalog-sql.js';
 
 const durability = vi.hoisted(() => ({
   paths: new Map<number, string>(),
@@ -102,54 +101,14 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
-function wsDbPath(dataRoot: string, workspaceId: string): string {
-  return workspaceGenerationPath(join(dataRoot, 'workspaces', workspaceId), workspaceId, 1);
-}
-
-function readWorkspaceCatalog(dataRoot: string, workspaceId: string): ResourceCatalogDocument {
-  return withReadOnlyTxInWorker(wsDbPath(dataRoot, workspaceId), (tx) =>
-    readSupplyCatalogDocumentInTx(tx, { kind: 'workspace', workspaceId })
-  );
-}
-
-function readWorkspaceHeadId(dataRoot: string, workspaceId: string): string | null {
-  return withReadOnlyTxInWorker(
-    wsDbPath(dataRoot, workspaceId),
-    (tx) => readSupplyCatalogHeadStateInTx(tx, { kind: 'workspace', workspaceId }).revisionId
-  );
-}
-
-function publishWorkspaceCatalog(
+const wsDbPath = stoppedWorkspaceDbPath;
+const readWorkspaceCatalog = readStoppedWorkspaceCatalog;
+const readWorkspaceHeadId = readStoppedWorkspaceCatalogHeadId;
+const publishWorkspaceCatalog = (
   dataRoot: string,
   workspaceId: string,
   document: ResourceCatalogDocument
-): ResourceCatalogDocument {
-  const owner = { kind: 'workspace' as const, workspaceId };
-  return withStagedDatabaseWrite(wsDbPath(dataRoot, workspaceId), 'workspace', (tx) => {
-    const current = readSupplyCatalogHeadStateInTx(tx, owner);
-    return publishSupplyCatalogDocumentInTx(tx, {
-      owner,
-      document,
-      proposer: { kind: 'user', id: template.userId },
-      reason: 'test durable catalog publication',
-      decisionId: `dec_${randomUUID()}`,
-      auditEventId: `aud_${randomUUID()}`,
-      publishedAt: '2026-09-08T00:00:00.000Z',
-      expectedReadSet: {
-        expectedRevision: current.revisionId,
-        targetGeneration: 'gen-durable-test',
-        dependencies: [],
-      },
-      resolvedDependencies: [],
-      targetGeneration: 'gen-durable-test',
-      requestKey: `req_${randomUUID()}`,
-      inputHash: `sha256:${'0'.repeat(64)}`,
-      retainedSkillDigests: document.skills.versions
-        .filter((v) => v.contentState !== 'purged')
-        .map((v) => ({ entryId: v.entryId, digest: v.digest })),
-    }).catalog;
-  });
-}
+) => publishStoppedWorkspaceCatalog({ dataRoot, workspaceId, userId: template.userId, document });
 
 /** Prepares the import of a Skill with nested executable bytes. */
 function snapshotFixture(withCatalogAuthority = false) {
