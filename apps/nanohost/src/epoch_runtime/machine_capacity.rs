@@ -92,20 +92,6 @@ pub(crate) fn compute_machine_sandbox_capacity(
     }
 }
 
-/// Resolves the effective Sandbox slot count from Core's optional `nanohost.maxSandboxes` and the
-/// local machine capacity. Every value from `1` up works, bounded by the machine ceiling.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn resolve_effective_slots(
-    configured: Option<usize>,
-    capacity: MachineSandboxCapacity,
-) -> usize {
-    let machine_max = capacity.max_slots.max(1);
-    match configured {
-        Some(desired) => desired.max(1).min(machine_max),
-        None => capacity.default_slots.clamp(1, machine_max),
-    }
-}
-
 /// Evaluates Host resource pressure with hysteresis to avoid admission flapping at the threshold.
 pub(crate) fn evaluate_resource_pressure(
     previous: HostResourcePressure,
@@ -265,17 +251,10 @@ mod tests {
         let tiny = compute_machine_sandbox_capacity(3_072, 6_144);
         assert_eq!(tiny.max_slots, 1);
         assert_eq!(tiny.default_slots, 1);
-        assert_eq!(resolve_effective_slots(None, tiny), 1);
-        assert_eq!(resolve_effective_slots(Some(8), tiny), 1);
 
         let medium_host = compute_machine_sandbox_capacity(23_552, 80_000);
         assert_eq!(medium_host.max_slots, 37);
         assert_eq!(medium_host.default_slots, 8);
-        assert_eq!(resolve_effective_slots(None, medium_host), 8);
-        assert_eq!(resolve_effective_slots(Some(1), medium_host), 1);
-        assert_eq!(resolve_effective_slots(Some(5), medium_host), 5);
-        assert_eq!(resolve_effective_slots(Some(12), medium_host), 12);
-        assert_eq!(resolve_effective_slots(Some(100), medium_host), 37);
 
         let ram_bound = compute_machine_sandbox_capacity(4_096, 80_000);
         assert_eq!(ram_bound.max_slots, 4);
