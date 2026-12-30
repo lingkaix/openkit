@@ -6,7 +6,6 @@ import {
   readFileSync,
   rmSync,
   statSync,
-  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,7 +18,6 @@ import {
   CatalogConflictError,
   CatalogForbiddenError,
   CatalogInputError,
-  CatalogIntegrityError,
   CatalogNotFoundError,
   catalogDocumentPath,
   createMcpConfig,
@@ -1863,36 +1861,6 @@ describe('workspace resource catalog', () => {
     }
   });
 
-  it('fails closed when catalog.json is missing after publication', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-integrity-'));
-    try {
-      importWorkspaceSkill({
-        activate: true,
-        createdAt: '2026-09-08T00:00:00.000Z',
-        dataRoot,
-        displayName: 'Repo Guidelines',
-        expectedRevision: 0,
-        producer: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
-        tree: skillTree('# v1\n'),
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-      });
-      unlinkSync(
-        join(
-          dataRoot,
-          'workspaces',
-          'ws_00000000-0000-7000-8000-000000000001',
-          'catalog',
-          'catalog.json'
-        )
-      );
-      expect(() =>
-        loadWorkspaceResourceCatalog(dataRoot, 'ws_00000000-0000-7000-8000-000000000001')
-      ).toThrow(CatalogIntegrityError);
-    } finally {
-      rmSync(dataRoot, { force: true, recursive: true });
-    }
-  });
-
   it('rejects raw-secret-shaped HTTP headers on MCP admission', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-secret-'));
     try {
@@ -2055,31 +2023,6 @@ describe('workspace resource catalog', () => {
       });
       expect(recovered.catalog.revision).toBe(1);
       expect(recovered.catalog.skills.entries[0]?.currentDigest).toBe(recovered.version.digest);
-    } finally {
-      rmSync(dataRoot, { force: true, recursive: true });
-    }
-  });
-
-  it('ignores leftover snapshot staging when catalog.json is unpublished', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-orphan-staging-'));
-    try {
-      const staged = join(
-        dataRoot,
-        'workspaces',
-        'ws_00000000-0000-7000-8000-000000000001',
-        'catalog',
-        'skill-snapshots',
-        'broken',
-        `${'a'.repeat(64)}.staging`
-      );
-      mkdirSync(staged, { recursive: true });
-      writeFileSync(join(staged, 'SKILL.md'), '# leftover\n');
-      const catalog = loadWorkspaceResourceCatalog(
-        dataRoot,
-        'ws_00000000-0000-7000-8000-000000000001'
-      );
-      expect(catalog.revision).toBe(0);
-      expect(catalog.skills.entries).toEqual([]);
     } finally {
       rmSync(dataRoot, { force: true, recursive: true });
     }

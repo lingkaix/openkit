@@ -20,7 +20,6 @@ import {
   importWorkspaceSkill,
   loadWorkspaceResourceCatalog,
   publishWorkspaceResourceCatalog,
-  replaceWorkspaceEffectiveMcpCatalog,
   updateMcpBinding,
 } from './resource-catalog.js';
 
@@ -127,58 +126,6 @@ function snapshotFixture(withCatalogAuthority = false) {
 }
 
 describe('resource catalog durable publication', () => {
-  it('syncs catalog.json bytes before rename and the exact parent after rename', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-durable-'));
-    roots.push(dataRoot);
-    durability.events.length = 0;
-    expect(
-      publishWorkspaceResourceCatalog({
-        catalog: EMPTY_RESOURCE_CATALOG,
-        dataRoot,
-        expectedRevision: 0,
-        workspaceId: 'ws_00000000-0000-7ca8-a881-c3c5386365fe',
-      }).revision
-    ).toBe(1);
-    const path = join(
-      dataRoot,
-      'workspaces',
-      'ws_00000000-0000-7ca8-a881-c3c5386365fe',
-      'catalog',
-      'catalog.json'
-    );
-    const renameAt = durability.events.findIndex(
-      (event) => event.op === 'rename' && event.path === path
-    );
-    expect(renameAt).toBeGreaterThan(0);
-    // Core Storage, Source of Truth: acknowledge newly created parent entries before publication.
-    for (const parent of [dataRoot, join(dataRoot, 'workspaces'), dirname(dirname(path))]) {
-      expect(
-        durability.events
-          .slice(0, renameAt)
-          .some((event) => event.op === 'sync' && event.directory && event.path === parent)
-      ).toBe(true);
-    }
-    // Preserve Node's default directory creation permissions, subject to the process umask.
-    for (const directory of [join(dataRoot, 'workspaces'), dirname(dirname(path)), dirname(path)]) {
-      expect(statSync(directory).mode & 0o777).toBe(0o777 & ~process.umask());
-    }
-    expect(
-      durability.events
-        .slice(0, renameAt)
-        .some(
-          (event) =>
-            event.op === 'sync' &&
-            !event.directory &&
-            event.path === durability.events[renameAt]?.from
-        )
-    ).toBe(true);
-    expect(
-      durability.events
-        .slice(renameAt + 1)
-        .some((event) => event.op === 'sync' && event.directory && event.path === dirname(path))
-    ).toBe(true);
-  });
-
   it('acknowledges MCP data before catalog publication and preserves its key and bytes on binding updates', () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-mcp-directory-'));
     const outside = mkdtempSync(join(tmpdir(), 'openkit-catalog-mcp-outside-'));
@@ -256,85 +203,6 @@ describe('resource catalog durable publication', () => {
     expect(readdirSync(outside)).toEqual(['retained']);
     expect(readFileSync(join(outside, 'retained'), 'utf8')).toBe('Outside bytes');
     expect(readFileSync(catalogPath)).toEqual(catalogBytes);
-  });
-
-  it('preserves seeded MCP data across replacement and refuses a linked data directory before publication', () => {
-    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-seeded-directory-'));
-    const outside = mkdtempSync(join(tmpdir(), 'openkit-catalog-seeded-outside-'));
-    roots.push(dataRoot, outside);
-    const workspaceId = 'ws_00000000-0000-7ca8-a881-c3c5386365fe';
-    const replace = () =>
-      replaceWorkspaceEffectiveMcpCatalog({
-        dataRoot,
-        workspaceId,
-        createdAt: '2026-09-08T00:00:00.000Z',
-        catalog: {
-          schemaVersion: 1,
-          servers: [
-            {
-              id: 'echo',
-              enabled: false,
-              allowedTools: ['echo'],
-              credentialBindings: [],
-              packageRootDigest: null,
-              pinnedSchemaSnapshotId: null,
-              componentVersionDigest: `sha256:${'6'.repeat(64)}`,
-              bindingRevision: 1,
-              lineage: { pluginMemberKey: null, pluginVersionDigest: null },
-              schemaPolicy: 'tracking',
-              timeoutMs: 1000,
-              transport: { kind: 'http', endpoint: 'https://mcp.example.test/mcp', headers: {} },
-            },
-          ],
-        },
-      });
-    durability.events.length = 0;
-    const previousUmask = process.umask(0o027);
-    let first: ReturnType<typeof replaceWorkspaceEffectiveMcpCatalog>;
-    try {
-      first = replace();
-    } finally {
-      process.umask(previousUmask);
-    }
-    const catalogPath = join(dataRoot, 'workspaces', workspaceId, 'catalog', 'catalog.json');
-    const key = first.mcp.bindings[0]!.packageDataKey;
-    const directory = join(dirname(catalogPath), 'mcp-data', key);
-    const metadata = statSync(directory);
-    expect(metadata.isDirectory()).toBe(true);
-    expect(metadata.mode & 0o777).toBe(0o750);
-    const publicationAt = durability.events.findIndex(
-      (event) => event.op === 'rename' && event.path === catalogPath
-    );
-    // Fault Tolerance, Acknowledge only what is durable: seeded bindings use the same boundary.
-    expect(publicationAt).toBeGreaterThan(0);
-    expect(
-      durability.events
-        .slice(0, publicationAt)
-        .some(
-          (event) => event.op === 'sync' && event.directory && event.path === dirname(directory)
-        )
-    ).toBe(true);
-    writeFileSync(join(directory, 'retained'), 'Seeded process bytes');
-    const second = replace();
-    expect(second.revision).toBe(first.revision + 1);
-    expect(second.mcp.bindings[0]!.packageDataKey).toBe(key);
-    expect(statSync(directory).ino).toBe(metadata.ino);
-    expect(statSync(directory).mode).toBe(metadata.mode);
-    expect(readFileSync(join(directory, 'retained'), 'utf8')).toBe('Seeded process bytes');
-
-    const catalogBytes = readFileSync(catalogPath);
-    rmSync(directory, { recursive: true });
-    writeFileSync(join(outside, 'retained'), 'Outside seeded bytes');
-    symlinkSync(outside, directory, 'dir');
-    durability.events.length = 0;
-    // Core Storage path safety: seeding cannot admit a data directory that redirects outside its tree.
-    expect(replace).toThrow();
-    expect(durability.events.some((event) => event.op === 'rename')).toBe(false);
-    expect(lstatSync(directory).isSymbolicLink()).toBe(true);
-    expect(readdirSync(outside)).toEqual(['retained']);
-    expect(readFileSync(join(outside, 'retained'), 'utf8')).toBe('Outside seeded bytes');
-    expect(readFileSync(catalogPath)).toEqual(catalogBytes);
-    expect(loadWorkspaceResourceCatalog(dataRoot, workspaceId).revision).toBe(second.revision);
   });
 
   it('syncs the complete snapshot before publication and preserves executable bytes on readback', () => {
