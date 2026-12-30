@@ -8,6 +8,7 @@ for path in \
   /usr/local/bin/openkit-worker-common-smoke \
   /usr/local/bin/openkit-worker-common-base-smoke \
   /usr/local/bin/openkit-worker-runtimes-smoke \
+  /usr/local/lib/openkit/check-installed-packages.mjs \
   /usr/local/lib/openkit/worker-runtimes-versions.json \
   /usr/local/lib/openkit/smoke-session.mjs \
   /usr/local/lib/openkit/image-smoke-package.json \
@@ -31,6 +32,7 @@ test ! -e /usr/local/lib/openkit/worker-shim/node_modules/@earendil-works/pi-cod
 for path in /usr/local/lib/codex /usr/local/lib/openkit/pi-runtime-host /usr/local/lib/openkit/runtime-supply; do
   test ! -w "${path}"
 done
+node /usr/local/lib/openkit/check-installed-packages.mjs /usr/local/lib/openkit/pi-runtime-host
 
 # Resolve dependencies from the same package roots the production adapters use.
 timeout --kill-after=10s 480s node --input-type=module <<'JS'

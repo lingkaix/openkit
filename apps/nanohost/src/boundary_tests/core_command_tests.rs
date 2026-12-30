@@ -16,12 +16,13 @@ use crate::workers::{
 
 /// Every command that Core can send. The built Core makes them with the code that it sends them with.
 fn commands_of_core() -> HostDesiredSet {
-    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../nanocore/dist/test-support/host-commands.js");
+    let built_core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../nanocore/dist/index.js");
     assert!(
-        script.is_file(),
+        built_core.is_file(),
         "Core is not built; run `pnpm exec turbo run build --filter=@openkit/nanocore...`"
     );
+    let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../nanocore/src/test-support/host-commands.mjs");
     let run = Command::new("node").arg(script).output().unwrap();
     assert!(
         run.status.success(),

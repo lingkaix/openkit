@@ -27,6 +27,7 @@ if command -v curl >/dev/null 2>&1; then
   echo "App runtime must not include the curl CLI." >&2
   exit 1
 fi
+node /usr/local/lib/openkit/check-installed-packages.mjs /app/nanocore
 # The offline inventory covers this exact platform, including installed OS and native binaries.
 node --input-type=module <<'SBOM'
 import assert from 'node:assert/strict';

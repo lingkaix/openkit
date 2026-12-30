@@ -184,6 +184,7 @@ RUN test -x /usr/local/lib/openkit/worker-shim/dist/credential-helper-cli.js \
   done
 COPY --chmod=0755 containers/workers/smoke-common.sh /usr/local/bin/openkit-worker-common-smoke
 COPY --chmod=0755 containers/workers/openkit-worker-common-base-smoke.sh /usr/local/bin/openkit-worker-common-base-smoke
+COPY --chmod=0644 scripts/docker/check-installed-packages.mjs /usr/local/lib/openkit/check-installed-packages.mjs
 COPY --chmod=0644 containers/workers/python-tools.txt /usr/local/lib/openkit/python-tools.txt
 COPY --chmod=0644 uv.toml /etc/uv/uv.toml
 

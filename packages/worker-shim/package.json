@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "files": [
+    "dist"
+  ],
   "bin": {
     "openkit-worker-shim": "./dist/bin/openkit-worker-shim.js",
     "git-credential-openkit": "./dist/credential-helper-cli.js",
