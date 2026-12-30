@@ -1,8 +1,8 @@
 import type { OperationOutput } from '@openkit/app-api-schemas';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
+import { decodeCursor, encodeCursor, takeBounded } from '../lib/bounded-text.js';
 import { OperationError } from '../operation-error.js';
-import { decodeCursor, encodeCursor, takeBounded } from './bounded-text.js';
 import type { AgentTool, AgentToolResult } from './internal-agent-loop.js';
 import { failed } from './operation-tool.js';
 import { redactInternalAgentText } from './redaction.js';

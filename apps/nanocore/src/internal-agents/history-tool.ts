@@ -23,6 +23,7 @@ import {
   type GivenPage,
   type TurnKnowledge,
 } from '../knowledge/knowledge-given.js';
+import { decodeCursor, encodeCursor, takeBounded } from '../lib/bounded-text.js';
 import { StoreRecordNotFoundError } from '../lib/store-errors.js';
 import { OperationError } from '../operation-error.js';
 import {
@@ -33,7 +34,6 @@ import {
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { fileWorkerMatchHistoryItems } from '../storage/file-worker-client.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { decodeCursor, encodeCursor, takeBounded } from './bounded-text.js';
 import type { AgentTool, AgentToolResult } from './internal-agent-loop.js';
 import { failed } from './operation-tool.js';
 import {

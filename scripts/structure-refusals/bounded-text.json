@@ -1,0 +1,7 @@
+[
+  {
+    "scope": "production",
+    "file": "apps/nanocore/src/internal-agents/bounded-text.ts",
+    "allowedModules": []
+  }
+]

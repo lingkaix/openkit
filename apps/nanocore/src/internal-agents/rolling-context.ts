@@ -12,10 +12,10 @@ import { threadSegmentHistory } from '../history/thread-segmentation.js';
 import { getThread, type HistoryScope, listThreadTurns } from '../history/work-history.js';
 import { recordTurn } from '../history/work-history-writes.js';
 import type { PageChange, TurnKnowledge } from '../knowledge/knowledge-given.js';
+import { takeBounded } from '../lib/bounded-text.js';
 import { modelOutputReserveTokens } from '../llm/model-request-admission.js';
 import type { PiAiFailure } from '../llm/pi-ai-failure.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
-import { takeBounded } from './bounded-text.js';
 import { assertInternalAgentContextFits } from './gateway-provider.js';
 import {
   type AgentMessage,

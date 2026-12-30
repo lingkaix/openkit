@@ -1,6 +1,9 @@
 # Library
 
-This directory holds `store-errors.ts`, the shared record-absence error classes. New behavior belongs with its concrete owner; do not expand this directory with new general helpers.
+This directory holds existing functions that several modules use. Keep new behavior with its owner.
+
+- `store-errors.ts` defines the shared record-absence errors.
+- `bounded-text.ts` counts bytes in the JSON representation of whole characters and handles continuation cursors for History and Internal Agents.
 
 ## Verification
 

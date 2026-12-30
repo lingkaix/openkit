@@ -1,6 +1,6 @@
 import { compareCodeUnits, type Item } from '@openkit/protocol';
-import { takeBounded } from '../internal-agents/bounded-text.js';
 import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { takeBounded } from '../lib/bounded-text.js';
 import {
   containsQuery,
   containsQueryInFields,
