@@ -308,20 +308,6 @@ export function readScopedWorkspacePolicyForRestoreInTx(tx: StorageReadTx, works
       throw new Error(`Workspace Policy table missing: ${table}`);
     }
   }
-  const foreignHead = tx.get(
-    "SELECT 1 FROM policy_heads WHERE scope_kind <> 'workspace' OR scope_id <> ? LIMIT 1",
-    workspaceId
-  );
-  if (foreignHead) {
-    throw new Error('Workspace database holds a policy_heads row for another scope.');
-  }
-  const foreignRevision = tx.get(
-    "SELECT 1 FROM policy_revisions WHERE scope_kind <> 'workspace' OR scope_id <> ? LIMIT 1",
-    workspaceId
-  );
-  if (foreignRevision) {
-    throw new Error('Workspace database holds a policy_revisions row for another scope.');
-  }
   const scope = { kind: 'workspace' as const, workspaceId };
   const headId = readPolicyHeadIdInTx(tx, scope);
   if (!headId) {

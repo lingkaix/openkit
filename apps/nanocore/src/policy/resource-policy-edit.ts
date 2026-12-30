@@ -110,12 +110,6 @@ export function verifyResourcePolicyGrantInTx(
     input.decidingActor.userId
   );
   if (!row || (input.threadId && input.threadId !== row.thread_id)) refuse();
-  const used = tx.get(
-    `SELECT 1 FROM policy_revisions WHERE scope_kind = 'workspace' AND scope_id = ? AND approval_request_id = ? AND revision_id <> ?`,
-    workspaceId,
-    input.approvalRequestId,
-    writtenRevisionId ?? ''
-  );
   if (used) refuse();
   let captured: unknown;
   let credential: unknown;

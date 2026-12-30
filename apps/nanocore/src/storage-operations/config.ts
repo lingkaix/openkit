@@ -172,17 +172,6 @@ function wrapWriteTx(tx: StorageWriteTx): ConfigSqlHandle {
   };
 }
 
-function hasConfigTables(tx: StorageReadTx): boolean {
-  return (
-    tx.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
-    )?.ok === 1 &&
-    tx.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_revisions'`
-    )?.ok === 1
-  );
-}
-
 function requireConfigTablesInWriteTx(tx: StorageReadTx): void {
   if (!hasConfigTables(tx)) {
     throw new StorageOperationRefusalError('recovery_required', {
@@ -1159,24 +1148,6 @@ function resolveAndValidateDependenciesInTx(args: {
   };
 }
 
-interface StoredRevisionEvidenceRow {
-  readonly scope_kind: ConfigScopeKind;
-  readonly owner_id: string;
-  readonly kind: ConfigKindId;
-  readonly instance_id: string;
-  readonly revision_id: string;
-  readonly predecessor_id: string | null;
-  readonly document_digest: string;
-  readonly removed: number;
-  readonly published_at: string;
-  readonly decision_id: string | null;
-  readonly audit_event_id: string;
-  readonly target_generation: string;
-  readonly request_key: string | null;
-  readonly input_hash: string | null;
-  readonly rollback_source_revision_id: string | null;
-}
-
 /**
  * Verifies durable reciprocal evidence (`config_revisions` <-> `permission_decisions` <-> `audit_events`),
  * full decision target/action/rollback/input summary binding, orphan Audit absence, and 7-day
@@ -1222,34 +1193,6 @@ function verifyConfigPublicationEvidenceInTx(
     return args.mode === 'miss' ? 'never-happened' : 'unknown';
   }
   const expectedWorkspaceId = args.scopeKind === 'workspace' ? args.ownerId : null;
-  const rows =
-    args.operation === 'config.apply'
-      ? tx.all<StoredRevisionEvidenceRow>(
-          `SELECT scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
-                  document_digest, removed, published_at, decision_id, audit_event_id,
-                  target_generation, request_key, input_hash, rollback_source_revision_id
-           FROM config_revisions
-           WHERE scope_kind = ? AND owner_id = ? AND request_key = ?
-           ORDER BY kind ASC, instance_id ASC`,
-          args.scopeKind,
-          args.ownerId,
-          args.commandRequestKey
-        )
-      : (() => {
-          const prefix = `${args.commandRequestKey}:`;
-          return tx.all<StoredRevisionEvidenceRow>(
-            `SELECT scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
-                    document_digest, removed, published_at, decision_id, audit_event_id,
-                    target_generation, request_key, input_hash, rollback_source_revision_id
-             FROM config_revisions
-             WHERE scope_kind = ? AND owner_id = ? AND substr(request_key, 1, ?) = ?
-             ORDER BY request_key ASC`,
-            args.scopeKind,
-            args.ownerId,
-            prefix.length,
-            prefix
-          );
-        })();
 
   const requestAudits = tx.all<{
     readonly audit_event_id: string;
@@ -1861,15 +1804,6 @@ function projectSingleApplyAnswer(
       stage: 'replay',
     });
   }
-  const row = tx.get<{ readonly revision_id: string }>(
-    `SELECT revision_id FROM config_revisions
-     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND request_key = ?`,
-    input.key.scopeKind,
-    input.key.ownerId,
-    input.key.kind,
-    input.key.instanceId,
-    commandRequestKey
-  );
   if (!row) {
     throw new StorageOperationRefusalError('recovery_required', {
       owner: 'Entry',
@@ -1938,18 +1872,6 @@ function verifyCommittedInitialBrowserOriginRevisionInTx(
     readonly expectedOrigin?: string | undefined;
   }
 ): { readonly origin: string; readonly previousOrigin: string | null } | null {
-  const row = tx.get<{
-    readonly revision_id: string;
-    readonly decision_id: string | null;
-  }>(
-    `SELECT revision_id, decision_id FROM config_revisions
-     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND request_key = ?`,
-    INITIAL_BROWSER_ORIGIN_KEY.scopeKind,
-    INITIAL_BROWSER_ORIGIN_KEY.ownerId,
-    INITIAL_BROWSER_ORIGIN_KEY.kind,
-    INITIAL_BROWSER_ORIGIN_KEY.instanceId,
-    args.commandRequestKey
-  );
   if (!row || !row.decision_id) return null;
 
   const decision = tx.get<{
@@ -2237,15 +2159,6 @@ function projectBundleApplyAnswer(
       instanceId: doc.instanceId,
     });
     const memberRequestKey = `${commandRequestKey}:${key.kind}/${key.instanceId}`;
-    const row = tx.get<{ readonly revision_id: string; readonly document_digest: string }>(
-      `SELECT revision_id, document_digest FROM config_revisions
-       WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND request_key = ?`,
-      key.scopeKind,
-      key.ownerId,
-      key.kind,
-      key.instanceId,
-      memberRequestKey
-    );
     if (!row) {
       throw new StorageOperationRefusalError('recovery_required', {
         owner: 'Entry',
@@ -2474,16 +2387,6 @@ function collectBundleReplayMemberKeysInTx(
     keys.set(`${key.kind}/${key.instanceId}`, key);
   }
   if (hasConfigTables(tx)) {
-    const prefix = `${bundleCommandRequestKey(input)}:`;
-    const rows = tx.all<{ readonly kind: string; readonly instance_id: string }>(
-      `SELECT DISTINCT kind, instance_id
-       FROM config_revisions
-       WHERE scope_kind = ? AND owner_id = ? AND substr(request_key, 1, ?) = ?`,
-      input.scopeKind,
-      input.ownerId,
-      prefix.length,
-      prefix
-    );
     for (const row of rows) {
       const parsed = parseStoredConfigKey(
         {

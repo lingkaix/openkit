@@ -8076,14 +8076,6 @@ function readServerProviderKeyHeadInTx(
   readonly credentialSourceKind: string;
   readonly secretRef: string | null;
 } | null {
-  const hasHeads =
-    tx.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
-    )?.ok === 1;
-  const hasRevisions =
-    tx.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_revisions'`
-    )?.ok === 1;
   const hasBodies =
     tx.get<{ readonly ok: number }>(
       `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_provider_bodies'`

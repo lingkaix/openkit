@@ -951,11 +951,6 @@ function normalizeTree(
   }));
 }
 
-function hasAnyConfigHeadInTx(tx: StorageReadTx): boolean {
-  const row = tx.get<{ readonly ok: number }>('SELECT 1 AS ok FROM config_heads LIMIT 1');
-  return row?.ok === 1;
-}
-
 function assertSupplyRootWriteAdmitted(
   tx: StorageReadTx,
   dataRoot: string,

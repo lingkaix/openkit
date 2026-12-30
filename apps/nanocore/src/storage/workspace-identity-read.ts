@@ -98,42 +98,6 @@ export function readWorkspaceIdentityInTx(
   }
   const { schemaVersion: _schemaVersion, name: rowName, ...record } = parsedSystem;
 
-  const hasConfigHeadsTable =
-    readSql.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
-    )?.ok === 1;
-  const hasConfigRevisionsTable =
-    readSql.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_revisions'`
-    )?.ok === 1;
-
-  if (
-    hasConfigHeadsTable &&
-    readSql.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM config_heads WHERE scope_kind <> 'workspace' OR owner_id <> ? LIMIT 1`,
-      validatedId
-    )?.ok === 1
-  ) {
-    throw new OperationError(
-      'recovery_required',
-      `Workspace ${validatedId} config_heads holds a row for another owner.`,
-      409
-    );
-  }
-  if (
-    hasConfigRevisionsTable &&
-    readSql.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM config_revisions WHERE scope_kind <> 'workspace' OR owner_id <> ? LIMIT 1`,
-      validatedId
-    )?.ok === 1
-  ) {
-    throw new OperationError(
-      'recovery_required',
-      `Workspace ${validatedId} config_revisions holds a row for another owner.`,
-      409
-    );
-  }
-
   if (!hasConfigHeadsTable || !hasConfigRevisionsTable) {
     throw new OperationError(
       'recovery_required',

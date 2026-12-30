@@ -457,12 +457,6 @@ export function initializeFreshCoreShippedDefaultsInTx(
     );
   }
 
-  const existingHeads = tx.get<{ readonly count: number }>(
-    `SELECT COUNT(*) AS count FROM config_heads WHERE scope_kind = 'server'`
-  );
-  const existingRevisions = tx.get<{ readonly count: number }>(
-    `SELECT COUNT(*) AS count FROM config_revisions WHERE scope_kind = 'server'`
-  );
   if (Number(existingHeads?.count ?? 0) > 0 || Number(existingRevisions?.count ?? 0) > 0) {
     throw new OperationError(
       'config_revision_conflict',

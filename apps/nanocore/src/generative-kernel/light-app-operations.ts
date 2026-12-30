@@ -81,8 +81,6 @@ function assertLightAppRootWriteAdmitted(
   check: string,
   stage: 'authorize' | 'handler'
 ): void {
-  const hasAnyHead =
-    tx.get<{ readonly ok: number }>('SELECT 1 AS ok FROM config_heads LIMIT 1')?.ok === 1;
   try {
     assertS2ConfigWriteAdmitted(dataRoot, hasAnyHead);
   } catch (error) {

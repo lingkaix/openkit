@@ -6636,10 +6636,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             ctx.now,
             ctx.now
           );
-          const hasConfigSpine =
-            wsTx.get<{ readonly ok: number }>(
-              `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
-            )?.ok === 1;
           if (
             hasConfigSpine &&
             (!ctx.dataRoot || classifyDataRootConfigAuthority(ctx.dataRoot) === 's2-sqlite')

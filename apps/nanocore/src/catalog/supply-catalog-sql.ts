@@ -1675,34 +1675,6 @@ function assertSupplyDatabaseOwnershipInTx(
       );
     }
   }
-  for (const table of ['config_heads', 'config_revisions'] as const) {
-    const foreignScopeRow = tx.get<{ readonly scope_kind: string; readonly owner_id: string }>(
-      `SELECT scope_kind, owner_id FROM ${table}
-       WHERE scope_kind != ? OR owner_id != ?
-       LIMIT 1`,
-      key.scopeKind,
-      key.ownerId
-    );
-    if (foreignScopeRow) {
-      throw new OperationError(
-        'recovery_required',
-        `Database ownership mismatch in ${table} for supply.catalog: expected ${key.scopeKind}/${key.ownerId}, found ${foreignScopeRow.scope_kind}/${foreignScopeRow.owner_id}.`,
-        409
-      );
-    }
-    const unexpectedInstanceRow = tx.get<{ readonly instance_id: string }>(
-      `SELECT instance_id FROM ${table}
-       WHERE kind = 'supply.catalog' AND instance_id != 'default'
-       LIMIT 1`
-    );
-    if (unexpectedInstanceRow) {
-      throw new OperationError(
-        'recovery_required',
-        `Unexpected supply.catalog instance "${unexpectedInstanceRow.instance_id}" in ${table}.`,
-        409
-      );
-    }
-  }
 }
 
 /** Reads the current `supply.catalog/default` head, verified digest, and monotonic revision count inside a transaction. */
@@ -1719,15 +1691,6 @@ export function readSupplyCatalogHeadStateInTx(
   const key = supplyCatalogConfigKey(owner);
   assertSupplyDatabaseOwnershipInTx(tx, owner, key);
   const head = readConfigHeadInTx(tx as ConfigSqlHandle, supplyCatalogKindDescriptor, key);
-  const countRow = tx.get<{ readonly count: number }>(
-    `SELECT COUNT(*) AS count
-     FROM config_revisions
-     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ?`,
-    key.scopeKind,
-    key.ownerId,
-    key.kind,
-    key.instanceId
-  );
   const revisionCount = Number(countRow?.count ?? 0);
   if (head !== null) {
     if (head.removed || head.document === null) {
@@ -1830,17 +1793,6 @@ export function reviewedSupplyHistoryInTx(
   let ordinal = revisionCount;
   let successor: { revisionId: string; auditEventId: string } | undefined;
   while (cursor !== expected.expectedRevision) {
-    const row: { predecessor_id: string | null; audit_event_id: string } | undefined =
-      cursor && ordinal > 0
-        ? tx.get(
-            'SELECT predecessor_id, audit_event_id FROM config_revisions WHERE scope_kind=? AND owner_id=? AND kind=? AND instance_id=? AND revision_id=?',
-            key.scopeKind,
-            key.ownerId,
-            key.kind,
-            key.instanceId,
-            cursor
-          )
-        : undefined;
     if (!row || !cursor)
       throw new StorageOperationRefusalError('recovery_required', {
         owner: 'Supply',

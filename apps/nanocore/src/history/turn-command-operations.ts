@@ -153,10 +153,6 @@ function assertExpectedAgentConfigInTx(
       stage: 'load',
     });
   }
-  const hasHeads =
-    coreTx.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
-    )?.ok === 1;
   if (!hasHeads) {
     throw new StorageOperationRefusalError('conflict', {
       owner: 'History',
@@ -164,18 +160,6 @@ function assertExpectedAgentConfigInTx(
       stage: 'load',
     });
   }
-  const head = coreTx.get<{ readonly revision_id: string; readonly removed: number }>(
-    `SELECT h.revision_id, r.removed
-     FROM config_heads h
-     JOIN config_revisions r
-       ON r.scope_kind = h.scope_kind
-      AND r.owner_id = h.owner_id
-      AND r.kind = h.kind
-      AND r.instance_id = h.instance_id
-      AND r.revision_id = h.revision_id
-     WHERE h.scope_kind = 'server' AND h.owner_id = 'server' AND h.kind = 'agent' AND h.instance_id = ?`,
-    expected.agentId
-  );
   const generation = readRevisionGenerationContextInTx(coreTx, []);
   if (
     !head ||

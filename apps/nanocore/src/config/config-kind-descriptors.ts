@@ -159,24 +159,6 @@ function readKnowledgeMountsInTx(
   }));
 }
 
-function readRevisionExtensionsInTx(
-  tx: ConfigSqlHandle,
-  key: ConfigEntityKey,
-  revisionId: string
-): Record<string, unknown> | undefined {
-  const row = tx.get<{ extensions_json: string | null }>(
-    `SELECT extensions_json FROM config_revisions
-     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`,
-    key.scopeKind,
-    key.ownerId,
-    key.kind,
-    key.instanceId,
-    revisionId
-  );
-  if (!row?.extensions_json) return undefined;
-  return JSON.parse(row.extensions_json) as Record<string, unknown>;
-}
-
 // ---------------------------------------------------------------------------
 // 1. server.runtime descriptor (C)
 // ---------------------------------------------------------------------------
