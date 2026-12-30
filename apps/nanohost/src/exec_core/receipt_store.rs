@@ -747,8 +747,6 @@ const IDENTITY_STAGING: &str = ".store-identity.tmp";
 const STOP_STORAGE_PENDING_EXT: &str = "stopStoragePending";
 const STOP_PENDING_STORAGE_REF: &str = "pending";
 const MAX_RECEIPT_BYTES: usize = 16 * 1024;
-#[cfg(test)]
-const RETAINED_PAGE_SIZE: usize = 64;
 const RESERVED_OUTCOME_BYTES: usize = 192;
 
 /// Storage evidence for a definite Create failure.
@@ -809,21 +807,6 @@ pub struct ReceiptRecord {
     #[serde(deserialize_with = "Deserialize::deserialize")]
     outcome: Option<CreateOutcome>,
     extensions: serde_json::Map<String, Value>,
-}
-
-/// Admission either authorizes a first effect or returns an already settled decision.
-#[cfg(test)]
-enum CreateAdmission {
-    First,
-    Replay,
-}
-
-/// Durable stop admission either authorizes first teardown, reports in-flight, or replays (G5).
-#[cfg(test)]
-enum StopAdmission {
-    First,
-    InFlight,
-    Replay,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1678,16 +1661,6 @@ fn valid_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-}
-
-/// Reads a bounded receipt or historical Stop identifier carried by Core.
-#[cfg(test)]
-fn required_id<'a>(value: &'a Value, name: &str) -> io::Result<&'a str> {
-    value
-        .get(name)
-        .and_then(Value::as_str)
-        .filter(|id| valid_id(id))
-        .ok_or_else(invalid)
 }
 
 fn invalid() -> io::Error {
