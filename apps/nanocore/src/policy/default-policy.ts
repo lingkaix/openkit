@@ -7,6 +7,7 @@ import type {
   OperationTarget,
 } from '@openkit/protocol/operations';
 import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
+import { configEntryLimits } from './config-scope-authority.js';
 
 /** What an entry requires before it runs an operation. */
 export interface PublicOperationAccess {
@@ -615,9 +616,10 @@ export function entryClasses({
   };
   const classes: [string, boolean][] = [];
   if (operationId !== null) {
-    if (SUPPLY_OPERATIONS.has(operationId) || runtimeSupply)
+    const config = configEntryLimits(operationId, input);
+    if (SUPPLY_OPERATIONS.has(operationId) || config?.supply)
       classes.push(['administrator', administrator], ['supply', human || delegatedAdmin]);
-    if (IDENTITY_ENTRY_OPERATIONS.has(operationId) || runtimeIdentity) {
+    if (IDENTITY_ENTRY_OPERATIONS.has(operationId) || config?.identity) {
       const bootstrapEnrollment =
         operationId === 'nanohost.enroll' &&
         serverAdmin &&

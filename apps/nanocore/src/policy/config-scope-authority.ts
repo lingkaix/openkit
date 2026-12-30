@@ -133,6 +133,29 @@ export function parseConfigScopeRequest(
   }
 }
 
+/** Apply the same entry limits to single edits and each previewed or committed bundle member.
+ * On receipt replay the publisher also submits the keys proved by the original publication. */
+export function configEntryLimits(operation: string, input: Readonly<Record<string, unknown>>) {
+  if (operation !== 'config.apply' && operation !== 'config.bundle-apply') return undefined;
+  const manifest = input.manifest;
+  const documents =
+    manifest && typeof manifest === 'object' && 'documents' in manifest
+      ? manifest.documents
+      : undefined;
+  const members =
+    operation === 'config.apply' ? [input.key] : Array.isArray(documents) ? documents : [];
+  // Server bundles require Supply authority even if no individual member needs it.
+  let supply = operation === 'config.bundle-apply' && input.scopeKind === 'server';
+  let identity = false;
+  for (const member of members) {
+    if (!member || typeof member !== 'object' || !('kind' in member)) continue;
+    const { kind } = member;
+    supply ||= kind === 'gateway' || kind === 'provider' || kind === 'supply.catalog';
+    identity ||= kind === 'subscription';
+  }
+  return { supply, identity };
+}
+
 /** A prior attachment can survive in a revision reason even when the current catalog is empty. */
 function sourceRestriction(
   request: ConfigScopeAuthorityRequest
