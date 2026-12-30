@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -227,8 +228,20 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     const workspaceId = ws.id;
     const client = getCoreStorageClient(dataRoot);
     const fence = getChannelRefusalShutdownFence(dataRoot);
+    const original = client.write.bind(client);
+    const loseReply = () =>
+      vi.spyOn(client, 'write').mockImplementationOnce(async (...args) => {
+        await original(...args);
+        throw new Error('Lost Workspace update reply');
+      });
     const off = { workspaceId, requestId: randomUUID(), channels: 'off' } as const;
+    const lostOff = loseReply();
+    await expect(runUpdate(off)).rejects.toThrow('Refuse Channels again.');
+    lostOff.mockRestore();
+    expect(fence.hasLiveOnlyRefusal(workspaceId)).toBe(true);
     await runUpdate(off);
+    expect(fence.hasLiveOnlyRefusal(workspaceId)).toBe(false);
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
     const { readSet } = await client.read(
       await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
       configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
@@ -238,16 +251,12 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
       workspaceId,
       requestId: randomUUID(),
       channels: 'on',
-      expectedReadSet: readSet,
+      expectedReadSet: ExistingConfigReadSetSchema.parse(readSet),
     } as const;
     // Lose the reply after the allow commits. Repeating it must install the saved setting.
-    const original = client.write.bind(client);
-    const lost = vi.spyOn(client, 'write').mockImplementationOnce(async (...args) => {
-      await original(...args);
-      throw new Error('Lost Workspace update reply');
-    });
+    const lostOn = loseReply();
     await expect(runUpdate(on)).rejects.toThrow('Lost Workspace update reply');
-    lost.mockRestore();
+    lostOn.mockRestore();
     expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
     await runUpdate(on);
     expect.soft(runtimeConfig.refusesChannels(workspaceId)).toBe(false);
