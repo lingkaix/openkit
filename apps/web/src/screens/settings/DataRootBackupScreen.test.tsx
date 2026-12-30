@@ -29,6 +29,7 @@ const RESPONSE = {
 /** Minimal deployment client: no Workspace or credential-bearing calls are available. */
 function makeClient(): CoreClient {
   return {
+    core: { meta: async () => ({}) },
     operations: {
       'backup.create': vi.fn().mockResolvedValue(RESPONSE),
       'backup.verify': vi.fn().mockResolvedValue(RESPONSE),
@@ -87,6 +88,17 @@ describe('Deployment data-root backup', () => {
     expect(client.operations['backup.verify']).toHaveBeenCalledExactlyOnceWith({
       backupId: BACKUP_ID,
     });
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    try {
+      act(() => void window.dispatchEvent(new Event('offline')));
+      expect(create).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Verify backup' })).toBeDisabled();
+      expect(screen.getByDisplayValue(BACKUP_ID)).toBeInTheDocument();
+      expect(screen.getByText('Backup verified')).toBeInTheDocument();
+    } finally {
+      online.mockRestore();
+      act(() => void window.dispatchEvent(new Event('online')));
+    }
     expect(container.innerHTML).not.toContain(POISON);
     expect(container.innerHTML).not.toContain('another-private-file');
     expect(
