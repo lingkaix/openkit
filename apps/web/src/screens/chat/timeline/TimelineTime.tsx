@@ -22,6 +22,7 @@ export function TimelineTime({ iso, now }: { iso: string; now?: number }) {
     <time
       dateTime={formatted.dateTime}
       title={formatted.title}
+      className="shrink-0 whitespace-nowrap"
       onPointerDown={() => {
         clearTimer();
         timer.current = setTimeout(() => setAbsolute(true), LONG_PRESS_MS);

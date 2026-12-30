@@ -61,9 +61,11 @@ export function UserMessage({ author, isSelf, time, bodyRef, children }: UserMes
           name={author}
           size="sm"
         />
-        <span className="min-w-0 font-bold text-fg">{author}</span>
-        {isSelf && author !== 'You' ? <span>You</span> : null}
-        {time}
+        <span className="min-w-0 break-words font-bold text-fg">{author}</span>
+        {isSelf && author !== 'You' ? (
+          <span className="shrink-0 whitespace-nowrap">You</span>
+        ) : null}
+        {time ? <span className="shrink-0 whitespace-nowrap">{time}</span> : null}
       </div>
       <div
         ref={bodyRef}
@@ -117,8 +119,8 @@ export function AssistantMessage({
     >
       <div className="flex max-w-full items-center gap-2 text-xs text-fg-muted">
         <Avatar hue={hue} initials={initials} name={author} size="sm" />
-        <span className="min-w-0 font-bold text-fg">{author}</span>
-        {time ? <span>{time}</span> : null}
+        <span className="min-w-0 break-words font-bold text-fg">{author}</span>
+        {time ? <span className="shrink-0 whitespace-nowrap">{time}</span> : null}
         {via ? <ChannelTag channel={via} /> : null}
       </div>
       {report === null ? (
