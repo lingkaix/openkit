@@ -1,7 +1,13 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, type Person, stopCores } from '../test-support/core-process.js';
+import {
+  disposeCores,
+  ok,
+  type Person,
+  startCore,
+  stopCores,
+} from '../test-support/core-process.js';
 import {
   admitConversations,
   type ModelProvider,
@@ -10,7 +16,9 @@ import {
 import {
   completeTurn,
   endOfTask,
+  eventually,
   openWorkers,
+  scheduleWork,
   seedWorkers,
   startTask,
   type WorkerSeed,
@@ -304,5 +312,100 @@ describe('a Thread goes on after its Workspace was archived and unarchived', () 
     expect(
       (await core.call('workspace.read', { workspaceId: disposable }, owner.session)).status
     ).toBe(403);
+  }, 180_000);
+
+  it('collapses missed Automation slots into an expired range after archive and unarchive instead of catching them up', async () => {
+    const { workspaceId, owner } = seed.team;
+    const { core: first, host } = await openWorkers(seed);
+    let core = first;
+    let workerStarts = 0;
+    host.worker = async (turn) => {
+      workerStarts += 1;
+      await completeTurn(turn);
+    };
+
+    const intervalSeconds = 660;
+    const initialLeadMs = 60_000;
+    const scheduledAt = new Date(Date.now() + initialLeadMs).toISOString();
+    const { automationId, threadId } = await scheduleWork(core, workspaceId, owner, scheduledAt);
+    const paused = ok(
+      await core.call(
+        'automation.update',
+        { automationId, expectedRevision: 2, status: 'paused', intervalSeconds },
+        owner.session
+      )
+    );
+    const active = ok(
+      await core.call(
+        'automation.update',
+        {
+          automationId,
+          expectedRevision: paused.revision,
+          status: 'active',
+          scheduledAt,
+        },
+        owner.session
+      )
+    );
+
+    // Archive the Workspace before the first slot fires so all elapsed slots occur while archived.
+    expect(
+      ok(await core.call('workspace.archive', { workspaceId }, owner.session, randomUUID())).state
+    ).toBe('archived');
+    await host.disconnect();
+    await core.stop();
+
+    // Advance past two expired slots (> 600s admission deadline) and just past the third live slot.
+    const elapsedMs = initialLeadMs + intervalSeconds * 2 * 1000 + 15_000;
+    core = await startCore({
+      dataRoot: core.dataRoot,
+      mode: 'server',
+      identified: true,
+      daysLater: elapsedMs / 86_400_000,
+    });
+    await host.connect();
+    expect(workerStarts).toBe(0);
+
+    // Reopen the Workspace; the scheduler applies the same expired-range rule as after server downtime.
+    expect(
+      ok(await core.call('workspace.unarchive', { workspaceId }, owner.session, randomUUID())).state
+    ).toBe('active');
+    const history = async () =>
+      ok(await core.call('automation.history', { automationId }, owner.session)).items as Array<{
+        readonly kind: string;
+        readonly record: {
+          readonly definitionRevision?: number;
+          readonly state?: string;
+          readonly turnId?: string;
+          readonly reason?: string;
+          readonly count?: number;
+        };
+      }>;
+    const dueTurnId = await eventually(
+      'the single live due scheduled Turn after unarchive',
+      async () => {
+        const items = await history();
+        const live = items.find(
+          (item) =>
+            item.kind === 'occurrence' &&
+            item.record.definitionRevision === active.revision &&
+            item.record.state === 'admission-accepted'
+        );
+        return live?.record.turnId;
+      }
+    );
+    expect(
+      (await endOfTask(core, host, { workspaceId, threadId, turnId: dueTurnId }, owner)).status
+    ).toBe('completed');
+    await released(core, seed);
+
+    const items = await history();
+    const expired = items.filter((item) => item.kind === 'expired-range');
+    const occurrences = items.filter((item) => item.kind === 'occurrence');
+    expect(expired).toMatchObject([
+      { kind: 'expired-range', record: { reason: 'deadline_elapsed', count: 2 } },
+    ]);
+    expect(occurrences).toHaveLength(1);
+    expect(workerStarts).toBe(1);
   }, 180_000);
 });

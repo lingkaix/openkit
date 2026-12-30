@@ -1,12 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  type AppApproval,
+  AppApprovalSchema,
   ConnectorApprovalSchema,
   type OperationInput,
   type OperationOutput,
 } from '@openkit/app-api-schemas';
 import { canonicalJsonText, responsibleUserIdForActor } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import type { LightAppAdmittedSchema } from '@openkit/protocol/retained';
+import { z } from 'zod';
 import { findActionReceiptOffMain } from '../capability/usage-ledger.js';
 import { prepareConnectorCall } from '../catalog/connector-compiler.js';
 import {
@@ -30,6 +34,7 @@ import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { decideAction } from './action-decision.js';
 import { type ActionDescription, describeAction } from './action-descriptions.js';
+import { lightAppRoot, readVerifiedAppDefinitionSchema } from './app-db.js';
 import type { ActionCall } from './app-operations.js';
 import {
   callLightAppAction,
@@ -166,6 +171,114 @@ function approvalKeyFor(
     appId: key.origin === 'app' ? key.appId : ACTION_APPROVAL_NAMESPACES[key.origin],
   };
 }
+const APP_ACTION_CONSEQUENCE = 'Runs this Action once with exactly the values of this request.';
+
+async function previewAppActionApproval(
+  dataRoot: string,
+  gate: GateRecord,
+  captured: CallInput
+): Promise<AppApproval | null> {
+  if (captured.key.origin !== 'app') return null;
+  const appKey = captured.key;
+  if (!z.string().uuid().safeParse(appKey.appId).success) return null;
+  const worker = gate.serverId === 'openkit-generative';
+  if (worker && gate.toolName !== 'action_call') return null;
+  if (!worker && (gate.serverId !== ACTION_SERVER || gate.toolName !== 'action.call')) {
+    return null;
+  }
+  if (captured.workspaceId !== undefined && captured.workspaceId !== gate.workspaceId) {
+    return null;
+  }
+  if (!worker && captured.workspaceId !== gate.workspaceId) return null;
+
+  let actor: AppApproval['actor'];
+  let requestId: string;
+  let requiredApprover: AppApproval['requiredApprover'];
+  if (worker) {
+    if (!gate.agentId || !gate.launchId || !gate.packageDigest || !gate.raisingTurnId) {
+      return null;
+    }
+    const original = await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, gate.workspaceId, { access: 'read' }),
+      actionApprovalOperations.ops.find,
+      {
+        owner: { kind: 'workspace', workspaceId: gate.workspaceId },
+        caller: CORE_CALLER,
+        approvalId: gate.requestId,
+      }
+    );
+    if (
+      !original?.workerRequestId ||
+      original.argumentsDigest !== gate.argumentsDigest ||
+      original.catalogRevision !== gate.catalogRevision
+    ) {
+      return null;
+    }
+    requestId = original.workerRequestId;
+    actor = { kind: 'agent', id: gate.agentId, responsibleUserId: gate.responsibleUserId };
+    requiredApprover = {
+      kind: 'responsible-person-or-admin',
+      responsibleUserId: gate.responsibleUserId,
+    };
+  } else {
+    let intent: Intent;
+    try {
+      intent = readGovernedIntent(gate.governedIntent, 'app');
+    } catch {
+      return null;
+    }
+    const ids = actionApprovalIds(approvalKeyFor(captured, 'action.call'));
+    if (
+      intent.operation !== 'action.call' ||
+      ids.approvalId !== gate.requestId ||
+      ids.threadId !== gate.threadId ||
+      ids.turnId !== gate.raisingTurnId ||
+      intent.requester.credential.userId !== gate.responsibleUserId ||
+      responsibleUserIdForActor(intent.requester.actorRef) !== gate.responsibleUserId
+    ) {
+      return null;
+    }
+    actor = intent.requester.actorRef;
+    requestId = captured.requestId;
+    requiredApprover = {
+      kind: 'responsible-person',
+      responsibleUserId: gate.responsibleUserId,
+    };
+  }
+
+  let schema: LightAppAdmittedSchema;
+  try {
+    schema = readVerifiedAppDefinitionSchema(
+      lightAppRoot(dataRoot, gate.workspaceId, appKey.appId),
+      captured.version
+    );
+  } catch {
+    return null;
+  }
+  if (schema.appId !== appKey.appId || schema.schemaRevision !== captured.bindingRevision) {
+    return null;
+  }
+  const exportedAction = schema.exports?.find((item) => item.id === appKey.actionId);
+  if (!exportedAction) return null;
+
+  const parsed = AppApprovalSchema.safeParse({
+    key: appKey,
+    version: captured.version,
+    bindingRevision: captured.bindingRevision,
+    requestId,
+    turnId: gate.raisingTurnId,
+    actor,
+    representedPerson: gate.responsibleUserId,
+    requiredApprover,
+    effect: 'write',
+    appTitle: schema.title,
+    purpose: exportedAction.purpose,
+    arguments: captured.arguments,
+    consequence: APP_ACTION_CONSEQUENCE,
+  });
+  return parsed.success ? parsed.data : null;
+}
+
 /** Authorized detail only. The public request and the Worker Tool have distinct capture owners. */
 export async function previewActionApproval(dataRoot: string, gate: GateRecord) {
   const { serverId, toolName, canonicalArgumentsJson, argumentsDigest, workspaceId } = gate;
@@ -177,7 +290,10 @@ export async function previewActionApproval(dataRoot: string, gate: GateRecord) 
   )
     return null;
   const plain = { serverId, toolName, argumentsDigest, arguments: captured };
-  if (captured.key.origin === 'app') return { detail: plain };
+  if (captured.key.origin === 'app') {
+    const action = await previewAppActionApproval(dataRoot, gate, captured);
+    return action ? { detail: plain, action } : { detail: plain };
+  }
   if (!gate.catalogRevision) return null;
   const worker = serverId === 'openkit-generative';
   const operation = worker

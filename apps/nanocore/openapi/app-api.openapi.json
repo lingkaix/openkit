@@ -27256,6 +27256,17 @@
                           "type": "string",
                           "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                         },
+                        "displayName": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        },
                         "grant": {
                           "type": "string",
                           "pattern": "^tok_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
@@ -27273,6 +27284,17 @@
                         "user": {
                           "type": "string",
                           "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "displayName": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         },
                         "grant": {
                           "type": "string",
@@ -27397,6 +27419,17 @@
                       "type": "string",
                       "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                     },
+                    "displayName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
                     "grant": {
                       "type": "string",
                       "pattern": "^tok_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
@@ -27412,6 +27445,17 @@
                   "type": "string",
                   "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                 },
+                "peerDisplayName": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
                 "second": {
                   "anyOf": [
                     {
@@ -27420,6 +27464,17 @@
                         "user": {
                           "type": "string",
                           "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                        },
+                        "displayName": {
+                          "anyOf": [
+                            {
+                              "type": "string",
+                              "minLength": 1
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
                         },
                         "grant": {
                           "type": "string",
@@ -27549,6 +27604,17 @@
                     "type": "string",
                     "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
+                  "displayName": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "grant": {
                     "type": "string",
                     "pattern": "^tok_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
@@ -27564,6 +27630,17 @@
                 "type": "string",
                 "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
+              "peerDisplayName": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "second": {
                 "anyOf": [
                   {
@@ -27572,6 +27649,17 @@
                       "user": {
                         "type": "string",
                         "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      "displayName": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "grant": {
                         "type": "string",
@@ -27706,6 +27794,17 @@
                     "type": "string",
                     "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                   },
+                  "displayName": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  },
                   "grant": {
                     "type": "string",
                     "pattern": "^tok_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
@@ -27721,6 +27820,17 @@
                 "type": "string",
                 "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
               },
+              "peerDisplayName": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
               "second": {
                 "anyOf": [
                   {
@@ -27729,6 +27839,17 @@
                       "user": {
                         "type": "string",
                         "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      "displayName": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "grant": {
                         "type": "string",
@@ -27866,6 +27987,17 @@
                         "type": "string",
                         "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                       },
+                      "displayName": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "grant": {
                         "type": "string",
                         "pattern": "^tok_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
@@ -27883,6 +28015,17 @@
                       "user": {
                         "type": "string",
                         "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      "displayName": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "grant": {
                         "type": "string",
@@ -28080,6 +28223,17 @@
                         "type": "string",
                         "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                       },
+                      "displayName": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      },
                       "grant": {
                         "type": "string",
                         "pattern": "^tok_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
@@ -28097,6 +28251,17 @@
                       "user": {
                         "type": "string",
                         "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                      },
+                      "displayName": {
+                        "anyOf": [
+                          {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "grant": {
                         "type": "string",
@@ -42792,27 +42957,105 @@
                     "type": "string"
                   },
                   "action": {
-                    "type": "object",
-                    "properties": {
-                      "key": {
+                    "anyOf": [
+                      {
                         "type": "object",
                         "properties": {
-                          "origin": {
-                            "type": "string",
-                            "const": "connector"
+                          "key": {
+                            "type": "object",
+                            "properties": {
+                              "origin": {
+                                "type": "string",
+                                "const": "connector"
+                              },
+                              "scope": {
+                                "oneOf": [
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string",
+                                        "const": "server"
+                                      }
+                                    },
+                                    "required": [
+                                      "kind"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string",
+                                        "const": "workspace"
+                                      },
+                                      "workspaceId": {
+                                        "type": "string",
+                                        "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "workspaceId"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                ]
+                              },
+                              "entryId": {
+                                "type": "string",
+                                "maxLength": 128,
+                                "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+                              },
+                              "actionId": {
+                                "type": "string",
+                                "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                              }
+                            },
+                            "required": [
+                              "origin",
+                              "scope",
+                              "entryId",
+                              "actionId"
+                            ],
+                            "additionalProperties": false
                           },
-                          "scope": {
-                            "oneOf": [
+                          "version": {
+                            "type": "string",
+                            "pattern": "^sha256:[a-f0-9]{64}$"
+                          },
+                          "bindingRevision": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "requestId": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          },
+                          "turnId": {
+                            "type": "string",
+                            "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "actor": {
+                            "anyOf": [
                               {
                                 "type": "object",
                                 "properties": {
                                   "kind": {
                                     "type": "string",
-                                    "const": "server"
+                                    "const": "user"
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                   }
                                 },
                                 "required": [
-                                  "kind"
+                                  "kind",
+                                  "id"
                                 ],
                                 "additionalProperties": false
                               },
@@ -42821,272 +43064,403 @@
                                 "properties": {
                                   "kind": {
                                     "type": "string",
-                                    "const": "workspace"
+                                    "enum": [
+                                      "agent",
+                                      "integration",
+                                      "system"
+                                    ]
                                   },
-                                  "workspaceId": {
+                                  "id": {
                                     "type": "string",
-                                    "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                    "minLength": 1
+                                  },
+                                  "responsibleUserId": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string",
+                                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
                                   }
                                 },
                                 "required": [
                                   "kind",
-                                  "workspaceId"
+                                  "id",
+                                  "responsibleUserId"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "automation"
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  },
+                                  "responsibleUserId": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string",
+                                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "id",
+                                  "responsibleUserId"
                                 ],
                                 "additionalProperties": false
                               }
                             ]
                           },
-                          "entryId": {
+                          "representedPerson": {
                             "type": "string",
-                            "maxLength": 128,
-                            "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                           },
-                          "actionId": {
-                            "type": "string",
-                            "pattern": "^[a-z][a-z0-9_]{0,63}$"
-                          }
-                        },
-                        "required": [
-                          "origin",
-                          "scope",
-                          "entryId",
-                          "actionId"
-                        ],
-                        "additionalProperties": false
-                      },
-                      "version": {
-                        "type": "string",
-                        "pattern": "^sha256:[a-f0-9]{64}$"
-                      },
-                      "bindingRevision": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 9007199254740991
-                      },
-                      "requestId": {
-                        "type": "string",
-                        "format": "uuid",
-                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                      },
-                      "turnId": {
-                        "type": "string",
-                        "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                      },
-                      "actor": {
-                        "anyOf": [
-                          {
+                          "requiredApprover": {
                             "type": "object",
                             "properties": {
                               "kind": {
                                 "type": "string",
-                                "const": "user"
+                                "const": "responsible-person-or-admin"
                               },
-                              "id": {
+                              "responsibleUserId": {
                                 "type": "string",
                                 "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                               }
                             },
                             "required": [
                               "kind",
-                              "id"
-                            ],
-                            "additionalProperties": false
-                          },
-                          {
-                            "type": "object",
-                            "properties": {
-                              "kind": {
-                                "type": "string",
-                                "enum": [
-                                  "agent",
-                                  "integration",
-                                  "system"
-                                ]
-                              },
-                              "id": {
-                                "type": "string",
-                                "minLength": 1
-                              },
-                              "responsibleUserId": {
-                                "anyOf": [
-                                  {
-                                    "type": "string",
-                                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ]
-                              }
-                            },
-                            "required": [
-                              "kind",
-                              "id",
                               "responsibleUserId"
                             ],
                             "additionalProperties": false
                           },
-                          {
+                          "effect": {
+                            "type": "string",
+                            "enum": [
+                              "read",
+                              "write"
+                            ]
+                          },
+                          "accountId": {
+                            "type": "string"
+                          },
+                          "endpoint": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 512
+                          },
+                          "url": {
+                            "type": "string"
+                          },
+                          "method": {
+                            "type": "string",
+                            "enum": [
+                              "GET",
+                              "POST",
+                              "PUT",
+                              "PATCH",
+                              "DELETE"
+                            ]
+                          },
+                          "targets": {
                             "type": "object",
-                            "properties": {
-                              "kind": {
-                                "type": "string",
-                                "const": "automation"
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {
+                              "$ref": "#/$defs/__schema0"
+                            }
+                          },
+                          "constants": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "place": {
+                                  "type": "string",
+                                  "enum": [
+                                    "path",
+                                    "query",
+                                    "header",
+                                    "body"
+                                  ]
+                                },
+                                "name": {
+                                  "type": "string"
+                                },
+                                "value": {
+                                  "type": [
+                                    "string",
+                                    "number",
+                                    "boolean"
+                                  ]
+                                }
                               },
-                              "id": {
-                                "type": "string",
-                                "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                              },
-                              "responsibleUserId": {
-                                "anyOf": [
+                              "required": [
+                                "place",
+                                "name",
+                                "value"
+                              ],
+                              "additionalProperties": false
+                            }
+                          },
+                          "arguments": {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {
+                              "$ref": "#/$defs/__schema1"
+                            }
+                          },
+                          "conditionalWrite": {
+                            "anyOf": [
+                              {
+                                "oneOf": [
                                   {
-                                    "type": "string",
-                                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                    "type": "object",
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string",
+                                        "const": "header"
+                                      },
+                                      "name": {
+                                        "type": "string",
+                                        "enum": [
+                                          "If-Match",
+                                          "If-None-Match",
+                                          "If-Unmodified-Since"
+                                        ]
+                                      },
+                                      "inputField": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$"
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "name",
+                                      "inputField"
+                                    ],
+                                    "additionalProperties": false
                                   },
                                   {
-                                    "type": "null"
+                                    "type": "object",
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string",
+                                        "const": "body-field"
+                                      },
+                                      "field": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 128
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "field"
+                                    ],
+                                    "additionalProperties": false
                                   }
                                 ]
+                              },
+                              {
+                                "type": "null"
                               }
-                            },
-                            "required": [
-                              "kind",
-                              "id",
-                              "responsibleUserId"
-                            ],
-                            "additionalProperties": false
-                          }
-                        ]
-                      },
-                      "representedPerson": {
-                        "type": "string",
-                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                      },
-                      "requiredApprover": {
-                        "type": "object",
-                        "properties": {
-                          "kind": {
-                            "type": "string",
-                            "const": "responsible-person-or-admin"
+                            ]
                           },
-                          "responsibleUserId": {
-                            "type": "string",
-                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          "consequence": {
+                            "type": "string"
                           }
                         },
                         "required": [
-                          "kind",
-                          "responsibleUserId"
+                          "key",
+                          "version",
+                          "bindingRevision",
+                          "requestId",
+                          "turnId",
+                          "actor",
+                          "representedPerson",
+                          "requiredApprover",
+                          "effect",
+                          "accountId",
+                          "endpoint",
+                          "url",
+                          "method",
+                          "targets",
+                          "constants",
+                          "arguments",
+                          "conditionalWrite",
+                          "consequence"
                         ],
                         "additionalProperties": false
                       },
-                      "effect": {
-                        "type": "string",
-                        "enum": [
-                          "read",
-                          "write"
-                        ]
-                      },
-                      "accountId": {
-                        "type": "string"
-                      },
-                      "endpoint": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 512
-                      },
-                      "url": {
-                        "type": "string"
-                      },
-                      "method": {
-                        "type": "string",
-                        "enum": [
-                          "GET",
-                          "POST",
-                          "PUT",
-                          "PATCH",
-                          "DELETE"
-                        ]
-                      },
-                      "targets": {
+                      {
                         "type": "object",
-                        "propertyNames": {
-                          "type": "string"
-                        },
-                        "additionalProperties": {
-                          "$ref": "#/$defs/__schema0"
-                        }
-                      },
-                      "constants": {
-                        "type": "array",
-                        "items": {
-                          "type": "object",
-                          "properties": {
-                            "place": {
-                              "type": "string",
-                              "enum": [
-                                "path",
-                                "query",
-                                "header",
-                                "body"
-                              ]
+                        "properties": {
+                          "key": {
+                            "type": "object",
+                            "properties": {
+                              "origin": {
+                                "type": "string",
+                                "const": "app"
+                              },
+                              "appId": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 128
+                              },
+                              "actionId": {
+                                "type": "string",
+                                "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                              }
                             },
-                            "name": {
-                              "type": "string"
-                            },
-                            "value": {
-                              "type": [
-                                "string",
-                                "number",
-                                "boolean"
-                              ]
-                            }
+                            "required": [
+                              "origin",
+                              "appId",
+                              "actionId"
+                            ],
+                            "additionalProperties": false
                           },
-                          "required": [
-                            "place",
-                            "name",
-                            "value"
-                          ],
-                          "additionalProperties": false
-                        }
-                      },
-                      "arguments": {
-                        "type": "object",
-                        "propertyNames": {
-                          "type": "string"
-                        },
-                        "additionalProperties": {
-                          "$ref": "#/$defs/__schema1"
-                        }
-                      },
-                      "conditionalWrite": {
-                        "anyOf": [
-                          {
+                          "version": {
+                            "type": "string",
+                            "pattern": "^sha256:[a-f0-9]{64}$"
+                          },
+                          "bindingRevision": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "requestId": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          },
+                          "turnId": {
+                            "type": "string",
+                            "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "actor": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "user"
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "id"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "enum": [
+                                      "agent",
+                                      "integration",
+                                      "system"
+                                    ]
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "responsibleUserId": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string",
+                                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "id",
+                                  "responsibleUserId"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "automation"
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  },
+                                  "responsibleUserId": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string",
+                                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "id",
+                                  "responsibleUserId"
+                                ],
+                                "additionalProperties": false
+                              }
+                            ]
+                          },
+                          "representedPerson": {
+                            "type": "string",
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "requiredApprover": {
                             "oneOf": [
                               {
                                 "type": "object",
                                 "properties": {
                                   "kind": {
                                     "type": "string",
-                                    "const": "header"
+                                    "const": "responsible-person"
                                   },
-                                  "name": {
+                                  "responsibleUserId": {
                                     "type": "string",
-                                    "enum": [
-                                      "If-Match",
-                                      "If-None-Match",
-                                      "If-Unmodified-Since"
-                                    ]
-                                  },
-                                  "inputField": {
-                                    "type": "string",
-                                    "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$"
+                                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                   }
                                 },
                                 "required": [
                                   "kind",
-                                  "name",
-                                  "inputField"
+                                  "responsibleUserId"
                                 ],
                                 "additionalProperties": false
                               },
@@ -43095,52 +43469,68 @@
                                 "properties": {
                                   "kind": {
                                     "type": "string",
-                                    "const": "body-field"
+                                    "const": "responsible-person-or-admin"
                                   },
-                                  "field": {
+                                  "responsibleUserId": {
                                     "type": "string",
-                                    "minLength": 1,
-                                    "maxLength": 128
+                                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                   }
                                 },
                                 "required": [
                                   "kind",
-                                  "field"
+                                  "responsibleUserId"
                                 ],
                                 "additionalProperties": false
                               }
                             ]
                           },
-                          {
-                            "type": "null"
+                          "effect": {
+                            "type": "string",
+                            "enum": [
+                              "read",
+                              "write"
+                            ]
+                          },
+                          "appTitle": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "arguments": {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {
+                              "$ref": "#/$defs/__schema2"
+                            }
+                          },
+                          "consequence": {
+                            "type": "string",
+                            "minLength": 1
                           }
-                        ]
-                      },
-                      "consequence": {
-                        "type": "string"
+                        },
+                        "required": [
+                          "key",
+                          "version",
+                          "bindingRevision",
+                          "requestId",
+                          "turnId",
+                          "actor",
+                          "representedPerson",
+                          "requiredApprover",
+                          "effect",
+                          "appTitle",
+                          "purpose",
+                          "arguments",
+                          "consequence"
+                        ],
+                        "additionalProperties": false
                       }
-                    },
-                    "required": [
-                      "key",
-                      "version",
-                      "bindingRevision",
-                      "requestId",
-                      "turnId",
-                      "actor",
-                      "representedPerson",
-                      "requiredApprover",
-                      "effect",
-                      "accountId",
-                      "endpoint",
-                      "url",
-                      "method",
-                      "targets",
-                      "constants",
-                      "arguments",
-                      "conditionalWrite",
-                      "consequence"
-                    ],
-                    "additionalProperties": false
+                    ]
                   }
                 },
                 "required": [
@@ -43261,6 +43651,37 @@
                 },
                 "additionalProperties": {
                   "$ref": "#/$defs/__schema1"
+                }
+              }
+            ]
+          },
+          "__schema2": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/__schema2"
+                }
+              },
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/__schema2"
                 }
               }
             ]
@@ -43564,27 +43985,105 @@
                           "type": "string"
                         },
                         "action": {
-                          "type": "object",
-                          "properties": {
-                            "key": {
+                          "anyOf": [
+                            {
                               "type": "object",
                               "properties": {
-                                "origin": {
-                                  "type": "string",
-                                  "const": "connector"
+                                "key": {
+                                  "type": "object",
+                                  "properties": {
+                                    "origin": {
+                                      "type": "string",
+                                      "const": "connector"
+                                    },
+                                    "scope": {
+                                      "oneOf": [
+                                        {
+                                          "type": "object",
+                                          "properties": {
+                                            "kind": {
+                                              "type": "string",
+                                              "const": "server"
+                                            }
+                                          },
+                                          "required": [
+                                            "kind"
+                                          ],
+                                          "additionalProperties": false
+                                        },
+                                        {
+                                          "type": "object",
+                                          "properties": {
+                                            "kind": {
+                                              "type": "string",
+                                              "const": "workspace"
+                                            },
+                                            "workspaceId": {
+                                              "type": "string",
+                                              "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                            }
+                                          },
+                                          "required": [
+                                            "kind",
+                                            "workspaceId"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      ]
+                                    },
+                                    "entryId": {
+                                      "type": "string",
+                                      "maxLength": 128,
+                                      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+                                    },
+                                    "actionId": {
+                                      "type": "string",
+                                      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                                    }
+                                  },
+                                  "required": [
+                                    "origin",
+                                    "scope",
+                                    "entryId",
+                                    "actionId"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "scope": {
-                                  "oneOf": [
+                                "version": {
+                                  "type": "string",
+                                  "pattern": "^sha256:[a-f0-9]{64}$"
+                                },
+                                "bindingRevision": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 9007199254740991
+                                },
+                                "requestId": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                },
+                                "turnId": {
+                                  "type": "string",
+                                  "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "actor": {
+                                  "anyOf": [
                                     {
                                       "type": "object",
                                       "properties": {
                                         "kind": {
                                           "type": "string",
-                                          "const": "server"
+                                          "const": "user"
+                                        },
+                                        "id": {
+                                          "type": "string",
+                                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                         }
                                       },
                                       "required": [
-                                        "kind"
+                                        "kind",
+                                        "id"
                                       ],
                                       "additionalProperties": false
                                     },
@@ -43593,272 +44092,403 @@
                                       "properties": {
                                         "kind": {
                                           "type": "string",
-                                          "const": "workspace"
+                                          "enum": [
+                                            "agent",
+                                            "integration",
+                                            "system"
+                                          ]
                                         },
-                                        "workspaceId": {
+                                        "id": {
                                           "type": "string",
-                                          "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                          "minLength": 1
+                                        },
+                                        "responsibleUserId": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string",
+                                              "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
                                         }
                                       },
                                       "required": [
                                         "kind",
-                                        "workspaceId"
+                                        "id",
+                                        "responsibleUserId"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "kind": {
+                                          "type": "string",
+                                          "const": "automation"
+                                        },
+                                        "id": {
+                                          "type": "string",
+                                          "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                        },
+                                        "responsibleUserId": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string",
+                                              "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
+                                        }
+                                      },
+                                      "required": [
+                                        "kind",
+                                        "id",
+                                        "responsibleUserId"
                                       ],
                                       "additionalProperties": false
                                     }
                                   ]
                                 },
-                                "entryId": {
+                                "representedPerson": {
                                   "type": "string",
-                                  "maxLength": 128,
-                                  "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+                                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                 },
-                                "actionId": {
-                                  "type": "string",
-                                  "pattern": "^[a-z][a-z0-9_]{0,63}$"
-                                }
-                              },
-                              "required": [
-                                "origin",
-                                "scope",
-                                "entryId",
-                                "actionId"
-                              ],
-                              "additionalProperties": false
-                            },
-                            "version": {
-                              "type": "string",
-                              "pattern": "^sha256:[a-f0-9]{64}$"
-                            },
-                            "bindingRevision": {
-                              "type": "integer",
-                              "minimum": 0,
-                              "maximum": 9007199254740991
-                            },
-                            "requestId": {
-                              "type": "string",
-                              "format": "uuid",
-                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                            },
-                            "turnId": {
-                              "type": "string",
-                              "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                            },
-                            "actor": {
-                              "anyOf": [
-                                {
+                                "requiredApprover": {
                                   "type": "object",
                                   "properties": {
                                     "kind": {
                                       "type": "string",
-                                      "const": "user"
+                                      "const": "responsible-person-or-admin"
                                     },
-                                    "id": {
+                                    "responsibleUserId": {
                                       "type": "string",
                                       "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                     }
                                   },
                                   "required": [
                                     "kind",
-                                    "id"
-                                  ],
-                                  "additionalProperties": false
-                                },
-                                {
-                                  "type": "object",
-                                  "properties": {
-                                    "kind": {
-                                      "type": "string",
-                                      "enum": [
-                                        "agent",
-                                        "integration",
-                                        "system"
-                                      ]
-                                    },
-                                    "id": {
-                                      "type": "string",
-                                      "minLength": 1
-                                    },
-                                    "responsibleUserId": {
-                                      "anyOf": [
-                                        {
-                                          "type": "string",
-                                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                                        },
-                                        {
-                                          "type": "null"
-                                        }
-                                      ]
-                                    }
-                                  },
-                                  "required": [
-                                    "kind",
-                                    "id",
                                     "responsibleUserId"
                                   ],
                                   "additionalProperties": false
                                 },
-                                {
+                                "effect": {
+                                  "type": "string",
+                                  "enum": [
+                                    "read",
+                                    "write"
+                                  ]
+                                },
+                                "accountId": {
+                                  "type": "string"
+                                },
+                                "endpoint": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 512
+                                },
+                                "url": {
+                                  "type": "string"
+                                },
+                                "method": {
+                                  "type": "string",
+                                  "enum": [
+                                    "GET",
+                                    "POST",
+                                    "PUT",
+                                    "PATCH",
+                                    "DELETE"
+                                  ]
+                                },
+                                "targets": {
                                   "type": "object",
-                                  "properties": {
-                                    "kind": {
-                                      "type": "string",
-                                      "const": "automation"
+                                  "propertyNames": {
+                                    "type": "string"
+                                  },
+                                  "additionalProperties": {
+                                    "$ref": "#/$defs/__schema0"
+                                  }
+                                },
+                                "constants": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "place": {
+                                        "type": "string",
+                                        "enum": [
+                                          "path",
+                                          "query",
+                                          "header",
+                                          "body"
+                                        ]
+                                      },
+                                      "name": {
+                                        "type": "string"
+                                      },
+                                      "value": {
+                                        "type": [
+                                          "string",
+                                          "number",
+                                          "boolean"
+                                        ]
+                                      }
                                     },
-                                    "id": {
-                                      "type": "string",
-                                      "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                                    },
-                                    "responsibleUserId": {
-                                      "anyOf": [
+                                    "required": [
+                                      "place",
+                                      "name",
+                                      "value"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "arguments": {
+                                  "type": "object",
+                                  "propertyNames": {
+                                    "type": "string"
+                                  },
+                                  "additionalProperties": {
+                                    "$ref": "#/$defs/__schema1"
+                                  }
+                                },
+                                "conditionalWrite": {
+                                  "anyOf": [
+                                    {
+                                      "oneOf": [
                                         {
-                                          "type": "string",
-                                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                          "type": "object",
+                                          "properties": {
+                                            "kind": {
+                                              "type": "string",
+                                              "const": "header"
+                                            },
+                                            "name": {
+                                              "type": "string",
+                                              "enum": [
+                                                "If-Match",
+                                                "If-None-Match",
+                                                "If-Unmodified-Since"
+                                              ]
+                                            },
+                                            "inputField": {
+                                              "type": "string",
+                                              "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$"
+                                            }
+                                          },
+                                          "required": [
+                                            "kind",
+                                            "name",
+                                            "inputField"
+                                          ],
+                                          "additionalProperties": false
                                         },
                                         {
-                                          "type": "null"
+                                          "type": "object",
+                                          "properties": {
+                                            "kind": {
+                                              "type": "string",
+                                              "const": "body-field"
+                                            },
+                                            "field": {
+                                              "type": "string",
+                                              "minLength": 1,
+                                              "maxLength": 128
+                                            }
+                                          },
+                                          "required": [
+                                            "kind",
+                                            "field"
+                                          ],
+                                          "additionalProperties": false
                                         }
                                       ]
+                                    },
+                                    {
+                                      "type": "null"
                                     }
-                                  },
-                                  "required": [
-                                    "kind",
-                                    "id",
-                                    "responsibleUserId"
-                                  ],
-                                  "additionalProperties": false
-                                }
-                              ]
-                            },
-                            "representedPerson": {
-                              "type": "string",
-                              "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                            },
-                            "requiredApprover": {
-                              "type": "object",
-                              "properties": {
-                                "kind": {
-                                  "type": "string",
-                                  "const": "responsible-person-or-admin"
+                                  ]
                                 },
-                                "responsibleUserId": {
-                                  "type": "string",
-                                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                "consequence": {
+                                  "type": "string"
                                 }
                               },
                               "required": [
-                                "kind",
-                                "responsibleUserId"
+                                "key",
+                                "version",
+                                "bindingRevision",
+                                "requestId",
+                                "turnId",
+                                "actor",
+                                "representedPerson",
+                                "requiredApprover",
+                                "effect",
+                                "accountId",
+                                "endpoint",
+                                "url",
+                                "method",
+                                "targets",
+                                "constants",
+                                "arguments",
+                                "conditionalWrite",
+                                "consequence"
                               ],
                               "additionalProperties": false
                             },
-                            "effect": {
-                              "type": "string",
-                              "enum": [
-                                "read",
-                                "write"
-                              ]
-                            },
-                            "accountId": {
-                              "type": "string"
-                            },
-                            "endpoint": {
-                              "type": "string",
-                              "minLength": 1,
-                              "maxLength": 512
-                            },
-                            "url": {
-                              "type": "string"
-                            },
-                            "method": {
-                              "type": "string",
-                              "enum": [
-                                "GET",
-                                "POST",
-                                "PUT",
-                                "PATCH",
-                                "DELETE"
-                              ]
-                            },
-                            "targets": {
+                            {
                               "type": "object",
-                              "propertyNames": {
-                                "type": "string"
-                              },
-                              "additionalProperties": {
-                                "$ref": "#/$defs/__schema0"
-                              }
-                            },
-                            "constants": {
-                              "type": "array",
-                              "items": {
-                                "type": "object",
-                                "properties": {
-                                  "place": {
-                                    "type": "string",
-                                    "enum": [
-                                      "path",
-                                      "query",
-                                      "header",
-                                      "body"
-                                    ]
+                              "properties": {
+                                "key": {
+                                  "type": "object",
+                                  "properties": {
+                                    "origin": {
+                                      "type": "string",
+                                      "const": "app"
+                                    },
+                                    "appId": {
+                                      "type": "string",
+                                      "minLength": 1,
+                                      "maxLength": 128
+                                    },
+                                    "actionId": {
+                                      "type": "string",
+                                      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                                    }
                                   },
-                                  "name": {
-                                    "type": "string"
-                                  },
-                                  "value": {
-                                    "type": [
-                                      "string",
-                                      "number",
-                                      "boolean"
-                                    ]
-                                  }
+                                  "required": [
+                                    "origin",
+                                    "appId",
+                                    "actionId"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "required": [
-                                  "place",
-                                  "name",
-                                  "value"
-                                ],
-                                "additionalProperties": false
-                              }
-                            },
-                            "arguments": {
-                              "type": "object",
-                              "propertyNames": {
-                                "type": "string"
-                              },
-                              "additionalProperties": {
-                                "$ref": "#/$defs/__schema1"
-                              }
-                            },
-                            "conditionalWrite": {
-                              "anyOf": [
-                                {
+                                "version": {
+                                  "type": "string",
+                                  "pattern": "^sha256:[a-f0-9]{64}$"
+                                },
+                                "bindingRevision": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 9007199254740991
+                                },
+                                "requestId": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                },
+                                "turnId": {
+                                  "type": "string",
+                                  "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "actor": {
+                                  "anyOf": [
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "kind": {
+                                          "type": "string",
+                                          "const": "user"
+                                        },
+                                        "id": {
+                                          "type": "string",
+                                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                        }
+                                      },
+                                      "required": [
+                                        "kind",
+                                        "id"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "kind": {
+                                          "type": "string",
+                                          "enum": [
+                                            "agent",
+                                            "integration",
+                                            "system"
+                                          ]
+                                        },
+                                        "id": {
+                                          "type": "string",
+                                          "minLength": 1
+                                        },
+                                        "responsibleUserId": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string",
+                                              "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
+                                        }
+                                      },
+                                      "required": [
+                                        "kind",
+                                        "id",
+                                        "responsibleUserId"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "kind": {
+                                          "type": "string",
+                                          "const": "automation"
+                                        },
+                                        "id": {
+                                          "type": "string",
+                                          "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                        },
+                                        "responsibleUserId": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string",
+                                              "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
+                                        }
+                                      },
+                                      "required": [
+                                        "kind",
+                                        "id",
+                                        "responsibleUserId"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  ]
+                                },
+                                "representedPerson": {
+                                  "type": "string",
+                                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "requiredApprover": {
                                   "oneOf": [
                                     {
                                       "type": "object",
                                       "properties": {
                                         "kind": {
                                           "type": "string",
-                                          "const": "header"
+                                          "const": "responsible-person"
                                         },
-                                        "name": {
+                                        "responsibleUserId": {
                                           "type": "string",
-                                          "enum": [
-                                            "If-Match",
-                                            "If-None-Match",
-                                            "If-Unmodified-Since"
-                                          ]
-                                        },
-                                        "inputField": {
-                                          "type": "string",
-                                          "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$"
+                                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                         }
                                       },
                                       "required": [
                                         "kind",
-                                        "name",
-                                        "inputField"
+                                        "responsibleUserId"
                                       ],
                                       "additionalProperties": false
                                     },
@@ -43867,52 +44497,68 @@
                                       "properties": {
                                         "kind": {
                                           "type": "string",
-                                          "const": "body-field"
+                                          "const": "responsible-person-or-admin"
                                         },
-                                        "field": {
+                                        "responsibleUserId": {
                                           "type": "string",
-                                          "minLength": 1,
-                                          "maxLength": 128
+                                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                         }
                                       },
                                       "required": [
                                         "kind",
-                                        "field"
+                                        "responsibleUserId"
                                       ],
                                       "additionalProperties": false
                                     }
                                   ]
                                 },
-                                {
-                                  "type": "null"
+                                "effect": {
+                                  "type": "string",
+                                  "enum": [
+                                    "read",
+                                    "write"
+                                  ]
+                                },
+                                "appTitle": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "arguments": {
+                                  "type": "object",
+                                  "propertyNames": {
+                                    "type": "string"
+                                  },
+                                  "additionalProperties": {
+                                    "$ref": "#/$defs/__schema2"
+                                  }
+                                },
+                                "consequence": {
+                                  "type": "string",
+                                  "minLength": 1
                                 }
-                              ]
-                            },
-                            "consequence": {
-                              "type": "string"
+                              },
+                              "required": [
+                                "key",
+                                "version",
+                                "bindingRevision",
+                                "requestId",
+                                "turnId",
+                                "actor",
+                                "representedPerson",
+                                "requiredApprover",
+                                "effect",
+                                "appTitle",
+                                "purpose",
+                                "arguments",
+                                "consequence"
+                              ],
+                              "additionalProperties": false
                             }
-                          },
-                          "required": [
-                            "key",
-                            "version",
-                            "bindingRevision",
-                            "requestId",
-                            "turnId",
-                            "actor",
-                            "representedPerson",
-                            "requiredApprover",
-                            "effect",
-                            "accountId",
-                            "endpoint",
-                            "url",
-                            "method",
-                            "targets",
-                            "constants",
-                            "arguments",
-                            "conditionalWrite",
-                            "consequence"
-                          ],
-                          "additionalProperties": false
+                          ]
                         }
                       },
                       "required": [
@@ -44042,6 +44688,37 @@
                 },
                 "additionalProperties": {
                   "$ref": "#/$defs/__schema1"
+                }
+              }
+            ]
+          },
+          "__schema2": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/__schema2"
+                }
+              },
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/__schema2"
                 }
               }
             ]
@@ -44337,27 +45014,105 @@
                     "type": "string"
                   },
                   "action": {
-                    "type": "object",
-                    "properties": {
-                      "key": {
+                    "anyOf": [
+                      {
                         "type": "object",
                         "properties": {
-                          "origin": {
-                            "type": "string",
-                            "const": "connector"
+                          "key": {
+                            "type": "object",
+                            "properties": {
+                              "origin": {
+                                "type": "string",
+                                "const": "connector"
+                              },
+                              "scope": {
+                                "oneOf": [
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string",
+                                        "const": "server"
+                                      }
+                                    },
+                                    "required": [
+                                      "kind"
+                                    ],
+                                    "additionalProperties": false
+                                  },
+                                  {
+                                    "type": "object",
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string",
+                                        "const": "workspace"
+                                      },
+                                      "workspaceId": {
+                                        "type": "string",
+                                        "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "workspaceId"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                ]
+                              },
+                              "entryId": {
+                                "type": "string",
+                                "maxLength": 128,
+                                "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+                              },
+                              "actionId": {
+                                "type": "string",
+                                "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                              }
+                            },
+                            "required": [
+                              "origin",
+                              "scope",
+                              "entryId",
+                              "actionId"
+                            ],
+                            "additionalProperties": false
                           },
-                          "scope": {
-                            "oneOf": [
+                          "version": {
+                            "type": "string",
+                            "pattern": "^sha256:[a-f0-9]{64}$"
+                          },
+                          "bindingRevision": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "requestId": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          },
+                          "turnId": {
+                            "type": "string",
+                            "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "actor": {
+                            "anyOf": [
                               {
                                 "type": "object",
                                 "properties": {
                                   "kind": {
                                     "type": "string",
-                                    "const": "server"
+                                    "const": "user"
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                   }
                                 },
                                 "required": [
-                                  "kind"
+                                  "kind",
+                                  "id"
                                 ],
                                 "additionalProperties": false
                               },
@@ -44366,272 +45121,403 @@
                                 "properties": {
                                   "kind": {
                                     "type": "string",
-                                    "const": "workspace"
+                                    "enum": [
+                                      "agent",
+                                      "integration",
+                                      "system"
+                                    ]
                                   },
-                                  "workspaceId": {
+                                  "id": {
                                     "type": "string",
-                                    "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                    "minLength": 1
+                                  },
+                                  "responsibleUserId": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string",
+                                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
                                   }
                                 },
                                 "required": [
                                   "kind",
-                                  "workspaceId"
+                                  "id",
+                                  "responsibleUserId"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "automation"
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  },
+                                  "responsibleUserId": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string",
+                                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "id",
+                                  "responsibleUserId"
                                 ],
                                 "additionalProperties": false
                               }
                             ]
                           },
-                          "entryId": {
+                          "representedPerson": {
                             "type": "string",
-                            "maxLength": 128,
-                            "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                           },
-                          "actionId": {
-                            "type": "string",
-                            "pattern": "^[a-z][a-z0-9_]{0,63}$"
-                          }
-                        },
-                        "required": [
-                          "origin",
-                          "scope",
-                          "entryId",
-                          "actionId"
-                        ],
-                        "additionalProperties": false
-                      },
-                      "version": {
-                        "type": "string",
-                        "pattern": "^sha256:[a-f0-9]{64}$"
-                      },
-                      "bindingRevision": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": 9007199254740991
-                      },
-                      "requestId": {
-                        "type": "string",
-                        "format": "uuid",
-                        "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                      },
-                      "turnId": {
-                        "type": "string",
-                        "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                      },
-                      "actor": {
-                        "anyOf": [
-                          {
+                          "requiredApprover": {
                             "type": "object",
                             "properties": {
                               "kind": {
                                 "type": "string",
-                                "const": "user"
+                                "const": "responsible-person-or-admin"
                               },
-                              "id": {
+                              "responsibleUserId": {
                                 "type": "string",
                                 "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                               }
                             },
                             "required": [
                               "kind",
-                              "id"
-                            ],
-                            "additionalProperties": false
-                          },
-                          {
-                            "type": "object",
-                            "properties": {
-                              "kind": {
-                                "type": "string",
-                                "enum": [
-                                  "agent",
-                                  "integration",
-                                  "system"
-                                ]
-                              },
-                              "id": {
-                                "type": "string",
-                                "minLength": 1
-                              },
-                              "responsibleUserId": {
-                                "anyOf": [
-                                  {
-                                    "type": "string",
-                                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                                  },
-                                  {
-                                    "type": "null"
-                                  }
-                                ]
-                              }
-                            },
-                            "required": [
-                              "kind",
-                              "id",
                               "responsibleUserId"
                             ],
                             "additionalProperties": false
                           },
-                          {
+                          "effect": {
+                            "type": "string",
+                            "enum": [
+                              "read",
+                              "write"
+                            ]
+                          },
+                          "accountId": {
+                            "type": "string"
+                          },
+                          "endpoint": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 512
+                          },
+                          "url": {
+                            "type": "string"
+                          },
+                          "method": {
+                            "type": "string",
+                            "enum": [
+                              "GET",
+                              "POST",
+                              "PUT",
+                              "PATCH",
+                              "DELETE"
+                            ]
+                          },
+                          "targets": {
                             "type": "object",
-                            "properties": {
-                              "kind": {
-                                "type": "string",
-                                "const": "automation"
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {
+                              "$ref": "#/$defs/__schema0"
+                            }
+                          },
+                          "constants": {
+                            "type": "array",
+                            "items": {
+                              "type": "object",
+                              "properties": {
+                                "place": {
+                                  "type": "string",
+                                  "enum": [
+                                    "path",
+                                    "query",
+                                    "header",
+                                    "body"
+                                  ]
+                                },
+                                "name": {
+                                  "type": "string"
+                                },
+                                "value": {
+                                  "type": [
+                                    "string",
+                                    "number",
+                                    "boolean"
+                                  ]
+                                }
                               },
-                              "id": {
-                                "type": "string",
-                                "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                              },
-                              "responsibleUserId": {
-                                "anyOf": [
+                              "required": [
+                                "place",
+                                "name",
+                                "value"
+                              ],
+                              "additionalProperties": false
+                            }
+                          },
+                          "arguments": {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {
+                              "$ref": "#/$defs/__schema1"
+                            }
+                          },
+                          "conditionalWrite": {
+                            "anyOf": [
+                              {
+                                "oneOf": [
                                   {
-                                    "type": "string",
-                                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                    "type": "object",
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string",
+                                        "const": "header"
+                                      },
+                                      "name": {
+                                        "type": "string",
+                                        "enum": [
+                                          "If-Match",
+                                          "If-None-Match",
+                                          "If-Unmodified-Since"
+                                        ]
+                                      },
+                                      "inputField": {
+                                        "type": "string",
+                                        "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$"
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "name",
+                                      "inputField"
+                                    ],
+                                    "additionalProperties": false
                                   },
                                   {
-                                    "type": "null"
+                                    "type": "object",
+                                    "properties": {
+                                      "kind": {
+                                        "type": "string",
+                                        "const": "body-field"
+                                      },
+                                      "field": {
+                                        "type": "string",
+                                        "minLength": 1,
+                                        "maxLength": 128
+                                      }
+                                    },
+                                    "required": [
+                                      "kind",
+                                      "field"
+                                    ],
+                                    "additionalProperties": false
                                   }
                                 ]
+                              },
+                              {
+                                "type": "null"
                               }
-                            },
-                            "required": [
-                              "kind",
-                              "id",
-                              "responsibleUserId"
-                            ],
-                            "additionalProperties": false
-                          }
-                        ]
-                      },
-                      "representedPerson": {
-                        "type": "string",
-                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                      },
-                      "requiredApprover": {
-                        "type": "object",
-                        "properties": {
-                          "kind": {
-                            "type": "string",
-                            "const": "responsible-person-or-admin"
+                            ]
                           },
-                          "responsibleUserId": {
-                            "type": "string",
-                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          "consequence": {
+                            "type": "string"
                           }
                         },
                         "required": [
-                          "kind",
-                          "responsibleUserId"
+                          "key",
+                          "version",
+                          "bindingRevision",
+                          "requestId",
+                          "turnId",
+                          "actor",
+                          "representedPerson",
+                          "requiredApprover",
+                          "effect",
+                          "accountId",
+                          "endpoint",
+                          "url",
+                          "method",
+                          "targets",
+                          "constants",
+                          "arguments",
+                          "conditionalWrite",
+                          "consequence"
                         ],
                         "additionalProperties": false
                       },
-                      "effect": {
-                        "type": "string",
-                        "enum": [
-                          "read",
-                          "write"
-                        ]
-                      },
-                      "accountId": {
-                        "type": "string"
-                      },
-                      "endpoint": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": 512
-                      },
-                      "url": {
-                        "type": "string"
-                      },
-                      "method": {
-                        "type": "string",
-                        "enum": [
-                          "GET",
-                          "POST",
-                          "PUT",
-                          "PATCH",
-                          "DELETE"
-                        ]
-                      },
-                      "targets": {
+                      {
                         "type": "object",
-                        "propertyNames": {
-                          "type": "string"
-                        },
-                        "additionalProperties": {
-                          "$ref": "#/$defs/__schema0"
-                        }
-                      },
-                      "constants": {
-                        "type": "array",
-                        "items": {
-                          "type": "object",
-                          "properties": {
-                            "place": {
-                              "type": "string",
-                              "enum": [
-                                "path",
-                                "query",
-                                "header",
-                                "body"
-                              ]
+                        "properties": {
+                          "key": {
+                            "type": "object",
+                            "properties": {
+                              "origin": {
+                                "type": "string",
+                                "const": "app"
+                              },
+                              "appId": {
+                                "type": "string",
+                                "minLength": 1,
+                                "maxLength": 128
+                              },
+                              "actionId": {
+                                "type": "string",
+                                "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                              }
                             },
-                            "name": {
-                              "type": "string"
-                            },
-                            "value": {
-                              "type": [
-                                "string",
-                                "number",
-                                "boolean"
-                              ]
-                            }
+                            "required": [
+                              "origin",
+                              "appId",
+                              "actionId"
+                            ],
+                            "additionalProperties": false
                           },
-                          "required": [
-                            "place",
-                            "name",
-                            "value"
-                          ],
-                          "additionalProperties": false
-                        }
-                      },
-                      "arguments": {
-                        "type": "object",
-                        "propertyNames": {
-                          "type": "string"
-                        },
-                        "additionalProperties": {
-                          "$ref": "#/$defs/__schema1"
-                        }
-                      },
-                      "conditionalWrite": {
-                        "anyOf": [
-                          {
+                          "version": {
+                            "type": "string",
+                            "pattern": "^sha256:[a-f0-9]{64}$"
+                          },
+                          "bindingRevision": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "maximum": 9007199254740991
+                          },
+                          "requestId": {
+                            "type": "string",
+                            "format": "uuid",
+                            "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                          },
+                          "turnId": {
+                            "type": "string",
+                            "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "actor": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "user"
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "id"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "enum": [
+                                      "agent",
+                                      "integration",
+                                      "system"
+                                    ]
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "minLength": 1
+                                  },
+                                  "responsibleUserId": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string",
+                                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "id",
+                                  "responsibleUserId"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "kind": {
+                                    "type": "string",
+                                    "const": "automation"
+                                  },
+                                  "id": {
+                                    "type": "string",
+                                    "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                  },
+                                  "responsibleUserId": {
+                                    "anyOf": [
+                                      {
+                                        "type": "string",
+                                        "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                      },
+                                      {
+                                        "type": "null"
+                                      }
+                                    ]
+                                  }
+                                },
+                                "required": [
+                                  "kind",
+                                  "id",
+                                  "responsibleUserId"
+                                ],
+                                "additionalProperties": false
+                              }
+                            ]
+                          },
+                          "representedPerson": {
+                            "type": "string",
+                            "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                          },
+                          "requiredApprover": {
                             "oneOf": [
                               {
                                 "type": "object",
                                 "properties": {
                                   "kind": {
                                     "type": "string",
-                                    "const": "header"
+                                    "const": "responsible-person"
                                   },
-                                  "name": {
+                                  "responsibleUserId": {
                                     "type": "string",
-                                    "enum": [
-                                      "If-Match",
-                                      "If-None-Match",
-                                      "If-Unmodified-Since"
-                                    ]
-                                  },
-                                  "inputField": {
-                                    "type": "string",
-                                    "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$"
+                                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                   }
                                 },
                                 "required": [
                                   "kind",
-                                  "name",
-                                  "inputField"
+                                  "responsibleUserId"
                                 ],
                                 "additionalProperties": false
                               },
@@ -44640,52 +45526,68 @@
                                 "properties": {
                                   "kind": {
                                     "type": "string",
-                                    "const": "body-field"
+                                    "const": "responsible-person-or-admin"
                                   },
-                                  "field": {
+                                  "responsibleUserId": {
                                     "type": "string",
-                                    "minLength": 1,
-                                    "maxLength": 128
+                                    "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                   }
                                 },
                                 "required": [
                                   "kind",
-                                  "field"
+                                  "responsibleUserId"
                                 ],
                                 "additionalProperties": false
                               }
                             ]
                           },
-                          {
-                            "type": "null"
+                          "effect": {
+                            "type": "string",
+                            "enum": [
+                              "read",
+                              "write"
+                            ]
+                          },
+                          "appTitle": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "minLength": 1
+                          },
+                          "arguments": {
+                            "type": "object",
+                            "propertyNames": {
+                              "type": "string"
+                            },
+                            "additionalProperties": {
+                              "$ref": "#/$defs/__schema2"
+                            }
+                          },
+                          "consequence": {
+                            "type": "string",
+                            "minLength": 1
                           }
-                        ]
-                      },
-                      "consequence": {
-                        "type": "string"
+                        },
+                        "required": [
+                          "key",
+                          "version",
+                          "bindingRevision",
+                          "requestId",
+                          "turnId",
+                          "actor",
+                          "representedPerson",
+                          "requiredApprover",
+                          "effect",
+                          "appTitle",
+                          "purpose",
+                          "arguments",
+                          "consequence"
+                        ],
+                        "additionalProperties": false
                       }
-                    },
-                    "required": [
-                      "key",
-                      "version",
-                      "bindingRevision",
-                      "requestId",
-                      "turnId",
-                      "actor",
-                      "representedPerson",
-                      "requiredApprover",
-                      "effect",
-                      "accountId",
-                      "endpoint",
-                      "url",
-                      "method",
-                      "targets",
-                      "constants",
-                      "arguments",
-                      "conditionalWrite",
-                      "consequence"
-                    ],
-                    "additionalProperties": false
+                    ]
                   }
                 },
                 "required": [
@@ -44806,6 +45708,37 @@
                 },
                 "additionalProperties": {
                   "$ref": "#/$defs/__schema1"
+                }
+              }
+            ]
+          },
+          "__schema2": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/__schema2"
+                }
+              },
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/__schema2"
                 }
               }
             ]
@@ -60872,6 +61805,16 @@
               "hasRunningDescendants": {
                 "type": "boolean"
               },
+              "enabledAutomationCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "connectedChannelCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
               "hiddenWorkNotice": {
                 "type": "string",
                 "minLength": 1
@@ -69738,6 +70681,17 @@
                     },
                     "removedAt": {
                       "type": "null"
+                    },
+                    "displayName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "required": [
@@ -69804,6 +70758,9 @@
                     "removedAt": {
                       "type": "string",
                       "minLength": 1
+                    },
+                    "displayName": {
+                      "type": "null"
                     }
                   },
                   "required": [
@@ -69906,6 +70863,39 @@
                     },
                     "revokedAt": {
                       "type": "null"
+                    },
+                    "workspaceName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inviterName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inviteeName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "required": [
@@ -69979,6 +70969,15 @@
                     },
                     "revokedAt": {
                       "type": "null"
+                    },
+                    "workspaceName": {
+                      "type": "null"
+                    },
+                    "inviterName": {
+                      "type": "null"
+                    },
+                    "inviteeName": {
+                      "type": "null"
                     }
                   },
                   "required": [
@@ -70046,6 +71045,39 @@
                     },
                     "revokedAt": {
                       "type": "null"
+                    },
+                    "workspaceName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inviterName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inviteeName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "required": [
@@ -70112,6 +71144,15 @@
                       "minLength": 1
                     },
                     "revokedAt": {
+                      "type": "null"
+                    },
+                    "workspaceName": {
+                      "type": "null"
+                    },
+                    "inviterName": {
+                      "type": "null"
+                    },
+                    "inviteeName": {
                       "type": "null"
                     }
                   },
@@ -70187,6 +71228,15 @@
                     "revokedAt": {
                       "type": "string",
                       "minLength": 1
+                    },
+                    "workspaceName": {
+                      "type": "null"
+                    },
+                    "inviterName": {
+                      "type": "null"
+                    },
+                    "inviteeName": {
+                      "type": "null"
                     }
                   },
                   "required": [
@@ -70688,6 +71738,39 @@
                     },
                     "revokedAt": {
                       "type": "null"
+                    },
+                    "workspaceName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inviterName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inviteeName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "required": [
@@ -70761,6 +71844,15 @@
                     },
                     "revokedAt": {
                       "type": "null"
+                    },
+                    "workspaceName": {
+                      "type": "null"
+                    },
+                    "inviterName": {
+                      "type": "null"
+                    },
+                    "inviteeName": {
+                      "type": "null"
                     }
                   },
                   "required": [
@@ -70828,6 +71920,39 @@
                     },
                     "revokedAt": {
                       "type": "null"
+                    },
+                    "workspaceName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inviterName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inviteeName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "required": [
@@ -70894,6 +72019,15 @@
                       "minLength": 1
                     },
                     "revokedAt": {
+                      "type": "null"
+                    },
+                    "workspaceName": {
+                      "type": "null"
+                    },
+                    "inviterName": {
+                      "type": "null"
+                    },
+                    "inviteeName": {
                       "type": "null"
                     }
                   },
@@ -70969,6 +72103,15 @@
                     "revokedAt": {
                       "type": "string",
                       "minLength": 1
+                    },
+                    "workspaceName": {
+                      "type": "null"
+                    },
+                    "inviterName": {
+                      "type": "null"
+                    },
+                    "inviteeName": {
+                      "type": "null"
                     }
                   },
                   "required": [
@@ -74485,6 +75628,16 @@
               "hasRunningDescendants": {
                 "type": "boolean"
               },
+              "enabledAutomationCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "connectedChannelCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
               "hiddenWorkNotice": {
                 "type": "string",
                 "minLength": 1
@@ -74835,6 +75988,16 @@
               },
               "hasRunningDescendants": {
                 "type": "boolean"
+              },
+              "enabledAutomationCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "connectedChannelCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
               },
               "hiddenWorkNotice": {
                 "type": "string",
@@ -120736,27 +121899,105 @@
                           "type": "string"
                         },
                         "action": {
-                          "type": "object",
-                          "properties": {
-                            "key": {
+                          "anyOf": [
+                            {
                               "type": "object",
                               "properties": {
-                                "origin": {
-                                  "type": "string",
-                                  "const": "connector"
+                                "key": {
+                                  "type": "object",
+                                  "properties": {
+                                    "origin": {
+                                      "type": "string",
+                                      "const": "connector"
+                                    },
+                                    "scope": {
+                                      "oneOf": [
+                                        {
+                                          "type": "object",
+                                          "properties": {
+                                            "kind": {
+                                              "type": "string",
+                                              "const": "server"
+                                            }
+                                          },
+                                          "required": [
+                                            "kind"
+                                          ],
+                                          "additionalProperties": false
+                                        },
+                                        {
+                                          "type": "object",
+                                          "properties": {
+                                            "kind": {
+                                              "type": "string",
+                                              "const": "workspace"
+                                            },
+                                            "workspaceId": {
+                                              "type": "string",
+                                              "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                            }
+                                          },
+                                          "required": [
+                                            "kind",
+                                            "workspaceId"
+                                          ],
+                                          "additionalProperties": false
+                                        }
+                                      ]
+                                    },
+                                    "entryId": {
+                                      "type": "string",
+                                      "maxLength": 128,
+                                      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+                                    },
+                                    "actionId": {
+                                      "type": "string",
+                                      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                                    }
+                                  },
+                                  "required": [
+                                    "origin",
+                                    "scope",
+                                    "entryId",
+                                    "actionId"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "scope": {
-                                  "oneOf": [
+                                "version": {
+                                  "type": "string",
+                                  "pattern": "^sha256:[a-f0-9]{64}$"
+                                },
+                                "bindingRevision": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 9007199254740991
+                                },
+                                "requestId": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                },
+                                "turnId": {
+                                  "type": "string",
+                                  "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "actor": {
+                                  "anyOf": [
                                     {
                                       "type": "object",
                                       "properties": {
                                         "kind": {
                                           "type": "string",
-                                          "const": "server"
+                                          "const": "user"
+                                        },
+                                        "id": {
+                                          "type": "string",
+                                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                         }
                                       },
                                       "required": [
-                                        "kind"
+                                        "kind",
+                                        "id"
                                       ],
                                       "additionalProperties": false
                                     },
@@ -120765,272 +122006,403 @@
                                       "properties": {
                                         "kind": {
                                           "type": "string",
-                                          "const": "workspace"
+                                          "enum": [
+                                            "agent",
+                                            "integration",
+                                            "system"
+                                          ]
                                         },
-                                        "workspaceId": {
+                                        "id": {
                                           "type": "string",
-                                          "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                          "minLength": 1
+                                        },
+                                        "responsibleUserId": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string",
+                                              "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
                                         }
                                       },
                                       "required": [
                                         "kind",
-                                        "workspaceId"
+                                        "id",
+                                        "responsibleUserId"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "kind": {
+                                          "type": "string",
+                                          "const": "automation"
+                                        },
+                                        "id": {
+                                          "type": "string",
+                                          "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                        },
+                                        "responsibleUserId": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string",
+                                              "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
+                                        }
+                                      },
+                                      "required": [
+                                        "kind",
+                                        "id",
+                                        "responsibleUserId"
                                       ],
                                       "additionalProperties": false
                                     }
                                   ]
                                 },
-                                "entryId": {
+                                "representedPerson": {
                                   "type": "string",
-                                  "maxLength": 128,
-                                  "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+                                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                 },
-                                "actionId": {
-                                  "type": "string",
-                                  "pattern": "^[a-z][a-z0-9_]{0,63}$"
-                                }
-                              },
-                              "required": [
-                                "origin",
-                                "scope",
-                                "entryId",
-                                "actionId"
-                              ],
-                              "additionalProperties": false
-                            },
-                            "version": {
-                              "type": "string",
-                              "pattern": "^sha256:[a-f0-9]{64}$"
-                            },
-                            "bindingRevision": {
-                              "type": "integer",
-                              "minimum": 0,
-                              "maximum": 9007199254740991
-                            },
-                            "requestId": {
-                              "type": "string",
-                              "format": "uuid",
-                              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
-                            },
-                            "turnId": {
-                              "type": "string",
-                              "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                            },
-                            "actor": {
-                              "anyOf": [
-                                {
+                                "requiredApprover": {
                                   "type": "object",
                                   "properties": {
                                     "kind": {
                                       "type": "string",
-                                      "const": "user"
+                                      "const": "responsible-person-or-admin"
                                     },
-                                    "id": {
+                                    "responsibleUserId": {
                                       "type": "string",
                                       "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                     }
                                   },
                                   "required": [
                                     "kind",
-                                    "id"
-                                  ],
-                                  "additionalProperties": false
-                                },
-                                {
-                                  "type": "object",
-                                  "properties": {
-                                    "kind": {
-                                      "type": "string",
-                                      "enum": [
-                                        "agent",
-                                        "integration",
-                                        "system"
-                                      ]
-                                    },
-                                    "id": {
-                                      "type": "string",
-                                      "minLength": 1
-                                    },
-                                    "responsibleUserId": {
-                                      "anyOf": [
-                                        {
-                                          "type": "string",
-                                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                                        },
-                                        {
-                                          "type": "null"
-                                        }
-                                      ]
-                                    }
-                                  },
-                                  "required": [
-                                    "kind",
-                                    "id",
                                     "responsibleUserId"
                                   ],
                                   "additionalProperties": false
                                 },
-                                {
+                                "effect": {
+                                  "type": "string",
+                                  "enum": [
+                                    "read",
+                                    "write"
+                                  ]
+                                },
+                                "accountId": {
+                                  "type": "string"
+                                },
+                                "endpoint": {
+                                  "type": "string",
+                                  "minLength": 1,
+                                  "maxLength": 512
+                                },
+                                "url": {
+                                  "type": "string"
+                                },
+                                "method": {
+                                  "type": "string",
+                                  "enum": [
+                                    "GET",
+                                    "POST",
+                                    "PUT",
+                                    "PATCH",
+                                    "DELETE"
+                                  ]
+                                },
+                                "targets": {
                                   "type": "object",
-                                  "properties": {
-                                    "kind": {
-                                      "type": "string",
-                                      "const": "automation"
+                                  "propertyNames": {
+                                    "type": "string"
+                                  },
+                                  "additionalProperties": {
+                                    "$ref": "#/$defs/__schema0"
+                                  }
+                                },
+                                "constants": {
+                                  "type": "array",
+                                  "items": {
+                                    "type": "object",
+                                    "properties": {
+                                      "place": {
+                                        "type": "string",
+                                        "enum": [
+                                          "path",
+                                          "query",
+                                          "header",
+                                          "body"
+                                        ]
+                                      },
+                                      "name": {
+                                        "type": "string"
+                                      },
+                                      "value": {
+                                        "type": [
+                                          "string",
+                                          "number",
+                                          "boolean"
+                                        ]
+                                      }
                                     },
-                                    "id": {
-                                      "type": "string",
-                                      "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                                    },
-                                    "responsibleUserId": {
-                                      "anyOf": [
+                                    "required": [
+                                      "place",
+                                      "name",
+                                      "value"
+                                    ],
+                                    "additionalProperties": false
+                                  }
+                                },
+                                "arguments": {
+                                  "type": "object",
+                                  "propertyNames": {
+                                    "type": "string"
+                                  },
+                                  "additionalProperties": {
+                                    "$ref": "#/$defs/__schema1"
+                                  }
+                                },
+                                "conditionalWrite": {
+                                  "anyOf": [
+                                    {
+                                      "oneOf": [
                                         {
-                                          "type": "string",
-                                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                          "type": "object",
+                                          "properties": {
+                                            "kind": {
+                                              "type": "string",
+                                              "const": "header"
+                                            },
+                                            "name": {
+                                              "type": "string",
+                                              "enum": [
+                                                "If-Match",
+                                                "If-None-Match",
+                                                "If-Unmodified-Since"
+                                              ]
+                                            },
+                                            "inputField": {
+                                              "type": "string",
+                                              "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$"
+                                            }
+                                          },
+                                          "required": [
+                                            "kind",
+                                            "name",
+                                            "inputField"
+                                          ],
+                                          "additionalProperties": false
                                         },
                                         {
-                                          "type": "null"
+                                          "type": "object",
+                                          "properties": {
+                                            "kind": {
+                                              "type": "string",
+                                              "const": "body-field"
+                                            },
+                                            "field": {
+                                              "type": "string",
+                                              "minLength": 1,
+                                              "maxLength": 128
+                                            }
+                                          },
+                                          "required": [
+                                            "kind",
+                                            "field"
+                                          ],
+                                          "additionalProperties": false
                                         }
                                       ]
+                                    },
+                                    {
+                                      "type": "null"
                                     }
-                                  },
-                                  "required": [
-                                    "kind",
-                                    "id",
-                                    "responsibleUserId"
-                                  ],
-                                  "additionalProperties": false
-                                }
-                              ]
-                            },
-                            "representedPerson": {
-                              "type": "string",
-                              "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
-                            },
-                            "requiredApprover": {
-                              "type": "object",
-                              "properties": {
-                                "kind": {
-                                  "type": "string",
-                                  "const": "responsible-person-or-admin"
+                                  ]
                                 },
-                                "responsibleUserId": {
-                                  "type": "string",
-                                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                "consequence": {
+                                  "type": "string"
                                 }
                               },
                               "required": [
-                                "kind",
-                                "responsibleUserId"
+                                "key",
+                                "version",
+                                "bindingRevision",
+                                "requestId",
+                                "turnId",
+                                "actor",
+                                "representedPerson",
+                                "requiredApprover",
+                                "effect",
+                                "accountId",
+                                "endpoint",
+                                "url",
+                                "method",
+                                "targets",
+                                "constants",
+                                "arguments",
+                                "conditionalWrite",
+                                "consequence"
                               ],
                               "additionalProperties": false
                             },
-                            "effect": {
-                              "type": "string",
-                              "enum": [
-                                "read",
-                                "write"
-                              ]
-                            },
-                            "accountId": {
-                              "type": "string"
-                            },
-                            "endpoint": {
-                              "type": "string",
-                              "minLength": 1,
-                              "maxLength": 512
-                            },
-                            "url": {
-                              "type": "string"
-                            },
-                            "method": {
-                              "type": "string",
-                              "enum": [
-                                "GET",
-                                "POST",
-                                "PUT",
-                                "PATCH",
-                                "DELETE"
-                              ]
-                            },
-                            "targets": {
+                            {
                               "type": "object",
-                              "propertyNames": {
-                                "type": "string"
-                              },
-                              "additionalProperties": {
-                                "$ref": "#/$defs/__schema0"
-                              }
-                            },
-                            "constants": {
-                              "type": "array",
-                              "items": {
-                                "type": "object",
-                                "properties": {
-                                  "place": {
-                                    "type": "string",
-                                    "enum": [
-                                      "path",
-                                      "query",
-                                      "header",
-                                      "body"
-                                    ]
+                              "properties": {
+                                "key": {
+                                  "type": "object",
+                                  "properties": {
+                                    "origin": {
+                                      "type": "string",
+                                      "const": "app"
+                                    },
+                                    "appId": {
+                                      "type": "string",
+                                      "minLength": 1,
+                                      "maxLength": 128
+                                    },
+                                    "actionId": {
+                                      "type": "string",
+                                      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+                                    }
                                   },
-                                  "name": {
-                                    "type": "string"
-                                  },
-                                  "value": {
-                                    "type": [
-                                      "string",
-                                      "number",
-                                      "boolean"
-                                    ]
-                                  }
+                                  "required": [
+                                    "origin",
+                                    "appId",
+                                    "actionId"
+                                  ],
+                                  "additionalProperties": false
                                 },
-                                "required": [
-                                  "place",
-                                  "name",
-                                  "value"
-                                ],
-                                "additionalProperties": false
-                              }
-                            },
-                            "arguments": {
-                              "type": "object",
-                              "propertyNames": {
-                                "type": "string"
-                              },
-                              "additionalProperties": {
-                                "$ref": "#/$defs/__schema1"
-                              }
-                            },
-                            "conditionalWrite": {
-                              "anyOf": [
-                                {
+                                "version": {
+                                  "type": "string",
+                                  "pattern": "^sha256:[a-f0-9]{64}$"
+                                },
+                                "bindingRevision": {
+                                  "type": "integer",
+                                  "minimum": 0,
+                                  "maximum": 9007199254740991
+                                },
+                                "requestId": {
+                                  "type": "string",
+                                  "format": "uuid",
+                                  "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+                                },
+                                "turnId": {
+                                  "type": "string",
+                                  "pattern": "^tu_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "actor": {
+                                  "anyOf": [
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "kind": {
+                                          "type": "string",
+                                          "const": "user"
+                                        },
+                                        "id": {
+                                          "type": "string",
+                                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                        }
+                                      },
+                                      "required": [
+                                        "kind",
+                                        "id"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "kind": {
+                                          "type": "string",
+                                          "enum": [
+                                            "agent",
+                                            "integration",
+                                            "system"
+                                          ]
+                                        },
+                                        "id": {
+                                          "type": "string",
+                                          "minLength": 1
+                                        },
+                                        "responsibleUserId": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string",
+                                              "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
+                                        }
+                                      },
+                                      "required": [
+                                        "kind",
+                                        "id",
+                                        "responsibleUserId"
+                                      ],
+                                      "additionalProperties": false
+                                    },
+                                    {
+                                      "type": "object",
+                                      "properties": {
+                                        "kind": {
+                                          "type": "string",
+                                          "const": "automation"
+                                        },
+                                        "id": {
+                                          "type": "string",
+                                          "pattern": "^auto_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                        },
+                                        "responsibleUserId": {
+                                          "anyOf": [
+                                            {
+                                              "type": "string",
+                                              "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ]
+                                        }
+                                      },
+                                      "required": [
+                                        "kind",
+                                        "id",
+                                        "responsibleUserId"
+                                      ],
+                                      "additionalProperties": false
+                                    }
+                                  ]
+                                },
+                                "representedPerson": {
+                                  "type": "string",
+                                  "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+                                },
+                                "requiredApprover": {
                                   "oneOf": [
                                     {
                                       "type": "object",
                                       "properties": {
                                         "kind": {
                                           "type": "string",
-                                          "const": "header"
+                                          "const": "responsible-person"
                                         },
-                                        "name": {
+                                        "responsibleUserId": {
                                           "type": "string",
-                                          "enum": [
-                                            "If-Match",
-                                            "If-None-Match",
-                                            "If-Unmodified-Since"
-                                          ]
-                                        },
-                                        "inputField": {
-                                          "type": "string",
-                                          "pattern": "^[a-zA-Z][a-zA-Z0-9_]{0,63}$"
+                                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                         }
                                       },
                                       "required": [
                                         "kind",
-                                        "name",
-                                        "inputField"
+                                        "responsibleUserId"
                                       ],
                                       "additionalProperties": false
                                     },
@@ -121039,52 +122411,68 @@
                                       "properties": {
                                         "kind": {
                                           "type": "string",
-                                          "const": "body-field"
+                                          "const": "responsible-person-or-admin"
                                         },
-                                        "field": {
+                                        "responsibleUserId": {
                                           "type": "string",
-                                          "minLength": 1,
-                                          "maxLength": 128
+                                          "pattern": "^usr_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
                                         }
                                       },
                                       "required": [
                                         "kind",
-                                        "field"
+                                        "responsibleUserId"
                                       ],
                                       "additionalProperties": false
                                     }
                                   ]
                                 },
-                                {
-                                  "type": "null"
+                                "effect": {
+                                  "type": "string",
+                                  "enum": [
+                                    "read",
+                                    "write"
+                                  ]
+                                },
+                                "appTitle": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "purpose": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "arguments": {
+                                  "type": "object",
+                                  "propertyNames": {
+                                    "type": "string"
+                                  },
+                                  "additionalProperties": {
+                                    "$ref": "#/$defs/__schema2"
+                                  }
+                                },
+                                "consequence": {
+                                  "type": "string",
+                                  "minLength": 1
                                 }
-                              ]
-                            },
-                            "consequence": {
-                              "type": "string"
+                              },
+                              "required": [
+                                "key",
+                                "version",
+                                "bindingRevision",
+                                "requestId",
+                                "turnId",
+                                "actor",
+                                "representedPerson",
+                                "requiredApprover",
+                                "effect",
+                                "appTitle",
+                                "purpose",
+                                "arguments",
+                                "consequence"
+                              ],
+                              "additionalProperties": false
                             }
-                          },
-                          "required": [
-                            "key",
-                            "version",
-                            "bindingRevision",
-                            "requestId",
-                            "turnId",
-                            "actor",
-                            "representedPerson",
-                            "requiredApprover",
-                            "effect",
-                            "accountId",
-                            "endpoint",
-                            "url",
-                            "method",
-                            "targets",
-                            "constants",
-                            "arguments",
-                            "conditionalWrite",
-                            "consequence"
-                          ],
-                          "additionalProperties": false
+                          ]
                         }
                       },
                       "required": [
@@ -121264,6 +122652,37 @@
                 },
                 "additionalProperties": {
                   "$ref": "#/$defs/__schema1"
+                }
+              }
+            ]
+          },
+          "__schema2": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              },
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/__schema2"
+                }
+              },
+              {
+                "type": "object",
+                "propertyNames": {
+                  "type": "string"
+                },
+                "additionalProperties": {
+                  "$ref": "#/$defs/__schema2"
                 }
               }
             ]
@@ -176780,6 +178199,16 @@
               "hasRunningDescendants": {
                 "type": "boolean"
               },
+              "enabledAutomationCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "connectedChannelCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
               "hiddenWorkNotice": {
                 "type": "string",
                 "minLength": 1
@@ -189354,6 +190783,16 @@
               },
               "hasRunningDescendants": {
                 "type": "boolean"
+              },
+              "enabledAutomationCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "connectedChannelCount": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
               },
               "hiddenWorkNotice": {
                 "type": "string",
@@ -292781,6 +294220,39 @@
                     },
                     "revokedAt": {
                       "type": "null"
+                    },
+                    "workspaceName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inviterName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inviteeName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "required": [
@@ -292854,6 +294326,15 @@
                     },
                     "revokedAt": {
                       "type": "null"
+                    },
+                    "workspaceName": {
+                      "type": "null"
+                    },
+                    "inviterName": {
+                      "type": "null"
+                    },
+                    "inviteeName": {
+                      "type": "null"
                     }
                   },
                   "required": [
@@ -292921,6 +294402,39 @@
                     },
                     "revokedAt": {
                       "type": "null"
+                    },
+                    "workspaceName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inviterName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "inviteeName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "required": [
@@ -292987,6 +294501,15 @@
                       "minLength": 1
                     },
                     "revokedAt": {
+                      "type": "null"
+                    },
+                    "workspaceName": {
+                      "type": "null"
+                    },
+                    "inviterName": {
+                      "type": "null"
+                    },
+                    "inviteeName": {
                       "type": "null"
                     }
                   },
@@ -293062,6 +294585,15 @@
                     "revokedAt": {
                       "type": "string",
                       "minLength": 1
+                    },
+                    "workspaceName": {
+                      "type": "null"
+                    },
+                    "inviterName": {
+                      "type": "null"
+                    },
+                    "inviteeName": {
+                      "type": "null"
                     }
                   },
                   "required": [
@@ -293145,6 +294677,17 @@
                     },
                     "removedAt": {
                       "type": "null"
+                    },
+                    "displayName": {
+                      "anyOf": [
+                        {
+                          "type": "string",
+                          "minLength": 1
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
                     }
                   },
                   "required": [
@@ -293211,6 +294754,9 @@
                     "removedAt": {
                       "type": "string",
                       "minLength": 1
+                    },
+                    "displayName": {
+                      "type": "null"
                     }
                   },
                   "required": [
@@ -295713,5 +297259,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:1a13b6b46b016e6a74b23feef765ea423718dfbd13aa9378934394d52bdc99d7"
+  "x-openkit-source-digest": "sha256:e6956da512bcd89336d0f85a28279a14ae8b3e87a218a3cb5e0f230c05d3a3d9"
 }

@@ -16,7 +16,10 @@ import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
 import { grantChannelToken, readChannelTokens } from '../auth/channel-token-storage.js';
 import type { Actor } from '../auth/identity.js';
-import { resolveWorkspaceAuthoritySnapshot } from '../auth/identity-port.js';
+import {
+  lookupActiveDisplayNamesOffMain,
+  resolveWorkspaceAuthoritySnapshot,
+} from '../auth/identity-port.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { workspaceAuthority } from '../operation-admission.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
@@ -113,18 +116,46 @@ function unwrapDesktop<T>(result: T | DesktopProblem): T {
   return result;
 }
 
-const projectOffer = (offer: PendingDesktopOffer): DesktopOfferView => ({
-  id: offer.id,
-  binding: offer.binding,
-  owner: offer.owner,
-  workspaceId: offer.workspace,
-  first: { user: offer.first.user, grant: offer.first.grant },
-  peerUser: offer.peerUser,
-  second: offer.second ? { user: offer.second.user, grant: offer.second.grant } : null,
-  sendLimit: offer.sendLimit,
-  replacesId: offer.replacesId,
-  expiresAt: offer.expiresAt,
-});
+function offerDisplayUserIds(offer: PendingDesktopOffer): readonly string[] {
+  return [offer.first.user, offer.peerUser, ...(offer.second ? [offer.second.user] : [])];
+}
+
+function formatOfferView(
+  offer: PendingDesktopOffer,
+  names: ReadonlyMap<string, string | null>
+): DesktopOfferView {
+  return {
+    id: offer.id,
+    binding: offer.binding,
+    owner: offer.owner,
+    workspaceId: offer.workspace,
+    first: {
+      user: offer.first.user,
+      displayName: names.get(offer.first.user) ?? null,
+      grant: offer.first.grant,
+    },
+    peerUser: offer.peerUser,
+    peerDisplayName: names.get(offer.peerUser) ?? null,
+    second: offer.second
+      ? {
+          user: offer.second.user,
+          displayName: names.get(offer.second.user) ?? null,
+          grant: offer.second.grant,
+        }
+      : null,
+    sendLimit: offer.sendLimit,
+    replacesId: offer.replacesId,
+    expiresAt: offer.expiresAt,
+  };
+}
+
+async function projectOffer(
+  dataRoot: string,
+  offer: PendingDesktopOffer
+): Promise<DesktopOfferView> {
+  const names = await lookupActiveDisplayNamesOffMain(dataRoot, offerDisplayUserIds(offer));
+  return formatOfferView(offer, names);
+}
 
 function desktopTokenAuthority(
   pair: DesktopPair,
@@ -476,7 +507,7 @@ export function createDesktopPairOperations({
     return current;
   }
 
-  async function projectPair(pair: DesktopPair, actor: Actor): Promise<DesktopPairView> {
+  async function preparePairProjection(pair: DesktopPair, actor: Actor) {
     const [end0, end1] = pair.ends;
     const workspaceId = end0.workspace;
     const [tokens, usageRaw] = await Promise.all([
@@ -486,7 +517,7 @@ export function createDesktopPairOperations({
     const usage = unwrapDesktop(usageRaw);
     const now = new Date();
     const tokenAuth = desktopTokenAuthority(pair, tokens, now, pair.owner === actor.userId);
-    const endProblem = await withWorkerWorkspaceMembership(
+    const { endProblem, visibleUserIds } = await withWorkerWorkspaceMembership(
       admission,
       {
         ...workspaceAuthority(admission, actor),
@@ -497,14 +528,35 @@ export function createDesktopPairOperations({
         extraTokenIds: [end0.grant, end1.grant],
       },
       () => {
-        if (runtimeConfig.refusesChannels(workspaceId)) return REFUSED_WORKSPACE;
+        const visible = new Set<string>();
+        for (const end of [end0, end1]) {
+          if (
+            end.user === actor.userId ||
+            (isCanonicalUserActive(admission, end.user) &&
+              currentMembershipId(admission, workspaceId, end.user) !== null)
+          ) {
+            visible.add(end.user);
+          }
+        }
+        if (runtimeConfig.refusesChannels(workspaceId)) {
+          return { endProblem: REFUSED_WORKSPACE, visibleUserIds: visible };
+        }
         const c0 = evaluateDesktopEnd(end0, 'read', now);
-        if (!c0.ok) return c0.message;
+        if (!c0.ok) return { endProblem: c0.message, visibleUserIds: visible };
         const c1 = evaluateDesktopEnd(end1, 'read', now);
-        if (!c1.ok) return c1.message;
-        return null;
+        if (!c1.ok) return { endProblem: c1.message, visibleUserIds: visible };
+        return { endProblem: null, visibleUserIds: visible };
       }
     );
+    return { pair, actor, workspaceId, usage, tokenAuth, endProblem, visibleUserIds };
+  }
+
+  function formatPairView(
+    prepared: Awaited<ReturnType<typeof preparePairProjection>>,
+    names: ReadonlyMap<string, string | null>
+  ): DesktopPairView {
+    const { pair, actor, workspaceId, usage, tokenAuth, endProblem, visibleUserIds } = prepared;
+    const [end0, end1] = pair.ends;
     const problem = tokenAuth.problem ?? endProblem;
     const mine = pair.owner === actor.userId ? 'first' : 'second';
     const pausedBy: DesktopPairView['pausedBy'] =
@@ -520,8 +572,16 @@ export function createDesktopPairOperations({
       owner: pair.owner,
       workspaceId,
       ends: [
-        { user: end0.user, grant: end0.grant },
-        { user: end1.user, grant: end1.grant },
+        {
+          user: end0.user,
+          displayName: visibleUserIds.has(end0.user) ? (names.get(end0.user) ?? null) : null,
+          grant: end0.grant,
+        },
+        {
+          user: end1.user,
+          displayName: visibleUserIds.has(end1.user) ? (names.get(end1.user) ?? null) : null,
+          grant: end1.grant,
+        },
       ],
       state,
       pausedBy,
@@ -533,6 +593,12 @@ export function createDesktopPairOperations({
       expiresAt: tokenAuth.expiresAt,
       problem,
     };
+  }
+
+  async function projectPair(pair: DesktopPair, actor: Actor): Promise<DesktopPairView> {
+    const prepared = await preparePairProjection(pair, actor);
+    const names = await lookupActiveDisplayNamesOffMain(dataRoot, prepared.visibleUserIds);
+    return formatPairView(prepared, names);
   }
 
   async function findUserPairs(userId: string): Promise<DesktopPair[]> {
@@ -632,15 +698,23 @@ export function createDesktopPairOperations({
         findUserPairs(actor.userId),
         currentOffers(actor),
       ]);
-      return {
-        pairs: (
-          await Promise.all(
-            pairs.map(async (pair) =>
-              (await memberEnd(pair, actor)) ? projectPair(pair, actor) : null
-            )
+      const preparedPairs = (
+        await Promise.all(
+          pairs.map(async (pair) =>
+            (await memberEnd(pair, actor)) ? preparePairProjection(pair, actor) : null
           )
-        ).filter((pair): pair is DesktopPairView => pair !== null),
-        offers: offers.map(projectOffer),
+        )
+      ).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+      const names = await lookupActiveDisplayNamesOffMain(dataRoot, [
+        ...preparedPairs.flatMap((entry) => [...entry.visibleUserIds]),
+        ...offers.flatMap((offer) => offerDisplayUserIds(offer)),
+      ]);
+      const projectedPairs = preparedPairs.map((entry) => formatPairView(entry, names));
+      const projectedOffers = offers.map((offer) => formatOfferView(offer, names));
+      await context.recheckAdmission?.();
+      return {
+        pairs: projectedPairs,
+        offers: projectedOffers,
       };
     },
 
@@ -663,7 +737,7 @@ export function createDesktopPairOperations({
             replacesId: input.replacesId,
           })
         );
-        return { offer: projectOffer(offer) };
+        return { offer: await projectOffer(dataRoot, offer) };
       }),
 
     'channel.pair-accept': (
@@ -689,7 +763,7 @@ export function createDesktopPairOperations({
             sendLimit: input.sendLimit,
           })
         );
-        return { offer: projectOffer(offer) };
+        return { offer: await projectOffer(dataRoot, offer) };
       }),
 
     'channel.pair-confirm': (

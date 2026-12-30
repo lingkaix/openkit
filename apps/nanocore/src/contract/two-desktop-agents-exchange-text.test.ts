@@ -84,7 +84,11 @@ async function acceptedOffer(
       peer.session
     )
   ) as OperationOutput<'channel.pair-accept'>;
-  expect(accepted.offer.second).toEqual({ user: peer.userId, grant: grantPeerId });
+  expect(accepted.offer.second).toEqual({
+    user: peer.userId,
+    displayName: peer.email.split('@')[0],
+    grant: grantPeerId,
+  });
 
   return () =>
     core.call(

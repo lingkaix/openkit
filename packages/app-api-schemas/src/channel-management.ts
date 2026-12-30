@@ -74,6 +74,7 @@ const started = z.strictObject({ channel, code: id.nullable() });
 const configured = z.strictObject({ connection, key: id.nullable() });
 const desktopEndView = z.strictObject({
   user: UserIdSchema,
+  displayName: z.string().min(1).nullable().optional(),
   grant: AccessTokenIdSchema,
 });
 const desktopPairView = z.strictObject({
@@ -99,6 +100,7 @@ const desktopPairOfferView = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   first: desktopEndView,
   peerUser: UserIdSchema,
+  peerDisplayName: z.string().min(1).nullable().optional(),
   second: desktopEndView.nullable(),
   sendLimit: z.int().positive(),
   replacesId: id.nullable(),

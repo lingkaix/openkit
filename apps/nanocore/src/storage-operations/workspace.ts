@@ -3000,11 +3000,13 @@ type ArchiveCommand = 'workspace.archive' | 'workspace.unarchive';
 type ArchiveCommit = z.output<typeof WorkspaceLifecycleArchiveCommitSchema>;
 const ArchiveModelRoleSchema = z.enum(['coordinator', 'worker', 'other']).nullable();
 const ArchiveCascadeDigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+const ArchiveConnectedChannelsSchema = z.array(z.string().min(1)).nullable();
 type ArchiveInput = {
   caller: StorageCaller;
   commit: ArchiveCommit;
   modelRole?: 'coordinator' | 'worker' | 'other' | null | undefined;
   confirmCascadeDigest?: string | undefined;
+  connectedChannelIds?: readonly string[] | null | undefined;
 };
 type ArchiveRecordResult = CoreWorkspaceRegistryRecord & {
   readonly affected?: CascadeAffectedSummary | undefined;
@@ -3253,6 +3255,7 @@ function archiveStep<const Op extends string>(
         commit?: unknown;
         modelRole?: unknown;
         confirmCascadeDigest?: unknown;
+        connectedChannelIds?: unknown;
       } | null;
       const caller = parseStorageCaller(obj?.caller);
       const parsed = WorkspaceLifecycleArchiveCommitSchema.safeParse(obj?.commit);
@@ -3285,11 +3288,20 @@ function archiveStep<const Op extends string>(
         }
         confirmCascadeDigest = parsedDigest.data;
       }
+      let connectedChannelIds: readonly string[] | null | undefined;
+      if (obj?.connectedChannelIds !== undefined) {
+        const parsedChannels = ArchiveConnectedChannelsSchema.safeParse(obj.connectedChannelIds);
+        if (!parsedChannels.success) {
+          throw refusal('invalid_request', 'workspace-archive-channels', 'validate');
+        }
+        connectedChannelIds = parsedChannels.data;
+      }
       return {
         caller,
         commit: parsed.data,
         modelRole,
         ...(confirmCascadeDigest !== undefined ? { confirmCascadeDigest } : {}),
+        ...(connectedChannelIds !== undefined ? { connectedChannelIds } : {}),
       };
     },
     bindSubject: () => 'core',
@@ -3372,9 +3384,10 @@ function archiveStep<const Op extends string>(
         const planned = planAndProjectCascadeInTx(
           ctx.ownerTx,
           { workspaceId: commit.workspaceId, action: 'workspace.archive' },
-          caller
+          caller,
+          { connectedChannelIds: input.connectedChannelIds ?? null }
         );
-        if (planned.confirmationRequired) {
+        if (planned.confirmationRequired || input.confirmCascadeDigest !== undefined) {
           if (input.confirmCascadeDigest !== planned.confirmationDigest) {
             throw new StorageOperationRefusalError('cascade_confirmation_required', {
               owner: 'Workspace',

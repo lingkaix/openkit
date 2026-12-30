@@ -5137,6 +5137,63 @@ describe('WP5 Workspace sharing schemas', () => {
         userId: 'usr_00000000-0000-7a9e-8345-2bce44a3dce0',
       }).success
     ).toBe(false);
+
+    // Authorized display labels are allowed on active members and pending/accepted invitations,
+    // and rejected when non-null on removed members or revoked/expired/declined invitations.
+    expect(
+      appApiSchemas.ListWorkspaceMembersResponseSchema.parse({
+        items: [{ ...activeOwner, displayName: 'Samira' }],
+      }).items[0]?.displayName
+    ).toBe('Samira');
+    const removedMember = {
+      ...activeOwner,
+      status: 'removed' as const,
+      isOwner: false as const,
+      removedAt: timestamp,
+    };
+    expect(
+      appApiSchemas.ListWorkspaceMembersResponseSchema.safeParse({
+        items: [{ ...removedMember, displayName: null }],
+      }).success
+    ).toBe(true);
+    expect(
+      appApiSchemas.ListWorkspaceMembersResponseSchema.safeParse({
+        items: [{ ...removedMember, displayName: 'Former Member' }],
+      }).success
+    ).toBe(false);
+    expect(
+      appApiSchemas.ListWorkspaceInvitationsResponseSchema.parse({
+        items: [
+          {
+            ...pendingInvitation,
+            workspaceName: 'Cedar',
+            inviterName: 'Samira',
+            inviteeName: null,
+          },
+        ],
+      }).items[0]
+    ).toMatchObject({ workspaceName: 'Cedar', inviterName: 'Samira', inviteeName: null });
+    for (const closed of [
+      { ...pendingInvitation, effectiveStatus: 'expired' as const },
+      { ...pendingInvitation, effectiveStatus: 'revoked' as const, revokedAt: timestamp },
+      { ...pendingInvitation, effectiveStatus: 'declined' as const, declinedAt: timestamp },
+    ]) {
+      expect(
+        appApiSchemas.ListWorkspaceInvitationsResponseSchema.safeParse({
+          items: [{ ...closed, workspaceName: null, inviterName: null, inviteeName: null }],
+        }).success
+      ).toBe(true);
+      expect(
+        appApiSchemas.ListWorkspaceInvitationsResponseSchema.safeParse({
+          items: [{ ...closed, workspaceName: 'Cedar', inviterName: null }],
+        }).success
+      ).toBe(false);
+      expect(
+        appApiSchemas.ListWorkspaceInvitationsResponseSchema.safeParse({
+          items: [{ ...closed, workspaceName: null, inviterName: 'Samira' }],
+        }).success
+      ).toBe(false);
+    }
   });
 
   it('requires one request identity and the documented CAS field for every mutation', () => {

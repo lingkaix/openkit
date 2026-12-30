@@ -345,6 +345,9 @@ type LifecycleRequest = {
 type ArchiveWorkspaceRequest = LifecycleRequest & {
   readonly modelRole: 'coordinator' | 'worker' | 'other' | null;
   readonly confirmCascadeDigest?: string | undefined;
+  readonly readWorkspaceConnectedChannels?:
+    | ((workspaceId: string) => Promise<readonly string[] | null>)
+    | undefined;
 };
 async function checkAttempt(
   dataRoot: string,
@@ -422,6 +425,9 @@ export async function archiveWorkspaceOffMain(
               readonly affected?: CascadeAffectedSummary | undefined;
             };
           };
+          const connectedChannelIds = input.readWorkspaceConnectedChannels
+            ? await input.readWorkspaceConnectedChannels(input.workspaceId)
+            : null;
           try {
             w4 = await client.withWorkspaceFreeze(input.workspaceId, () =>
               client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
@@ -430,6 +436,7 @@ export async function archiveWorkspaceOffMain(
                 ...(input.confirmCascadeDigest !== undefined
                   ? { confirmCascadeDigest: input.confirmCascadeDigest }
                   : {}),
+                connectedChannelIds,
                 commit: {
                   dataRoot,
                   workspaceId: input.workspaceId,
@@ -445,11 +452,15 @@ export async function archiveWorkspaceOffMain(
               (error instanceof StorageOperationRefusalError || error instanceof OperationError) &&
               error.code === 'cascade_confirmation_required'
             ) {
+              const freshConnectedChannelIds = input.readWorkspaceConnectedChannels
+                ? await input.readWorkspaceConnectedChannels(input.workspaceId)
+                : null;
               const fresh = await previewCascadeImpact(
                 dataRoot,
                 { workspaceId: input.workspaceId, action: 'workspace.archive' },
                 input.caller,
-                input.signal
+                input.signal,
+                { connectedChannelIds: freshConnectedChannelIds }
               );
               const refusal = formatCascadeConfirmationRefusal({
                 action: 'workspace.archive',

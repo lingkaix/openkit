@@ -1,5 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { BirdApp } from '../test-support/app-actions.js';
 import { type ActionRule, arrangeActionRules } from '../test-support/conversation-policy.js';
@@ -311,6 +313,106 @@ describe('an Action that a person has to approve', () => {
       /^Run the Action count_birds of the App "Birds' OpenKit checked this call\. Approve it now\. [^"\p{C}]{1,40}…"$/u
     );
     expect(rest).toHaveLength(1);
+  });
+
+  it('shows structured title, purpose, and consequence from the captured version, ignores later App edits, and keeps exact values when the captured version cannot be read', async () => {
+    const { core, birds, agent, call } = await arrange(approval(team.member));
+    const heron = call({ kind: 'heron', seen: 2 });
+    const asked = await ask(agent, heron);
+    const { workspaceId } = team;
+    const thread = { workspaceId, threadId: asked.threadId };
+
+    const readPending = async () => {
+      const shown = ok(await core.call('thread.dashboard', thread, team.member.session));
+      return shown.pendingRequests[0];
+    };
+
+    const initial = await readPending();
+    expect(initial).toMatchObject({
+      canRespond: true,
+      approvalEffect: {
+        status: 'available',
+        action: {
+          key: heron.key,
+          version: heron.version,
+          bindingRevision: heron.bindingRevision,
+          requestId: heron.requestId,
+          turnId: asked.turnId,
+          representedPerson: team.member.userId,
+          requiredApprover: {
+            kind: 'responsible-person',
+            responsibleUserId: team.member.userId,
+          },
+          effect: 'write',
+          appTitle: 'Birds',
+          purpose: 'Record how many birds of one kind were seen.',
+          arguments: { kind: 'heron', seen: 2 },
+          consequence: 'Runs this Action once with exactly the values of this request.',
+        },
+      },
+    });
+    expect(JSON.parse(initial.approvalEffect.detail).arguments).toEqual(heron);
+
+    // Updating the live App to a newer version with a new title and Action purpose must NOT alter
+    // the pending approval's structured words, which come strictly from the captured version.
+    const liveApp = ok(
+      await core.call('kernel.apps.get', { workspaceId, appId: birds.appId }, team.owner.session)
+    );
+    const updatedExports = liveApp.schema.exports.map(
+      (entry: { readonly id: string; readonly purpose: string }) =>
+        entry.id === 'count_birds'
+          ? { ...entry, purpose: 'Different live purpose after the request was raised.' }
+          : entry
+    );
+    ok(
+      await core.call(
+        'kernel.schema.update',
+        {
+          workspaceId,
+          appId: birds.appId,
+          expectedAppRevision: liveApp.appRevision,
+          expectedSchemaRevision: liveApp.schemaRevision,
+          schema: {
+            format: 'openkit.light-app',
+            schemaVersion: 1,
+            title: 'Renamed Live Birds App',
+            purpose: liveApp.schema.purpose,
+            collections: liveApp.schema.collections,
+            exports: updatedExports,
+          },
+        },
+        team.owner.session
+      )
+    );
+
+    const afterLiveUpdate = await readPending();
+    expect(afterLiveUpdate.approvalEffect.action).toMatchObject({
+      version: heron.version,
+      bindingRevision: heron.bindingRevision,
+      appTitle: 'Birds',
+      purpose: 'Record how many birds of one kind were seen.',
+      consequence: 'Runs this Action once with exactly the values of this request.',
+    });
+
+    // If the captured definition version cannot be read, the structured fields are absent while
+    // the approval stays available with the exact request values in detail.
+    const versionHex = (heron.version as string).slice('sha256:'.length);
+    const capturedDefinitionPath = join(
+      core.dataRoot,
+      'workspaces',
+      workspaceId,
+      'light-apps',
+      birds.appId,
+      'definitions',
+      `${versionHex}.json`
+    );
+    // write-time-exception: remove captured v1 definition bytes to prove preview omits structured fields while keeping exact detail values
+    await rm(capturedDefinitionPath);
+
+    const withoutCapturedVersion = await readPending();
+    expect(withoutCapturedVersion.approvalEffect.status).toBe('available');
+    expect(withoutCapturedVersion.approvalEffect.action).toBeUndefined();
+    expect(JSON.parse(withoutCapturedVersion.approvalEffect.detail).arguments).toEqual(heron);
   });
 
   it('never runs after the person said no, also not when the call comes again', async () => {

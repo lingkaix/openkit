@@ -1,5 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { OPERATION_METADATA } from '@openkit/protocol/operations';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -18,7 +20,7 @@ import {
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
-import { disposeCores, ok, seedTeam } from '../test-support/core-process.js';
+import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -28,6 +30,7 @@ import {
   openWorkers,
   seedWorkers,
   startTask,
+  WORKER_AGENT,
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
@@ -1302,6 +1305,273 @@ describe('#978 Cascade blast-radius contract', () => {
       provider.settle('complete');
       await activeSubmit.catch(() => {});
     }
+  }, 120_000);
+
+  it('reports enabled Automations and connected Channels in Workspace cascade preview (active and archived), omits connectedChannelCount under the digest when Channel storage is unavailable without blocking archive, and refuses stale digests', async () => {
+    let { core } = await openWorkers(seed);
+    const { workspaceId, administrator, owner, member } = seed.team;
+    const previewArchive = async () =>
+      ok(
+        await core.call(
+          'work.cascade-preview',
+          { workspaceId, action: 'workspace.archive' },
+          owner.session
+        )
+      );
+    const previewDelete = async () =>
+      ok(
+        await core.call(
+          'work.cascade-preview',
+          { workspaceId, action: 'workspace.delete' },
+          owner.session
+        )
+      );
+
+    const initialArchive = await previewArchive();
+    expect(initialArchive.affected.enabledAutomationCount).toBe(0);
+    expect(initialArchive.affected.connectedChannelCount).toBe(0);
+    const initialDelete = await previewDelete();
+    expect(initialDelete.affected.enabledAutomationCount).toBe(0);
+    expect(initialDelete.affected.connectedChannelCount).toBe(0);
+
+    // Paused Automations are excluded and leave the review digest unchanged.
+    const scheduleThread = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Automation archive check', visibility: 'workspace' },
+        owner.session
+      )
+    );
+    const threadPreview = ok(
+      await core.call(
+        'work.cascade-preview',
+        { workspaceId, action: 'thread.archive', threadId: scheduleThread.id },
+        owner.session
+      )
+    );
+    expect(threadPreview.affected.enabledAutomationCount).toBeUndefined();
+    expect(threadPreview.affected.connectedChannelCount).toBeUndefined();
+
+    const createdAutomation = ok(
+      await core.call(
+        'automation.create',
+        {
+          workspaceId,
+          threadId: scheduleThread.id,
+          name: 'Weekly digest',
+          prompt: 'Summarize the week.',
+          intervalSeconds: 86_400,
+          agentId: WORKER_AGENT,
+        },
+        owner.session
+      )
+    );
+    const afterPausedAutomation = await previewArchive();
+    expect(afterPausedAutomation.affected.enabledAutomationCount).toBe(0);
+    expect(afterPausedAutomation.confirmationDigest).toBe(initialArchive.confirmationDigest);
+
+    // Enabling the Automation raises the count to 1 and changes the confirmation digest.
+    ok(
+      await core.call(
+        'automation.update',
+        {
+          automationId: createdAutomation.id,
+          expectedRevision: createdAutomation.revision,
+          status: 'active',
+          scheduledAt: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+        owner.session
+      )
+    );
+    const afterEnabledAutomation = await previewArchive();
+    expect(afterEnabledAutomation.affected.enabledAutomationCount).toBe(1);
+    expect(afterEnabledAutomation.affected.connectedChannelCount).toBe(0);
+    expect(afterEnabledAutomation.confirmationDigest).not.toBe(initialArchive.confirmationDigest);
+
+    // An unconfirmed Channel pair proposal is excluded; confirming it raises the count to 1 and changes the digest.
+    const grantOwner = await issueToken(core, administrator, owner, {
+      scope: 'workspace',
+      workspaceIds: [workspaceId],
+    });
+    const grantMember = await issueToken(core, administrator, member, {
+      scope: 'workspace',
+      workspaceIds: [workspaceId],
+    });
+    const proposed = ok(
+      await core.call(
+        'channel.pair-propose',
+        {
+          workspaceId,
+          grantId: grantOwner.tokenId,
+          peerUserId: member.userId,
+          sendLimit: 2,
+        },
+        owner.session
+      )
+    );
+    const accepted = ok(
+      await core.call(
+        'channel.pair-accept',
+        {
+          id: proposed.offer.id,
+          binding: proposed.offer.binding,
+          workspaceId,
+          ownerUserId: owner.userId,
+          ownerGrantId: grantOwner.tokenId,
+          grantId: grantMember.tokenId,
+          sendLimit: 2,
+        },
+        member.session
+      )
+    );
+    const afterUnconfirmedPair = await previewArchive();
+    expect(afterUnconfirmedPair.affected.connectedChannelCount).toBe(0);
+    expect(afterUnconfirmedPair.confirmationDigest).toBe(afterEnabledAutomation.confirmationDigest);
+
+    ok(
+      await core.call(
+        'channel.pair-confirm',
+        {
+          id: accepted.offer.id,
+          binding: accepted.offer.binding,
+          workspaceId,
+          grantId: grantOwner.tokenId,
+          peerUserId: member.userId,
+          peerGrantId: grantMember.tokenId,
+          sendLimit: 2,
+        },
+        owner.session
+      )
+    );
+    const afterConfirmedPair = await previewArchive();
+    expect(afterConfirmedPair.affected.enabledAutomationCount).toBe(1);
+    expect(afterConfirmedPair.affected.connectedChannelCount).toBe(1);
+    expect(afterConfirmedPair.confirmationDigest).not.toBe(
+      afterEnabledAutomation.confirmationDigest
+    );
+    const deleteAfterConfirmedPair = await previewDelete();
+    expect(deleteAfterConfirmedPair.affected.enabledAutomationCount).toBe(1);
+    expect(deleteAfterConfirmedPair.affected.connectedChannelCount).toBe(1);
+
+    // Submitting a stale confirmation digest after Automations or Channels changed is refused 409,
+    // even when no Turn or Worker is running, and returns the updated summary and digest.
+    const staleArchive = await core.call(
+      'workspace.archive',
+      { workspaceId, confirmCascadeDigest: afterEnabledAutomation.confirmationDigest },
+      owner.session,
+      randomUUID()
+    );
+    expect(staleArchive.status).toBe(409);
+    expect(staleArchive.body.code).toBe('cascade_confirmation_required');
+    expect(staleArchive.body.message).toContain(
+      'Workspace Automations or Channels changed since the preview.'
+    );
+    expect(staleArchive.body.details.confirmationDigest).toBe(
+      afterConfirmedPair.confirmationDigest
+    );
+    expect(staleArchive.body.details.affected).toMatchObject({
+      runningCount: 0,
+      enabledAutomationCount: 1,
+      connectedChannelCount: 1,
+    });
+    expect(ok(await core.call('workspace.read', { workspaceId }, owner.session)).status).toBe(
+      'active'
+    );
+
+    // Unreadable Channel set (here valid channels.json with mismatched messages.jsonl, which the
+    // single Channel extension owner refuses) must not block archiving or deleting a Workspace:
+    // omit connectedChannelCount while keeping enabledAutomationCount, distinguish unavailable
+    // state in confirmationDigest from both 0 and N readable Channels, refuse stale digests, and
+    // allow archive once confirmed against the updated summary.
+    const channelsDir = join(core.dataRoot, 'server', 'extensions', 'channels');
+    const channelsHistoryPath = join(channelsDir, 'messages.jsonl');
+    await mkdir(channelsDir, { recursive: true });
+    const originalHistory = await readFile(channelsHistoryPath, 'utf8');
+    const lines = originalHistory.split('\n');
+    const mismatchedHeader = { ...JSON.parse(lines[0]!), set: 'mismatched-channel-set' };
+    const mismatchedHistory = [JSON.stringify(mismatchedHeader), ...lines.slice(1)].join('\n');
+    try {
+      await core.stop();
+      // write-time-exception: intentional Channel history set mismatch beside valid channels.json to prove single-owner refusal omits connectedChannelCount without blocking archive
+      await writeFile(channelsHistoryPath, mismatchedHistory);
+      core = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+
+      const damagedList = await core.call('channel.list', {}, owner.session);
+      expect(damagedList.status).toBe(503);
+
+      const unreadableArchivePreview = await previewArchive();
+      expect(unreadableArchivePreview.affected.enabledAutomationCount).toBe(1);
+      expect(unreadableArchivePreview.affected.connectedChannelCount).toBeUndefined();
+      expect('connectedChannelCount' in unreadableArchivePreview.affected).toBe(false);
+      expect(unreadableArchivePreview.confirmationDigest).not.toBe(
+        afterConfirmedPair.confirmationDigest
+      );
+      expect(unreadableArchivePreview.confirmationDigest).not.toBe(
+        afterEnabledAutomation.confirmationDigest
+      );
+      const unreadableDeletePreview = await previewDelete();
+      expect(unreadableDeletePreview.affected.enabledAutomationCount).toBe(1);
+      expect(unreadableDeletePreview.affected.connectedChannelCount).toBeUndefined();
+      expect('connectedChannelCount' in unreadableDeletePreview.affected).toBe(false);
+      expect(unreadableDeletePreview.confirmationDigest).not.toBe(
+        deleteAfterConfirmedPair.confirmationDigest
+      );
+
+      // Submitting a digest reviewed before Channel storage became unavailable is still refused
+      // 409 with the updated summary and digest.
+      const staleUnreadableArchive = await core.call(
+        'workspace.archive',
+        { workspaceId, confirmCascadeDigest: afterConfirmedPair.confirmationDigest },
+        owner.session,
+        randomUUID()
+      );
+      expect(staleUnreadableArchive.status).toBe(409);
+      expect(staleUnreadableArchive.body.code).toBe('cascade_confirmation_required');
+      expect(staleUnreadableArchive.body.details.confirmationDigest).toBe(
+        unreadableArchivePreview.confirmationDigest
+      );
+      expect(staleUnreadableArchive.body.details.affected.enabledAutomationCount).toBe(1);
+      expect(staleUnreadableArchive.body.details.affected.connectedChannelCount).toBeUndefined();
+      expect(ok(await core.call('workspace.read', { workspaceId }, owner.session)).status).toBe(
+        'active'
+      );
+
+      // Confirming with the unavailable-state digest archives the Workspace instead of blocking it.
+      const confirmedArchive = ok(
+        await core.call(
+          'workspace.archive',
+          { workspaceId, confirmCascadeDigest: unreadableArchivePreview.confirmationDigest },
+          owner.session,
+          randomUUID()
+        )
+      );
+      expect(confirmedArchive.state).toBe('archived');
+      expect(confirmedArchive.affected.enabledAutomationCount).toBe(1);
+      expect(confirmedArchive.affected.connectedChannelCount).toBeUndefined();
+
+      // Reopen page contract: work.cascade-preview on an ALREADY ARCHIVED Workspace still reports
+      // enabled Automations (and omits connectedChannelCount while Channel storage is unavailable).
+      expect(ok(await core.call('workspace.read', { workspaceId }, owner.session)).status).toBe(
+        'archived'
+      );
+      const archivedUnreadablePreview = await previewArchive();
+      expect(archivedUnreadablePreview.affected.enabledAutomationCount).toBe(1);
+      expect(archivedUnreadablePreview.affected.connectedChannelCount).toBeUndefined();
+    } finally {
+      await core.stop();
+      // write-time-exception: restore original Channel history after intentional set-mismatch check
+      await writeFile(channelsHistoryPath, originalHistory);
+    }
+
+    // With Channel storage valid again, work.cascade-preview on the ALREADY ARCHIVED Workspace
+    // reports both enabled Automations and connected Channels for Reopen and Delete.
+    core = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    const archivedReadablePreview = await previewArchive();
+    expect(archivedReadablePreview.affected.enabledAutomationCount).toBe(1);
+    expect(archivedReadablePreview.affected.connectedChannelCount).toBe(1);
+    const archivedDeletePreview = await previewDelete();
+    expect(archivedDeletePreview.affected.enabledAutomationCount).toBe(1);
+    expect(archivedDeletePreview.affected.connectedChannelCount).toBe(1);
   }, 120_000);
 });
 
