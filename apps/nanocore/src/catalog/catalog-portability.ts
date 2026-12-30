@@ -1,4 +1,3 @@
-import { join } from 'node:path';
 import {
   AGENT_RESOURCE_CATALOG_FEATURE,
   type PortableAgentResourceCatalog,
@@ -8,7 +7,7 @@ import {
   type ResourceCatalogDocument,
 } from '@openkit/config-schema';
 import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
-import { readResourceCatalogAt, verifySkillSnapshotAt } from './resource-catalog.js';
+import { verifySkillSnapshotAt } from './resource-catalog.js';
 import { type ConfigReadSqlHandle, readSupplyCatalogDocumentInTx } from './supply-catalog-sql.js';
 
 /** Inventory path for the portable catalog projection. */
@@ -111,18 +110,6 @@ export function projectCatalogExportInTx(
 ): WorkspaceCatalogExportProjection {
   const catalog = readSupplyCatalogDocumentInTx(tx, owner);
   return projectCatalogExportFromDocument(catalog, catalogRoot, { missingAsIntegrity: true });
-}
-
-/**
- * Legacy file-backed projection reading `catalog.json` directly. Retained only for stopped-root
- * inspection and legacy unit tests; live exports use `projectCatalogExportInTx`.
- */
-export function projectCatalogExport(
-  catalogRoot: string,
-  owner: Parameters<typeof readResourceCatalogAt>[1]
-): WorkspaceCatalogExportProjection {
-  const catalog = readResourceCatalogAt(join(catalogRoot, 'catalog.json'), owner);
-  return projectCatalogExportFromDocument(catalog, catalogRoot);
 }
 
 /** Export-relative path for one retained Skill tree. */

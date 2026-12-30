@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import {
   authorityActorFromActor,
@@ -15,7 +15,6 @@ import {
 } from '../catalog/catalog-operations.js';
 import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
-import * as resourceCatalog from '../catalog/resource-catalog.js';
 import {
   supplyCatalogConfigKey,
   supplyCatalogKindDescriptor,
@@ -40,6 +39,7 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { expectZeroMainSqlitePrepares } from './test-support/main-sqlite-prepare-guard.js';
 import {
   createStorageFixture,
   initializeFixturePolicy,
@@ -1462,10 +1462,9 @@ describe('Supply storage and composition contract', () => {
   it('serves all catalog reads and post-mutation result projections off Main without synchronous Main catalog loads (A4)', async () => {
     const { fixture, members, ops } = setup(1);
     const [ownerId] = members as [string];
-    const mainLoadSpy = vi.spyOn(resourceCatalog, 'loadWorkspaceResourceCatalog');
 
-    try {
-      const ctx = makeContext(fixture.workspaceId, ownerId);
+    const ctx = makeContext(fixture.workspaceId, ownerId);
+    await expectZeroMainSqlitePrepares([fixture.core, fixture.workspace], async () => {
       const initial = await ops['catalog.read']({ workspaceId: fixture.workspaceId }, ctx);
       expect(initial.revision).toBe(0);
 
@@ -1551,11 +1550,7 @@ describe('Supply storage and composition contract', () => {
       expect(
         (await ops['catalog.plugin-list']({ workspaceId: fixture.workspaceId }, ctx)).items
       ).toEqual([]);
-
-      expect(mainLoadSpy).not.toHaveBeenCalled();
-    } finally {
-      mainLoadSpy.mockRestore();
-    }
+    });
   });
 
   it('classifies used candidate decision and withdrawal keys with changed missing candidateId as idempotency_key_conflict before target lookup (round 3 A1)', async () => {

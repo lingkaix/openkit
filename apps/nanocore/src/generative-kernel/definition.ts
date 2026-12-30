@@ -53,6 +53,13 @@ export function selectedSchema(
   previous?: LightAppAdmittedSchema,
   workspaceTx?: StorageReadTx
 ): { schema: LightAppAdmittedSchema; source: LightAppDefinitionSource } {
+  if (!workspaceTx) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Light Apps',
+      check: 'workspace-catalog-tx',
+      stage: 'execute',
+    });
+  }
   const { entryId, workspaceId, digest } = input;
   const selected = catalogCall(() =>
     resolveWorkspaceLightAppDefinition({
@@ -60,7 +67,7 @@ export function selectedSchema(
       workspaceId,
       entryId,
       ...(digest === undefined ? {} : { digest }),
-      ...(workspaceTx === undefined ? {} : { tx: workspaceTx }),
+      tx: workspaceTx,
     })
   );
   const schema = LightAppAdmittedSchemaSchema.parse({

@@ -21,7 +21,6 @@ import {
   CatalogConflictError,
   CatalogInputError,
   CatalogNotFoundError,
-  loadWorkspaceResourceCatalog,
   validateLightAppDefinitionCatalog,
 } from '../catalog/resource-catalog.js';
 import {
@@ -43,17 +42,24 @@ export interface LightAppDefinitionExport {
 }
 
 /** Workspace owner location for native template operations. */
-interface CatalogScope {
-  readonly catalog?: ResourceCatalogDocument;
-  readonly dataRoot: string;
-  readonly tx?: ConfigReadSqlHandle;
-  readonly workspaceId: string;
-}
+type CatalogScope =
+  | {
+      readonly catalog: ResourceCatalogDocument;
+      readonly dataRoot: string;
+      readonly tx?: ConfigReadSqlHandle;
+      readonly workspaceId: string;
+    }
+  | {
+      readonly catalog?: undefined;
+      readonly dataRoot: string;
+      readonly tx: ConfigReadSqlHandle;
+      readonly workspaceId: string;
+    };
 
 /** Exact catalog identity within its Workspace. */
-interface DefinitionScope extends CatalogScope {
+type DefinitionScope = CatalogScope & {
   readonly entryId: string;
-}
+};
 
 export const DefinitionExportSchema = z
   .object({
@@ -345,13 +351,10 @@ export function resolveWorkspaceLightAppDefinition(
 
 function readCatalog(input: CatalogScope): ResourceCatalogDocument {
   if (input.catalog) return input.catalog;
-  if (input.tx) {
-    return readSupplyCatalogDocumentInTx(input.tx, {
-      kind: 'workspace',
-      workspaceId: input.workspaceId,
-    });
-  }
-  return loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
+  return readSupplyCatalogDocumentInTx(input.tx, {
+    kind: 'workspace',
+    workspaceId: input.workspaceId,
+  });
 }
 
 /** Requires available retained content under its unchanged catalog identity. */

@@ -34,7 +34,7 @@ import {
   commandSender,
   createCatalogOperationImplementations,
 } from '../catalog/catalog-operations.js';
-import { importWorkspaceSkill, readWorkspaceResourceCatalog } from '../catalog/resource-catalog.js';
+import { readSupplyCatalogDocumentInTx } from '../catalog/supply-catalog-sql.js';
 import { importSkillOffMain, readWorkspaceCatalogOffMain } from '../catalog/supply-storage.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { importArtifact, withUploadedFile } from '../files/artifacts.js';
@@ -53,6 +53,7 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import {
+  type CoreWorkspaceRegistryReadResult,
   readCoreWorkspaceRegistryOffMain,
   workspaceRestoreServerPolicyNarrowingDigest,
   workspaceRestoreW7OriginalKey,
@@ -63,8 +64,10 @@ import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createDataRootAdminOperationImplementations } from '../workspace/data-root-admin-operations.js';
 import {
   ServerWorkspaceBackupManifestSchema,
+  verifyServerWorkspaceBackupBundleSync,
   WORKSPACE_BACKUP_MANIFEST_FILE,
   WORKSPACE_BACKUP_SEAL_FILE,
+  workspaceBackupDir,
 } from '../workspace/workspace-backup-bundle.js';
 import {
   verifyWorkspaceDeletionClosure,
@@ -101,7 +104,7 @@ import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { storageIdempotencyKey } from './core-write-operation-table.js';
-import { openCoreDb } from './db.js';
+import { openCoreDb, readDataRootDeploymentId } from './db.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import {
   ensureLayout,
@@ -113,7 +116,11 @@ import {
   workspaceRestoreSlotDir,
 } from './fs-layout.js';
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
-import { applyMigrations } from './migrate.js';
+import {
+  applyMigrations,
+  PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
+  withPrivateReadOnlyDatabase,
+} from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS, type UserStorageCaller } from './storage-caller.js';
 import { seedFixtureSession } from './test-support/storage-fixture.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
@@ -176,6 +183,84 @@ function makeAdmittedContext(
     caller: makeUserCaller(userId, { isDeploymentAdministrator: isAdmin }),
     scope: { kind: 'server' },
   };
+}
+
+async function importBackupSkill(
+  dataRoot: string,
+  workspaceId: string,
+  importer: ReturnType<typeof seedFixtureSession>,
+  skill: { displayName: string; markdown: string; expectedRevision: number; id?: string }
+) {
+  const { readSet, revision } = await readWorkspaceCatalogOffMain(
+    dataRoot,
+    workspaceId,
+    importer.caller
+  );
+  expect(revision).toBe(skill.expectedRevision);
+  const tree = [
+    {
+      kind: 'file' as const,
+      path: 'SKILL.md',
+      contentBase64: Buffer.from(skill.markdown).toString('base64'),
+    },
+  ];
+  const { value } = await importSkillOffMain(dataRoot, {
+    caller: importer.caller,
+    sender: commandSender(importer),
+    publicInput: {
+      requestId: randomUUID(),
+      workspaceId,
+      activate: true,
+      displayName: skill.displayName,
+      ...(skill.id === undefined ? {} : { id: skill.id }),
+      expectedReadSet: readSet,
+      tree,
+    },
+    tree,
+  });
+  expect(value.revision).toBe(skill.expectedRevision + 1);
+  return value;
+}
+
+async function readSeededCatalog(
+  dataRoot: string,
+  workspaceId: string,
+  caller: UserStorageCaller,
+  skill: Awaited<ReturnType<typeof importBackupSkill>>
+) {
+  // The read set authorizes the next edit and is not part of the captured catalog.
+  const { readSet: _readSet, ...catalog } = await readWorkspaceCatalogOffMain(
+    dataRoot,
+    workspaceId,
+    caller
+  );
+  expect(catalog.revision).toBe(skill.revision);
+  expect(catalog.skills.entries).toContainEqual(
+    expect.objectContaining({ id: skill.version.entryId, currentDigest: skill.version.digest })
+  );
+  return catalog;
+}
+
+function readBackupCatalog(
+  dataRoot: string,
+  registry: CoreWorkspaceRegistryReadResult,
+  backupId: string
+) {
+  if (registry.kind !== 'registry' || !registry.record?.activeDbGeneration) {
+    throw new Error('Missing selected Workspace generation at capture.');
+  }
+  const { workspaceId, activeDbGeneration } = registry.record;
+  const { bundleDir } = verifyServerWorkspaceBackupBundleSync({
+    bundleDir: workspaceBackupDir(dataRoot, workspaceId, backupId),
+    expectedWorkspaceId: workspaceId,
+    expectedBackupId: backupId,
+    expectedSourceGeneration: activeDbGeneration,
+    expectedDeploymentId: readDataRootDeploymentId(dataRoot),
+  });
+  const database = join(bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH);
+  return withPrivateReadOnlyDatabase(database, (tx) =>
+    readSupplyCatalogDocumentInTx(tx, { kind: 'workspace', workspaceId })
+  );
 }
 
 function insertLegalHold(dataRoot: string, workspaceId: string, generation = 1): void {
@@ -417,26 +502,13 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const workspaceId = created.id;
     const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
 
-    // A2: seed valid catalog/catalog.json rev 1 via real Skill import, evidence, and runtime launch files.
-    const skillV1 = importWorkspaceSkill({
-      dataRoot,
-      workspaceId,
-      activate: true,
+    const importer = seedFixtureSession(dataRoot, adminId, 'administrator');
+    const skillV1 = await importBackupSkill(dataRoot, workspaceId, importer, {
       displayName: 'Alpha Skill',
       expectedRevision: 0,
-      createdAt: '2026-12-22T01:00:00.000Z',
-      producer: { kind: 'user', id: adminId },
-      tree: [
-        {
-          kind: 'file',
-          path: 'SKILL.md',
-          contentBase64: Buffer.from(
-            '---\nname: alpha-skill\ndescription: Alpha v1 skill\n---\n# Alpha v1\n'
-          ).toString('base64'),
-        },
-      ],
+      markdown: '---\nname: alpha-skill\ndescription: Alpha v1 skill\n---\n# Alpha v1\n',
     });
-    const catalogRev1Text = readFileSync(join(workspaceRoot, 'catalog', 'catalog.json'), 'utf8');
+    const catalogRev1 = await readSeededCatalog(dataRoot, workspaceId, admin, skillV1);
     mkdirSync(join(workspaceRoot, 'evidence', 'backend', 'evb_1'), { recursive: true });
     mkdirSync(join(workspaceRoot, 'runtime', 'launches'), { recursive: true });
     writeFileSync(
@@ -533,41 +605,14 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         createdAt: new Date().toISOString(),
       });
     });
-    expect(
-      existsSync(
-        join(
-          dataRoot,
-          'server',
-          'backups',
-          'workspaces',
-          workspaceId,
-          backupId,
-          'catalog',
-          'catalog.json'
-        )
-      )
-    ).toBe(true);
+    expect(await readBackupCatalog(dataRoot, regSnap, backupId)).toEqual(catalogRev1);
 
     // Advance catalog to rev 2 via real Skill update, revoke the invitation, and end the Turn cleanly.
-    importWorkspaceSkill({
-      dataRoot,
-      workspaceId,
+    await importBackupSkill(dataRoot, workspaceId, importer, {
       id: skillV1.version.entryId,
-      baseDigest: skillV1.version.digest,
-      activate: true,
       displayName: 'Alpha Skill',
-      expectedRevision: skillV1.catalog.revision,
-      createdAt: '2026-12-22T01:05:00.000Z',
-      producer: { kind: 'user', id: adminId },
-      tree: [
-        {
-          kind: 'file',
-          path: 'SKILL.md',
-          contentBase64: Buffer.from(
-            '---\nname: alpha-skill\ndescription: Alpha v2 skill\n---\n# Alpha v2\n'
-          ).toString('base64'),
-        },
-      ],
+      expectedRevision: 1,
+      markdown: '---\nname: alpha-skill\ndescription: Alpha v2 skill\n---\n# Alpha v2\n',
     });
     await client.write(wsTarget, workspaceStorageOperations.ops.invitationRevoke, {
       caller: admin,
@@ -612,12 +657,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
 
     // A2: catalog reverted to rev 1 (and evidence/runtime preserved).
-    expect(readFileSync(join(workspaceRoot, 'catalog', 'catalog.json'), 'utf8')).toBe(
-      catalogRev1Text
-    );
-    expect(readWorkspaceResourceCatalog(dataRoot, workspaceId).revision).toBe(
-      skillV1.catalog.revision
-    );
+    expect(await readSeededCatalog(dataRoot, workspaceId, admin, skillV1)).toEqual(catalogRev1);
     expect(
       readFileSync(join(workspaceRoot, 'evidence', 'backend', 'evb_1', 'events.jsonl'), 'utf8')
     ).toBe('{"ok":true}\n');
@@ -790,25 +830,14 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const cleanWorkspaceId = cleanWs.id;
     const cleanRoot = join(dataRoot, 'workspaces', cleanWorkspaceId);
-    importWorkspaceSkill({
-      dataRoot,
-      workspaceId: cleanWorkspaceId,
-      activate: true,
+    const importer = seedFixtureSession(dataRoot, adminId, 'administrator');
+    const cleanSkill = await importBackupSkill(dataRoot, cleanWorkspaceId, importer, {
       displayName: 'Delete Backup Skill',
       expectedRevision: 0,
-      createdAt: '2026-12-22T01:10:00.000Z',
-      producer: { kind: 'user', id: adminId },
-      tree: [
-        {
-          kind: 'file',
-          path: 'SKILL.md',
-          contentBase64: Buffer.from(
-            '---\nname: delete-backup-skill\ndescription: Kept in final backup\n---\n# Delete\n'
-          ).toString('base64'),
-        },
-      ],
+      markdown:
+        '---\nname: delete-backup-skill\ndescription: Kept in final backup\n---\n# Delete\n',
     });
-    const cleanCatalogText = readFileSync(join(cleanRoot, 'catalog', 'catalog.json'), 'utf8');
+    const cleanCatalog = await readSeededCatalog(dataRoot, cleanWorkspaceId, admin, cleanSkill);
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
       requestId: randomUUID(),
@@ -860,18 +889,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(deleted.phase).toBe('cleaned');
     expect(existsSync(cleanRoot)).toBe(false);
 
-    // A2: final recovery backup contains catalog/catalog.json.
-    const finalBackupDir = join(
-      dataRoot,
-      'server',
-      'backups',
-      'workspaces',
-      cleanWorkspaceId,
-      deleted.recoveryBackupId
+    expect(await readBackupCatalog(dataRoot, cleanReg, deleted.recoveryBackupId)).toEqual(
+      cleanCatalog
     );
-    expect(readFileSync(join(finalBackupDir, 'catalog', 'catalog.json'), 'utf8')).toBe(
-      cleanCatalogText
-    );
+    const finalBackupDir = workspaceBackupDir(dataRoot, cleanWorkspaceId, deleted.recoveryBackupId);
     const seal = JSON.parse(readFileSync(join(finalBackupDir, 'seal.json'), 'utf8')) as {
       readonly manifestDigest: string;
     };
@@ -4459,23 +4480,11 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       name: 'Part 5 A3 Workspace',
     });
     const wsRoot = workspaceLiveDir(dataRoot, ws.id);
-    importWorkspaceSkill({
-      dataRoot,
-      workspaceId: ws.id,
-      activate: true,
+    const importer = seedFixtureSession(dataRoot, adminId, 'administrator');
+    await importBackupSkill(dataRoot, ws.id, importer, {
       displayName: 'Skill Rev 1',
       expectedRevision: 0,
-      createdAt: '2026-12-22T02:00:00.000Z',
-      producer: { kind: 'user', id: adminId },
-      tree: [
-        {
-          kind: 'file',
-          path: 'SKILL.md',
-          contentBase64: Buffer.from(
-            '---\nname: skill-rev-1\ndescription: v1\n---\n# v1\n'
-          ).toString('base64'),
-        },
-      ],
+      markdown: '---\nname: skill-rev-1\ndescription: v1\n---\n# v1\n',
     });
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
@@ -4538,23 +4547,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       caller: admin,
       workspaceId: ws.id,
     });
-    importWorkspaceSkill({
-      dataRoot,
-      workspaceId: ws.id,
-      activate: true,
+    const latestSkill = await importBackupSkill(dataRoot, ws.id, importer, {
       displayName: 'Skill Rev 2',
       expectedRevision: 1,
-      createdAt: '2026-12-22T02:05:00.000Z',
-      producer: { kind: 'user', id: adminId },
-      tree: [
-        {
-          kind: 'file',
-          path: 'SKILL.md',
-          contentBase64: Buffer.from(
-            '---\nname: skill-rev-2\ndescription: v2\n---\n# v2\n'
-          ).toString('base64'),
-        },
-      ],
+      markdown: '---\nname: skill-rev-2\ndescription: v2\n---\n# v2\n',
     });
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
@@ -4572,7 +4568,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     // Mutate a file at the SAME archived revision rev2 before deletion.
     mkdirSync(join(wsRoot, 'files'), { recursive: true });
     writeFileSync(join(wsRoot, 'files', 'same-rev-edit.txt'), 'latest-bytes-at-rev2\n');
-    const latestCatalogText = readFileSync(join(wsRoot, 'catalog', 'catalog.json'), 'utf8');
+    const latestCatalog = await readSeededCatalog(dataRoot, ws.id, admin, latestSkill);
 
     // Direct W8 pointing at the stale rev1 backup MUST be refused (revision mismatch).
     await expect(
@@ -4635,15 +4631,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     expect(deleted.recoveryBackupId).not.toBe(rev1FinalBackupId);
     expect(existsSync(wsRoot)).toBe(false);
 
-    const finalDir = join(
-      dataRoot,
-      'server',
-      'backups',
-      'workspaces',
-      ws.id,
-      deleted.recoveryBackupId
+    const finalDir = workspaceBackupDir(dataRoot, ws.id, deleted.recoveryBackupId);
+    expect(await readBackupCatalog(dataRoot, reg2, deleted.recoveryBackupId)).toEqual(
+      latestCatalog
     );
-    expect(readFileSync(join(finalDir, 'catalog', 'catalog.json'), 'utf8')).toBe(latestCatalogText);
     expect(readFileSync(join(finalDir, 'files', 'same-rev-edit.txt'), 'utf8')).toBe(
       'latest-bytes-after-preplace\n'
     );

@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { EMPTY_RESOURCE_CATALOG } from '@openkit/config-schema';
 import type {
   ConnectorAction,
   ConnectorConnection,
@@ -885,6 +886,7 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
         connectorCatalog.publishConnector({
           dataRoot,
           owner: { kind: 'server' },
+          baseCatalog: { ...EMPTY_RESOURCE_CATALOG, scope: 'server' },
           expectedRevision: 0,
           entryId: 'issue-tracker',
           kind: 'stage',
@@ -898,6 +900,7 @@ describe('general HTTP-OpenAPI connector compiler and preview', () => {
       const staged = connectorCatalog.publishConnector({
         dataRoot,
         owner: { kind: 'server' },
+        baseCatalog: { ...EMPTY_RESOURCE_CATALOG, scope: 'server' },
         expectedRevision: 0,
         entryId: 'issue-tracker',
         kind: 'stage',
