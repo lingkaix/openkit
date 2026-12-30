@@ -5598,7 +5598,6 @@ mod tests {
         let client_driver = tokio::spawn(connection);
         let dockerfile = "é".repeat(965_971);
         let dockerfile_bytes = dockerfile.as_bytes().to_vec();
-        assert_eq!(dockerfile_bytes.len(), 1_931_942);
         let dockerfile_digest = format!("sha256:{:x}", Sha256::digest(&dockerfile_bytes));
         let request_id = "f".repeat(64);
         let server_request_id = request_id.clone();

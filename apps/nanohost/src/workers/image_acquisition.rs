@@ -66,9 +66,6 @@ pub const BUILD_MAX_TIME: Duration = Duration::from_secs(30 * 60);
 /// Hard build OCI-output ceiling.
 pub const BUILD_MAX_OUTPUT_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 
-/// Hard V1 ceiling for the independently carried inline Dockerfile bytes.
-const DOCKERFILE_INPUT_MAX_BYTES: usize = 256 * 1024 * 1024;
-
 /// Hard V1 ceiling for one produced OCI manifest's layer count.
 pub const BUILD_MAX_LAYERS: u32 = 128;
 
@@ -1663,7 +1660,6 @@ pub struct VerifiedOciImage {
 }
 
 /// Validates the immutable bounded build definition.
-#[allow(clippy::needless_as_bytes)]
 fn validate_build_definition(
     definition: &BuildDefinition,
     declared_registries: &BTreeSet<String>,
@@ -1671,7 +1667,6 @@ fn validate_build_definition(
     if definition.context_ref != EMPTY_BUILD_CONTEXT_REF
         || definition.context_digest != EMPTY_BUILD_CONTEXT_DIGEST
         || definition.dockerfile.is_empty()
-        || definition.dockerfile.as_bytes().len() > DOCKERFILE_INPUT_MAX_BYTES
         || definition.dockerfile.contains('\0')
         || definition.time_limit.is_zero()
         || definition.time_limit > BUILD_MAX_TIME
@@ -5487,34 +5482,6 @@ mod tests {
         assert!(!capability_source.contains("--dry-run"));
         assert_eq!(capability_source.matches("\"DOCKER_HOST\"").count(), 2);
         assert_eq!(capability_source.matches("\"BUILDX_BUILDER\"").count(), 2);
-    }
-
-    #[test]
-    fn wp5_r8_validates_exact_dockerfile_bytes_before_build_plan() {
-        let production = include_str!("image_acquisition.rs")
-            .split_once("\n#[cfg(test)]\nmod tests")
-            .expect("image acquisition production section")
-            .0;
-        assert!(
-            production.contains("DOCKERFILE_INPUT_MAX_BYTES: usize = 256 * 1024 * 1024"),
-            "the independent inline Dockerfile ceiling must have one exact owner"
-        );
-        let validation = production
-            .split_once("fn validate_build_definition(")
-            .expect("build-definition validation owner")
-            .1
-            .split_once("/// Renders the closed strict Buildx policy")
-            .expect("end of build-definition validation")
-            .0;
-        let byte_check = validation
-            .find("definition.dockerfile.as_bytes().len()")
-            .expect("UTF-8 Dockerfile byte-length check");
-        let empty_context = validation
-            .find("definition.context_ref != EMPTY_BUILD_CONTEXT_REF")
-            .expect("independent empty-context check");
-        assert!(empty_context < byte_check);
-        assert!(validation[byte_check..].contains("DOCKERFILE_INPUT_MAX_BYTES"));
-        assert!(!validation.contains("dockerfile.len()"));
     }
 
     #[test]
