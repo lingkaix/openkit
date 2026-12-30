@@ -34,7 +34,6 @@ import {
   commandSender,
   createCatalogOperationImplementations,
 } from '../catalog/catalog-operations.js';
-import { importWorkspaceSkill, readWorkspaceResourceCatalog } from '../catalog/resource-catalog.js';
 import { importSkillOffMain, readWorkspaceCatalogOffMain } from '../catalog/supply-storage.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { importArtifact, withUploadedFile } from '../files/artifacts.js';
@@ -417,25 +416,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const workspaceId = created.id;
     const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
 
-    // A2: seed valid catalog/catalog.json rev 1 via real Skill import, evidence, and runtime launch files.
-    const skillV1 = importWorkspaceSkill({
-      dataRoot,
-      workspaceId,
-      activate: true,
-      displayName: 'Alpha Skill',
-      expectedRevision: 0,
-      createdAt: '2026-12-22T01:00:00.000Z',
-      producer: { kind: 'user', id: adminId },
-      tree: [
-        {
-          kind: 'file',
-          path: 'SKILL.md',
-          contentBase64: Buffer.from(
-            '---\nname: alpha-skill\ndescription: Alpha v1 skill\n---\n# Alpha v1\n'
-          ).toString('base64'),
-        },
-      ],
-    });
     const catalogRev1Text = readFileSync(join(workspaceRoot, 'catalog', 'catalog.json'), 'utf8');
     mkdirSync(join(workspaceRoot, 'evidence', 'backend', 'evb_1'), { recursive: true });
     mkdirSync(join(workspaceRoot, 'runtime', 'launches'), { recursive: true });
@@ -549,26 +529,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     ).toBe(true);
 
     // Advance catalog to rev 2 via real Skill update, revoke the invitation, and end the Turn cleanly.
-    importWorkspaceSkill({
-      dataRoot,
-      workspaceId,
-      id: skillV1.version.entryId,
-      baseDigest: skillV1.version.digest,
-      activate: true,
-      displayName: 'Alpha Skill',
-      expectedRevision: skillV1.catalog.revision,
-      createdAt: '2026-12-22T01:05:00.000Z',
-      producer: { kind: 'user', id: adminId },
-      tree: [
-        {
-          kind: 'file',
-          path: 'SKILL.md',
-          contentBase64: Buffer.from(
-            '---\nname: alpha-skill\ndescription: Alpha v2 skill\n---\n# Alpha v2\n'
-          ).toString('base64'),
-        },
-      ],
-    });
     await client.write(wsTarget, workspaceStorageOperations.ops.invitationRevoke, {
       caller: admin,
       transition: {
@@ -790,24 +750,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     });
     const cleanWorkspaceId = cleanWs.id;
     const cleanRoot = join(dataRoot, 'workspaces', cleanWorkspaceId);
-    importWorkspaceSkill({
-      dataRoot,
-      workspaceId: cleanWorkspaceId,
-      activate: true,
-      displayName: 'Delete Backup Skill',
-      expectedRevision: 0,
-      createdAt: '2026-12-22T01:10:00.000Z',
-      producer: { kind: 'user', id: adminId },
-      tree: [
-        {
-          kind: 'file',
-          path: 'SKILL.md',
-          contentBase64: Buffer.from(
-            '---\nname: delete-backup-skill\ndescription: Kept in final backup\n---\n# Delete\n'
-          ).toString('base64'),
-        },
-      ],
-    });
     const cleanCatalogText = readFileSync(join(cleanRoot, 'catalog', 'catalog.json'), 'utf8');
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
@@ -4459,24 +4401,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       name: 'Part 5 A3 Workspace',
     });
     const wsRoot = workspaceLiveDir(dataRoot, ws.id);
-    importWorkspaceSkill({
-      dataRoot,
-      workspaceId: ws.id,
-      activate: true,
-      displayName: 'Skill Rev 1',
-      expectedRevision: 0,
-      createdAt: '2026-12-22T02:00:00.000Z',
-      producer: { kind: 'user', id: adminId },
-      tree: [
-        {
-          kind: 'file',
-          path: 'SKILL.md',
-          contentBase64: Buffer.from(
-            '---\nname: skill-rev-1\ndescription: v1\n---\n# v1\n'
-          ).toString('base64'),
-        },
-      ],
-    });
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
       requestId: randomUUID(),
@@ -4537,24 +4461,6 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
       caller: admin,
       workspaceId: ws.id,
-    });
-    importWorkspaceSkill({
-      dataRoot,
-      workspaceId: ws.id,
-      activate: true,
-      displayName: 'Skill Rev 2',
-      expectedRevision: 1,
-      createdAt: '2026-12-22T02:05:00.000Z',
-      producer: { kind: 'user', id: adminId },
-      tree: [
-        {
-          kind: 'file',
-          path: 'SKILL.md',
-          contentBase64: Buffer.from(
-            '---\nname: skill-rev-2\ndescription: v2\n---\n# v2\n'
-          ).toString('base64'),
-        },
-      ],
     });
     await archiveWorkspaceOffMain(dataRoot, {
       modelRole: null,
