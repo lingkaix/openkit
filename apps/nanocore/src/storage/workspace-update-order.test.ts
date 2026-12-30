@@ -15,7 +15,9 @@ import type { AdmittedOperationContext } from '../operation-contract.js';
 import { configStorageOperations } from '../storage-operations/config.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { leaveChannelRefusalUnresolved } from '../test-support/unresolved-channel-refusal.js';
 import { getChannelRefusalShutdownFence } from '../workspace/channel-refusal.js';
+import { blockOpenChannelRefusals } from '../workspace/channel-refusal-at-start.js';
 import { createWorkspaceOperations } from '../workspace/workspace-operations.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import { prepareDatabases } from './boot-preparation.js';
@@ -99,6 +101,10 @@ async function setupWorkspaceFixture() {
     name: 'Original Name',
   });
   const wsRoot = workspaceLiveDir(dataRoot, ws.id);
+  return { dataRoot, adminId, admin, ws, wsRoot, ...(await openUpdates(dataRoot, ws, adminId)) };
+}
+
+async function openUpdates(dataRoot: string, ws: { id: string }, adminId: string) {
   const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local' });
   const fileAdmission = new FileStorageAdmission(dataRoot, () => 0n);
   const ops = createWorkspaceOperations({
@@ -124,7 +130,7 @@ async function setupWorkspaceFixture() {
       workspaceStorageOperations.ops.productProjection,
       {
         dataRoot,
-        caller: admin,
+        caller: makeAdminCaller(adminId),
         projection: {
           workspaceId: ws.id,
           mode: 'metadata',
@@ -135,16 +141,20 @@ async function setupWorkspaceFixture() {
     if (proj.kind !== 'ready') throw new Error('Workspace metadata missing.');
     return proj.metadata.name;
   };
+  return { runtimeConfig, ops, runUpdate, readName };
+}
+
+async function reviewedAllow(dataRoot: string, workspaceId: string) {
+  const { readSet } = await getCoreStorageClient(dataRoot).read(
+    await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+    configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
+    { key: workspaceSettingsKey(workspaceId) }
+  );
   return {
-    dataRoot,
-    adminId,
-    admin,
-    ws,
-    wsRoot,
-    runtimeConfig,
-    ops,
-    runUpdate,
-    readName,
+    workspaceId,
+    requestId: randomUUID(),
+    channels: 'on' as const,
+    expectedReadSet: ExistingConfigReadSetSchema.parse(readSet),
   };
 }
 
@@ -242,17 +252,7 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     await runUpdate(off);
     expect(fence.hasLiveOnlyRefusal(workspaceId)).toBe(false);
     expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
-    const { readSet } = await client.read(
-      await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
-      configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
-      { key: workspaceSettingsKey(workspaceId) }
-    );
-    const on = {
-      workspaceId,
-      requestId: randomUUID(),
-      channels: 'on',
-      expectedReadSet: ExistingConfigReadSetSchema.parse(readSet),
-    } as const;
+    const on = await reviewedAllow(dataRoot, workspaceId);
     // Lose the reply after the allow commits. Repeating it must install the saved setting.
     const lostOn = loseReply();
     await expect(runUpdate(on)).rejects.toThrow('Lost Workspace update reply');
@@ -281,6 +281,95 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     await runUpdate(pending);
     expect(fence.hasLiveOnlyRefusal(workspaceId)).toBe(false);
     expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+  });
+
+  it('leaves Channels open when storage rejects the request before it can refuse them', async () => {
+    const { dataRoot, ws, wsRoot, runUpdate, ops, runtimeConfig } = await setupWorkspaceFixture();
+    const workspaceId = ws.id;
+    const fence = getChannelRefusalShutdownFence(dataRoot);
+    const rejected = async (attempt: Promise<unknown>, code: string) => {
+      await expect.soft(attempt).rejects.toMatchObject({
+        code,
+        message: expect.not.stringContaining('Refuse Channels again.'),
+      });
+      expect.soft(runtimeConfig.isBlockingChannels(workspaceId)).toBe(false);
+      expect.soft(runtimeConfig.refusesChannels(workspaceId)).toBe(false);
+      expect.soft(fence.hasLiveOnlyRefusal(workspaceId)).toBe(false);
+    };
+    const off = { workspaceId, requestId: randomUUID(), channels: 'off' } as const;
+    await runUpdate({ workspaceId, requestId: off.requestId, name: 'Renamed' });
+    await rejected(runUpdate(off), 'idempotency_key_conflict');
+    await endReceipt(wsRoot, workspaceId, off.requestId, 'removed');
+    await rejected(runUpdate(off), 'idempotency_key_conflict');
+    await rejected(
+      runUpdate({ ...off, requestId: randomUUID(), kind: 'personal' }),
+      'invalid_request'
+    );
+    const outsider = allocateEntityId('usr');
+    const requestId = randomUUID();
+    await rejected(
+      ops['workspace.update']!(
+        { ...off, requestId },
+        {
+          ...makeAdminContext(outsider, workspaceId, requestId),
+          caller: { kind: 'user', userId: outsider, isDeploymentAdministrator: false },
+        }
+      ),
+      'workspace_access_denied'
+    );
+  });
+
+  it('ends a live-only refusal only after a new reviewed permission reaches the running server', async () => {
+    const { dataRoot, ws, runUpdate, runtimeConfig } = await setupWorkspaceFixture();
+    const workspaceId = ws.id;
+    const fence = getChannelRefusalShutdownFence(dataRoot);
+    const client = getCoreStorageClient(dataRoot);
+    vi.spyOn(client, 'write').mockRejectedValueOnce(new Error('No write confirmation'));
+    const off = { workspaceId, requestId: randomUUID(), channels: 'off' } as const;
+    await expect(runUpdate(off)).rejects.toThrow('Refuse Channels again.');
+    await expect(runUpdate({ ...off, kind: 'personal' })).rejects.toMatchObject({
+      code: 'invalid_request',
+    });
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+    expect(fence.hasLiveOnlyRefusal(workspaceId)).toBe(true);
+    vi.spyOn(runtimeConfig, 'publishCommittedConfigRevision').mockImplementationOnce(() => {
+      throw new Error('Installation failed');
+    });
+    await expect(runUpdate(await reviewedAllow(dataRoot, workspaceId))).rejects.toThrow(
+      'Installation failed'
+    );
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+    expect(fence.hasLiveOnlyRefusal(workspaceId)).toBe(true);
+    expect(await runUpdate(await reviewedAllow(dataRoot, workspaceId))).not.toHaveProperty(
+      'channels'
+    );
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(false);
+    expect(fence.hasLiveOnlyRefusal(workspaceId)).toBe(false);
+  });
+
+  it('keeps an open Audit refusal at startup across both older Channel choices', async () => {
+    const { dataRoot, ws, adminId, runUpdate } = await setupWorkspaceFixture();
+    const workspaceId = ws.id;
+    const off = { workspaceId, requestId: randomUUID(), channels: 'off' } as const;
+    await runUpdate(off);
+    const on = await reviewedAllow(dataRoot, workspaceId);
+    await runUpdate(on);
+    await shutdownAllCoreStorageClients();
+    await leaveChannelRefusalUnresolved(dataRoot, workspaceId);
+    const restarted = await openUpdates(dataRoot, ws, adminId);
+    const { runtimeConfig } = restarted;
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(false);
+    await blockOpenChannelRefusals(dataRoot, runtimeConfig.blockChannels);
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+    expect(getChannelRefusalShutdownFence(dataRoot).hasLiveOnlyRefusal(workspaceId)).toBe(false);
+    for (const earlier of [on, off]) {
+      expect.soft((await restarted.runUpdate(earlier)).channels).toBe('off');
+      expect.soft(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+    }
+    expect(
+      await restarted.runUpdate(await reviewedAllow(dataRoot, workspaceId))
+    ).not.toHaveProperty('channels');
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(false);
   });
 
   it('completes an update without a name in its commit', async () => {
