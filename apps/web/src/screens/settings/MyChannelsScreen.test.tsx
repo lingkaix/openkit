@@ -1729,7 +1729,7 @@ describe('My channels', () => {
       page.show();
       await screen.findByText(/You do not have a desktop agent connected yet/);
 
-      const refresh = held<CredentialList>();
+      const refresh = deferred<CredentialList>();
       page.core.credentials.mockImplementationOnce(() => refresh.promise);
       await press(page, 'Refresh');
       await press(page, /^Accept pair:/);
