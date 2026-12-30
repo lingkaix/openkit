@@ -47,42 +47,51 @@ export function readOps(root: string): OpRecord[] {
     .map((line) => JSON.parse(line) as OpRecord);
 }
 
-export async function waitMark(root: string, name: string): Promise<void> {
-  const path = join(root, name);
-  const started = Date.now();
-  while (!existsSync(path)) {
-    if (Date.now() - started > 8_000) throw new Error(`missing host mark ${name}`);
-    await delay(15);
-  }
-}
-
 export async function proceed(root: string): Promise<void> {
   await writeFile(join(root, 'proceed'), '1');
 }
 
-export async function hostPid(root: string): Promise<number> {
-  const started = Date.now();
-  const path = join(root, 'host.pid');
-  while (!existsSync(path)) {
-    if (Date.now() - started > 8_000) throw new Error('missing host pid');
-    await delay(15);
+export function qualificationObservers(hostMs: number, pendingMs: number) {
+  async function waitMark(root: string, name: string): Promise<void> {
+    const path = join(root, name);
+    const started = Date.now();
+    while (!existsSync(path)) {
+      if (Date.now() - started > hostMs) throw new Error(`missing host mark ${name}`);
+      await delay(15);
+    }
   }
-  return Number((await readFile(path, 'utf8')).trim());
+
+  async function hostPid(root: string): Promise<number> {
+    const started = Date.now();
+    const path = join(root, 'host.pid');
+    while (!existsSync(path)) {
+      if (Date.now() - started > hostMs) throw new Error('missing host pid');
+      await delay(15);
+    }
+    return Number((await readFile(path, 'utf8')).trim());
+  }
+
+  async function settledStatus(
+    settled: Promise<WorkerAdapterResult>
+  ): Promise<WorkerAdapterResult['status'] | 'pending' | 'rejected'> {
+    return Promise.race([
+      settled.then(
+        (result) => result.status,
+        () => 'rejected' as const
+      ),
+      delay(pendingMs).then(() => 'pending' as const),
+    ]);
+  }
+
+  return { hostPid, settledStatus, waitMark };
 }
 
-export async function settledStatus(
-  settled: Promise<WorkerAdapterResult>
-): Promise<WorkerAdapterResult['status'] | 'pending' | 'rejected'> {
-  return Promise.race([
-    settled.then(
-      (result) => result.status,
-      () => 'rejected' as const
-    ),
-    delay(400).then(() => 'pending' as const),
-  ]);
-}
+export const { hostPid, settledStatus, waitMark } = qualificationObservers(8_000, 400);
 
-export async function makeRoot(prefix: string): Promise<{
+export async function makeRoot(
+  prefix: string,
+  roots: string[]
+): Promise<{
   readonly root: string;
   readonly home: string;
   readonly stateRoot: string;
@@ -91,6 +100,7 @@ export async function makeRoot(prefix: string): Promise<{
   readonly controlRoot: string;
 }> {
   const root = await realpath(await mkdtemp(join(tmpdir(), prefix)));
+  roots.push(root);
   const home = join(root, 'home');
   const stateRoot = join(root, 'state');
   const work = join(root, 'work');

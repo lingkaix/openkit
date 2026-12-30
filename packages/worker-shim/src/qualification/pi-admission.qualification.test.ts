@@ -7,10 +7,25 @@
  */
 
 import { existsSync, readFileSync } from 'node:fs';
+import { readFile, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { WorkerResidentTurnInput } from '../adapter-registry.js';
 import { createPiResidentAdapter, PiAdapterError, type PiResidentBinding } from '../adapters/pi.js';
+import {
+  alive,
+  credential,
+  delay,
+  digestOf,
+  makeRoot,
+  proceed,
+  qualificationObservers,
+  readOps,
+  turnInput,
+} from '../test-support/qualification-support.js';
+
+const { hostPid, settledStatus, waitMark } = qualificationObservers(5_000, 200);
 
 const HOST_BIN = fileURLToPath(
   new URL('../test-support/pi-qualification-host.mjs', import.meta.url)
@@ -38,6 +53,10 @@ async function prepare(
   scenario: string,
   options: { readonly requestTimeoutMs?: number } = {}
 ): Promise<Prepared> {
+  const { root, home, stateRoot, work, turnDirectory, controlRoot } = await makeRoot(
+    'pi-qual-',
+    roots
+  );
   vi.stubEnv('HOME', home);
   const inferenceCredential = credential();
   let capabilityCredential = credential();
@@ -74,6 +93,9 @@ async function prepare(
       const session = (await adapter.openSession(openInput)) as PiResidentBinding;
       sessions.push(session);
       return session;
+    },
+    turn(prompt: string, turnId: string): WorkerResidentTurnInput {
+      return turnInput(prompt, turnId, work, turnDirectory);
     },
   };
 }

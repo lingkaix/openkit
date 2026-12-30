@@ -53,8 +53,7 @@ async function prepare(
   turn(prompt: string, turnId: string): ReturnType<typeof turnInput>;
 }> {
   await makeExecutable(HOST_BIN);
-  const layout = await makeRoot('codex-qual-');
-  roots.push(layout.root);
+  const layout = await makeRoot('codex-qual-', roots);
   vi.stubEnv('HOME', layout.home);
   const inferenceCredential = credential();
   let capabilityCredential = credential();
