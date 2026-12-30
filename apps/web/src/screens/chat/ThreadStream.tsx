@@ -12,6 +12,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import { Focusable } from 'react-aria-components';
 import { createPortal } from 'react-dom';
 import { usePersistentNavigation } from '../../app/AppShell';
 import { useConnection, useCoreClient } from '../../app/core-client';
@@ -26,6 +27,7 @@ import {
   Skeleton,
   TurnSeparator,
   toastQueue,
+  withTitle,
 } from '../../primitives';
 import { useRunStarts } from '../run/data';
 import { openHrefForRow } from '../workspace/data';
@@ -2527,16 +2529,23 @@ export function ThreadStream({
                             assistant && message ? 'relative mb-5 pointer-coarse:mb-11' : 'relative'
                           }
                         >
-                          {showMark ? (
-                            <span
-                              data-unread="true"
-                              className="absolute -left-4 top-1 size-2.5 overflow-hidden rounded-full bg-accent indent-8"
-                              aria-hidden={hidden || undefined}
-                              style={hidden ? { visibility: 'hidden' } : undefined}
-                            >
-                              {timelineCopy.unreadMark}
-                            </span>
-                          ) : null}
+                          {showMark
+                            ? withTitle(
+                                <Focusable isDisabled={hidden}>
+                                  <span
+                                    role="img"
+                                    aria-label={timelineCopy.unreadMark}
+                                    data-unread="true"
+                                    className="absolute -left-4 top-1 size-2.5 overflow-hidden rounded-full bg-accent indent-8 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+                                    aria-hidden={hidden || undefined}
+                                    style={hidden ? { visibility: 'hidden' } : undefined}
+                                  >
+                                    {timelineCopy.unreadMark}
+                                  </span>
+                                </Focusable>,
+                                timelineCopy.unreadMark
+                              )
+                            : null}
                           {node}
                           {placement?.afterItemId === item.id ? divider : null}
                         </div>
