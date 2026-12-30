@@ -817,7 +817,7 @@ export function describeOperation(id, { schema = false } = {}) {
   const inputSchema = z.toJSONSchema(operation.inputSchema, { target: 'draft-7', io: 'input' });
   return {
     ...publicMetadata(operation),
-    inputSchema: schema ? inputSchema : compactInputContract(inputSchema),
+    inputSchema: schema ? inputSchema : appSchemas.compactInputContract(inputSchema),
   };
 }
 

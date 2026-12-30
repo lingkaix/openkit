@@ -1,6 +1,7 @@
 import { ToolSchema } from '@modelcontextprotocol/core';
 import {
   assertOperationNames,
+  compactInputContract,
   type JsonOperationId,
   OPERATION_DEFINITIONS,
   type OperationDefinition,
@@ -11,7 +12,6 @@ import { compareCodeUnits, RequestIdSchema, WorkspaceIdSchema } from '@openkit/p
 import { z } from 'zod';
 import { OperationError } from '../operation-error.js';
 import { modelToolInputSchema } from '../tool-input.js';
-import { compactInputContract } from './remote-mcp-input-contract.js';
 
 /*
  * What an outside agent sees of the operation catalog.

@@ -1,0 +1,17 @@
+[
+  {
+    "scope": "production",
+    "file": "apps/nanocore/src/entry/remote-mcp-input-contract.ts",
+    "allowedModules": []
+  },
+  {
+    "scope": ["skills/openkit-operations.mjs"],
+    "literal": "function compactInputContract(",
+    "allowedModules": []
+  },
+  {
+    "scope": ["skills/openkit-operations.mjs"],
+    "literal": "function compactValueContract(",
+    "allowedModules": []
+  }
+]

@@ -226,6 +226,7 @@ export function findMissingBaselinePaths(repoRoot, baseline) {
 }
 
 const modulePath = z.string().regex(/^(?:apps|packages)\/(?:[\w@-][\w.@-]*\/)*[\w@-][\w.@-]*$/u);
+const namedScopePath = z.union([modulePath, z.literal('skills/openkit-operations.mjs')]);
 const productionPath = modulePath.refine(
   (path) => isProduction(path) && !path.split('/').some((dir) => SKIP_DIRS.has(dir))
 );
@@ -235,7 +236,7 @@ const productionScope = z.union([
   z.string().regex(/^(?:apps|packages)\/(?:[\w@-][\w.@-]*\/)*$/u),
 ]);
 const textRule = {
-  scope: z.union([productionScope, z.array(modulePath).nonempty()]),
+  scope: z.union([productionScope, z.array(namedScopePath).nonempty()]),
   allowedModules: z.array(modulePath),
   message: z.string().trim().min(1).optional(),
 };

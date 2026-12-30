@@ -568,8 +568,12 @@ test('independent structure refusals compose and permit only the named neighbor 
   const owner = 'apps/web/src/owner.ts';
   const retired = 'packages/ui/src/old.ts';
   const host = 'apps/nanohost/src/main.rs';
+  const cli = 'skills/openkit-operations.mjs';
   withTree(
     {
+      'rules/cli.json': JSON.stringify([
+        { scope: [cli], literal: 'function compactInputContract(', allowedModules: [] },
+      ]),
       'rules/web.json': JSON.stringify([
         { scope: 'apps/web/src/', symbol: 'oldRoute', allowedModules: [owner] },
         { scope: 'production', file: retired, allowedModules: [] },
@@ -577,6 +581,7 @@ test('independent structure refusals compose and permit only the named neighbor 
       'rules/host.json': JSON.stringify([
         { scope: [host], literal: 'old_call()', allowedModules: [] },
       ]),
+      [cli]: 'appSchemas.compactInputContract(schema);\n',
       [host]: 'fn main() { old_call(); }',
     },
     (root) => {
@@ -590,6 +595,8 @@ test('independent structure refusals compose and permit only the named neighbor 
       );
       assert.throws(() => rules.checkSource(retired, ''), /retired packages\/ui\/src\/old\.ts/);
       assert.throws(() => rules.checkNamed(root), /retired old_call\(\)/);
+      writeFileSync(join(root, cli), 'function compactInputContract(schema) { return schema; }\n');
+      assert.throws(() => rules.checkNamed(root), /retired function compactInputContract\(/);
       rules.assertScopes();
     }
   );
