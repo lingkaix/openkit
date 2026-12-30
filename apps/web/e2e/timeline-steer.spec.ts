@@ -47,6 +47,13 @@ function acceptedInRead(body: unknown, requestId: string): boolean {
   );
 }
 
+// DESIGN.md §§3.2, 9.2, 9.12. The user can associate the outcome with the submitted note.
+async function expectAcceptedNote(page: Page) {
+  const run = page.getByRole('article').filter({ hasText: NOTE });
+  await expect(run.getByText(NOTE, { exact: true })).toBeVisible({ timeout: 40_000 });
+  await expect(run.getByText('Accepted by the running worker')).toBeVisible();
+}
+
 test('shows Accepted from the real Worker steer after reload and in a second context', async ({
   page,
   browser,
@@ -126,19 +133,16 @@ test('shows Accepted from the real Worker steer after reload and in a second con
     await page.setViewportSize({ width: 1280, height: 800 });
     await signInStandInOwner(stack, page);
     await page.goto(taskUrl);
-    await expect(page.getByText(NOTE).first()).toBeVisible({ timeout: 40_000 });
-    await expect(page.getByText('Accepted by the running worker')).toBeVisible();
+    await expectAcceptedNote(page);
     expect(new URL(page.url()).search).not.toMatch(/request|steer|scene/);
     await page.reload();
-    await expect(page.getByText('Accepted by the running worker')).toBeVisible();
+    await expectAcceptedNote(page);
     const second = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     try {
       const other = await second.newPage();
       await signInStandInOwner(stack, other);
       await other.goto(taskUrl);
-      await expect(other.getByText('Accepted by the running worker')).toBeVisible({
-        timeout: 40_000,
-      });
+      await expectAcceptedNote(other);
       expect(new URL(other.url()).search).not.toMatch(/request|steer|scene/);
     } finally {
       await second.close();
@@ -146,7 +150,7 @@ test('shows Accepted from the real Worker steer after reload and in a second con
     await page.screenshot({ path: join(SHOTS, 'accepted-desktop.png') });
     await noHorizontalScroll(page);
     await page.setViewportSize({ width: 360, height: 740 });
-    await expect(page.getByText('Accepted by the running worker')).toBeVisible();
+    await expectAcceptedNote(page);
     await noHorizontalScroll(page);
   } finally {
     held.release();

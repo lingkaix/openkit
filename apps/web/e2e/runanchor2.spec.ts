@@ -16,6 +16,7 @@ import {
 } from './_lib/servers.js';
 import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
+// DESIGN.md §§2.7, 3.4, 13. Back-links preserve the reader's control of focus and scrolling.
 type Journey = 'inside' | 'outside' | 'delayed' | 'modal';
 let stack: IsolatedWebStack;
 let client: CoreClient;
@@ -36,11 +37,11 @@ test.describe('RUNANCHOR2 placement respects modal-owned focus', () => {
   });
 
   for (const kind of ['inside', 'outside', 'delayed'] as const) {
-    test(`positive: ${kind} run back-link is focused and in view`, async ({ page }) => {
+    test(`${kind} run back-link brings the addressed run into view and focus`, async ({ page }) => {
       await runJourney(page, kind);
     });
   }
-  test('an inert run gets at most one placement attempt while More owns focus, then resumes', async ({
+  test('More keeps focus until dismissal and the pending run then receives focus', async ({
     page,
   }) => {
     await runJourney(page, 'modal');
@@ -225,6 +226,12 @@ async function runJourney(page: Page, kind: Journey) {
       await expect.poll(() => anchoredReadDelivered).toBe(true);
       await expect(content).not.toBeVisible();
       await frames(page, 3);
+      await expect(content).not.toBeVisible();
+      expect(
+        await content.evaluateAll((nodes) =>
+          nodes.some((node) => node.contains(document.activeElement))
+        )
+      ).toBe(false);
       if (kind === 'modal') {
         await page.setViewportSize({ width: 360, height: 740 });
         await page.getByRole('button', { name: 'More', exact: true }).click();
@@ -233,13 +240,24 @@ async function runJourney(page: Page, kind: Journey) {
         await expect
           .poll(() => dialog.evaluate((node) => node.contains(document.activeElement)))
           .toBe(true);
+        // DESIGN.md §13. Detect even a transient escape while the drawer owns focus.
+        const focusGuard = await dialog.evaluateHandle((node) => {
+          let escaped = false;
+          const observe = (event: FocusEvent) => {
+            if (!(event.target instanceof Node) || !node.contains(event.target)) escaped = true;
+          };
+          document.addEventListener('focusin', observe, true);
+          return () => {
+            document.removeEventListener('focusin', observe, true);
+            return !escaped && node.contains(document.activeElement);
+          };
+        });
         releaseReveal();
         await expect.poll(() => catalogDelivered).toBe(true);
-        // Observe after the transport handoff without prescribing whether a fix
-        // defers reveal, suspends focus, or uses another addressability signal.
         await frames(page, 45);
         await expect(dialog).toBeVisible();
-        expect(await dialog.evaluate((node) => node.contains(document.activeElement))).toBe(true);
+        expect.soft(await focusGuard.evaluate((finish) => finish())).toBe(true);
+        await focusGuard.dispose();
         await page.keyboard.press('Escape');
         await expect(dialog).toBeHidden();
       } else {
@@ -271,7 +289,9 @@ async function runJourney(page: Page, kind: Journey) {
     await message.click();
     const scroller = page.locator('[data-timeline-scroll]');
     await scroller.hover();
-    await page.mouse.wheel(0, -500);
+    const startingTop = await scroller.evaluate((node) => node.scrollTop);
+    await page.mouse.wheel(0, startingTop > 0 ? -500 : 500);
+    await expect.poll(() => scroller.evaluate((node) => node.scrollTop)).not.toBe(startingTop);
     let previous = -1;
     await expect
       .poll(async () => {

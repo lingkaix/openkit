@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { createCoreClient, createRequestId } from '@openkit/core-client';
 import { expect, test } from '@playwright/test';
 import { importRetainedArtifact } from './_lib/capture-fence.js';
+import { comparisonReport, receivingTask, stageOriginal } from './_lib/retained-artifact.js';
 import { startIsolatedWebStack } from './_lib/servers.js';
 
 /**
@@ -23,6 +24,11 @@ test('reads retained desktop Artifact versions and uses one without submitting',
       submissions.push(request.postDataJSON());
   });
   try {
+    const { original, bytes, revised, workspace, contentDigest, imported } = await comparisonReport(
+      client,
+      stack
+    );
+    const handoff = await receivingTask(client, workspace.id);
     const ledger = 'Ledger line\n';
     const ledgerBytes = new Blob([ledger]);
     await importRetainedArtifact(
@@ -84,19 +90,14 @@ test('reads retained desktop Artifact versions and uses one without submitting',
     const download = await page.request.get(downloadUrl.href);
     expect(download.status()).toBe(200);
     expect(download.headers()['x-openkit-content-digest']).toBe(contentDigest);
+    expect(await download.body()).toEqual(Buffer.from(original));
     await history.getByRole('button', { name: 'View version 2', exact: true }).click();
     await expect(history.getByText('Version 1', { exact: true })).toBeVisible();
     await expect(history.getByText(revised, { exact: true })).toBeVisible();
 
     await history.getByRole('button', { name: 'Add exact version to comparison' }).click();
     await history.getByRole('button', { name: 'View version 1', exact: true }).click();
-    const submitsBeforeUse = submissions.length;
-    await comparison
-      .getByRole('button', { name: 'Use selected in next Turn', exact: true })
-      .click();
-    await expect(page).toHaveURL(new RegExp(`/w/${workspace.id}/t/${handoff.receivingThreadId}$`));
-    await expect(page.getByRole('button', { name: 'Remove Comparison report' })).toBeVisible();
-    expect(submissions).toHaveLength(submitsBeforeUse);
+    await stageOriginal(page, workspace.id, handoff.receivingThreadId, submissions, 0);
     // artifact-candidate-sets.spec.ts owns the explicit Send, artifactRefs version 1, and HTTP 202.
     expect(runtimeErrors).toEqual([]);
     expect(page.viewportSize()?.width).toBeGreaterThanOrEqual(800);

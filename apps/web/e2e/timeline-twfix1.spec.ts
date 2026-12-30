@@ -417,6 +417,13 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
       }
       await expect(page.getByText(questionText).first()).toBeVisible();
 
+      const mark = page.getByRole('button', { name: 'Mark read', exact: true });
+      await expect(mark).toBeInViewport({ ratio: 1 });
+      await expect(mark).toBeEnabled();
+      await mark.click({ trial: true });
+      const markBox = await mark.boundingBox();
+      expect(markBox).not.toBeNull();
+      expect(markBox!.x + markBox!.width / 2).toBeLessThan(viewport.width * 0.4);
       await page.screenshot({ path: join(shotsDir, `${viewport.name}-bar.png`), fullPage: false });
 
       if (viewport.width < 800) {
@@ -426,11 +433,24 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
         await page.keyboard.press('Enter');
         const dialog = page.getByRole('dialog', { name: 'Decision' });
         await expect(dialog).toBeVisible();
-        await expect(dialog.getByText(questionText)).toHaveCount(1);
+        const question = dialog.getByText(questionText, { exact: true });
+        const field = dialog.getByRole('textbox');
         const submit = dialog.getByRole('button', { name: 'Submit answers' });
+        await expect(question).toHaveCount(1);
+        await expect(question).toBeVisible();
+        await expect(field).toBeVisible();
+        await expect(submit).toBeInViewport({ ratio: 1 });
+        const questionBox = await question.boundingBox();
+        const fieldBox = await field.boundingBox();
         const submitBox = await submit.boundingBox();
+        expect(questionBox).not.toBeNull();
+        expect(fieldBox).not.toBeNull();
         expect(submitBox).not.toBeNull();
-        expect(submitBox!.y).toBeGreaterThan(viewport.height * 0.6);
+        expect(fieldBox!.y).toBeGreaterThanOrEqual(questionBox!.y + questionBox!.height);
+        expect(submitBox!.y).toBeGreaterThanOrEqual(fieldBox!.y + fieldBox!.height);
+        await field.focus();
+        await expect(field).toBeFocused();
+        await expect(dialog.getByText(/\d+\s+(?:s|min|m) ago/)).toBeVisible();
         await page.screenshot({
           path: join(shotsDir, `${viewport.name}-decision.png`),
           fullPage: false,

@@ -196,37 +196,72 @@ test('fits S1–S3 on a phone: bar, decision sheet, steps, inspector, composer',
       }
     );
     expect(runStarted.status(), await runStarted.text()).toBe(202);
+    await expect
+      .poll(
+        async () => {
+          const catalog = await client.operations['conversation.targets']({
+            workspaceId,
+            threadId: runThread.id,
+          });
+          return catalog.targets.some(
+            (target) =>
+              target.kind === 'running-worker' &&
+              Boolean(target.activeTurnId) &&
+              target.steerAvailability === 'available'
+          );
+        },
+        { timeout: 45_000 }
+      )
+      .toBe(true);
     await page.goto(runUrl);
     await page.getByRole('textbox', { name: 'Message' }).fill('Keep this run on screen.');
     const stop = page.getByRole('button', { name: 'Stop run' });
-    const goalRequestId = randomUUID();
-    let goalThreadId = '';
-    try {
-      const goalResponse = await page.request.post(
-        `${stack.coreUrl}/api/app/operations/goal.create`,
-        {
-          timeout: 8_000,
-          headers: { 'x-openkit-request-id': goalRequestId, ...ownerCookie(stack) },
-          data: { workspaceId, intent: 'Phone goal', requestId: goalRequestId },
-        }
-      );
-      if (goalResponse.ok()) {
-        const goal = (await goalResponse.json()) as { goal?: { threadId?: string } | null };
-        goalThreadId = goal.goal?.threadId ?? '';
-      }
-    } catch {
-      // The coordinator run can hold the response open. The Thread is already addressable.
+    // DESIGN.md §§3.2, 9.2, 12. This fixture has confirmed a steerable running Task.
+    const steer = page.getByRole('button', { name: 'Steer', exact: true });
+    for (const action of [stop, steer]) {
+      await expect(action).toBeVisible();
+      await expect(action).toBeEnabled();
+      await expect(action).toBeInViewport({ ratio: 1 });
+      const box = await action.boundingBox();
+      expect(box!.y).toBeGreaterThanOrEqual(740 * 0.6);
+      const target = await withCoarsePointer(page, () => hitArea(action));
+      expect(target.width).toBeGreaterThanOrEqual(44);
+      expect(target.height).toBeGreaterThanOrEqual(44);
     }
-    if (!goalThreadId) {
-      const listed = await client.operations['thread.list']({ workspaceId });
-      const match = listed.items.find((entry) => entry.name === 'Phone goal');
-      goalThreadId = match?.id ?? '';
-    }
-    expect(goalThreadId.length).toBeGreaterThan(0);
-    await page.goto(`${stack.webUrl}/goals/${workspaceId}/${goalThreadId}`);
+    await expect(page.getByRole('button', { name: 'Keep draft', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Send message', exact: true })).toHaveCount(0);
+    await expect(page.getByText("Steering isn't available yet.")).toHaveCount(0);
+    await expect(page.getByText(/Accepted means the worker's runtime took it/i)).toBeVisible();
+    await page.screenshot({ path: `${SHOTS}/composer-running.png` });
+
+    held.release();
+    const { goal } = await client.operations['goal.create']({
+      workspaceId,
+      intent: 'Phone goal',
+      requestId: randomUUID(),
+    });
+    if (!goal) throw new Error('The Demo Workspace did not return the created Goal.');
+    const description = 'Check the release note on a phone';
+    await client.operations['goal.card.create']({
+      workspaceId,
+      threadId: goal.threadId,
+      goalId: goal.goalId,
+      description,
+      requestId: randomUUID(),
+    });
+    await page.goto(`${stack.webUrl}/goals/${workspaceId}/${goal.threadId}`);
     await expect(page.getByRole('heading', { name: 'Phone goal' })).toBeVisible({
       timeout: 20_000,
     });
+    const card = page.getByRole('listitem', { name: description, exact: true });
+    const sections = page.getByRole('navigation', { name: 'Sections' });
+    await expect(card).toBeVisible();
+    await card.scrollIntoViewIfNeeded();
+    await expect(card).toBeInViewport();
+    await expect(sections).toBeVisible();
+    const cardBox = await card.boundingBox();
+    const navBox = await sections.boundingBox();
+    expect(cardBox!.y + cardBox!.height).toBeLessThanOrEqual(navBox!.y + 1);
     await page.screenshot({ path: `${SHOTS}/goal.png`, fullPage: true });
     await assertNoHorizontalScroll(page);
   } finally {

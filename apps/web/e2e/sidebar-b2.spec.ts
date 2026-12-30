@@ -257,9 +257,14 @@ test('desktop: one creation control, one Thread list, a nested Task, no goal.rea
 
   // G3: the sidebar never polls goal.read. The Goal page read it once while it was open;
   // after a reload onto Needs you no further read comes from the sidebar.
+  await page.clock.install();
   await page.goto(`${stack.webUrl}/needs-you`);
   await expect(group.getByRole('link', { name: GOAL, exact: true })).toBeVisible();
   const settled = goalReads();
+  const navigation = groupReads();
+  // Advance one conversation.navigation refresh and observe the read before checking Goal traffic.
+  await page.clock.runFor(5_000);
+  await expect.poll(groupReads).toBeGreaterThan(navigation);
   expect(goalReads()).toBe(settled);
 });
 

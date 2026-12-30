@@ -8,6 +8,7 @@ import {
 import { createCoreClient, createRequestId } from '@openkit/core-client';
 import { ThreadSchema, workspaceIdForOwner } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
+import { comparisonReport, receivingTask, stageOriginal } from './_lib/retained-artifact.js';
 import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
 
 /**
@@ -407,6 +408,8 @@ test('routes the selected artifact version from the phone without submitting', a
   });
   try {
     const client = createCoreClient({ baseUrl: stack.coreUrl });
+    const { workspace, contentDigest, imported } = await comparisonReport(client, stack);
+    const handoff = await receivingTask(client, workspace.id);
     await page.goto(
       `${stack.webUrl}/artifacts?workspaceId=${workspace.id}&artifact=${imported.artifactId}`
     );
@@ -416,17 +419,12 @@ test('routes the selected artifact version from the phone without submitting', a
     await history.getByRole('button', { name: 'View version 1', exact: true }).click();
     await history.getByRole('button', { name: 'Details', exact: true }).click();
     await expect(history.getByText(contentDigest, { exact: true })).toBeVisible();
-    const submitsBeforeUse = submissions.length;
-    await comparison
-      .getByRole('button', { name: 'Use selected in next Turn', exact: true })
-      .click();
-    await expect(page).toHaveURL(new RegExp(`/w/${workspace.id}/t/${handoff.receivingThreadId}$`));
-    await expect(page.getByRole('button', { name: 'Remove Comparison report' })).toBeVisible();
-    expect(submissions).toHaveLength(submitsBeforeUse);
+    await stageOriginal(page, workspace.id, handoff.receivingThreadId, submissions, 0);
     // Preserve the retained phone failure as a regression; Use itself must not submit.
     await page
       .getByRole('textbox', { name: 'Message' })
       .fill('Continue from the selected exact version.');
+    expect(submissions).toHaveLength(0);
     const catalogBeforeSubmit = await client.operations['conversation.targets']({
       workspaceId: workspace.id,
       threadId: handoff.receivingThreadId,

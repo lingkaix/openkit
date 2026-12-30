@@ -43,6 +43,42 @@ test.describe('RA3 inert placement resumption', () => {
   }
 });
 
+async function frames(
+  page: Page,
+  total: number,
+  targetId: string,
+  phase: 'self' | 'ancestor' | 'focused'
+) {
+  await page.evaluate(
+    async ({ total, targetId, phase }) => {
+      let initialTop: number | undefined;
+      for (let index = 0; index < total; index += 1) {
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        const entry = document.querySelector<HTMLElement>(
+          `[data-timeline-entry="${CSS.escape(targetId)}"]`
+        );
+        if (!entry?.getClientRects().length)
+          throw new Error(`Addressed run missing during ${phase} frame ${index + 1}`);
+        const port = entry.closest('[data-timeline-scroll]');
+        if (!port) throw new Error('The addressed run has no scrollport');
+        initialTop ??= port.scrollTop;
+        if (Math.abs(port.scrollTop - initialTop) > 2)
+          throw new Error(`Reading position moved during ${phase} at frame ${index + 1}`);
+        const focused = entry.contains(document.activeElement);
+        if (phase === 'focused') {
+          if (!focused || entry.closest('[inert]'))
+            throw new Error(`Addressed run lost focus at frame ${index + 1}`);
+        } else {
+          const held = phase === 'self' ? entry : entry.parentElement;
+          if (!held?.inert || entry.inert !== (phase === 'self') || focused)
+            throw new Error(`Inert placement changed during ${phase} frame ${index + 1}`);
+        }
+      }
+    },
+    { total, targetId, phase }
+  );
+}
+
 async function journey(page: Page, owner: 'self' | 'ancestor') {
   const name = `RA3 ${owner} inert owner`;
   const thread = await client.operations['thread.create']({
@@ -196,6 +232,7 @@ async function journey(page: Page, owner: 'self' | 'ancestor') {
         Boolean(document.activeElement?.closest('[role="dialog"], [role="menu"]'))
       )
     ).toBe(false);
+    await frames(page, 45, targetId, owner);
     await clearInert();
     expect(await content.evaluate((node) => Boolean(node.closest('[inert]')))).toBe(false);
     // No user scroll, navigation or competing focus occurs. The pending intent
@@ -219,6 +256,8 @@ async function journey(page: Page, owner: 'self' | 'ancestor') {
         }
       )
       .toBe(true);
+    await frames(page, 30, targetId, 'focused');
+    await expect(content).toBeInViewport();
   } finally {
     release();
     await clearInert?.();

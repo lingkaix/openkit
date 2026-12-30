@@ -64,11 +64,12 @@ async function armAttention(page: Page, rows: () => unknown[]) {
   return {
     async prime(url: string) {
       live = false;
-      await page.goto(url, { waitUntil: 'commit' });
-      await page.waitForResponse(
+      const baseline = page.waitForResponse(
         (response) =>
           new URL(response.url()).pathname === '/api/app/operations/attention.list' && response.ok()
       );
+      await page.goto(url, { waitUntil: 'commit' });
+      await (await baseline).finished();
       live = true;
     },
   };
