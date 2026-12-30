@@ -91,19 +91,19 @@ Where possible, audit events should retain links back to item IDs, capability ca
 
 `Decision Trace` is a derived read-only view over retained identifier edges.
 
-- A Decision Trace MUST check the current permission for each node and MUST show a missing link as missing. It MUST NOT invent provenance from text, time or model rationale, or become another record authority. (`A-EVD-3`; tier 1; enforced by: `apps/nanocore/src/contract/decision-names-its-rules.test.ts` case "keeps baseline Team Tool proof and evaluated rules on denials, policy writes, boot self-checks and gateway decisions while stripping public lists", review)
+- A Decision Trace MUST check the current permission for each node and MUST show a missing link as missing. It MUST NOT invent provenance from text, time or model rationale, or become another record authority. (`A-EVD-3`; tier 1; enforced by: review)
 
 ### Audit Invariants
 
 - Audit records MUST NOT store secret values, raw provider payloads, sensitive sandbox internals, or unrestricted file contents. (`A-EVD-4`; tier 1; enforced by: `apps/nanocore/src/contract/administrative-acts-are-recorded.test.ts` case "names the person who changed a credential or a stored secret, without its value, also after a crash", `packages/protocol/src/json-schema.test.ts` case "keeps AuditEvent actor attribution closed and secret-free", review)
 - Audit MUST remain a governance projection over core activity, not a second user conversation log. (`A-EVD-5`; tier 2; enforced by: review)
-- Product surfaces MUST NOT claim complete audit coverage when an implementation intentionally omits an audit producer class. (`A-EVD-6`; tier 1; enforced by: `apps/nanocore/src/storage/artifact-publish-audit.contract.test.ts` case "writes exactly one content-free artifact.publish event for every accepted version across all 9 paths, and none for excluded paths", review)
+- Product surfaces MUST NOT claim complete audit coverage when an implementation intentionally omits an audit producer class. (`A-EVD-6`; tier 1; enforced by: review)
 - Audit events SHOULD retain stable links back to item IDs, capability call IDs, permission decision IDs, vault reference IDs, Worker launch IDs, or related core records when those records exist. (`A-EVD-7`; tier 2; enforced by: `apps/nanocore/src/storage/policy-storage.contract.test.ts` case "commits permission decisions atomically with linked audits across core, workspace, and user scopes", review)
 - Auditable shared mutations and terminal human decisions MUST preserve the winning actor reference, responsible user when applicable, target resource, request ID, outcome, and timestamp. (`A-EVD-8`; tier 1; enforced by: `apps/nanocore/src/contract/administrative-acts-are-recorded.test.ts` case "names both the person who acted and the person affected, once for each request", `apps/nanocore/src/contract/one-person-asks-for-a-grant-and-another-approves.test.ts` case "gives one grant when another person approves it, and the Audit names both", review)
 - Membership, ownership, credential, and permission changes MUST be auditable even when the affected user later becomes disabled, removed, or deleted. (`A-EVD-9`; tier 1; enforced by: `apps/nanocore/src/contract/administrative-acts-are-recorded.test.ts` case "names both the person who acted and the person affected, once for each request", review)
 - Core MUST own durable audit projection; adapters, bridges, gateways, and agents may only provide metadata or source events. (`A-EVD-10`; tier 1; enforced by: review)
 - An execution substrate's own private failure or diagnostic record is a source input, never the durable audit projection, and MUST NOT be treated as an audit record or as authority for a recovery, readiness, or capacity decision. (`A-EVD-11`; tier 1; enforced by: review)
-- An audit record for an execution-substrate epoch boundary MUST NOT make private substrate identity a product-visible field or substitute for Worker launch identity. (`A-EVD-12`; tier 2; enforced by: `apps/nanocore/src/contract/vault-fields-limits-destinations.test.ts` case "writes vault_use_records without values, holder places or stop wishes", review)
+- An audit record for an execution-substrate epoch boundary MUST NOT make private substrate identity a product-visible field or substitute for Worker launch identity. (`A-EVD-12`; tier 2; enforced by: review)
 
 ## Usage And Metering
 

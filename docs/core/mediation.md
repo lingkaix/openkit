@@ -194,7 +194,7 @@ The following canonical verbs have these meanings; this is not an exhaustive lis
 A namespace is an organizational and semantic boundary, not a capability hierarchy. Admission of one exact ID grants neither sibling IDs, a wildcard prefix, other resources in the domain, nor authority over any concrete target.
 
 - One canonical Tool ID MUST keep one semantic contract wherever it is reused. An incompatible target, output, authority, or effect requires a different resource or verb path. Revisions of the schema and of the implementation are separate evidence and MUST NOT be encoded as version suffixes in the ID. (`A-MED-24`; tier 2; enforced by: review)
-- Tool projection MUST preserve the canonical semantic identity and the exact implementation evidence. A provider-facing name MUST NOT grant identity or authority. (`A-MED-25`; tier 1; enforced by: `apps/nanocore/src/contract/text-for-agents-matches-the-code.test.ts` case "Knowledge Manager server messages and Tool guidance name only Tools offered on the wire (catches IA1)", review)
+- Tool projection MUST preserve the canonical semantic identity and the exact implementation evidence. A provider-facing name MUST NOT grant identity or authority. (`A-MED-25`; tier 1; enforced by: review)
 
 Trusted server code binds every internal-role Tool to the authenticated actor and exact role, scope, audience, budget, confirmation, credential, and delegation context required by existing owners.
 

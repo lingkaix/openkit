@@ -223,7 +223,7 @@ A missing dependency blocks reference-Item creation. After creation, a missing, 
 
 Runtime-native child or sub-agent activity remains private runtime activity or evidence lineage under the outer governed execution.
 
-- A native parent-child relationship alone MUST NOT create an OpenKit Agent, Sandbox participant, or Turn. These exist only when Core explicitly schedules a separately governed execution. (`A-RUN-17`; tier 1; enforced by: `apps/nanocore/src/storage/turn-child-activity.test.ts` case "keeps each child once across status-only updates and never discloses private activity (A-RUN-17)", review)
+- A native parent-child relationship alone MUST NOT create an OpenKit Agent, Sandbox participant, or Turn. These exist only when Core explicitly schedules a separately governed execution. (`A-RUN-17`; tier 1; enforced by: review)
 
 ## Handoff And Review
 
