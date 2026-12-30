@@ -1555,6 +1555,98 @@ export function useRefreshWorkspaceDiscovery() {
   }, [queryClient]);
 }
 
+/** Refreshes both Workspace discovery and detail reads after an unfinished or uncertain lifecycle command. */
+export function useRefreshWorkspaceLifecycleState(workspaceId: string | null) {
+  const queryClient = useQueryClient();
+  return useCallback(async () => {
+    if (!workspaceId) return;
+    await cancelWorkspaceLifecycleReads(queryClient, workspaceId);
+    await Promise.all([
+      queryClient.refetchQueries({ exact: true, queryKey: chatKeys.workspaces }),
+      queryClient.refetchQueries({ exact: true, queryKey: settingsKeys.workspace(workspaceId) }),
+    ]);
+  }, [queryClient, workspaceId]);
+}
+
+/** Exact confirmed Workspace archive command; `requestId` rides in `x-openkit-request-id`. */
+export interface ArchiveWorkspaceVariables {
+  workspaceId: string;
+  confirmCascadeDigest?: string;
+  requestId: string;
+}
+
+/** Exact confirmed Workspace unarchive command; `requestId` rides in `x-openkit-request-id`. */
+export interface UnarchiveWorkspaceVariables {
+  workspaceId: string;
+  requestId: string;
+}
+
+/** True when Core accepted `W4` (`archiving`) and is still draining running work or host records. */
+export function isArchiveDrainingError(error: unknown): boolean {
+  if (!(error instanceof ApiCallError) || error.status !== 409) return false;
+  if (
+    error.code === 'workspace_lifecycle_conflict' &&
+    /waiting for an outstanding Turn effect/i.test(error.message)
+  ) {
+    return true;
+  }
+  return (
+    error.code === 'recovery_required' &&
+    /^The archive is accepted and not finished yet\b/i.test(error.message)
+  );
+}
+
+/** True when a lifecycle command lost its reply or failed without proving whether Core committed it. */
+export function isUnknownLifecycleOutcome(error: unknown): boolean {
+  if (isArchiveDrainingError(error)) return false;
+  return (
+    !(error instanceof ApiCallError) || error.status >= 500 || error.code === 'recovery_required'
+  );
+}
+
+/** Archives one Workspace with exact command replay and cascade-digest confirmation. */
+export function useArchiveWorkspace() {
+  const client = useCoreClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    retry: false,
+    mutationFn: ({ confirmCascadeDigest, requestId, workspaceId }: ArchiveWorkspaceVariables) =>
+      client.operations['workspace.archive'](
+        {
+          workspaceId,
+          ...(confirmCascadeDigest ? { confirmCascadeDigest } : {}),
+        },
+        { requestId }
+      ),
+    onSuccess: (_result, variables) => {
+      void invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId);
+    },
+    onError: (error, variables) => {
+      if (isArchiveDrainingError(error)) {
+        void invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId);
+      }
+    },
+  });
+}
+
+/** Reopens an archived or archiving Workspace with exact command replay. */
+export function useUnarchiveWorkspace() {
+  const client = useCoreClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    retry: false,
+    mutationFn: ({ requestId, workspaceId }: UnarchiveWorkspaceVariables) =>
+      client.operations['workspace.unarchive']({ workspaceId }, { requestId }),
+    onSuccess: (_result, variables) => {
+      void Promise.all([
+        invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId),
+        queryClient.invalidateQueries({ queryKey: chatKeys.threads(variables.workspaceId) }),
+        queryClient.invalidateQueries({ queryKey: chatKeys.navigation(variables.workspaceId) }),
+      ]);
+    },
+  });
+}
+
 /**
  * Starts or resumes the exact confirmed deletion recorded in the mutation variables.
  *

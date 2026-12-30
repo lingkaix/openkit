@@ -317,6 +317,7 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'worker-environment.select', disposition: { kind: 'live', surface: 'thread' } },
   { key: 'worker-environment.status', disposition: { kind: 'live', surface: 'administration' } },
   { key: 'worker.list', disposition: { kind: 'live', surface: 'agents' } },
+  { key: 'workspace.archive', disposition: { kind: 'live', surface: 'settings' } },
   { key: 'workspace.archive-download', disposition: { kind: 'workflow', surface: 'portability' } },
   { key: 'workspace.create', disposition: { kind: 'live', surface: 'new-workspace' } },
   { key: 'workspace.dashboard', disposition: { kind: 'live', surface: 'needs-you' } },
@@ -343,5 +344,6 @@ export const OPERATION_DISPOSITIONS: readonly DispositionRecord[] = [
   { key: 'workspace.repository-supply', disposition: { kind: 'live', surface: 'settings' } },
   { key: 'workspace.resources', disposition: { kind: 'live', surface: 'needs-you' } },
   { key: 'workspace.restore-confirm', disposition: { kind: 'roadmap', issue: 954 } },
+  { key: 'workspace.unarchive', disposition: { kind: 'live', surface: 'settings' } },
   { key: 'workspace.update', disposition: { kind: 'live', surface: 'settings' } },
 ];

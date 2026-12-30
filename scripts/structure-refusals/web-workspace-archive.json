@@ -1,0 +1,14 @@
+[
+  {
+    "scope": "apps/web/src/app/operation-dispositions.ts",
+    "literal": "issue: 1050",
+    "allowedModules": [],
+    "message": "Workspace archive and unarchive are live in Settings; do not return them to roadmap issue 1050."
+  },
+  {
+    "scope": "apps/web/src/screens/settings/GeneralSettingsScreen.tsx",
+    "literal": "Ask an operator to archive this Workspace first",
+    "allowedModules": [],
+    "message": "Workspace archive is live in General Settings; do not direct owners back to an operator."
+  }
+]
