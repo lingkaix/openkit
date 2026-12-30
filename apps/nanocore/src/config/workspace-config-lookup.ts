@@ -29,11 +29,19 @@ export function workspaceSettingsKey(workspaceId: string): ConfigEntityKey {
 }
 
 /** A live install and an admitted overlay each select their own exact reference, never a name or ID alone. */
+export function isInstalledProjection(
+  snapshot: WorkspaceSettingsView,
+  entry: LoadedWorkspaceConfig
+) {
+  const key = configEntityRefKey(workspaceSettingsKey(entry.workspaceId));
+  const ref = snapshot.committedConfigRefs.get(key);
+  return ref !== undefined && entry.ref === ref;
+}
+
 export function projectedWorkspaceSettings(snapshot: WorkspaceSettingsView, workspaceId: string) {
-  const ref = snapshot.committedConfigRefs.get(
-    configEntityRefKey(workspaceSettingsKey(workspaceId))
+  return snapshot.workspaceConfigs.find(
+    (entry) => entry.workspaceId === workspaceId && isInstalledProjection(snapshot, entry)
   );
-  return ref ? snapshot.workspaceConfigs.find((entry) => entry.ref === ref) : undefined;
 }
 
 /** The name comes from Workspace identity. Only this settings revision supplies mounts and defaults. */

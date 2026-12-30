@@ -47,7 +47,11 @@ function snapshot(options: {
   return {
     ...(options.workspace
       ? workspaceSettingsFixture(WORKSPACE_ID, 'Daily', {
-          knowledgeMaintenance: { enabled: false, schedule: { enabled: true } },
+          knowledgeMaintenance: {
+            enabled: false,
+            schedule: { enabled: true },
+            reviewRequiredPageIds: [],
+          },
         })
       : { workspaceConfigs: [] }),
     userConfigs: options.user

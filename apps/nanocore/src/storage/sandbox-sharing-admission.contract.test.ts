@@ -892,7 +892,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
         ],
       };
       await publishServerPolicy(dataRoot, f.userId, serverPolicy);
-      const owner = { dataRoot, runtimeConfig: makeRuntimeConfig(workspaceId, { serverPolicy }) };
+      const owner = { dataRoot, runtimeConfig: makeRuntimeConfig(workspaceId) };
       const join = await evaluateSandboxSharingAdmission({
         owner,
         candidate: b,
