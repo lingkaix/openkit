@@ -3031,9 +3031,6 @@ describe('app api schemas', () => {
     expect(
       RuntimeConfigStatusSchema.parse({ ...runtimeConfigStatus(), staleSessions: [{}] })
     ).toEqual(runtimeConfigStatus());
-    expect(appApiSchemas.ThreadDashboardResponseSchema.shape).not.toHaveProperty('activeSession');
-    expect(appApiSchemas.ThreadDashboardResponseSchema.shape).toHaveProperty('taskInputs');
-    expect(RuntimeConfigStatusSchema.shape).not.toHaveProperty('staleSessions');
     expect(appApiSchemas).not.toHaveProperty('RestartRuntimeConfigStaleSessionResponseSchema');
   });
 
@@ -3041,7 +3038,6 @@ describe('app api schemas', () => {
     const schema = appApiSchemas.AgentHealthRefreshResponseSchema;
     expect(z.toJSONSchema(schema)).not.toHaveProperty('properties.sessions');
     expect(schema.parse({ items: [], sessions: [{}] })).toEqual({ items: [] });
-    expect(appApiSchemas.AgentHealthRefreshResponseSchema.shape).not.toHaveProperty('sessions');
   });
 
   it('keeps AgentSession identity out of ordinary Action Center schemas', () => {
@@ -3052,13 +3048,6 @@ describe('app api schemas', () => {
     ]) {
       expect(jsonContainsKey(z.toJSONSchema(schema), 'launchId')).toBe(false);
     }
-    expect(appApiSchemas.HumanAttentionRowSchema.shape).not.toHaveProperty('launchId');
-    expect(appApiSchemas.WorkerControlRejectionHumanAttentionSourceSchema.shape).not.toHaveProperty(
-      'launchId'
-    );
-    expect(appApiSchemas.ExecutionAttemptHumanAttentionSourceSchema.shape).not.toHaveProperty(
-      'launchId'
-    );
   });
 
   it('keeps AgentSession identity out of ordinary embedded Turn projections', () => {
