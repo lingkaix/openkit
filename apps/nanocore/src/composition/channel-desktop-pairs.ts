@@ -14,11 +14,10 @@ import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
 import type { OpenKitAccessTokenRecord } from '../auth/access-token-store.js';
-import { activeUserDisplayName } from '../auth/canonical-user-records.js';
 import { grantChannelToken, readChannelTokens } from '../auth/channel-token-storage.js';
 import type { Actor } from '../auth/identity.js';
 import {
-  lookupCanonicalUserOffMain,
+  lookupActiveDisplayNamesOffMain,
   resolveWorkspaceAuthoritySnapshot,
 } from '../auth/identity-port.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
@@ -117,29 +116,14 @@ function unwrapDesktop<T>(result: T | DesktopProblem): T {
   return result;
 }
 
-async function lookupActiveDisplayNames(
-  dataRoot: string,
-  userIds: Iterable<string>
-): Promise<ReadonlyMap<string, string | null>> {
-  const unique = [...new Set(userIds)];
-  const entries = await Promise.all(
-    unique.map(async (userId) => {
-      const user = await lookupCanonicalUserOffMain(dataRoot, { targetUserId: userId });
-      return [userId, activeUserDisplayName(user, userId)] as const;
-    })
-  );
-  return new Map(entries);
+function offerDisplayUserIds(offer: PendingDesktopOffer): readonly string[] {
+  return [offer.first.user, offer.peerUser, ...(offer.second ? [offer.second.user] : [])];
 }
 
-async function projectOffer(
-  dataRoot: string,
-  offer: PendingDesktopOffer
-): Promise<DesktopOfferView> {
-  const names = await lookupActiveDisplayNames(dataRoot, [
-    offer.first.user,
-    offer.peerUser,
-    ...(offer.second ? [offer.second.user] : []),
-  ]);
+function formatOfferView(
+  offer: PendingDesktopOffer,
+  names: ReadonlyMap<string, string | null>
+): DesktopOfferView {
   return {
     id: offer.id,
     binding: offer.binding,
@@ -163,6 +147,14 @@ async function projectOffer(
     replacesId: offer.replacesId,
     expiresAt: offer.expiresAt,
   };
+}
+
+async function projectOffer(
+  dataRoot: string,
+  offer: PendingDesktopOffer
+): Promise<DesktopOfferView> {
+  const names = await lookupActiveDisplayNamesOffMain(dataRoot, offerDisplayUserIds(offer));
+  return formatOfferView(offer, names);
 }
 
 function desktopTokenAuthority(
@@ -515,7 +507,7 @@ export function createDesktopPairOperations({
     return current;
   }
 
-  async function projectPair(pair: DesktopPair, actor: Actor): Promise<DesktopPairView> {
+  async function preparePairProjection(pair: DesktopPair, actor: Actor) {
     const [end0, end1] = pair.ends;
     const workspaceId = end0.workspace;
     const [tokens, usageRaw] = await Promise.all([
@@ -536,14 +528,14 @@ export function createDesktopPairOperations({
         extraTokenIds: [end0.grant, end1.grant],
       },
       () => {
-        const visible: string[] = [];
+        const visible = new Set<string>();
         for (const end of [end0, end1]) {
           if (
             end.user === actor.userId ||
             (isCanonicalUserActive(admission, end.user) &&
               currentMembershipId(admission, workspaceId, end.user) !== null)
           ) {
-            visible.push(end.user);
+            visible.add(end.user);
           }
         }
         if (runtimeConfig.refusesChannels(workspaceId)) {
@@ -556,7 +548,15 @@ export function createDesktopPairOperations({
         return { endProblem: null, visibleUserIds: visible };
       }
     );
-    const names = await lookupActiveDisplayNames(dataRoot, visibleUserIds);
+    return { pair, actor, workspaceId, usage, tokenAuth, endProblem, visibleUserIds };
+  }
+
+  function formatPairView(
+    prepared: Awaited<ReturnType<typeof preparePairProjection>>,
+    names: ReadonlyMap<string, string | null>
+  ): DesktopPairView {
+    const { pair, actor, workspaceId, usage, tokenAuth, endProblem, visibleUserIds } = prepared;
+    const [end0, end1] = pair.ends;
     const problem = tokenAuth.problem ?? endProblem;
     const mine = pair.owner === actor.userId ? 'first' : 'second';
     const pausedBy: DesktopPairView['pausedBy'] =
@@ -572,8 +572,16 @@ export function createDesktopPairOperations({
       owner: pair.owner,
       workspaceId,
       ends: [
-        { user: end0.user, displayName: names.get(end0.user) ?? null, grant: end0.grant },
-        { user: end1.user, displayName: names.get(end1.user) ?? null, grant: end1.grant },
+        {
+          user: end0.user,
+          displayName: visibleUserIds.has(end0.user) ? (names.get(end0.user) ?? null) : null,
+          grant: end0.grant,
+        },
+        {
+          user: end1.user,
+          displayName: visibleUserIds.has(end1.user) ? (names.get(end1.user) ?? null) : null,
+          grant: end1.grant,
+        },
       ],
       state,
       pausedBy,
@@ -585,6 +593,12 @@ export function createDesktopPairOperations({
       expiresAt: tokenAuth.expiresAt,
       problem,
     };
+  }
+
+  async function projectPair(pair: DesktopPair, actor: Actor): Promise<DesktopPairView> {
+    const prepared = await preparePairProjection(pair, actor);
+    const names = await lookupActiveDisplayNamesOffMain(dataRoot, prepared.visibleUserIds);
+    return formatPairView(prepared, names);
   }
 
   async function findUserPairs(userId: string): Promise<DesktopPair[]> {
@@ -684,16 +698,19 @@ export function createDesktopPairOperations({
         findUserPairs(actor.userId),
         currentOffers(actor),
       ]);
-      const projectedPairs = (
+      const preparedPairs = (
         await Promise.all(
           pairs.map(async (pair) =>
-            (await memberEnd(pair, actor)) ? projectPair(pair, actor) : null
+            (await memberEnd(pair, actor)) ? preparePairProjection(pair, actor) : null
           )
         )
-      ).filter((pair): pair is DesktopPairView => pair !== null);
-      const projectedOffers = await Promise.all(
-        offers.map((offer) => projectOffer(dataRoot, offer))
-      );
+      ).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+      const names = await lookupActiveDisplayNamesOffMain(dataRoot, [
+        ...preparedPairs.flatMap((entry) => [...entry.visibleUserIds]),
+        ...offers.flatMap((offer) => offerDisplayUserIds(offer)),
+      ]);
+      const projectedPairs = preparedPairs.map((entry) => formatPairView(entry, names));
+      const projectedOffers = offers.map((offer) => formatOfferView(offer, names));
       await context.recheckAdmission?.();
       return {
         pairs: projectedPairs,

@@ -92,7 +92,11 @@ import {
   precheckBootstrapTokenInTx,
   readBootstrapSettingInTx,
 } from './bootstrap-ensure-native.js';
-import { isCanonicalUserActiveInTx, lookupCanonicalUserInTx } from './canonical-user-records.js';
+import {
+  activeUserDisplayName,
+  isCanonicalUserActiveInTx,
+  lookupCanonicalUserInTx,
+} from './canonical-user-records.js';
 import {
   type ChannelTokenGrant,
   ChannelTokenGrantSchema,
@@ -1905,6 +1909,22 @@ export async function lookupCanonicalUserOffMain(
     identityStorageOps.userLookupRead,
     { selector }
   );
+}
+
+/** Looks up safe display names for active canonical human users once per unique user ID. */
+export async function lookupActiveDisplayNamesOffMain(
+  dataRoot: string,
+  userIds: Iterable<string>
+): Promise<ReadonlyMap<string, string | null>> {
+  const unique = [...new Set(userIds)];
+  if (unique.length === 0) return new Map();
+  const entries = await Promise.all(
+    unique.map(async (userId) => {
+      const user = await lookupCanonicalUserOffMain(dataRoot, { targetUserId: userId });
+      return [userId, activeUserDisplayName(user, userId)] as const;
+    })
+  );
+  return new Map(entries);
 }
 
 export async function isServerBootstrapCompleteOffMain(dataRoot: string): Promise<boolean> {

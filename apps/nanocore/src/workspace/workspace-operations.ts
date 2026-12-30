@@ -34,11 +34,12 @@ import {
 } from '@openkit/protocol/retained';
 import { projectAgentCatalogEntries } from '../agents/catalog-projection.js';
 import { asOperationError } from '../api-errors.js';
-import { activeUserDisplayName, safeDisplayLabel } from '../auth/canonical-user-records.js';
+import { safeDisplayLabel } from '../auth/canonical-user-records.js';
 import type { Actor } from '../auth/identity.js';
 import {
   invalidateWorkspaceMembershipSnapshot,
   listLoadedWorkspaceMembershipSnapshots,
+  lookupActiveDisplayNamesOffMain,
   lookupCanonicalUserOffMain,
   projectWorkspaceInvitationRow,
   projectWorkspaceMemberRow,
@@ -225,20 +226,6 @@ function parseWorkspaceInvitationCode(request: {
     throw new OperationError('invalid_request', 'Invitation link is invalid.', 400);
   }
   return code;
-}
-
-async function lookupActiveDisplayNames(
-  dataRoot: string,
-  userIds: Iterable<string>
-): Promise<ReadonlyMap<string, string | null>> {
-  const unique = [...new Set(userIds)];
-  const entries = await Promise.all(
-    unique.map(async (userId) => {
-      const user = await lookupCanonicalUserOffMain(dataRoot, { targetUserId: userId });
-      return [userId, activeUserDisplayName(user, userId)] as const;
-    })
-  );
-  return new Map(entries);
 }
 
 function findLoadedInvitation(
@@ -1127,7 +1114,7 @@ export function createWorkspaceOperations(
           },
           { signal: context.signal }
         );
-        const names = await lookupActiveDisplayNames(
+        const names = await lookupActiveDisplayNamesOffMain(
           dataRoot,
           items.filter((item) => item.status === 'active').map((item) => item.userId)
         );
@@ -1215,7 +1202,7 @@ export function createWorkspaceOperations(
             visibleUserIds.add(item.inviteeUserId);
           }
         }
-        const names = await lookupActiveDisplayNames(dataRoot, visibleUserIds);
+        const names = await lookupActiveDisplayNamesOffMain(dataRoot, visibleUserIds);
         await context.recheckAdmission?.();
         return ListWorkspaceInvitationsResponseSchema.parse({
           items: items.map((item) => {
@@ -1403,13 +1390,13 @@ export function createWorkspaceOperations(
             if (!context.isCurrentUserAuthorized?.()) throw accessDenied();
             const currentOffer = findEligibleOffer(codeDigest, userId, workspaceId);
             if (!inviterCanManage(dataRoot, currentOffer)) throw accessDenied();
-            const inviter = await lookupCanonicalUserOffMain(dataRoot, {
-              targetUserId: currentOffer.inviterUserId,
-            });
+            const inviterNames = await lookupActiveDisplayNamesOffMain(dataRoot, [
+              currentOffer.inviterUserId,
+            ]);
             const member = readLoadedMember(dataRoot, workspaceId, userId);
             return {
               workspaceName: safeDisplayLabel(projection.metadata.name, workspaceId),
-              inviterName: activeUserDisplayName(inviter, currentOffer.inviterUserId),
+              inviterName: inviterNames.get(currentOffer.inviterUserId) ?? null,
               membershipStatus: member?.status ?? null,
               ...(currentOffer.inviteeUserId === userId
                 ? {
@@ -1650,7 +1637,7 @@ export function createWorkspaceOperations(
           );
         }
 
-        const inviterNames = await lookupActiveDisplayNames(dataRoot, visibleInviterIds);
+        const inviterNames = await lookupActiveDisplayNamesOffMain(dataRoot, visibleInviterIds);
         await context.recheckAdmission?.();
         return ListWorkspaceInvitationsResponseSchema.parse({
           items: invitations.map((entry) => {
