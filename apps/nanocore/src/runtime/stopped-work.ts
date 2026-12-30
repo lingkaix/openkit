@@ -1,4 +1,5 @@
 import { isSealedTurnTerminal, RequestIdSchema } from '@openkit/protocol';
+import { scopeAdmissionFailures, scopeQuarantineCheck } from '../bootstrap/readiness.js';
 import { getTurnMetadata, workspaceHistory } from '../history/work-history.js';
 import type { AdmissionReaders } from '../operation-admission.js';
 import { type OperationImplementations, publicOperationActor } from '../operation-contract.js';
@@ -57,10 +58,10 @@ export function createStoppedWorkOperations(
   return {
     operations: {
       'administration.cleanup-read': async (_input, { caller }) => {
-        const quarantined: {
-          readonly workspaceId: string;
-          readonly check: 'layout' | 'database' | 'records' | 'recovery';
-        }[] = [];
+        const quarantined = scopeAdmissionFailures(dataRoot).flatMap((failure) => {
+          const check = failure.scope === 'workspace' ? scopeQuarantineCheck(failure) : null;
+          return check ? [{ workspaceId: failure.id, check }] : [];
+        });
         const connectedHosts = (readConnectedHosts() ?? []).map(({ targetId, physicalEpoch }) => ({
           targetId,
           physicalEpoch,

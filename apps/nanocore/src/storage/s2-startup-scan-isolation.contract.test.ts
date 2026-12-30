@@ -3,7 +3,11 @@
 import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { isScopeAdmitted } from '../bootstrap/readiness.js';
+import {
+  assertScopeAdmitted,
+  isScopeAdmitted,
+  scopeAuthorityFailure,
+} from '../bootstrap/readiness.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
@@ -16,7 +20,8 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { page } from '../test-support/workspace-content.js';
-import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
+import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
 
 interface SeededHydrationBase {
@@ -176,6 +181,61 @@ describe('Current S2 root hydration scoped failure isolation (A-FLT-64/65/66/68)
     expect(readFileSync(corruptUserPath)).toEqual(damagedUserBytes);
     expect(existsSync(`${corruptWsPath}-wal`)).toBe(false);
     expect(existsSync(`${corruptUserPath}-wal`)).toBe(false);
+    expect(
+      runtimeConfig.current().workspaceConfigs.find((w) => w.workspaceId === base.healthyWsId)
+        ?.config.workspace.defaultAgentId
+    ).toBe('codex');
+    expect(
+      runtimeConfig
+        .current()
+        .userConfigs.find((u) => u.userId === base.healthyUserId)
+        ?.config.workspaces.find((w) => w.workspaceId === base.healthyWsId)?.logicalModelId
+    ).toBe('fast');
+  });
+
+  it('holds a busy Workspace and a busy User as unavailable during configuration loading while loading healthy sibling Workspace and User configs', async () => {
+    const dataRoot = await copySeededRoot();
+    const runtimeConfig = createHydrationRuntime(dataRoot);
+    const client = getCoreStorageClient(dataRoot);
+    const realRead = client.read.bind(client);
+    const busyWsDbPath = wsDbPathFor(dataRoot, base.corruptWsId);
+    const busyUserDbPath = userDbPath(dataRoot, base.corruptUserId);
+    const busyWsBytesBefore = readFileSync(busyWsDbPath);
+    const busyUserBytesBefore = readFileSync(busyUserDbPath);
+
+    vi.spyOn(client, 'read').mockImplementation(async (target, op, payload, opts) => {
+      if (target.scope === 'workspace' && target.dbPath === busyWsDbPath) {
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+      if (target.scope === 'user' && target.dbPath === busyUserDbPath) {
+        throw new ControlStoreWorkerError('busy', 'not-committed');
+      }
+      return realRead(target, op, payload, opts);
+    });
+
+    const result = await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
+    expect(result.hydratedCount).toBeGreaterThanOrEqual(2);
+    expect(isScopeAdmitted(dataRoot, 'workspace', base.corruptWsId)).toBe(false);
+    expect(isScopeAdmitted(dataRoot, 'user', base.corruptUserId)).toBe(false);
+    expect(isScopeAdmitted(dataRoot, 'workspace', base.healthyWsId)).toBe(true);
+    expect(isScopeAdmitted(dataRoot, 'user', base.healthyUserId)).toBe(true);
+    expect(scopeAuthorityFailure(dataRoot, 'workspace', base.corruptWsId)).toMatchObject({
+      check: 'database',
+      reasonCategory: 'unavailable',
+    });
+    expect(scopeAuthorityFailure(dataRoot, 'workspace', base.corruptWsId)?.stage).toBeUndefined();
+    expect(scopeAuthorityFailure(dataRoot, 'user', base.corruptUserId)).toMatchObject({
+      check: 'database',
+      reasonCategory: 'unavailable',
+    });
+    expect(() => assertScopeAdmitted(dataRoot, 'workspace', base.corruptWsId)).toThrow(
+      expect.objectContaining({ code: 'operation_storage_unavailable', status: 503 })
+    );
+    expect(() => assertScopeAdmitted(dataRoot, 'user', base.corruptUserId)).toThrow(
+      expect.objectContaining({ code: 'operation_storage_unavailable', status: 503 })
+    );
+    expect(readFileSync(busyWsDbPath)).toEqual(busyWsBytesBefore);
+    expect(readFileSync(busyUserDbPath)).toEqual(busyUserBytesBefore);
     expect(
       runtimeConfig.current().workspaceConfigs.find((w) => w.workspaceId === base.healthyWsId)
         ?.config.workspace.defaultAgentId

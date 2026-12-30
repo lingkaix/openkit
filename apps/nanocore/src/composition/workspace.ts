@@ -34,11 +34,13 @@ export function createWorkspaceModule(services: CoreServices): CoreModule {
     owner: 'Workspace',
     search: searchWorkspaceName(dataRoot),
     readers: {
-      personalWorkspace: (userId) =>
+      personalWorkspace: (userId, entry) =>
         ensurePersonalWorkspace(dataRoot, userId, {
           publishActiveWorkspace,
           isWorkspacePublished: (workspaceId) =>
             hasInstalledWorkspaceSettings(runtimeConfig.current(), workspaceId),
+          entry,
+          shutdown: services.shutdown,
         }),
     },
     recover: async () => {

@@ -15,8 +15,10 @@ import {
 } from '../auth/identity.js';
 import {
   assertScopeAdmitted,
+  classifyUnrecordedScopeFailure,
+  isScopeAdmitted,
   refuseScope,
-  type ScopeAdmissionFailure,
+  runScopedBootStep,
   scopeAdmissionFailures,
   scopeAuthorityFailure,
   settleWorkspaceRecoveryScope,
@@ -346,37 +348,39 @@ export async function ensurePersonalWorkspace(
   options?: {
     readonly publishActiveWorkspace?: (workspaceId: string) => Promise<void>;
     readonly isWorkspacePublished?: (workspaceId: string) => boolean;
+    readonly entry?: 'runtime' | 'boot' | 'session' | undefined;
+    readonly shutdown?: AbortSignal | undefined;
   }
 ): Promise<string> {
-  const key = `${resolve(dataRoot)}\0${userId}`;
-  const existingInflight = inflightPersonalWorkspaces.get(key);
-  if (existingInflight) return existingInflight;
-
-  const task = (async (): Promise<string> => {
+  const entry = options?.entry ?? 'runtime';
+  const reserveInCore = async (): Promise<CoreWorkspaceRegistryRecord> => {
     const client = getCoreStorageClient(dataRoot);
     const reserved = await client.write(
       coreTarget(dataRoot),
       workspaceStorageOperations.ops.personalWorkspaceReserve,
       { caller: CORE_CALLER, reserve: { userId } }
     );
-    let record = reserved.value;
-    if (record.lifecycleState === 'restoring') {
-      assertScopeAdmitted(dataRoot, 'workspace', record.workspaceId);
-      record = await finishRestoringProvision({
+    return reserved.value;
+  };
+  const completePersonalWorkspace = async (record: CoreWorkspaceRegistryRecord): Promise<void> => {
+    let activeRecord = record;
+    if (activeRecord.lifecycleState === 'restoring') {
+      assertScopeAdmitted(dataRoot, 'workspace', activeRecord.workspaceId);
+      activeRecord = await finishRestoringProvision({
         dataRoot,
-        record,
+        record: activeRecord,
         name: DEFAULT_PERSONAL_WORKSPACE_NAME,
         workspaceKind: 'personal',
         bindPersonalForUserId: userId,
       });
-      await options?.publishActiveWorkspace?.(record.workspaceId);
-    } else if (record.lifecycleState === 'active') {
-      assertScopeAdmitted(dataRoot, 'workspace', record.workspaceId);
+      await options?.publishActiveWorkspace?.(activeRecord.workspaceId);
+    } else if (activeRecord.lifecycleState === 'active') {
+      assertScopeAdmitted(dataRoot, 'workspace', activeRecord.workspaceId);
       if (
         options?.publishActiveWorkspace &&
-        !(options.isWorkspacePublished?.(record.workspaceId) ?? false)
+        !(options.isWorkspacePublished?.(activeRecord.workspaceId) ?? false)
       ) {
-        await options.publishActiveWorkspace(record.workspaceId);
+        await options.publishActiveWorkspace(activeRecord.workspaceId);
       }
     } else {
       throw new OperationError(
@@ -387,7 +391,7 @@ export async function ensurePersonalWorkspace(
     }
     const ownerMember = await readWorkspaceMemberStatusOffMain(
       dataRoot,
-      record.workspaceId,
+      activeRecord.workspaceId,
       userId,
       CORE_CALLER
     );
@@ -397,6 +401,101 @@ export async function ensurePersonalWorkspace(
     if (ownerMember?.status !== 'active') {
       throw new Error('Personal Workspace requires active owner membership.');
     }
+  };
+
+  if (entry === 'boot') {
+    const record = await reserveInCore();
+    if (
+      isScopeAdmitted(dataRoot, 'workspace', record.workspaceId) &&
+      record.lifecycleState !== 'restoring' &&
+      record.lifecycleState !== 'active'
+    ) {
+      throw new OperationError(
+        'workspace_lifecycle_conflict',
+        'Personal Workspace state does not permit admission.',
+        409
+      );
+    }
+    await runScopedBootStep(
+      {
+        dataRoot,
+        scope: 'workspace',
+        id: record.workspaceId,
+        check: 'database',
+        logEvent: 'personal_workspace_boot_held',
+        logContext: { userId, workspaceId: record.workspaceId },
+        shutdown: options?.shutdown,
+      },
+      () => completePersonalWorkspace(record)
+    );
+    return record.workspaceId;
+  }
+
+  if (entry === 'session') {
+    const record = await reserveInCore();
+    if (!isScopeAdmitted(dataRoot, 'workspace', record.workspaceId)) {
+      return record.workspaceId;
+    }
+    if (record.lifecycleState !== 'restoring' && record.lifecycleState !== 'active') {
+      throw new OperationError(
+        'workspace_lifecycle_conflict',
+        'Personal Workspace state does not permit admission.',
+        409
+      );
+    }
+    let ownerMember: Awaited<ReturnType<typeof readWorkspaceMemberStatusOffMain>>;
+    try {
+      let activeRecord = record;
+      if (activeRecord.lifecycleState === 'restoring') {
+        activeRecord = await finishRestoringProvision({
+          dataRoot,
+          record: activeRecord,
+          name: DEFAULT_PERSONAL_WORKSPACE_NAME,
+          workspaceKind: 'personal',
+          bindPersonalForUserId: userId,
+        });
+        await options?.publishActiveWorkspace?.(activeRecord.workspaceId);
+      } else if (
+        options?.publishActiveWorkspace &&
+        !(options.isWorkspacePublished?.(activeRecord.workspaceId) ?? false)
+      ) {
+        await options.publishActiveWorkspace(activeRecord.workspaceId);
+      }
+      ownerMember = await readWorkspaceMemberStatusOffMain(
+        dataRoot,
+        activeRecord.workspaceId,
+        userId,
+        CORE_CALLER
+      );
+    } catch (error) {
+      if (!isScopeAdmitted(dataRoot, 'workspace', record.workspaceId)) {
+        return record.workspaceId;
+      }
+      if (classifyUnrecordedScopeFailure(error) === 'damage') {
+        logRedactedErrorCause('personal_workspace_unavailable_at_session', error, {
+          userId,
+          workspaceId: record.workspaceId,
+        });
+        return record.workspaceId;
+      }
+      throw error;
+    }
+    if (ownerMember?.status === 'removed') {
+      throw new WorkspaceOwnerMembershipRemovedError();
+    }
+    if (ownerMember?.status !== 'active') {
+      throw new Error('Personal Workspace requires active owner membership.');
+    }
+    return record.workspaceId;
+  }
+
+  const key = `${resolve(dataRoot)}\0${userId}`;
+  const existingInflight = inflightPersonalWorkspaces.get(key);
+  if (existingInflight) return existingInflight;
+
+  const task = (async (): Promise<string> => {
+    const record = await reserveInCore();
+    await completePersonalWorkspace(record);
     return record.workspaceId;
   })();
 

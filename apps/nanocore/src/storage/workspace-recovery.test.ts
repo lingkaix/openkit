@@ -25,6 +25,7 @@ import {
   type Core,
   copyRoot,
   disposeCores,
+  fixtureRoot,
   ok,
   type Reply,
   readStandingConfig,
@@ -738,5 +739,92 @@ describe('a Workspace that Core cannot trust', () => {
         core = await start(core.dataRoot);
       }
     }
+  });
+
+  it('omits an unavailable Workspace from quarantined cleanup and refuses retirement with workspace_not_quarantined', async () => {
+    const { workspaceId, owner } = team;
+    let core = await start(await copyRoot(archived));
+    ok(await call(core, 'workspace.unarchive', { workspaceId }, owner.session));
+    const { id: healthy } = ok(
+      await call(core, 'workspace.create', { name: 'Healthy sibling' }, owner.session)
+    );
+    const { items: beforeItems } = ok(await call(core, 'workspace.list', {}, owner.session));
+    const { registryRevision } = beforeItems.find(
+      ({ workspace }: { workspace: { id: string } }) => workspace.id === workspaceId
+    );
+    await core.stop();
+
+    const dbPath = workspaceGenerationPath(
+      join(core.dataRoot, 'workspaces', workspaceId),
+      workspaceId,
+      1
+    );
+    const beforeBytes = await readFile(dbPath);
+    const preloadPath = join(await fixtureRoot(), 'retire-unavailable-stall-preload.mjs');
+    await writeFile(
+      preloadPath,
+      [
+        'import { createRequire } from "node:module";',
+        'import { join } from "node:path";',
+        'const require = createRequire(join(process.cwd(), "package.json"));',
+        'const Database = require("better-sqlite3");',
+        'const targetWs = process.env.OPENKIT_TEST_STALL_WS ?? "";',
+        'const stallNs = BigInt(process.env.OPENKIT_TEST_STALL_MS ?? "0") * 1_000_000n;',
+        'const realHrtimeBigint = process.hrtime.bigint.bind(process.hrtime);',
+        'let fired = false;',
+        'let offsetNs = 0n;',
+        'process.hrtime.bigint = () => realHrtimeBigint() + offsetNs;',
+        'const realPrepare = Database.prototype.prepare;',
+        'Database.prototype.prepare = function (sql, ...rest) {',
+        '  if (!fired && targetWs && String(this?.name ?? "").includes(targetWs) && String(sql).includes("quick_check")) {',
+        '    fired = true;',
+        '    offsetNs += stallNs;',
+        '  }',
+        '  return realPrepare.call(this, sql, ...rest);',
+        '};',
+      ].join('\n')
+    );
+
+    core = await startCore({
+      dataRoot: core.dataRoot,
+      mode: 'server',
+      identified: true,
+      env: {
+        NODE_OPTIONS: `--import=${preloadPath}`,
+        OPENKIT_TEST_STALL_WS: workspaceId,
+        OPENKIT_TEST_STALL_MS: '300',
+      },
+    });
+    const diag = ok(await call(core, 'diagnostics.app', {}));
+    expect(diag.boot.subsystems.storage.reasons).toEqual([
+      {
+        code: 'storage.scope-unavailable',
+        message: `storage: workspace ${workspaceId}; check=database; stage=scope-admission. reason=unavailable.`,
+        blocks: [`workspace:${workspaceId}`],
+      },
+    ]);
+    const heldRead = await call(core, 'thread.list', { workspaceId }, owner.session);
+    expect([heldRead.status, heldRead.body.code]).toEqual([503, 'operation_storage_unavailable']);
+
+    const { items: cleanupItems } = ok(await call(core, 'administration.cleanup-read', {}));
+    expect(
+      cleanupItems.find(
+        ({ target }: { target: { kind: string; workspaceId?: string } }) =>
+          target.kind === 'workspace-registry' && target.workspaceId === workspaceId
+      )
+    ).toBeUndefined();
+
+    const refused = await call(core, 'workspace.retire-quarantined', {
+      workspaceId,
+      requestId: randomUUID(),
+      expectedRegistryRevision: registryRevision,
+      confirmation: `retire-quarantined-workspace:${workspaceId}:${registryRevision}`,
+    });
+    expect([refused.status, refused.body.code]).toEqual([409, 'workspace_not_quarantined']);
+    expect(
+      ok(await call(core, 'thread.list', { workspaceId: healthy }, owner.session)).items
+    ).toEqual([]);
+    await core.stop();
+    expect((await readFile(dbPath)).equals(beforeBytes)).toBe(true);
   });
 });

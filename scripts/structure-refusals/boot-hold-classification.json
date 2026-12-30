@@ -1,0 +1,46 @@
+[
+  {
+    "scope": [
+      "apps/nanocore/src/index.ts",
+      "apps/nanocore/src/bootstrap/workspace-recovery-walk.ts",
+      "apps/nanocore/src/storage/boot-preparation.ts"
+    ],
+    "symbol": "recovery_required",
+    "allowedModules": []
+  },
+  {
+    "scope": [
+      "apps/nanocore/src/config/config-operation-implementations.ts",
+      "apps/nanocore/src/internal-agents/assistant-turn.ts",
+      "apps/nanocore/src/runtime/worker-turn-runner.ts",
+      "apps/nanocore/src/workspace/workspace-provisioning.ts"
+    ],
+    "literal": "=== 'recovery_required'",
+    "allowedModules": []
+  },
+  {
+    "scope": [
+      "apps/nanocore/src/config/config-operation-implementations.ts",
+      "apps/nanocore/src/internal-agents/assistant-turn.ts",
+      "apps/nanocore/src/runtime/worker-turn-runner.ts",
+      "apps/nanocore/src/workspace/workspace-provisioning.ts"
+    ],
+    "literal": "!== 'recovery_required'",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "classifyScopedInspectionDatabaseFailure",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "SCOPED_TARGET_DB_FAULT_CHECK",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "unpublishedWorkspaceHeldError",
+    "allowedModules": []
+  }
+]

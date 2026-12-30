@@ -13,7 +13,7 @@ import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
-import { isScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
+import { isScopeAdmitted, refuseScope, runScopedBootStep } from '../bootstrap/readiness.js';
 import { projectCommittedSupplyMcpSnapshot } from '../catalog/supply-catalog-sql.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { evaluateConfigScopeAuthority } from '../operation-admission.js';
@@ -1305,27 +1305,40 @@ export async function hydrateRuntimeConfigFromS2Storage(
       });
       continue;
     }
-    const identity = await client.read(
-      wsTarget,
-      configStorageOperations.ops.readWorkspaceIdentity,
-      { workspaceId: ws.workspaceId },
-      { signal }
-    );
-    if (!identity) {
-      refuseScope(dataRoot, {
+    await runScopedBootStep(
+      {
+        dataRoot,
         scope: 'workspace',
         id: ws.workspaceId,
         check: 'database',
-        reasonCategory: 'missing',
-        cause: new OperationError(
-          'recovery_required',
-          `Workspace ${ws.workspaceId} is missing its authoritative control_workspaces record.`,
-          409
-        ),
-      });
-      continue;
-    }
-    await hydrateScope(wsTarget, 'workspace', ws.workspaceId, identity.name);
+        logEvent: 'config_hydration_failed',
+        logContext: { scope: 'workspace', workspaceId: ws.workspaceId },
+        shutdown: signal,
+      },
+      async () => {
+        const identity = await client.read(
+          wsTarget,
+          configStorageOperations.ops.readWorkspaceIdentity,
+          { workspaceId: ws.workspaceId },
+          { signal }
+        );
+        if (!identity) {
+          refuseScope(dataRoot, {
+            scope: 'workspace',
+            id: ws.workspaceId,
+            check: 'database',
+            reasonCategory: 'missing',
+            cause: new OperationError(
+              'recovery_required',
+              `Workspace ${ws.workspaceId} is missing its authoritative control_workspaces record.`,
+              409
+            ),
+          });
+          return;
+        }
+        await hydrateScope(wsTarget, 'workspace', ws.workspaceId, identity.name);
+      }
+    );
   }
 
   const usersDir = join(dataRoot, 'users');
@@ -1335,7 +1348,18 @@ export async function hydrateRuntimeConfigFromS2Storage(
       .sort()) {
       if (!isScopeAdmitted(dataRoot, 'user', userId)) continue;
       if (!existsSync(userDbPath(dataRoot, userId))) continue;
-      await hydrateScope(userTarget(dataRoot, userId), 'user', userId);
+      await runScopedBootStep(
+        {
+          dataRoot,
+          scope: 'user',
+          id: userId,
+          check: 'database',
+          logEvent: 'config_hydration_failed',
+          logContext: { scope: 'user', userId },
+          shutdown: signal,
+        },
+        () => hydrateScope(userTarget(dataRoot, userId), 'user', userId)
+      );
     }
   }
 

@@ -337,10 +337,9 @@ function compose(): CoreComposition {
 
 /** Opens the listeners over the composed modules, then starts their background work. */
 async function serve(core: CoreComposition, server: CoreListeners): Promise<void> {
-  const preparePersonalWorkspace = async (userId: string) => {
-    await core.services.admission.readers.personalWorkspace?.(userId);
-  };
-  if (localUserId) await preparePersonalWorkspace(localUserId);
+  if (localUserId) {
+    await core.services.admission.readers.personalWorkspace?.(localUserId, 'boot');
+  }
   const serverMode = core.services.mode === 'server';
   if (serverMode) {
     const issued = await ensureServerBootstrapTokenForStartup({ dataRoot });
@@ -368,7 +367,9 @@ async function serve(core: CoreComposition, server: CoreListeners): Promise<void
           mode: 'server',
           openKitConfig: config(),
           currentOpenKitConfig: config,
-          onActiveUserSession: preparePersonalWorkspace,
+          onActiveUserSession: async (userId) => {
+            await core.services.admission.readers.personalWorkspace?.(userId, 'session');
+          },
         }
       )
     : undefined;

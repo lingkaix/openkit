@@ -8,7 +8,10 @@ export {
 
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { PiAiFailure } from './llm/pi-ai-failure.js';
-import { ControlStoreBusyError, ControlStoreNoSpaceError } from './storage/control-store-config.js';
+import {
+  ControlStoreNoSpaceError,
+  isControlStoreUnavailableError,
+} from './storage/control-store-errors.js';
 import {
   ControlStoreWorkerError,
   WORKSPACE_SELECTION_CHANGED,
@@ -44,9 +47,7 @@ export function projectOperationError(error: unknown) {
   )
     return { code: 'workspace_frozen', ...APPROVED_STORAGE_REFUSALS.workspace_frozen };
   const storageBusy =
-    error instanceof ControlStoreBusyError ||
-    (error instanceof ControlStoreWorkerError &&
-      (error.code === 'busy' || error.code === 'unavailable' || error.commit === 'unknown')) ||
+    isControlStoreUnavailableError(error) ||
     (isSqliteError(error) && /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(error.code));
   const noSpace =
     error instanceof ControlStoreNoSpaceError ||
