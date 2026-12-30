@@ -5596,9 +5596,38 @@ mod tests {
             .await
             .expect("client handshake");
         let client_driver = tokio::spawn(connection);
-        let dockerfile = "é".repeat(965_971);
+        let prefix = "FROM scratch\n#";
+        let dockerfile = format!("{prefix}{}", "é".repeat((262_144 - prefix.len()) / 2));
         let dockerfile_bytes = dockerfile.as_bytes().to_vec();
+        assert_eq!(dockerfile_bytes.len(), 262_144);
         let dockerfile_digest = format!("sha256:{:x}", Sha256::digest(&dockerfile_bytes));
+        let mut spec = serde_json::json!({
+            "operation": "build",
+            "contextRef": "build-context://empty/v1",
+            "contextDigest": format!("sha256:{:x}", Sha256::digest([])),
+            "dockerfileDigest": dockerfile_digest,
+            "dockerfileByteLength": dockerfile_bytes.len(),
+            "arguments": {},
+            "argumentsDigest": format!("sha256:{:x}", Sha256::digest(b"{}")),
+            "egress": [{"host": "registry.npmjs.org", "port": 443}],
+            "layerLimit": 8,
+            "outputLimitBytes": 1_048_576,
+            "timeLimitSeconds": 60,
+        });
+        let crate::contract::HostImageObjectSpec::Build {
+            dockerfile_digest,
+            dockerfile_byte_length,
+            ..
+        } = crate::contract::Contract::parse_image_spec(&spec).expect("exact object byte limit")
+        else {
+            panic!("expected image build");
+        };
+        let over = format!("{dockerfile}\n");
+        spec["dockerfileByteLength"] = serde_json::json!(over.len());
+        spec["dockerfileDigest"] = serde_json::json!(format!("sha256:{:x}", Sha256::digest(&over)));
+        assert_eq!(over.len(), 262_145);
+        assert!(crate::contract::Contract::parse_image_spec(&spec).is_err());
+
         let request_id = "f".repeat(64);
         let server_request_id = request_id.clone();
         let server_digest = dockerfile_digest.clone();
@@ -5688,7 +5717,7 @@ mod tests {
             &SessionSender::for_test(sender.clone()),
             &request_id,
             &dockerfile_digest,
-            dockerfile_bytes.len() as u64,
+            dockerfile_byte_length,
         )
         .await
         .expect("complete verified object input");
@@ -5709,13 +5738,17 @@ mod tests {
 
     #[tokio::test]
     async fn wp5_r8_rejects_missing_duplicate_or_invalid_image_build_input_headers() {
-        for case in ["missing", "duplicate", "invalid", "truncated"] {
+        for case in ["missing", "duplicate", "invalid", "truncated", "wrong-bytes", "utf8"] {
             let (client_io, server_io) = tokio::io::duplex(4096);
             let (sender, connection) = h2::client::handshake(client_io)
                 .await
                 .expect("client handshake");
             let client_driver = tokio::spawn(connection);
-            let dockerfile = b"FROM scratch\n";
+            let dockerfile = if case == "utf8" {
+                &b"FROM scratch\n#\xff"[..]
+            } else {
+                &b"FROM scratch\n"[..]
+            };
             let dockerfile_digest = format!("sha256:{:x}", Sha256::digest(dockerfile));
             let request_id = "e".repeat(64);
             let server_request_id = request_id.clone();
@@ -5765,24 +5798,33 @@ mod tests {
                 if case == "duplicate" {
                     response = response.header("x-openkit-object-id", server_request_id.as_str());
                 }
-                respond
-                    .send_response(response.body(()).expect("invalid raw input response"), true)
-                    .expect("invalid raw input response send");
+                let body = match case {
+                    "wrong-bytes" => Some(Bytes::from_static(b"FROM scratcH\n")),
+                    "utf8" => Some(Bytes::from_static(dockerfile)),
+                    _ => None,
+                };
+                let mut stream = respond
+                    .send_response(response.body(()).unwrap(), body.is_none())
+                    .expect("raw input response send");
+                if let Some(bytes) = body {
+                    stream.send_data(bytes, true).unwrap();
+                }
                 assert!(connection.accept().await.transpose().unwrap().is_none());
             });
 
-            assert!(
-                fetch_object_build_input(
-                    "http://sandbox-integration:80",
-                    &SessionSender::for_test(sender.clone()),
-                    &request_id,
-                    &dockerfile_digest,
-                    dockerfile.len() as u64,
-                )
-                .await
-                .is_err(),
-                "{case} image build input was accepted"
-            );
+            let result = fetch_object_build_input(
+                "http://sandbox-integration:80",
+                &SessionSender::for_test(sender.clone()),
+                &request_id,
+                &dockerfile_digest,
+                dockerfile.len() as u64,
+            )
+            .await;
+            match case {
+                "wrong-bytes" => assert_eq!(result, Err("image.build input body digest or length mismatch")),
+                "utf8" => assert_eq!(result, Err("image.build input UTF-8 invalid")),
+                _ => assert!(result.is_err(), "{case} image build input was accepted"),
+            }
             drop(sender);
             server.await.expect("server task");
             client_driver.abort();

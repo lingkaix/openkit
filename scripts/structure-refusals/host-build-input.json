@@ -1,0 +1,7 @@
+[
+  {
+    "scope": ["apps/nanohost/src/workers/image_acquisition.rs"],
+    "symbol": "DOCKERFILE_INPUT_MAX_BYTES",
+    "allowedModules": []
+  }
+]
