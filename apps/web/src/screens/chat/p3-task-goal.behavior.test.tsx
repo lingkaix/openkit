@@ -1667,6 +1667,20 @@ describe('P3 New Task dialog', () => {
 });
 
 describe('P3 New Goal dialog', () => {
+  it('sends the Goal intent with pasted paragraphs and the final line break', async () => {
+    const user = userEvent.setup();
+    const intent = 'Draft a guide.\n\nInclude maps.\n';
+    const goalCreate = vi.fn().mockResolvedValue(goalView(intent));
+    renderAt('/needs-you', makeClient({ goalCreate, goal: goalView(intent) }));
+    const dialog = await openDesktopNewGoal(user);
+    await user.click(within(dialog).getByRole('textbox', { name: 'Goal intent' }));
+    await user.paste(intent);
+    await user.click(within(dialog).getByRole('button', { name: 'Create Goal' }));
+    await waitFor(() =>
+      expect(goalCreate).toHaveBeenCalledWith(expect.objectContaining({ intent }))
+    );
+  });
+
   it('creates a Goal from the Goals list and opens the new Goal', async () => {
     const user = userEvent.setup();
     const created = goalView('Plan the launch');

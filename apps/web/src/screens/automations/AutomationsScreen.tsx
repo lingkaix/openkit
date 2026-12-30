@@ -1,5 +1,4 @@
 import { type Ref, useLayoutEffect, useRef, useState } from 'react';
-import { TextField as AriaTextField, Label, TextArea } from 'react-aria-components';
 import { Link } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
 import {
@@ -17,6 +16,7 @@ import {
   Picker,
   Skeleton,
   StatusLight,
+  TextAreaField,
   TextField,
 } from '../../primitives';
 import { threadPath, useCurrentWorkspaceId, useThreads, useWorkspaces } from '../chat/data';
@@ -565,17 +565,13 @@ function DefinitionFields({
         onChange={(v) => change('name', v)}
         isDisabled={disabled}
       />
-      <AriaTextField
+      <TextAreaField
+        label={editing ? 'Edit worker input' : 'Worker input'}
+        rows={4}
         value={fields.prompt}
         onChange={(v) => change('prompt', v)}
         isDisabled={disabled}
-        className="flex flex-col gap-1"
-      >
-        <Label className="ok-field-label text-fg-muted">
-          {editing ? 'Edit worker input' : 'Worker input'}
-        </Label>
-        <TextArea className="min-h-24 rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg" />
-      </AriaTextField>
+      />
       <CadenceFields fields={fields} setFields={setFields} disabled={disabled} editing={editing} />
       <Picker
         label={editing ? 'Edit target Thread' : 'Target Thread'}

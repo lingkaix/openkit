@@ -1,6 +1,6 @@
 import type { EvaluationCandidate } from '@openkit/protocol/retained';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { TextField as AriaTextField, FileTrigger, Label, TextArea } from 'react-aria-components';
+import { FileTrigger } from 'react-aria-components';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
 import {
@@ -16,6 +16,7 @@ import {
   Skeleton,
   StatusLight,
   type StatusTone,
+  TextAreaField,
   TextField,
 } from '../../primitives';
 import { artifactInventoryPath } from '../operations/data';
@@ -116,30 +117,6 @@ function isImportedDetailEligible(
       detail.origin.kind === 'imported' &&
       detail.threadId === null &&
       detail.turnId === null
-  );
-}
-
-/**
- * Accessible multiline Import Content field.
- *
- * @param props Controlled value, change handler, and disabled state.
- * @returns React Aria textarea labeled Content.
- */
-function ImportContentField(props: {
-  value: string;
-  onChange: (value: string) => void;
-  isDisabled: boolean;
-}) {
-  return (
-    <AriaTextField
-      className="flex flex-col gap-1"
-      value={props.value}
-      onChange={props.onChange}
-      isDisabled={props.isDisabled}
-    >
-      <Label className="ok-field-label text-fg-muted">Content</Label>
-      <TextArea className="min-h-32 resize-y rounded-ok border border-border bg-card px-3 py-2 text-sm text-fg outline-none transition-colors placeholder:text-fg-muted hover:border-border-hover focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg" />
-    </AriaTextField>
   );
 }
 
@@ -610,7 +587,9 @@ export function ArtifactsScreen() {
           />
           {file || content.trim() ? <p className="text-sm text-fg-muted">{mediaType}</p> : null}
           {!file ? (
-            <ImportContentField
+            <TextAreaField
+              label="Content"
+              rows={5}
               value={content}
               onChange={(value) => {
                 setContent(value);

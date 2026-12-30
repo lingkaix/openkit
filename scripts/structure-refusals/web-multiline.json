@@ -20,5 +20,20 @@
     "scope": "apps/web/src/screens/settings/AdministrationScreen.tsx",
     "literal": "aria-label=\"Successor Turn prompt\"",
     "allowedModules": []
+  },
+  {
+    "scope": "apps/web/src/app/StartWorkDialogs.tsx",
+    "literal": "<textarea",
+    "allowedModules": []
+  },
+  {
+    "scope": [
+      "apps/web/src/screens/automations/AutomationsScreen.tsx",
+      "apps/web/src/screens/material/MaterialJudgements.tsx",
+      "apps/web/src/screens/artifacts/ArtifactVersionHistory.tsx",
+      "apps/web/src/screens/artifacts/ArtifactsScreen.tsx"
+    ],
+    "symbol": "TextArea",
+    "allowedModules": []
   }
 ]
