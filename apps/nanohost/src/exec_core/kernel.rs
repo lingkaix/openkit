@@ -805,7 +805,6 @@ pub(super) struct HostKernel {
     exchange_in_flight: bool,
     dirty: bool,
     ending_cause: Option<&'static str>,
-    generation_ended: bool,
     /// R2-1: admission-time single-owner registry mapping each Sandbox `createRequestId` /
     /// `deleteRequestId` to its owning `(object_id, incarnation_id)`.
     request_id_owners: BTreeMap<String, RequestIdOwner>,
@@ -838,7 +837,6 @@ impl HostKernel {
             exchange_in_flight: false,
             dirty: false,
             ending_cause: None,
-            generation_ended: false,
             request_id_owners: BTreeMap::new(),
             gateway_health_suspected: false,
             host_resource_pressure: HostResourcePressure::default(),
@@ -1024,9 +1022,6 @@ impl HostKernel {
         now_ms: u64,
         receipt_index: &impl SettledStopLookup,
     ) -> (Vec<KernelAction>, Vec<String>) {
-        if self.generation_ended {
-            return (Vec::new(), Vec::new());
-        }
         let mut actions = Vec::new();
         let withdrawn_ids = match self.handle_desired(desired, now_ms, receipt_index, &mut actions)
         {
@@ -1043,9 +1038,6 @@ impl HostKernel {
         self.exchange_in_flight = false;
         self.last_review_at_ms = now_ms;
         self.schedule(now_ms, receipt_index, &mut actions);
-        if self.generation_ended {
-            return (actions, withdrawn_ids);
-        }
         if self.dirty && self.connected && !self.exchange_in_flight {
             actions.push(KernelAction::SendExchange);
         }
@@ -1094,9 +1086,6 @@ impl HostKernel {
         now_ms: u64,
         receipt_index: &impl SettledStopLookup,
     ) -> Vec<KernelAction> {
-        if self.generation_ended {
-            return Vec::new();
-        }
         // G5: stale executor/standing-health events exit before any state, schedule, deadline, or sync effect.
         if !self.is_current_exec_event(&event) {
             return Vec::new();
