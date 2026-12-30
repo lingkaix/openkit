@@ -54,7 +54,13 @@ import type {
   HostTransitionPatch,
   StoredHostRow,
 } from './lifecycle-bindings-hosts.js';
-import type { TaskCreate, TaskKey, TaskPatch, TaskRow } from './lifecycle-bindings-tasks.js';
+import type {
+  TaskCreate,
+  TaskKey,
+  TaskPatch,
+  TaskRow,
+  TaskSettlementEvidence,
+} from './lifecycle-bindings-tasks.js';
 import type {
   StoredWorkspaceRow,
   WorkspaceCreateData,
@@ -174,7 +180,7 @@ export interface LifecycleEdgeMap {
 export interface LifecycleEvidenceMap {
   readonly Goal: GoalEvidence;
   readonly Agent: AgentActivation;
-  readonly Task: never;
+  readonly Task: TaskSettlementEvidence;
   readonly Gate: never;
   readonly Turn: { readonly generation: number | undefined };
   readonly Item: never;

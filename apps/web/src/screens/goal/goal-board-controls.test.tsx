@@ -619,6 +619,89 @@ describe('Goal Web — Coordinator permission (#6)', () => {
     expect(goalCreate).toHaveBeenCalledTimes(2);
   });
 
+  it('replays a lost empty-GoalScreen create with the same requestId, opens the returned Thread with partial permission notice, and blocks a second write while unknown', async () => {
+    const user = userEvent.setup();
+    const CREATED_THREAD = 'th_00000000-0000-7000-8000-000000000099';
+    const createdView = baseView({
+      goal: {
+        ...baseView().goal!,
+        goalId: 'g_created_on_retry',
+        threadId: CREATED_THREAD,
+        intent: 'Build trail guide',
+        intentRevision: 0,
+        intentHistory: [
+          {
+            revision: 0,
+            intent: 'Build trail guide',
+            actorId: OWNER,
+            at: AT,
+            commandRequestId: '00000000-0000-7000-8000-000000000001',
+            delegation: null,
+          },
+        ],
+      },
+      cards: [],
+      board: { cardStates: {}, issues: [] },
+    });
+    const emptyView: GoalView = {
+      ...baseView(),
+      goal: null,
+      cards: [],
+      board: { cardStates: {}, issues: [] },
+    };
+    const goalCreate = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Network error'))
+      .mockResolvedValueOnce(createdView);
+    const goalRevise = vi.fn().mockRejectedValueOnce(new ApiCallError(503, 'Policy busy'));
+    const { operations } = mountGoal(emptyView);
+    operations['goal.read'].mockImplementation(async (input?: { readonly threadId?: string }) =>
+      input?.threadId === CREATED_THREAD ? createdView : emptyView
+    );
+    operations['goal.create'] = goalCreate;
+    operations['goal.intent.revise'] = goalRevise;
+
+    const intentField = await screen.findByLabelText('Goal intent');
+    await user.type(intentField, 'Build trail guide');
+    await user.click(
+      screen.getByRole('checkbox', {
+        name: 'Give the Coordinator permission to start Workers now',
+      })
+    );
+    await user.click(await screen.findByRole('checkbox', { name: /Pi Worker/ }));
+    await user.click(screen.getByRole('checkbox', { name: /Start and continue Worker runs/ }));
+
+    await user.click(screen.getByRole('button', { name: 'Create Goal' }));
+    const alert = await screen.findByRole('alert');
+    expect(
+      within(alert).getByText(
+        'Could not confirm whether this Goal was created. Try again to check or finish with the same request.'
+      )
+    ).toBeVisible();
+    // While the first create outcome is unknown, the original form cannot submit a second write with a fresh requestId.
+    expect(screen.getByLabelText('Goal intent')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Create Goal' })).toBeDisabled();
+    expect(goalCreate).toHaveBeenCalledTimes(1);
+
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+
+    await screen.findByRole('heading', { name: 'Build trail guide' });
+    const permSection = screen.getByRole('region', { name: 'Coordinator permission' });
+    expect(goalCreate).toHaveBeenCalledTimes(2);
+    expect(goalCreate.mock.calls[0]![0]).toEqual(goalCreate.mock.calls[1]![0]);
+    expect(goalRevise).toHaveBeenCalledOnce();
+    expect(operations['goal.read']).toHaveBeenCalledWith({
+      workspaceId: WS,
+      threadId: CREATED_THREAD,
+    });
+    expect(screen.queryByRole('heading', { name: 'Create Goal' })).toBeNull();
+    expect(
+      within(permSection).getByText(
+        'The Goal was created without Coordinator permission because saving the permission did not finish. Use Grant permission here to grant it now.'
+      )
+    ).toBeVisible();
+  });
+
   it('grants permission for one card by title, shows plain-English scope, detects concurrent changes without overwriting, and takes back in one step', async () => {
     const user = userEvent.setup();
     const initial = baseView();
@@ -1605,14 +1688,15 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     });
     const { operations, queryClient, setView } = mountGoal(openView, { callerKind: 'local' });
 
-    // A non-409 failed Start conversation while open offers Try again; transitioning to Stopping
-    // must remove the mutating retry while keeping read-only refresh available.
+    // A confirmed non-409 refusal on Start conversation while open offers Try again; transitioning
+    // to Stopping must remove the mutating retry while keeping read-only refresh available.
     operations['goal.conversation.link'].mockRejectedValueOnce(
-      new ApiCallError(500, 'Server error', { code: 'internal_error' })
+      new ApiCallError(403, 'Forbidden', { code: 'forbidden' })
     );
     await user.click(await screen.findByRole('button', { name: 'Start conversation' }));
     const writeAlert = await screen.findByRole('alert');
-    expect(within(writeAlert).getByText(/Goal command rejected: internal_error/)).toBeVisible();
+    expect(within(writeAlert).getByText(/The change was not saved\./)).toBeVisible();
+    expect(writeAlert).not.toHaveTextContent(/forbidden|Goal command rejected/);
     expect(within(writeAlert).getByRole('button', { name: 'Try again' })).toBeEnabled();
     expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(1);
 
@@ -1820,7 +1904,10 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     );
     await user.click(screen.getByRole('button', { name: 'Save intent' }));
     const closedAlert = await screen.findByRole('alert');
-    expect(closedAlert).toHaveTextContent(/goal_closed/);
+    expect(closedAlert).toHaveTextContent(
+      'This Goal is stopping or has ended, so nothing was changed. Refresh to see where it stands.'
+    );
+    expect(closedAlert).not.toHaveTextContent(/goal_closed|Goal command rejected/);
     expect(screen.queryByRole('region', { name: 'Goal intent conflict' })).toBeNull();
     expect(intentField).toHaveValue('Late edit after close');
     expect(screen.getByRole('button', { name: 'Save intent' })).toBeDisabled();
@@ -2182,5 +2269,306 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     );
     expect(intentRevise).not.toHaveBeenCalled();
     expect(settingsUpdate).not.toHaveBeenCalled();
+  });
+
+  it('shows failed-after-cancel attribution, Worker count, admin Cleanup link, and drops Cleanup once confirmed stopped', async () => {
+    const failedHeldView = baseView({
+      goal: {
+        ...baseView().goal!,
+        disposition: {
+          kind: 'failed',
+          reason: 'Budget frozen',
+          actorId: OTHER_MEMBER,
+          at: AT,
+        },
+      },
+      cleanupSummary: {
+        unconfirmedWorkerCount: 1,
+        requestedEnd: 'cancelled',
+        requestedByActorId: OTHER_MEMBER,
+        requestedAt: AT,
+        cleanupStillHeld: true,
+      },
+    });
+
+    // Administrator sees who cancelled (display name, never raw user ID), when, Worker count, and Cleanup link.
+    const adminMount = mountGoal(failedHeldView, {
+      callerUserId: OWNER,
+      callerKind: 'session',
+      canManageServerCredentials: true,
+      participants: [{ kind: 'user', id: OTHER_MEMBER, displayName: 'Ada Lovelace' }],
+    });
+    const adminStatus = await screen.findByRole('status', {
+      name: 'Goal ended with unconfirmed Worker stop',
+    });
+    await waitFor(() => {
+      expect(adminStatus).toHaveTextContent(/Cancelled by Ada Lovelace on /);
+      expect(
+        within(adminStatus).getByRole('link', { name: 'Cleanup in Server operations' })
+      ).toHaveAttribute('href', '/settings/server-operations');
+    });
+    expect(adminStatus).toHaveTextContent(
+      '1 Worker could not be confirmed as stopped before this Goal ended.'
+    );
+    expect(adminStatus.textContent).not.toContain(OTHER_MEMBER);
+    expect(adminStatus.textContent).not.toMatch(/hsbx_|host_|part_|vol_/);
+    cleanup();
+    adminMount.queryClient.clear();
+
+    // Non-administrator sees who cancelled ("you" for self), Worker count, and admin guidance without Cleanup link.
+    const memberMount = mountGoal(failedHeldView, {
+      callerUserId: OTHER_MEMBER,
+      callerKind: 'session',
+      canManageServerCredentials: false,
+    });
+    const memberStatus = await screen.findByRole('status', {
+      name: 'Goal ended with unconfirmed Worker stop',
+    });
+    await waitFor(() => {
+      expect(memberStatus).toHaveTextContent(/Cancelled by you on /);
+    });
+    expect(memberStatus).toHaveTextContent('Ask a deployment administrator to check Cleanup.');
+    expect(
+      within(memberStatus).queryByRole('link', { name: 'Cleanup in Server operations' })
+    ).toBeNull();
+    cleanup();
+    memberMount.queryClient.clear();
+
+    // Condition 8: once late Host proof confirms stopping, Goal stays Ended with attribution and no Cleanup link or direction.
+    const clearedView = baseView({
+      goal: failedHeldView.goal,
+      cleanupSummary: {
+        unconfirmedWorkerCount: 1,
+        requestedEnd: 'cancelled',
+        requestedByActorId: OTHER_MEMBER,
+        requestedAt: AT,
+        cleanupStillHeld: false,
+      },
+    });
+    mountGoal(clearedView, {
+      callerUserId: OWNER,
+      callerKind: 'session',
+      canManageServerCredentials: true,
+      participants: [{ kind: 'user', id: OTHER_MEMBER, displayName: 'Ada Lovelace' }],
+    });
+    const clearedStatus = await screen.findByRole('status', {
+      name: 'Goal ended with unconfirmed Worker stop',
+    });
+    await waitFor(() => {
+      expect(clearedStatus).toHaveTextContent(/Cancelled by Ada Lovelace on /);
+    });
+    expect(clearedStatus).toHaveTextContent(
+      '1 Worker could not be confirmed as stopped when this Goal ended. Stopping has since been confirmed.'
+    );
+    expect(
+      within(clearedStatus).queryByRole('link', { name: 'Cleanup in Server operations' })
+    ).toBeNull();
+    expect(clearedStatus.textContent).not.toMatch(/Cleanup/);
+  });
+
+  it('keeps the Goal readable when one card has work_state_unknown, disables actions that depend on it, and leaves unaffected sibling cards actionable', async () => {
+    const user = userEvent.setup();
+    const view = baseView({
+      board: {
+        cardStates: {
+          c_map: {
+            status: 'blocked',
+            blockedReasons: ['work_state_unknown'],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+          c_index: {
+            status: 'ready',
+            blockedReasons: [],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+        },
+        issues: [],
+      },
+      requests: [
+        {
+          requestId: 'req_00000000-0000-7000-8000-000000000701',
+          turnId: TURN_1,
+          operation: 'goal.completion.accept',
+          state: 'pending',
+          claim: 'unclaimed',
+          resolution: null,
+          reason: null,
+          disposition: null,
+          decidingActorId: null,
+          exactIntent: {
+            goalId: 'g1',
+            candidate: {
+              summary: 'Ready to accept',
+              acceptedDeliveries: [],
+              unresolvedWork: [],
+            },
+          },
+        },
+      ],
+    });
+    mountGoal(view);
+
+    const affectedCard = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+    expect(affectedCard).toHaveTextContent('Blocked: State of the work not known');
+    await user.click(within(affectedCard).getByRole('button', { name: 'Details' }));
+    expect(within(affectedCard).getByRole('button', { name: 'Archive card' })).toBeDisabled();
+
+    // Unaffected sibling card stays actionable (one faulty record must not close the whole board).
+    const healthyCard = screen.getByRole('listitem', { name: 'Proofread the index' });
+    await user.click(within(healthyCard).getByRole('button', { name: 'Details' }));
+    expect(within(healthyCard).getByRole('button', { name: 'Archive card' })).toBeEnabled();
+
+    // Whole-Goal completion acceptance depends on work state and stays disabled, while Decline remains available.
+    expect(screen.getByRole('button', { name: 'Accept completion' })).toBeDisabled();
+    expect(
+      screen.getByText('Completion cannot be accepted while the state of linked work is not known.')
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Decline' })).toBeEnabled();
+
+    // Accepted ('done') card with work_state_unknown keeps its done status while disabling both
+    // direct Archive card and approval of a proposed card.archive board change.
+    cleanup();
+    const doneUnknownView = baseView({
+      board: {
+        cardStates: {
+          c_map: {
+            status: 'done',
+            blockedReasons: ['work_state_unknown'],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+          c_index: {
+            status: 'done',
+            blockedReasons: [],
+            returnCount: 0,
+            upstreamChanged: false,
+          },
+        },
+        issues: [],
+      },
+      requests: [
+        {
+          requestId: 'req_00000000-0000-7000-8000-000000000702',
+          turnId: TURN_1,
+          operation: 'goal.change.propose',
+          state: 'pending',
+          claim: 'unclaimed',
+          resolution: null,
+          reason: null,
+          disposition: null,
+          decidingActorId: null,
+          exactIntent: {
+            goalId: 'g1',
+            summary: 'Archive accepted card with unknown work state',
+            operations: [
+              {
+                op: 'card.archive',
+                cardId: 'c_map',
+                expectedRevision: 1,
+                reason: 'Proposed archive',
+              },
+            ],
+            affectedCardRevisions: [{ cardId: 'c_map', revision: 1 }],
+          },
+        },
+      ],
+    });
+    mountGoal(doneUnknownView);
+    const doneUnknownCard = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+    expect(doneUnknownCard).toHaveTextContent('Blocked: State of the work not known');
+    await user.click(within(doneUnknownCard).getByRole('button', { name: 'Details' }));
+    expect(within(doneUnknownCard).getByRole('button', { name: 'Archive card' })).toBeDisabled();
+    const doneHealthyCard = screen.getByRole('listitem', { name: 'Proofread the index' });
+    await user.click(within(doneHealthyCard).getByRole('button', { name: 'Details' }));
+    expect(within(doneHealthyCard).getByRole('button', { name: 'Archive card' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(
+      screen.getByText(
+        'This board change cannot be approved while the state of linked work is not known.'
+      )
+    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Reject' })).toBeEnabled();
+  });
+
+  it('conveys unknown and refreshes without writing on a lost reply or 5xx while preserving request identity, and keeps definitive refusal for confirmed 4xx', async () => {
+    const user = userEvent.setup();
+    const { operations } = mountGoal(baseView());
+
+    // 1. Lost reply (network failure): outcome is unknown; Refresh to check reads goal.read
+    //    without sending a second write, and a later explicit submit reuses the same requestId.
+    operations['goal.conversation.link'].mockRejectedValueOnce(new Error('Network error'));
+    await user.click(await screen.findByRole('button', { name: 'Start conversation' }));
+    const lostAlert = await screen.findByRole('alert');
+    expect(
+      within(lostAlert).getByText(
+        'Could not confirm whether this change was saved. Refresh to check the current Goal state before trying again.'
+      )
+    ).toBeVisible();
+    expect(lostAlert.textContent).not.toMatch(/not saved|Network error/i);
+    expect(within(lostAlert).queryByRole('button', { name: 'Try again' })).toBeNull();
+    const readsBeforeLostRefresh = operations['goal.read'].mock.calls.length;
+    await user.click(within(lostAlert).getByRole('button', { name: 'Refresh to check' }));
+    await waitFor(() => {
+      expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(readsBeforeLostRefresh);
+    });
+    expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(1);
+
+    // 2. 5xx server error on explicit repeat: preserves the exact same requestId, stays unknown,
+    //    hides raw codes, and refreshes without writing.
+    operations['goal.conversation.link'].mockRejectedValueOnce(
+      new ApiCallError(500, 'Server error', { code: 'internal_error' })
+    );
+    await user.click(screen.getByRole('button', { name: 'Start conversation' }));
+    await waitFor(() => {
+      expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(2);
+    });
+    const callRequestId = (index: number) =>
+      (
+        (
+          operations['goal.conversation.link'].mock.calls[index] as readonly unknown[] | undefined
+        )?.[0] as { readonly requestId?: string } | undefined
+      )?.requestId;
+    const firstRequestId = callRequestId(0);
+    const secondRequestId = callRequestId(1);
+    expect(firstRequestId).toBeTruthy();
+    expect(secondRequestId).toBe(firstRequestId);
+    const serverErrAlert = await screen.findByRole('alert');
+    expect(
+      within(serverErrAlert).getByText(
+        'Could not confirm whether this change was saved. Refresh to check the current Goal state before trying again.'
+      )
+    ).toBeVisible();
+    expect(serverErrAlert.textContent).not.toMatch(/not saved|internal_error|Server error/i);
+    expect(within(serverErrAlert).queryByRole('button', { name: 'Try again' })).toBeNull();
+    const readsBefore5xxRefresh = operations['goal.read'].mock.calls.length;
+    await user.click(within(serverErrAlert).getByRole('button', { name: 'Refresh to check' }));
+    await waitFor(() => {
+      expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(readsBefore5xxRefresh);
+    });
+    expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(2);
+
+    // 3. Confirmed 4xx refusal control: definitively states the change was not saved (without raw
+    //    codes) and offers Try again while open, preserving the exact same requestId on retry.
+    operations['goal.conversation.link'].mockRejectedValueOnce(
+      new ApiCallError(409, 'Task not allowed', { code: 'goal_task_not_allowed' })
+    );
+    await user.click(screen.getByRole('button', { name: 'Start conversation' }));
+    const refusedAlert = await screen.findByRole('alert');
+    expect(
+      within(refusedAlert).getByText(
+        'The change was not saved. This card is not ready for that change right now.'
+      )
+    ).toBeVisible();
+    expect(refusedAlert.textContent).not.toMatch(/goal_task_not_allowed/);
+    expect(within(refusedAlert).queryByRole('button', { name: 'Refresh to check' })).toBeNull();
+    operations['goal.conversation.link'].mockResolvedValueOnce(baseView());
+    await user.click(within(refusedAlert).getByRole('button', { name: 'Try again' }));
+    await waitFor(() => {
+      expect(operations['goal.conversation.link']).toHaveBeenCalledTimes(4);
+    });
+    const fourthRequestId = callRequestId(3);
+    expect(fourthRequestId).toBe(firstRequestId);
   });
 });

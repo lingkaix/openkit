@@ -134,6 +134,10 @@ import {
   type StoragePolicyActor,
   StoragePolicyActorSchema,
 } from '../policy/policy-storage.js';
+import {
+  countUnclosedWorkspaceAttemptsInTx,
+  nanoHostStoreStatusInCoreTx,
+} from '../runtime/execution-barrier.js';
 import { readWorkerCheckpointInTx } from '../runtime/worker-checkpoint-storage-ops.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import { CONTENT_BODY_LIMITS, contentMount } from '../storage/content-body.js';
@@ -201,11 +205,7 @@ import {
 } from '../storage/storage-caller.js';
 import { readWorkspaceIdentityInTx } from '../storage/workspace-identity-read.js';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
-import {
-  coreTarget,
-  nanohostTarget,
-  workspaceTargetOperations,
-} from '../storage/workspace-target.js';
+import { coreTarget, workspaceTargetOperations } from '../storage/workspace-target.js';
 import { recordConfirmation, recordRestore } from '../vault/restore-history.js';
 import { sealWorkspaceVaultInTx } from '../vault/vault-derived-native.js';
 import { workspaceVaultRestoreId } from '../vault/vault-restore-merge.js';
@@ -439,34 +439,6 @@ function resolvePersonalWorkspaceTargetInTx(
   return { workspaceId: primary, bound: false };
 }
 
-function nanoHostStoreStatusInCoreTx(
-  tx: StorageReadTx,
-  dataRoot: string
-): 'never-created' | 'present' | 'unavailable' {
-  const hostDbPath = nanohostTarget(dataRoot).dbPath;
-  const recorded =
-    tx.get<{ readonly ok: number }>(
-      'SELECT 1 AS ok FROM server_settings WHERE key = ? LIMIT 1',
-      'storage.server-owner:nanohost'
-    ) !== undefined;
-  if (existsSync(hostDbPath)) {
-    try {
-      return statSync(hostDbPath).size > 0 ? 'present' : 'unavailable';
-    } catch {
-      return 'unavailable';
-    }
-  }
-  if (
-    recorded ||
-    existsSync(`${hostDbPath}-wal`) ||
-    existsSync(`${hostDbPath}-shm`) ||
-    existsSync(`${hostDbPath}-journal`)
-  ) {
-    return 'unavailable';
-  }
-  return 'never-created';
-}
-
 const archiveStartKey = (workspaceId: string, revision: number) =>
   `workspace-w4:${workspaceId}:${revision}`;
 
@@ -544,7 +516,16 @@ function archiveDrain(ctx: StorageReadContext, input: DrainInput) {
     owner
   ).root;
   return {
-    reader: { tx: ctx.tx, owner, contentRoot },
+    reader: {
+      tx: ctx.tx,
+      coreTx: ctx.coreTx,
+      nanohostTx: ctx.nanohostTx,
+      nanohostUnavailable: ctx.nanohostUnavailable,
+      dataRoot: ctx.dataRoot,
+      now: ctx.now,
+      owner,
+      contentRoot,
+    },
     drain: {
       workspaceId,
       actorUserId: start.actor.id,
@@ -687,7 +668,7 @@ function countActiveUnsettledWorkForCaptureInTx(tx: StorageReadTx, workspaceId: 
       if (task.taskId !== id || task.threadId !== threadId || task.workspaceId !== workspaceId) {
         throw refusal('recovery_required', 'workspace-backup-task-row', 'read');
       }
-      if (task.cleanup_unresolved || task.state === 'Active' || task.state === 'Stopping') {
+      if (task.state === 'Active' || task.state === 'Stopping') {
         count += 1;
       }
     }
@@ -736,15 +717,22 @@ function countUnfinishedHostingInTx(
   generation: number
 ): number {
   // J2 disposes a member. Only S12/S13 stop its incarnation; neither proof implies the other.
-  // A backend session is a continuation reference and is not a live claim.
+  // An uncleaned backend session with a sandbox binding before participant join is still a live claim.
   const row = tx.get<{ count: number }>(
     `SELECT
     (SELECT count(*) FROM sandbox_participants p
      LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
      WHERE p.workspace_id=? AND p.db_generation=?
        AND (p.state IS NOT 'disposed' OR s.lifecycle_state IS NOT 'stopped')) +
+    (SELECT count(*) FROM worker_backend_sessions b
+     WHERE b.workspace_id=? AND b.state <> 'cleaned' AND b.sandbox_binding_ref IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM sandbox_participants p WHERE p.attempt_id = b.attempt_id)) +
     (SELECT count(*) FROM worker_storage_bindings
-     WHERE workspace_id=? AND state='purge-pending') +
+     WHERE workspace_id=? AND (
+       state IN ('attached', 'purge-pending')
+       OR writer_hold <> 0
+       OR (state = 'unknown' AND current_sandbox_binding_ref IS NOT NULL)
+     )) +
     -- V1 can reserve the Sandbox before the first participant joins.
     (SELECT count(*) FROM worker_storage_bindings v
      LEFT JOIN sandbox_runtime_records s ON s.sandbox_binding_ref=v.current_sandbox_binding_ref
@@ -753,6 +741,7 @@ function countUnfinishedHostingInTx(
        AND s.lifecycle_state IS NOT 'stopped') AS count`,
     workspaceId,
     generation,
+    workspaceId,
     workspaceId,
     workspaceId
   );
@@ -3460,6 +3449,7 @@ function archiveStep<const Op extends string>(
             { cause: error }
           );
         }
+        const liveAttempts = countUnclosedWorkspaceAttemptsInTx(ctx.tx, commit.workspaceId);
         const liveHosting = liveHostingCount(
           ctx,
           dataRoot,
@@ -3468,7 +3458,7 @@ function archiveStep<const Op extends string>(
         );
         evidence = {
           ...commit.evidence,
-          unfinishedWork: Math.max(commit.evidence.unfinishedWork, liveWork),
+          unfinishedWork: Math.max(commit.evidence.unfinishedWork, liveWork + liveAttempts),
           unfinishedHosting: Math.max(commit.evidence.unfinishedHosting, liveHosting),
         };
       }
@@ -7479,6 +7469,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     families: ['workspace'],
     lifecycleObjects: ['Turn', 'Gate', 'Item', 'Agent', 'Task', 'Goal'],
     readsCore: true,
+    readsNanoHost: 'optional',
     whileArchiving: true,
     validateInput: (payload: unknown): DrainInput => ({
       // Both the effects declaration and the write use this worker clock sample, never a caller deadline.
@@ -10072,7 +10063,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             throw new Error('Selected Workspace generation is missing control_workspaces row.');
           }
           if (requireIdleCut) {
-            unfinishedWork = countActiveUnsettledWorkForCaptureInTx(wsTx, workspaceId);
+            unfinishedWork =
+              countActiveUnsettledWorkForCaptureInTx(wsTx, workspaceId) +
+              countUnclosedWorkspaceAttemptsInTx(ctx.tx, workspaceId);
           }
           knowledgeBaseIds = wsTx
             .all<{ readonly knowledge_base_id: string }>(

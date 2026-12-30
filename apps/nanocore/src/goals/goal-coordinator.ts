@@ -636,7 +636,11 @@ export function createGoalCoordinator(
    * Carries out what follows from the stop of a Goal, a card or a Task: Execution stops the Workers
    * that still work, and what nothing works for any more ends. A stopped Goal ends after its Tasks.
    */
-  async function settle(workspaceId: string, threadId: string | null): Promise<void> {
+  async function settle(
+    workspaceId: string,
+    threadId: string | null,
+    options?: { readonly deliverWaiting?: boolean | undefined }
+  ): Promise<void> {
     if (shutdown.aborted) return;
     const owner = { kind: 'workspace' as const, workspaceId };
     const base = { owner, caller: CORE_CALLER };
@@ -656,8 +660,10 @@ export function createGoalCoordinator(
           goalId,
           contentRoot,
         });
-      for (const waitingThread of waiting)
-        await deliverOutcomes(dataRoot, workspaceId, waitingThread);
+      if (options?.deliverWaiting !== false) {
+        for (const waitingThread of waiting)
+          await deliverOutcomes(dataRoot, workspaceId, waitingThread);
+      }
     } catch (error) {
       if (!shutdown.aborted)
         console.warn('A stopped Goal has not ended. The next change or start ends it.', error);
@@ -695,15 +701,19 @@ export function createGoalCoordinator(
   const scan = (): void => {
     if (shutdown.aborted || scanInFlight) return;
     scanInFlight = (async () => {
+      let workPaused = false;
       try {
         assertAgentWorkNotPaused(runtimeConfig.current().openKitConfig.security?.pauseAgentWork);
       } catch {
-        return;
+        workPaused = true;
       }
       for (const { dbKey } of await activeWorkspaceTargets(dataRoot)) {
         if (shutdown.aborted) break;
         const workspaceId = dbKey.slice('workspace:'.length);
         try {
+          // Stopping Goals settle on the existing scan loop even while new agent work is paused.
+          await settle(workspaceId, null, { deliverWaiting: !workPaused });
+          if (workPaused) continue;
           const {
             value: { hits },
           } = await getCoreStorageClient(dataRoot).write(

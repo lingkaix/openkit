@@ -448,6 +448,7 @@ function startCommand(command: StartCommand) {
     op: `history.turn-command.${command}`,
     families: ['workspace'],
     readsCore: true,
+    readsNanoHost: 'optional',
     lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
     bindSubject: (input: StartTurnInput) => historyDbKey(input.owner),
     effects: ({ tx, coreTx, generation }: StorageReadContext, input: StartTurnInput) =>
@@ -521,7 +522,12 @@ function startCommand(command: StartCommand) {
       if (command === 'task.start' && thread.thread.visibility !== 'workspace')
         refuse('shared_thread_required', 'task-thread');
       admitWorkerTurn(
-        writerOf(ctx, input),
+        {
+          ...writerOf(ctx, input),
+          nanohostTx: ctx.nanohostTx,
+          nanohostUnavailable: ctx.nanohostUnavailable,
+          dataRoot: ctx.dataRoot,
+        },
         thread,
         {
           id,
@@ -582,6 +588,7 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
     op: 'history.turn-command.start-for-outcomes',
     families: ['workspace'],
     readsCore: true,
+    readsNanoHost: 'optional',
     lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
     bindSubject: (input: StartForOutcomesInput) => historyDbKey(input.owner),
     authorize: authorizeHistoryCaller,
@@ -621,7 +628,16 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
           )
         : [],
     handler: (
-      { tx, coreTx, dataRoot, coreMode, generation, now }: StorageWriteContext,
+      {
+        tx,
+        coreTx,
+        nanohostTx,
+        nanohostUnavailable,
+        dataRoot,
+        coreMode,
+        generation,
+        now,
+      }: StorageWriteContext,
       input: StartForOutcomesInput
     ): boolean => {
       const outcomes = outcomesToStart(tx, input);
@@ -631,6 +647,9 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
         {
           tx,
           coreTx,
+          nanohostTx,
+          nanohostUnavailable,
+          dataRoot,
           generation,
           now,
           owner: input.owner,

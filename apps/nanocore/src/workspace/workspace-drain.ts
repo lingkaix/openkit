@@ -98,8 +98,7 @@ function unfinishedTasks(tx: StorageReadTx, workspaceId: string) {
     for (const [id, task] of Object.entries(tasks)) {
       if (task.taskId !== id || task.threadId !== threadId || task.workspaceId !== workspaceId)
         unreadable();
-      if (task.cleanup_unresolved || !['Completed', 'Cancelled', 'Failed'].includes(task.state))
-        count++;
+      if (!['Completed', 'Cancelled', 'Failed'].includes(task.state)) count++;
     }
   }
   return count;
@@ -344,19 +343,54 @@ export function settleWorkspaceWork(writer: HistoryWriter, input: Drain) {
   return turns.map(({ turn }) => turn.id).sort();
 }
 
+function assertSingleWorkspaceRestoreTerminalTasks(tx: StorageReadTx, workspaceId: string): void {
+  for (const { threadId, entries } of tx.all<{ threadId: string; entries: string }>(
+    `SELECT id AS threadId,task_instances_json AS entries FROM control_threads WHERE task_instances_json <> '{}'`
+  )) {
+    const tasks = z
+      .record(
+        z.string(),
+        z.object({
+          taskId: z.string(),
+          workspaceId: z.string(),
+          threadId: z.string(),
+          state: taskState,
+        })
+      )
+      .parse(JSON.parse(entries));
+    for (const [id, task] of Object.entries(tasks)) {
+      if (
+        task.taskId !== id ||
+        task.threadId !== threadId ||
+        task.workspaceId !== workspaceId ||
+        !['Completed', 'Cancelled', 'Failed'].includes(task.state)
+      )
+        unreadable();
+    }
+  }
+}
+
 export function settleRestoredWork(
   writer: HistoryWriter,
   workspaceId: string,
-  actor: string | ActorRef
+  actor: string | ActorRef,
+  mode?: 'single-workspace-restore' | 'whole-deployment-restore'
 ) {
   bindStorageTxOwner(writer.tx, {
     ownerModule: 'History',
     scope: 'workspace',
     allowedObjects: ['Turn', 'Item', 'Gate', 'Agent', 'Goal', 'Task'],
   });
+  if (mode === 'single-workspace-restore') {
+    assertSingleWorkspaceRestoreTerminalTasks(writer.tx, workspaceId);
+  }
+  const effectiveWriter: HistoryWriter =
+    mode === 'whole-deployment-restore'
+      ? { ...writer, restoreExecutionMode: 'whole-deployment-restore' }
+      : writer;
   const actorUserId = typeof actor === 'string' ? actor : actor.id;
   const actorRef = typeof actor === 'string' ? undefined : actor;
-  const ids = settleWorkspaceWork(writer, {
+  const ids = settleWorkspaceWork(effectiveWriter, {
     workspaceId,
     actorUserId,
     actor: actorRef,

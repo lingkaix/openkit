@@ -478,6 +478,7 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
     op: 'history.goal.task.dispatch',
     families: ['workspace'],
     readsCore: true,
+    readsNanoHost: 'optional',
     lifecycleObjects: ['Task', 'Agent', 'Turn', 'Item', 'Gate'],
     bindSubject: dbKeyOf,
     validateInput: (payload: unknown): DispatchInput => {
@@ -575,10 +576,26 @@ export const goalTaskOperations = defineOwnerStorageOperations('History', {
         role,
         contentRoot,
         caller: input.caller,
+        coreTx: ctx.coreTx,
+        nanohostTx: ctx.nanohostTx,
+        nanohostUnavailable: ctx.nanohostUnavailable,
+        dataRoot: ctx.dataRoot,
+        now,
       });
       if (!input.hasRoom && hasWork(tx, input)) refuse('scheduler_queue_full', 'goal-task-room');
       const owner = ownerOf(input);
-      const writer = { tx, now, owner, contentRoot, requestId, generation };
+      const writer = {
+        tx,
+        coreTx: ctx.coreTx,
+        nanohostTx: ctx.nanohostTx,
+        nanohostUnavailable: ctx.nanohostUnavailable,
+        dataRoot: ctx.dataRoot,
+        now,
+        owner,
+        contentRoot,
+        requestId,
+        generation,
+      };
       const { threadId, turnId } = idsOf(input);
       const allCardsById = new Map(cards.map((item) => [item.cardId, item]));
       const candidate = results.current(card);

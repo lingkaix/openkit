@@ -1259,6 +1259,13 @@ function gateEndingEffects(
     readonly gate: 'Approved' | 'Denied';
     readonly step: GateItemStep;
     readonly turn: 'Queued' | 'Cancelled' | 'Failed';
+  },
+  execution?: {
+    readonly coreTx?: StorageReadTx | undefined;
+    readonly nanohostTx?: StorageReadTx | undefined;
+    readonly nanohostUnavailable?: boolean | undefined;
+    readonly dataRoot?: string | undefined;
+    readonly now?: string | undefined;
   }
 ): LifecycleEffect[] {
   const gate = selectGateRow(tx, input.requestId);
@@ -1270,7 +1277,7 @@ function gateEndingEffects(
       expectedVersion: input.expectedUpdatedAt,
       endsIn: [ending.gate],
     },
-    ...goalDecisionEffects(tx, gate, ending.gate === 'Approved'),
+    ...goalDecisionEffects(tx, gate, ending.gate === 'Approved', execution),
   ];
   const turn = tx.get<StoredTurnRow>(
     `SELECT id, thread_id, status, schema_version, revision, record_json,
@@ -1967,6 +1974,8 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
     op: 'gate.respond',
     families: ['workspace'],
     lifecycleObjects: ['Gate', 'Turn', 'Item', 'Agent', 'Task', 'Goal'],
+    readsCore: true,
+    readsNanoHost: 'optional',
     effects: (ctx, input: RespondGateInput): LifecycleEffect[] =>
       gateEndingEffects(
         ctx.tx,
@@ -1975,6 +1984,13 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
           gate: input.decision === 'granted' ? 'Approved' : 'Denied',
           step: 'decision',
           turn: 'Queued',
+        },
+        {
+          coreTx: ctx.coreTx,
+          nanohostTx: ctx.nanohostTx,
+          nanohostUnavailable: ctx.nanohostUnavailable,
+          dataRoot: ctx.dataRoot,
+          now: input.now ?? ctx.now,
         }
       ),
     validateInput: (payload: unknown): RespondGateInput => {
@@ -2307,6 +2323,9 @@ export const gateStorageOperations = defineOwnerStorageOperations('History', {
         applyGoalDecision(ctx.tx, updatedRow, {
           reader: input.reader,
           dataRoot: ctx.dataRoot,
+          coreTx: ctx.coreTx,
+          nanohostTx: ctx.nanohostTx,
+          nanohostUnavailable: ctx.nanohostUnavailable,
           approved: input.decision === 'granted',
           now,
           requestId: input.requestId,

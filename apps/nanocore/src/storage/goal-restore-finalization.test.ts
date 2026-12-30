@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,22 +8,31 @@ import { GoalDispositionSchema, GoalRecordSchema } from '@openkit/protocol/retai
 import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { applyControlBetterAuthInTx } from '../auth/better-auth-native.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { goalOperations } from '../goals/goal-commands.js';
 import { StoredGoalCardV1Schema, StoredGoalV1Schema } from '../goals/goal-retained-v1.js';
 import { settleGoal, stopGoal } from '../goals/goal-stop.js';
+import { createTask, stopTask } from '../goals/goal-tasks.js';
 import { readProjectedGoal } from '../goals/index.js';
-import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
+import { stopAgent } from '../history/agent-stop.js';
+import { selectGateRow } from '../history/gate-records.js';
+import { readThreadRow, readTurnRow } from '../history/history-records.js';
+import { createTurn } from '../history/history-turns.js';
+import { threadCommandOperations } from '../history/thread-command-operations.js';
 import { sealDataRootBackup } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
 import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
 import { countUnfinishedWorkInTx, settleRestoredWork } from '../workspace/workspace-drain.js';
+import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { bindStorageTxOwner, controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { agentScopeKey, readGoal } from './lifecycle-bindings-agents.js';
+import { readTask } from './lifecycle-bindings-tasks.js';
+import { runLifecycleTransition } from './lifecycle-commit-p03.js';
 import { applyNativeScopeMigrations, withStagedDatabaseWrite } from './migrate.js';
 import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
@@ -640,7 +649,7 @@ async function setupHumanStoppingGoal(options: {
   readonly historyKind: 'completion' | 'cancellation';
   readonly child?:
     | {
-        readonly taskState: 'Failed' | 'Stopping';
+        readonly taskState: 'Failed';
         readonly unresolvedId: string;
       }
     | undefined;
@@ -801,8 +810,7 @@ async function setupHumanStoppingGoal(options: {
         terminalReason: 'restored_from_snapshot',
         cleanup_unresolved: true,
         unresolvedIds: [options.child.unresolvedId],
-        terminalReceiptKey:
-          options.child.taskState === 'Failed' ? `task-end:${taskThreadId}` : null,
+        terminalReceiptKey: `task-end:${taskThreadId}`,
         parent: { kind: 'goal', goalId, cardId },
         revision: 1,
       },
@@ -1039,7 +1047,7 @@ it('Goal-boundary late G6_ path (settleGoal) preserves real bare-goalId cancella
     fixture = createStorageFixture([ownerId, adminId]);
     const setup = await setupHumanStoppingGoal({
       historyKind: 'cancellation',
-      child: { taskState: 'Stopping', unresolvedId },
+      child: { taskState: 'Failed', unresolvedId },
     });
 
     await runStagedWorkspaceWrite((tx) => {
@@ -1092,20 +1100,158 @@ it('Goal-boundary late G6_ path (settleGoal) preserves real bare-goalId cancella
   }
 });
 
-it('isolates terminal cleanup_unresolved as the sole remaining work, refuses with exact History/workspace-drain/execute recovery_required, and installs nothing at the restore boundary', async () => {
-  // 1. Direct drain boundary check: terminal Goal + stopped Agent + ONLY terminal cleanup_unresolved child Task -> countUnfinishedWorkInTx === 1 -> exact refusal.
-  const isolated = await setupHumanStoppingGoal({
-    historyKind: 'cancellation',
-    child: { taskState: 'Failed', unresolvedId: 'sb_isolated_terminal_1' },
+async function seedSettledUnresolvedTaskViaOwners(input: {
+  readonly dataRoot: string;
+  readonly workspaceId: string;
+  readonly wsDb: Database.Database;
+  readonly unresolvedId: string;
+}) {
+  const { dataRoot, workspaceId, wsDb, unresolvedId } = input;
+  const client = getCoreStorageClient(dataRoot);
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+  const caller = {
+    kind: 'user' as const,
+    userId: ownerId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
+  const actor = { kind: 'session' as const, userId: ownerId };
+  const created = await client.write(target, goalOperations.ops['goal.create'], {
+    workspaceId,
+    caller,
+    actor,
+    operation: 'goal.create',
+    requestId: randomUUID(),
+    intent: 'Goal whose terminal Failed Task keeps historical cleanup_unresolved',
   });
-  await runStagedWorkspaceWrite((tx) => {
-    bindStorageTxOwner(tx, {
-      ownerModule: 'History',
-      scope: 'workspace',
-      allowedObjects: ['Goal', 'Task', 'Agent', 'Gate', 'Turn', 'Item'],
+  const { goalId, threadId } = created.value.goal!;
+  const withCard = await client.write(target, goalOperations.ops['goal.card.create'], {
+    workspaceId,
+    threadId,
+    goalId,
+    caller,
+    actor,
+    operation: 'goal.card.create',
+    requestId: randomUUID(),
+    description: 'Card with historical quarantined cleanup',
+    disposition: 'selected',
+  });
+  const cardId = withCard.value.cards[0]!.cardId;
+  const taskThread = (
+    await client.write(target, threadCommandOperations.ops.open, {
+      owner: { kind: 'workspace', workspaceId },
+      contentRoot: dataRoot,
+      caller,
+      actor: { kind: 'user', id: ownerId },
+      authentication: null,
+      userId: ownerId,
+      requestId: randomUUID(),
+      name: 'Historical quarantined Task',
+      visibility: 'workspace',
+      conversationId: null,
+    })
+  ).value;
+
+  const taskKey = { workspaceId, threadId: taskThread.id, taskId: taskThread.id };
+  const store = controlStoreFor(wsDb);
+  store.write((tx) => {
+    const writer = {
+      tx,
+      owner: { kind: 'workspace' as const, workspaceId },
+      contentRoot: null,
+      now: AT,
+      requestId: null,
+      generation: 1,
+    };
+    const taskTurnId = allocateEntityId('tu');
+    createTask(writer, workspaceId, {
+      goalId,
+      cardId,
+      threadId: taskThread.id,
+      turnId: taskTurnId,
+      continuesTurnId: null,
+      dependencies: [],
+      taskSequence: 1,
+      cardRevision: 1,
+      intentRevision: 1,
+      role: 'worker',
+      deliveryItemId: null,
+      requirementRevision: 0,
+      cadenceTickAt: null,
+      attempts: [
+        {
+          turnId: taskTurnId,
+          continuesTurnId: null,
+          dependencies: [],
+          taskSequence: 1,
+          cardRevision: 1,
+          intentRevision: 1,
+          role: 'worker',
+          deliveryItemId: null,
+          requirementRevision: 0,
+          cadenceTickAt: null,
+        },
+      ],
     });
-    const row = readGoal(tx, { workspaceId: fixture.workspaceId, goalId: isolated.goalId })!;
-    stopGoal(
+    const activeTask = readTask(tx, taskKey)!.fact;
+    runLifecycleTransition(tx, {
+      object: 'Task',
+      ownerModule: 'History',
+      edgeId: 'K3',
+      subjectKey: taskKey,
+      originalKey: `task-k3:${taskThread.id}`,
+      expectedVersion: activeTask.revision,
+      committedAt: AT,
+      decide: () => ({ authorized: true, patch: { target_terminal: 'Failed' } }),
+    });
+    stopAgent(writer, { threadId: taskThread.id, scopeKey: activeTask.agentScopeKey }, AT);
+    const stoppingTask = readTask(tx, taskKey)!.fact;
+    runLifecycleTransition(tx, {
+      object: 'Task',
+      ownerModule: 'History',
+      edgeId: 'K6',
+      subjectKey: taskKey,
+      originalKey: `task-k6:${taskThread.id}`,
+      expectedVersion: stoppingTask.revision,
+      committedAt: AT,
+      evidence: { kind: 'live', status: 'quarantined', unresolvedIds: [unresolvedId] },
+      decide: () => ({
+        authorized: true,
+        patch: {
+          terminalReason: 'restored_from_snapshot',
+          cleanup_unresolved: true,
+          unresolvedIds: [unresolvedId],
+          terminalReceiptKey: `task-end:${taskThread.id}`,
+        },
+      }),
+    });
+    stopAgent(writer, { threadId, scopeKey: agentScopeKey(workspaceId, 1, 'goal', goalId) }, AT);
+    const goalRow = readGoal(tx, { workspaceId, goalId })!;
+    stopGoal(writer, goalRow, {
+      actor: RESTORE_SYSTEM_ACTOR,
+      reason: 'restored_from_snapshot',
+      target: 'Failed',
+      originalKey: `workspace-restored:${goalId}`,
+    });
+  });
+
+  return { goalId, threadId, cardId, taskThreadId: taskThread.id, taskKey };
+}
+
+it('restores a backup whose terminal Failed Task carries historical cleanup_unresolved with zero live unclosed attempts, counts zero unfinished work, and preserves cleanup_unresolved unchanged', async () => {
+  // 1. Direct restore-boundary check: terminal Goal + stopped Agents + terminal Failed Task with
+  //    historical cleanup_unresolved and zero live unclosed attempts -> countUnfinishedWorkInTx === 0,
+  //    settleRestoredWork succeeds, and historical cleanup_unresolved + unresolvedIds survive unchanged.
+  const seeded = await seedSettledUnresolvedTaskViaOwners({
+    dataRoot: fixture.dataRoot,
+    workspaceId: fixture.workspaceId,
+    wsDb: fixture.workspace,
+    unresolvedId: 'sandbox:sb_isolated_terminal_1',
+  });
+
+  await runStagedWorkspaceWrite((tx) => {
+    expect(countUnfinishedWorkInTx(tx, fixture.workspaceId)).toBe(0);
+    settleRestoredWork(
       {
         tx,
         owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
@@ -1113,145 +1259,79 @@ it('isolates terminal cleanup_unresolved as the sole remaining work, refuses wit
         now: AT,
         requestId: null,
       },
-      row,
-      {
-        actor: RESTORE_SYSTEM_ACTOR,
-        reason: 'restored_from_snapshot',
-        target: 'Failed',
-        originalKey: `workspace-restored:${isolated.goalId}`,
-      }
+      fixture.workspaceId,
+      RESTORE_SYSTEM_ACTOR,
+      'whole-deployment-restore'
     );
-    // Goal is now terminal Failed; the ONLY remaining unfinished work is the terminal cleanup_unresolved child Task.
-    expect(countUnfinishedWorkInTx(tx, fixture.workspaceId)).toBe(1);
+    expect(readTask(tx, seeded.taskKey)?.fact).toMatchObject({
+      state: 'Failed',
+      cleanup_unresolved: true,
+      unresolvedIds: ['sandbox:sb_isolated_terminal_1'],
+    });
   });
 
-  // In a fresh restore transaction, settleRestoredWork binds its own owner and refuses with exact History/workspace-drain/execute.
-  await expect(
-    runStagedWorkspaceWrite((tx) => {
-      expect(countUnfinishedWorkInTx(tx, fixture.workspaceId)).toBe(1);
-      settleRestoredWork(
-        {
-          tx,
-          owner: { kind: 'workspace', workspaceId: fixture.workspaceId },
-          contentRoot: null,
-          now: AT,
-          requestId: null,
-        },
-        fixture.workspaceId,
-        RESTORE_SYSTEM_ACTOR
-      );
-    })
-  ).rejects.toMatchObject({
-    code: 'recovery_required',
-    diagnostic: {
-      owner: 'History',
-      check: 'workspace-drain',
-      stage: 'execute',
-    },
-  });
-
-  // 2. Full restore-boundary proof: capture a sealed whole-deployment backup containing a Workspace whose sole
-  //    unfinished work is a terminal cleanup_unresolved child Task, run restoreDataRootBackup, and prove exact
-  //    refusal AND that the target dataRoot is NOT installed.
-  const container = mkdtempSync(join(tmpdir(), 'openkit-restore-refuse-'));
+  // 2. Full restore-boundary proof: capture a sealed whole-deployment backup whose terminal Failed
+  //    Task carries historical cleanup_unresolved and zero live unclosed attempts, run
+  //    restoreDataRootBackup, and prove restore installs the target root with the historical flag intact.
+  const container = mkdtempSync(join(tmpdir(), 'openkit-restore-allow-'));
   const targetParent = mkdtempSync(join(tmpdir(), 'openkit-restore-target-'));
   extraTmpDirs.push(container, targetParent);
   const sourceRoot = join(container, 'source');
   const backupRoot = join(container, 'backup');
-  const targetRoot = join(targetParent, 'restored-must-not-exist');
+  const targetRoot = join(targetParent, 'restored-historical-unresolved');
   await prepareDatabases(sourceRoot, {
     freshInitialization: true,
     releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
   });
-  const wsId = allocateEntityId('ws');
-  const taskThreadId = allocateEntityId('th');
-  const scopeKey = agentScopeKey(wsId, 1, 'task', taskThreadId);
-  const coreDb = new Database(coreDbPath(sourceRoot));
-  coreDb
-    .prepare(
-      `INSERT INTO users (id, display_name, email) VALUES (?, 'Owner', 'owner@example.invalid')`
-    )
-    .run(ownerId);
-  coreDb
-    .prepare(
-      `INSERT INTO workspace_registry
-         (workspace_id, owner_user_id, status, lifecycle_state, active_db_generation, revision, created_at, updated_at)
-       VALUES (?, ?, 'active', 'active', 1, 1, ?, ?)`
-    )
-    .run(wsId, ownerId, AT, AT);
-  coreDb.close();
-
-  const wsDir = join(sourceRoot, 'workspaces', wsId);
-  const wsFile = workspaceGenerationPath(wsDir, wsId, 1);
-  mkdirSync(dirname(wsFile), { recursive: true });
-  const wsDb = new Database(wsFile);
-  applyNativeScopeMigrations(wsDb, 'workspace');
-  wsDb
-    .prepare(
-      `INSERT INTO control_workspaces (id, schema_version, revision, record_json) VALUES (?, 1, 1, '{"kind":"general"}')`
-    )
-    .run(wsId);
-  wsDb
-    .prepare(
-      `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
-       VALUES (?, ?, 'active', ?, 1, ?, ?)`
-    )
-    .run(wsId, ownerId, AT, AT, AT);
-  wsDb
-    .prepare(
-      `INSERT INTO control_threads (
-         id, workspace_id, status, schema_version, revision, record_json, agent_scopes_json, task_instances_json
-       ) VALUES (?, ?, 'active', 1, 1, ?, ?, ?)`
-    )
-    .run(
-      taskThreadId,
-      wsId,
-      JSON.stringify({
-        id: taskThreadId,
-        owner: { kind: 'workspace', workspaceId: wsId },
-        name: 'Terminal unresolved task',
-        createdAt: AT,
-        updatedAt: AT,
-        status: 'active',
-        visibility: 'workspace',
-      }),
-      JSON.stringify({
-        [scopeKey]: {
-          workspaceId: wsId,
-          threadId: taskThreadId,
-          scopeKey,
-          dbGeneration: 1,
-          scope_kind: 'task',
-          scope_ref: taskThreadId,
-          original_key: `agent:${taskThreadId}`,
-          state: 'Stopped',
-          active_turn_id: null,
-          revision: 1,
+  const coreAuthDb = new Database(coreDbPath(sourceRoot));
+  controlStoreFor(coreAuthDb).write((tx) => {
+    applyControlBetterAuthInTx(
+      tx,
+      {
+        kind: 'human-create',
+        requireBootstrap: false,
+        record: {
+          id: ownerId,
+          displayName: 'Owner',
+          email: 'owner@example.invalid',
+          emailVerified: false,
+          image: null,
+          createdAt: new Date(AT),
+          updatedAt: new Date(AT),
+          kind: 'human',
+          lastSeenAt: null,
+          status: 'active',
+          disabledAt: null,
         },
-      }),
-      JSON.stringify({
-        [taskThreadId]: {
-          taskId: taskThreadId,
-          workspaceId: wsId,
-          threadId: taskThreadId,
-          dbGeneration: 1,
-          agentScopeKey: scopeKey,
-          originalKey: `task-create:${taskThreadId}`,
-          state: 'Failed',
-          target_terminal: 'Failed',
-          terminalReason: 'restored_from_snapshot',
-          cleanup_unresolved: true,
-          unresolvedIds: ['sb_restore_boundary_1'],
-          terminalReceiptKey: `task-end:${taskThreadId}`,
-          parent: { kind: 'goal', goalId: 'g_terminal_1', cardId: 'gc_1' },
-          revision: 1,
-        },
-      })
+      },
+      new Date(AT)
     );
-  controlStoreFor(wsDb).write((tx) => {
-    ensureInitialPolicyRevisionInTx(tx, { kind: 'workspace', workspaceId: wsId });
+  });
+  coreAuthDb.close();
+  const createdWs = await createWorkspaceOffMain(sourceRoot, {
+    caller: {
+      kind: 'user',
+      userId: ownerId,
+      isDeploymentAdministrator: true,
+      closed: EMPTY_CLOSED_THREADS,
+    },
+    name: 'Restore Boundary',
+    requestId: randomUUID(),
+  });
+  const wsId = createdWs.id;
+  await shutdownAllCoreStorageClients();
+
+  const wsFile = workspaceGenerationPath(join(sourceRoot, 'workspaces', wsId), wsId, 1);
+  const wsDb = new Database(wsFile, { fileMustExist: true });
+  const backupSeeded = await seedSettledUnresolvedTaskViaOwners({
+    dataRoot: sourceRoot,
+    workspaceId: wsId,
+    wsDb,
+    unresolvedId: 'sandbox:sb_restore_boundary_1',
   });
   wsDb.close();
+  await shutdownAllCoreStorageClients();
+
   const captured = await captureDataRoot({
     dataRoot: sourceRoot,
     backupRoot,
@@ -1265,15 +1345,372 @@ it('isolates terminal cleanup_unresolved as the sole remaining work, refuses wit
     startedAt: AT,
   });
 
-  await expect(
-    restoreDataRootBackup({ backupRoot, dataRoot: targetRoot, replaces: 'none' })
-  ).rejects.toMatchObject({
-    code: 'recovery_required',
-    diagnostic: {
-      owner: 'History',
-      check: 'workspace-drain',
-      stage: 'execute',
-    },
+  await restoreDataRootBackup({ backupRoot, dataRoot: targetRoot, replaces: 'none' });
+  expect(existsSync(targetRoot)).toBe(true);
+  const restoredWsPath = workspaceGenerationPath(join(targetRoot, 'workspaces', wsId), wsId, 1);
+  const restoredWsDb = new Database(restoredWsPath, { fileMustExist: true });
+  try {
+    controlStoreFor(restoredWsDb).read((tx) => {
+      expect(countUnfinishedWorkInTx(tx, wsId)).toBe(0);
+      expect(readTask(tx, backupSeeded.taskKey)?.fact).toMatchObject({
+        state: 'Failed',
+        cleanup_unresolved: true,
+        unresolvedIds: ['sandbox:sb_restore_boundary_1'],
+      });
+    });
+  } finally {
+    restoredWsDb.close();
+  }
+});
+
+it('single-workspace-restore refuses an Active or Stopping Goal Task with recovery_required before sanitizing', async () => {
+  const caller = {
+    kind: 'user' as const,
+    userId: ownerId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
+  const actor = { kind: 'session' as const, userId: ownerId };
+
+  // (a) Active Goal Task in a single-Workspace backup.
+  {
+    const { dataRoot, workspaceId, workspace } = fixture;
+    const client = getCoreStorageClient(dataRoot);
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+    const created = await client.write(target, goalOperations.ops['goal.create'], {
+      workspaceId,
+      caller,
+      actor,
+      operation: 'goal.create',
+      requestId: randomUUID(),
+      intent: 'Contradictory active Task on single-Workspace restore',
+    });
+    const { goalId, threadId } = created.value.goal!;
+    const cardId = (
+      await client.write(target, goalOperations.ops['goal.card.create'], {
+        workspaceId,
+        threadId,
+        goalId,
+        caller,
+        actor,
+        operation: 'goal.card.create',
+        requestId: randomUUID(),
+        description: 'Task must not survive single-Workspace idle cut',
+        disposition: 'selected',
+      })
+    ).value.cards[0]!.cardId;
+    const taskThread = (
+      await client.write(target, threadCommandOperations.ops.open, {
+        owner: { kind: 'workspace', workspaceId },
+        contentRoot: dataRoot,
+        caller,
+        actor: { kind: 'user', id: ownerId },
+        authentication: null,
+        userId: ownerId,
+        requestId: randomUUID(),
+        name: 'Contradictory Active Task',
+        visibility: 'workspace',
+        conversationId: null,
+      })
+    ).value;
+    const taskKey = { workspaceId, threadId: taskThread.id, taskId: taskThread.id };
+    const activeTurnId = allocateEntityId('tu');
+    controlStoreFor(workspace).write((tx) => {
+      createTask(
+        {
+          tx,
+          owner: { kind: 'workspace', workspaceId },
+          contentRoot: null,
+          now: AT,
+          requestId: null,
+          generation: 1,
+        },
+        workspaceId,
+        {
+          goalId,
+          cardId,
+          threadId: taskThread.id,
+          turnId: activeTurnId,
+          continuesTurnId: null,
+          dependencies: [],
+          taskSequence: 1,
+          cardRevision: 1,
+          intentRevision: 1,
+          role: 'worker',
+          deliveryItemId: null,
+          requirementRevision: 0,
+          cadenceTickAt: null,
+          attempts: [
+            {
+              turnId: activeTurnId,
+              continuesTurnId: null,
+              dependencies: [],
+              taskSequence: 1,
+              cardRevision: 1,
+              intentRevision: 1,
+              role: 'worker',
+              deliveryItemId: null,
+              requirementRevision: 0,
+              cadenceTickAt: null,
+            },
+          ],
+        }
+      );
+    });
+    await expect(
+      runStagedWorkspaceWrite((tx) => {
+        settleRestoredWork(
+          {
+            tx,
+            owner: { kind: 'workspace', workspaceId },
+            contentRoot: null,
+            now: AT,
+            requestId: null,
+          },
+          workspaceId,
+          ADMIN_ACTOR,
+          'single-workspace-restore'
+        );
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+    const verifyDb = new Database(wsDbPath(), { fileMustExist: true });
+    try {
+      expect(controlStoreFor(verifyDb).read((tx) => readTask(tx, taskKey)?.fact.state)).toBe(
+        'Active'
+      );
+    } finally {
+      verifyDb.close();
+    }
+  }
+
+  // (b) Stopping Goal Task in a single-Workspace backup.
+  {
+    await fixture.close();
+    fixture = createStorageFixture([ownerId, adminId]);
+    const { dataRoot, workspaceId, workspace } = fixture;
+    const client = getCoreStorageClient(dataRoot);
+    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+    const created = await client.write(target, goalOperations.ops['goal.create'], {
+      workspaceId,
+      caller,
+      actor,
+      operation: 'goal.create',
+      requestId: randomUUID(),
+      intent: 'Contradictory stopping Task on single-Workspace restore',
+    });
+    const { goalId, threadId } = created.value.goal!;
+    const cardId = (
+      await client.write(target, goalOperations.ops['goal.card.create'], {
+        workspaceId,
+        threadId,
+        goalId,
+        caller,
+        actor,
+        operation: 'goal.card.create',
+        requestId: randomUUID(),
+        description: 'Stopping Task lacks staged NanoHost proof on single-Workspace restore',
+        disposition: 'selected',
+      })
+    ).value.cards[0]!.cardId;
+    const taskThread = (
+      await client.write(target, threadCommandOperations.ops.open, {
+        owner: { kind: 'workspace', workspaceId },
+        contentRoot: dataRoot,
+        caller,
+        actor: { kind: 'user', id: ownerId },
+        authentication: null,
+        userId: ownerId,
+        requestId: randomUUID(),
+        name: 'Contradictory Stopping Task',
+        visibility: 'workspace',
+        conversationId: null,
+      })
+    ).value;
+    const taskKey = { workspaceId, threadId: taskThread.id, taskId: taskThread.id };
+    const stoppingTurnId = allocateEntityId('tu');
+    controlStoreFor(workspace).write((tx) => {
+      const writer = {
+        tx,
+        owner: { kind: 'workspace' as const, workspaceId },
+        contentRoot: null,
+        now: AT,
+        requestId: null,
+        generation: 1,
+      };
+      createTask(writer, workspaceId, {
+        goalId,
+        cardId,
+        threadId: taskThread.id,
+        turnId: stoppingTurnId,
+        continuesTurnId: null,
+        dependencies: [],
+        taskSequence: 1,
+        cardRevision: 1,
+        intentRevision: 1,
+        role: 'worker',
+        deliveryItemId: null,
+        requirementRevision: 0,
+        cadenceTickAt: null,
+        attempts: [
+          {
+            turnId: stoppingTurnId,
+            continuesTurnId: null,
+            dependencies: [],
+            taskSequence: 1,
+            cardRevision: 1,
+            intentRevision: 1,
+            role: 'worker',
+            deliveryItemId: null,
+            requirementRevision: 0,
+            cadenceTickAt: null,
+          },
+        ],
+      });
+      const createdTask = readTask(tx, taskKey)!;
+      stopTask(writer, createdTask, {
+        actor: { kind: 'user', id: ownerId },
+        reason: 'Cancelled before cut',
+        target: 'Cancelled',
+      });
+      expect(readTask(tx, taskKey)?.fact.state).toBe('Stopping');
+    });
+    await expect(
+      runStagedWorkspaceWrite((tx) => {
+        settleRestoredWork(
+          {
+            tx,
+            owner: { kind: 'workspace', workspaceId },
+            contentRoot: null,
+            now: AT,
+            requestId: null,
+          },
+          workspaceId,
+          ADMIN_ACTOR,
+          'single-workspace-restore'
+        );
+      })
+    ).rejects.toMatchObject({ code: 'recovery_required' });
+    const verifyDb = new Database(wsDbPath(), { fileMustExist: true });
+    try {
+      expect(controlStoreFor(verifyDb).read((tx) => readTask(tx, taskKey)?.fact.state)).toBe(
+        'Stopping'
+      );
+    } finally {
+      verifyDb.close();
+    }
+  }
+});
+
+it('single-workspace-restore seals unfinished Turns and pending Gates via W1 when no non-terminal Goal Task exists', async () => {
+  const caller = {
+    kind: 'user' as const,
+    userId: ownerId,
+    isDeploymentAdministrator: false,
+    closed: EMPTY_CLOSED_THREADS,
+  };
+  const actor = { kind: 'session' as const, userId: ownerId };
+  const { dataRoot, workspaceId, workspace } = fixture;
+  const client = getCoreStorageClient(dataRoot);
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
+
+  const chatThread = (
+    await client.write(target, threadCommandOperations.ops.open, {
+      owner: { kind: 'workspace', workspaceId },
+      contentRoot: dataRoot,
+      caller,
+      actor: { kind: 'user', id: ownerId },
+      authentication: null,
+      userId: ownerId,
+      requestId: randomUUID(),
+      name: 'Historical unfinished Turn Thread',
+      visibility: 'workspace',
+      conversationId: null,
+    })
+  ).value;
+  const turnId = allocateEntityId('tu');
+  controlStoreFor(workspace).write((tx) => {
+    const owner = { kind: 'workspace' as const, workspaceId };
+    const row = readThreadRow(tx, owner, chatThread.id)!;
+    createTurn({ tx, owner, contentRoot: null, now: AT, requestId: null, generation: 1 }, row, {
+      turn: {
+        id: turnId,
+        threadId: chatThread.id,
+        owner,
+        triggerActor: { kind: 'user', id: ownerId },
+        error: null,
+        configVersion: null,
+        startedAt: AT,
+        completedAt: null,
+        durationMs: null,
+      },
+      preview: 'Unfinished turn in historical backup',
+      start: false,
+      captureCoverage: null,
+    });
   });
-  expect(existsSync(targetRoot)).toBe(false);
+
+  const created = await client.write(target, goalOperations.ops['goal.create'], {
+    workspaceId,
+    caller,
+    actor,
+    operation: 'goal.create',
+    requestId: randomUUID(),
+    intent: 'Open Goal with pending Gate and no non-terminal Task',
+  });
+  const { goalId, threadId } = created.value.goal!;
+  const proposed = await client.write(target, goalOperations.ops['goal.change.propose'], {
+    workspaceId,
+    threadId,
+    goalId,
+    caller,
+    actor,
+    operation: 'goal.change.propose',
+    requestId: randomUUID(),
+    summary: 'Pending board change in historical backup',
+    applyDirectly: false,
+    operations: [{ op: 'card.create', description: 'Pending card', disposition: 'selected' }],
+  });
+  const gateId = proposed.value.requests.find((r) => r.state === 'pending')!.requestId;
+
+  let interruptedTurnIds: string[] = [];
+  await runStagedWorkspaceWrite((tx) => {
+    interruptedTurnIds = settleRestoredWork(
+      {
+        tx,
+        owner: { kind: 'workspace', workspaceId },
+        contentRoot: null,
+        now: AT,
+        requestId: null,
+      },
+      workspaceId,
+      ADMIN_ACTOR,
+      'single-workspace-restore'
+    );
+  });
+  expect(interruptedTurnIds).toEqual([turnId]);
+
+  const verifyDb = new Database(wsDbPath(), { fileMustExist: true });
+  try {
+    controlStoreFor(verifyDb).read((tx) => {
+      expect(countUnfinishedWorkInTx(tx, workspaceId)).toBe(0);
+      expect(readTurnRow(tx, { kind: 'workspace', workspaceId }, turnId)).toMatchObject({
+        state: 'Failed',
+        turn: { error: { code: 'restored_from_snapshot' } },
+      });
+      expect(selectGateRow(tx, gateId)).toMatchObject({
+        state: 'ended',
+        invalidating_event: 'workspace-restored',
+        disposition_reason: 'workspace-restored',
+      });
+      expect(readGoal(tx, { workspaceId, goalId })?.goal).toMatchObject({
+        stopping: null,
+        disposition: {
+          kind: 'failed',
+          reason: 'restored_from_snapshot',
+        },
+      });
+    });
+  } finally {
+    verifyDb.close();
+  }
 });

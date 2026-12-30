@@ -36,7 +36,6 @@ import {
   nextCardBoardOrder,
   readCard,
   readCards,
-  readTaskLinks,
   tryReadCard,
 } from './goal-cards.js';
 import { resolveCurrentGoalDelegation } from './goal-delegation.js';
@@ -53,7 +52,7 @@ import {
   StoredGoalCompletionCandidateV1Schema,
 } from './goal-retained-v1.js';
 import { cancelCard, stopCardEffects, stopGoal, stopGoalEffects } from './goal-stop.js';
-import { openTasks } from './goal-task-state.js';
+import { cardHasBlockingWorkForArchive, openTasks } from './goal-task-state.js';
 
 /*
  * What a decision about a request of a Goal changes on the Goal.
@@ -274,18 +273,32 @@ export function requireApprovableGoalRequest(
 
 /** Applies a validated batch of board change operations atomically inside one Workspace write tx. */
 export function applyBoardChangeOperations(
-  ctx: Pick<StorageWriteContext, 'tx' | 'now' | 'generation' | 'dataRoot'>,
+  ctx: Pick<
+    StorageWriteContext,
+    'tx' | 'coreTx' | 'nanohostTx' | 'nanohostUnavailable' | 'now' | 'generation' | 'dataRoot'
+  >,
   row: GoalRow,
   operations: readonly GoalBoardChangeOp[],
   actorId: string,
   requestId: string,
   caller: StorageCaller
 ): { readonly assignedCardIds: Readonly<Record<string, string>> } {
-  const { tx, now, generation } = ctx;
+  const { tx, coreTx, nanohostTx, nanohostUnavailable, dataRoot, now, generation } = ctx;
   const { goal } = row;
   const { workspaceId, goalId } = goal;
   const owner = { kind: 'workspace' as const, workspaceId };
-  const writer = { tx, now, owner, contentRoot: null, requestId, generation };
+  const writer = {
+    tx,
+    coreTx,
+    nanohostTx,
+    nanohostUnavailable,
+    dataRoot,
+    now,
+    owner,
+    contentRoot: null,
+    requestId,
+    generation,
+  };
   const createdTempIds = new Map<string, string>();
   const resolveRef = (id: string) => createdTempIds.get(id) ?? id;
   const existingCardsById = new Map(readCards(tx, goalId).map((c) => [c.cardId, c]));
@@ -435,24 +448,29 @@ export function applyBoardChangeOperations(
     if (op.op === 'card.archive') {
       const card = readCard(tx, goalId, op.cardId);
       if (card.record.revision !== op.expectedRevision)
-        throw new StorageOperationRefusalError('revision_conflict');
-      if (card.record.stopping) throw new StorageOperationRefusalError('revision_conflict');
-      if (openTasks(tx, goal, card.record.cardId).length > 0)
-        throw new StorageOperationRefusalError('revision_conflict');
+        throw new StorageOperationRefusalError('revision_conflict', {
+          owner: 'History',
+          check: 'card-archive-revision',
+          stage: 'execute',
+        });
+      if (card.record.stopping)
+        throw new StorageOperationRefusalError('revision_conflict', {
+          owner: 'History',
+          check: 'card-archive-stopping',
+          stage: 'execute',
+        });
       if (hasOpenDescendants(readCards(tx, goalId), card.record.cardId))
-        throw new StorageOperationRefusalError('revision_conflict');
-      const cardTaskThreads = readTaskLinks(tx, goalId)
-        .filter((link) => link.cardId === card.record.cardId)
-        .map((link) => link.threadId);
-      const hasOpenGate = cardTaskThreads.some(
-        (tid) =>
-          tx.get(
-            `SELECT 1 FROM pending_requests WHERE workspace_id = ? AND thread_id = ? AND state = 'pending'`,
-            workspaceId,
-            tid
-          ) !== undefined
-      );
-      if (hasOpenGate) throw new StorageOperationRefusalError('revision_conflict');
+        throw new StorageOperationRefusalError('revision_conflict', {
+          owner: 'History',
+          check: 'card-archive-open-descendants',
+          stage: 'execute',
+        });
+      if (cardHasBlockingWorkForArchive(writer, goal, card.record.cardId))
+        throw new StorageOperationRefusalError('revision_conflict', {
+          owner: 'History',
+          check: 'card-archive-blocking-work',
+          stage: 'execute',
+        });
       changeCard(tx, card, now, {
         archived: { reason: op.reason ?? null, actorId, at: now },
       });
@@ -602,15 +620,20 @@ function approvedBoardChangeIds(
 export function goalDecisionEffects(
   tx: StorageReadTx,
   gate: StoredGateRow,
-  approved: boolean
+  approved: boolean,
+  execution?: Pick<
+    HistoryReader,
+    'coreTx' | 'nanohostTx' | 'nanohostUnavailable' | 'dataRoot' | 'now'
+  >
 ): LifecycleEffect[] {
   const intent = goalIntentOf(gate);
   if (!intent) return [];
   const row = requireGoal(tx, gate, intent);
   if (isClosed(row)) return [];
   const { workspaceId, goalId, threadId, changeRevision } = row.goal;
-  const reader = {
+  const reader: HistoryReader = {
     tx,
+    ...execution,
     owner: { kind: 'workspace' as const, workspaceId },
     contentRoot: null,
   };
@@ -671,6 +694,9 @@ export function applyGoalDecision(
     requestId,
     generation,
     dataRoot,
+    coreTx,
+    nanohostTx,
+    nanohostUnavailable,
     reader,
   }: {
     reader?: StorageCaller | undefined;
@@ -679,6 +705,9 @@ export function applyGoalDecision(
     requestId: string;
     generation: number;
     dataRoot?: string | undefined;
+    coreTx?: StorageReadTx | undefined;
+    nanohostTx?: StorageReadTx | undefined;
+    nanohostUnavailable?: boolean | undefined;
   }
 ): void {
   const intent = goalIntentOf(gate);
@@ -712,6 +741,10 @@ export function applyGoalDecision(
     stopGoal(
       {
         tx,
+        coreTx,
+        nanohostTx,
+        nanohostUnavailable,
+        dataRoot,
         owner: { kind: 'workspace', workspaceId },
         now,
         requestId,
@@ -734,7 +767,7 @@ export function applyGoalDecision(
     if (!gate.deciding_actor_id) throw new StorageOperationRefusalError('recovery_required');
     if (!reader) throw new StorageOperationRefusalError('forbidden');
     const { assignedCardIds } = applyBoardChangeOperations(
-      { tx, now, generation, dataRoot },
+      { tx, coreTx, nanohostTx, nanohostUnavailable, now, generation, dataRoot },
       row,
       intent.operations,
       gate.deciding_actor_id,

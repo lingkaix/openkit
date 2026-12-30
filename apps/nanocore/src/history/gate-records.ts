@@ -5,6 +5,7 @@ import { toolCallNeedsRunningTurn } from '../runtime/built-in-tool-servers.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import { type LifecycleEffect, runLifecycleTransition } from '../storage/lifecycle-commit-p03.js';
+import { CONFIRMED_HANDOFF } from './assistant-handoff.js';
 
 /** A pending answer must refer to the exact questions and handoff that the person can read. */
 export function matchesPendingQuestion(
@@ -71,6 +72,18 @@ export function selectGateRow(tx: StorageReadTx, requestId: string): StoredGateR
   return tx.get<StoredGateRow>(
     `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests WHERE request_id = ?`,
     requestId
+  );
+}
+
+/** Whether an approved call of this Thread runs and has no result yet, or confirmed work has to start. */
+export function hasExecutingRequest(tx: StorageReadTx, threadId: string): boolean {
+  return (
+    tx.get(
+      `SELECT 1 FROM pending_requests
+       WHERE thread_id = ?
+         AND ((claim = 'claimed' AND disposition IS NULL) OR ${CONFIRMED_HANDOFF}) LIMIT 1`,
+      threadId
+    ) !== undefined
   );
 }
 
