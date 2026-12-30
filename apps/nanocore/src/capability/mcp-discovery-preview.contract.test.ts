@@ -192,7 +192,6 @@ const stageReviewFields = (entryId: string, declaration = RECORDS_CONNECTOR_DECL
     endpoint: RECORDS_ENDPOINT,
     declaration,
   }),
-  expectedPolicyWrites: 0,
 });
 
 describe('Workspace-scoped administration MCP preview and connector operations (A-VLT-13, A-POL-23)', () => {
@@ -215,12 +214,13 @@ describe('Workspace-scoped administration MCP preview and connector operations (
     );
     expect(missingWsConnector.status, missingWsConnector.raw).toBe(404);
 
+    const workspaceBase = ok(await core.call('catalog.read', { workspaceId }, operator)).readSet;
     const refusedWsStageWithReview = await core.call(
       'administration.connector-stage',
       {
         catalogScope: workspaceScope,
         entryId: 'records-ws',
-        expectedRevision: 0,
+        expectedReadSet: workspaceBase,
         declaration: RECORDS_CONNECTOR_DECLARATION,
         ...stageReviewFields('records-ws'),
       },
@@ -234,7 +234,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       {
         catalogScope: workspaceScope,
         entryId: 'records-ws',
-        expectedRevision: 0,
+        expectedReadSet: workspaceBase,
         declaration: RECORDS_CONNECTOR_DECLARATION,
       },
       operator
@@ -265,7 +265,8 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         {
           catalogScope: serverScope,
           entryId: 'records-srv',
-          expectedRevision: 0,
+          expectedReadSet: ok(await core.call('administration.server-mcp-list', {}, operator))
+            .readSet,
           declaration: RECORDS_CONNECTOR_DECLARATION,
           ...stageReviewFields('records-srv'),
         },
@@ -302,7 +303,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         {
           workspaceId,
           mcpId: serverTool.mcpId,
-          expectedRevision: sharedBefore.revision,
+          expectedReadSet: sharedBefore.readSet,
           disabled: true,
         },
         operator
@@ -350,7 +351,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       {
         catalogScope: workspaceScope,
         entryId: 'records-ws-after-archive',
-        expectedRevision: wsTool.revision,
+        expectedReadSet: wsTool.readSet,
         declaration: RECORDS_CONNECTOR_DECLARATION,
         ...stageReviewFields('records-ws-after-archive'),
       },
@@ -801,7 +802,8 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         displayName: 'Team tool',
         allowedTools: [],
         declaration: { kind: 'http' as const, endpoint: localUpstream.url },
-        expectedRevision: 0,
+        expectedReadSet: ok(await core.call('administration.server-mcp-list', {}, operator))
+          .readSet,
       };
       const created = ok(
         await core.call('administration.server-mcp-create', createInput, operator, createReqId)
@@ -852,7 +854,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         requestId: wsStageReqId,
         catalogScope: workspaceScope,
         entryId: 'records-ws-receipt',
-        expectedRevision: 0,
+        expectedReadSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
         declaration: RECORDS_CONNECTOR_DECLARATION,
         ...stageReviewFields('records-ws-receipt'),
       };
@@ -882,7 +884,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         requestId: srvStageReqId,
         catalogScope: serverScope,
         entryId: 'records-srv-receipt',
-        expectedRevision: 1,
+        expectedReadSet: readBack.readSet,
         declaration: RECORDS_CONNECTOR_DECLARATION,
         ...stageReviewFields('records-srv-receipt'),
       };
@@ -914,7 +916,8 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         requestId: disableReqId,
         workspaceId,
         mcpId: 'team-tool',
-        expectedRevision: 0,
+        expectedReadSet: ok(await core.call('catalog.shared-mcp-list', { workspaceId }, operator))
+          .readSet,
         disabled: true,
       };
       const disabled = ok(
@@ -960,7 +963,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
             requestId: srvDisableReqId,
             catalogScope: { kind: 'server' },
             entryId: 'records-srv-receipt',
-            expectedRevision: 2,
+            expectedReadSet: srvStaged.readSet,
           },
           operator,
           srvDisableReqId
@@ -975,7 +978,9 @@ describe('Workspace-scoped administration MCP preview and connector operations (
             requestId: wsReEnableReqId,
             workspaceId,
             mcpId: 'team-tool',
-            expectedRevision: 1,
+            expectedReadSet: ok(
+              await core.call('catalog.shared-mcp-list', { workspaceId }, operator)
+            ).readSet,
             disabled: false,
           },
           operator,
@@ -1058,6 +1063,9 @@ describe('Workspace-scoped administration MCP preview and connector operations (
 
       // 1. Write refusal: retired stdio declaration is refused on administration.server-mcp-create
       //    without disclosing the retired command or arguments.
+      const serverBase = ok(
+        await core.call('administration.server-mcp-list', {}, operator)
+      ).readSet;
       const retiredArg = 'old server.js';
       const writeReqId = randomUUID();
       const writeRefusal = await core.call(
@@ -1067,7 +1075,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
           displayName: 'Retired Stdio Tool',
           allowedTools: ['read'],
           declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
-          expectedRevision: 0,
+          expectedReadSet: serverBase,
         },
         operator,
         writeReqId
@@ -1086,7 +1094,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
             displayName: 'Healthy HTTP Tool',
             allowedTools: ['ping'],
             declaration: { kind: 'http', endpoint: localUpstream.url },
-            expectedRevision: 0,
+            expectedReadSet: serverBase,
           },
           operator,
           httpServerReqId
@@ -1103,7 +1111,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
             displayName: 'Workspace HTTP Tool',
             allowedTools: ['ping'],
             declaration: { kind: 'http', endpoint: localUpstream.url },
-            expectedRevision: 0,
+            expectedReadSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
           },
           operator,
           wsHttpReqId
