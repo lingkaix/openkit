@@ -1,9 +1,10 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { parse } from 'jsonc-parser';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConfigEntityKey } from './config-draft';
+import { renderScreen } from './gateway-test-support';
 
 const TIMESTAMP = '2026-12-28T00:00:00.000Z';
 const TARGET_GEN = 'sha256:0000000000000000000000000000000000000000000000000000000000000001';

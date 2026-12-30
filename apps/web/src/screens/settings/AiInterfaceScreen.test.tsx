@@ -3,12 +3,13 @@ import {
   ProviderSubscriptionAccountsResponseSchema,
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { QueryClient } from '@tanstack/react-query';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ConfigEntityKey, ConfigFieldHorizon } from './config-draft';
 import { settingsKeys } from './data';
+import { renderScreen } from './gateway-test-support';
 
 const TIMESTAMP = '2026-08-30T00:00:00.000Z';
 const REFRESHED_AT = '2026-08-30T01:00:00.000Z';
@@ -3063,7 +3064,7 @@ describe('Unified Gateway acceptance', () => {
         }),
       },
     });
-    const firstRender = renderScreen(client);
+    const { remountInSameSession } = renderScreen(client);
     const idField = await screen.findByLabelText('Setup Provider id');
     const slotField = screen.getByLabelText('Setup account slot');
     const modelsField = screen.getByLabelText('Setup models');
