@@ -57,7 +57,17 @@ function tagOnly(workflow, job) {
 const attests = (step) => /^actions\/attest(?:-build-provenance)?@/u.test(step.uses ?? '');
 
 test('tag publication declares SBOM production and attachment/checksum delivery for every subject family', () => {
-  const producers = Object.entries(ci.jobs).filter(([, job]) => invokes(job, 'release-sbom'));
+  // Only the read-only candidate proof may invoke the CLI before a tag.
+  const registry = ci.jobs['candidate-registry'];
+  assert.deepEqual(registry.permissions, { contents: 'read', actions: 'read', packages: 'read' });
+  const modes = [...commands(registry).matchAll(/\bscripts\/release-sbom\.mjs\b(?:\s+(\S+))?/gu)];
+  assert.deepEqual(
+    modes.map((match) => match[1]),
+    ['candidate']
+  );
+  const producers = Object.entries(ci.jobs).filter(
+    ([id, job]) => id !== 'candidate-registry' && invokes(job, 'release-sbom')
+  );
   const directProof = ci.jobs['candidate-publication'];
   assert.ok(invokes(directProof, 'release-direct'));
   assert.deepEqual(directProof.permissions, { contents: 'read', packages: 'read' });
