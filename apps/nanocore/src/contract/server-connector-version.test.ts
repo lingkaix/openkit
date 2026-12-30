@@ -58,11 +58,10 @@ async function stagedConnector({ onTestFinished }: Pick<TestContext, 'onTestFini
       {
         catalogScope: { kind: 'server' },
         entryId,
-        expectedRevision: review.catalogRevision,
+        expectedReadSet: review.readSet,
         declaration,
         proposedEndpoint: endpoint,
         expectedProposalDigest: review.proposalDigest,
-        expectedPolicyWrites: review.policyWrites,
       },
       operator
     )

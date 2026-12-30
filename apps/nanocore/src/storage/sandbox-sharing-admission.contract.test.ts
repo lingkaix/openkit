@@ -1,3 +1,4 @@
+import { readFixtureSupplySet } from './test-support/storage-fixture.js';
 /**
  * Contract witnesses and ablation tests for live shared-Sandbox admission and call-time parity
  * (`apps/nanocore/src/runtime/sandbox-sharing-admission.ts`).
@@ -1319,7 +1320,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       command: {
         requestId: randomUUID(),
         workspaceId: f.fixture.workspaceId,
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(f.fixture, 'workspace'),
         displayName: 'Team Workspace Tool',
         allowedTools: ['search'],
         declaration: { kind: 'http', endpoint: 'https://team-ws.example.test/mcp' },
@@ -1333,7 +1334,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
         requestId: randomUUID(),
         workspaceId: f.fixture.workspaceId,
         mcpId: wsMcp.value.entry.id,
-        expectedRevision: wsMcp.value.revision,
+        expectedReadSet: await readFixtureSupplySet(f.fixture, 'workspace'),
         bindingRevision: wsMcp.value.entry.bindingRevision,
         allowedTools: ['search'],
         enabled: true,
@@ -1416,7 +1417,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       sender,
       command: {
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(f.fixture, 'server'),
         displayName: 'Shared Server Tool',
         allowedTools: ['lookup'],
         declaration: { kind: 'http', endpoint: 'https://team-srv.example.test/mcp' },
@@ -1429,7 +1430,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
       command: {
         requestId: randomUUID(),
         mcpId: srvMcp.value.entry.id,
-        expectedRevision: srvMcp.value.revision,
+        expectedReadSet: await readFixtureSupplySet(f.fixture, 'server'),
         bindingRevision: srvMcp.value.entry.bindingRevision,
         allowedTools: ['lookup'],
         enabled: true,

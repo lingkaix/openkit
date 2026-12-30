@@ -151,7 +151,7 @@ async function arrangeEcho(
     closed: EMPTY_CLOSED_THREADS,
   };
   const sender = { actor: { kind: 'user' as const, id: adminId } };
-  const { value: created } = await createMcpOffMain(dataRoot, {
+  await createMcpOffMain(dataRoot, {
     caller,
     sender,
     command: {
@@ -161,7 +161,8 @@ async function arrangeEcho(
       displayName: 'Team Echo',
       allowedTools: [],
       declaration: { kind: 'http', endpoint: 'https://mcp.example.test/v1' },
-      expectedRevision: 0,
+      expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, workspaceId, CORE_CALLER))
+        .readSet,
     },
   });
   await updateMcpBindingOffMain(dataRoot, {
@@ -172,7 +173,8 @@ async function arrangeEcho(
       workspaceId,
       requestId: randomUUID(),
       mcpId: SERVER_ID,
-      expectedRevision: created.revision,
+      expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, workspaceId, CORE_CALLER))
+        .readSet,
       bindingRevision: 0,
       allowedTools: ['echo'],
       enabled: true,

@@ -241,7 +241,7 @@ beforeAll(async () => {
     )
   ));
 
-  const { entry, revision } = ok(
+  const { entry, readSet } = ok(
     await core.call('administration.server-mcp-read', { mcpId }, operator)
   );
   const allowedTools = ['read_note', 'write_note', 'self_read', 'drifted_read'];
@@ -258,7 +258,7 @@ beforeAll(async () => {
       'administration.server-mcp-update-binding',
       {
         mcpId,
-        expectedRevision: revision,
+        expectedReadSet: readSet,
         bindingRevision: entry.bindingRevision,
         allowedTools,
         enabled: true,
@@ -601,7 +601,7 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
 
     // 4. Reclassifying read_note back to write makes it ask again with zero contact.
     const operator = await openOperator(core, seed.team.administrator);
-    const { entry, revision } = ok(
+    const { entry, readSet } = ok(
       await core.call('administration.server-mcp-read', { mcpId: SERVER }, operator)
     );
     ok(
@@ -609,7 +609,7 @@ describe('Worker outside MCP default-ask and A-POL-102 exception contract (SUP-M
         'administration.server-mcp-update-binding',
         {
           mcpId: SERVER,
-          expectedRevision: revision,
+          expectedReadSet: readSet,
           bindingRevision: entry.bindingRevision,
           allowedTools: ['read_note', 'write_note', 'self_read', 'drifted_read'],
           enabled: true,

@@ -23,7 +23,7 @@ import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createSubscriptionAccountOffMain } from '../llm/provider-subscription-sql.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
-import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { openRuntimeConfig, readSubscriptionBase } from '../test-support/runtime-config.js';
 import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { controlStoreFor } from './control-store.js';
@@ -196,6 +196,7 @@ describe('Diagnostics internal placement and live-count checks', () => {
     const backend = await vault.unlock({ masterKey });
     const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' } as const;
     await createSubscriptionAccountOffMain(fixture.dataRoot, {
+      expectedReadSet: await readSubscriptionBase(fixture.dataRoot, pair),
       ...pair,
       nowIso: TIME,
       actor: { kind: 'user', id: adminId },

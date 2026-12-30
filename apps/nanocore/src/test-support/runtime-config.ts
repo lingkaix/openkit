@@ -1,3 +1,10 @@
+import {
+  type ConfigReadSet,
+  type OperationInput,
+  selectReviewedWriteReadSet,
+} from '@openkit/app-api-schemas';
+import { formatSubscriptionInstanceId, type SubscriptionProviderId } from '@openkit/config-schema';
+import type { CoreClient } from '@openkit/core-client';
 import type { BootProcessEnv } from '../config/boot-config.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import {
@@ -6,6 +13,9 @@ import {
   type RuntimeConfigManager,
   selectAdmittedTurnConfigRefs,
 } from '../config/runtime-config.js';
+import { getCoreStorageClient } from '../storage/core-write-entry.js';
+import { coreTarget } from '../storage/workspace-target.js';
+import { configStorageOperations } from '../storage-operations/config.js';
 
 type ManagerOptions = Omit<
   Parameters<typeof createRuntimeConfigManager>[0],
@@ -100,4 +110,48 @@ export function selectPinnedTurnConfigRefs(
     usesSupplyCatalog: false,
     usesWorkspaceDataSources,
   });
+}
+
+/** Read the actual base for a new or previously removed slot through the Server configuration owner. */
+export async function readSubscriptionBase(
+  dataRoot: string,
+  pair: { subscriptionProviderId: SubscriptionProviderId; accountSlotId: string }
+) {
+  const key = {
+    scopeKind: 'server' as const,
+    ownerId: 'server',
+    kind: 'subscription' as const,
+    instanceId: formatSubscriptionInstanceId(pair.subscriptionProviderId, pair.accountSlotId),
+  };
+  const { readSet } = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    configStorageOperations.ops.readHeadOrRevisionWithGenerationCore,
+    { key }
+  );
+  return readSet;
+}
+
+export async function reviewConfigSet(
+  operations: CoreClient['operations'],
+  {
+    key,
+    text,
+    remove,
+    expectedReadSet,
+  }: Pick<OperationInput<'config.apply'>, 'key' | 'text' | 'remove' | 'expectedReadSet'>
+): Promise<ConfigReadSet> {
+  const checked = await operations['config.validate']({
+    key,
+    text,
+    remove,
+    expectedRevisionId: expectedReadSet.expectedRevision,
+  });
+  return selectReviewedWriteReadSet(expectedReadSet, checked);
+}
+
+export async function reviewConfigWrite(
+  operations: CoreClient['operations'],
+  input: OperationInput<'config.apply'>
+) {
+  return { ...input, expectedReadSet: await reviewConfigSet(operations, input) };
 }

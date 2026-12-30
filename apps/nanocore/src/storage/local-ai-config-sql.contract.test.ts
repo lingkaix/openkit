@@ -27,6 +27,7 @@ const ADMIN: ActorRef = { kind: 'user', id: 'usr_admin' };
 const ALLOW_ALL: ConfigPolicyAuthorizer = () => ({ allowed: true });
 
 describe('S2 Local AI SQL configuration and license consent guard', () => {
+  const targetGeneration = 'sha256:' + '1'.repeat(64);
   it('refuses silently asserting license acceptance from text alone and permits thread/enable edits under existing consent', () => {
     const tx = makeDb();
     const candidate = {
@@ -44,7 +45,7 @@ describe('S2 Local AI SQL configuration and license consent guard', () => {
     expect(() =>
       updateLocalAiBackendConfigInTx(tx, {
         backendId: 'llama-cpp',
-        expectedRevisionId: null,
+        expectedReadSet: { expectedRevision: null, targetGeneration, dependencies: [] },
         candidate,
         explicitConsentConfirmed: false,
         proposer: ADMIN,
@@ -52,7 +53,7 @@ describe('S2 Local AI SQL configuration and license consent guard', () => {
         decisionId: 'dec_1',
         auditEventId: 'aud_1',
         publishedAt: '2026-12-28T00:00:00.000Z',
-        targetGeneration: 'dep_1',
+        targetGeneration,
         requestKey: 'req_1',
         authorizer: ALLOW_ALL,
       })
@@ -60,7 +61,7 @@ describe('S2 Local AI SQL configuration and license consent guard', () => {
 
     const rev1 = updateLocalAiBackendConfigInTx(tx, {
       backendId: 'llama-cpp',
-      expectedRevisionId: null,
+      expectedReadSet: { expectedRevision: null, targetGeneration, dependencies: [] },
       candidate,
       explicitConsentConfirmed: true,
       proposer: ADMIN,
@@ -68,7 +69,7 @@ describe('S2 Local AI SQL configuration and license consent guard', () => {
       decisionId: 'dec_2',
       auditEventId: 'aud_2',
       publishedAt: '2026-12-28T00:01:00.000Z',
-      targetGeneration: 'dep_1',
+      targetGeneration,
       requestKey: 'req_2',
       authorizer: ALLOW_ALL,
     });
@@ -77,7 +78,11 @@ describe('S2 Local AI SQL configuration and license consent guard', () => {
     // Changing threads only (same model & terms) requires no re-consent.
     const rev2 = updateLocalAiBackendConfigInTx(tx, {
       backendId: 'llama-cpp',
-      expectedRevisionId: rev1.revision.revisionId,
+      expectedReadSet: {
+        expectedRevision: rev1.revision.revisionId,
+        targetGeneration,
+        dependencies: [],
+      },
       candidate: { ...candidate, threads: 6 },
       explicitConsentConfirmed: false,
       proposer: ADMIN,
@@ -85,7 +90,7 @@ describe('S2 Local AI SQL configuration and license consent guard', () => {
       decisionId: 'dec_3',
       auditEventId: 'aud_3',
       publishedAt: '2026-12-28T00:02:00.000Z',
-      targetGeneration: 'dep_1',
+      targetGeneration,
       requestKey: 'req_3',
       authorizer: ALLOW_ALL,
     });

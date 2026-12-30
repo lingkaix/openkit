@@ -215,7 +215,7 @@ describe('External Action fail-closed 503 when Workspace SQLite Supply catalog i
         displayName: 'Shared Team Tool',
         allowedTools: [],
         declaration: { kind: 'http', endpoint: stub.url },
-        expectedRevision: serverList0.revision as number,
+        expectedReadSet: serverList0.readSet,
       }),
       'administration.server-mcp-create'
     );
@@ -260,7 +260,7 @@ describe('External Action fail-closed 503 when Workspace SQLite Supply catalog i
     ok(
       await callOp('administration.server-mcp-update-binding', {
         mcpId,
-        expectedRevision: serverRead.revision as number,
+        expectedReadSet: serverRead.readSet,
         bindingRevision: serverEntry.bindingRevision,
         allowedTools: ['read_note', 'write_note'],
         enabled: true,
@@ -330,7 +330,7 @@ describe('External Action fail-closed 503 when Workspace SQLite Supply catalog i
         workspaceId,
         mcpId,
         disabled: true,
-        expectedRevision: wsCatalog0.revision as number,
+        expectedReadSet: wsCatalog0.readSet,
       }),
       'catalog.shared-mcp-set-disabled'
     );

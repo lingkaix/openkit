@@ -1,6 +1,8 @@
 // openkit-test-platform: posix
+
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import type { ConfigReadSet } from '@openkit/app-api-schemas';
 import { formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { arrangePolicy, restrictionOf } from '../test-support/conversation-policy.js';
@@ -16,6 +18,7 @@ import {
   openSession,
   readStandingConfig,
   removeMember,
+  reviewBundle,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
@@ -143,12 +146,12 @@ it.each(['revoked', 'expired'])(
     ok(await core.call('config.list', { scopeKind: 'server', ownerId: 'server' }, elevatedSession));
     const requestId = randomUUID();
     const { workspaceId } = team;
-    const { revision } = ok(
+    const { revision, readSet } = ok(
       await core.call('catalog.light-app-list', { workspaceId }, elevatedSession)
     );
     const proposal = {
       workspaceId,
-      expectedRevision: revision,
+      expectedReadSet: readSet,
       entryId: 'notes',
       selectDefault: true,
       displayName: 'Notes',
@@ -401,8 +404,7 @@ it('lets a Workspace member with workspace.configure read, validate, list, and s
     {
       requestId: memberWsReqId,
       key: wsSettingsKey,
-      targetGeneration: wsBefore.targetGeneration,
-      expectedRevisionId: wsBefore.currentRevisionId,
+      expectedReadSet: wsBefore.readSet,
       text: nextWsText,
       remove: false,
       reason: 'Member saves Workspace settings through workspace.configure.',
@@ -551,8 +553,7 @@ it('requires workspace.configure to lift a Channel refusal by editing Workspace 
       {
         key,
         requestId: randomUUID(),
-        expectedRevisionId: before.currentRevisionId,
-        targetGeneration: before.targetGeneration,
+
         expectedReadSet: before.readSet,
         text: JSON.stringify(allow),
         remove: false,
@@ -662,8 +663,7 @@ it('refuses standing configuration for workspace.read alone and for a restricted
         {
           requestId: randomUUID(),
           key: wsKey,
-          targetGeneration: wsBefore.targetGeneration,
-          expectedRevisionId: wsBefore.currentRevisionId,
+          expectedReadSet: wsBefore.readSet,
           text: wsCandidateText,
           remove: false,
           reason: 'Must be refused without workspace.configure.',
@@ -706,8 +706,7 @@ it('refuses standing configuration for workspace.read alone and for a restricted
       {
         requestId: randomUUID(),
         key: outsiderPrefsKey,
-        targetGeneration: outsiderBefore.targetGeneration,
-        expectedRevisionId: outsiderBefore.currentRevisionId,
+        expectedReadSet: outsiderBefore.readSet,
         text: outsiderCandidateText,
         remove: false,
         reason: 'Must be refused for restricted User.',
@@ -818,8 +817,7 @@ it('refuses cross-owner configuration identically for present and absent targets
         {
           requestId: randomUUID(),
           key,
-          targetGeneration: wsHead.targetGeneration,
-          expectedRevisionId: wsHead.currentRevisionId,
+          expectedReadSet: wsHead.readSet,
           text: JSON.stringify({ schemaVersion: 2 }),
           remove: false,
           reason: 'Cross-owner Workspace save must fail closed.',
@@ -878,8 +876,7 @@ it('refuses cross-owner configuration identically for present and absent targets
         {
           requestId: randomUUID(),
           key,
-          targetGeneration: ownerHead.targetGeneration,
-          expectedRevisionId: ownerHead.currentRevisionId,
+          expectedReadSet: ownerHead.readSet,
           text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
           remove: false,
           reason: 'Cross-owner User save must fail closed.',
@@ -909,8 +906,7 @@ it('refuses cross-owner configuration identically for present and absent targets
     {
       requestId: randomUUID(),
       key: presentUserKey,
-      targetGeneration: ownerHead.targetGeneration,
-      expectedRevisionId: ownerHead.currentRevisionId,
+      expectedReadSet: ownerHead.readSet,
       text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
       remove: false,
       reason: 'Administrator must not write another User preferences.',
@@ -923,8 +919,11 @@ it('refuses cross-owner configuration identically for present and absent targets
     {
       requestId: randomUUID(),
       key: absentUserKey,
-      targetGeneration: ownerHead.targetGeneration,
-      expectedRevisionId: null,
+      expectedReadSet: {
+        expectedRevision: null,
+        targetGeneration: ownerHead.targetGeneration,
+        dependencies: [],
+      },
       text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
       remove: false,
       reason: 'Administrator must not write absent User preferences.',
@@ -980,8 +979,7 @@ it('refuses standing configuration saves and replays after losing authority with
   const wsCommittedPayload = {
     requestId: wsCommittedReqId,
     key: wsKey,
-    targetGeneration: wsHead1.targetGeneration,
-    expectedRevisionId: wsHead1.currentRevisionId,
+    expectedReadSet: wsHead1.readSet,
     text: wsDoc1Text,
     remove: false,
     reason: 'Member commits first Workspace settings revision.',
@@ -1036,8 +1034,7 @@ it('refuses standing configuration saves and replays after losing authority with
     {
       requestId: wsLostReqId,
       key: wsKey,
-      targetGeneration: wsHead2.targetGeneration,
-      expectedRevisionId: wsHead2.currentRevisionId,
+      expectedReadSet: wsHead2.readSet,
       text: wsDoc2Text,
       remove: false,
       reason: 'Save after membership removal must fail.',
@@ -1119,8 +1116,7 @@ it('refuses standing configuration saves and replays after losing authority with
   const userCommittedPayload = {
     requestId: userCommittedReqId,
     key: userKey,
-    targetGeneration: userHead1.targetGeneration,
-    expectedRevisionId: userHead1.currentRevisionId,
+    expectedReadSet: userHead1.readSet,
     text: userDoc1Text,
     remove: false,
     reason: 'User commits first preferences revision.',
@@ -1171,8 +1167,7 @@ it('refuses standing configuration saves and replays after losing authority with
     {
       requestId: userLostReqId,
       key: userKey,
-      targetGeneration: userHead2.targetGeneration,
-      expectedRevisionId: userHead2.currentRevisionId,
+      expectedReadSet: userHead2.readSet,
       text: userDoc2Text,
       remove: false,
       reason: 'Save after api.call restriction must fail.',
@@ -1301,25 +1296,35 @@ it('enforces administrator and workspace.configure authority on a Workspace bund
   const offHead = await readStandingConfig(core, administrator.session, wsSettingsKey);
   expect(offHead.document?.channels).toBe('off');
 
-  const currentList = ok(
-    await core.call(
-      'config.list',
-      { scopeKind: 'workspace', ownerId: workspaceId },
-      administrator.session
-    )
-  ) as {
-    items: Array<{ key: { kind: string; instanceId: string }; revisionId: string | null }>;
+  const workspaceBundle = async (server: Core, reason: string, requestId: string) => {
+    const expectedReadSets: Record<string, ConfigReadSet> = {};
+    for (const { kind, instanceId } of exported.manifest.documents) {
+      const head = await readStandingConfig(server, administrator.session, {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        kind,
+        instanceId,
+      });
+      expectedReadSets[`${kind}/${instanceId}`] = head.readSet;
+    }
+    return (
+      await reviewBundle(server, administrator.session, {
+        scopeKind: 'workspace',
+        ownerId: workspaceId,
+        manifest: exported.manifest,
+        files: exported.files,
+        expectedReadSets,
+        reason,
+        requestId,
+      })
+    ).command;
   };
   const bundleReqId = randomUUID();
-  const bundlePayload = {
-    scopeKind: 'workspace' as const,
-    ownerId: workspaceId,
-    manifest: exported.manifest,
-    files: exported.files,
-    dryRun: false,
-    reason: 'Enable Channels through Workspace bundle.',
-    requestId: bundleReqId,
-  };
+  const bundlePayload = await workspaceBundle(
+    core,
+    'Enable Channels through Workspace bundle.',
+    bundleReqId
+  );
 
   // (1) Non-admin Workspace member (even with workspace.configure) is refused at authorization (403, not 400).
   const memberBundleReply = await callBound(
@@ -1433,15 +1438,12 @@ it('enforces administrator and workspace.configure authority on a Workspace bund
     administrator.session,
     wsSettingsKey
   );
-  const restrictedList = ok(
-    await setupCore.call(
-      'config.list',
-      { scopeKind: 'workspace', ownerId: workspaceId },
-      administrator.session
-    )
-  ) as {
-    items: Array<{ key: { kind: string; instanceId: string }; revisionId: string | null }>;
-  };
+  const restrictedFirstReqId = randomUUID();
+  const restrictedInput = await workspaceBundle(
+    setupCore,
+    'Must be refused under workspace.configure restriction.',
+    restrictedFirstReqId
+  );
   await setupCore.stop();
 
   await arrangePolicy(restrictedRoot, administrator.userId, prohibitAdminConfigure);
@@ -1461,18 +1463,9 @@ it('enforces administrator and workspace.configure authority on a Workspace bund
     ).auditEvents as Array<{ action: string; outcome: string }>
   ).filter((event) => event.action === 'config.bundle-apply' && event.outcome === 'succeeded');
 
-  const restrictedFirstReqId = randomUUID();
   const restrictedFirst = await restrictedCore.call(
     'config.bundle-apply',
-    {
-      scopeKind: 'workspace',
-      ownerId: workspaceId,
-      manifest: exported.manifest,
-      files: exported.files,
-      dryRun: false,
-      reason: 'Must be refused under workspace.configure restriction.',
-      requestId: restrictedFirstReqId,
-    },
+    restrictedInput,
     administrator.session,
     restrictedFirstReqId
   );
@@ -1533,8 +1526,7 @@ it('requires human administrator identity for subscription single and bundle pub
     {
       requestId: randomUUID(),
       key: subKey,
-      targetGeneration: subBefore.targetGeneration,
-      expectedRevisionId: subBefore.currentRevisionId,
+      expectedReadSet: subBefore.readSet,
       text: subDoc1Text,
       remove: false,
       reason: 'Delegated operator must not publish subscription.',
@@ -1552,8 +1544,7 @@ it('requires human administrator identity for subscription single and bundle pub
   const subSinglePayload = {
     requestId: subSingleReqId,
     key: subKey,
-    targetGeneration: subBefore.targetGeneration,
-    expectedRevisionId: subBefore.currentRevisionId,
+    expectedReadSet: subBefore.readSet,
     text: subDoc1Text,
     remove: false,
     reason: 'Human administrator publishes subscription.',
@@ -1624,15 +1615,20 @@ it('requires human administrator identity for subscription single and bundle pub
   );
   const beforeBundle = await readStandingConfig(core, administrator.session, subKey);
   const subBundleReqId = randomUUID();
-  const subBundlePayload = {
-    scopeKind: 'server' as const,
-    ownerId: 'server',
-    manifest: subManifest,
-    files: subFiles,
-    dryRun: false,
-    reason: 'Apply Server bundle carrying subscription.',
-    requestId: subBundleReqId,
-  };
+  const { command: subBundlePayload, preview: humanPreview } = await reviewBundle(
+    core,
+    administrator.session,
+    {
+      expectedReadSets: { [`subscription/${subInstanceId}`]: beforeBundle.readSet },
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      manifest: subManifest,
+      files: subFiles,
+      dryRun: false,
+      reason: 'Apply Server bundle carrying subscription.',
+      requestId: subBundleReqId,
+    }
+  );
 
   // Server preview (dryRun: true) and commit (dryRun: false) checked separately.
   const delegatedSubPreview = await callBound(
@@ -1655,14 +1651,6 @@ it('requires human administrator identity for subscription single and bundle pub
     beforeBundle.currentRevisionId
   );
 
-  const humanPreview = ok(
-    await callBound(
-      core,
-      'config.bundle-apply',
-      { ...subBundlePayload, dryRun: true, requestId: randomUUID() },
-      administrator.session
-    )
-  ) as { dryRun: boolean; missingBindings: string[] };
   expect(humanPreview.dryRun).toBe(true);
   expect(humanPreview.missingBindings).toEqual([]);
   expect((await readStandingConfig(core, administrator.session, subKey)).currentRevisionId).toBe(
@@ -1760,8 +1748,7 @@ it('requires supply credential class for supply.catalog single and bundle public
     {
       requestId: randomUUID(),
       key: serverCatalogKey,
-      targetGeneration: serverBefore.targetGeneration,
-      expectedRevisionId: serverBefore.currentRevisionId,
+      expectedReadSet: serverBefore.readSet,
       text: serverCatalogText,
       remove: false,
       reason: 'Non-delegated admin must not write Server supply.catalog.',
@@ -1775,8 +1762,7 @@ it('requires supply credential class for supply.catalog single and bundle public
   const serverSinglePayload = {
     requestId: serverSingleReqId,
     key: serverCatalogKey,
-    targetGeneration: serverBefore.targetGeneration,
-    expectedRevisionId: serverBefore.currentRevisionId,
+    expectedReadSet: serverBefore.readSet,
     text: serverCatalogText,
     remove: false,
     reason: 'Delegated operator writes Server supply.catalog.',
@@ -1832,15 +1818,20 @@ it('requires supply credential class for supply.catalog single and bundle public
     serverCatalogKey
   );
   const serverBundleReqId = randomUUID();
-  const serverBundlePayload = {
-    scopeKind: 'server' as const,
-    ownerId: 'server',
-    manifest: serverSupplyManifest,
-    files: serverSupplyFiles,
-    dryRun: false,
-    reason: 'Apply Server bundle carrying supply.catalog.',
-    requestId: serverBundleReqId,
-  };
+  const { command: serverBundlePayload, preview: serverPreview } = await reviewBundle(
+    core,
+    delegatedAdmin,
+    {
+      expectedReadSets: { 'supply.catalog/default': serverHeadBeforeBundle.readSet },
+      scopeKind: 'server' as const,
+      ownerId: 'server',
+      manifest: serverSupplyManifest,
+      files: serverSupplyFiles,
+      dryRun: false,
+      reason: 'Apply Server bundle carrying supply.catalog.',
+      requestId: serverBundleReqId,
+    }
+  );
 
   // Server preview vs commit separately.
   const nonDelegatedServerPreview = await callBound(
@@ -1859,14 +1850,7 @@ it('requires supply credential class for supply.catalog single and bundle public
   );
   expect(nonDelegatedServerBundle.status).toBe(403);
   expect(nonDelegatedServerBundle.body?.code).not.toBe('bound_input_conflict');
-  const serverPreview = ok(
-    await callBound(
-      core,
-      'config.bundle-apply',
-      { ...serverBundlePayload, dryRun: true, requestId: randomUUID() },
-      delegatedAdmin
-    )
-  ) as { dryRun: boolean; missingBindings: string[] };
+
   expect(serverPreview.dryRun).toBe(true);
   expect(serverPreview.missingBindings).toEqual([]);
   const serverBundleCommit = ok(
@@ -1901,8 +1885,7 @@ it('requires supply credential class for supply.catalog single and bundle public
     {
       requestId: randomUUID(),
       key: wsCatalogKey,
-      targetGeneration: wsBefore.targetGeneration,
-      expectedRevisionId: wsBefore.currentRevisionId,
+      expectedReadSet: wsBefore.readSet,
       text: wsCatalogText,
       remove: false,
       reason: 'Non-delegated admin must not write Workspace supply.catalog.',
@@ -1916,8 +1899,7 @@ it('requires supply credential class for supply.catalog single and bundle public
   const wsSinglePayload = {
     requestId: wsSingleReqId,
     key: wsCatalogKey,
-    targetGeneration: wsBefore.targetGeneration,
-    expectedRevisionId: wsBefore.currentRevisionId,
+    expectedReadSet: wsBefore.readSet,
     text: wsCatalogText,
     remove: false,
     reason: 'Delegated operator writes Workspace supply.catalog.',
@@ -1945,7 +1927,8 @@ it('requires supply credential class for supply.catalog single and bundle public
   const wsSupplyFiles = { [wsSupplyEntry!.path]: wsExported.files[wsSupplyEntry!.path]! };
   const wsHeadBeforeBundle = await readStandingConfig(core, administrator.session, wsCatalogKey);
   const wsBundleReqId = randomUUID();
-  const wsBundlePayload = {
+  const { command: wsBundlePayload } = await reviewBundle(core, delegatedAdmin, {
+    expectedReadSets: { 'supply.catalog/default': wsHeadBeforeBundle.readSet },
     scopeKind: 'workspace' as const,
     ownerId: workspaceId,
     manifest: wsSupplyManifest,
@@ -1953,7 +1936,7 @@ it('requires supply credential class for supply.catalog single and bundle public
     dryRun: false,
     reason: 'Apply Workspace bundle carrying supply.catalog.',
     requestId: wsBundleReqId,
-  };
+  });
 
   const nonDelegatedWsPreview = await callBound(
     core,
@@ -2397,8 +2380,7 @@ it('round-trips preset extensions, empty requiredFeatures, and empty gateway cha
       {
         requestId: randomUUID(),
         key: presetsKey,
-        targetGeneration: readPresetFeat.targetGeneration,
-        expectedRevisionId: presetFeaturesRevision,
+        expectedReadSet: readPresetFeat.readSet,
         text: unsupportedText,
         remove: false,
         reason: 'Unsupported feature must be refused.',
@@ -2453,22 +2435,32 @@ it('round-trips preset extensions, empty requiredFeatures, and empty gateway cha
     });
 
     // Damaged digest control must refuse 400 and leave every head unchanged.
+    const reviewed = (
+      await reviewBundle(core, administrator.session, {
+        ...buildServerBundle(
+          [{ kind: 'model-presets', instanceId: 'default', text: extText }],
+          'Round-trip preset extensions through one-document Server bundle.'
+        ),
+        expectedReadSets: { 'model-presets/default': prior.readSet },
+      })
+    ).command;
     const damagedBundle = await callBound(
       core,
       'config.bundle-apply',
-      buildServerBundle(
-        prior.targetGeneration,
-        { 'model-presets/default': prior.currentRevisionId },
-        [
-          {
-            kind: 'model-presets',
-            instanceId: 'default',
-            text: extText,
-            digest: `sha256:${'0'.repeat(64)}`,
-          },
-        ],
-        'Damaged bundle digest must be refused.'
-      ),
+      {
+        ...reviewed,
+        ...buildServerBundle(
+          [
+            {
+              kind: 'model-presets',
+              instanceId: 'default',
+              text: extText,
+              digest: `sha256:${'0'.repeat(64)}`,
+            },
+          ],
+          'Damaged bundle digest must be refused.'
+        ),
+      },
       administrator.session
     );
     expect(damagedBundle.status, damagedBundle.raw).toBe(400);
@@ -2480,12 +2472,7 @@ it('round-trips preset extensions, empty requiredFeatures, and empty gateway cha
     const validBundle = await callBound(
       core,
       'config.bundle-apply',
-      buildServerBundle(
-        prior.targetGeneration,
-        { 'model-presets/default': prior.currentRevisionId },
-        [{ kind: 'model-presets', instanceId: 'default', text: extText }],
-        'Round-trip preset extensions through one-document Server bundle.'
-      ),
+      reviewed,
       administrator.session
     );
     expect(validBundle.status, validBundle.raw).toBe(200);
@@ -2522,12 +2509,15 @@ it('round-trips preset extensions, empty requiredFeatures, and empty gateway cha
     const controlBundle = await callBound(
       core,
       'config.bundle-apply',
-      buildServerBundle(
-        readAfterRestart.targetGeneration,
-        { 'model-presets/default': readAfterRestart.currentRevisionId },
-        [{ kind: 'model-presets', instanceId: 'default', text: JSON.stringify(controlDoc) }],
-        'Preset bundle control without extensions.'
-      ),
+      (
+        await reviewBundle(core, administrator.session, {
+          ...buildServerBundle(
+            [{ kind: 'model-presets', instanceId: 'default', text: JSON.stringify(controlDoc) }],
+            'Preset bundle control without extensions.'
+          ),
+          expectedReadSets: { 'model-presets/default': readAfterRestart.readSet },
+        })
+      ).command,
       administrator.session
     );
     expect(controlBundle.status, controlBundle.raw).toBe(200);
@@ -2776,8 +2766,7 @@ it('refuses a model catalog provider with zero models by field path in validate,
       {
         requestId: randomUUID(),
         key: catalogKey,
-        targetGeneration: catalogBeforeRefusal.targetGeneration,
-        expectedRevisionId: catalogBeforeRefusal.currentRevisionId,
+        expectedReadSet: catalogBeforeRefusal.readSet,
         text: mixedInvalidText,
         remove: false,
         reason: 'Empty catalog provider must refuse 400.',
@@ -2801,29 +2790,33 @@ it('refuses a model catalog provider with zero models by field path in validate,
     // 3. Multi-document Server bundle with a valid sibling change + invalid mixed catalog refuses 400 atomically.
     const validSiblingDoc = structuredClone(presetsBeforeRefusal.document);
     validSiblingDoc.tiers.core = [{ provider: 'openrouter', model: 'sample/must-not-commit' }];
+    const sibling = {
+      kind: 'model-presets',
+      instanceId: 'default',
+      text: JSON.stringify(validSiblingDoc),
+    };
+    const catalog = {
+      kind: 'model-catalog',
+      instanceId: 'default',
+      text: JSON.stringify(seededDoc),
+    };
+    const reason = 'Bundle with empty catalog provider must refuse 400 atomically.';
+    const reviewed = (
+      await reviewBundle(core, administrator.session, {
+        ...buildServerBundle([sibling, catalog], reason),
+        expectedReadSets: {
+          'model-presets/default': presetsBeforeRefusal.readSet,
+          'model-catalog/default': catalogBeforeRefusal.readSet,
+        },
+      })
+    ).command;
     const bundleRefused = await callBound(
       core,
       'config.bundle-apply',
-      buildServerBundle(
-        catalogBeforeRefusal.targetGeneration,
-        {
-          'model-presets/default': presetsBeforeRefusal.currentRevisionId,
-          'model-catalog/default': catalogBeforeRefusal.currentRevisionId,
-        },
-        [
-          {
-            kind: 'model-presets',
-            instanceId: 'default',
-            text: JSON.stringify(validSiblingDoc),
-          },
-          {
-            kind: 'model-catalog',
-            instanceId: 'default',
-            text: mixedInvalidText,
-          },
-        ],
-        'Bundle with empty catalog provider must refuse 400 atomically.'
-      ),
+      {
+        ...reviewed,
+        ...buildServerBundle([sibling, { ...catalog, text: mixedInvalidText }], reason),
+      },
       administrator.session
     );
     expect(bundleRefused, bundleRefused.raw).toMatchObject({

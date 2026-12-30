@@ -26,7 +26,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { type ConfigReadSetLike, selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
+import {
+  type ConfigReadSet,
+  type OperationOutput,
+  selectReviewedWriteReadSet,
+} from '@openkit/app-api-schemas';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { reportEnvironment, reportOfProcess, testBuildDirectory } from './coverage-reports.js';
 import { releaseHostPorts } from './host-port.js';
@@ -479,6 +483,7 @@ export const SERVER_RUNTIME_KEY: StandingConfigKey = {
 
 /** Public standing configuration head returned by `config.read`. */
 export interface StandingConfigHead {
+  readonly readSet: ConfigReadSet;
   readonly targetGeneration: string;
   readonly currentRevisionId: string | null;
   // biome-ignore lint/suspicious/noExplicitAny: Standing configuration bodies vary by kind.
@@ -583,12 +588,51 @@ export async function readStandingConfig(
   return current;
 }
 
+export async function reviewBundle(
+  core: Core,
+  caller: Caller,
+  input: Readonly<Record<string, unknown>>
+) {
+  const requestId = randomUUID();
+  const preview = ok(
+    await core.call('config.bundle-apply', { ...input, requestId, dryRun: true }, caller, requestId)
+  ) as OperationOutput<'config.bundle-apply'>;
+  return {
+    preview,
+    command: {
+      ...input,
+      dryRun: false,
+      reviewDigest: preview.reviewDigest,
+      expectedReadSets: Object.fromEntries(
+        preview.results.map(({ key, readSet }) => [`${key.kind}/${key.instanceId}`, readSet])
+      ),
+    },
+  };
+}
+
+export async function reviewStandingRemoval(
+  core: Core,
+  caller: Caller,
+  key: StandingConfigKey,
+  prior: StandingConfigHead
+): Promise<ConfigReadSet> {
+  const checked = ok(
+    await core.call(
+      'config.validate',
+      { key, expectedRevisionId: prior.currentRevisionId, text: null, remove: true },
+      caller
+    )
+  );
+  return selectReviewedWriteReadSet(prior.readSet, checked);
+}
+
 /** Publishes one standing configuration document through public `config.validate` and `config.apply` bound to the reviewed generation, revision, and readSet. */
 export async function applyStandingConfig(
   core: Core,
   caller: Caller,
   key: StandingConfigKey,
   document: Readonly<Record<string, unknown>>,
+  prior: Pick<StandingConfigHead, 'currentRevisionId' | 'readSet'>,
   reason: string
 ): Promise<StandingConfigHead> {
   const text = JSON.stringify(document);
@@ -605,8 +649,8 @@ export async function applyStandingConfig(
   const validatedBody = validated.body as
     | {
         readonly valid?: boolean;
-        readonly currentReadSet?: ConfigReadSetLike;
-        readonly readSet?: ConfigReadSetLike;
+        readonly currentReadSet?: ConfigReadSet;
+        readonly readSet?: ConfigReadSet;
       }
     | undefined;
   if (validated.status < 200 || validated.status >= 300 || validatedBody?.valid !== true) {
@@ -620,6 +664,7 @@ export async function applyStandingConfig(
     {
       requestId,
       key,
+      expectedReadSet: selectReviewedWriteReadSet(prior.readSet, validatedBody),
       text,
       remove: false,
       reason,

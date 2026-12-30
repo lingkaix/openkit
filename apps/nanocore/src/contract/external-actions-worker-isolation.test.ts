@@ -85,7 +85,7 @@ beforeAll(async () => {
     )
   ));
 
-  const { entry, revision } = ok(
+  const { entry, readSet } = ok(
     await core.call('administration.server-mcp-read', { mcpId }, operator)
   );
   ok(
@@ -93,7 +93,7 @@ beforeAll(async () => {
       'administration.server-mcp-update-binding',
       {
         mcpId,
-        expectedRevision: revision,
+        expectedReadSet: readSet,
         bindingRevision: entry.bindingRevision,
         allowedTools: ['echo'],
         enabled: true,

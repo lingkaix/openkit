@@ -926,7 +926,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       {
         workspaceId: team.workspaceId,
         mcpId: 'notes',
-        expectedRevision: setup.revision,
+        expectedReadSet: setup.readSet,
         bindingRevision: setup.bindingRevision,
         allowedTools: ['read_note', 'write_note'],
         enabled: true,
@@ -954,7 +954,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       {
         workspaceId: team.workspaceId,
         mcpId: 'notes',
-        expectedRevision: setup.revision,
+        expectedReadSet: setup.readSet,
         bindingRevision: setup.bindingRevision,
         allowedTools: ['read_note', 'write_note'],
         enabled: true,
@@ -974,13 +974,13 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     expect(wrongWorkerGrant.status).toBe(400);
 
     // 4. Open write_note as 'write', then downgrade write -> read and assert mcp.person-action.effect-changed Audit event.
-    const opened = ok(
+    ok(
       await core.call(
         'catalog.mcp-binding',
         {
           workspaceId: team.workspaceId,
           mcpId: 'notes',
-          expectedRevision: setup.revision,
+          expectedReadSet: setup.readSet,
           bindingRevision: setup.bindingRevision,
           allowedTools: ['read_note', 'write_note'],
           enabled: true,
@@ -1004,13 +1004,15 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         operator
       )
     );
-    const downgraded = ok(
+    ok(
       await core.call(
         'catalog.mcp-binding',
         {
           workspaceId: team.workspaceId,
           mcpId: 'notes',
-          expectedRevision: opened.revision,
+          expectedReadSet: ok(
+            await core.call('catalog.read', { workspaceId: team.workspaceId }, operator)
+          ).readSet,
           bindingRevision: setup.bindingRevision + 1,
           allowedTools: ['read_note', 'write_note'],
           enabled: true,
@@ -1073,12 +1075,14 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           displayName: 'MCP notes v2',
           allowedTools: ['read_note', 'write_note'],
           declaration: { kind: 'http', endpoint: stub2.url },
-          expectedRevision: downgraded.revision,
+          expectedReadSet: ok(
+            await core.call('catalog.read', { workspaceId: team.workspaceId }, operator)
+          ).readSet,
         },
         operator
       )
     );
-    const selected2 = ok(
+    ok(
       await core.call(
         'catalog.mcp-select',
         {
@@ -1086,7 +1090,9 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           mcpId: 'notes',
           digest: staged2.versionDigest,
           expectedCurrentDigest: setup.versionDigest,
-          expectedRevision: staged2.revision,
+          expectedReadSet: ok(
+            await core.call('catalog.read', { workspaceId: team.workspaceId }, operator)
+          ).readSet,
         },
         operator
       )
@@ -1097,7 +1103,9 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       {
         workspaceId: team.workspaceId,
         mcpId: 'notes',
-        expectedRevision: selected2.revision,
+        expectedReadSet: ok(
+          await core.call('catalog.read', { workspaceId: team.workspaceId }, operator)
+        ).readSet,
         bindingRevision: setup.bindingRevision + 2,
         allowedTools: ['read_note'],
         enabled: true,
@@ -1680,7 +1688,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     const { items: mcpItems } = ok(
       await callRetryBusy(core, 'catalog.mcp-list', { workspaceId: team.workspaceId }, operator)
     );
-    const { revision: catRev } = ok(
+    const { readSet: catalogSet } = ok(
       await callRetryBusy(core, 'catalog.read', { workspaceId: team.workspaceId }, operator)
     );
     const serverState = (mcpItems as Array<{ id: string; bindingRevision: number }>).find(
@@ -1693,7 +1701,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         {
           workspaceId: team.workspaceId,
           mcpId: 'notes',
-          expectedRevision: catRev,
+          expectedReadSet: catalogSet,
           bindingRevision: serverState.bindingRevision,
           allowedTools: ['read_note', 'write_note'],
           enabled: true,
@@ -2024,17 +2032,15 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       );
       expect(checked.status, JSON.stringify(checked.body)).toBe(200);
       const proposalDigest = checked.body.proposalDigest as string;
-      const policyWrites = checked.body.policyWrites as number;
 
       const staged = await post(
         'administration.connector-stage',
         {
           catalogScope: { kind: 'server' },
           entryId: 'catalog-api',
-          expectedRevision: 0,
+          expectedReadSet: checked.body.readSet,
           expectedProposalDigest: proposalDigest,
           proposedEndpoint: endpoint,
-          expectedPolicyWrites: policyWrites,
           requestId: randomUUID(),
           declaration,
         },
@@ -2055,9 +2061,9 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       ).body.referenceId as string;
 
       const selectConnection = async (
-        expectedRevision: number,
+        expectedReadSet: unknown,
         options: { readonly people: boolean; readonly orgSlug: string }
-      ): Promise<number> => {
+      ) => {
         const connectionBase = {
           kind: 'http-openapi' as const,
           connectionId: 'catalog-main',
@@ -2093,9 +2099,8 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           {
             catalogScope: { kind: 'server' },
             entryId: 'catalog-api',
-            expectedRevision,
+            expectedReadSet,
             expectedProposalDigest: proposalDigest,
-            expectedPolicyWrites: policyWrites,
             requestId: randomUUID(),
             versionDigest,
             connection: {
@@ -2107,11 +2112,13 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           operatorAuth
         );
         expect(selected.status, JSON.stringify(selected.body)).toBe(200);
-        return selected.body.revision as number;
+        const current = await post('administration.connector-list', {}, operatorAuth);
+        if (current.status !== 200) throw new Error('Connector list unavailable');
+        return current.body.readSet;
       };
 
       // 1. Disabled people audience: hidden from search and refused with zero HTTP calls.
-      const revDisabled = await selectConnection(staged.body.revision as number, {
+      const revDisabled = await selectConnection(staged.body.readSet, {
         people: false,
         orgSlug: 'org-alpha',
       });
@@ -2279,7 +2286,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         operator
       )
     );
-    const { entry: serverEntry, revision: serverRevision } = ok(
+    const { entry: serverEntry, readSet: serverSet } = ok(
       await core.call('administration.server-mcp-read', { mcpId }, operator)
     );
     ok(
@@ -2287,7 +2294,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         'administration.server-mcp-update-binding',
         {
           mcpId,
-          expectedRevision: serverRevision,
+          expectedReadSet: serverSet,
           bindingRevision: serverEntry.bindingRevision,
           allowedTools: ['read_note', 'write_note'],
           enabled: true,
@@ -2336,7 +2343,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     expect(received).toEqual(['before-disable']);
 
     // 1. Switch the shared Server MCP off in this Workspace: neither listed nor callable (404), zero calls.
-    const { revision: wsRevision } = ok(
+    const { readSet: wsSet } = ok(
       await core.call('catalog.read', { workspaceId: team.workspaceId }, operator)
     );
     ok(
@@ -2346,7 +2353,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           workspaceId: team.workspaceId,
           mcpId,
           disabled: true,
-          expectedRevision: wsRevision,
+          expectedReadSet: wsSet,
         },
         operator
       )

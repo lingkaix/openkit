@@ -1,5 +1,8 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
+import { selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
+import { formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, describe, expect, it } from 'vitest';
 import {
@@ -48,12 +51,7 @@ async function publishVaultBackedProvider(
     },
     session
   );
-  const expectedReadSet =
-    validated.status >= 200 && validated.status < 300
-      ? ((validated.body as { readSet?: unknown; currentReadSet?: unknown }).readSet ??
-        (validated.body as { currentReadSet?: unknown }).currentReadSet ??
-        prior.readSet)
-      : prior.readSet;
+  const expectedReadSet = selectReviewedWriteReadSet(prior.readSet, ok(validated));
   const requestId = randomUUID();
   ok(
     await core.call(
@@ -61,9 +59,7 @@ async function publishVaultBackedProvider(
       {
         requestId,
         key: vaultKey,
-        targetGeneration: prior.targetGeneration,
-        expectedRevisionId: prior.currentRevisionId,
-        ...(expectedReadSet !== undefined ? { expectedReadSet } : {}),
+        expectedReadSet,
         text,
         remove: false,
         reason: 'Publish the Vault-backed provider with its initial key.',
@@ -85,10 +81,18 @@ async function publishSubscriptionProvider(
     kind: 'provider',
     instanceId: 'codex-sub',
   };
-  ok(
+  const created = ok(
     await core.call(
       'provider-subscription.account-create',
       {
+        expectedReadSet: (
+          await readStandingConfig(core, session, {
+            scopeKind: 'server',
+            ownerId: 'server',
+            kind: 'subscription',
+            instanceId: formatSubscriptionInstanceId('openai-codex', 'primary'),
+          })
+        ).readSet,
         subscriptionProviderId: 'openai-codex',
         accountSlotId: 'primary',
         displayName: 'Codex primary',
@@ -121,6 +125,7 @@ async function publishSubscriptionProvider(
     await core.call(
       'provider-subscription.account-delete',
       {
+        expectedReadSet: created.readSet,
         subscriptionProviderId: 'openai-codex',
         accountSlotId: 'primary',
       },

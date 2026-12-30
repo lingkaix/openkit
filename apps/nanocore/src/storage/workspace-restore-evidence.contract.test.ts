@@ -2187,7 +2187,12 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
         const dsHead = readConfigHeadInTx(sql, workspaceDataSourcesKindDescriptor, dataSourcesKey);
         const published = publishConfigRevisionInTx(sql, workspaceDataSourcesKindDescriptor, {
           key: dataSourcesKey,
-          expectedRevisionId: dsHead?.revisionId ?? null,
+          expectedReadSet: {
+            expectedRevision: dsHead?.revisionId ?? null,
+            targetGeneration: '1',
+            dependencies: [],
+          },
+          resolvedDependencies: [],
           document: WorkspaceDataSourcesConfigV2Schema.parse({
             schemaVersion: 2,
             sources: [
@@ -2210,8 +2215,10 @@ describe('M1 Workspace restore evidence, canonical choice binding, and exact att
           }),
           proposer: { kind: 'user', id: caller1.userId },
           reason: 'Attach external git repository source',
-          decisionId: allocateEntityId('pd'),
-          auditEventId: allocateEntityId('aud'),
+          recordDecision: () => ({
+            decisionId: allocateEntityId('pd'),
+            auditEventId: allocateEntityId('aud'),
+          }),
           publishedAt: new Date().toISOString(),
           targetGeneration: '1',
           requestKey: randomUUID(),

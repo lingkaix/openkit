@@ -14,7 +14,11 @@ import {
   AGENT_RESOURCE_CATALOG_EXPORT_PATH,
   skillPayloadExportPath,
 } from '../catalog/catalog-portability.js';
-import { createMcpOffMain, importSkillOffMain } from '../catalog/supply-storage.js';
+import {
+  createMcpOffMain,
+  importSkillOffMain,
+  readWorkspaceCatalogOffMain,
+} from '../catalog/supply-storage.js';
 import { legacyMixedServerConfigPath } from '../config/boot-config.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
@@ -306,7 +310,7 @@ describe('what an export of a Workspace holds', () => {
     const { dataRoot, workspaceId, owner, exportAs, filesOf } = await openWorkspace();
     expect(existsSync(legacyMixedServerConfigPath(dataRoot))).toBe(false);
     const sender = { actor: { kind: 'user' as const, id: owner.userId } };
-    const { value: catalog } = await createMcpOffMain(dataRoot, {
+    await createMcpOffMain(dataRoot, {
       caller: owner,
       sender,
       command: {
@@ -314,7 +318,7 @@ describe('what an export of a Workspace holds', () => {
         requestId: randomUUID(),
         displayName: 'Review Catalog MCP',
         id: 'review-catalog-mcp',
-        expectedRevision: 0,
+        expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, workspaceId, owner)).readSet,
         allowedTools: ['search'],
         declaration: { kind: 'http', endpoint: 'https://mcp.example.com/review' },
       },
@@ -330,7 +334,7 @@ describe('what an export of a Workspace holds', () => {
         requestId: randomUUID(),
         displayName: 'Review Skill',
         id: 'review-skill',
-        expectedRevision: catalog.revision,
+        expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, workspaceId, owner)).readSet,
         activate: false,
       },
       tree: [

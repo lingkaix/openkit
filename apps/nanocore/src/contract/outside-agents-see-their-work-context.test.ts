@@ -126,7 +126,7 @@ describe('the guide of an outside agent', () => {
         description: `When to use ${id}.`,
         body: 'The body of the Skill.',
       });
-    const { revision, skills } = ok(
+    const { readSet, skills } = ok(
       await core.call('catalog.read', { workspaceId: harbor }, administrator.session)
     );
     const { currentDigest: digest } = skills.find(({ id }: { id: string }) => id === 'harbor-log');
@@ -138,7 +138,7 @@ describe('the guide of an outside agent', () => {
           skillId: 'harbor-log',
           digest,
           expectedPinDigest: null,
-          expectedRevision: revision,
+          expectedReadSet: readSet,
         },
         operator
       )

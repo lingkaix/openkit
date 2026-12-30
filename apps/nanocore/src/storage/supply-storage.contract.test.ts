@@ -38,6 +38,7 @@ import { CORE_CALLER } from './storage-caller.js';
 import {
   createStorageFixture,
   initializeFixturePolicy,
+  readFixtureSupplySet,
   type StorageFixture,
 } from './test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
@@ -117,6 +118,9 @@ function makeRuntimeConfigStub(matches = true) {
       return reloads;
     },
     current: () => ({ version: 1 }) as never,
+    publishCommittedConfigRevision: () => {
+      reloads += 1;
+    },
     matchesWorkspaceMcpEntry: () => matches,
   };
 }
@@ -170,12 +174,13 @@ describe('Supply storage and composition contract', () => {
 
     const importReqId = randomUUID();
     const v1Tree = skillTree('lint-helper', 'Version one body.');
+    const beforeImport = await readFixtureSupplySet(fixture, 'workspace');
     const imported1 = await runAs(fixture, ownerId, (ctx) =>
       ops['catalog.skill-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: importReqId,
-          expectedRevision: 0,
+          expectedReadSet: beforeImport,
           displayName: 'Lint Helper',
           activate: true,
           tree: v1Tree,
@@ -193,7 +198,7 @@ describe('Supply storage and composition contract', () => {
         {
           workspaceId: fixture.workspaceId,
           requestId: importReqId,
-          expectedRevision: 0,
+          expectedReadSet: beforeImport,
           displayName: 'Lint Helper',
           activate: true,
           tree: v1Tree,
@@ -211,7 +216,7 @@ describe('Supply storage and composition contract', () => {
           {
             workspaceId: fixture.workspaceId,
             requestId: importReqId,
-            expectedRevision: 0,
+            expectedReadSet: beforeImport,
             displayName: 'Lint Helper',
             activate: false,
             tree: v1Tree,
@@ -228,7 +233,7 @@ describe('Supply storage and composition contract', () => {
           {
             workspaceId: fixture.workspaceId,
             requestId: importReqId,
-            expectedRevision: 0,
+            expectedReadSet: beforeImport,
             displayName: 'Lint Helper',
             activate: true,
             tree: v1Tree,
@@ -240,12 +245,12 @@ describe('Supply storage and composition contract', () => {
 
     // Non-member is refused at the worker authorization boundary.
     await expect(
-      runAs(fixture, outsiderId, (ctx) =>
+      runAs(fixture, outsiderId, async (ctx) =>
         ops['catalog.skill-import'](
           {
             workspaceId: fixture.workspaceId,
             requestId: randomUUID(),
-            expectedRevision: 1,
+            expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
             displayName: 'Outsider Skill',
             activate: true,
             tree: v1Tree,
@@ -257,12 +262,12 @@ describe('Supply storage and composition contract', () => {
 
     // Import v2 and verify content read & diff.
     const v2Tree = skillTree('lint-helper', 'Version two body.');
-    const imported2 = await runAs(fixture, ownerId, (ctx) =>
+    const imported2 = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 1,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           displayName: 'Lint Helper',
           activate: true,
           tree: v2Tree,
@@ -286,12 +291,12 @@ describe('Supply storage and composition contract', () => {
 
     // Pin v1 and verify pinAuditRef references the durably committed preceding admission Audit.
     const pinReqId = randomUUID();
-    const pinned = await runAs(fixture, ownerId, (ctx) =>
+    const pinned = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-pin'](
         {
           workspaceId: fixture.workspaceId,
           requestId: pinReqId,
-          expectedRevision: 2,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           skillId: 'lint-helper',
           digest: imported1.version.digest,
           expectedPinDigest: null,
@@ -328,12 +333,12 @@ describe('Supply storage and composition contract', () => {
 
     // Purge while pinned refuses 409 resource_retained.
     await expect(
-      runAs(fixture, ownerId, (ctx) =>
+      runAs(fixture, ownerId, async (ctx) =>
         ops['catalog.skill-purge'](
           {
             workspaceId: fixture.workspaceId,
             requestId: randomUUID(),
-            expectedRevision: 3,
+            expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
             skillId: 'lint-helper',
             digest: imported1.version.digest,
           },
@@ -343,12 +348,12 @@ describe('Supply storage and composition contract', () => {
     ).rejects.toMatchObject({ code: 'resource_retained', status: 409 });
 
     // Unpin v1.
-    const unpinned = await runAs(fixture, ownerId, (ctx) =>
+    const unpinned = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-pin'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 3,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           skillId: 'lint-helper',
           digest: null,
           expectedPinDigest: imported1.version.digest,
@@ -372,12 +377,12 @@ describe('Supply storage and composition contract', () => {
       .run(bundleId, fixture.workspaceId, JSON.stringify([imported1.version.digest]), TIME);
 
     await expect(
-      runAs(fixture, ownerId, (ctx) =>
+      runAs(fixture, ownerId, async (ctx) =>
         ops['catalog.skill-purge'](
           {
             workspaceId: fixture.workspaceId,
             requestId: randomUUID(),
-            expectedRevision: 4,
+            expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
             skillId: 'lint-helper',
             digest: imported1.version.digest,
           },
@@ -392,12 +397,12 @@ describe('Supply storage and composition contract', () => {
       .run(bundleId);
 
     // Purge v1 succeeds operationally (updating supply_payload_state without bumping catalog revision).
-    const purged = await runAs(fixture, ownerId, (ctx) =>
+    const purged = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-purge'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 4,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           skillId: 'lint-helper',
           digest: imported1.version.digest,
         },
@@ -418,12 +423,12 @@ describe('Supply storage and composition contract', () => {
     ).rejects.toThrow(OperationError);
 
     // Remove blocks future selection.
-    const removed = await runAs(fixture, ownerId, (ctx) =>
+    const removed = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-remove'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 4,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           skillId: 'lint-helper',
         },
         ctx
@@ -437,12 +442,12 @@ describe('Supply storage and composition contract', () => {
     const [ownerId, memberId] = members as [string, string];
 
     const v1Tree = skillTree('review-skill', 'Base version.');
-    const imported = await runAs(fixture, ownerId, (ctx) =>
+    const imported = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           displayName: 'Review Skill',
           activate: true,
           tree: v1Tree,
@@ -454,12 +459,13 @@ describe('Supply storage and composition contract', () => {
     // Member submits an inline candidate.
     const submitReqId = randomUUID();
     const v2Tree = skillTree('review-skill', 'Candidate version.');
+    const firstSubmission = await readFixtureSupplySet(fixture, 'workspace');
     const submitted = await runAs(fixture, memberId, (ctx) =>
       ops['catalog.skill-candidate-submit'](
         {
           workspaceId: fixture.workspaceId,
           requestId: submitReqId,
-          expectedRevision: 1,
+          expectedReadSet: firstSubmission,
           skillId: 'review-skill',
           baseDigest: imported.version.digest,
           summary: 'Improve review prompt',
@@ -478,7 +484,7 @@ describe('Supply storage and composition contract', () => {
         {
           workspaceId: fixture.workspaceId,
           requestId: submitReqId,
-          expectedRevision: 1,
+          expectedReadSet: firstSubmission,
           skillId: 'review-skill',
           baseDigest: imported.version.digest,
           summary: 'Improve review prompt',
@@ -491,12 +497,12 @@ describe('Supply storage and composition contract', () => {
 
     // Owner promotes the candidate and gets a real stored auditRef.
     const decideReqId = randomUUID();
-    const decided = await runAs(fixture, ownerId, (ctx) =>
+    const decided = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-candidate-decide'](
         {
           workspaceId: fixture.workspaceId,
           requestId: decideReqId,
-          expectedRevision: 2,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           candidateId: submitted.candidate.id,
           decision: 'promoted',
           expectedCurrentDigest: imported.version.digest,
@@ -565,12 +571,12 @@ describe('Supply storage and composition contract', () => {
       }
     );
 
-    const artifactSubmitted = await runAs(fixture, memberId, (ctx) =>
+    const artifactSubmitted = await runAs(fixture, memberId, async (ctx) =>
       ops['catalog.skill-candidate-submit'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 3,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           skillId: 'review-skill',
           baseDigest: submitted.candidate.candidateDigest,
           summary: 'From verified Artifact',
@@ -587,12 +593,12 @@ describe('Supply storage and composition contract', () => {
     expect(artifactSubmitted.revision).toBe(4);
 
     // Submitter withdraws their own candidate.
-    const withdrawn = await runAs(fixture, memberId, (ctx) =>
+    const withdrawn = await runAs(fixture, memberId, async (ctx) =>
       ops['catalog.skill-candidate-withdraw'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 4,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           candidateId: artifactSubmitted.candidate.id,
         },
         ctx
@@ -605,12 +611,12 @@ describe('Supply storage and composition contract', () => {
     const { fixture, members, ops } = setup(1);
     const [ownerId] = members as [string];
 
-    const createdMcp = await runAs(fixture, ownerId, (ctx) =>
+    const createdMcp = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.mcp-create'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           displayName: 'Docs MCP',
           allowedTools: ['search_docs'],
           declaration: {
@@ -624,12 +630,12 @@ describe('Supply storage and composition contract', () => {
     expect(createdMcp.entry.id).toBe('docs-mcp');
     expect(createdMcp.revision).toBe(1);
 
-    const stagedMcp = await runAs(fixture, ownerId, (ctx) =>
+    const stagedMcp = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.mcp-stage-version'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 1,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           mcpId: 'docs-mcp',
           displayName: 'Docs MCP',
           allowedTools: ['search_docs', 'read_doc'],
@@ -644,12 +650,12 @@ describe('Supply storage and composition contract', () => {
     expect(stagedMcp.revision).toBe(2);
     expect(stagedMcp.versionDigest).not.toBe(createdMcp.versionDigest);
 
-    const selectedMcp = await runAs(fixture, ownerId, (ctx) =>
+    const selectedMcp = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.mcp-select'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 2,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           mcpId: 'docs-mcp',
           digest: stagedMcp.versionDigest,
           expectedCurrentDigest: createdMcp.versionDigest,
@@ -659,12 +665,12 @@ describe('Supply storage and composition contract', () => {
     );
     expect(selectedMcp.revision).toBe(3);
 
-    const boundMcp = await runAs(fixture, ownerId, (ctx) =>
+    const boundMcp = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.mcp-binding'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 3,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           mcpId: 'docs-mcp',
           allowedTools: ['search_docs', 'read_doc'],
           bindingRevision: createdMcp.entry.bindingRevision,
@@ -677,12 +683,12 @@ describe('Supply storage and composition contract', () => {
     );
     expect(boundMcp.revision).toBe(4);
 
-    const removedMcp = await runAs(fixture, ownerId, (ctx) =>
+    const removedMcp = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.mcp-remove'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 4,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           mcpId: 'docs-mcp',
         },
         ctx
@@ -690,12 +696,12 @@ describe('Supply storage and composition contract', () => {
     );
     expect(removedMcp.revision).toBe(5);
 
-    const importedPlugin = await runAs(fixture, ownerId, (ctx) =>
+    const importedPlugin = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.plugin-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 5,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           install: true,
           tree: pluginTree('sample-plugin', 'Plugin supplied skill.'),
         },
@@ -729,12 +735,12 @@ describe('Supply storage and composition contract', () => {
     const { fixture, members, ops } = setup(1);
     const [ownerId] = members as [string];
 
-    const v1 = await runAs(fixture, ownerId, (ctx) =>
+    const v1 = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           displayName: 'Fail Closed Skill',
           activate: false,
           tree: skillTree('fail-closed-skill', 'v1'),
@@ -760,12 +766,12 @@ describe('Supply storage and composition contract', () => {
     );
 
     await expect(
-      runAs(fixture, ownerId, (ctx) =>
+      runAs(fixture, ownerId, async (ctx) =>
         ops['catalog.skill-purge'](
           {
             workspaceId: fixture.workspaceId,
             requestId: randomUUID(),
-            expectedRevision: 1,
+            expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
             skillId: v1.entry.id,
             digest: v1.version.digest,
           },
@@ -779,12 +785,12 @@ describe('Supply storage and composition contract', () => {
     const { fixture, members, ops } = setup(1);
     const [ownerId] = members as [string];
 
-    const v1 = await runAs(fixture, ownerId, (ctx) =>
+    const v1 = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           displayName: 'Pin Safety Skill',
           activate: true,
           tree: skillTree('pin-safety-skill', 'v1 body'),
@@ -800,13 +806,14 @@ describe('Supply storage and composition contract', () => {
        BEGIN SELECT RAISE(ABORT, 'admit_blocked'); END;`
     );
     const blockedReqId = randomUUID();
+    const beforePin = await readFixtureSupplySet(fixture, 'workspace');
     await expect(
       runAs(fixture, ownerId, (ctx) =>
         ops['catalog.skill-pin'](
           {
             workspaceId: fixture.workspaceId,
             requestId: blockedReqId,
-            expectedRevision: 1,
+            expectedReadSet: beforePin,
             skillId: v1.entry.id,
             digest: v1.version.digest,
             expectedPinDigest: null,
@@ -831,7 +838,7 @@ describe('Supply storage and composition contract', () => {
         {
           workspaceId: fixture.workspaceId,
           requestId: blockedReqId,
-          expectedRevision: 1,
+          expectedReadSet: beforePin,
           skillId: v1.entry.id,
           digest: v1.version.digest,
           expectedPinDigest: null,
@@ -842,12 +849,12 @@ describe('Supply storage and composition contract', () => {
     expect(pin1.revision).toBe(2);
 
     // Now block only the completion Audit after Commit 1 durably admitted the second pin.
-    const v2 = await runAs(fixture, ownerId, (ctx) =>
+    const v2 = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 2,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           displayName: 'Pin Safety Skill',
           activate: false,
           tree: skillTree('pin-safety-skill', 'v2 body'),
@@ -861,13 +868,14 @@ describe('Supply storage and composition contract', () => {
        BEGIN SELECT RAISE(ABORT, 'complete_blocked'); END;`
     );
     const interruptedPinReqId = randomUUID();
+    const beforeInterruptedPin = await readFixtureSupplySet(fixture, 'workspace');
     await expect(
       runAs(fixture, ownerId, (ctx) =>
         ops['catalog.skill-pin'](
           {
             workspaceId: fixture.workspaceId,
             requestId: interruptedPinReqId,
-            expectedRevision: 3,
+            expectedReadSet: beforeInterruptedPin,
             skillId: v1.entry.id,
             digest: v2.version.digest,
             expectedPinDigest: v1.version.digest,
@@ -909,7 +917,7 @@ describe('Supply storage and composition contract', () => {
           {
             workspaceId: fixture.workspaceId,
             requestId: interruptedPinReqId,
-            expectedRevision: 3,
+            expectedReadSet: beforeInterruptedPin,
             skillId: v1.entry.id,
             digest: v2.version.digest,
             expectedPinDigest: v1.version.digest,
@@ -929,12 +937,12 @@ describe('Supply storage and composition contract', () => {
     const { fixture, members, ops } = setup(2);
     const [ownerId, memberId] = members as [string, string];
 
-    const v1 = await runAs(fixture, ownerId, (ctx) =>
+    const v1 = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           displayName: 'Purge Safety Skill',
           activate: false,
           tree: skillTree('purge-safety-skill', 'v1 disposable'),
@@ -950,13 +958,14 @@ describe('Supply storage and composition contract', () => {
        BEGIN SELECT RAISE(ABORT, 'purge_complete_blocked'); END;`
     );
     const interruptedPurgeReqId = randomUUID();
+    const beforeInterruptedPurge = await readFixtureSupplySet(fixture, 'workspace');
     await expect(
       runAs(fixture, ownerId, (ctx) =>
         ops['catalog.skill-purge'](
           {
             workspaceId: fixture.workspaceId,
             requestId: interruptedPurgeReqId,
-            expectedRevision: 1,
+            expectedReadSet: beforeInterruptedPurge,
             skillId: v1.entry.id,
             digest: v1.version.digest,
           },
@@ -991,7 +1000,7 @@ describe('Supply storage and composition contract', () => {
           {
             workspaceId: fixture.workspaceId,
             requestId: interruptedPurgeReqId,
-            expectedRevision: 1,
+            expectedReadSet: beforeInterruptedPurge,
             skillId: v1.entry.id,
             digest: v1.version.digest,
           },
@@ -1007,7 +1016,7 @@ describe('Supply storage and composition contract', () => {
           {
             workspaceId: fixture.workspaceId,
             requestId: randomUUID(),
-            expectedRevision: 1,
+            expectedReadSet: beforeInterruptedPurge,
             displayName: 'Purge Safety Skill',
             activate: true,
             tree: skillTree('purge-safety-skill', 'v2 blocked by unconfirmed target'),
@@ -1024,7 +1033,7 @@ describe('Supply storage and composition contract', () => {
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 1,
+          expectedReadSet: beforeInterruptedPurge,
           displayName: 'Candidate Safety Skill',
           activate: true,
           tree: skillTree('candidate-safety-skill', 'v2 active'),
@@ -1032,12 +1041,22 @@ describe('Supply storage and composition contract', () => {
         ctx
       )
     );
-    const candidate = await runAs(fixture, memberId, (ctx) =>
+    const reviewedSkill = async () =>
+      (
+        await readWorkspaceCatalogOffMain(
+          fixture.dataRoot,
+          fixture.workspaceId,
+          CORE_CALLER,
+          undefined,
+          { confirmedTargetKeys: [`skill:${v2.entry.id}`] }
+        )
+      ).readSet;
+    const candidate = await runAs(fixture, memberId, async (ctx) =>
       ops['catalog.skill-candidate-submit'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 2,
+          expectedReadSet: await reviewedSkill(),
           skillId: v2.entry.id,
           baseDigest: v2.version.digest,
           summary: 'Propose v3',
@@ -1053,13 +1072,14 @@ describe('Supply storage and composition contract', () => {
        BEGIN SELECT RAISE(ABORT, 'decide_complete_blocked'); END;`
     );
     const interruptedDecideReqId = randomUUID();
+    const beforeDecision = await reviewedSkill();
     await expect(
       runAs(fixture, ownerId, (ctx) =>
         ops['catalog.skill-candidate-decide'](
           {
             workspaceId: fixture.workspaceId,
             requestId: interruptedDecideReqId,
-            expectedRevision: 3,
+            expectedReadSet: beforeDecision,
             candidateId: candidate.candidate.id,
             decision: 'promoted',
             expectedCurrentDigest: v2.version.digest,
@@ -1111,7 +1131,7 @@ describe('Supply storage and composition contract', () => {
           {
             workspaceId: fixture.workspaceId,
             requestId: interruptedDecideReqId,
-            expectedRevision: 3,
+            expectedReadSet: beforeDecision,
             candidateId: candidate.candidate.id,
             decision: 'promoted',
             expectedCurrentDigest: v2.version.digest,
@@ -1130,7 +1150,7 @@ describe('Supply storage and composition contract', () => {
     const mcpCreateInput = {
       workspaceId: fixture.workspaceId,
       requestId: sharedReqId,
-      expectedRevision: 0,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       displayName: 'Docs MCP',
       allowedTools: ['search_docs'],
       declaration: { kind: 'http' as const, endpoint: 'https://mcp.example.test/v1' },
@@ -1152,11 +1172,11 @@ describe('Supply storage and composition contract', () => {
 
     // Reusing the same requestId with a different displayName and base revision refuses idempotency_key_conflict.
     await expect(
-      runAs(fixture, ownerId, (ctx) =>
+      runAs(fixture, ownerId, async (ctx) =>
         ops['catalog.mcp-create'](
           {
             ...mcpCreateInput,
-            expectedRevision: 1,
+            expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
             displayName: 'Different MCP',
           },
           ctx
@@ -1168,7 +1188,7 @@ describe('Supply storage and composition contract', () => {
     const stageInput = {
       workspaceId: fixture.workspaceId,
       requestId: sharedReqId,
-      expectedRevision: 1,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       mcpId: 'docs-mcp',
       displayName: 'Docs MCP',
       allowedTools: ['search_docs', 'read_doc'],
@@ -1197,7 +1217,7 @@ describe('Supply storage and composition contract', () => {
     const selectInput = {
       workspaceId: fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 2,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       mcpId: 'docs-mcp',
       digest: staged.versionDigest,
       expectedCurrentDigest: created.versionDigest,
@@ -1220,7 +1240,7 @@ describe('Supply storage and composition contract', () => {
     const bindingInput = {
       workspaceId: fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 3,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       mcpId: 'docs-mcp',
       allowedTools: ['search_docs', 'read_doc'],
       bindingRevision: created.entry.bindingRevision,
@@ -1247,7 +1267,7 @@ describe('Supply storage and composition contract', () => {
     const removeInput = {
       workspaceId: fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 4,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       mcpId: 'docs-mcp',
     };
     const removed = await runAs(fixture, ownerId, (ctx) =>
@@ -1260,8 +1280,11 @@ describe('Supply storage and composition contract', () => {
     ).toBe(5);
     expect(runtimeConfig.reloads).toBe(5);
     await expect(
-      runAs(fixture, ownerId, (ctx) =>
-        ops['catalog.mcp-remove']({ ...removeInput, expectedRevision: 5 }, ctx)
+      runAs(fixture, ownerId, async (ctx) =>
+        ops['catalog.mcp-remove'](
+          { ...removeInput, expectedReadSet: await readFixtureSupplySet(fixture, 'workspace') },
+          ctx
+        )
       )
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
 
@@ -1284,7 +1307,7 @@ describe('Supply storage and composition contract', () => {
     const pluginInput = {
       workspaceId: fixture.workspaceId,
       requestId: randomUUID(),
-      expectedRevision: 5,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       install: true,
       tree: pluginWithDiagnosticTree,
     };
@@ -1317,10 +1340,11 @@ describe('Supply storage and composition contract', () => {
 
     const importReqId = randomUUID();
     const v1Tree = skillTree('expiry-skill', 'v1 durable body');
+    const originalReview = await readFixtureSupplySet(fixture, 'workspace');
     const importInput = {
       workspaceId: fixture.workspaceId,
       requestId: importReqId,
-      expectedRevision: 0,
+      expectedReadSet: originalReview,
       displayName: 'Expiry Skill',
       activate: true,
       tree: v1Tree,
@@ -1347,12 +1371,12 @@ describe('Supply storage and composition contract', () => {
     );
 
     // Advance the catalog to revision 2 so replay cannot rely on current catalog revision.
-    const v2 = await runAs(fixture, ownerId, (ctx) =>
+    const v2 = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 1,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           displayName: 'Expiry Skill',
           activate: true,
           tree: skillTree('expiry-skill', 'v2 newer body'),
@@ -1398,7 +1422,7 @@ describe('Supply storage and composition contract', () => {
     const selectInput = {
       workspaceId: fixture.workspaceId,
       requestId: selectReqId,
-      expectedRevision: 2,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       skillId: v1.entry.id,
       digest: v1.version.digest,
       expectedCurrentDigest: v2.version.digest,
@@ -1432,7 +1456,7 @@ describe('Supply storage and composition contract', () => {
     const remoteInput = {
       workspaceId: fixture.workspaceId,
       requestId: importReqId,
-      expectedRevision: 0,
+      expectedReadSet: originalReview,
       displayName: 'Expiry Skill',
       activate: true,
       source: 'https://invalid.example.test/unreachable-repo.git',
@@ -1457,7 +1481,7 @@ describe('Supply storage and composition contract', () => {
           {
             workspaceId: fixture.workspaceId,
             requestId: randomUUID(),
-            expectedRevision: 0,
+            expectedReadSet: initial.readSet,
             displayName: 'Off Main Skill',
             activate: true,
             tree: skillTree('off-main-skill', 'v1 off main'),
@@ -1465,12 +1489,12 @@ describe('Supply storage and composition contract', () => {
           admittedCtx
         )
       );
-      const imported2 = await runAs(fixture, ownerId, (admittedCtx) =>
+      const imported2 = await runAs(fixture, ownerId, async (admittedCtx) =>
         ops['catalog.skill-import'](
           {
             workspaceId: fixture.workspaceId,
             requestId: randomUUID(),
-            expectedRevision: 1,
+            expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
             displayName: 'Off Main Skill',
             activate: false,
             tree: skillTree('off-main-skill', 'v2 off main'),
@@ -1545,12 +1569,12 @@ describe('Supply storage and composition contract', () => {
     const { fixture, members, ops } = setup(2);
     const [ownerId, memberId] = members as [string, string];
 
-    const v1 = await runAs(fixture, ownerId, (ctx) =>
+    const v1 = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.skill-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           displayName: 'Decision Key Skill',
           activate: true,
           tree: skillTree('decision-key-skill', 'base'),
@@ -1558,12 +1582,12 @@ describe('Supply storage and composition contract', () => {
         ctx
       )
     );
-    const cand1 = await runAs(fixture, memberId, (ctx) =>
+    const cand1 = await runAs(fixture, memberId, async (ctx) =>
       ops['catalog.skill-candidate-submit'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 1,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           skillId: v1.entry.id,
           baseDigest: v1.version.digest,
           summary: 'First candidate',
@@ -1576,7 +1600,7 @@ describe('Supply storage and composition contract', () => {
     const decideInput = {
       workspaceId: fixture.workspaceId,
       requestId: decideReqId,
-      expectedRevision: 2,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       candidateId: cand1.candidate.id,
       decision: 'promoted' as const,
       expectedCurrentDigest: v1.version.digest,
@@ -1637,12 +1661,12 @@ describe('Supply storage and composition contract', () => {
     ).rejects.toMatchObject({ code: 'skill_candidate_decision_failed', status: 404 });
 
     // Same ordering for candidate withdrawal (live conflict, expired conflict, exact replay, and fresh 404).
-    const cand2 = await runAs(fixture, memberId, (ctx) =>
+    const cand2 = await runAs(fixture, memberId, async (ctx) =>
       ops['catalog.skill-candidate-submit'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 3,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           skillId: v1.entry.id,
           baseDigest: cand1.candidate.candidateDigest,
           summary: 'Second candidate',
@@ -1655,7 +1679,7 @@ describe('Supply storage and composition contract', () => {
     const withdrawInput = {
       workspaceId: fixture.workspaceId,
       requestId: withdrawReqId,
-      expectedRevision: 4,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       candidateId: cand2.candidate.id,
     };
     const withdrawn = await runAs(fixture, memberId, (ctx) =>
@@ -1729,7 +1753,7 @@ describe('Supply storage and composition contract', () => {
     const interruptedServerReqId = randomUUID();
     const serverCreateInput = {
       requestId: interruptedServerReqId,
-      expectedRevision: 0,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
       displayName: 'Interrupted Tool',
       allowedTools: [] as string[],
       declaration: { kind: 'http' as const, endpoint: 'https://interrupted.example.test/mcp' },
@@ -1799,7 +1823,7 @@ describe('Supply storage and composition contract', () => {
       requestId: interruptedConnectorReqId,
       catalogScope: { kind: 'workspace' as const, workspaceId: fixture.workspaceId },
       entryId: 'interrupted-conn',
-      expectedRevision: 0,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       declaration: interruptedDeclaration,
     };
     const wsTarget = await workspaceTarget(fixture.dataRoot, fixture.workspaceId, {
@@ -1832,7 +1856,7 @@ describe('Supply storage and composition contract', () => {
       sender,
       command: {
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         displayName: 'Protected Tool',
         allowedTools: [],
         declaration: { kind: 'http', endpoint: 'https://protected.example.test/mcp' },
@@ -1870,7 +1894,7 @@ describe('Supply storage and composition contract', () => {
     // Two distinct administrators may use the same Server request UUID independently.
     const cmdA = {
       requestId: sharedReqId,
-      expectedRevision: 0,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
       displayName: 'Admin A Tool',
       allowedTools: [] as string[],
       declaration: { kind: 'http' as const, endpoint: 'https://admin-a.example.test/mcp' },
@@ -1885,7 +1909,7 @@ describe('Supply storage and composition contract', () => {
 
     const cmdB = {
       requestId: sharedReqId,
-      expectedRevision: 1,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
       displayName: 'Admin B Tool',
       allowedTools: [] as string[],
       declaration: { kind: 'http' as const, endpoint: 'https://admin-b.example.test/mcp' },
@@ -1953,12 +1977,12 @@ describe('Supply storage and composition contract', () => {
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict', status: 409 });
 
     // Workspace revision-only replay (skill-select) also verifies canonical catalog presence.
-    const importRes = await runAs(fixture, adminA, (ctx) =>
+    const importRes = await runAs(fixture, adminA, async (ctx) =>
       ops['catalog.skill-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           displayName: 'Replay Check Skill',
           activate: true,
           tree: skillTree('replay-check-skill', 'v1 body'),
@@ -1973,7 +1997,7 @@ describe('Supply storage and composition contract', () => {
       skillId: importRes.entry.id,
       digest: importRes.version.digest,
       expectedCurrentDigest: importRes.version.digest,
-      expectedRevision: 1,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
     };
     const selected = await runAs(fixture, adminA, (ctx) =>
       ops['catalog.skill-select'](selectInput, ctx)
@@ -1996,7 +2020,7 @@ describe('Supply storage and composition contract', () => {
       sender: senderA,
       command: {
         requestId: randomUUID(),
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         id: 'srv-bind-check',
         displayName: 'Server Binding Check',
         allowedTools: ['search'],
@@ -2008,7 +2032,7 @@ describe('Supply storage and composition contract', () => {
     const srvUpdateCmd = {
       requestId: randomUUID(),
       mcpId: 'srv-bind-check',
-      expectedRevision: 1,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
       bindingRevision: 1,
       allowedTools: ['search'],
       enabled: false,
@@ -2038,7 +2062,7 @@ describe('Supply storage and composition contract', () => {
       command: {
         ...srvUpdateCmd,
         requestId: randomUUID(),
-        expectedRevision: 2,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         bindingRevision: 2,
         timeoutMs: 9123,
       },
@@ -2065,7 +2089,7 @@ describe('Supply storage and composition contract', () => {
       command: {
         requestId: randomUUID(),
         mcpId: 'srv-bind-check',
-        expectedRevision: 3,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
       },
     });
     expect(srvRemoved.value.revision).toBe(4);
@@ -2080,12 +2104,12 @@ describe('Supply storage and composition contract', () => {
     expect((await readServerCatalogOffMain(fixture.dataRoot, callerA)).revision).toBe(4);
 
     // 2. Workspace scope: same later-change preservation on catalog.mcp-binding replay.
-    const createdWs = await runAs(fixture, adminA, (ctx) =>
+    const createdWs = await runAs(fixture, adminA, async (ctx) =>
       ops['catalog.mcp-create'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           id: 'ws-bind-check',
           displayName: 'Workspace Binding Check',
           allowedTools: ['search'],
@@ -2100,7 +2124,7 @@ describe('Supply storage and composition contract', () => {
       workspaceId: fixture.workspaceId,
       requestId: randomUUID(),
       mcpId: 'ws-bind-check',
-      expectedRevision: 1,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       bindingRevision: 1,
       allowedTools: ['search'],
       enabled: false,
@@ -2112,12 +2136,12 @@ describe('Supply storage and composition contract', () => {
     );
     expect(wsUpdated.revision).toBe(2);
 
-    const wsLaterUpdate = await runAs(fixture, adminA, (ctx) =>
+    const wsLaterUpdate = await runAs(fixture, adminA, async (ctx) =>
       ops['catalog.mcp-binding'](
         {
           ...wsUpdateInput,
           requestId: randomUUID(),
-          expectedRevision: 2,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           bindingRevision: 2,
           timeoutMs: 9123,
         },
@@ -2139,13 +2163,13 @@ describe('Supply storage and composition contract', () => {
       9123
     );
 
-    const wsRemoved = await runAs(fixture, adminA, (ctx) =>
+    const wsRemoved = await runAs(fixture, adminA, async (ctx) =>
       ops['catalog.mcp-remove'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
           mcpId: 'ws-bind-check',
-          expectedRevision: 3,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         },
         ctx
       )
@@ -2250,7 +2274,7 @@ describe('Supply storage and composition contract', () => {
         requestId: randomUUID(),
         catalogScope,
         entryId,
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         declaration: declV1,
         ...serverStageReview(entryId, 'US', declV1),
       },
@@ -2262,7 +2286,7 @@ describe('Supply storage and composition contract', () => {
       requestId: randomUUID(),
       catalogScope,
       entryId,
-      expectedRevision: 1,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
       versionDigest: stagedV1.value.versionDigest,
       connection: makeConnection('US'),
       ...serverSelectReview(entryId, 'US', declV1),
@@ -2281,7 +2305,7 @@ describe('Supply storage and composition contract', () => {
       requestId: randomUUID(),
       catalogScope,
       entryId,
-      expectedRevision: 2,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
       versionDigest: stagedV1.value.versionDigest,
       connection: makeConnection('EU'),
       ...serverSelectReview(entryId, 'EU', declV1),
@@ -2312,7 +2336,7 @@ describe('Supply storage and composition contract', () => {
         requestId: randomUUID(),
         catalogScope,
         entryId,
-        expectedRevision: 3,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         declaration: declV2,
         ...serverStageReview(entryId, 'EU', declV2),
       },
@@ -2323,7 +2347,7 @@ describe('Supply storage and composition contract', () => {
       requestId: randomUUID(),
       catalogScope,
       entryId,
-      expectedRevision: 4,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
       versionDigest: stagedV2.value.versionDigest,
       connection: makeConnection('EU'),
       ...serverSelectReview(entryId, 'EU', declV2),
@@ -2345,7 +2369,7 @@ describe('Supply storage and composition contract', () => {
         requestId: randomUUID(),
         catalogScope,
         entryId,
-        expectedRevision: 5,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         versionDigest: stagedV2.value.versionDigest,
         connection: makeConnection('SEA'),
         ...serverSelectReview(entryId, 'SEA', declV2),
@@ -2381,7 +2405,7 @@ describe('Supply storage and composition contract', () => {
       requestId: randomUUID(),
       catalogScope,
       entryId,
-      expectedRevision: 6,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
     };
     const disabled = await disableOrRemoveConnectorOffMain(fixture.dataRoot, {
       kind: 'disable',
@@ -2399,7 +2423,7 @@ describe('Supply storage and composition contract', () => {
         requestId: randomUUID(),
         catalogScope,
         entryId,
-        expectedRevision: 7,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
       },
     });
     expect(removed.value.revision).toBe(8);
@@ -2497,12 +2521,12 @@ describe('Supply storage and composition contract', () => {
     //    must return exact owner-supported invalid_request (400), save nothing, and omit command/arguments.
     let wsWriteErr: unknown;
     try {
-      await runAs(fixture, ownerId, (ctx) =>
+      await runAs(fixture, ownerId, async (ctx) =>
         ops['catalog.mcp-create'](
           {
             workspaceId: fixture.workspaceId,
             requestId: randomUUID(),
-            expectedRevision: 0,
+            expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
             displayName: 'Retired Stdio',
             allowedTools: ['echo'],
             declaration: {
@@ -2533,7 +2557,7 @@ describe('Supply storage and composition contract', () => {
       await serverOps['administration.server-mcp-create'](
         {
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
           displayName: 'Retired Server Stdio',
           allowedTools: ['echo'],
           declaration: {
@@ -2582,12 +2606,12 @@ describe('Supply storage and composition contract', () => {
         ).toString('base64'),
       },
     ];
-    const imported = await runAs(fixture, ownerId, (ctx) =>
+    const imported = await runAs(fixture, ownerId, async (ctx) =>
       ops['catalog.plugin-import'](
         {
           workspaceId: fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           install: true,
           tree: mixedPlugin,
         },
@@ -2690,12 +2714,12 @@ describe('Supply storage and composition contract', () => {
     expect(srvReadErrText).not.toContain('--offline');
 
     // An unrelated Workspace on the same deployment with an HTTP MCP entry continues to work on catalog.read.
-    await runAs(damagedSrv.fixture, damagedSrvAdminId, (ctx) =>
+    await runAs(damagedSrv.fixture, damagedSrvAdminId, async (ctx) =>
       damagedSrv.ops['catalog.mcp-create'](
         {
           workspaceId: damagedSrv.fixture.workspaceId,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(damagedSrv.fixture, 'workspace'),
           displayName: 'Sibling HTTP',
           allowedTools: ['echo'],
           declaration: { kind: 'http', endpoint: 'https://sibling.example.test/mcp' },
@@ -2755,7 +2779,6 @@ describe('Supply storage and composition contract', () => {
         },
       ],
     };
-    const policy = await readSupplyPolicy(fixture.dataRoot);
     const wsStageDigest = computeConnectorProposalDigest({
       entryId: 'records-ws',
       endpoint,
@@ -2765,18 +2788,18 @@ describe('Supply storage and composition contract', () => {
     // Workspace-scoped http-openapi staging MUST be refused both with Server review fields
     // (rejected by Workspace strict schema before write) and without them (rejected by
     // requireConnectorReview Server-only guard), leaving Workspace revision and records unchanged.
+    const beforeStage = await readFixtureSupplySet(fixture, 'workspace');
     await expect(
       runAs(fixture, adminId, (ctx) =>
         serverOps['administration.connector-stage'](
           {
             catalogScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
             entryId: 'records-ws',
-            expectedRevision: 0,
+            expectedReadSet: beforeStage,
             requestId: randomUUID(),
             declaration,
             proposedEndpoint: endpoint,
             expectedProposalDigest: wsStageDigest,
-            expectedPolicyWrites: policy.writes,
           },
           { ...ctx, caller: { kind: 'user', userId: adminId, isDeploymentAdministrator: true } }
         )
@@ -2789,7 +2812,7 @@ describe('Supply storage and composition contract', () => {
           {
             catalogScope: { kind: 'workspace', workspaceId: fixture.workspaceId },
             entryId: 'records-ws',
-            expectedRevision: 0,
+            expectedReadSet: beforeStage,
             requestId: randomUUID(),
             declaration,
           },
@@ -2828,12 +2851,11 @@ describe('Supply storage and composition contract', () => {
       {
         catalogScope: { kind: 'server' },
         entryId: 'records-srv',
-        expectedRevision: 0,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
         requestId: randomUUID(),
         declaration,
         proposedEndpoint: endpoint,
         expectedProposalDigest: srvStageDigest,
-        expectedPolicyWrites: policy.writes,
       },
       srvCtx
     );

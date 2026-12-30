@@ -40,7 +40,7 @@ import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { ensureLayout, readDataRootLayoutMarker, userDbPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { userTarget, workspaceTarget } from '../storage/workspace-target.js';
-import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { openRuntimeConfig, reviewConfigWrite } from '../test-support/runtime-config.js';
 import { fixtureMaterial, installWorkspaceMoveCopy } from '../test-support/vault-values.js';
 import {
   createLocalWorkspaceFixture,
@@ -1093,43 +1093,46 @@ describe('the key of a provider', () => {
         const current = await read();
         const document = { ...(current.document as Record<string, unknown>) };
         const secretRef = id ? `vault://${id}` : await openaiSecretRef();
-        await standing.client.operations['config.apply']({
-          key: OPENAI_PROVIDER_KEY,
-          expectedRevisionId: current.currentRevisionId,
-          text: providerApplyText(document, { kind: 'vault-key', secretRef }),
-          remove: false,
-          reason: 'Point openai at the reviewed vault key.',
-          requestId: randomUUID(),
-          targetGeneration: current.targetGeneration,
-        });
+        await standing.client.operations['config.apply'](
+          await reviewConfigWrite(standing.client.operations, {
+            key: OPENAI_PROVIDER_KEY,
+            expectedReadSet: current.readSet,
+            text: providerApplyText(document, { kind: 'vault-key', secretRef }),
+            remove: false,
+            reason: 'Point openai at the reviewed vault key.',
+            requestId: randomUUID(),
+          })
+        );
       },
       writeWithoutVault: async () => {
         const current = await read();
         const document = { ...(current.document as Record<string, unknown>) };
-        await standing.client.operations['config.apply']({
-          key: OPENAI_PROVIDER_KEY,
-          expectedRevisionId: current.currentRevisionId,
-          text: providerApplyText(document, { kind: 'none' }),
-          remove: false,
-          reason: 'Clear the openai vault key.',
-          requestId: randomUUID(),
-          targetGeneration: current.targetGeneration,
-        });
+        await standing.client.operations['config.apply'](
+          await reviewConfigWrite(standing.client.operations, {
+            key: OPENAI_PROVIDER_KEY,
+            expectedReadSet: current.readSet,
+            text: providerApplyText(document, { kind: 'none' }),
+            remove: false,
+            reason: 'Clear the openai vault key.',
+            requestId: randomUUID(),
+          })
+        );
       },
       remove: async () => {
         const current = await read();
-        await standing.client.operations['config.apply']({
-          key: OPENAI_PROVIDER_KEY,
-          expectedRevisionId: current.currentRevisionId,
-          text: null,
-          remove: true,
-          reason: 'Remove the openai provider.',
-          requestId: randomUUID(),
-          targetGeneration: current.targetGeneration,
-          ...(current.providerKeyBinding
-            ? { expectedProviderKey: current.providerKeyBinding }
-            : {}),
-        });
+        await standing.client.operations['config.apply'](
+          await reviewConfigWrite(standing.client.operations, {
+            key: OPENAI_PROVIDER_KEY,
+            expectedReadSet: current.readSet,
+            text: null,
+            remove: true,
+            reason: 'Remove the openai provider.',
+            requestId: randomUUID(),
+            ...(current.providerKeyBinding
+              ? { expectedProviderKey: current.providerKeyBinding }
+              : {}),
+          })
+        );
       },
       stop: standing.stop,
     };

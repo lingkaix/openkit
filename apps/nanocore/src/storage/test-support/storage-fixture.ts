@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { applyControlBetterAuthInTx } from '../../auth/better-auth-native.js';
+import { readResourceCatalogOffMain } from '../../catalog/supply-storage.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
   registerLoadedServerPolicy,
@@ -13,6 +14,7 @@ import { controlStoreFor } from '../control-store.js';
 import { shutdownCoreStorageClient } from '../core-write-entry.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from '../fs-layout.js';
 import { applyNativeScopeMigrations } from '../migrate.js';
+import { CORE_CALLER } from '../storage-caller.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 
@@ -25,6 +27,13 @@ export interface StorageFixture {
   readonly core: Database.Database;
   readonly workspace: Database.Database;
   readonly close: () => Promise<void>;
+}
+
+/* Reads the review once for the caller to keep across attempts of the same command. */
+export async function readFixtureSupplySet(fixture: StorageFixture, scope: 'workspace' | 'server') {
+  const owner =
+    scope === 'workspace' ? { kind: scope, workspaceId: fixture.workspaceId } : { kind: scope };
+  return (await readResourceCatalogOffMain(fixture.dataRoot, owner, CORE_CALLER)).readSet;
 }
 
 function openBaseline(path: string, family: 'core' | 'user' | 'workspace'): Database.Database {

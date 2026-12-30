@@ -169,18 +169,22 @@ it('binds a real Agent revision to its own decision, actor, reviewed effects and
       const grant = authorizeConfigPublicationInTx(ctx, input);
       grant.check(member);
       const now = new Date().toISOString();
-      const links = grant.record({ ...ctx, tx, readTx: ctx.tx, now }, member);
       publishConfigRevisionInTx(tx, agentKindDescriptor, {
         key,
         document,
-        expectedRevisionId: null,
+        expectedReadSet: {
+          expectedRevision: null,
+          targetGeneration: member.targetGeneration,
+          dependencies: [],
+        },
+        resolvedDependencies: [],
         proposer: input.actorRef,
         reason: 'Create the selected Agent',
         publishedAt: now,
         targetGeneration: member.targetGeneration,
         requestKey: input.requestId,
         inputHash: member.inputHash,
-        ...links,
+        recordDecision: () => grant.record({ ...ctx, tx, readTx: ctx.tx, now }, member),
       });
       beforeCommit = grant.beforeCommit;
     },
@@ -657,18 +661,23 @@ it('commits workspace.settings/default for a non-admin member with workspace.con
         };
         grant.check(memberChange);
         const nowIso = new Date().toISOString();
-        const links = grant.record({ ...ctx, tx, readTx: ctx.tx, now: nowIso }, memberChange);
         publishConfigRevisionInTx(tx, workspaceSettingsKindDescriptor, {
           key: allowedWsKey,
           document: wsDoc,
-          expectedRevisionId: null,
+          expectedReadSet: {
+            expectedRevision: null,
+            targetGeneration: memberChange.targetGeneration,
+            dependencies: [],
+          },
+          resolvedDependencies: [],
           proposer: allowedInput.actorRef,
           reason: 'Member saves Workspace settings.',
           publishedAt: nowIso,
           targetGeneration: memberChange.targetGeneration,
           requestKey: allowedReqId,
           inputHash: memberChange.inputHash,
-          ...links,
+          recordDecision: () =>
+            grant.record({ ...ctx, tx, readTx: ctx.tx, now: nowIso }, memberChange),
         });
         allowedBeforeCommit = grant.beforeCommit;
       },
@@ -753,18 +762,23 @@ it('commits workspace.settings/default for a non-admin member with workspace.con
             };
             grant.check(memberChange);
             const nowIso = new Date().toISOString();
-            const links = grant.record({ ...ctx, tx, readTx: ctx.tx, now: nowIso }, memberChange);
             publishConfigRevisionInTx(tx, workspaceSettingsKindDescriptor, {
               key: wsKey,
               document: wsDoc,
-              expectedRevisionId: null,
+              expectedReadSet: {
+                expectedRevision: null,
+                targetGeneration: memberChange.targetGeneration,
+                dependencies: [],
+              },
+              resolvedDependencies: [],
               proposer: lostInput.actorRef,
               reason: 'Must roll back when authority is lost before commit.',
               publishedAt: nowIso,
               targetGeneration: memberChange.targetGeneration,
               requestKey: lostReqId,
               inputHash: memberChange.inputHash,
-              ...links,
+              recordDecision: () =>
+                grant.record({ ...ctx, tx, readTx: ctx.tx, now: nowIso }, memberChange),
             });
             expect(tx.all('SELECT decision_id FROM permission_decisions')).toHaveLength(1);
             grant.beforeCommit();
@@ -878,18 +892,23 @@ it('commits own user.preferences/default for a non-admin User and rolls back rev
           };
           grant.check(memberChange);
           const nowIso = new Date().toISOString();
-          const links = grant.record({ ...ctx, tx, readTx: ctx.tx, now: nowIso }, memberChange);
           publishConfigRevisionInTx(tx, userPreferencesKindDescriptor, {
             key: allowedUserKey,
             document: userDoc,
-            expectedRevisionId: null,
+            expectedReadSet: {
+              expectedRevision: null,
+              targetGeneration: memberChange.targetGeneration,
+              dependencies: [],
+            },
+            resolvedDependencies: [],
             proposer: allowedInput.actorRef,
             reason: 'User saves own preferences.',
             publishedAt: nowIso,
             targetGeneration: memberChange.targetGeneration,
             requestKey: allowedReqId,
             inputHash: memberChange.inputHash,
-            ...links,
+            recordDecision: () =>
+              grant.record({ ...ctx, tx, readTx: ctx.tx, now: nowIso }, memberChange),
           });
           allowedBeforeCommit = grant.beforeCommit;
         },
@@ -980,18 +999,23 @@ it('commits own user.preferences/default for a non-admin User and rolls back rev
               };
               grant.check(memberChange);
               const nowIso = new Date().toISOString();
-              const links = grant.record({ ...ctx, tx, readTx: ctx.tx, now: nowIso }, memberChange);
               publishConfigRevisionInTx(tx, userPreferencesKindDescriptor, {
                 key: userKey,
                 document: userDoc,
-                expectedRevisionId: null,
+                expectedReadSet: {
+                  expectedRevision: null,
+                  targetGeneration: memberChange.targetGeneration,
+                  dependencies: [],
+                },
+                resolvedDependencies: [],
                 proposer: lostInput.actorRef,
                 reason: 'Must roll back when User authority is lost before commit.',
                 publishedAt: nowIso,
                 targetGeneration: memberChange.targetGeneration,
                 requestKey: lostReqId,
                 inputHash: memberChange.inputHash,
-                ...links,
+                recordDecision: () =>
+                  grant.record({ ...ctx, tx, readTx: ctx.tx, now: nowIso }, memberChange),
               });
               expect(tx.all('SELECT decision_id FROM permission_decisions')).toHaveLength(1);
               grant.beforeCommit();

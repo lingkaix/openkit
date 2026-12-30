@@ -24,7 +24,11 @@ import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import type { StorageWriteTx } from './control-store.js';
 import { workspaceLiveDir } from './fs-layout.js';
 import type { StorageCaller } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  readFixtureSupplySet,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 
 // S2 §4.8, A-STO-43, d762defc: live SQLite Supply snapshot projection via projectCommittedSupplyMcpSnapshot,
 // catalog.mcp-create / catalog.mcp-binding immediate activation & restart continuity with zero catalog.json,
@@ -118,7 +122,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
       );
 
     // 1. Create two HTTP MCP servers through public catalog.mcp-create (zero catalog.json on disk).
-    const createdEcho = await runWs(() =>
+    await runWs(async () =>
       ops['catalog.mcp-create'](
         {
           workspaceId,
@@ -127,12 +131,12 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
           displayName: 'Echo Server',
           allowedTools: ['echo'],
           declaration: { kind: 'http', endpoint: 'http://127.0.0.1:41901/mcp' },
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         },
         ctx
       )
     );
-    const createdBeta = await runWs(() =>
+    await runWs(async () =>
       ops['catalog.mcp-create'](
         {
           workspaceId,
@@ -141,7 +145,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
           displayName: 'Beta Server',
           allowedTools: ['beta'],
           declaration: { kind: 'http', endpoint: 'http://127.0.0.1:41902/mcp' },
-          expectedRevision: createdEcho.revision,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         },
         ctx
       )
@@ -182,7 +186,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
           workspaceId,
           requestId: randomUUID(),
           mcpId: 'mcp-echo',
-          expectedRevision: createdBeta.revision,
+          expectedReadSet: beforeReauth.readSet,
           bindingRevision: echoBinding.revision,
           allowedTools: ['echo'],
           enabled: true,
@@ -264,7 +268,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
         fn
       );
 
-    const created = await runWs(() =>
+    await runWs(async () =>
       ops['catalog.mcp-create'](
         {
           workspaceId,
@@ -273,7 +277,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
           displayName: 'Echo Server',
           allowedTools: ['echo'],
           declaration: { kind: 'http', endpoint: 'http://127.0.0.1:41903/mcp' },
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         },
         ctx
       )
@@ -288,7 +292,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
           workspaceId,
           requestId: randomUUID(),
           mcpId: 'mcp-echo',
-          expectedRevision: created.revision,
+          expectedReadSet: initialDoc.readSet,
           bindingRevision: binding1.revision,
           allowedTools: ['echo'],
           enabled: true,
@@ -334,7 +338,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
             workspaceId,
             requestId: randomUUID(),
             mcpId: 'mcp-echo',
-            expectedRevision: beforeDisable.revision,
+            expectedReadSet: beforeDisable.readSet,
             bindingRevision: binding2.revision,
             allowedTools: ['echo'],
             enabled: false,

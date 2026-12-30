@@ -12,7 +12,14 @@ import {
 } from '../config/fresh-core-defaults.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
-import { disposeCores, fixtureRoot, ok, startCore } from '../test-support/core-process.js';
+import {
+  disposeCores,
+  fixtureRoot,
+  ok,
+  readStandingConfig,
+  reviewStandingRemoval,
+  startCore,
+} from '../test-support/core-process.js';
 import { controlStoreFor } from './control-store.js';
 import { openCoreDbWithIntegrityCheck } from './db.js';
 import { coreDbPath, ensureLayout, readDataRootLayoutMarker } from './fs-layout.js';
@@ -42,8 +49,13 @@ describe('Fresh Core shipped defaults initialization (wave2-l3-1228 74b0f40a / S
     const first = await startCore({ dataRoot });
     let initialOpenAiRevisionId: string;
     let initialCodexRevisionId: string;
-    let initialOpencodeRevisionId: string;
-    let initialOpencodeGeneration: string;
+    const opencodeKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: 'agent_opencode_server',
+    } as const;
+    let opencodeSet: Awaited<ReturnType<typeof reviewStandingRemoval>>;
     let deploymentId: string;
 
     try {
@@ -111,22 +123,11 @@ describe('Fresh Core shipped defaults initialization (wave2-l3-1228 74b0f40a / S
           },
         })
       ) as { readonly currentRevisionId: string };
-      const opencodeRead = ok(
-        await first.call('config.read', {
-          key: {
-            scopeKind: 'server',
-            ownerId: 'server',
-            kind: 'agent',
-            instanceId: 'agent_opencode_server',
-          },
-        })
-      ) as { readonly currentRevisionId: string; readonly targetGeneration: string };
-
+      const opencodeRead = await readStandingConfig(first, {}, opencodeKey);
       expect(openAiRead.selectedRevision.origin).toBe('shipped-defaults');
       initialOpenAiRevisionId = openAiRead.currentRevisionId;
       initialCodexRevisionId = codexRead.currentRevisionId;
-      initialOpencodeRevisionId = opencodeRead.currentRevisionId;
-      initialOpencodeGeneration = opencodeRead.targetGeneration;
+      opencodeSet = await reviewStandingRemoval(first, {}, opencodeKey, opencodeRead);
     } finally {
       expect(await first.stop()).toBe(0);
     }
@@ -207,14 +208,8 @@ describe('Fresh Core shipped defaults initialization (wave2-l3-1228 74b0f40a / S
           'config.apply',
           {
             requestId: removeReqId,
-            key: {
-              scopeKind: 'server',
-              ownerId: 'server',
-              kind: 'agent',
-              instanceId: 'agent_opencode_server',
-            },
-            targetGeneration: initialOpencodeGeneration,
-            expectedRevisionId: initialOpencodeRevisionId,
+            key: opencodeKey,
+            expectedReadSet: opencodeSet,
             text: null,
             remove: true,
             reason: 'Operator intentionally removed OpenCode Agent',

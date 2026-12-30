@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -53,6 +54,7 @@ import { configStorageOperations } from '../storage-operations/config.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { finishDeclaredShutdown } from '../test-support/declared-shutdown.js';
 import { openNotebook } from '../test-support/notebook.js';
+import { reviewConfigWrite } from '../test-support/runtime-config.js';
 import { createTurnAdmission, pinTurnConfigRefs } from '../turns/turn-admission.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import {
@@ -289,6 +291,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const wsConfigBefore = snapshotDir(wsConfigDir);
 
       const rev1 = await client.operations['config.apply']({
+        expectedReadSet: seededWsSettings.readSet,
         requestId: randomUUID(),
         key: wsSettingsKey,
         text: JSON.stringify({
@@ -315,6 +318,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       expect(exportedRev1.revisionId).toBe(rev1.revisionId);
 
       const rev2 = await client.operations['config.apply']({
+        expectedReadSet: readBack.readSet,
         requestId: randomUUID(),
         key: wsSettingsKey,
         text: JSON.stringify({
@@ -329,6 +333,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       expect(runtimeConfig.refusesChannels(createdWorkspace.id)).toBe(false);
 
       const rev3 = await client.operations['config.apply']({
+        expectedReadSet: rev2.readSet!,
         requestId: randomUUID(),
         key: wsSettingsKey,
         text: exportedRev1.text,
@@ -352,6 +357,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       expect(Object.keys(wsBundle.files)).toHaveLength(1);
 
       const wsDryRun = await client.operations['config.bundle-apply']({
+        expectedReadSets: { 'workspace.settings/default': rev3.readSet! },
         requestId: randomUUID(),
         scopeKind: 'workspace',
         ownerId: createdWorkspace.id,
@@ -391,6 +397,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       };
       const ownUserInitial = await client.operations['config.read']({ key: ownUserKey });
       const userApplied = await client.operations['config.apply']({
+        expectedReadSet: ownUserInitial.readSet,
         requestId: randomUUID(),
         key: ownUserKey,
         text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
@@ -409,8 +416,11 @@ describe('S2 real client end-to-end configuration publication, activation bounda
             kind: 'user.preferences',
             instanceId: 'default',
           },
-          targetGeneration: ownUserInitial.targetGeneration,
-          expectedRevisionId: null,
+          expectedReadSet: {
+            expectedRevision: null,
+            targetGeneration: ownUserInitial.targetGeneration,
+            dependencies: [],
+          },
           text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
           remove: false,
           reason: 'Should be denied',
@@ -521,6 +531,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       };
       const initialWsHead = await boot1.client.operations['config.read']({ key: wsSettingsKey });
       const appliedWs = await boot1.client.operations['config.apply']({
+        expectedReadSet: initialWsHead.readSet,
         requestId: randomUUID(),
         key: wsSettingsKey,
         text: JSON.stringify({
@@ -544,6 +555,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       };
       const initialUserHead = await boot1.client.operations['config.read']({ key: userPrefKey });
       const appliedUser = await boot1.client.operations['config.apply']({
+        expectedReadSet: initialUserHead.readSet,
         requestId: randomUUID(),
         key: userPrefKey,
         text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
@@ -658,6 +670,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       };
       const initialWsHead = await client.operations['config.read']({ key: wsSettingsKey });
       const applied = await client.operations['config.apply']({
+        expectedReadSet: initialWsHead.readSet,
         requestId: randomUUID(),
         key: wsSettingsKey,
         text: JSON.stringify({
@@ -678,6 +691,20 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         keys: [{ kind: 'workspace.settings', instanceId: 'default' }],
       });
 
+      const bundleInput = {
+        scopeKind: 'workspace' as const,
+        ownerId: ws.id,
+        expectedReadSets: { 'workspace.settings/default': applied.readSet! },
+        manifest: wsBundle.manifest,
+        files: wsBundle.files,
+        bindings: { credentials: {}, principals: {}, resources: {} },
+        reason: 'Must fail closed on bundle write while stray server.jsonc exists',
+      };
+      const preview = await client.operations['config.bundle-apply']({
+        ...bundleInput,
+        requestId: randomUUID(),
+        dryRun: true,
+      });
       // Introduce legacy config/server.jsonc AFTER startup (still no config/boot.jsonc).
       mkdirSync(dirname(strayLegacyPath), { recursive: true });
       writeFileSync(strayLegacyPath, strayLegacyContent);
@@ -687,8 +714,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         client.operations['config.apply']({
           requestId: randomUUID(),
           key: wsSettingsKey,
-          targetGeneration: initialWsHead.targetGeneration,
-          expectedRevisionId: committedRevisionId,
+          expectedReadSet: applied.readSet!,
           text: JSON.stringify({
             schemaVersion: 2,
             agents: [],
@@ -705,15 +731,10 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       await expect(
         client.operations['config.bundle-apply']({
           requestId: randomUUID(),
-          scopeKind: 'workspace',
-          ownerId: ws.id,
-          targetGeneration: initialWsHead.targetGeneration,
-          expectedRevisions: { 'workspace.settings/default': committedRevisionId },
-          manifest: wsBundle.manifest,
-          files: wsBundle.files,
-          bindings: { credentials: {}, principals: {}, resources: {} },
+          ...bundleInput,
+          expectedReadSets: { 'workspace.settings/default': preview.results[0]!.readSet },
+          reviewDigest: preview.reviewDigest!,
           dryRun: false,
-          reason: 'Must fail closed on bundle write while stray server.jsonc exists',
         })
       ).rejects.toMatchObject({
         status: 409,
@@ -1028,45 +1049,52 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const serverRuntimeInitial = await inst1.client.operations['config.read']({
         key: serverRuntimeKey,
       });
-      const srvGen = serverRuntimeInitial.targetGeneration;
 
       const serverRuntimeRev = await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: serverRuntimeKey,
-        targetGeneration: srvGen,
-        expectedRevisionId: serverRuntimeInitial.currentRevisionId,
+        expectedReadSet: serverRuntimeInitial.readSet,
         text: JSON.stringify({ schemaVersion: 1, security: { pauseAgentWork: false } }),
         remove: false,
         reason: 'Seed server.runtime',
       });
-      const providerUsedRev1 = await inst1.client.operations['config.apply']({
-        requestId: randomUUID(),
-        key: {
-          scopeKind: 'server',
-          ownerId: 'server',
-          kind: 'provider',
-          instanceId: 'provider_used',
-        },
-        targetGeneration: srvGen,
-        expectedRevisionId: null,
-        text: JSON.stringify(makeProviderDoc('provider_used', 'Used Provider', 'gpt-used-1')),
-        remove: false,
-        reason: 'Seed used provider',
-      });
-      await inst1.client.operations['config.apply']({
-        requestId: randomUUID(),
-        key: {
-          scopeKind: 'server',
-          ownerId: 'server',
-          kind: 'provider',
-          instanceId: 'provider_unused',
-        },
-        targetGeneration: srvGen,
-        expectedRevisionId: null,
-        text: JSON.stringify(makeProviderDoc('provider_unused', 'Unused Provider', 'gpt-unused-1')),
-        remove: false,
-        reason: 'Seed unused provider that MUST be omitted',
-      });
+      const usedProviderKey = {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'provider',
+        instanceId: 'provider_used',
+      } as const;
+      const providerUsedRev1 = await inst1.client.operations['config.apply'](
+        await reviewConfigWrite(inst1.client.operations, {
+          requestId: randomUUID(),
+          key: usedProviderKey,
+          expectedReadSet: (await inst1.client.operations['config.read']({ key: usedProviderKey }))
+            .readSet,
+          text: JSON.stringify(makeProviderDoc('provider_used', 'Used Provider', 'gpt-used-1')),
+          remove: false,
+          reason: 'Seed used provider',
+        })
+      );
+      const unusedProviderKey = {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'provider',
+        instanceId: 'provider_unused',
+      } as const;
+      await inst1.client.operations['config.apply'](
+        await reviewConfigWrite(inst1.client.operations, {
+          requestId: randomUUID(),
+          key: unusedProviderKey,
+          expectedReadSet: (
+            await inst1.client.operations['config.read']({ key: unusedProviderKey })
+          ).readSet,
+          text: JSON.stringify(
+            makeProviderDoc('provider_unused', 'Unused Provider', 'gpt-unused-1')
+          ),
+          remove: false,
+          reason: 'Seed unused provider that MUST be omitted',
+        })
+      );
       const gatewayText = JSON.stringify({
         schemaVersion: 1,
         enabled: true,
@@ -1099,9 +1127,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const gatewayRev = await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: gatewayKey,
-        targetGeneration: srvGen,
-        expectedRevisionId: gatewayCurrent.currentRevisionId,
-        ...(gatewayReadSet ? { expectedReadSet: gatewayReadSet } : {}),
+        expectedReadSet: gatewayReadSet,
         text: gatewayText,
         remove: false,
         reason: 'Seed explicit concrete route gateway (no preset)',
@@ -1127,9 +1153,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: modelPresetsKey,
-        targetGeneration: srvGen,
-        expectedRevisionId: modelPresetsCurrent.currentRevisionId,
-        ...(modelPresetsReadSet ? { expectedReadSet: modelPresetsReadSet } : {}),
+        expectedReadSet: modelPresetsReadSet,
         text: modelPresetsText,
         remove: false,
         reason: 'Seed unused model-presets',
@@ -1151,31 +1175,45 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: internalRolesKey,
-        targetGeneration: srvGen,
-        expectedRevisionId: internalRolesCurrent.currentRevisionId,
-        ...(internalRolesReadSet ? { expectedReadSet: internalRolesReadSet } : {}),
+        expectedReadSet: internalRolesReadSet,
         text: internalRolesText,
         remove: false,
         reason: 'Seed unused internal-roles',
       });
-      const agentUsedRev = await inst1.client.operations['config.apply']({
-        requestId: randomUUID(),
-        key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_used' },
-        targetGeneration: srvGen,
-        expectedRevisionId: null,
-        text: JSON.stringify(makeAgentDoc('agent_used', 'Used Agent')),
-        remove: false,
-        reason: 'Seed used agent',
-      });
-      await inst1.client.operations['config.apply']({
-        requestId: randomUUID(),
-        key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'agent_unused' },
-        targetGeneration: srvGen,
-        expectedRevisionId: null,
-        text: JSON.stringify(makeAgentDoc('agent_unused', 'Unused Agent')),
-        remove: false,
-        reason: 'Seed unused agent',
-      });
+      const usedAgentKey = {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'agent',
+        instanceId: 'agent_used',
+      } as const;
+      const agentUsedRev = await inst1.client.operations['config.apply'](
+        await reviewConfigWrite(inst1.client.operations, {
+          requestId: randomUUID(),
+          key: usedAgentKey,
+          expectedReadSet: (await inst1.client.operations['config.read']({ key: usedAgentKey }))
+            .readSet,
+          text: JSON.stringify(makeAgentDoc('agent_used', 'Used Agent')),
+          remove: false,
+          reason: 'Seed used agent',
+        })
+      );
+      const unusedAgentKey = {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'agent',
+        instanceId: 'agent_unused',
+      } as const;
+      await inst1.client.operations['config.apply'](
+        await reviewConfigWrite(inst1.client.operations, {
+          requestId: randomUUID(),
+          key: unusedAgentKey,
+          expectedReadSet: (await inst1.client.operations['config.read']({ key: unusedAgentKey }))
+            .readSet,
+          text: JSON.stringify(makeAgentDoc('agent_unused', 'Unused Agent')),
+          remove: false,
+          reason: 'Seed unused agent',
+        })
+      );
 
       const wsUsedKey = {
         scopeKind: 'workspace' as const,
@@ -1184,21 +1222,22 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         instanceId: 'default',
       };
       const wsUsedInitial = await inst1.client.operations['config.read']({ key: wsUsedKey });
-      const wsUsedRev1 = await inst1.client.operations['config.apply']({
-        requestId: randomUUID(),
-        key: wsUsedKey,
-        targetGeneration: wsUsedInitial.targetGeneration,
-        expectedRevisionId: wsUsedInitial.currentRevisionId,
-        text: JSON.stringify({
-          schemaVersion: 2,
-          defaultAgentId: 'agent_used',
-          agents: [],
-          internalRoles: [],
-          roots: [],
-        }),
-        remove: false,
-        reason: 'Configure wsUsed rev1',
-      });
+      const wsUsedRev1 = await inst1.client.operations['config.apply'](
+        await reviewConfigWrite(inst1.client.operations, {
+          requestId: randomUUID(),
+          key: wsUsedKey,
+          expectedReadSet: wsUsedInitial.readSet,
+          text: JSON.stringify({
+            schemaVersion: 2,
+            defaultAgentId: 'agent_used',
+            agents: [],
+            internalRoles: [],
+            roots: [],
+          }),
+          remove: false,
+          reason: 'Configure wsUsed rev1',
+        })
+      );
       const wsOtherKey = {
         scopeKind: 'workspace' as const,
         ownerId: wsOtherId,
@@ -1209,8 +1248,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsOtherKey,
-        targetGeneration: wsOtherInitial.targetGeneration,
-        expectedRevisionId: wsOtherInitial.currentRevisionId,
+        expectedReadSet: wsOtherInitial.readSet,
         text: JSON.stringify({
           schemaVersion: 2,
           agents: [],
@@ -1227,15 +1265,16 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         instanceId: 'default',
       };
       const userPrefsInitial = await inst1.client.operations['config.read']({ key: userPrefsKey });
-      const userPrefsRev = await inst1.client.operations['config.apply']({
-        requestId: randomUUID(),
-        key: userPrefsKey,
-        targetGeneration: userPrefsInitial.targetGeneration,
-        expectedRevisionId: userPrefsInitial.currentRevisionId,
-        text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
-        remove: false,
-        reason: 'Configure triggering user preferences',
-      });
+      const userPrefsRev = await inst1.client.operations['config.apply'](
+        await reviewConfigWrite(inst1.client.operations, {
+          requestId: randomUUID(),
+          key: userPrefsKey,
+          expectedReadSet: userPrefsInitial.readSet,
+          text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
+          remove: false,
+          reason: 'Configure triggering user preferences',
+        })
+      );
 
       // 1. Admit Turn #1 through the REAL Turn admission entry -> atomic Workspace tx!
       turn1RequestId = randomUUID();
@@ -1343,38 +1382,36 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       expect(refusedRefs).toEqual([]);
 
       // 3. Later config.apply edits advance workspace.settings & provider_used -> Turn #1 pins stay UNCHANGED!
-      const wsUsedRev2 = await inst1.client.operations['config.apply']({
-        requestId: randomUUID(),
-        key: wsUsedKey,
-        targetGeneration: wsUsedInitial.targetGeneration,
-        expectedRevisionId: wsUsedRev1.revisionId,
-        text: JSON.stringify({
-          schemaVersion: 2,
-          channels: 'off',
-          defaultAgentId: 'agent_used',
-          agents: [],
-          internalRoles: [],
-          roots: [],
-        }),
-        remove: false,
-        reason: 'Advance wsUsed to rev2',
-      });
+      const wsUsedRev2 = await inst1.client.operations['config.apply'](
+        await reviewConfigWrite(inst1.client.operations, {
+          requestId: randomUUID(),
+          key: wsUsedKey,
+          expectedReadSet: wsUsedRev1.readSet!,
+          text: JSON.stringify({
+            schemaVersion: 2,
+            channels: 'off',
+            defaultAgentId: 'agent_used',
+            agents: [],
+            internalRoles: [],
+            roots: [],
+          }),
+          remove: false,
+          reason: 'Advance wsUsed to rev2',
+        })
+      );
       wsSettingsRev2Id = wsUsedRev2.revisionId;
       wsSettingsRev2Digest = wsUsedRev2.documentDigest;
-      const providerUsedRev2 = await inst1.client.operations['config.apply']({
-        requestId: randomUUID(),
-        key: {
-          scopeKind: 'server',
-          ownerId: 'server',
-          kind: 'provider',
-          instanceId: 'provider_used',
-        },
-        targetGeneration: srvGen,
-        expectedRevisionId: providerUsedRev1.revisionId,
-        text: JSON.stringify(makeProviderDoc('provider_used', 'Used Provider v2', 'gpt-used-1')),
-        remove: false,
-        reason: 'Advance provider_used to rev2',
-      });
+      const providerUsedRev2 = await inst1.client.operations['config.apply'](
+        await reviewConfigWrite(inst1.client.operations, {
+          requestId: randomUUID(),
+          key: usedProviderKey,
+          expectedReadSet: (await inst1.client.operations['config.read']({ key: usedProviderKey }))
+            .readSet,
+          text: JSON.stringify(makeProviderDoc('provider_used', 'Used Provider v2', 'gpt-used-1')),
+          remove: false,
+          reason: 'Advance provider_used to rev2',
+        })
+      );
       providerUsedRev2Id = providerUsedRev2.revisionId;
       providerUsedRev2Digest = providerUsedRev2.documentDigest;
 
@@ -1560,8 +1597,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const wsRev1 = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsKey,
-        targetGeneration: wsInitial.targetGeneration,
-        expectedRevisionId: wsInitial.currentRevisionId,
+        expectedReadSet: wsInitial.readSet,
         text: JSON.stringify({
           schemaVersion: 2,
           agents: [],
@@ -1581,8 +1617,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const srvRev = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: srvRuntimeKey,
-        targetGeneration: srvInitial.targetGeneration,
-        expectedRevisionId: srvInitial.currentRevisionId,
+        expectedReadSet: srvInitial.readSet,
         text: JSON.stringify({ schemaVersion: 1, security: { pauseAgentWork: false } }),
         remove: false,
         reason: 'Seed server.runtime for automation turn',
@@ -1826,8 +1861,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const appliedSettings = await client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsSettingsKey,
-        targetGeneration: initial.targetGeneration,
-        expectedRevisionId: initial.currentRevisionId,
+        expectedReadSet: initial.readSet,
         text: JSON.stringify({
           schemaVersion: 2,
           channels: 'off',
@@ -2088,7 +2122,6 @@ describe('S2 real client end-to-end configuration publication, activation bounda
 
       const initialRead = await inst1.client.operations['config.read']({ key: agentKey });
       expect(initialRead.currentRevisionId).toBeNull();
-      const targetGeneration = initialRead.targetGeneration;
 
       // Reject unmarked connectors and malformed marked connectors on config.validate.
       for (const badDoc of [
@@ -2111,15 +2144,16 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       }
 
       // Apply without opt-in -> connectors undefined in read & live runtimeConfig.
-      const rev1 = await inst1.client.operations['config.apply']({
-        requestId: randomUUID(),
-        key: agentKey,
-        targetGeneration,
-        expectedRevisionId: null,
-        text: JSON.stringify(baseAgent),
-        remove: false,
-        reason: 'Create base agent without connector opt-in',
-      });
+      const rev1 = await inst1.client.operations['config.apply'](
+        await reviewConfigWrite(inst1.client.operations, {
+          requestId: randomUUID(),
+          key: agentKey,
+          expectedReadSet: initialRead.readSet,
+          text: JSON.stringify(baseAgent),
+          remove: false,
+          reason: 'Create base agent without connector opt-in',
+        })
+      );
       expect(rev1.outcome).toBe('active');
       expect(
         inst1.runtimeConfig.current().agentManifests.find((a) => a.id === 'codex-conn')?.connectors
@@ -2148,8 +2182,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const rev2 = await inst1.client.operations['config.apply']({
         requestId: randomUUID(),
         key: agentKey,
-        targetGeneration,
-        expectedRevisionId: rev1.revisionId,
+        expectedReadSet: selectReviewedWriteReadSet(rev1.readSet!, validateEmpty),
         text: emptyText,
         remove: false,
         reason: 'Enable explicit empty Server connector selection',
@@ -2169,15 +2202,16 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         requiredFeatures: [marker],
         connectors: ['issues', 'orders'],
       });
-      const rev3 = await inst1.client.operations['config.apply']({
-        requestId: randomUUID(),
-        key: agentKey,
-        targetGeneration,
-        expectedRevisionId: rev2.revisionId,
-        text: orderedText,
-        remove: false,
-        reason: 'Select ordered Server connectors',
-      });
+      const rev3 = await inst1.client.operations['config.apply'](
+        await reviewConfigWrite(inst1.client.operations, {
+          requestId: randomUUID(),
+          key: agentKey,
+          expectedReadSet: rev2.readSet!,
+          text: orderedText,
+          remove: false,
+          reason: 'Select ordered Server connectors',
+        })
+      );
       finalRevisionId = rev3.revisionId;
 
       const readAfter = await inst1.client.operations['config.read']({ key: agentKey });
@@ -2504,8 +2538,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
       const authoredDataSources = await seeded.client.operations['config.apply']({
         requestId: randomUUID(),
         key: wsDataSourcesKey,
-        targetGeneration: initialDataSources.targetGeneration,
-        expectedRevisionId: initialDataSources.currentRevisionId,
+        expectedReadSet: initialDataSources.readSet,
         text: JSON.stringify({
           schemaVersion: 2,
           sources: [
@@ -2535,8 +2568,7 @@ describe('S2 real client end-to-end configuration publication, activation bounda
         return client.operations['config.apply']({
           requestId: randomUUID(),
           key: wsSettingsKey,
-          targetGeneration: current.targetGeneration,
-          expectedRevisionId: current.currentRevisionId,
+          expectedReadSet: current.readSet,
           text: JSON.stringify({
             schemaVersion: 2,
             agents: [],

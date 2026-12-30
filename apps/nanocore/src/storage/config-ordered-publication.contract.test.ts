@@ -7,8 +7,10 @@ import {
   ConfigBundleApplyRequestSchema,
   ConfigListResponseSchema,
   ConfigReadResponseSchema,
-  type ConfigReadSetLike,
+  type ConfigReadSet,
   ConfigValidateResponseSchema,
+  type OperationInput,
+  type OperationOutput,
   selectReviewedWriteReadSet,
 } from '@openkit/app-api-schemas';
 import type { ConfigEntityKey, ConfigKindId, ConfigScopeKind } from '@openkit/config-schema';
@@ -268,6 +270,50 @@ function sampleAgentText(instanceId: string, displayName: string): string {
   );
 }
 
+async function reviewSingle(h: OrderedPubHarness, input: OperationInput<'config.apply'>) {
+  const { key, text, remove, expectedReadSet } = input;
+  const scope: AdmittedOperationContext['scope'] =
+    key.scopeKind === 'workspace'
+      ? { kind: 'workspace', workspaceId: key.ownerId }
+      : { kind: key.scopeKind };
+  const checked = ConfigValidateResponseSchema.parse(
+    await h.ops['config.validate'](
+      {
+        key,
+        text,
+        remove,
+        expectedRevisionId: expectedReadSet.expectedRevision,
+      },
+      h.makeContext(scope)
+    )
+  );
+  return {
+    ...input,
+    expectedReadSet: { ...expectedReadSet, dependencies: checked.readSet!.dependencies },
+  };
+}
+
+function bundleReview(preview: OperationOutput<'config.bundle-apply'>) {
+  return {
+    expectedReadSets: Object.fromEntries(
+      preview.results.map(({ key, readSet }) => [key.kind + '/' + key.instanceId, readSet])
+    ),
+    reviewDigest: preview.reviewDigest!,
+  };
+}
+
+async function reviewBundle(h: OrderedPubHarness, input: OperationInput<'config.bundle-apply'>) {
+  const scope: AdmittedOperationContext['scope'] =
+    input.scopeKind === 'workspace'
+      ? { kind: 'workspace', workspaceId: input.ownerId }
+      : { kind: input.scopeKind };
+  const preview = await h.ops['config.bundle-apply'](
+    { ...input, requestId: randomUUID(), dryRun: true },
+    h.makeContext(scope)
+  );
+  return { ...input, ...bundleReview(preview) };
+}
+
 function buildBundle(
   scopeKind: ConfigScopeKind,
   members: readonly {
@@ -302,6 +348,69 @@ function buildBundle(
 }
 
 describe('Ordered configuration publication with real authority, reciprocal evidence, and runner receipts (A-EVD-7..9, S2 §4.8)', () => {
+  it('binds an Agent that permits all models only to its named preferred model', async () => {
+    const h = await createOrderedPubHarness();
+    const ctx = h.makeContext({ kind: 'server' });
+    const gatewayKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'gateway',
+      instanceId: 'default',
+    } as const;
+    const base = ConfigReadResponseSchema.parse(
+      await h.ops['config.read']({ key: gatewayKey }, ctx)
+    );
+    await h.ops['config.apply'](
+      {
+        key: gatewayKey,
+        expectedReadSet: base.readSet,
+        remove: false,
+        requestId: randomUUID(),
+        reason: 'Publish two selectable model names',
+        text: JSON.stringify({
+          schemaVersion: 1,
+          requiredFeatures: ['gateway.routing.v1'],
+          enabled: true,
+          logicalModels: ['smart', 'other'].map((id) => ({
+            id,
+            displayName: id,
+            routes: [],
+            contextManagement: [{ type: 'compaction', compactThreshold: 120_000 }],
+          })),
+        }),
+      },
+      ctx
+    );
+    const gateway = ConfigReadResponseSchema.parse(
+      await h.ops['config.read']({ key: gatewayKey }, ctx)
+    );
+    const key = { ...gatewayKey, kind: 'agent', instanceId: 'agent_smart' } as const;
+    const checked = ConfigValidateResponseSchema.parse(
+      await h.ops['config.validate'](
+        {
+          key,
+          expectedRevisionId: null,
+          remove: false,
+          text: JSON.stringify({
+            ...JSON.parse(sampleAgentText(key.instanceId, 'Smart Agent')),
+            models: { preferredLogicalModelId: 'smart', allowedLogicalModelIds: 'all' },
+          }),
+        },
+        ctx
+      )
+    );
+    expect(checked.valid).toBe(true);
+    expect(checked.readSet?.dependencies).toEqual([
+      {
+        kind: 'agent-logical-model',
+        target: 'smart',
+        status: 'resolved',
+        revisionId: gateway.currentRevisionId,
+        digest: gateway.selectedRevision!.documentDigest,
+      },
+    ]);
+  });
+
   it('commits real Server, Workspace, and User single applies with reciprocal permission_decisions + audit_events + runner receipt in each owner DB', async () => {
     const h = await createOrderedPubHarness('server');
 
@@ -315,13 +424,14 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       instanceId: 'agent_ordered',
     };
     const serverApplied = await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: agentKey,
+        expectedReadSet: { expectedRevision: null, targetGeneration: serverGen, dependencies: [] },
         text: sampleAgentText('agent_ordered', 'Ordered Agent'),
         remove: false,
         reason: 'Create ordered server agent',
         requestId: serverReqId,
-      },
+      }),
       h.makeContext({ kind: 'server' })
     );
     expect(serverApplied.replayed).toBe(false);
@@ -372,13 +482,14 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       instanceId: 'default',
     };
     const wsApplied = await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: wsKey,
+        expectedReadSet: { expectedRevision: null, targetGeneration: wsGen, dependencies: [] },
         text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent_ordered' }),
         remove: false,
         reason: 'Seed workspace settings',
         requestId: wsReqId,
-      },
+      }),
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
     );
     expect(wsApplied.replayed).toBe(false);
@@ -410,13 +521,14 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       instanceId: 'default',
     };
     const userApplied = await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: userKey,
+        expectedReadSet: { expectedRevision: null, targetGeneration: userGen, dependencies: [] },
         text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
         remove: false,
         reason: 'Save user preferences',
         requestId: userReqId,
-      },
+      }),
       h.makeContext({ kind: 'user' })
     );
     expect(userApplied.replayed).toBe(false);
@@ -478,6 +590,18 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       {
         scopeKind: 'server',
         ownerId: 'server',
+        expectedReadSets: {
+          'gateway/default': {
+            expectedRevision: null,
+            targetGeneration: serverGen,
+            dependencies: [],
+          },
+          'agent/agent_bundle_a': {
+            expectedRevision: null,
+            targetGeneration: serverGen,
+            dependencies: [],
+          },
+        },
         manifest: bundle.manifest,
         files: bundle.files,
         bindings: { credentials: {}, principals: {}, resources: {} },
@@ -497,17 +621,21 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         .all(dryRunReqId)
     ).toEqual([]);
 
-    // Failure at member #2 (stale expectedRevisionId) rolls back member #1 completely.
+    const reviewedBundle = bundleReview(preview);
+    // Failure at member #2 (stale revision) rolls back member #1 completely.
     const failedReqId = randomUUID();
     await expect(
       h.ops['config.bundle-apply'](
         {
           scopeKind: 'server',
           ownerId: 'server',
-          targetGeneration: serverGen,
-          expectedRevisions: {
-            'gateway/default': null,
-            'agent/agent_bundle_a': 'rev_nonexistent',
+          ...reviewedBundle,
+          expectedReadSets: {
+            ...reviewedBundle.expectedReadSets,
+            'agent/agent_bundle_a': {
+              ...reviewedBundle.expectedReadSets['agent/agent_bundle_a']!,
+              expectedRevision: policyDigest('nonexistent'),
+            },
           },
           manifest: bundle.manifest,
           files: bundle.files,
@@ -536,6 +664,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       {
         scopeKind: 'server',
         ownerId: 'server',
+        ...reviewedBundle,
         manifest: bundle.manifest,
         files: bundle.files,
         bindings: { credentials: {}, principals: {}, resources: {} },
@@ -578,6 +707,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       {
         scopeKind: 'server',
         ownerId: 'server',
+        ...reviewedBundle,
         manifest: bundle.manifest,
         files: bundle.files,
         bindings: { credentials: {}, principals: {}, resources: {} },
@@ -608,13 +738,14 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     };
 
     const req1 = randomUUID();
-    const r1Input = {
+    const r1Input = await reviewSingle(h, {
       key: wsKey,
+      expectedReadSet: { expectedRevision: null, targetGeneration: wsGen, dependencies: [] },
       text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-r1' }),
       remove: false,
       reason: 'Publish R1',
       requestId: req1,
-    };
+    });
     const r1 = await h.ops['config.apply'](
       r1Input,
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
@@ -622,14 +753,20 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     expect(r1.replayed).toBe(false);
 
     const req2 = randomUUID();
-    const r2 = await h.ops['config.apply'](
-      {
-        key: wsKey,
-        text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-r2', channels: 'off' }),
-        remove: false,
-        reason: 'Publish R2 with channels off',
-        requestId: req2,
+    const r2Input = await reviewSingle(h, {
+      key: wsKey,
+      expectedReadSet: {
+        expectedRevision: r1.revisionId,
+        targetGeneration: wsGen,
+        dependencies: [],
       },
+      text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-r2', channels: 'off' }),
+      remove: false,
+      reason: 'Publish R2 with channels off',
+      requestId: req2,
+    });
+    const r2 = await h.ops['config.apply'](
+      r2Input,
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
     );
     expect(r2.replayed).toBe(false);
@@ -738,7 +875,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     });
     await expect(
       h.ops['config.apply'](
-        { ...r1Input, expectedRevisionId: r2.revisionId, requestId: orphanReqId },
+        { ...r1Input, expectedReadSet: r2.readSet!, requestId: orphanReqId },
         h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
       )
     ).rejects.toMatchObject({ code: 'recovery_required' });
@@ -751,12 +888,11 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       h.ops['config.apply'](
         {
           key: wsKey,
-          expectedRevisionId: r1.revisionId,
+          expectedReadSet: r2Input.expectedReadSet,
           text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-r2', channels: 'off' }),
           remove: false,
           reason: 'Publish R2 with channels off',
           requestId: req2,
-          targetGeneration: wsGen,
         },
         h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
       )
@@ -800,7 +936,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       const agedReq1 = randomUUID();
       const agedSessionId = agedH.actor.kind === 'session' ? agedH.actor.sessionId : '';
       const makeAgedPayload = (overrides: {
-        readonly expectedRevisionId: string | null;
+        readonly expectedReadSet: ConfigReadSet;
         readonly text: string;
         readonly reason: string;
         readonly requestId: string;
@@ -820,14 +956,26 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         serverMode: true,
         requestId: overrides.requestId,
         key: agedWsKey,
-        expectedRevisionId: overrides.expectedRevisionId,
+        expectedReadSet: overrides.expectedReadSet,
         text: overrides.text,
         remove: false,
         reason: overrides.reason,
-        targetGeneration: agedWsGen,
       });
+      const agedDependencies = (target: string): ConfigReadSet['dependencies'] => [
+        {
+          kind: 'workspace-agent-ref',
+          target,
+          status: 'retained-unavailable',
+          revisionId: null,
+          digest: null,
+        },
+      ];
       const agedR1Payload = makeAgedPayload({
-        expectedRevisionId: null,
+        expectedReadSet: {
+          expectedRevision: null,
+          targetGeneration: agedWsGen,
+          dependencies: agedDependencies('agent-r1'),
+        },
         text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-r1' }),
         reason: 'Publish R1',
         requestId: agedReq1,
@@ -895,7 +1043,11 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       });
       const agedR2 = runAgedApply(
         makeAgedPayload({
-          expectedRevisionId: agedR1.value.revision.revisionId,
+          expectedReadSet: {
+            expectedRevision: agedR1.value.revision.revisionId,
+            targetGeneration: agedWsGen,
+            dependencies: agedDependencies('agent-r2'),
+          },
           text: JSON.stringify({
             schemaVersion: 2,
             defaultAgentId: 'agent-r2',
@@ -1013,33 +1165,39 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     // Stale targetGeneration with valid document refuses with conflict and zero writes.
     await expect(
       h.ops['config.apply'](
-        {
+        await reviewSingle(h, {
           key: agentKey,
-          expectedRevisionId: null,
+          expectedReadSet: {
+            expectedRevision: null,
+            targetGeneration: policyDigest('stale-generation'),
+            dependencies: [],
+          },
           text: sampleAgentText('agent_ctrl', 'Stale Gen'),
           remove: false,
           reason: 'Stale gen',
           requestId: randomUUID(),
-          targetGeneration: policyDigest('stale-generation'),
-        },
+        }),
         h.makeContext({ kind: 'server' })
       )
-    ).rejects.toMatchObject({ code: 'conflict' });
+    ).rejects.toMatchObject({ code: 'config_read_set_conflict' });
     expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toEqual([]);
 
     // Non-null approvedCandidateId refused cleanly.
     await expect(
       h.ops['config.apply'](
-        {
+        await reviewSingle(h, {
           key: agentKey,
-          expectedRevisionId: null,
+          expectedReadSet: {
+            expectedRevision: null,
+            targetGeneration: serverGen,
+            dependencies: [],
+          },
           text: sampleAgentText('agent_ctrl', 'Candidate Rejected'),
           remove: false,
           reason: 'Try candidate',
           requestId: randomUUID(),
-          targetGeneration: serverGen,
           approvedCandidateId: 'cand_unsupported',
-        },
+        }),
         h.makeContext({ kind: 'server' })
       )
     ).rejects.toMatchObject({ code: 'invalid_request' });
@@ -1047,71 +1205,82 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     // Publish R1, then R2.
     const r1ReqId = randomUUID();
     const r1Text = sampleAgentText('agent_ctrl', 'Version One');
-    const r1 = await h.ops['config.apply'](
-      {
-        key: agentKey,
-        text: r1Text,
-        remove: false,
-        reason: 'Create v1',
-        requestId: r1ReqId,
-      },
-      h.makeContext({ kind: 'server' })
-    );
+    const originalAgent = await reviewSingle(h, {
+      key: agentKey,
+      expectedReadSet: { expectedRevision: null, targetGeneration: serverGen, dependencies: [] },
+      text: r1Text,
+      remove: false,
+      reason: 'Create v1',
+      requestId: r1ReqId,
+    });
+    const r1 = await h.ops['config.apply'](originalAgent, h.makeContext({ kind: 'server' }));
 
     // Live receipt idempotency conflict on changed reason or text.
     await expect(
       h.ops['config.apply'](
         {
           key: agentKey,
-          expectedRevisionId: null,
+          expectedReadSet: originalAgent.expectedReadSet,
           text: r1Text,
           remove: false,
           reason: 'Different reason',
           requestId: r1ReqId,
-          targetGeneration: serverGen,
         },
         h.makeContext({ kind: 'server' })
       )
     ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
 
     const r2 = await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: agentKey,
+        expectedReadSet: {
+          expectedRevision: r1.revisionId,
+          targetGeneration: serverGen,
+          dependencies: [],
+        },
         text: sampleAgentText('agent_ctrl', 'Version Two'),
         remove: false,
         reason: 'Update to v2',
         requestId: randomUUID(),
-      },
+      }),
       h.makeContext({ kind: 'server' })
     );
 
     // Rollback with mismatched candidate text fails closed.
     await expect(
       h.ops['config.apply'](
-        {
+        await reviewSingle(h, {
           key: agentKey,
-          expectedRevisionId: r2.revisionId,
+          expectedReadSet: {
+            expectedRevision: r2.revisionId,
+            targetGeneration: serverGen,
+            dependencies: [],
+          },
           text: sampleAgentText('agent_ctrl', 'Not Version One'),
           remove: false,
           reason: 'Mismatched rollback',
           requestId: randomUUID(),
-          targetGeneration: serverGen,
           rollbackSourceRevisionId: r1.revisionId,
-        },
+        }),
         h.makeContext({ kind: 'server' })
       )
     ).rejects.toMatchObject({ code: 'conflict' });
 
     // Valid rollback to R1 succeeds and records action:'rollback' + rollbackSourceRevisionId in permission_decisions.
     const r3 = await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: agentKey,
+        expectedReadSet: {
+          expectedRevision: r2.revisionId,
+          targetGeneration: serverGen,
+          dependencies: [],
+        },
         text: r1Text,
         remove: false,
         reason: 'Rollback to v1',
         requestId: randomUUID(),
         rollbackSourceRevisionId: r1.revisionId,
-      },
+      }),
       h.makeContext({ kind: 'server' })
     );
     const rollbackDecision = h.fixture.core
@@ -1141,11 +1310,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         serverMode: true,
         requestId: r1ReqId,
         key: agentKey,
-        expectedRevisionId: null,
+        expectedReadSet: originalAgent.expectedReadSet,
         text: r1Text,
         remove: false,
         reason: 'Different reason to verify auth precedes conflict',
-        targetGeneration: serverGen,
       })
     ).rejects.toMatchObject({ code: 'forbidden' });
     await expect(
@@ -1161,11 +1329,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         serverMode: true,
         requestId: randomUUID(),
         key: agentKey,
-        expectedRevisionId: r3.revisionId,
+        expectedReadSet: r3.readSet!,
         text: sampleAgentText('agent_ctrl', 'After Revoke'),
         remove: false,
         reason: 'After revoke',
-        targetGeneration: serverGen,
       })
     ).rejects.toMatchObject({ code: 'forbidden' });
   });
@@ -1181,13 +1348,14 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       instanceId: 'agent_local',
     };
     const applied = await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: agentKey,
+        expectedReadSet: { expectedRevision: null, targetGeneration: serverGen, dependencies: [] },
         text: sampleAgentText('agent_local', 'Local Agent'),
         remove: false,
         reason: 'Local mode agent create',
         requestId: reqId,
-      },
+      }),
       h.makeContext({ kind: 'server' })
     );
     expect(applied.replayed).toBe(false);
@@ -1358,57 +1526,60 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     );
     expect(userReadEmpty.targetGeneration).toBe(serverReadEmpty.targetGeneration);
 
-    expect(
-      ConfigApplyRequestSchema.safeParse({
-        requestId: randomUUID(),
-        key: serverKey,
-        text: sampleAgentText('agent_gen_surface', 'Non-Digest Gen'),
-        remove: false,
-        reason: 'Preserved nonempty string request shape',
-      }).success
-    ).toBe(true);
-    const sampleNonDigestBundle = buildBundle('server', [
+    const sampleBundle = buildBundle('server', [
       {
         kind: 'agent',
         instanceId: 'agent_gen_surface',
-        text: sampleAgentText('agent_gen_surface', 'Non-Digest Bundle'),
+        text: sampleAgentText('agent_gen_surface', 'Generation'),
       },
     ]);
+    const generationRequest = await reviewSingle(h, {
+      key: serverKey,
+      text: sampleAgentText('agent_gen_surface', 'Generation'),
+      remove: false,
+      reason: 'Refuse a different installation',
+      requestId: randomUUID(),
+      expectedReadSet: serverReadEmpty.readSet,
+    });
+    const staleSet = {
+      ...generationRequest.expectedReadSet,
+      targetGeneration: policyDigest('different-installation'),
+    };
+    const stale = { ...generationRequest, expectedReadSet: staleSet };
+    const bundleWith = (readSet: ConfigReadSet) => ({
+      requestId: randomUUID(),
+      scopeKind: 'server',
+      ownerId: 'server',
+      manifest: sampleBundle.manifest,
+      files: sampleBundle.files,
+      expectedReadSets: { 'agent/agent_gen_surface': readSet },
+      reason: 'Check the supplied generation',
+      dryRun: true,
+    });
+    expect(ConfigApplyRequestSchema.safeParse(stale).success).toBe(true);
+    expect(ConfigBundleApplyRequestSchema.safeParse(bundleWith(staleSet)).success).toBe(true);
+    const malformed = { ...staleSet, targetGeneration: 'gen_1' };
     expect(
-      ConfigBundleApplyRequestSchema.safeParse({
-        requestId: randomUUID(),
-        scopeKind: 'server',
-        ownerId: 'server',
-        manifest: sampleNonDigestBundle.manifest,
-        files: sampleNonDigestBundle.files,
-        reason: 'Preserved nonempty string bundle request shape',
-      }).success
-    ).toBe(true);
+      ConfigApplyRequestSchema.safeParse({ ...stale, expectedReadSet: malformed }).success
+    ).toBe(false);
+    expect(ConfigBundleApplyRequestSchema.safeParse(bundleWith(malformed)).success).toBe(false);
     await expect(
-      h.ops['config.apply'](
-        {
-          key: serverKey,
-          text: sampleAgentText('agent_gen_surface', 'Non-Digest Gen'),
-          remove: false,
-          reason: 'Non-digest generation refused at live comparison',
-          requestId: randomUUID(),
-        },
-        h.makeContext({ kind: 'server' })
-      )
-    ).rejects.toMatchObject({ code: 'conflict' });
+      h.ops['config.apply'](stale, h.makeContext({ kind: 'server' }))
+    ).rejects.toMatchObject({ code: 'config_read_set_conflict' });
 
-    // 4. Generation stays STABLE across ordinary edits (R1 -> R2).
     const wsGen1 = wsReadEmpty.targetGeneration;
     const wsTextV1 = JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-gen-1' });
     const wsReq1 = randomUUID();
+    const wsOriginal = await reviewSingle(h, {
+      key: wsKey,
+      expectedReadSet: { expectedRevision: null, targetGeneration: wsGen1, dependencies: [] },
+      text: wsTextV1,
+      remove: false,
+      reason: 'WS edit R1',
+      requestId: wsReq1,
+    });
     const wsR1 = await h.ops['config.apply'](
-      {
-        key: wsKey,
-        text: wsTextV1,
-        remove: false,
-        reason: 'WS edit R1',
-        requestId: wsReq1,
-      },
+      wsOriginal,
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
     );
     const wsReadAfterR1 = await h.ops['config.read'](
@@ -1458,21 +1629,21 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       h.ops['config.apply'](
         {
           key: wsKey,
-          expectedRevisionId: wsR1.revisionId,
+          expectedReadSet: wsR1.readSet!,
           text: wsTextV1,
           remove: false,
           reason: 'Equal content on stale generation 1',
           requestId: randomUUID(),
-          targetGeneration: wsGen1,
         },
         h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
       )
-    ).rejects.toMatchObject({ code: 'conflict' });
+    ).rejects.toMatchObject({ code: 'config_read_set_conflict' });
 
     // Exact historical replay of wsReq1 under current authority STILL succeeds before fresh generation check!
     const wsR1ReplayAfterReplacement = await h.ops['config.apply'](
       {
         key: wsKey,
+        expectedReadSet: wsOriginal.expectedReadSet,
         text: wsTextV1,
         remove: false,
         reason: 'WS edit R1',
@@ -1485,13 +1656,18 @@ describe('Ordered configuration publication with real authority, reciprocal evid
 
     // Fresh targetGeneration from generation 2 succeeds cleanly.
     const wsR2OnGen2 = await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: wsKey,
+        expectedReadSet: {
+          expectedRevision: wsR1.revisionId,
+          targetGeneration: wsReadGen2.targetGeneration,
+          dependencies: [],
+        },
         text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-gen-2' }),
         remove: false,
         reason: 'WS edit on generation 2',
         requestId: randomUUID(),
-      },
+      }),
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
     );
     expect(wsR2OnGen2.replayed).toBe(false);
@@ -1501,16 +1677,15 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     const serverGen1 = serverReadEmpty.targetGeneration;
     const serverTextV1 = sampleAgentText('agent_gen_surface', 'Server Gen 1');
     const serverReq1 = randomUUID();
-    const serverR1 = await h.ops['config.apply'](
-      {
-        key: serverKey,
-        text: serverTextV1,
-        remove: false,
-        reason: 'Server R1',
-        requestId: serverReq1,
-      },
-      h.makeContext({ kind: 'server' })
-    );
+    const serverOriginal = await reviewSingle(h, {
+      key: serverKey,
+      expectedReadSet: { expectedRevision: null, targetGeneration: serverGen1, dependencies: [] },
+      text: serverTextV1,
+      remove: false,
+      reason: 'Server R1',
+      requestId: serverReq1,
+    });
+    const serverR1 = await h.ops['config.apply'](serverOriginal, h.makeContext({ kind: 'server' }));
     const coreReplaceDb = new Database(coreDbPath(h.dataRoot), { fileMustExist: true });
     try {
       controlStoreFor(coreReplaceDb).write((tx) => {
@@ -1547,21 +1722,21 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       h.ops['config.apply'](
         {
           key: serverKey,
-          expectedRevisionId: serverR1.revisionId,
+          expectedReadSet: serverR1.readSet!,
           text: serverTextV1,
           remove: false,
           reason: 'Equal content on stale Core installation',
           requestId: randomUUID(),
-          targetGeneration: serverGen1,
         },
         h.makeContext({ kind: 'server' })
       )
-    ).rejects.toMatchObject({ code: 'conflict' });
+    ).rejects.toMatchObject({ code: 'config_read_set_conflict' });
 
     // Exact replay of serverReq1 STILL succeeds under current authority!
     const serverR1Replay = await h.ops['config.apply'](
       {
         key: serverKey,
+        expectedReadSet: serverOriginal.expectedReadSet,
         text: serverTextV1,
         remove: false,
         reason: 'Server R1',
@@ -1653,6 +1828,9 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       h.ops['config.apply'](
         {
           key: gwKey,
+          expectedReadSet: (
+            await h.ops['config.read']({ key: gwKey }, h.makeContext({ kind: 'server' }))
+          ).readSet,
           text: gwDocTo('prov_absent', 'gpt-5'),
           remove: false,
           reason: 'Unresolved gateway route',
@@ -1660,7 +1838,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         },
         h.makeContext({ kind: 'server' })
       )
-    ).rejects.toMatchObject({ code: 'conflict' });
+    ).rejects.toMatchObject({ code: 'config_dependency_unavailable' });
     expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toEqual([]);
     expect(h.fixture.core.prepare(`SELECT 1 FROM permission_decisions`).all()).toEqual([]);
 
@@ -1669,7 +1847,9 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       h.ops['config.apply'](
         {
           key: provKey,
-          expectedRevisionId: null,
+          expectedReadSet: (
+            await h.ops['config.read']({ key: provKey }, h.makeContext({ kind: 'server' }))
+          ).readSet,
           text: JSON.stringify({
             schemaVersion: 2,
             id: 'prov_bound',
@@ -1685,11 +1865,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
           remove: false,
           reason: 'Unresolved vault ref',
           requestId: randomUUID(),
-          targetGeneration: serverGen,
         },
         h.makeContext({ kind: 'server' })
       )
-    ).rejects.toMatchObject({ code: 'conflict' });
+    ).rejects.toMatchObject({ code: 'config_dependency_unavailable' });
     expect(h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all()).toEqual([]);
 
     // 3. Intact bound Provider + Gateway pair in ONE bundle succeeds cleanly and hashes resolved occurrences!
@@ -1723,9 +1902,21 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     ]);
     const bundleReqId = randomUUID();
     const intactApplied = await h.ops['config.bundle-apply'](
-      {
+      await reviewBundle(h, {
         scopeKind: 'server',
         ownerId: 'server',
+        expectedReadSets: {
+          'provider/prov_bound': {
+            expectedRevision: null,
+            targetGeneration: serverGen,
+            dependencies: [],
+          },
+          'gateway/default': {
+            expectedRevision: null,
+            targetGeneration: serverGen,
+            dependencies: [],
+          },
+        },
         manifest: intactBundle.manifest,
         files: intactBundle.files,
         bindings: {
@@ -1736,19 +1927,20 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         dryRun: false,
         reason: 'Apply intact Provider + Gateway pair',
         requestId: bundleReqId,
-      },
+      }),
       h.makeContext({ kind: 'server' })
     );
     expect(intactApplied.results).toHaveLength(2);
     const provRevId = intactApplied.results.find((r) => r.key.kind === 'provider')!.revisionId!;
-    const gwRevId = intactApplied.results.find((r) => r.key.kind === 'gateway')!.revisionId!;
 
     // 4. Replacing Provider binding with a missing Vault ref refuses BEFORE any write.
     await expect(
       h.ops['config.apply'](
         {
           key: provKey,
-          expectedRevisionId: provRevId,
+          expectedReadSet: (
+            await h.ops['config.read']({ key: provKey }, h.makeContext({ kind: 'server' }))
+          ).readSet,
           text: JSON.stringify({
             schemaVersion: 2,
             id: 'prov_bound',
@@ -1764,11 +1956,10 @@ describe('Ordered configuration publication with real authority, reciprocal evid
           remove: false,
           reason: 'Replace with absent vault ref',
           requestId: randomUUID(),
-          targetGeneration: serverGen,
         },
         h.makeContext({ kind: 'server' })
       )
-    ).rejects.toMatchObject({ code: 'conflict' });
+    ).rejects.toMatchObject({ code: 'config_dependency_unavailable' });
 
     // 5. Removing Provider IS permitted per S2 §4.8 via reviewed config.read providerKeyBinding,
     // leaving Gateway's route as a retained unavailable reference.
@@ -1783,14 +1974,19 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       materialVersion: 1,
     });
     const removedProv = await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: provKey,
+        expectedReadSet: {
+          expectedRevision: readProvBeforeRemove.currentRevisionId,
+          targetGeneration: readProvBeforeRemove.targetGeneration,
+          dependencies: [],
+        },
         text: null,
         remove: true,
         reason: 'Remove bound provider',
         requestId: randomUUID(),
         expectedProviderKey: readProvBeforeRemove.providerKeyBinding,
-      },
+      }),
       h.makeContext({ kind: 'server' })
     );
     expect(removedProv.removed).toBe(true);
@@ -1807,11 +2003,13 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     )) as {
       readonly currentRevisionId: string | null;
       readonly targetGeneration: string;
-      readonly readSet?: ConfigReadSetLike;
+      readonly readSet: ConfigReadSet;
     };
     const retainedGwText = gwDocTo('prov_bound', 'gpt-5');
-    const validatedRetainedGw = readGwBeforeRetained.readSet
-      ? ((await h.ops['config.validate'](
+    const expectedRetainedReadSet = selectReviewedWriteReadSet(
+      readGwBeforeRetained.readSet,
+      ConfigValidateResponseSchema.parse(
+        await h.ops['config.validate'](
           {
             key: gwKey,
             expectedRevisionId: readGwBeforeRetained.currentRevisionId,
@@ -1819,17 +2017,13 @@ describe('Ordered configuration publication with real authority, reciprocal evid
             remove: false,
           },
           h.makeContext({ kind: 'server' })
-        )) as {
-          readonly currentReadSet?: ConfigReadSetLike;
-          readonly readSet?: ConfigReadSetLike;
-        })
-      : undefined;
-    const expectedRetainedReadSet = validatedRetainedGw
-      ? selectReviewedWriteReadSet(readGwBeforeRetained.readSet, validatedRetainedGw)
-      : readGwBeforeRetained.readSet;
+        )
+      )
+    );
     const gwKeptRetained = await h.ops['config.apply'](
       {
         key: gwKey,
+        expectedReadSet: expectedRetainedReadSet,
         text: retainedGwText,
         remove: false,
         reason: 'Keep retained broken route after removal',
@@ -1845,16 +2039,13 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     )) as {
       readonly currentRevisionId: string | null;
       readonly targetGeneration: string;
-      readonly readSet?: ConfigReadSetLike;
+      readonly readSet: ConfigReadSet;
     };
     await expect(
       h.ops['config.apply'](
         {
           key: gwKey,
-          expectedRevisionId: gwKeptRetained.revisionId,
-          ...(readGwBeforeUnresolved.readSet
-            ? { expectedReadSet: readGwBeforeUnresolved.readSet }
-            : {}),
+          expectedReadSet: readGwBeforeUnresolved.readSet,
           text: gwDocTo('prov_bound', 'gpt-5', {
             id: 'r2',
             providerId: 'prov_new_missing',
@@ -1863,7 +2054,6 @@ describe('Ordered configuration publication with real authority, reciprocal evid
           remove: false,
           reason: 'Add new unresolved route',
           requestId: randomUUID(),
-          targetGeneration: serverGen,
         } as Parameters<(typeof h.ops)['config.apply']>[0],
         h.makeContext({ kind: 'server' })
       )
@@ -1882,22 +2072,22 @@ describe('Ordered configuration publication with real authority, reciprocal evid
 
     const r1ReqId = randomUUID();
     const r1Text = sampleAgentText('agent_sem', 'Canonical One');
-    const r1 = await h.ops['config.apply'](
-      {
-        key: agentKey,
-        text: r1Text,
-        remove: false,
-        reason: 'Publish canonical v1',
-        requestId: r1ReqId,
-      },
-      h.makeContext({ kind: 'server' })
-    );
+    const originalAgent = await reviewSingle(h, {
+      key: agentKey,
+      expectedReadSet: { expectedRevision: null, targetGeneration: serverGen, dependencies: [] },
+      text: r1Text,
+      remove: false,
+      reason: 'Publish canonical v1',
+      requestId: r1ReqId,
+    });
+    const r1 = await h.ops['config.apply'](originalAgent, h.makeContext({ kind: 'server' }));
 
     // Finding 4: JSONC comments-only & formatting-only retry with same requestId REPLAYS (not conflicts!).
     const commentedRetryText = `// JSONC retry comment\n  ${r1Text.replace(/\n/g, '\n  ')} /* trailing */\n`;
     const r1CommentReplay = await h.ops['config.apply'](
       {
         key: agentKey,
+        expectedReadSet: originalAgent.expectedReadSet,
         text: commentedRetryText,
         remove: false,
         reason: 'Publish canonical v1',
@@ -1914,12 +2104,11 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       h.ops['config.apply'](
         {
           key: agentKey,
-          expectedRevisionId: null,
+          expectedReadSet: originalAgent.expectedReadSet,
           text: sampleAgentText('agent_sem', 'Different Name'),
           remove: false,
           reason: 'Publish canonical v1',
           requestId: r1ReqId,
-          targetGeneration: serverGen,
         },
         h.makeContext({ kind: 'server' })
       )
@@ -1927,24 +2116,34 @@ describe('Ordered configuration publication with real authority, reciprocal evid
 
     // Publish R2, then rollback R3 -> R1.
     const r2 = await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: agentKey,
+        expectedReadSet: {
+          expectedRevision: r1.revisionId,
+          targetGeneration: serverGen,
+          dependencies: [],
+        },
         text: sampleAgentText('agent_sem', 'Canonical Two'),
         remove: false,
         reason: 'Publish v2',
         requestId: randomUUID(),
-      },
+      }),
       h.makeContext({ kind: 'server' })
     );
     const r3ReqId = randomUUID();
-    const r3Input = {
+    const r3Input = await reviewSingle(h, {
       key: agentKey,
+      expectedReadSet: {
+        expectedRevision: r2.revisionId,
+        targetGeneration: serverGen,
+        dependencies: [],
+      },
       text: r1Text,
       remove: false,
       reason: 'Rollback to v1',
       requestId: r3ReqId,
       rollbackSourceRevisionId: r1.revisionId,
-    };
+    });
     const r3 = await h.ops['config.apply'](r3Input, h.makeContext({ kind: 'server' }));
 
     // Finding 3: Mutate ONLY resource_summary_json.rollbackSourceRevisionId while keeping ALL IDs
@@ -2065,16 +2264,28 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         text: sampleAgentText('agent_bundle_boom', 'Boom Agent'),
       },
     ]);
-    const boomBundleInput = {
+    const boomBundleInput = await reviewBundle(h, {
       scopeKind: 'server' as const,
       ownerId: 'server',
+      expectedReadSets: {
+        'gateway/default': {
+          expectedRevision: null,
+          targetGeneration: serverGen,
+          dependencies: [],
+        },
+        'agent/agent_bundle_boom': {
+          expectedRevision: null,
+          targetGeneration: serverGen,
+          dependencies: [],
+        },
+      },
       manifest: boomBundle.manifest,
       files: boomBundle.files,
       bindings: { credentials: {}, principals: {}, resources: {} },
       dryRun: false,
       reason: 'Fail mid-write on member 2',
       requestId: boomReqId,
-    };
+    });
     await expect(
       h.ops['config.bundle-apply'](boomBundleInput, h.makeContext({ kind: 'server' }))
     ).rejects.toMatchObject({
@@ -2121,13 +2332,14 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       instanceId: 'agent_lost_ack',
     };
     const lostAckText = sampleAgentText('agent_lost_ack', 'Lost Ack Agent');
-    const lostAckInput = {
+    const lostAckInput = await reviewSingle(h, {
       key: lostAckKey,
+      expectedReadSet: { expectedRevision: null, targetGeneration: serverGen, dependencies: [] },
       text: lostAckText,
       remove: false,
       reason: 'Commit before lost reply',
       requestId: lostAckReqId,
-    };
+    });
     const storageClient = getCoreStorageClient(h.dataRoot);
     const originalClientWrite = storageClient.write.bind(storageClient);
     let committedBeforeLostReply: ConfigApplyTextResult | undefined;
@@ -2197,16 +2409,28 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       },
     ]);
     const b1ReqId = randomUUID();
-    const b1Input = {
+    const b1Input = await reviewBundle(h, {
       scopeKind: 'workspace' as const,
       ownerId: h.workspaceId,
+      expectedReadSets: {
+        'workspace.settings/default': {
+          expectedRevision: null,
+          targetGeneration: wsGen,
+          dependencies: [],
+        },
+        'workspace.data-sources/default': {
+          expectedRevision: null,
+          targetGeneration: wsGen,
+          dependencies: [],
+        },
+      },
       manifest: wsBundle1.manifest,
       files: wsBundle1.files,
       bindings: { credentials: {}, principals: {}, resources: {} },
       dryRun: false,
       reason: 'Apply Workspace Bundle B1',
       requestId: b1ReqId,
-    };
+    });
     const b1 = await h.ops['config.bundle-apply'](
       b1Input,
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
@@ -2215,18 +2439,23 @@ describe('Ordered configuration publication with real authority, reciprocal evid
 
     // Commit newer R2 updating workspace.settings to agent-b2 with channels: 'off'.
     await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: {
           scopeKind: 'workspace',
           ownerId: h.workspaceId,
           kind: 'workspace.settings',
           instanceId: 'default',
         },
+        expectedReadSet: {
+          expectedRevision: b1SettingsRev,
+          targetGeneration: wsGen,
+          dependencies: [],
+        },
         text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-b2', channels: 'off' }),
         remove: false,
         reason: 'Advance workspace settings to R2',
         requestId: randomUUID(),
-      },
+      }),
       h.makeContext({ kind: 'workspace', workspaceId: h.workspaceId })
     );
 
@@ -2302,8 +2531,9 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     };
 
     const provCreated = await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: provKey,
+        expectedReadSet: { expectedRevision: null, targetGeneration: serverGen, dependencies: [] },
         text: JSON.stringify(
           {
             schemaVersion: 2,
@@ -2320,7 +2550,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
         remove: false,
         reason: 'Create provider for route occurrence check',
         requestId: randomUUID(),
-      },
+      }),
       h.makeContext({ kind: 'server' })
     );
     expect(provCreated.replayed).toBe(false);
@@ -2367,25 +2597,31 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       );
 
     const gwCreated = await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: gwKey,
+        expectedReadSet: { expectedRevision: null, targetGeneration: serverGen, dependencies: [] },
         text: buildGatewayDoc(false, 'Core Initial'),
         remove: false,
         reason: 'Create initial gateway route r1',
         requestId: randomUUID(),
-      },
+      }),
       h.makeContext({ kind: 'server' })
     );
     expect(gwCreated.replayed).toBe(false);
 
     const provRemoved = await h.ops['config.apply'](
-      {
+      await reviewSingle(h, {
         key: provKey,
+        expectedReadSet: {
+          expectedRevision: provCreated.revisionId,
+          targetGeneration: serverGen,
+          dependencies: [],
+        },
         text: null,
         remove: true,
         reason: 'Remove provider leaving retained unavailable route r1',
         requestId: randomUUID(),
-      },
+      }),
       h.makeContext({ kind: 'server' })
     );
     expect(provRemoved.removed).toBe(true);
@@ -2397,11 +2633,13 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     )) as {
       readonly currentRevisionId: string | null;
       readonly targetGeneration: string;
-      readonly readSet?: ConfigReadSetLike;
+      readonly readSet: ConfigReadSet;
     };
     const keepRetainedText = buildGatewayDoc(false, 'Core Retained');
-    const validatedKeepRetained = readGwBeforeKeep.readSet
-      ? ((await h.ops['config.validate'](
+    const expectedKeepReadSet = selectReviewedWriteReadSet(
+      readGwBeforeKeep.readSet,
+      ConfigValidateResponseSchema.parse(
+        await h.ops['config.validate'](
           {
             key: gwKey,
             expectedRevisionId: readGwBeforeKeep.currentRevisionId,
@@ -2409,17 +2647,13 @@ describe('Ordered configuration publication with real authority, reciprocal evid
             remove: false,
           },
           h.makeContext({ kind: 'server' })
-        )) as {
-          readonly currentReadSet?: ConfigReadSetLike;
-          readonly readSet?: ConfigReadSetLike;
-        })
-      : undefined;
-    const expectedKeepReadSet = validatedKeepRetained
-      ? selectReviewedWriteReadSet(readGwBeforeKeep.readSet, validatedKeepRetained)
-      : readGwBeforeKeep.readSet;
+        )
+      )
+    );
     const gwRetainedOnly = await h.ops['config.apply'](
       {
         key: gwKey,
+        expectedReadSet: expectedKeepReadSet,
         text: keepRetainedText,
         remove: false,
         reason: 'Keep unchanged retained route r1 after provider removal',
@@ -2435,7 +2669,7 @@ describe('Ordered configuration publication with real authority, reciprocal evid
     )) as {
       readonly currentRevisionId: string | null;
       readonly targetGeneration: string;
-      readonly readSet?: ConfigReadSetLike;
+      readonly readSet: ConfigReadSet;
     };
     const revCountBefore = h.fixture.core.prepare(`SELECT 1 FROM config_revisions`).all().length;
     const decCountBefore = h.fixture.core
@@ -2449,15 +2683,11 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       h.ops['config.apply'](
         {
           key: gwKey,
-          expectedRevisionId: gwRetainedOnly.revisionId,
-          ...(readGwBeforeNewUnavailable.readSet
-            ? { expectedReadSet: readGwBeforeNewUnavailable.readSet }
-            : {}),
+          expectedReadSet: readGwBeforeNewUnavailable.readSet,
           text: buildGatewayDoc(true, 'Core Retained'),
           remove: false,
           reason: 'Introduce new logical model route to already-removed provider/model pair',
           requestId: randomUUID(),
-          targetGeneration: serverGen,
         } as Parameters<(typeof h.ops)['config.apply']>[0],
         h.makeContext({ kind: 'server' })
       )
@@ -2494,16 +2724,28 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       },
     ]);
     const reqId = randomUUID();
-    const bundleInput = {
+    const bundleInput = await reviewBundle(h, {
       scopeKind: 'workspace' as const,
       ownerId: h.workspaceId,
+      expectedReadSets: {
+        'workspace.settings/default': {
+          expectedRevision: null,
+          targetGeneration: wsGen,
+          dependencies: [],
+        },
+        'workspace.data-sources/default': {
+          expectedRevision: null,
+          targetGeneration: wsGen,
+          dependencies: [],
+        },
+      },
       manifest: bundle.manifest,
       files: bundle.files,
       bindings: { credentials: {}, principals: {}, resources: {} },
       dryRun: false,
       reason: 'Initial mixed-age exact check',
       requestId: reqId,
-    };
+    });
 
     const committed = await h.ops['config.bundle-apply'](
       bundleInput,
@@ -2616,16 +2858,28 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       },
     ]);
     const reqId = randomUUID();
-    const bundleInput = {
+    const bundleInput = await reviewBundle(h, {
       scopeKind: 'workspace' as const,
       ownerId: h.workspaceId,
+      expectedReadSets: {
+        'workspace.settings/default': {
+          expectedRevision: null,
+          targetGeneration: wsGen,
+          dependencies: [],
+        },
+        'workspace.data-sources/default': {
+          expectedRevision: null,
+          targetGeneration: wsGen,
+          dependencies: [],
+        },
+      },
       manifest: bundle.manifest,
       files: bundle.files,
       bindings: { credentials: {}, principals: {}, resources: {} },
       dryRun: false,
       reason: 'Initial mixed-age changed check',
       requestId: reqId,
-    };
+    });
 
     const committed = await h.ops['config.bundle-apply'](
       bundleInput,
@@ -2730,13 +2984,14 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       instanceId: 'default',
     };
     const reqId = randomUUID();
-    const applyInput = {
+    const applyInput = await reviewSingle(h, {
       key,
+      expectedReadSet: { expectedRevision: null, targetGeneration: wsGen, dependencies: [] },
       text: JSON.stringify({ schemaVersion: 2, defaultAgentId: 'agent-live-proof' }, null, 2),
       remove: false,
       reason: 'Original single apply reason',
       requestId: reqId,
-    };
+    });
 
     const committed = await h.ops['config.apply'](
       applyInput,
@@ -2820,16 +3075,28 @@ describe('Ordered configuration publication with real authority, reciprocal evid
       },
     ]);
     const reqId = randomUUID();
-    const bundleInput = {
+    const bundleInput = await reviewBundle(h, {
       scopeKind: 'workspace' as const,
       ownerId: h.workspaceId,
+      expectedReadSets: {
+        'workspace.settings/default': {
+          expectedRevision: null,
+          targetGeneration: wsGen,
+          dependencies: [],
+        },
+        'workspace.data-sources/default': {
+          expectedRevision: null,
+          targetGeneration: wsGen,
+          dependencies: [],
+        },
+      },
       manifest: bundle.manifest,
       files: bundle.files,
       bindings: { credentials: {}, principals: {}, resources: {} },
       dryRun: false,
       reason: 'Original bundle apply reason',
       requestId: reqId,
-    };
+    });
 
     const committed = await h.ops['config.bundle-apply'](
       bundleInput,

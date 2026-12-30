@@ -517,14 +517,21 @@ async function setupPinnedRunnerFixture(options?: { readonly hostInitiallyOnline
     try {
       return publishConfigRevisionInTx(wrapDbSql(db), agentKindDescriptor, {
         key: agentKey,
-        expectedRevisionId: agentRevA.revisionId,
+        expectedReadSet: {
+          expectedRevision: agentRevA.revisionId,
+          targetGeneration: '1',
+          dependencies: [],
+        },
+        resolvedDependencies: [],
         document: makeAgentDoc('Codex Rev B', IMAGE_DIGEST_B),
         proposer: { kind: 'user', id: adminUserId },
         reason: 'Upgrade agent image A -> B',
         requestKey: `req_agent_b_${randomUUID()}`,
         inputHash: `sha256:${'3'.repeat(64)}`,
-        decisionId: allocateEntityId('pd'),
-        auditEventId: allocateEntityId('aud'),
+        recordDecision: () => ({
+          decisionId: allocateEntityId('pd'),
+          auditEventId: allocateEntityId('aud'),
+        }),
         publishedAt: '2026-12-28T11:05:00.000Z',
         targetGeneration: '1',
       });
@@ -1202,8 +1209,6 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
         },
       }
     );
-    const expectedAgentRevision = agentHead.selected!.revisionId;
-    const expectedAgentGeneration = agentHead.targetGeneration;
 
     const realRuntimeConfig = await openRuntimeConfig({ dataRoot: ctx.dataRoot });
     const shutdown = new AbortController();
@@ -1257,7 +1262,7 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
         channel: 'dev',
       } as never,
       releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-      runtimeConfig: runtimeConfigForExec,
+      runtimeConfig: realRuntimeConfig,
       vault: {} as never,
       fileAdmission: {} as never,
       readiness: () => ({}) as never,
@@ -1265,7 +1270,7 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
       shutdown: shutdown.signal,
       admission: {
         dataRoot: ctx.dataRoot,
-        runtimeConfig: runtimeConfigForExec,
+        runtimeConfig: realRuntimeConfig,
         readers: {
           personalWorkspace: async () => ctx.workspaceId,
         },
@@ -1468,10 +1473,7 @@ describe('Wave 2 Runner Finding 2 consumer: worker-turn-runner pinned config lau
         {
           mode: 'prepare',
           administrationThreadId: adminThreadId,
-          configuration: {
-            expectedRevision: expectedAgentRevision,
-            targetGeneration: expectedAgentGeneration,
-          },
+          configuration: agentHead.readSet,
           declaration: {
             kind: 'reference',
             ref: IMAGE_DIGEST_A,

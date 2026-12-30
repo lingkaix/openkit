@@ -23,17 +23,17 @@ beforeAll(async () => {
   seeded = await seedTeam();
   const core = await startCore({ dataRoot: seeded.dataRoot, mode: 'server' });
   const operator = await openOperator(core, seeded.administrator);
-  let revision = ok(await core.call('catalog.read', { workspaceId: seeded.workspaceId }, operator))
-    .revision as number;
   for (const id of ['skill-review', 'skill-research']) {
     const requestId = randomUUID();
-    const imported = ok(
+    ok(
       await core.call(
         'catalog.skill-import',
         {
           workspaceId: seeded.workspaceId,
           requestId,
-          expectedRevision: revision,
+          expectedReadSet: ok(
+            await core.call('catalog.read', { workspaceId: seeded.workspaceId }, operator)
+          ).readSet,
           id,
           displayName: id,
           activate: true,
@@ -51,7 +51,6 @@ beforeAll(async () => {
         requestId
       )
     );
-    revision = imported.revision as number;
   }
   await core.stop();
 }, 120_000);
@@ -219,8 +218,7 @@ describe('Assistant resource selection configuration seam', () => {
         {
           requestId,
           key,
-          targetGeneration: initial.targetGeneration,
-          expectedRevisionId: initial.currentRevisionId,
+          expectedReadSet: initial.readSet,
           text: JSON.stringify({
             schemaVersion: 2,
             agents: [],

@@ -75,8 +75,7 @@ async function applyMaxSandboxes(
       {
         requestId,
         key: SERVER_RUNTIME_KEY,
-        targetGeneration: current.targetGeneration,
-        expectedRevisionId: current.currentRevisionId,
+        expectedReadSet: current.readSet,
         text: JSON.stringify(nextDocument),
         remove: false,
         reason:

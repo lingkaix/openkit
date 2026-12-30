@@ -1,7 +1,9 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { chmod, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { disposeCores, ok, readStandingConfig, startCore } from '../test-support/core-process.js';
@@ -250,9 +252,7 @@ describe('a version that a person sends back', () => {
         {
           requestId,
           key: agentKey,
-          targetGeneration: validated.targetGeneration ?? current.targetGeneration,
-          expectedRevisionId: current.currentRevisionId,
-          ...(validated.readSet ? { expectedReadSet: validated.readSet } : {}),
+          expectedReadSet: selectReviewedWriteReadSet(current.readSet, validated),
           text: null,
           remove: true,
           reason: `Remove ${WORKER_AGENT} before a redo.`,

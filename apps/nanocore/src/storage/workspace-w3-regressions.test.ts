@@ -2223,7 +2223,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         workspaceId: skillWs.id,
         activate: true,
         displayName: 'Review Skill',
-        expectedRevision: 0,
+        expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, skillWs.id, admin)).readSet,
       },
       tree: [
         {
@@ -2708,12 +2708,12 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       );
 
     // Seed two enabled Workspace MCP servers through the SQLite Supply owner before capture.
-    const echoCreated = await runCatalog(() =>
+    await runCatalog(async () =>
       catalogOps['catalog.mcp-create'](
         {
           workspaceId: ws.id,
           requestId: randomUUID(),
-          expectedRevision: 0,
+          expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin)).readSet,
           id: 'mcp-echo',
           displayName: 'Echo MCP',
           allowedTools: ['echo'],
@@ -2722,12 +2722,12 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         adminCtx
       )
     );
-    const betaCreated = await runCatalog(() =>
+    await runCatalog(async () =>
       catalogOps['catalog.mcp-create'](
         {
           workspaceId: ws.id,
           requestId: randomUUID(),
-          expectedRevision: echoCreated.revision,
+          expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin)).readSet,
           id: 'mcp-beta',
           displayName: 'Beta MCP',
           allowedTools: ['beta'],
@@ -2739,13 +2739,13 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     const createdCatalog = await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin);
     const echoInitialBinding = createdCatalog.mcp.bindings.find((b) => b.entryId === 'mcp-echo')!;
     const betaInitialBinding = createdCatalog.mcp.bindings.find((b) => b.entryId === 'mcp-beta')!;
-    const enabledEcho = await runCatalog(() =>
+    await runCatalog(() =>
       catalogOps['catalog.mcp-binding'](
         {
           workspaceId: ws.id,
           requestId: randomUUID(),
           mcpId: 'mcp-echo',
-          expectedRevision: betaCreated.revision,
+          expectedReadSet: createdCatalog.readSet,
           bindingRevision: echoInitialBinding.revision,
           allowedTools: ['echo'],
           enabled: true,
@@ -2755,13 +2755,13 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
         adminCtx
       )
     );
-    await runCatalog(() =>
+    await runCatalog(async () =>
       catalogOps['catalog.mcp-binding'](
         {
           workspaceId: ws.id,
           requestId: randomUUID(),
           mcpId: 'mcp-beta',
-          expectedRevision: enabledEcho.revision,
+          expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, ws.id, admin)).readSet,
           bindingRevision: betaInitialBinding.revision,
           allowedTools: ['beta'],
           enabled: true,
@@ -2899,7 +2899,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
           workspaceId: ws.id,
           requestId: randomUUID(),
           mcpId: 'mcp-echo',
-          expectedRevision: restoredCatalog.revision,
+          expectedReadSet: restoredCatalog.readSet,
           bindingRevision: echoBinding.revision,
           allowedTools: echoBinding.allowedTools,
           enabled: true,

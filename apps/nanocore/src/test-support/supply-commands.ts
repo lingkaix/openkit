@@ -9,6 +9,11 @@ export function supplyCommands(workspaceId: string) {
     const base = publishedInput(published, {
       workspaceId,
       expectedRevision: 100_000,
+      expectedReadSet: {
+        expectedRevision: `sha256:${'1'.repeat(64)}`,
+        targetGeneration: `sha256:${'0'.repeat(64)}`,
+        dependencies: [],
+      },
       ...(id === 'vault.provider-api-key-set'
         ? { providerId: 'openai', expectedSecretRef: null, apiKey: 'fixture' }
         : {}),

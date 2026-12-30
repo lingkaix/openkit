@@ -1707,11 +1707,10 @@ describe('createBetterAuth', () => {
           serverMode: true,
           requestId: randomUUID(),
           key: INITIAL_BROWSER_ORIGIN_KEY,
-          expectedRevisionId: currentHead.selected!.revisionId,
+          expectedReadSet: currentHead.readSet,
           text: adminNextText,
           remove: false,
           reason: 'Administrator updated server.publicBaseUrl after bootstrap.',
-          targetGeneration: currentHead.targetGeneration,
         }
       );
       expect(adminWrite.replayed).toBe(false);

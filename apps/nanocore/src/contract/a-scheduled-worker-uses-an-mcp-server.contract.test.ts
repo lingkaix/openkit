@@ -190,7 +190,7 @@ beforeAll(async () => {
     )
   );
 
-  const { entry, revision } = ok(
+  const { entry, readSet } = ok(
     await core.call('administration.server-mcp-read', { mcpId }, operator)
   );
   ok(
@@ -198,7 +198,7 @@ beforeAll(async () => {
       'administration.server-mcp-update-binding',
       {
         mcpId,
-        expectedRevision: revision,
+        expectedReadSet: readSet,
         bindingRevision: entry.bindingRevision,
         allowedTools: [READ_TOOL, WRITE_TOOL],
         enabled: true,
@@ -565,7 +565,7 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
       host.worker = (turn) => turn.start();
 
       const operator = await openOperator(core, administrator);
-      const { revision: catalogRevision } = ok(
+      const { readSet: catalogSet } = ok(
         await core.call('catalog.read', { workspaceId }, operator)
       );
       const created = ok(
@@ -577,11 +577,11 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
             displayName: 'Workspace team tool',
             allowedTools: [],
             declaration: { kind: 'http', endpoint: wsUpstream.url },
-            expectedRevision: catalogRevision,
+            expectedReadSet: catalogSet,
           },
           operator
         )
-      ) as { revision: number; entry: { id: string; bindingRevision: number } };
+      ) as { entry: { id: string; bindingRevision: number } };
 
       const destination = new URL(wsUpstream.url).origin;
       const { referenceId: apiKeyRefId } = ok(
@@ -669,7 +669,7 @@ describe('scheduled Worker using an administrator-connected HTTP MCP server', ()
           {
             workspaceId,
             mcpId: created.entry.id,
-            expectedRevision: created.revision,
+            expectedReadSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
             bindingRevision: created.entry.bindingRevision,
             allowedTools: [READ_TOOL, WRITE_TOOL],
             enabled: true,

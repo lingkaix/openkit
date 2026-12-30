@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -26,6 +27,7 @@ import { evaluateSupplyRestrictionHold } from '../catalog/restriction-hold.js';
 import { projectCatalogToolResetInTx } from '../catalog/supply-copy.js';
 import {
   projectServerCatalogToolResetOffMain,
+  readServerCatalogOffMain,
   selectConnectorOffMain,
   stageConnectorOffMain,
 } from '../catalog/supply-storage.js';
@@ -431,6 +433,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     const adminSender = {
       actor: { kind: 'user' as const, id: team.administrator.userId },
     };
+    const initialSet = (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet;
     const stageRequestId = randomUUID();
     const staged = await stageConnectorOffMain(dataRoot, {
       caller: CORE_CALLER,
@@ -438,7 +441,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'public-tracker',
-        expectedRevision: 0,
+        expectedReadSet: initialSet,
         requestId: stageRequestId,
         declaration: decl,
       },
@@ -451,7 +454,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'public-tracker',
-        expectedRevision: 0,
+        expectedReadSet: initialSet,
         requestId: stageRequestId,
         declaration: decl,
       },
@@ -459,7 +462,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     expect(stagedReplay.replayed).toBe(true);
     expect(stagedReplay.value).toEqual(staged.value);
 
-    // Concurrent edit with stale expectedRevision (0 instead of 1) is refused!
+    // The same earlier set under a new request ID is stale.
     await expect(
       stageConnectorOffMain(dataRoot, {
         caller: CORE_CALLER,
@@ -467,7 +470,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
         command: {
           catalogScope: { kind: 'server' },
           entryId: 'public-tracker',
-          expectedRevision: 0,
+          expectedReadSet: initialSet,
           requestId: randomUUID(),
           declaration: decl,
         },
@@ -484,7 +487,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       audiences: { people: true, workers: false },
       grants: {},
     };
-    const selectedPeopleOnly = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
@@ -492,7 +495,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'public-tracker',
-        expectedRevision: staged.value.revision,
+        expectedReadSet: staged.value.readSet,
         requestId: randomUUID(),
         versionDigest: digest,
         connection: peopleOnlyConn,
@@ -593,7 +596,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'public-tracker',
-        expectedRevision: selectedPeopleOnly.value.revision,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         versionDigest: digest,
         connection: bothAudiencesConn,
@@ -859,12 +862,12 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'consent-tracker',
-        expectedRevision: 0,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         declaration: declA,
       },
     });
-    const selA1 = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
@@ -872,7 +875,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'consent-tracker',
-        expectedRevision: stA.value.revision,
+        expectedReadSet: stA.value.readSet,
         requestId: randomUUID(),
         versionDigest: digestA,
         connection: conn,
@@ -980,12 +983,12 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'consent-tracker',
-        expectedRevision: selA1.value.revision,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         declaration: declB,
       },
     });
-    const selB = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
@@ -993,7 +996,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'consent-tracker',
-        expectedRevision: stB.value.revision,
+        expectedReadSet: stB.value.readSet,
         requestId: randomUUID(),
         versionDigest: digestB,
         connection: conn,
@@ -1007,7 +1010,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'consent-tracker',
-        expectedRevision: selB.value.revision,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         versionDigest: digestA,
         connection: conn,
@@ -1037,12 +1040,12 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'worker-pinned-tracker',
-        expectedRevision: 0,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         declaration: decl,
       },
     });
-    const selWorker = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
@@ -1050,7 +1053,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'worker-pinned-tracker',
-        expectedRevision: stWorker.value.revision,
+        expectedReadSet: stWorker.value.readSet,
         requestId: randomUUID(),
         versionDigest: digest,
         connection: {
@@ -1071,12 +1074,12 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'people-only-tracker',
-        expectedRevision: selWorker.value.revision,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         declaration: decl,
       },
     });
-    const selPeople = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
       caller: CORE_CALLER,
       sender: adminSender,
@@ -1084,7 +1087,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'people-only-tracker',
-        expectedRevision: stPeople.value.revision,
+        expectedReadSet: stPeople.value.readSet,
         requestId: randomUUID(),
         versionDigest: digest,
         connection: {
@@ -1243,7 +1246,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'worker-pinned-tracker',
-        expectedRevision: selPeople.value.revision,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         versionDigest: digest,
         connection: {

@@ -16,7 +16,7 @@ it('A-SUP-23, agent-supply.md §Invariants: a removed local MCP entry still shad
   const core = await startCore({ dataRoot, mode: 'server' });
   const operator = await openOperator(core, administrator);
   const name = 'write_note';
-  const { mcpId, revision } = await registerTool(
+  const { mcpId, readSet } = await registerTool(
     core,
     operator,
     { kind: 'server' },
@@ -27,7 +27,7 @@ it('A-SUP-23, agent-supply.md §Invariants: a removed local MCP entry still shad
       'administration.server-mcp-update-binding',
       {
         mcpId,
-        expectedRevision: revision,
+        expectedReadSet: readSet,
         bindingRevision: 0,
         allowedTools: [name],
         enabled: true,
@@ -77,7 +77,7 @@ it('A-SUP-23, agent-supply.md §Invariants: a removed local MCP entry still shad
   ok(
     await core.call(
       'catalog.mcp-remove',
-      { workspaceId, mcpId, expectedRevision: local.revision },
+      { workspaceId, mcpId, expectedReadSet: local.readSet },
       operator
     )
   );
@@ -103,8 +103,8 @@ it('A-MED-8/12, A-POL-105: private MCP destination blocks grant without revealin
   try {
     const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
     const operator = await openOperator(core, team.administrator);
-    const { revision } = ok(await core.call('catalog.read', { workspaceId }, operator));
-    const created = ok(
+    const { readSet } = ok(await core.call('catalog.read', { workspaceId }, operator));
+    ok(
       await core.call(
         'catalog.mcp-create',
         {
@@ -113,7 +113,7 @@ it('A-MED-8/12, A-POL-105: private MCP destination blocks grant without revealin
           displayName: 'Notes',
           allowedTools: [],
           declaration: { kind: 'http', endpoint: stub.url },
-          expectedRevision: revision,
+          expectedReadSet: readSet,
         },
         operator
       )
@@ -124,7 +124,7 @@ it('A-MED-8/12, A-POL-105: private MCP destination blocks grant without revealin
         {
           workspaceId,
           mcpId: 'notes',
-          expectedRevision: created.revision,
+          expectedReadSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
           bindingRevision: 0,
           allowedTools: [name],
           enabled: true,
@@ -200,19 +200,19 @@ it('A-MED-12: selecting another tenant and then returning does not restore an ol
   const core = await startCore({ dataRoot, mode: 'server' });
   const operator = await openOperator(core, administrator);
   const endpoint = 'https://notes.example.test/mcp';
-  const { mcpId, revision, versionDigest } = await registerTool(
+  const { mcpId, readSet, versionDigest } = await registerTool(
     core,
     operator,
     { kind: 'server' },
     endpoint
   );
   const name = 'write_note';
-  const opened = ok(
+  ok(
     await core.call(
       'administration.server-mcp-update-binding',
       {
         mcpId,
-        expectedRevision: revision,
+        expectedReadSet: readSet,
         bindingRevision: 0,
         allowedTools: [name],
         enabled: true,
@@ -254,21 +254,27 @@ it('A-MED-12: selecting another tenant and then returning does not restore an ol
         displayName: 'Other tenant',
         allowedTools: [name],
         declaration: { kind: 'http', endpoint, headers: { 'X-Tenant': 'neighbour' } },
-        expectedRevision: opened.revision,
+        expectedReadSet: ok(await core.call('administration.server-mcp-list', {}, operator))
+          .readSet,
       },
       operator
     )
   );
-  const select = async (digest: string, expectedRevision: number) =>
+  const select = async (digest: string) =>
     ok(
       await core.call(
         'administration.server-mcp-select-version',
-        { mcpId, digest, expectedRevision },
+        {
+          mcpId,
+          digest,
+          expectedReadSet: ok(await core.call('administration.server-mcp-list', {}, operator))
+            .readSet,
+        },
         operator
       )
     );
-  const changed = await select(staged.versionDigest, staged.revision);
-  await select(versionDigest, changed.revision);
+  await select(staged.versionDigest);
+  await select(versionDigest);
   const { threadId } = asked.body.details;
   const view = ok(await core.call('thread.dashboard', { workspaceId, threadId }, member.session));
   expect(view.pendingRequests[0].approvalEffect.status).toBe('unavailable');
@@ -280,7 +286,7 @@ it('A-POL-119/124: a restricted Workspace name holds shared re-entry even after 
   await placeVaultKey(dataRoot);
   let core = await startCore({ dataRoot, mode: 'server' });
   const operator = await openOperator(core, administrator);
-  const { mcpId, revision } = await registerTool(
+  const { mcpId, readSet } = await registerTool(
     core,
     operator,
     { kind: 'server' },
@@ -292,7 +298,7 @@ it('A-POL-119/124: a restricted Workspace name holds shared re-entry even after 
       'administration.server-mcp-update-binding',
       {
         mcpId,
-        expectedRevision: revision,
+        expectedReadSet: readSet,
         bindingRevision: 0,
         enabled: true,
         allowedTools: [name],
@@ -313,14 +319,15 @@ it('A-POL-119/124: a restricted Workspace name holds shared re-entry even after 
       operator
     )
   );
-  const shared = async (disabled: boolean, expectedRevision: number) =>
+  const shared = async (disabled: boolean, expectedReadSet: typeof readSet) =>
     core.call(
       'catalog.shared-mcp-set-disabled',
-      { workspaceId, mcpId, disabled, expectedRevision },
+      { workspaceId, mcpId, disabled, expectedReadSet },
       operator
     );
   const local = ok(await core.call('catalog.read', { workspaceId }, operator));
-  const disabled = ok(await shared(true, local.revision));
+  const disabled = ok(await shared(true, local.readSet));
+  const held = ok(await core.call('catalog.read', { workspaceId }, operator)).readSet;
   await core.stop();
   await arrangePolicy(dataRoot, administrator.userId, [
     {
@@ -346,7 +353,7 @@ it('A-POL-119/124: a restricted Workspace name holds shared re-entry even after 
     },
   ]);
   core = await startCore({ dataRoot, mode: 'server' });
-  const replay = await shared(false, disabled.revision);
+  const replay = await shared(false, held);
   expect(replay.status).toBe(403);
   expect(ok(await core.call('catalog.read', { workspaceId }, operator)).revision).toBe(
     disabled.revision

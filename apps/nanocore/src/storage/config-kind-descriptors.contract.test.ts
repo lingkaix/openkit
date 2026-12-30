@@ -1,13 +1,9 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  agentKindDescriptor,
-} from '../config/config-kind-descriptors.js';
-import {
-  readConfigHeadInTx,
-} from '../config/config-spine-sql.js';
+import { afterEach, expect, it } from 'vitest';
+import { agentKindDescriptor } from '../config/config-kind-descriptors.js';
+import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import {
   disposeCores,
   fixtureRoot,
@@ -43,9 +39,10 @@ it('refuses an unknown Gateway authority extension without changing the active r
   const reply = await core.call(
     'config.apply',
     {
-      ...candidate,
+      key,
+      text: candidate.text,
+      remove: candidate.remove,
       requestId,
-      targetGeneration: before.targetGeneration,
       expectedReadSet: before.readSet,
       reason: 'Attempt to introduce a new Gateway authority field.',
     },

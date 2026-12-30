@@ -1,4 +1,7 @@
 // openkit-test-platform: posix
+
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
+import { configStorageOperations } from '../storage-operations/config.js';
 // Contract test: One Workspace name disjoint paths (stopped listing, B7 frozen restored read,
 // B8 restore preview/report name reversion, B9 settings-copy verify & export name preservation,
 // B10 KB settings without legacy workspace.jsonc recreation) AND C+S3 continuity-narrowing parity
@@ -527,7 +530,6 @@ describe('One Workspace name disjoint paths (stopped listing, B7, B8, B9, B10)',
         updatedAt: '2026-12-28T11:00:00.000Z',
         name: '  Atomic Beacon  ',
         channels: 'off',
-        targetGeneration: '1',
       },
     });
     expect(combined.value.configSyncCompleted).toBe(true);
@@ -556,7 +558,22 @@ describe('One Workspace name disjoint paths (stopped listing, B7, B8, B9, B10)',
           updatedAt: '2026-12-28T11:05:00.000Z',
           name: '   ',
           channels: 'on',
-          targetGeneration: '1',
+          expectedReadSet: ExistingConfigReadSetSchema.parse(
+            (
+              await client.read(
+                target,
+                configStorageOperations.ops.readHeadOrRevisionWithGenerationWorkspace,
+                {
+                  key: {
+                    scopeKind: 'workspace',
+                    ownerId: fx.workspaceId,
+                    kind: 'workspace.settings',
+                    instanceId: 'default',
+                  },
+                }
+              )
+            ).readSet
+          ),
         },
       })
     ).rejects.toThrow();

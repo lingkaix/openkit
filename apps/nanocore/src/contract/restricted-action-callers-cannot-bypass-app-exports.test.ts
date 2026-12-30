@@ -89,16 +89,14 @@ afterAll(async () => {
  */
 async function seedExportedApp(core: Core, workspaceId: string, owner: Person, admin: Person) {
   const operator = await openOperator(core, admin);
-  const { revision } = ok(
-    await core.call('catalog.light-app-list', { workspaceId }, owner.session)
-  );
+  const { readSet } = ok(await core.call('catalog.light-app-list', { workspaceId }, owner.session));
   const openPublished = ok(
     await core.call(
       'catalog.light-app-import',
       {
         workspaceId,
         entryId: 'birds-open',
-        expectedRevision: revision,
+        expectedReadSet: readSet,
         selectDefault: true,
         displayName: 'Birds Open',
         definition: { ...DEFINITION, purpose: 'Export-free catalog definition.' },
@@ -118,7 +116,7 @@ async function seedExportedApp(core: Core, workspaceId: string, owner: Person, a
   const appId = created.appId as string;
   const rev1 = ok(await core.call('kernel.apps.get', { workspaceId, appId }, owner.session));
 
-  const { revision: catRev2 } = ok(
+  const { readSet: secondSet } = ok(
     await core.call('catalog.light-app-list', { workspaceId }, owner.session)
   );
   const exportedPublished = ok(
@@ -127,7 +125,7 @@ async function seedExportedApp(core: Core, workspaceId: string, owner: Person, a
       {
         workspaceId,
         entryId: 'birds-open',
-        expectedRevision: catRev2,
+        expectedReadSet: secondSet,
         selectDefault: true,
         displayName: 'Birds Exported',
         definition: {

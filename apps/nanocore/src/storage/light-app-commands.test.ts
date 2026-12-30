@@ -7,7 +7,13 @@ import { createDefinitionOperations } from '../generative-kernel/light-app-comma
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  readFixtureSupplySet,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 
 const userId = allocateEntityId('usr');
 let fixture: StorageFixture;
@@ -15,8 +21,10 @@ let caller: AdmittedOperationContext;
 let ops: ReturnType<typeof createDefinitionOperations> & ReturnType<typeof createKernelOperations>;
 let proposal: OperationInput<'catalog.light-app-import'>;
 
-beforeEach(() => {
+beforeEach(async () => {
   fixture = createStorageFixture([userId]);
+  seedFixtureUsers(fixture);
+  initializeFixturePolicy(fixture);
   const { workspaceId, dataRoot } = fixture;
   const tokenId = allocateEntityId('tok');
   caller = {
@@ -36,7 +44,7 @@ beforeEach(() => {
     workspaceId,
     requestId: randomUUID(),
     entryId: 'notes',
-    expectedRevision: 0,
+    expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
     selectDefault: true,
     displayName: 'Notes',
     definition: {
@@ -133,7 +141,7 @@ it('A-GEN-20/22: a template changes only future instances until an explicit, rec
   const next = await ops['catalog.light-app-import'](
     {
       ...proposal,
-      expectedRevision: 1,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       requestId: randomUUID(),
       definition: { ...proposal.definition, title: 'Notebook' },
     },
@@ -148,7 +156,7 @@ it('A-GEN-20/22: a template changes only future instances until an explicit, rec
   const pin = {
     ...key,
     digest: initial.version.digest,
-    expectedRevision: 2,
+    expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
     expectedPinDigest: null,
     requestId: randomUUID(),
   };
@@ -193,7 +201,13 @@ it('A-GEN-20/22: a template changes only future instances until an explicit, rec
   const history = await ops['catalog.light-app-export'](key, caller);
   expect(JSON.stringify(history)).not.toContain('business data');
   const copied = await ops['catalog.light-app-history-import'](
-    { workspaceId, entryId: 'copy', expectedRevision: 3, requestId: randomUUID(), export: history },
+    {
+      workspaceId,
+      entryId: 'copy',
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
+      requestId: randomUUID(),
+      export: history,
+    },
     caller
   );
   expect(copied).toMatchObject({ revision: 4, entry: { id: 'copy', currentDigest: null } });
@@ -209,7 +223,7 @@ it('A-GEN-20/22: a template changes only future instances until an explicit, rec
     await ops['catalog.light-app-select'](
       {
         ...copy,
-        expectedRevision: 4,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         requestId: randomUUID(),
         expectedCurrentDigest: null,
         digest: next.version.digest,
@@ -232,7 +246,7 @@ it('A-GEN-22: refuses stale, tampered or unauthorized catalog changes without pu
       {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 1,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         entryId: 'other',
         export: modified,
       },
@@ -245,7 +259,7 @@ it('A-GEN-22: refuses stale, tampered or unauthorized catalog changes without pu
         workspaceId,
         entryId,
         requestId: randomUUID(),
-        expectedRevision: 1,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         digest: version.digest,
         expectedCurrentDigest: null,
       },
@@ -281,7 +295,7 @@ it('A-GEN-22: a failed Audit before publication leaves no catalog effect', async
     commit: 'not-committed',
   });
   expect(await ops['catalog.light-app-list']({ workspaceId: fixture.workspaceId }, caller)).toEqual(
-    { revision: 0, entries: [] }
+    { revision: 0, entries: [], readSet: proposal.expectedReadSet }
   );
   fixture.workspace.exec('DROP TRIGGER refuse_catalog');
   await expect(ops['catalog.light-app-import'](proposal, caller)).resolves.toMatchObject({
@@ -321,7 +335,7 @@ it('A-PRT-106: a failed receipt rolls back publication and the same request can 
   const publish = () => ops['catalog.light-app-import'](proposal, caller);
   await expect(publish()).rejects.toMatchObject({ commit: 'not-committed' });
   expect(await ops['catalog.light-app-list']({ workspaceId: fixture.workspaceId }, caller)).toEqual(
-    { revision: 0, entries: [] }
+    { revision: 0, entries: [], readSet: proposal.expectedReadSet }
   );
   expectImportRecords(0);
   fixture.workspace.exec('DROP INDEX refuse_receipt');

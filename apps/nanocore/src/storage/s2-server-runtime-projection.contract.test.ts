@@ -176,8 +176,7 @@ describe('S2 server.runtime/default auth and server projection (S2 §§4.6-4.8, 
       const initialRead = await client.operations['config.read']({ key });
       const rev1 = await client.operations['config.apply']({
         key,
-        expectedRevisionId: initialRead.currentRevisionId,
-        targetGeneration: initialRead.targetGeneration,
+        expectedReadSet: initialRead.readSet,
         text: JSON.stringify({
           schemaVersion: 1,
           auth: {
@@ -253,8 +252,7 @@ describe('S2 server.runtime/default auth and server projection (S2 §§4.6-4.8, 
       // round-trips documentDigest cleanly across restart.
       const rev2 = await client.operations['config.apply']({
         key,
-        expectedRevisionId: rev1.revisionId,
-        targetGeneration: initialRead.targetGeneration,
+        expectedReadSet: rev1.readSet!,
         text: JSON.stringify({
           schemaVersion: 1,
           auth: { signup: { enabled: false } },
@@ -298,8 +296,7 @@ describe('S2 server.runtime/default auth and server projection (S2 §§4.6-4.8, 
       // keeping Boot values intact.
       await client.operations['config.apply']({
         key,
-        expectedRevisionId: rev2.revisionId,
-        targetGeneration: initialRead.targetGeneration,
+        expectedReadSet: rev2.readSet!,
         text: JSON.stringify({ schemaVersion: 1 }),
         reason: 'remove auth and server runtime settings',
         requestId: randomUUID(),

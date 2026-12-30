@@ -1,8 +1,10 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { type ActorRef, allocateEntityId } from '@openkit/protocol';
-import { afterEach, describe, expect, it } from 'vitest';
+import { selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
+import { allocateEntityId } from '@openkit/protocol';
+import { afterEach, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -10,6 +12,7 @@ import {
   neverInReplies,
   ok,
   readStandingConfig,
+  reviewBundle,
   startCore,
 } from '../test-support/core-process.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
@@ -18,6 +21,7 @@ afterEach(disposeCores);
 
 const server = { scopeKind: 'server', ownerId: 'server' } as const;
 const gateway = { ...server, kind: 'gateway', instanceId: 'default' };
+const reason = 'Install the reviewed Server settings.';
 
 async function submitBundle(core: Core, input: Readonly<Record<string, unknown>>) {
   const requestId = randomUUID();
@@ -26,7 +30,7 @@ async function submitBundle(core: Core, input: Readonly<Record<string, unknown>>
     {
       ...server,
       requestId,
-      reason: 'Install the reviewed Server settings.',
+      reason,
       ...input,
     },
     {},
@@ -44,24 +48,32 @@ it('exports only a credential placeholder and imports both members only with an 
   const material = randomUUID();
   neverInReplies(material, 'source Provider key');
   const requestId = randomUUID();
+  const text = JSON.stringify({
+    schemaVersion: 2,
+    id: provider.instanceId,
+    kind: 'direct',
+    vendor: 'openai',
+    displayName: 'Portable Provider',
+    models: ['gpt-5'],
+    credentialSource: { kind: 'vault-key', secretRef: sourceRef },
+  });
+  const checked = ok(
+    await source.call('config.validate', {
+      key: provider,
+      expectedRevisionId: initial.currentRevisionId,
+      text,
+      remove: false,
+    })
+  );
   ok(
     await source.call(
       'config.apply',
       {
         key: provider,
         requestId,
-        targetGeneration: initial.targetGeneration,
-        expectedRevisionId: initial.currentRevisionId,
+        expectedReadSet: selectReviewedWriteReadSet(initial.readSet, checked),
         initialProviderApiKey: material,
-        text: JSON.stringify({
-          schemaVersion: 2,
-          id: provider.instanceId,
-          kind: 'direct',
-          vendor: 'openai',
-          displayName: 'Portable Provider',
-          models: ['gpt-5'],
-          credentialSource: { kind: 'vault-key', secretRef: sourceRef },
-        }),
+        text,
         reason: 'Create the source Provider.',
       },
       {},
@@ -99,20 +111,24 @@ it('exports only a credential placeholder and imports both members only with an 
   const absent = await readStandingConfig(target, {}, provider);
   expect(absent.currentRevisionId).toBeNull();
   const input = {
+    ...server,
+    reason,
+    expectedReadSets: { 'gateway/default': prior.readSet, 'provider/portable': absent.readSet },
     manifest: exported.manifest,
     files: exported.files,
   };
   expect(ok(await submitBundle(target, { ...input, dryRun: true })).missingBindings).toEqual([
     slot,
   ]);
-  expect((await submitBundle(target, input)).status).toBe(400);
+  const bound = { ...input, bindings: { credentials: { [slot]: targetRef } } };
+  const { preview, command } = await reviewBundle(target, {}, bound);
+  expect(preview.missingBindings).toEqual([]);
+  expect((await submitBundle(target, { ...command, bindings: {} })).status).toBe(400);
   expect((await readStandingConfig(target, {}, gateway)).currentRevisionId).toBe(
     prior.currentRevisionId
   );
   expect((await readStandingConfig(target, {}, provider)).currentRevisionId).toBeNull();
-  const bound = { ...input, bindings: { credentials: { [slot]: targetRef } } };
-  expect(ok(await submitBundle(target, { ...bound, dryRun: true })).missingBindings).toEqual([]);
-  expect(ok(await submitBundle(target, bound)).results).toHaveLength(2);
+  expect(ok(await submitBundle(target, command)).results).toHaveLength(2);
   expect((await readStandingConfig(target, {}, gateway)).currentRevisionId).not.toBe(
     prior.currentRevisionId
   );
@@ -131,11 +147,12 @@ it('rejects a different scope, changed member bytes and native backup markers be
       keys: [{ kind: gateway.kind, instanceId: gateway.instanceId }],
     })
   );
-  const input = {
-    manifest,
-    files,
-  };
-  expect(ok(await submitBundle(core, { ...input, dryRun: true })).results).toHaveLength(1);
+  const { preview, command: input } = await reviewBundle(
+    core,
+    {},
+    { ...server, reason, manifest, files, expectedReadSets: { 'gateway/default': before.readSet } }
+  );
+  expect(preview.results).toHaveLength(1);
   const path = manifest.documents[0].path;
   for (const change of [
     { manifest: { ...manifest, scopeKind: 'workspace' } },

@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { reviewChannelAllow } from '../test-support/unresolved-channel-refusal.js';
 // Contract test: converted fileless Workspaces and Data Roots preview, restore, refresh, export,
 // and reconcile authoritative SQLite settings, data sources, Policy, and Supply catalogs with zero
 // retired config/*.jsonc or catalog/catalog.json reads, while keeping workspace-archive.ts:22
@@ -477,7 +478,12 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
           kind: 'workspace.data-sources',
           instanceId: 'default',
         },
-        expectedRevisionId: dsHead?.revisionId ?? null,
+        expectedReadSet: {
+          expectedRevision: dsHead?.revisionId ?? null,
+          targetGeneration: '1',
+          dependencies: [],
+        },
+        resolvedDependencies: [],
         document: WorkspaceDataSourcesConfigV2Schema.parse({
           schemaVersion: 2,
           sources: [
@@ -500,8 +506,10 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
         }),
         proposer: { kind: 'user', id: admin1 },
         reason: 'Attach SQLite repository source',
-        decisionId: allocateEntityId('pd'),
-        auditEventId: allocateEntityId('aud'),
+        recordDecision: () => ({
+          decisionId: allocateEntityId('pd'),
+          auditEventId: allocateEntityId('aud'),
+        }),
         publishedAt: now,
         targetGeneration: '1',
         requestKey: randomUUID(),
@@ -516,12 +524,15 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
           kind: 'supply.catalog',
           instanceId: 'default',
         },
-        expectedRevisionId: null,
+        expectedReadSet: { expectedRevision: null, targetGeneration: '1', dependencies: [] },
+        resolvedDependencies: [],
         document: buildSupplyCatalogWithActiveTargets('workspace', workspaceId, now),
         proposer: { kind: 'user', id: admin1 },
         reason: 'Publish SQLite Supply targets for restore verification',
-        decisionId: allocateEntityId('pd'),
-        auditEventId: allocateEntityId('aud'),
+        recordDecision: () => ({
+          decisionId: allocateEntityId('pd'),
+          auditEventId: allocateEntityId('aud'),
+        }),
         publishedAt: now,
         targetGeneration: '1',
         requestKey: randomUUID(),
@@ -743,12 +754,15 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
             kind: 'supply.catalog',
             instanceId: 'default',
           },
-          expectedRevisionId: null,
+          expectedReadSet: { expectedRevision: null, targetGeneration: '1', dependencies: [] },
+          resolvedDependencies: [],
           document: buildSupplyCatalogWithActiveTargets('server', workspaceId, now),
           proposer: { kind: 'user', id: admin1 },
           reason: 'Seed Server SQLite Supply targets',
-          decisionId: allocateEntityId('pd'),
-          auditEventId: allocateEntityId('aud'),
+          recordDecision: () => ({
+            decisionId: allocateEntityId('pd'),
+            auditEventId: allocateEntityId('aud'),
+          }),
           publishedAt: now,
           targetGeneration: '1',
           requestKey: randomUUID(),
@@ -773,12 +787,15 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
             kind: 'supply.catalog',
             instanceId: 'default',
           },
-          expectedRevisionId: null,
+          expectedReadSet: { expectedRevision: null, targetGeneration: '1', dependencies: [] },
+          resolvedDependencies: [],
           document: buildSupplyCatalogWithActiveTargets('workspace', workspaceId, now),
           proposer: { kind: 'user', id: admin1 },
           reason: 'Seed Workspace SQLite Supply targets',
-          decisionId: allocateEntityId('pd'),
-          auditEventId: allocateEntityId('aud'),
+          recordDecision: () => ({
+            decisionId: allocateEntityId('pd'),
+            auditEventId: allocateEntityId('aud'),
+          }),
           publishedAt: now,
           targetGeneration: '1',
           requestKey: randomUUID(),
@@ -858,12 +875,19 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
           kind: 'workspace.settings',
           instanceId: 'default',
         },
-        expectedRevisionId: head!.revisionId,
+        expectedReadSet: {
+          expectedRevision: head!.revisionId,
+          targetGeneration: '1',
+          dependencies: [],
+        },
+        resolvedDependencies: [],
         document: { ...head!.document!, channels: 'off' },
         proposer: { kind: 'user', id: admin1 },
         reason: 'Live member refused Channels after backup',
-        decisionId: allocateEntityId('pd'),
-        auditEventId: allocateEntityId('aud'),
+        recordDecision: () => ({
+          decisionId: allocateEntityId('pd'),
+          auditEventId: allocateEntityId('aud'),
+        }),
         publishedAt: now,
         targetGeneration: '1',
         requestKey: randomUUID(),
@@ -960,7 +984,12 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
         publishAutomaticRestoreNarrowingInTx(sql, workspaceSettingsKindDescriptor, {
           key: settingsKey,
           restoreEffect: 'workspace-channel-refusal',
-          expectedRevisionId: restoredHead!.revisionId,
+          expectedReadSet: {
+            expectedRevision: restoredHead!.revisionId,
+            targetGeneration: '2',
+            dependencies: [],
+          },
+          resolvedDependencies: [],
           document: reEnabledSettings,
           systemActor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
           restoreCause: 'Illegal re-enable attempt',
@@ -985,7 +1014,12 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
             instanceId: 'default',
           },
           restoreEffect: 'workspace-channel-refusal',
-          expectedRevisionId: restoredHead!.revisionId,
+          expectedReadSet: {
+            expectedRevision: restoredHead!.revisionId,
+            targetGeneration: '2',
+            dependencies: [],
+          },
+          resolvedDependencies: [],
           document: { schemaVersion: 2, sources: [] },
           systemActor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
           restoreCause: 'Wrong kind',
@@ -1005,7 +1039,12 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
         publishAutomaticRestoreNarrowingInTx(sql, workspaceSettingsKindDescriptor, {
           key: settingsKey,
           restoreEffect: 'workspace-channel-refusal',
-          expectedRevisionId: restoredHead!.revisionId,
+          expectedReadSet: {
+            expectedRevision: restoredHead!.revisionId,
+            targetGeneration: '2',
+            dependencies: [],
+          },
+          resolvedDependencies: [],
           document: { ...restoredHead!.document!, channels: 'off' },
           systemActor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
           restoreCause: 'Audit ID as decision',
@@ -1025,7 +1064,12 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
         publishAutomaticRestoreNarrowingInTx(sql, workspaceSettingsKindDescriptor, {
           key: settingsKey,
           restoreEffect: 'workspace-channel-refusal',
-          expectedRevisionId: restoredHead!.revisionId,
+          expectedReadSet: {
+            expectedRevision: restoredHead!.revisionId,
+            targetGeneration: '2',
+            dependencies: [],
+          },
+          resolvedDependencies: [],
           document: { ...restoredHead!.document!, channels: 'off' },
           systemActor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
           restoreCause: 'Missing audit',
@@ -1122,7 +1166,12 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
           publishAutomaticRestoreNarrowingInTx(sql, workspaceSettingsKindDescriptor, {
             key: settingsKey,
             restoreEffect: 'workspace-channel-refusal',
-            expectedRevisionId: baseHead!.revisionId,
+            expectedReadSet: {
+              expectedRevision: baseHead!.revisionId,
+              targetGeneration: '2',
+              dependencies: [],
+            },
+            resolvedDependencies: [],
             document: {
               ...baseHead!.document!,
               channels: 'off',
@@ -1171,7 +1220,12 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
           publishAutomaticRestoreNarrowingInTx(sql, workspaceSettingsKindDescriptor, {
             key: settingsKey,
             restoreEffect: 'workspace-channel-refusal',
-            expectedRevisionId: baseHead!.revisionId,
+            expectedReadSet: {
+              expectedRevision: baseHead!.revisionId,
+              targetGeneration: '2',
+              dependencies: [],
+            },
+            resolvedDependencies: [],
             document: { ...baseHead!.document!, channels: 'off' },
             systemActor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
             restoreCause: 'Wrong audit actor negative',
@@ -1207,7 +1261,12 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
           publishAutomaticRestoreNarrowingInTx(sql, workspaceSettingsKindDescriptor, {
             key: settingsKey,
             restoreEffect: 'workspace-channel-refusal',
-            expectedRevisionId: baseHead!.revisionId,
+            expectedReadSet: {
+              expectedRevision: baseHead!.revisionId,
+              targetGeneration: '2',
+              dependencies: [],
+            },
+            resolvedDependencies: [],
             document: { ...baseHead!.document!, channels: 'off' },
             systemActor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
             restoreCause: 'Wrong audit action negative',
@@ -1244,7 +1303,12 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
           publishAutomaticRestoreNarrowingInTx(sql, workspaceSettingsKindDescriptor, {
             key: settingsKey,
             restoreEffect: 'workspace-channel-refusal',
-            expectedRevisionId: baseHead!.revisionId,
+            expectedReadSet: {
+              expectedRevision: baseHead!.revisionId,
+              targetGeneration: '2',
+              dependencies: [],
+            },
+            resolvedDependencies: [],
             document: { ...baseHead!.document!, channels: 'off' },
             systemActor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
             restoreCause: 'Mismatched request negative',
@@ -1404,12 +1468,19 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
           kind: 'workspace.settings',
           instanceId: 'default',
         },
-        expectedRevisionId: head!.revisionId,
+        expectedReadSet: {
+          expectedRevision: head!.revisionId,
+          targetGeneration: '1',
+          dependencies: [],
+        },
+        resolvedDependencies: [],
         document: { ...head!.document!, channels: 'off' },
         proposer: { kind: 'user', id: admin1 },
         reason: 'Refuse Channels before backup',
-        decisionId: allocateEntityId('pd'),
-        auditEventId: allocateEntityId('aud'),
+        recordDecision: () => ({
+          decisionId: allocateEntityId('pd'),
+          auditEventId: allocateEntityId('aud'),
+        }),
         publishedAt: now,
         targetGeneration: '1',
         requestKey: randomUUID(),
@@ -1445,12 +1516,19 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
           kind: 'workspace.settings',
           instanceId: 'default',
         },
-        expectedRevisionId: head!.revisionId,
+        expectedReadSet: {
+          expectedRevision: head!.revisionId,
+          targetGeneration: '1',
+          dependencies: [],
+        },
+        resolvedDependencies: [],
         document: reallowedSettings,
         proposer: { kind: 'user', id: admin1 },
         reason: 'Re-allow Channels after backup',
-        decisionId: allocateEntityId('pd'),
-        auditEventId: allocateEntityId('aud'),
+        recordDecision: () => ({
+          decisionId: allocateEntityId('pd'),
+          auditEventId: allocateEntityId('aud'),
+        }),
         publishedAt: now,
         targetGeneration: '1',
         requestKey: randomUUID(),
@@ -1645,12 +1723,15 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
       const initialSupply = buildSupplyCatalogWithActiveTargets('workspace', workspaceId, now);
       const seededSupply = publishConfigRevisionInTx(sql, supplyCatalogKindDescriptor, {
         key: supplyKey,
-        expectedRevisionId: null,
+        expectedReadSet: { expectedRevision: null, targetGeneration: '1', dependencies: [] },
+        resolvedDependencies: [],
         document: initialSupply,
         proposer: { kind: 'user', id: admin1 },
         reason: 'Seed active Supply targets before two-key restore narrowing',
-        decisionId: allocateEntityId('pd'),
-        auditEventId: allocateEntityId('aud'),
+        recordDecision: () => ({
+          decisionId: allocateEntityId('pd'),
+          auditEventId: allocateEntityId('aud'),
+        }),
         publishedAt: now,
         targetGeneration: '1',
         requestKey: randomUUID(),
@@ -1741,7 +1822,12 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
         const supRes = publishAutomaticRestoreNarrowingInTx(sql, supplyCatalogKindDescriptor, {
           key: supplyKey,
           restoreEffect: 'supply-deactivation',
-          expectedRevisionId: seededSupply.revision.revisionId,
+          expectedReadSet: {
+            expectedRevision: seededSupply.revision.revisionId,
+            targetGeneration: '2',
+            dependencies: [],
+          },
+          resolvedDependencies: [],
           document: narrowedSupply,
           systemActor: supplyActor,
           restoreCause: `Automatic restore deactivated Supply targets (${restoreRequestId}).`,
@@ -1828,7 +1914,12 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
           publishAutomaticRestoreNarrowingInTx(sql, supplyCatalogKindDescriptor, {
             key: supplyKey,
             restoreEffect: 'supply-deactivation',
-            expectedRevisionId: supplyRevId,
+            expectedReadSet: {
+              expectedRevision: supplyRevId,
+              targetGeneration: '2',
+              dependencies: [],
+            },
+            resolvedDependencies: [],
             document: {
               ...narrowedSupply,
               mcp: {
@@ -1986,7 +2077,17 @@ describe('Fileless converted Workspace & Data Root SQLite restore join (S2 + Sup
       expect(ok(await core.call('workspace.read', { workspaceId }, owner.session))).toMatchObject({
         channels: 'off',
       });
-      ok(await core.call('workspace.update', { workspaceId, channels: 'on' }, owner.session));
+      ok(
+        await core.call(
+          'workspace.update',
+          {
+            workspaceId,
+            channels: 'on',
+            ...(await reviewChannelAllow(core, workspaceId, owner.session)),
+          },
+          owner.session
+        )
+      );
       await core.stop();
       core = await startCore({ dataRoot, mode: 'server' });
       ok(await core.call('workspace.archive', { workspaceId }, owner.session));
