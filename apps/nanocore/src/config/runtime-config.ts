@@ -18,7 +18,6 @@ import {
   type ServerRuntimeConfigV1,
   type UserConfig,
   type WorkspaceConfig,
-  WorkspaceConfigSchema,
   type WorkspaceDataSourceCatalog,
   type WorkspaceDataSourcesConfigV2,
   type WorkspaceMcpServerCatalog,
@@ -442,8 +441,6 @@ export interface RuntimeConfigManager {
   unblockChannels(workspaceId: string): void;
   /** Whether such a refusal stands now. A restore keeps it even if the restored revision lacks it. */
   isBlockingChannels(workspaceId: string): boolean;
-  /** Publishes the stored choice of a Workspace about Channels and no other saved edit. */
-  publishWorkspaceChannels(workspaceId: string, channels: 'on' | 'off'): Promise<void>;
   /**
    * Projects one committed SQLite S2 standing configuration revision directly into the live
    * runtime snapshot at its declared activation boundary.
@@ -807,40 +804,6 @@ export function createRuntimeConfigManager(
     if (isPaused(previous) && !isPaused(next)) for (const resumed of resumeListeners) resumed();
   }
 
-  type AuthoredWorkspace = RuntimeConfigSnapshot['workspaceConfigs'][number]['config']['workspace'];
-
-  /** Installs one edited field on an already-hydrated Workspace snapshot. */
-  function publishWorkspaceField(
-    workspaceId: string,
-    isPublished: (workspace: AuthoredWorkspace) => boolean,
-    edit: Partial<Record<keyof AuthoredWorkspace, unknown>>
-  ): void {
-    WorkspaceIdSchema.parse(workspaceId);
-    const previous = projectedWorkspaceSettings(current, workspaceId);
-    if (previous && isPublished(previous.config.workspace)) return;
-    if (!previous) throw new Error('Committed Workspace configuration is unavailable.');
-    const config = WorkspaceConfigSchema.parse({
-      ...previous.config,
-      workspace: { ...previous.config.workspace, ...edit },
-    });
-    installSnapshot(
-      createRuntimeConfigSnapshot({
-        ...current,
-        dataRoot: options.dataRoot,
-        version: current.version + 1,
-        loadedAt: new Date().toISOString(),
-        workspaceConfigs: replaceWorkspaceConfigEntries(
-          current.workspaceConfigs,
-          [{ ...previous, config }],
-          workspaceId
-        ),
-        diagnostics: current.diagnostics,
-      }),
-      undefined,
-      () => bumpWorkspacePublication(workspaceId)
-    );
-  }
-
   /** Workspaces that refuse Channels although their loaded settings do not say so yet. */
   const channelsBlocked = new Set<string>();
 
@@ -859,12 +822,6 @@ export function createRuntimeConfigManager(
       channelsBlocked.delete(workspaceId);
     },
     isBlockingChannels: (workspaceId) => channelsBlocked.has(workspaceId),
-    publishWorkspaceChannels: async (workspaceId, choice) => {
-      const channels = choice === 'off' ? choice : undefined;
-      publishWorkspaceField(workspaceId, (workspace) => workspace.channels === channels, {
-        channels,
-      });
-    },
     publishCommittedConfigRevision: (key, document, removed, meta) => {
       const dataRoot = options.dataRoot;
       const now = new Date().toISOString();
