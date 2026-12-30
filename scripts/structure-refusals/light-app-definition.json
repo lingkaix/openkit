@@ -4,7 +4,7 @@
       "packages/config-schema/src/resource-catalog.ts",
       "packages/app-api-schemas/src/light-app-definitions.ts"
     ],
-    "literal": "definitionJson: z",
+    "literal": "Light App definition exceeds the 256 KiB UTF-8 limit.",
     "allowedModules": []
   }
 ]
