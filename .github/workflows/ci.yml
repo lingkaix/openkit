@@ -1728,8 +1728,9 @@ jobs:
       always() && needs.candidate-plan.outputs.enabled == 'true' && needs.candidate-app-index.result == 'success' &&
       needs.l0-l2.result == 'success' && needs.nano-core-e2e.result == 'success' && needs.web-e2e.result == 'success' &&
       needs.smoke.result == 'success' && needs.app-image-admin-recovery.result == 'success' &&
-      needs.nanohost-installer.result == 'success'
-    needs: [candidate-plan, candidate-app-index, l0-l2, nano-core-e2e, web-e2e, smoke, app-image-admin-recovery, nanohost-installer]
+      needs.nanohost-installer.result == 'success' &&
+      (github.ref != 'refs/heads/main' || needs.qualify-nanohost.result == 'success')
+    needs: [candidate-plan, candidate-app-index, l0-l2, nano-core-e2e, web-e2e, smoke, app-image-admin-recovery, nanohost-installer, qualify-nanohost]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -1741,6 +1742,17 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Set up the pinned SBOM runtime
+        if: github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.direct != 'true'
+        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
+        with:
+          cache: false
+          install_args: node
+      - name: Install the checksum-bound inventory scanner
+        if: github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.direct != 'true'
+        run: |
+          node scripts/install-security-tools.mjs --tool osv-scanner --directory "${RUNNER_TEMP}/security-tools"
+          echo "${RUNNER_TEMP}/security-tools" >> "${GITHUB_PATH}"
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - name: Log in to GHCR for read-only observation
@@ -1754,6 +1766,19 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CANDIDATE_TAG: ${{ needs.candidate-plan.outputs.tag }}
         run: node scripts/release-registry-evidence.mjs --tag "${CANDIDATE_TAG}" --directory temp/registry-admission
+      - name: Download the qualified prerelease archives for inventory
+        if: github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.direct != 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-portable-assets-${{ github.run_attempt }}
+          path: qualified-assets
+      - name: Generate every prerelease candidate SBOM before admission
+        if: github.ref == 'refs/heads/main' && needs.candidate-plan.outputs.direct != 'true'
+        env:
+          CANDIDATE_TAG: ${{ needs.candidate-plan.outputs.tag }}
+        run: |
+          node scripts/release-sbom.mjs candidate --registry temp/registry-admission/registry-admission.json \
+            --assets qualified-assets --repository "${GITHUB_REPOSITORY}" --tag "${CANDIDATE_TAG}" --sha "${GITHUB_SHA}"
       - name: Retain exact-P registry admission evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
