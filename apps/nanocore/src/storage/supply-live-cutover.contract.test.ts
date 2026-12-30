@@ -970,7 +970,8 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     assertNoCatalogJson(dataRoot, workspaceId);
   });
 
-  it('refuses Skill purge after delegation ends between admission and deletion, and refuses earlier replay (A-POL-75/79/80)', async () => {
+  // A-POL-75, A-POL-79, A-POL-80 apply to both the current request and the earlier receipt.
+  it('refuses Skill purge and replay when delegation ends between admission and deletion', async () => {
     const { fixture, adminCaller, adminSender, operator, setDelegation } = setupFixture();
     const { dataRoot, workspaceId } = fixture;
     const skillId = 'delegated-purge';
