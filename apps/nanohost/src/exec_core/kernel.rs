@@ -4280,6 +4280,25 @@ mod tests {
     }
 
     #[test]
+    fn changed_spec_on_a_newer_revision_rejects_the_whole_snapshot() {
+        let mut kernel = connected_kernel(0);
+        let original = image_inspect_obj("first", HostObjectWant::Run);
+        assert_eq!(
+            starts(&kernel.decide(desired_event(1, vec![original.clone()]), 1)),
+            ["first"]
+        );
+        let retained = kernel.snapshot_inventory(1).unwrap().objects;
+        let mut changed = original;
+        changed.spec["imageDigest"] = serde_json::json!(format!("sha256:{TEST_STORE}"));
+        let neighbor = image_inspect_obj("next", HostObjectWant::Run);
+        let revision = desired_event(2, vec![neighbor, changed]);
+        assert!(kernel.decide(revision, 2).is_empty());
+        let inventory = kernel.snapshot_inventory(2).unwrap();
+        assert_eq!(inventory.applied_revision, 1);
+        assert_eq!(inventory.objects, retained);
+    }
+
+    #[test]
     fn omission_never_cancels_in_flight_objects_and_revokes_future_queued_starts() {
         let mut kernel = connected_kernel(100);
         let actions = kernel.decide(
