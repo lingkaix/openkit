@@ -2183,17 +2183,12 @@ describe('Gateway deployment-admin workflow', () => {
         'vault.provider-api-key-set': save,
       },
     });
-    const { queryClient } = renderScreen(client);
+    renderScreen(client);
     const input = await screen.findByLabelText('Provider API key');
     const submit = () =>
       user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
     await user.type(input, API_KEY);
     secretRef = other;
-    await act(async () => {
-      await queryClient.invalidateQueries({
-        queryKey: [...settingsKeys.aiInterface, 'provider-source', providerId],
-      });
-    });
     await submit();
     expect(await screen.findByText(conflict)).toBeVisible();
     expect(save.mock.calls.at(-1)![0].expectedSecretRef).toBe(original);
@@ -2317,6 +2312,405 @@ describe('Gateway deployment-admin workflow', () => {
     });
     expect(await screen.findByText('API key saved.')).toBeVisible();
   });
+
+  it.each([
+    'slow then failed then reloaded read after first commit',
+    'older keyless read started before commit ignored after commit',
+    'confirmed repeat from notice finishes only after post-commit read',
+  ] as const)(
+    'finishes a provider key commit only after a read started after commit succeeds (%s)',
+    async (scenario) => {
+      const user = userEvent.setup();
+      const providerKey: ConfigEntityKey = {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'provider',
+        instanceId: 'provider_demo',
+      };
+      const baseDoc = {
+        schemaVersion: 2,
+        id: 'provider_demo',
+        displayName: 'Demo provider',
+        kind: 'custom',
+        models: ['gpt-demo'],
+        defaultModel: 'gpt-demo',
+      };
+      let committedSecretRef: string | null = null;
+      let holdPostCommitReads = true;
+      let skipRepeatHeadVerifyRead =
+        scenario === 'confirmed repeat from notice finishes only after post-commit read';
+      let releaseOlderRead: (() => void) | null = null;
+      let holdNextPreCommitRead = false;
+      let postCommitResolvers: Array<(outcome: 'ok' | 'fail') => void> = [];
+
+      const keylessRead = (key: ConfigEntityKey) =>
+        configRead(key, REV_PROVIDER, { ...baseDoc, credentialSource: { kind: 'none' } });
+      const keyBackedRead = (key: ConfigEntityKey) =>
+        configRead(key, REV_2, {
+          ...baseDoc,
+          credentialSource: { kind: 'vault-key', secretRef: committedSecretRef! },
+        });
+
+      const configReadMock = withGateway(async (key) => {
+        if (!committedSecretRef) {
+          if (holdNextPreCommitRead) {
+            holdNextPreCommitRead = false;
+            await new Promise<void>((resolve) => {
+              releaseOlderRead = resolve;
+            });
+          }
+          return keylessRead(key);
+        }
+        if (skipRepeatHeadVerifyRead) {
+          skipRepeatHeadVerifyRead = false;
+          return keyBackedRead(key);
+        }
+        if (holdPostCommitReads) {
+          const outcome = await new Promise<'ok' | 'fail'>((resolve) => {
+            postCommitResolvers.push(resolve);
+          });
+          if (outcome === 'fail') throw new Error('Provider read failed after commit');
+          return keyBackedRead(key);
+        }
+        return keyBackedRead(key);
+      });
+
+      const commitFirstKey = async (input: { text?: string | null }) => {
+        const parsed = JSON.parse(input.text!) as {
+          credentialSource: { kind: 'vault-key'; secretRef: string };
+        };
+        committedSecretRef = parsed.credentialSource.secretRef;
+        return configApplyResult(providerKey, REV_2, {
+          replayed:
+            scenario === 'confirmed repeat from notice finishes only after post-commit read',
+        });
+      };
+
+      const configApply =
+        scenario === 'confirmed repeat from notice finishes only after post-commit read'
+          ? vi
+              .fn()
+              .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+              .mockImplementationOnce(commitFirstKey)
+          : vi.fn().mockImplementation(commitFirstKey);
+
+      const providerApiKeySet = vi
+        .fn()
+        .mockResolvedValue({ configured: true, providerId: 'provider_demo' });
+
+      const client = makeClient({
+        operations: {
+          'config.read': configReadMock,
+          'config.apply': configApply,
+          'vault.provider-api-key-set': providerApiKeySet,
+        },
+      });
+      const { queryClient } = renderScreen(client);
+      const demoCard = await screen.findByRole('region', { name: 'Demo provider' });
+      const initialField = await within(demoCard).findByLabelText('Provider API key');
+      await user.type(initialField, API_KEY);
+
+      if (scenario === 'older keyless read started before commit ignored after commit') {
+        holdNextPreCommitRead = true;
+        void queryClient.invalidateQueries({
+          queryKey: [...settingsKeys.aiInterface, 'provider-source', 'provider_demo'],
+        });
+        await waitFor(() => expect(releaseOlderRead).not.toBeNull());
+      }
+
+      const rotatedKey = ['rotated', 'provider', 'key', 'value'].join('-');
+      await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
+
+      if (scenario === 'confirmed repeat from notice finishes only after post-commit read') {
+        await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+        const noticeKeyField = await screen.findByLabelText('API key for provider_demo');
+        await user.type(noticeKeyField, API_KEY);
+        await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
+        await waitFor(() => expect(configApply).toHaveBeenCalledTimes(2));
+      } else {
+        await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+      }
+      expect(committedSecretRef).toBeTruthy();
+
+      // Until a read started after commit succeeds, field and Save button are closed and Reload provider is present.
+      await waitFor(() => expect(postCommitResolvers.length).toBeGreaterThan(0));
+      expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+      expect(
+        within(demoCard).queryByRole('button', { name: 'Save or Replace API key' })
+      ).not.toBeInTheDocument();
+      expect(within(demoCard).getByText(/Loading updated provider configuration/i)).toBeVisible();
+      expect(within(demoCard).getByRole('button', { name: 'Reload provider' })).toBeEnabled();
+      expect(providerApiKeySet).not.toHaveBeenCalled();
+
+      if (scenario === 'slow then failed then reloaded read after first commit') {
+        await act(async () => {
+          const resolvers = postCommitResolvers;
+          postCommitResolvers = [];
+          for (const resolve of resolvers) resolve('fail');
+        });
+        expect(
+          await within(demoCard).findByText(/Could not read the updated provider configuration/i)
+        ).toBeVisible();
+        expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(
+          within(demoCard).queryByRole('button', { name: 'Save or Replace API key' })
+        ).not.toBeInTheDocument();
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+
+        holdPostCommitReads = false;
+        await user.click(within(demoCard).getByRole('button', { name: 'Reload provider' }));
+      } else if (scenario === 'older keyless read started before commit ignored after commit') {
+        // Resolve the older keyless read that started before commit; it must be ignored.
+        await act(async () => {
+          releaseOlderRead?.();
+          releaseOlderRead = null;
+        });
+        expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(within(demoCard).getByText(/Loading updated provider configuration/i)).toBeVisible();
+        expect(configApply).toHaveBeenCalledTimes(1);
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+
+        // Now resolve the read started after commit with the new vault-key reference.
+        holdPostCommitReads = false;
+        await act(async () => {
+          const resolvers = postCommitResolvers;
+          postCommitResolvers = [];
+          for (const resolve of resolvers) resolve('ok');
+        });
+      } else {
+        holdPostCommitReads = false;
+        await act(async () => {
+          const resolvers = postCommitResolvers;
+          postCommitResolvers = [];
+          for (const resolve of resolvers) resolve('ok');
+        });
+      }
+
+      // After the post-commit read succeeds, the field opens for vault-key replacement and sends only on press.
+      const reopenedField = await within(demoCard).findByLabelText('Provider API key');
+      expect(reopenedField).toBeEnabled();
+      expect(reopenedField).toHaveValue('');
+      expect(providerApiKeySet).not.toHaveBeenCalled();
+
+      await user.type(reopenedField, rotatedKey);
+      expect(providerApiKeySet).not.toHaveBeenCalled();
+      await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
+      await waitFor(() => expect(providerApiKeySet).toHaveBeenCalledTimes(1));
+      expect(providerApiKeySet).toHaveBeenCalledWith({
+        providerId: 'provider_demo',
+        expectedSecretRef: committedSecretRef,
+        apiKey: rotatedKey,
+      });
+      expect(configApply).toHaveBeenCalledTimes(
+        scenario === 'confirmed repeat from notice finishes only after post-commit read' ? 2 : 1
+      );
+    }
+  );
+
+  it.each([
+    'models-only refresh keeps typed key and draft on same reference',
+    'other reference on refresh clears typed key and draft with notice and sends nothing',
+    'removed provider on refresh states removed with no key field',
+    'keyless foreign edit conflicts on old revision, drops key, and offers Reload',
+    'ordinary keyless refresh keeps typed key until Save is pressed',
+  ] as const)(
+    'binds typed provider key edits to the shown reference across later refreshes (%s)',
+    async (scenario) => {
+      const user = userEvent.setup();
+      const providerKey: ConfigEntityKey = {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'provider',
+        instanceId: 'provider_demo',
+      };
+      const baseDoc = {
+        schemaVersion: 2,
+        id: 'provider_demo',
+        displayName: 'Demo provider',
+        kind: 'custom',
+        models: ['gpt-demo'],
+        defaultModel: 'gpt-demo',
+      };
+      const rev3 = `sha256:${'3'.repeat(64)}`;
+      const otherRef = 'vault://vault_019f0000-0000-7000-8000-000000000033';
+      let committedSecretRef: string | null = null;
+      let phase: 'initial' | 'after-commit' | 'later' = 'initial';
+
+      const configReadMock = withGateway(async (key) => {
+        if (phase === 'initial') {
+          return configRead(key, REV_PROVIDER, {
+            ...baseDoc,
+            credentialSource: { kind: 'none' },
+          });
+        }
+        if (phase === 'after-commit') {
+          return configRead(key, REV_2, {
+            ...baseDoc,
+            credentialSource: { kind: 'vault-key', secretRef: committedSecretRef! },
+          });
+        }
+        if (scenario === 'models-only refresh keeps typed key and draft on same reference') {
+          return configRead(key, rev3, {
+            ...baseDoc,
+            models: ['gpt-demo', 'gpt-next'],
+            credentialSource: { kind: 'vault-key', secretRef: committedSecretRef! },
+          });
+        }
+        if (
+          scenario ===
+          'other reference on refresh clears typed key and draft with notice and sends nothing'
+        ) {
+          return configRead(key, rev3, {
+            ...baseDoc,
+            credentialSource: { kind: 'vault-key', secretRef: otherRef },
+          });
+        }
+        if (scenario === 'removed provider on refresh states removed with no key field') {
+          return {
+            key,
+            targetGeneration: TARGET_GEN,
+            readSet: baseSet(rev3),
+            currentRevisionId: rev3,
+            selectedRevision: makeRevision(key, rev3, true),
+            document: null,
+          };
+        }
+        return configRead(key, rev3, {
+          ...baseDoc,
+          models: ['gpt-demo', 'gpt-foreign'],
+          credentialSource: { kind: 'none' },
+        });
+      });
+
+      const configApply = vi.fn().mockImplementation(async (input: { text?: string | null }) => {
+        if (
+          scenario ===
+          'keyless foreign edit conflicts on old revision, drops key, and offers Reload'
+        ) {
+          throw new ApiCallError(409, 'The configuration revision changed.', {
+            code: 'config_revision_conflict',
+          });
+        }
+        const parsed = JSON.parse(input.text!) as {
+          credentialSource: { kind: 'vault-key'; secretRef: string };
+        };
+        committedSecretRef = parsed.credentialSource.secretRef;
+        phase = 'after-commit';
+        return configApplyResult(providerKey, REV_2);
+      });
+      const providerApiKeySet = vi
+        .fn()
+        .mockResolvedValue({ configured: true, providerId: 'provider_demo' });
+      const client = makeClient({
+        operations: {
+          'config.read': configReadMock,
+          'config.apply': configApply,
+          'vault.provider-api-key-set': providerApiKeySet,
+        },
+      });
+      const { queryClient } = renderScreen(client);
+      const demoCard = await screen.findByRole('region', { name: 'Demo provider' });
+      const invalidateProvider = () =>
+        act(async () => {
+          await queryClient.invalidateQueries({
+            queryKey: [...settingsKeys.aiInterface, 'provider-source', 'provider_demo'],
+          });
+        });
+
+      if (
+        scenario === 'ordinary keyless refresh keeps typed key until Save is pressed' ||
+        scenario === 'keyless foreign edit conflicts on old revision, drops key, and offers Reload'
+      ) {
+        const keyField = await within(demoCard).findByLabelText('Provider API key');
+        await user.type(keyField, API_KEY);
+        phase = 'later';
+        await invalidateProvider();
+        expect(keyField).toHaveValue(API_KEY);
+        expect(configApply).not.toHaveBeenCalled();
+
+        await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
+        await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+        expect(configApply.mock.calls[0]![0].expectedReadSet).toEqual(baseSet(REV_PROVIDER));
+        expect(keyField).toHaveValue('');
+
+        if (
+          scenario ===
+          'keyless foreign edit conflicts on old revision, drops key, and offers Reload'
+        ) {
+          expect(await within(demoCard).findByText(/source revision changed/i)).toBeVisible();
+          const reloadBtn = within(demoCard).getByRole('button', { name: 'Reload provider' });
+          expect(reloadBtn).toBeEnabled();
+          await user.click(reloadBtn);
+          await waitFor(() => expect(keyField).toBeEnabled());
+        } else {
+          expect(await within(demoCard).findByLabelText('Provider API key')).toBeEnabled();
+        }
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+        return;
+      }
+
+      // First commit gives the provider a Vault key and finishes via its post-commit read.
+      const initialField = await within(demoCard).findByLabelText('Provider API key');
+      await user.type(initialField, API_KEY);
+      await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
+      await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+      const keyField = await within(demoCard).findByLabelText('Provider API key');
+      expect(keyField).toHaveValue('');
+      expect(committedSecretRef).toBeTruthy();
+
+      const nextKey = ['replacement', 'key', 'value'].join('-');
+      await user.type(keyField, nextKey);
+      expect(providerApiKeySet).not.toHaveBeenCalled();
+
+      phase = 'later';
+      await invalidateProvider();
+
+      if (scenario === 'models-only refresh keeps typed key and draft on same reference') {
+        expect(keyField).toHaveValue(nextKey);
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+        await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
+        await waitFor(() => expect(providerApiKeySet).toHaveBeenCalledTimes(1));
+        expect(providerApiKeySet).toHaveBeenCalledWith({
+          providerId: 'provider_demo',
+          expectedSecretRef: committedSecretRef,
+          apiKey: nextKey,
+        });
+        expect(configApply).toHaveBeenCalledTimes(1);
+      } else if (
+        scenario ===
+        'other reference on refresh clears typed key and draft with notice and sends nothing'
+      ) {
+        await waitFor(() => expect(keyField).toHaveValue(''));
+        expect(
+          await within(demoCard).findByText(/API-key reference changed.*typed key was cleared/i)
+        ).toBeVisible();
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+        expect(configApply).toHaveBeenCalledTimes(1);
+
+        const freshKey = ['fresh', 'other', 'ref', 'key'].join('-');
+        await user.type(keyField, freshKey);
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+        await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
+        await waitFor(() => expect(providerApiKeySet).toHaveBeenCalledTimes(1));
+        expect(providerApiKeySet).toHaveBeenCalledWith({
+          providerId: 'provider_demo',
+          expectedSecretRef: otherRef,
+          apiKey: freshKey,
+        });
+        expect(configApply).toHaveBeenCalledTimes(1);
+      } else {
+        expect(
+          await within(demoCard).findByText(/Provider provider_demo was removed/i)
+        ).toBeVisible();
+        expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(
+          within(demoCard).queryByRole('button', { name: 'Save or Replace API key' })
+        ).not.toBeInTheDocument();
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+        expect(configApply).toHaveBeenCalledTimes(1);
+      }
+    }
+  );
 
   it('recreates a previously removed key-backed provider profile using its observed removal revision and initialProviderApiKey', async () => {
     const user = userEvent.setup();

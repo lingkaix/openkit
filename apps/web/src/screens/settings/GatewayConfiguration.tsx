@@ -547,7 +547,15 @@ async function readProviderConfigSource(
   providerId: string
 ): Promise<ConfigSource | null> {
   const [source] = await readConfigSources(client, [serverConfigKey('provider', providerId)]);
-  return source && source.exists ? source : null;
+  return source ?? null;
+}
+
+function providerKeyReferenceValue(source: ConfigSource | null): string | null {
+  if (!source || !source.exists || !source.document) return null;
+  const mode = inspectProviderKeyMode(source.document);
+  if (mode.kind === 'keyless-api-key') return 'none';
+  if (mode.kind === 'vault-key') return mode.secretRef;
+  return null;
 }
 
 /** Submit-only API-key save (first key via `config.apply` or rotation via `vault.provider-api-key-set`) through `SettingsChangeStore`. */
@@ -566,15 +574,40 @@ export function KeyProviderCard({
   onChanged: () => void;
   retained?: boolean;
 }) {
+  const queryClient = useQueryClient();
   const [key, setKey] = useState('');
+  const [refChangeNotice, setRefChangeNotice] = useState<string | null>(null);
   const feedback = useContext(ProviderWriteFeedback);
   const changeId = `provider:key-set:${profile.id}`;
   const { store, state: changeState } = useSettingsChange(client, changeId);
 
   const acceptsKey = API_KEY_PROVIDER_KINDS.has(profile.kind);
+  const inFlightReadCommitSeqRef = useRef<number | null>(null);
+  const sourceQueryKey = [...settingsKeys.aiInterface, 'provider-source', profile.id] as const;
   const sourceQuery = useQuery({
-    queryKey: [...settingsKeys.aiInterface, 'provider-source', profile.id],
-    queryFn: () => readProviderConfigSource(client, profile.id),
+    queryKey: sourceQueryKey,
+    queryFn: async () => {
+      const startedAtCommitSeq = store.currentCommitSeq();
+      inFlightReadCommitSeqRef.current = startedAtCommitSeq;
+      store.recordPostCommitRead(changeId, startedAtCommitSeq, 'pending');
+      try {
+        const source = await readProviderConfigSource(client, profile.id);
+        if (startedAtCommitSeq < store.currentCommitSeq()) {
+          throw new Error('Stale provider read superseded by commit.');
+        }
+        store.recordPostCommitRead(changeId, startedAtCommitSeq, 'succeeded');
+        return source;
+      } catch (error) {
+        if (startedAtCommitSeq >= store.currentCommitSeq()) {
+          store.recordPostCommitRead(changeId, startedAtCommitSeq, 'failed');
+        }
+        throw error;
+      } finally {
+        if (inFlightReadCommitSeqRef.current === startedAtCommitSeq) {
+          inFlightReadCommitSeqRef.current = null;
+        }
+      }
+    },
     enabled: acceptsKey && !disconnected,
     staleTime: Infinity,
     refetchOnMount: 'always',
@@ -582,9 +615,16 @@ export function KeyProviderCard({
     retry: false,
   });
   const current = sourceQuery.data ?? null;
+  const { refetch: refetchSource } = sourceQuery;
   const [draft, setDraft] = useState<ConfigSource | null>(null);
   const activeSource = draft ?? current;
   const keyMode = inspectProviderKeyMode(activeSource?.document ?? null);
+  const commitSeq = changeState.phase === 'committed' ? changeState.commitSeq : null;
+  const postCommitPending =
+    changeState.phase === 'committed' && changeState.postCommitRead === 'pending';
+  const postCommitFailed =
+    changeState.phase === 'committed' && changeState.postCommitRead === 'failed';
+  const postCommitRefreshing = postCommitPending || postCommitFailed;
 
   const isSending = changeState.phase === 'sending';
   const isUnknown = changeState.phase === 'unknown';
@@ -608,12 +648,46 @@ export function KeyProviderCard({
     changeState.error instanceof ApiCallError &&
     changeState.error.code === 'provider_api_key_reference_changed';
 
+  const reloadPostCommitSource = useCallback(() => {
+    void queryClient
+      .cancelQueries({
+        queryKey: [...settingsKeys.aiInterface, 'provider-source', profile.id],
+      })
+      .then(() => refetchSource());
+  }, [queryClient, profile.id, refetchSource]);
+
   useEffect(() => {
     if (reloadedUnknown) setDraft(null);
   }, [reloadedUnknown]);
 
+  useEffect(() => {
+    if (commitSeq === null) return;
+    setDraft(null);
+    setKey('');
+    setRefChangeNotice(null);
+    if (inFlightReadCommitSeqRef.current === commitSeq) return;
+    reloadPostCommitSource();
+  }, [commitSeq, reloadPostCommitSource]);
+
+  useEffect(() => {
+    if (!draft || !current) return;
+    if (providerKeyReferenceValue(draft) === providerKeyReferenceValue(current)) return;
+    setDraft(null);
+    setKey('');
+    if (current.exists) {
+      setRefChangeNotice(
+        'This provider’s API-key reference changed. The typed key was cleared; enter a key for the current provider to save.'
+      );
+    }
+  }, [draft, current]);
+
   async function submitKeyReplacement() {
-    if (store.getState(changeId).phase === 'sending' || refusedNeedsReview || unfinishedElsewhere) {
+    if (
+      store.getState(changeId).phase === 'sending' ||
+      refusedNeedsReview ||
+      unfinishedElsewhere ||
+      postCommitRefreshing
+    ) {
       return;
     }
     const submittedKey = key;
@@ -687,8 +761,6 @@ export function KeyProviderCard({
         {
           apiKey: submittedKey,
           onCommitted: () => {
-            setDraft(null);
-            void sourceQuery.refetch();
             onChanged();
           },
           onRefused: (refusedState) => {
@@ -724,7 +796,27 @@ export function KeyProviderCard({
       <section aria-label={profile.displayName} className="flex min-w-0 flex-col gap-3">
         <ProviderHeader profile={profile} retained={retained} />
         <p className="text-sm text-fg">Used by: {affected.join(', ') || 'None'}</p>
-        {acceptsKey && !current && !draft ? (
+        {acceptsKey && postCommitRefreshing ? (
+          <>
+            {postCommitPending ? (
+              <p role="status" className="text-xs text-fg-muted">
+                Loading updated provider configuration...
+              </p>
+            ) : (
+              <InlineAlert message="Could not read the updated provider configuration. Reload the provider before saving another API key." />
+            )}
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                isDisabled={disconnected}
+                onPress={reloadPostCommitSource}
+              >
+                Reload provider
+              </Button>
+            </div>
+          </>
+        ) : acceptsKey && !current && !draft ? (
           sourceQuery.isPending ? (
             <Skeleton />
           ) : (
@@ -733,6 +825,8 @@ export function KeyProviderCard({
               onRetry={() => void sourceQuery.refetch()}
             />
           )
+        ) : acceptsKey && current && !current.exists ? (
+          <InlineAlert variant="notice" message={`Provider ${profile.id} was removed.`} />
         ) : acceptsKey && keyMode.kind === 'unsupported' ? (
           <InlineAlert
             variant="notice"
@@ -752,8 +846,9 @@ export function KeyProviderCard({
                   : undefined
               }
               onChange={(value) => {
-                if (!draft && current) setDraft(current);
+                if (!draft && current?.exists) setDraft(current);
                 setKey(value);
+                setRefChangeNotice(null);
                 feedback?.setRefusal(profile.id, null);
                 if (changeState.phase === 'committed') {
                   store.acceptReviewedState(changeId);
@@ -768,6 +863,7 @@ export function KeyProviderCard({
                 referenceRemoved
               }
             />
+            {refChangeNotice ? <InlineAlert variant="notice" message={refChangeNotice} /> : null}
             {unfinishedElsewhere ? (
               <InlineAlert
                 variant="notice"
