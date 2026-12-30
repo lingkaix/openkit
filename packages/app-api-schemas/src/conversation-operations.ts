@@ -7,7 +7,7 @@ import {
   SubmitConversationResponseSchema,
 } from './chat-mode.js';
 import { ConversationNavigationResponseSchema } from './dashboard.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import {
   StartTaskModeRequestSchema,
   StartTaskModeResponseSchema,
@@ -28,7 +28,7 @@ const workspaceSelector = { workspaceId: WorkspaceIdSchema };
 const threadSelector = { ...workspaceSelector, threadId: ThreadIdSchema };
 
 /** Conversation discovery and submission preserve their existing bounded domain owners. */
-export const CONVERSATION_OPERATION_DEFINITIONS = {
+export const CONVERSATION_OPERATION_DEFINITIONS = defineApiOperations({
   'conversation.targets': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -71,10 +71,10 @@ export const CONVERSATION_OPERATION_DEFINITIONS = {
     target: { kind: 'addressed-thread', threadField: 'threadId' },
     successStatuses: [200, 202],
   },
-} as const satisfies Record<string, OperationDefinition>;
+});
 
 /** Ordinary bounded Task admission and replay, without a new Task lifecycle. */
-export const TASK_OPERATION_DEFINITIONS = {
+export const TASK_OPERATION_DEFINITIONS = defineApiOperations({
   'task.steer': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -96,4 +96,4 @@ export const TASK_OPERATION_DEFINITIONS = {
     target: { kind: 'addressed-thread', threadField: 'threadId' },
     successStatus: 202,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

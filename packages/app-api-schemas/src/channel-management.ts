@@ -7,7 +7,7 @@ import {
 } from '@openkit/protocol';
 import { ChannelSendSchema } from '@openkit/protocol/channel';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const id = z.string().min(1);
 const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/u);
@@ -125,7 +125,7 @@ const boundary = {
 } as const;
 
 /** The operation owner derives the acting User and checks the owner of the selected connection. */
-export const CHANNEL_MANAGEMENT_OPERATIONS = {
+export const CHANNEL_MANAGEMENT_OPERATIONS = defineApiOperations({
   'channel.list': {
     ...boundary,
     description: 'List your Channels, available connections and their programs.',
@@ -380,4 +380,4 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
       }),
     ]),
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

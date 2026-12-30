@@ -1,6 +1,6 @@
 import { WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import {
   ActivateWorkerEnvironmentRequestSchema,
   ActivateWorkerEnvironmentResponseSchema,
@@ -20,7 +20,7 @@ import {
 
 const workspaceSelector = { workspaceId: WorkspaceIdSchema };
 /** Release-authored family facts; authority, replay and effects remain with their native owners. */
-export const WORKER_ENVIRONMENT_OPERATION_DEFINITIONS = {
+export const WORKER_ENVIRONMENT_OPERATION_DEFINITIONS = defineApiOperations({
   'worker-environment.list': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -95,4 +95,4 @@ export const WORKER_ENVIRONMENT_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
     target: { kind: 'deployment' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

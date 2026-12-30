@@ -26,7 +26,7 @@ import {
   UpdateLightAppSchemaRequestSchema,
   UpdateLightAppSchemaResponseSchema,
 } from './light-apps.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const credentials = [
   'local-user',
@@ -44,7 +44,7 @@ const revision = z.number().int().positive();
 const paging = { page: revision.optional(), perPage: revision.max(100).optional() };
 
 /** Release-authored definitions for the existing remaining Kernel operations; effects remain with NanoCore owners. */
-export const KERNEL_REMAINING_OPERATION_DEFINITIONS = {
+export const KERNEL_REMAINING_OPERATION_DEFINITIONS = defineApiOperations({
   'kernel.apps.list': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -142,10 +142,10 @@ export const KERNEL_REMAINING_OPERATION_DEFINITIONS = {
     credentials,
     target: { kind: 'workspace-light-app', field: 'appId' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});
 
 /** Release-authored definitions for the existing Generative UI operations; effects remain with NanoCore owners. */
-export const GENERATIVE_UI_OPERATION_DEFINITIONS = {
+export const GENERATIVE_UI_OPERATION_DEFINITIONS = defineApiOperations({
   'generative-ui.publish': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -202,4 +202,4 @@ export const GENERATIVE_UI_OPERATION_DEFINITIONS = {
     credentials,
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

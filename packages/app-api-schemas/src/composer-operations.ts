@@ -1,6 +1,6 @@
 import { ThreadIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Decoded audio cap for one composer.transcribe clip. */
 export const COMPOSER_TRANSCRIBE_MAX_AUDIO_BYTES = 2_000_000;
@@ -38,7 +38,7 @@ export const ComposerTranscribeOutputSchema = z
   .strict();
 
 /** Composer dictation. Admission reuses llm.gateway.use and optional Thread audience. */
-export const COMPOSER_OPERATION_DEFINITIONS = {
+export const COMPOSER_OPERATION_DEFINITIONS = defineApiOperations({
   'composer.transcribe': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -49,4 +49,4 @@ export const COMPOSER_OPERATION_DEFINITIONS = {
     credentials: publicCredentials,
     target: { kind: 'optional-addressed-thread', threadField: 'threadId' },
   },
-} satisfies Record<string, OperationDefinition>;
+});

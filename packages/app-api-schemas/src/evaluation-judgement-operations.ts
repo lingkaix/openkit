@@ -6,7 +6,7 @@ import {
   JudgementRecordSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const [accept, reject, , , rate] = JudgementRecordSchema.options;
 const serverFields = {
@@ -50,7 +50,7 @@ const credentials = [
 ] as const;
 
 /** Exact human judgements and the existing Material correction effect use ordinary Workspace admission. */
-export const EVALUATION_JUDGEMENT_OPERATION_DEFINITIONS = {
+export const EVALUATION_JUDGEMENT_OPERATION_DEFINITIONS = defineApiOperations({
   'evaluation.judgement-add': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -71,7 +71,7 @@ export const EVALUATION_JUDGEMENT_OPERATION_DEFINITIONS = {
     credentials,
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});
 
 /** Caller-authored assessment of an exact retained target. */
 export type RecordEvaluationJudgementRequest = z.infer<

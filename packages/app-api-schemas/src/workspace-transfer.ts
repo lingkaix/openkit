@@ -1,6 +1,6 @@
 import { WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import { WorkspaceExportResponseSchema } from './storage.js';
 
 const canonicalUserCredentials = [
@@ -10,7 +10,7 @@ const canonicalUserCredentials = [
 ] as const;
 
 /** Server-managed JSON portability handles; binary archive bindings retain their own owner. */
-export const WORKSPACE_TRANSFER_OPERATION_DEFINITIONS = {
+export const WORKSPACE_TRANSFER_OPERATION_DEFINITIONS = defineApiOperations({
   'workspace.export': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -21,4 +21,4 @@ export const WORKSPACE_TRANSFER_OPERATION_DEFINITIONS = {
     credentials: [...canonicalUserCredentials, 'user-bearer'],
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

@@ -5,7 +5,7 @@ import {
   ListInterruptedWorkerStatesResponseSchema,
   RetryInterruptedWorkerCheckpointRequestSchema,
 } from './dashboard.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const credentials = [
   'local-user',
@@ -14,7 +14,7 @@ const credentials = [
   'deployment-administrator',
 ] as const;
 /** Recovery projection retains the original attempt and exact request identity. */
-export const RECOVERY_OPERATION_DEFINITIONS = {
+export const RECOVERY_OPERATION_DEFINITIONS = defineApiOperations({
   'recovery.worker-list': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -44,4 +44,4 @@ export const RECOVERY_OPERATION_DEFINITIONS = {
     }),
     outputSchema: RetryInterruptedWorkerCheckpointResponseSchema,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

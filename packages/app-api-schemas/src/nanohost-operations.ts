@@ -12,10 +12,10 @@ import {
   RotateNanoHostTransportTokenRequestSchema,
   RotateNanoHostTransportTokenResponseSchema,
 } from './nanohost.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Release-authored nanohost contracts; execution and current administrator authority stay in NanoCore. */
-export const NANOHOST_OPERATION_DEFINITIONS = {
+export const NANOHOST_OPERATION_DEFINITIONS = defineApiOperations({
   'nanohost.enroll': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -82,4 +82,4 @@ export const NANOHOST_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
     target: { kind: 'deployment' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

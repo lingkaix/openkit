@@ -16,7 +16,7 @@ import {
 } from '@openkit/config-schema/mcp-credentials';
 import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 export const DestinationObservationSchema = z.literal('http-202-accepted');
 const connectorKey = z.strictObject({
@@ -110,7 +110,7 @@ const read = {
   target: { kind: 'workspace' },
 } as const;
 
-export const ACTION_OPERATION_DEFINITIONS = {
+export const ACTION_OPERATION_DEFINITIONS = defineApiOperations({
   'action.connector-check': {
     ...read,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
@@ -272,4 +272,4 @@ export const ACTION_OPERATION_DEFINITIONS = {
         }
       }),
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

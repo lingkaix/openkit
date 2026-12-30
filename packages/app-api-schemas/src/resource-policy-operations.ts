@@ -8,7 +8,7 @@ import {
   WorkspaceResourcePolicyDocumentV1Schema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import { RuntimeConfigReloadSummarySchema } from './runtime-config.js';
 
 /** Exact replacement, last-revoke empty boundary, or explicit removal captured for human review. */
@@ -54,7 +54,7 @@ export const WorkspaceResourcePolicyRequestSchema = ApprovalRequestSchema.extend
 });
 
 /** Workspace-scoped Policy administration through the canonical operation table. */
-export const RESOURCE_POLICY_OPERATION_DEFINITIONS = {
+export const RESOURCE_POLICY_OPERATION_DEFINITIONS = defineApiOperations({
   'workspace.resource-access-request': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -102,4 +102,4 @@ export const RESOURCE_POLICY_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

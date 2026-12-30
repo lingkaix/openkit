@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import {
   DataRootBackupCreateResponseSchema,
   DataRootBackupVerifyRequestSchema,
@@ -8,7 +8,7 @@ import {
 } from './storage.js';
 
 /** Release-authored data root admin contracts; execution and current administrator authority stay in NanoCore. */
-export const DATA_ROOT_ADMIN_OPERATION_DEFINITIONS = {
+export const DATA_ROOT_ADMIN_OPERATION_DEFINITIONS = defineApiOperations({
   'backup.create': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -40,4 +40,4 @@ export const DATA_ROOT_ADMIN_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
     target: { kind: 'deployment' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

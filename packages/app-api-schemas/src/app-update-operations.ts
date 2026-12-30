@@ -6,10 +6,10 @@ import {
   PrepareAppUpdateResponseReaderSchema,
   StartAppUpdateRequestSchema,
 } from './app-update.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Release-authored family facts; authority, replay and effects remain with their native owners. */
-export const APP_UPDATE_OPERATION_DEFINITIONS = {
+export const APP_UPDATE_OPERATION_DEFINITIONS = defineApiOperations({
   'app-update.preflight': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -51,4 +51,4 @@ export const APP_UPDATE_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
     target: { kind: 'deployment' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

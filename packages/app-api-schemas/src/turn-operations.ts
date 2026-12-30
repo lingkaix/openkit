@@ -11,7 +11,7 @@ import {
 } from '@openkit/protocol';
 import { z } from 'zod';
 import { SubmitTurnFeedbackRequestSchema, TurnFeedbackResponseSchema } from './feedback.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 import { WorkerEnvironmentPreparationViewSchema } from './worker-environment.js';
 
@@ -107,7 +107,7 @@ const workspaceSelector = { workspaceId: WorkspaceIdSchema };
 const threadSelector = { ...workspaceSelector, threadId: ThreadIdSchema };
 
 /** Turn commands, feedback and detail retain the lifecycle, product projection and Context Package evidence owners. */
-export const TURN_OPERATION_DEFINITIONS = {
+export const TURN_OPERATION_DEFINITIONS = defineApiOperations({
   'turn.start': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -167,4 +167,4 @@ export const TURN_OPERATION_DEFINITIONS = {
       missing: 'not-found',
     },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

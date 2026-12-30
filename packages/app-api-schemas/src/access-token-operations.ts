@@ -15,10 +15,10 @@ import {
   SetMyAdminAccessTokenDefaultRequestSchema,
   SetMyAdminAccessTokenDefaultResponseSchema,
 } from './auth.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Human credential lifecycle declarations; bootstrap selects its separate actorless procedure. */
-export const ACCESS_TOKEN_OPERATION_DEFINITIONS = {
+export const ACCESS_TOKEN_OPERATION_DEFINITIONS = defineApiOperations({
   'token.my-admin-list': {
     stability: 'release-coupled',
     description: 'List owned redacted administrator tokens and the effective default.',
@@ -97,4 +97,4 @@ export const ACCESS_TOKEN_OPERATION_DEFINITIONS = {
     successStatus: 201,
     inputSensitivity: 'secret stdin',
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

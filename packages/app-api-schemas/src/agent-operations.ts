@@ -2,7 +2,7 @@ import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import { GetAgentCatalogEntryResponseSchema, ListAgentCatalogResponseSchema } from './agents.js';
 import { AgentHealthRefreshResponseSchema } from './dashboard.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Public credentials retain current Workspace admission and administrator eligibility. */
 const credentials = [
@@ -13,7 +13,7 @@ const credentials = [
 ] as const;
 
 /** Agent declarations reuse native payloads and closed admission strategies. */
-export const AGENT_OPERATION_DEFINITIONS = {
+export const AGENT_OPERATION_DEFINITIONS = defineApiOperations({
   'agent.start': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -67,4 +67,4 @@ export const AGENT_OPERATION_DEFINITIONS = {
     credentials,
     target: { kind: 'authorized-workspaces' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

@@ -19,7 +19,7 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { CascadeAffectedSummarySchema, CascadeConfirmationDigestSchema } from './cascade.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Shared Goal identities and compare-and-set revisions. */
 const id = z.string().min(1).max(160);
@@ -120,7 +120,7 @@ const GoalGraphViewSchema = z.object({
 });
 
 /** Sole declarative contract for the Goal operations; all executable behavior stays with NanoCore. */
-export const GOAL_OPERATION_DEFINITIONS = {
+export const GOAL_OPERATION_DEFINITIONS = defineApiOperations({
   'goal.create': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -368,4 +368,4 @@ export const GOAL_OPERATION_DEFINITIONS = {
     inputSchema: z.object({ ...scoped, cardId: id }).strict(),
     outputSchema: GoalGraphViewSchema,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

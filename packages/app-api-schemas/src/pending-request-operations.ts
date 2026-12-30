@@ -5,7 +5,7 @@ import {
   RespondToApprovalRequestSchema,
   WithdrawPendingRequestSchema,
 } from '@openkit/protocol';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Credentials already used by the public Workspace, Thread and Turn families. */
 const publicCredentials = [
@@ -16,7 +16,7 @@ const publicCredentials = [
 ] as const;
 
 /** Decisions join the shared Pending Request owner; CLI semantic ids stay unchanged. */
-export const PENDING_REQUEST_OPERATION_DEFINITIONS = {
+export const PENDING_REQUEST_OPERATION_DEFINITIONS = defineApiOperations({
   'approval.respond': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -47,4 +47,4 @@ export const PENDING_REQUEST_OPERATION_DEFINITIONS = {
     credentials: publicCredentials,
     target: { kind: 'addressed-thread', threadField: 'threadId' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

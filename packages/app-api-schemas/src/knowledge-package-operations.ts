@@ -5,7 +5,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Publication identity returned after native package validation and target Notebook publication. */
 export const KnowledgePackageImportResponseSchema = z.object({
@@ -22,7 +22,7 @@ const credentials = [
 ] as const;
 
 /** Packages carry exact original streams; neither operation accepts file content in JSON or model input. */
-export const KNOWLEDGE_PACKAGE_OPERATION_DEFINITIONS = {
+export const KNOWLEDGE_PACKAGE_OPERATION_DEFINITIONS = defineApiOperations({
   'knowledge.package.export': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -43,4 +43,4 @@ export const KNOWLEDGE_PACKAGE_OPERATION_DEFINITIONS = {
     credentials,
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

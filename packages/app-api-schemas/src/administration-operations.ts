@@ -4,10 +4,10 @@ import {
   SubmitAdministrationConversationRequestSchema,
   SubmitAdministrationConversationResponseSchema,
 } from './administration.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Release-authored family facts; authority, replay and effects remain with their native owners. */
-export const ADMINISTRATION_ENTRY_OPERATION_DEFINITIONS = {
+export const ADMINISTRATION_ENTRY_OPERATION_DEFINITIONS = defineApiOperations({
   'administration.configuration-apply': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -29,4 +29,4 @@ export const ADMINISTRATION_ENTRY_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

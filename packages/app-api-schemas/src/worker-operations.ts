@@ -1,6 +1,6 @@
 import { WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import { WorkspaceWorkersResponseSchema } from './workers.js';
 
 /** Public credentials retain current Workspace admission and administrator eligibility. */
@@ -12,7 +12,7 @@ const credentials = [
 ] as const;
 
 /** Worker declarations reuse native payloads and closed admission strategies. */
-export const WORKER_OPERATION_DEFINITIONS = {
+export const WORKER_OPERATION_DEFINITIONS = defineApiOperations({
   'worker.list': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -23,4 +23,4 @@ export const WORKER_OPERATION_DEFINITIONS = {
     credentials,
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

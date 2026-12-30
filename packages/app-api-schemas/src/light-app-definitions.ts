@@ -11,7 +11,7 @@ import {
   RollbackLightAppSnapshotResponseSchema,
   UpdateLightAppSchemaResponseSchema,
 } from './light-apps.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import { SkillCatalogProducerSchema } from './resource-catalog.js';
 
 const entryId = z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/);
@@ -80,7 +80,7 @@ export const ReadLightAppDefinitionResponseSchema = z
 const mutation = z.object({ revision }).strict();
 
 /** Existing catalog and Kernel projections for reusable definitions and explicit data activation. */
-export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
+export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = defineApiOperations({
   'catalog.light-app-list': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -240,4 +240,4 @@ export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
     credentials,
     target: appTarget,
   },
-} as const satisfies Readonly<Record<string, OperationDefinition>>;
+});

@@ -9,7 +9,7 @@ import {
 import { z } from 'zod';
 import { CascadeAffectedSummarySchema, CascadeConfirmationDigestSchema } from './cascade.js';
 import { WorkspaceDashboardResponseSchema } from './dashboard.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import {
   ListAuthorizedWorkspacesResponseSchema,
   RemainingBackupIdsSchema,
@@ -38,7 +38,7 @@ const lifecycleCommand = {
 } as const;
 
 /** Workspace commands, viewer reads and candidate-first discovery retain their existing owners. */
-export const WORKSPACE_OPERATION_DEFINITIONS = {
+export const WORKSPACE_OPERATION_DEFINITIONS = defineApiOperations({
   'workspace.create': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -143,4 +143,4 @@ export const WORKSPACE_OPERATION_DEFINITIONS = {
     credentials: publicCredentials,
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

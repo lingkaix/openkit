@@ -27,7 +27,7 @@ import {
   ReadArtifactVersionResponseSchema,
   SelectArtifactReviewCandidateResponseSchema,
 } from './material.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Credentials already used by the public Workspace, Thread and Turn families. */
 const publicCredentials = [
@@ -41,7 +41,7 @@ const workspaceSelector = { workspaceId: WorkspaceIdSchema };
 const threadSelector = { ...workspaceSelector, threadId: ThreadIdSchema };
 
 /** Sole public contracts for Artifact inventory, immutable content, import, introduction and version-owned Review decisions. */
-export const ARTIFACT_OPERATION_DEFINITIONS = {
+export const ARTIFACT_OPERATION_DEFINITIONS = defineApiOperations({
   'artifact.version-list': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -250,4 +250,4 @@ export const ARTIFACT_OPERATION_DEFINITIONS = {
     credentials: publicCredentials,
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

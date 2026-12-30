@@ -11,7 +11,7 @@ import {
   ResourceDigestSchema,
 } from '@openkit/config-schema/config-identity';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Located warning emitted when authored descriptive input carries an unknown additive member. */
 export const ConfigExtensionWarningSchema = z
@@ -287,7 +287,7 @@ export const ListenerTlsRenewResponseSchema = z
 /**
  * Every operation routes through the Policy Kernel on exact `(scopeKind, ownerId, kind, instanceId)`.
  */
-export const CONFIG_OPERATION_DEFINITIONS = {
+export const CONFIG_OPERATION_DEFINITIONS = defineApiOperations({
   'config.read': {
     stability: 'release-coupled',
     description:
@@ -381,4 +381,4 @@ export const CONFIG_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

@@ -11,7 +11,7 @@ import {
 import { ConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import { AgentIdSchema, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const revision = z.int().nonnegative();
 const target = z.strictObject({ catalogScope: CatalogScopeSchema, entryId: ConnectorIdSchema });
@@ -26,7 +26,7 @@ const administration = {
   target: { kind: 'server', family: 'mcp' },
 } as const;
 
-export const CONNECTOR_OPERATION_DEFINITIONS = {
+export const CONNECTOR_OPERATION_DEFINITIONS = defineApiOperations({
   'administration.connector-stage': {
     ...administration,
     description: 'Validate and retain an HTTP connector without changing the active version.',
@@ -96,4 +96,4 @@ export const CONNECTOR_OPERATION_DEFINITIONS = {
     inputSchema: command,
     outputSchema: result,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

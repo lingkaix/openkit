@@ -9,7 +9,6 @@ import {
   NON_API_EXPOSURE_METADATA,
   OPERATION_METADATA,
   type OperationMetadata,
-  type RegisteredOperationId,
   VAULT_OPERATION_IDS,
 } from '@openkit/protocol/operations';
 import { z } from 'zod';
@@ -63,7 +62,6 @@ import {
   composeOperationTables,
   type NativeOperationDefinition,
   type OperationDefinition,
-  operationUsesBootstrapSecret,
 } from './operation-contract.js';
 import { PENDING_REQUEST_OPERATION_DEFINITIONS } from './pending-request-operations.js';
 import { PROVIDER_SUBSCRIPTION_OPERATION_DEFINITIONS } from './provider-subscription-operations.js';
@@ -317,6 +315,7 @@ const NATIVE_OPERATION_DEFINITIONS = {
     outputSchema: z.union([PolicyWriteOutcomeV1Schema, GoalTaskPolicyWriteOutputSchema]),
     policyOperation: OPERATION_METADATA['policy.write'].policyOperation,
     ...OPERATION_METADATA['policy.write'].insertionPoints,
+    exposure: OPERATION_METADATA['policy.write'].exposure,
   } satisfies NativeOperationDefinition,
   'mcp.call-tool': {
     stability: 'release-coupled',
@@ -333,13 +332,11 @@ const NATIVE_OPERATION_DEFINITIONS = {
     outputSchema: z.json(),
     policyOperation: OPERATION_METADATA['mcp.call-tool'].policyOperation,
     ...OPERATION_METADATA['mcp.call-tool'].insertionPoints,
+    exposure: OPERATION_METADATA['mcp.call-tool'].exposure,
   } satisfies NativeOperationDefinition,
 } as const;
 
-type ExposedOperations<T> = {
-  [K in keyof T]: T[K] & { readonly exposure: NonNullable<OperationDefinition['exposure']> };
-};
-
+/** Check the independently composed operation order and Vault membership against Protocol. */
 export function assertOperationMetadataParity(
   registry: Readonly<Record<string, OperationDefinition | NativeOperationDefinition>>,
   vaultDefinitions: Readonly<Record<string, OperationDefinition>>,
@@ -368,18 +365,11 @@ export function assertOperationMetadataParity(
 }
 
 /** The shared registry includes native dispatch without publishing a transport binding. */
-export const OPERATION_REGISTRY = Object.fromEntries(
-  Object.entries(
-    composeOperationTables(API_OPERATION_DEFINITIONS, NATIVE_OPERATION_DEFINITIONS)
-  ).map(([id, definition]) => {
-    if (!Object.hasOwn(OPERATION_METADATA, id)) {
-      throw new Error(`Missing static operation metadata for ${id}.`);
-    }
-    const metadata = OPERATION_METADATA[id as RegisteredOperationId];
-    // Native family invokers retain these same declaration objects.
-    return [id, Object.assign(definition, { exposure: metadata.exposure })];
-  })
-) as ExposedOperations<typeof API_OPERATION_DEFINITIONS & typeof NATIVE_OPERATION_DEFINITIONS>;
+export const OPERATION_REGISTRY: typeof API_OPERATION_DEFINITIONS &
+  typeof NATIVE_OPERATION_DEFINITIONS = composeOperationTables(
+  API_OPERATION_DEFINITIONS,
+  NATIVE_OPERATION_DEFINITIONS
+);
 
 assertOperationMetadataParity(OPERATION_REGISTRY, VAULT_OPERATION_DEFINITIONS);
 
@@ -389,7 +379,7 @@ export const NON_API_EXPOSURE_DEFINITIONS = NON_API_EXPOSURE_METADATA;
 /** Existing API projections are selected from the single composed registry. */
 export const OPERATION_DEFINITIONS = Object.fromEntries(
   Object.entries(OPERATION_REGISTRY).filter(([, definition]) => definition.binding !== 'native')
-) as ExposedOperations<typeof API_OPERATION_DEFINITIONS>;
+) as typeof API_OPERATION_DEFINITIONS;
 
 /** JSON product ids inferred from the static public composition. */
 export type ProductOperationId = keyof typeof PRODUCT_OPERATION_DEFINITIONS;

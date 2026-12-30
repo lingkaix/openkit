@@ -67,7 +67,7 @@ import {
   UnmaskNotebookPagesRequestSchema,
   UnmaskWorkspaceNotebookPagesResponseSchema,
 } from './knowledge-suppressions.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Credentials already used by the public Workspace, Thread and Turn families. */
 const publicCredentials = [
@@ -80,7 +80,7 @@ const publicCredentials = [
 const workspaceSelector = { workspaceId: WorkspaceIdSchema };
 
 /** Sole public contracts for the governed Knowledge family, including its request-scoped Manager views. */
-export const KNOWLEDGE_OPERATION_DEFINITIONS = {
+export const KNOWLEDGE_OPERATION_DEFINITIONS = defineApiOperations({
   'knowledge.ask': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -258,10 +258,10 @@ export const KNOWLEDGE_OPERATION_DEFINITIONS = {
     credentials: publicCredentials,
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});
 
 /** One public Notebook page lifecycle; all mutations use the existing publisher. */
-export const KNOWLEDGE_NOTEBOOK_OPERATION_DEFINITIONS = {
+export const KNOWLEDGE_NOTEBOOK_OPERATION_DEFINITIONS = defineApiOperations({
   'knowledge.schema.apply': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -396,4 +396,4 @@ export const KNOWLEDGE_NOTEBOOK_OPERATION_DEFINITIONS = {
     credentials: publicCredentials,
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

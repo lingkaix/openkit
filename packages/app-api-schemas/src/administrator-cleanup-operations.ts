@@ -1,7 +1,7 @@
 import { AttemptAbandonmentScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { AdministratorCleanupReadResponseSchema } from './administrator-cleanup.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /**
  * Explicit scoped abandonment. `administration.cleanup-read` shows the revision and the complete
@@ -37,7 +37,7 @@ export const AdministratorAttemptAbandonOutputSchema = z
   .strict();
 
 /** Current administrator-only observations; source owners retain all cleanup authority. */
-export const ADMINISTRATOR_CLEANUP_OPERATION_DEFINITIONS = {
+export const ADMINISTRATOR_CLEANUP_OPERATION_DEFINITIONS = defineApiOperations({
   'administration.cleanup-read': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -58,4 +58,4 @@ export const ADMINISTRATOR_CLEANUP_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
     target: { kind: 'server', family: 'administration' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

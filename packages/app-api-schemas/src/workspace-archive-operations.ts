@@ -1,9 +1,9 @@
 import { WorkspaceExportIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Archive bytes belong only to the retained streaming bindings, never to a JSON operation input or result. */
-export const WORKSPACE_ARCHIVE_OPERATION_DEFINITIONS = {
+export const WORKSPACE_ARCHIVE_OPERATION_DEFINITIONS = defineApiOperations({
   'workspace.archive-download': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -16,4 +16,4 @@ export const WORKSPACE_ARCHIVE_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

@@ -1,7 +1,7 @@
 import { AccessTokenIdSchema, UserIdSchema } from '@openkit/protocol';
 import { CreateOpenKitAccessTokenRequestSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const browserDecision = {
   stability: 'release-coupled',
@@ -15,7 +15,7 @@ const binding = CreateOpenKitAccessTokenRequestSchema.shape.workspaceIds.unwrap(
 const preview = { consentToken: z.string().min(1).max(32768), resource: z.string().url() };
 
 /** The signed-in person previews the exact request before making a decision. */
-export const MCP_OAUTH_OPERATION_DEFINITIONS = {
+export const MCP_OAUTH_OPERATION_DEFINITIONS = defineApiOperations({
   'mcp.oauth-preview': {
     ...browserDecision,
     description:
@@ -55,4 +55,4 @@ export const MCP_OAUTH_OPERATION_DEFINITIONS = {
       }),
     ]),
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

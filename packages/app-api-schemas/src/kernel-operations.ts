@@ -2,7 +2,7 @@ import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { GetLightAppResponseSchema, LightAppRecordSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { CreateLightAppRecordRequestSchema } from './light-apps.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const credentials = [
   'local-user',
@@ -15,7 +15,7 @@ const credentials = [
 const selectors = { workspaceId: WorkspaceIdSchema, appId: z.string().uuid() };
 
 /** Sole declarative contract for the first Generative Kernel operation slice. */
-export const KERNEL_OPERATION_DEFINITIONS = {
+export const KERNEL_OPERATION_DEFINITIONS = defineApiOperations({
   'kernel.apps.get': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -40,7 +40,7 @@ export const KERNEL_OPERATION_DEFINITIONS = {
     credentials,
     target: { kind: 'workspace-light-app', field: 'appId' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});
 
 /** Canonical ids inferred from the single definition table. */
 export type KernelOperationId = keyof typeof KERNEL_OPERATION_DEFINITIONS;

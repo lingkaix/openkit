@@ -4,7 +4,7 @@ import {
   CancelSchedulerAdmissionResponseSchema,
   ListSchedulerAdmissionsResponseSchema,
 } from './dashboard.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const credentials = [
   'local-user',
@@ -19,7 +19,7 @@ const mutation = {
   inputSchema: z.object(selectors).strict(),
 } as const;
 /** Public scheduler admission views and actions; queue lifecycle remains with NanoCore. */
-export const SCHEDULER_OPERATION_DEFINITIONS = {
+export const SCHEDULER_OPERATION_DEFINITIONS = defineApiOperations({
   'scheduler.list': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -38,4 +38,4 @@ export const SCHEDULER_OPERATION_DEFINITIONS = {
     description: 'Cancel one queued or denied scheduler admission.',
     outputSchema: CancelSchedulerAdmissionResponseSchema,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

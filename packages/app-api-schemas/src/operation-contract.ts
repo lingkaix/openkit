@@ -1,4 +1,6 @@
 import type {
+  ApiOperationId,
+  ApiOperationMetadata,
   OperationCrossing,
   OperationExposure,
   OperationInsertionPoints,
@@ -8,6 +10,7 @@ import type {
   OperationStage,
   OperationTarget,
 } from '@openkit/protocol/operations';
+import { OPERATION_METADATA } from '@openkit/protocol/operations';
 import type { z } from 'zod';
 
 export type {
@@ -85,6 +88,28 @@ export interface OperationDefinition extends OperationProjectionFacts {
   /** Promote this operation to its own public remote MCP tool instead of a fallback router. */
   readonly remoteMcp?: 'native';
   readonly inputSensitivity?: 'secret stdin';
+}
+
+type ApiImplementation = Omit<OperationDefinition, keyof ApiOperationMetadata> & {
+  readonly [K in keyof ApiOperationMetadata]?: never;
+};
+
+type ApiFamily<T> = {
+  readonly [Id in keyof T]: T[Id] & (typeof OPERATION_METADATA)[Id & ApiOperationId];
+};
+
+/** Join each transport declaration to its own Protocol facts before any family reader sees it. */
+export function defineApiOperations<const T extends Record<string, ApiImplementation>>(
+  implementations: T & Record<Exclude<keyof T, ApiOperationId>, never>
+): ApiFamily<T> {
+  return Object.fromEntries(
+    Object.entries<ApiImplementation>(implementations).map(([id, implementation]) => {
+      if (!Object.hasOwn(OPERATION_METADATA, id)) {
+        throw new Error(`Missing static operation metadata for ${id}.`);
+      }
+      return [id, { ...implementation, ...OPERATION_METADATA[id as ApiOperationId] }];
+    })
+  ) as ApiFamily<T>;
 }
 
 /** Concrete intersections preserve every included table's exact keys and signatures. */

@@ -26,7 +26,7 @@ import {
   ListWorkspaceMaterialRevisionsResponseSchema,
   ListWorkspaceMaterialsResponseSchema,
 } from './material.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const workspace = { workspaceId: WorkspaceIdSchema };
 const credentials = [
@@ -37,7 +37,7 @@ const credentials = [
 ] as const;
 
 /** Material definitions preserve metadata, exact revisions and singular Thread binding commands. */
-export const MATERIAL_OPERATION_DEFINITIONS = {
+export const MATERIAL_OPERATION_DEFINITIONS = defineApiOperations({
   'material.list': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -170,4 +170,4 @@ export const MATERIAL_OPERATION_DEFINITIONS = {
     credentials,
     target: { kind: 'addressed-thread', threadField: 'threadId', missing: 'not-found' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

@@ -1,6 +1,6 @@
 import { ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import {
   GetTurnWorkspaceChangesResponseSchema,
   GetWorkspaceApplyResultResponseSchema,
@@ -29,7 +29,7 @@ const credentials = [
 ] as const;
 
 /** Sole public contract for the existing non-Git synchronization operations. Decision identities keep the owner's nonempty string schema so retained non-UUID receipts remain replayable. */
-export const SYNC_OPERATION_DEFINITIONS = {
+export const SYNC_OPERATION_DEFINITIONS = defineApiOperations({
   'sync.review-list': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -202,4 +202,4 @@ export const SYNC_OPERATION_DEFINITIONS = {
     credentials,
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

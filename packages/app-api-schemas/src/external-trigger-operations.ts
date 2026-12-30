@@ -2,10 +2,10 @@ import {
   AdmitExternalTriggerRequestSchema,
   AdmitExternalTriggerResponseSchema,
 } from './external-trigger.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** A scheduled Worker may request one isolated ordinary admission for a stable source event. */
-export const EXTERNAL_TRIGGER_OPERATION_DEFINITIONS = {
+export const EXTERNAL_TRIGGER_OPERATION_DEFINITIONS = defineApiOperations({
   'automation.event-admit': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -22,4 +22,4 @@ export const EXTERNAL_TRIGGER_OPERATION_DEFINITIONS = {
       lineage: 'turn',
     },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

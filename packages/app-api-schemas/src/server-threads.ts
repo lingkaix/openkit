@@ -29,6 +29,7 @@ import {
   UnmaskNotebookPagesRequestSchema,
   UnmaskServerNotebookPagesResponseSchema,
 } from './knowledge-suppressions.js';
+import { defineApiOperations } from './operation-contract.js';
 import { ProductThreadSchema } from './thread-projection.js';
 
 /** Server ownership comes from current administration admission, never a Workspace selector. */
@@ -109,7 +110,7 @@ const common = {
   target,
 } as const;
 /** Additive entries in the existing operation catalog; no tool aliases or separate registry. */
-export const SERVER_THREAD_OPERATION_DEFINITIONS = {
+export const SERVER_THREAD_OPERATION_DEFINITIONS = defineApiOperations({
   'knowledge.server.maintain': {
     stability: 'settled',
     ...common,
@@ -191,4 +192,4 @@ export const SERVER_THREAD_OPERATION_DEFINITIONS = {
     inputSchema: RestoreKnowledgeNotebookRequestSchema,
     outputSchema: RestoreServerKnowledgeNotebookResponseSchema,
   },
-} as const;
+});

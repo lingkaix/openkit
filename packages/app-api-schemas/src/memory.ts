@@ -45,7 +45,7 @@ import {
   ReadKnowledgeProposalRequestSchema,
   ReadKnowledgeProposalResponseSchema,
 } from './knowledge-proposal-preview.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** User ownership is resolved by current authentication, never selected by a Memory request. */
 export const MemoryOwnerSchema = KnowledgeUserOwnerScopeSchema;
@@ -168,7 +168,7 @@ const clientRead = {
 } as const;
 
 /** Explicit self Memory and literal Source management; no Worker, automatic capture or caller-selected owner is admitted. */
-export const MEMORY_OPERATION_DEFINITIONS = {
+export const MEMORY_OPERATION_DEFINITIONS = defineApiOperations({
   'memory.ask': {
     stability: 'release-coupled',
     ...self,
@@ -315,4 +315,4 @@ export const MEMORY_OPERATION_DEFINITIONS = {
     inputSchema: ForgetMemoryPageRequestSchema,
     outputSchema: MemoryPublicationSchema,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

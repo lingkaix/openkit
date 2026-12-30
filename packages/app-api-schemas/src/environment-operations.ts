@@ -4,7 +4,7 @@ import {
   GetAgentEnvironmentPackageSnapshotResponseSchema,
   ListAgentEnvironmentPackageSnapshotsResponseSchema,
 } from './agent-environment.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Existing public read credentials; server scope still requires current administrator authority. */
 const publicCredentials = [
@@ -15,7 +15,7 @@ const publicCredentials = [
 ] as const;
 
 /** Complete logical inputs and retained redacted outputs for the environment reads. */
-export const ENVIRONMENT_OPERATION_DEFINITIONS = {
+export const ENVIRONMENT_OPERATION_DEFINITIONS = defineApiOperations({
   'environment.snapshot-list': {
     stability: 'settled',
     description:
@@ -41,4 +41,4 @@ export const ENVIRONMENT_OPERATION_DEFINITIONS = {
     credentials: publicCredentials,
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

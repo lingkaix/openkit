@@ -1,6 +1,6 @@
 import { ArtifactSchema, ResourceCandidateIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import {
   CatalogMutationResponseSchema,
   CreateMcpConfigRequestSchema,
@@ -57,7 +57,7 @@ const candidateInput = SubmitSkillCandidateRequestSchema.omit({ tree: true })
   });
 
 /** Catalog declarations reuse native payloads and closed admission strategies. */
-export const CATALOG_OPERATION_DEFINITIONS = {
+export const CATALOG_OPERATION_DEFINITIONS = defineApiOperations({
   'catalog.read': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -363,4 +363,4 @@ export const CATALOG_OPERATION_DEFINITIONS = {
     credentials,
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

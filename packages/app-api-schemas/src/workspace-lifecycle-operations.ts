@@ -19,7 +19,7 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import {
   ListWorkspaceInvitationsResponseSchema,
   ListWorkspaceMembersResponseSchema,
@@ -32,7 +32,7 @@ import {
 } from './workspace-sharing.js';
 
 /** Canonical Workspace lifecycle contracts; Core receipts, authority and deletion phases retain their existing owners. */
-export const WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS = {
+export const WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS = defineApiOperations({
   'workspace.member-list': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -247,4 +247,4 @@ export const WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     target: { kind: 'workspace-deletion' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

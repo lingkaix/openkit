@@ -16,7 +16,7 @@ import {
   WorkspaceSnapshotSelectionSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const sha256Digest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const localBackup = { workspaceId: WorkspaceIdSchema, backupId: WorkspaceBackupIdSchema };
@@ -380,7 +380,7 @@ const administration = {
  * remove and exact recovery of a stopped restore are composed.
  * Server admission supplies current administrator authority; the lifecycle owner performs try-freeze.
  */
-export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
+export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = defineApiOperations({
   'workspace.backup-capture': {
     stability: 'release-coupled',
     ...administration,
@@ -502,7 +502,7 @@ export const WORKSPACE_SNAPSHOT_OPERATION_DEFINITIONS = {
     }),
     outputSchema: WorkspaceRestoreResultSchema,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});
 
 /** Internal recovery-service report shape consumed by `restore-report.ts` for storage diagnostics. */
 export type WorkspaceRecoveryReport = WorkspaceSnapshotReport & {

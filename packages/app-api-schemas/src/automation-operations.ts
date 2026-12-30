@@ -10,7 +10,7 @@ import {
   AutomationRecordSchema,
   ListAutomationsResponseSchema,
 } from './automation.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const credentials = [
   'local-user',
@@ -23,7 +23,7 @@ const child = {
   target: { kind: 'automation' },
 } as const;
 /** Definition-derived public projection of durable Workspace schedules. */
-export const AUTOMATION_OPERATION_DEFINITIONS = {
+export const AUTOMATION_OPERATION_DEFINITIONS = defineApiOperations({
   'automation.list': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -73,4 +73,4 @@ export const AUTOMATION_OPERATION_DEFINITIONS = {
     outputSchema: z.null(),
     successStatus: 204,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

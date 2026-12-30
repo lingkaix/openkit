@@ -15,7 +15,7 @@ import {
 } from './audit.js';
 import { CapabilityUsageResponseSchema } from './capability-usage.js';
 import { ListWorkspaceEvidenceBundlesResponseSchema } from './evidence-bundles.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import { ListWorkspaceRuntimeEvidenceResponseSchema } from './runtime-evidence.js';
 
 /** Existing public read credentials; server scope still requires current administrator authority. */
@@ -36,7 +36,7 @@ export const TimelineEvidenceFilterSchema = z
   .strict();
 
 /** Complete logical inputs and retained redacted outputs for the governance reads. */
-export const GOVERNANCE_OPERATION_DEFINITIONS = {
+export const GOVERNANCE_OPERATION_DEFINITIONS = defineApiOperations({
   'usage.read': {
     stability: 'settled',
     description:
@@ -151,4 +151,4 @@ export const GOVERNANCE_OPERATION_DEFINITIONS = {
     credentials: publicCredentials,
     target: { kind: 'server' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

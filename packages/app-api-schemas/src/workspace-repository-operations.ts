@@ -4,7 +4,7 @@ import {
 } from '@openkit/config-schema/config-identity';
 import { WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Redacted saved and active state of the Workspace-owned repository. */
 export const workspaceRepositoryConfiguredSchema = z
@@ -31,7 +31,7 @@ export const workspaceRepositorySupplySchema = z.discriminatedUnion('state', [
 ]);
 
 /** Person-initiated Workspace configuration, addressed separately from deployment administration. */
-export const WORKSPACE_REPOSITORY_OPERATION_DEFINITIONS = {
+export const WORKSPACE_REPOSITORY_OPERATION_DEFINITIONS = defineApiOperations({
   'workspace.repository-supply': {
     stability: 'release-coupled',
     description: 'Attach or refresh one public Git repository for new Workspace Worker runs.',
@@ -49,4 +49,4 @@ export const WORKSPACE_REPOSITORY_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

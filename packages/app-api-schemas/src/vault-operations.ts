@@ -7,7 +7,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import { addRawSecretIssues } from './raw-secrets.js';
 import {
   CreateWorkspaceVaultGrantRequestSchema,
@@ -148,7 +148,7 @@ const share = z
   .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
 const shares = z.strictObject({ items: z.array(share) });
 
-export const VAULT_OPERATION_DEFINITIONS = {
+export const VAULT_OPERATION_DEFINITIONS = defineApiOperations({
   'vault.login-list': {
     stability: 'release-coupled',
     ...personalLoginContract,
@@ -742,4 +742,4 @@ export const VAULT_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
     target: { kind: 'server' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

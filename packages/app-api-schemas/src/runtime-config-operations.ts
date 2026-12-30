@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import {
   AgentNativeEnvironmentResponseSchema,
   RuntimeConfigSchemaCatalogResponseSchema,
@@ -7,7 +7,7 @@ import {
 } from './runtime-config.js';
 
 /** Deployment administrator configuration commands retain their native revision and image checks. */
-export const RUNTIME_CONFIG_OPERATION_DEFINITIONS = {
+export const RUNTIME_CONFIG_OPERATION_DEFINITIONS = defineApiOperations({
   'runtime.agent-environment-read': {
     stability: 'release-coupled',
     description:
@@ -39,4 +39,4 @@ export const RUNTIME_CONFIG_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

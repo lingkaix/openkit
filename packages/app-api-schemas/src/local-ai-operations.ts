@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Supervised local backend id. */
 export const LocalAiBackendIdSchema = z.enum(['sherpa-onnx-asr', 'llama-cpp', 'apple-native']);
@@ -72,7 +72,7 @@ const serverAdmin = {
 } as const;
 
 /** Server-admin lifecycle for the built-in local backends. */
-export const LOCAL_AI_OPERATION_DEFINITIONS = {
+export const LOCAL_AI_OPERATION_DEFINITIONS = defineApiOperations({
   'local-ai.status': {
     stability: 'release-coupled',
     ...serverAdmin,
@@ -95,4 +95,4 @@ export const LOCAL_AI_OPERATION_DEFINITIONS = {
     inputSchema: LocalAiDisableInputSchema,
     outputSchema: LocalAiStatusOutputSchema,
   },
-} satisfies Record<string, OperationDefinition>;
+});

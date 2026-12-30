@@ -17,7 +17,7 @@ import {
   CascadePreviewResponseSchema,
 } from './cascade.js';
 import { ThreadDashboardResponseSchema } from './dashboard.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import { ProductThreadSchema } from './thread-projection.js';
 import { ThreadTimelineInputSchema, ThreadTimelineResponseSchema } from './thread-timeline.js';
 import { WorkerEnvironmentStorageRefSchema } from './worker-environment.js';
@@ -118,7 +118,7 @@ export const ThreadMarkReadResponseSchema = z.discriminatedUnion('scope', [
 ]);
 
 /** Thread commands and audience-scoped reads retain the protocol, closeout and dashboard owners. */
-export const THREAD_OPERATION_DEFINITIONS = {
+export const THREAD_OPERATION_DEFINITIONS = defineApiOperations({
   'thread.list': {
     remoteMcp: 'native',
     stability: 'release-coupled',
@@ -291,4 +291,4 @@ export const THREAD_OPERATION_DEFINITIONS = {
     credentials: publicCredentials,
     target: { kind: 'addressed-thread', threadField: 'threadId', missing: 'not-found' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

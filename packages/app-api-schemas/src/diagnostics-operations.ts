@@ -4,10 +4,10 @@ import {
   SecurityPostureResponseSchema,
   SetupDiagnosticsResponseSchema,
 } from './diagnostics.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Product diagnostics retain current administrator admission; support probes stay outside this table. */
-export const DIAGNOSTICS_OPERATION_DEFINITIONS = {
+export const DIAGNOSTICS_OPERATION_DEFINITIONS = defineApiOperations({
   'diagnostics.app': {
     stability: 'settled',
     returnsOneTimeSecret: false,
@@ -38,4 +38,4 @@ export const DIAGNOSTICS_OPERATION_DEFINITIONS = {
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
     target: { kind: 'server' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

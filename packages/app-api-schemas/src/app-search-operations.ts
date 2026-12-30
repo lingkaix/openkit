@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import { AppSearchResponseSchema } from './search.js';
 
 /** Existing public read credentials; server scope still requires current administrator authority. */
@@ -11,7 +11,7 @@ const publicCredentials = [
 ] as const;
 
 /** Complete logical inputs and retained redacted outputs for the app-search reads. */
-export const APP_SEARCH_OPERATION_DEFINITIONS = {
+export const APP_SEARCH_OPERATION_DEFINITIONS = defineApiOperations({
   'app.search': {
     stability: 'settled',
     description:
@@ -23,4 +23,4 @@ export const APP_SEARCH_OPERATION_DEFINITIONS = {
     credentials: publicCredentials,
     target: { kind: 'authorized-workspaces' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

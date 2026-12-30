@@ -1,6 +1,6 @@
 import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import {
   CancelProviderSubscriptionAccountLoginRequestSchema,
   CreateProviderSubscriptionAccountRequestSchema,
@@ -22,7 +22,7 @@ const pairSelector = { ...providerSelector, accountSlotId: z.string() };
 const codexPairSelector = { ...pairSelector, subscriptionProviderId: z.literal('openai-codex') };
 
 /** Generic provider-slot operations join the existing subscription account and observation owners. */
-export const PROVIDER_SUBSCRIPTION_OPERATION_DEFINITIONS = {
+export const PROVIDER_SUBSCRIPTION_OPERATION_DEFINITIONS = defineApiOperations({
   'provider-subscription.provider-list': {
     stability: 'release-coupled',
     description: 'List supported provider subscriptions.',
@@ -173,4 +173,4 @@ export const PROVIDER_SUBSCRIPTION_OPERATION_DEFINITIONS = {
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

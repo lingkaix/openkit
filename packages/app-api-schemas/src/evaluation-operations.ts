@@ -7,7 +7,7 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const credentials = [
   'local-user',
@@ -57,7 +57,7 @@ export type CreateCandidateSetRequest = z.infer<typeof CreateCandidateSetRequest
 export type SelectCandidateSetRequest = z.infer<typeof SelectCandidateSetRequestSchema>;
 
 /** Candidate membership and human selection use the ordinary Workspace JSON family. */
-export const EVALUATION_OPERATION_DEFINITIONS = {
+export const EVALUATION_OPERATION_DEFINITIONS = defineApiOperations({
   'evaluation.candidate-set-create': {
     stability: 'release-coupled',
     returnsOneTimeSecret: false,
@@ -98,4 +98,4 @@ export const EVALUATION_OPERATION_DEFINITIONS = {
     credentials,
     target: { kind: 'workspace' },
   },
-} as const satisfies Record<string, OperationDefinition>;
+});
