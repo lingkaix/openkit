@@ -1,0 +1,8 @@
+[
+  {
+    "scope": "apps/web/src/screens/settings/config-draft.tsx",
+    "literal": "this.executeChange(changeId, client, started.change",
+    "allowedModules": [],
+    "message": "Only the store transition into sending can submit a settings change."
+  }
+]
