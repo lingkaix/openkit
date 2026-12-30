@@ -321,7 +321,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     const runtimeConfig = createRuntimeConfigManager({
       dataRoot,
       initialSnapshot,
-      hasActiveS2Config: true,
     });
     let publishCalls = 0;
     let activePublishes = 0;
@@ -359,7 +358,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     const freshRuntime = createRuntimeConfigManager({
       dataRoot,
       initialSnapshot,
-      hasActiveS2Config: true,
     });
     const realSeq = freshRuntime.workspacePublicationSeq.bind(freshRuntime);
     freshRuntime.workspacePublicationSeq = (wsId: string) => {
@@ -369,8 +367,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         workspaceSettings: {
           revisionId: 'cfg_1',
           documentDigest: 'sha256:0000',
-          document: runtimeConfig.current().workspaceConfigs.find((w) => w.workspaceId === wsId)!
-            .config.workspace,
+          document: WorkspaceSettingsConfigV2Schema.parse({}),
         },
         workspaceDataSources: null,
         workspaceMcpCatalog: null,
@@ -437,7 +434,6 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     const unhydratedRuntime = createRuntimeConfigManager({
       dataRoot,
       initialSnapshot,
-      hasActiveS2Config: true,
     });
     await expect(
       ensurePersonalWorkspace(dataRoot, userId, {
