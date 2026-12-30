@@ -208,14 +208,6 @@ export function backupVersionMismatchMessage(error: unknown): string | null {
 }
 
 /**
- * Whether an error from checking a backup database means its migration ledger belongs to another
- * OpenKit version rather than local file damage or an altered schema/migration.
- */
-export function isDifferentVersionBackupError(error: unknown): boolean {
-  return backupVersionMismatchMessage(error) !== null;
-}
-
-/**
  * Refuses unsupported retained journal identities before migration or ordinary scope use.
  *
  * Every actual row must name a timestamp in the selected scope journal. Supported sparse
