@@ -2317,6 +2317,7 @@ describe('Gateway deployment-admin workflow', () => {
     'slow then failed then reloaded read after first commit',
     'older keyless read started before commit ignored after commit',
     'confirmed repeat from notice finishes only after post-commit read',
+    'cancelled post-commit read returning late cannot open card when reload fails',
   ] as const)(
     'finishes a provider key commit only after a read started after commit succeeds (%s)',
     async (scenario) => {
@@ -2459,6 +2460,35 @@ describe('Gateway deployment-admin workflow', () => {
 
         holdPostCommitReads = false;
         await user.click(within(demoCard).getByRole('button', { name: 'Reload provider' }));
+      } else if (
+        scenario === 'cancelled post-commit read returning late cannot open card when reload fails'
+      ) {
+        // Read A is pending; press Reload provider to start read B in the same commit epoch.
+        const resolveA = postCommitResolvers.shift()!;
+        await user.click(within(demoCard).getByRole('button', { name: 'Reload provider' }));
+        await waitFor(() => expect(postCommitResolvers.length).toBeGreaterThan(0));
+        const resolveB = postCommitResolvers.shift()!;
+
+        // Let cancelled read A return keyed R2 while B is pending, then fail B.
+        await act(async () => {
+          resolveA('ok');
+        });
+        await act(async () => {
+          resolveB('fail');
+        });
+        expect(
+          await within(demoCard).findByText(/Could not read the updated provider configuration/i)
+        ).toBeVisible();
+        expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(
+          within(demoCard).queryByRole('button', { name: 'Save or Replace API key' })
+        ).not.toBeInTheDocument();
+        expect(configApply).toHaveBeenCalledTimes(1);
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+
+        // Explicit Reload succeeds with R2 and opens vault-key replacement.
+        holdPostCommitReads = false;
+        await user.click(within(demoCard).getByRole('button', { name: 'Reload provider' }));
       } else if (scenario === 'older keyless read started before commit ignored after commit') {
         // Resolve the older keyless read that started before commit; it must be ignored.
         await act(async () => {
@@ -2511,7 +2541,7 @@ describe('Gateway deployment-admin workflow', () => {
     'models-only refresh keeps typed key and draft on same reference',
     'other reference on refresh clears typed key and draft with notice and sends nothing',
     'removed provider on refresh states removed with no key field',
-    'keyless foreign edit conflicts on old revision, drops key, and offers Reload',
+    'keyless foreign edit without client refresh conflicts on old revision, drops key, and offers Reload',
     'ordinary keyless refresh keeps typed key until Save is pressed',
   ] as const)(
     'binds typed provider key edits to the shown reference across later refreshes (%s)',
@@ -2534,11 +2564,12 @@ describe('Gateway deployment-admin workflow', () => {
       const rev3 = `sha256:${'3'.repeat(64)}`;
       const otherRef = 'vault://vault_019f0000-0000-7000-8000-000000000033';
       let committedSecretRef: string | null = null;
+      let serverRevision: string = REV_PROVIDER;
       let phase: 'initial' | 'after-commit' | 'later' = 'initial';
 
       const configReadMock = withGateway(async (key) => {
         if (phase === 'initial') {
-          return configRead(key, REV_PROVIDER, {
+          return configRead(key, serverRevision, {
             ...baseDoc,
             credentialSource: { kind: 'none' },
           });
@@ -2575,29 +2606,34 @@ describe('Gateway deployment-admin workflow', () => {
             document: null,
           };
         }
-        return configRead(key, rev3, {
+        return configRead(key, serverRevision, {
           ...baseDoc,
-          models: ['gpt-demo', 'gpt-foreign'],
+          models: serverRevision === rev3 ? ['gpt-demo', 'gpt-foreign'] : ['gpt-demo'],
           credentialSource: { kind: 'none' },
         });
       });
 
-      const configApply = vi.fn().mockImplementation(async (input: { text?: string | null }) => {
-        if (
-          scenario ===
-          'keyless foreign edit conflicts on old revision, drops key, and offers Reload'
-        ) {
-          throw new ApiCallError(409, 'The configuration revision changed.', {
-            code: 'config_revision_conflict',
-          });
-        }
-        const parsed = JSON.parse(input.text!) as {
-          credentialSource: { kind: 'vault-key'; secretRef: string };
-        };
-        committedSecretRef = parsed.credentialSource.secretRef;
-        phase = 'after-commit';
-        return configApplyResult(providerKey, REV_2);
-      });
+      const configApply = vi
+        .fn()
+        .mockImplementation(
+          async (input: {
+            text?: string | null;
+            expectedReadSet?: { expectedRevision?: string | null };
+          }) => {
+            if (input.expectedReadSet?.expectedRevision !== serverRevision) {
+              throw new ApiCallError(409, 'The configuration revision changed.', {
+                code: 'config_revision_conflict',
+              });
+            }
+            const parsed = JSON.parse(input.text!) as {
+              credentialSource: { kind: 'vault-key'; secretRef: string };
+            };
+            committedSecretRef = parsed.credentialSource.secretRef;
+            serverRevision = REV_2;
+            phase = 'after-commit';
+            return configApplyResult(providerKey, REV_2);
+          }
+        );
       const providerApiKeySet = vi
         .fn()
         .mockResolvedValue({ configured: true, providerId: 'provider_demo' });
@@ -2619,13 +2655,24 @@ describe('Gateway deployment-admin workflow', () => {
 
       if (
         scenario === 'ordinary keyless refresh keeps typed key until Save is pressed' ||
-        scenario === 'keyless foreign edit conflicts on old revision, drops key, and offers Reload'
+        scenario ===
+          'keyless foreign edit without client refresh conflicts on old revision, drops key, and offers Reload'
       ) {
         const keyField = await within(demoCard).findByLabelText('Provider API key');
         await user.type(keyField, API_KEY);
-        phase = 'later';
-        await invalidateProvider();
-        expect(keyField).toHaveValue(API_KEY);
+
+        if (
+          scenario ===
+          'keyless foreign edit without client refresh conflicts on old revision, drops key, and offers Reload'
+        ) {
+          // Another administrator moves the server head to R3 with NO client read or invalidation.
+          serverRevision = rev3;
+          phase = 'later';
+        } else {
+          // Ordinary refresh returns the same R1 revision; typed key and draft stay.
+          await invalidateProvider();
+          expect(keyField).toHaveValue(API_KEY);
+        }
         expect(configApply).not.toHaveBeenCalled();
 
         await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
@@ -2635,7 +2682,7 @@ describe('Gateway deployment-admin workflow', () => {
 
         if (
           scenario ===
-          'keyless foreign edit conflicts on old revision, drops key, and offers Reload'
+          'keyless foreign edit without client refresh conflicts on old revision, drops key, and offers Reload'
         ) {
           expect(await within(demoCard).findByText(/source revision changed/i)).toBeVisible();
           const reloadBtn = within(demoCard).getByRole('button', { name: 'Reload provider' });

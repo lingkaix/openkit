@@ -499,8 +499,6 @@ export type SettingsChangeState =
       readonly externalErasure?: ConfigApplyResult['externalErasure'];
       readonly removalReplayUnconfirmedKey: boolean;
       readonly movedOnSinceCommit: boolean;
-      readonly commitSeq: number;
-      readonly postCommitRead: 'pending' | 'failed' | 'ready';
       readonly currentSources?: readonly ConfigSource[];
       readonly applied?: ConfigApplyResult;
       readonly bundleApplied?: ConfigBundleApplyResult;
@@ -536,15 +534,9 @@ export type SettingsChangeEvent =
       readonly externalErasure?: ConfigApplyResult['externalErasure'];
       readonly removalReplayUnconfirmedKey: boolean;
       readonly movedOnSinceCommit: boolean;
-      readonly commitSeq?: number;
       readonly currentSources?: readonly ConfigSource[];
       readonly applied?: ConfigApplyResult;
       readonly bundleApplied?: ConfigBundleApplyResult;
-    }
-  | {
-      readonly type: 'POST_COMMIT_READ_RESULT';
-      readonly startedAtCommitSeq: number;
-      readonly outcome: 'pending' | 'succeeded' | 'failed';
     }
   | {
       readonly type: 'POST_COMMIT_HEAD_OBSERVED';
@@ -732,21 +724,10 @@ export function transitionSettingsChange(
         ...(event.externalErasure ? { externalErasure: event.externalErasure } : {}),
         removalReplayUnconfirmedKey: event.removalReplayUnconfirmedKey,
         movedOnSinceCommit: event.movedOnSinceCommit,
-        commitSeq: event.commitSeq ?? 1,
-        postCommitRead: 'pending',
         ...(event.currentSources ? { currentSources: event.currentSources } : {}),
         ...(event.applied ? { applied: event.applied } : {}),
         ...(event.bundleApplied ? { bundleApplied: event.bundleApplied } : {}),
       };
-
-    case 'POST_COMMIT_READ_RESULT': {
-      if (state.phase !== 'committed' || state.postCommitRead === 'ready') return state;
-      if (event.startedAtCommitSeq < state.commitSeq) return state;
-      const nextRead =
-        event.outcome === 'succeeded' ? 'ready' : event.outcome === 'failed' ? 'failed' : 'pending';
-      if (state.postCommitRead === nextRead) return state;
-      return { ...state, postCommitRead: nextRead };
-    }
 
     case 'POST_COMMIT_HEAD_OBSERVED': {
       if (state.phase !== 'committed') return state;
@@ -928,6 +909,7 @@ function summarizeSources(sources: readonly ConfigSource[]): string {
 interface SettingsChangeStoreSnapshot {
   readonly states: ReadonlyMap<string, SettingsChangeState>;
   readonly notices: readonly SettingsChangeNotice[];
+  readonly commitCounts: ReadonlyMap<string, number>;
 }
 
 /**
@@ -936,18 +918,20 @@ interface SettingsChangeStoreSnapshot {
  */
 export class SettingsChangeStore {
   private readonly states = new Map<string, SettingsChangeState>();
+  private readonly commitCounts = new Map<string, number>();
   private notices: SettingsChangeNotice[] = [];
   private readonly listeners = new Set<() => void>();
-  private commitSeq = 0;
   private snapshot: SettingsChangeStoreSnapshot = {
     states: new Map(),
     notices: [],
+    commitCounts: new Map(),
   };
 
   private emit() {
     this.snapshot = {
       states: new Map(this.states),
       notices: [...this.notices],
+      commitCounts: new Map(this.commitCounts),
     };
     for (const listener of this.listeners) listener();
   }
@@ -963,6 +947,10 @@ export class SettingsChangeStore {
 
   getState(changeId: string): SettingsChangeState {
     return this.states.get(changeId) ?? INITIAL_SETTINGS_CHANGE_STATE;
+  }
+
+  getCommitCount(changeId: string): number {
+    return this.commitCounts.get(changeId) ?? 0;
   }
 
   getNotices(scope?: SettingsChangeNoticeScope): readonly SettingsChangeNotice[] {
@@ -1017,6 +1005,9 @@ export class SettingsChangeStore {
   dispatch(changeId: string, event: SettingsChangeEvent): SettingsChangeState {
     const prev = this.getState(changeId);
     const next = transitionSettingsChange(prev, event);
+    if (next.phase === 'committed' && prev.phase !== 'committed') {
+      this.commitCounts.set(changeId, (this.commitCounts.get(changeId) ?? 0) + 1);
+    }
     if (next.phase === 'editing') this.states.delete(changeId);
     else this.states.set(changeId, next);
     this.emit();
@@ -1088,18 +1079,6 @@ export class SettingsChangeStore {
       this.notices = next;
       this.emit();
     }
-  }
-
-  currentCommitSeq(): number {
-    return this.commitSeq;
-  }
-
-  recordPostCommitRead(
-    changeId: string,
-    startedAtCommitSeq: number,
-    outcome: 'pending' | 'succeeded' | 'failed'
-  ): void {
-    this.dispatch(changeId, { type: 'POST_COMMIT_READ_RESULT', startedAtCommitSeq, outcome });
   }
 
   reportPostCommitHead(changeId: string, currentSources: readonly ConfigSource[]): void {
@@ -1230,7 +1209,6 @@ export class SettingsChangeStore {
           warnings: [],
           removalReplayUnconfirmedKey: false,
           movedOnSinceCommit: false,
-          commitSeq: ++this.commitSeq,
         });
         if (committed.phase === 'committed') options?.onCommitted?.(committed);
         return committed;
@@ -1341,7 +1319,6 @@ export class SettingsChangeStore {
         ...(externalErasure ? { externalErasure } : {}),
         removalReplayUnconfirmedKey,
         movedOnSinceCommit,
-        commitSeq: ++this.commitSeq,
         ...(currentSources ? { currentSources } : {}),
         ...(applied ? { applied } : {}),
         ...(bundleApplied ? { bundleApplied } : {}),
@@ -1419,7 +1396,8 @@ export function useSettingsChange(client: CoreClient, changeId: string | null) {
   const state = changeId
     ? (snapshot.states.get(changeId) ?? INITIAL_SETTINGS_CHANGE_STATE)
     : INITIAL_SETTINGS_CHANGE_STATE;
-  return { store, state };
+  const commitCount = changeId ? (snapshot.commitCounts.get(changeId) ?? 0) : 0;
+  return { store, state, commitCount };
 }
 
 /**
