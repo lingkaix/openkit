@@ -500,6 +500,8 @@ importers:
         specifier: ^3.3.1
         version: 3.3.1
 
+  packages/pi-runtime-contract: {}
+
   packages/pi-runtime-host:
     dependencies:
       '@earendil-works/pi-ai':
@@ -514,6 +516,9 @@ importers:
       '@openkit/config-schema':
         specifier: workspace:*
         version: link:../config-schema
+      '@openkit/pi-runtime-contract':
+        specifier: workspace:*
+        version: link:../pi-runtime-contract
       '@openkit/protocol':
         specifier: workspace:*
         version: link:../protocol
@@ -619,6 +624,9 @@ importers:
       '@openkit/config-schema':
         specifier: workspace:*
         version: link:../config-schema
+      '@openkit/pi-runtime-contract':
+        specifier: workspace:*
+        version: link:../pi-runtime-contract
       '@openkit/protocol':
         specifier: workspace:*
         version: link:../protocol

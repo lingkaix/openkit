@@ -5,7 +5,7 @@
 ## Boundaries
 
 - One process serves one session: it holds one native Pi conversation, sends one prompt per Turn and reports one settled outcome per Turn.
-- The control channel is private: UTF-8 JSON lines on file descriptor 3, with the shapes and bounds in `src/channel.ts`. Extensions can write to standard output and standard error, so neither stream carries a control frame.
+- The control channel is private: UTF-8 JSON lines on file descriptor 3, with the shapes in `src/channel.ts` and the shared bounds and reasons in the [private contract](../pi-runtime-contract/README.md). Extensions can write to standard output and standard error, so neither stream carries a control frame.
 - Inference and OpenKit MCP go through loopback URLs with loopback credentials. The host keeps both credentials in memory and redacts them from what it sends. It does not read `auth.json` or `models.json`, and it does not refresh a model catalog.
 - User settings, packages, Extensions, Skills and local MCP servers load with Pi's own precedence. The admitted model, the managed OpenKit MCP servers and the selected Skills win over a user entry with the same name, and user files stay unchanged. Any selected Skill that Pi cannot load or that collides with another selected Skill fails `open` before a Turn starts and names its index. A managed MCP server also wins over a user server whose name differs only in `-` and `_`, because Pi derives the same tool names from both. The rule that a Worker has full permission inside its Sandbox is in [Sandbox](../../docs/core/sandbox.md).
 - A resumed conversation must be the exact file that its handle names. The host never searches for, repairs or replaces another file.
@@ -15,7 +15,7 @@
 
 - `src/bin/openkit-pi-runtime-host.ts`: the entry. It takes no arguments and turns off Pi's update check, telemetry and online features.
 - `src/host.ts`: `PiRuntimeHost`, the states of the session and the Turn, setup and cancellation.
-- `src/channel.ts`: requests, responses, events, frame bounds and redaction.
+- `src/channel.ts`: requests, responses, events, framing and redaction.
 - `src/identity.ts`: the session path, the handle, its digest and the resume proof.
 - `src/outcome.ts`: the outcome of a Turn and the closed list of failure reasons.
 - `src/capability-mcp.ts`: the managed MCP servers over the servers of the user, their setup state, redaction, and longer wait times for the managed Knowledge calls.

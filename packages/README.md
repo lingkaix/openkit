@@ -16,6 +16,7 @@ Each directory here is one package of the workspace, with its own `README.md`. A
 | [`worker-protocol`](worker-protocol/README.md) | What Core, a NanoHost and a Worker say to each other. |
 | [`worker-shim`](worker-shim/README.md) | The program that runs the native agents inside a Sandbox. |
 | [`pi-runtime-host`](pi-runtime-host/README.md) | The process in which the shim runs Pi. |
+| [`pi-runtime-contract`](pi-runtime-contract/README.md) | The private channel contract that the Pi host and the shim share. |
 | [`codex-app-server-schema`](codex-app-server-schema/README.md) | A copy of the message schema of the Codex app server. |
 | [`models-dev-catalog`](models-dev-catalog/README.md) | A copy of the public models.dev catalog. |
 

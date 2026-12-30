@@ -19,6 +19,7 @@
     "@earendil-works/pi-coding-agent": "1.11.0",
     "@earendil-works/pi-tui": "1.11.0",
     "@openkit/config-schema": "workspace:*",
+    "@openkit/pi-runtime-contract": "workspace:*",
     "@openkit/protocol": "workspace:*",
     "typebox": "1.4.12",
     "undici": "^8.14.1",

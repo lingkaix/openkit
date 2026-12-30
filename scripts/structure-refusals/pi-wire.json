@@ -1,0 +1,74 @@
+[
+  {
+    "scope": "packages/pi-runtime-host/src/channel.ts",
+    "literal": "const CHANNEL_REQUEST_MAX_BYTES =",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/pi-runtime-host/src/channel.ts",
+    "literal": "const CHANNEL_FRAME_MAX_BYTES =",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/worker-shim/src/adapters/pi-channel.ts",
+    "literal": "const PI_CHANNEL_REQUEST_MAX_BYTES =",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/worker-shim/src/adapters/pi-channel.ts",
+    "literal": "const PI_CHANNEL_FRAME_MAX_BYTES =",
+    "allowedModules": []
+  },
+  {
+    "scope": [
+      "packages/pi-runtime-host/src/channel.ts",
+      "packages/worker-shim/src/adapters/pi-channel.ts"
+    ],
+    "literal": "const PI_PROMPT_MAX_BYTES =",
+    "allowedModules": []
+  },
+  {
+    "scope": [
+      "packages/pi-runtime-host/src/outcome.ts",
+      "packages/worker-shim/src/adapters/pi-channel.ts"
+    ],
+    "literal": "const PI_RESULT_CONTENT_MAX_BYTES =",
+    "allowedModules": []
+  },
+  {
+    "scope": [
+      "packages/pi-runtime-host/src/identity.ts",
+      "packages/worker-shim/src/adapters/pi-channel.ts"
+    ],
+    "literal": "const PI_SESSION_HANDLE_MAX_BYTES =",
+    "allowedModules": []
+  },
+  {
+    "scope": [
+      "packages/pi-runtime-host/src/outcome.ts",
+      "packages/worker-shim/src/adapters/pi-channel.ts"
+    ],
+    "literal": "const PI_FAILED_REASONS =",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/pi-runtime-host/src/outcome.ts",
+    "literal": "type PiFailureReason =",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/worker-shim/src/adapters/pi-channel.ts",
+    "literal": "const PI_INTERRUPT_REASON =",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/worker-shim/src/adapters/pi-channel.ts",
+    "literal": "const PI_HOST_ERROR_CODES =",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/pi-runtime-host/src/channel.ts",
+    "literal": "type HostErrorCode =",
+    "allowedModules": []
+  }
+]

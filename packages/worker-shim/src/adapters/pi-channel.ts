@@ -7,6 +7,7 @@
  * the host's outbound maximum.
  */
 
+import { PI_CHANNEL_FRAME_MAX_BYTES, PI_HOST_ERROR_CODES } from '@openkit/pi-runtime-contract';
 import { isRecord } from '@openkit/protocol';
 
 /** Maximum retained bytes of one diagnostic stream. */

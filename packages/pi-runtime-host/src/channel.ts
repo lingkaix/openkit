@@ -1,7 +1,13 @@
+import {
+  type HostErrorCode,
+  PI_CHANNEL_FRAME_MAX_BYTES,
+  PI_CHANNEL_REQUEST_MAX_BYTES,
+  PI_PROMPT_MAX_BYTES,
+  PI_SESSION_HANDLE_MAX_BYTES,
+} from '@openkit/pi-runtime-contract';
 import { type ReasoningEffort, ReasoningEffortSchema } from '@openkit/protocol';
 import { z } from 'zod';
-import { PI_SESSION_HANDLE_MAX_BYTES } from './identity.ts';
-import { PI_RESULT_CONTENT_MAX_BYTES, type PiTurnOutcome } from './outcome.ts';
+import type { PiTurnOutcome } from './outcome.ts';
 
 /**
  * Private control channel between the supervising Harness and one Pi runtime host.
@@ -165,7 +171,7 @@ export type HostEvent =
  * Splits an inbound byte stream into bounded JSON lines.
  *
  * @param onLine Receives each complete line as text.
- * @param onOverflow Receives the first line that exceeds {@link CHANNEL_REQUEST_MAX_BYTES}; the
+ * @param onOverflow Receives the first line that exceeds {@link PI_CHANNEL_REQUEST_MAX_BYTES}; the
  *   reader then discards input until the next line feed.
  * @returns A function that consumes one chunk.
  */
@@ -185,7 +191,7 @@ export function createLineReader(
       const piece = chunk.subarray(start, end);
       if (!discarding) {
         pendingBytes += piece.length;
-        if (pendingBytes > CHANNEL_REQUEST_MAX_BYTES) {
+        if (pendingBytes > PI_CHANNEL_REQUEST_MAX_BYTES) {
           discarding = true;
           pending = [];
           pendingBytes = 0;
@@ -220,14 +226,14 @@ export function createLineReader(
  * @param frame Response or event.
  * @param secrets Raw values that must never leave the host, such as the loopback credentials.
  * @returns The frame line with its trailing line feed.
- * @throws Error when the serialized frame exceeds {@link CHANNEL_FRAME_MAX_BYTES}.
+ * @throws Error when the serialized frame exceeds {@link PI_CHANNEL_FRAME_MAX_BYTES}.
  */
 export function encodeFrame(frame: HostResponse | HostEvent, secrets: readonly string[]): string {
   let text = JSON.stringify(frame);
   for (const secret of secrets) {
     if (secret) text = text.split(secret).join('[redacted]');
   }
-  if (Buffer.byteLength(text, 'utf8') > CHANNEL_FRAME_MAX_BYTES) {
+  if (Buffer.byteLength(text, 'utf8') > PI_CHANNEL_FRAME_MAX_BYTES) {
     throw new Error('Pi host frame exceeds its bound.');
   }
   return `${text}\n`;

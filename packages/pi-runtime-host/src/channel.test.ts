@@ -1,13 +1,11 @@
 // openkit-test-platform: posix
 import { spawnSync } from 'node:child_process';
-import { describe, expect, it } from 'vitest';
 import {
-  CHANNEL_FRAME_MAX_BYTES,
-  CHANNEL_REQUEST_MAX_BYTES,
-  createLineReader,
-  encodeFrame,
-  HostRequestSchema,
-} from './channel.ts';
+  PI_CHANNEL_FRAME_MAX_BYTES as CHANNEL_FRAME_MAX_BYTES,
+  PI_CHANNEL_REQUEST_MAX_BYTES as CHANNEL_REQUEST_MAX_BYTES,
+} from '@openkit/pi-runtime-contract';
+import { describe, expect, it } from 'vitest';
+import { createLineReader, encodeFrame, HostRequestSchema } from './channel.ts';
 import { HOST_BIN, HostProcess } from './test-support/host-process.ts';
 
 const credential = 'A'.repeat(43);

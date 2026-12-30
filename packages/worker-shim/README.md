@@ -51,7 +51,7 @@ The [Worker protocol](../worker-protocol/src/worker-contract.ts) lists the nativ
 - `pnpm --filter @openkit/worker-shim exec vitest run src/turn.test.ts` runs one file.
 - `pnpm --filter @openkit/worker-shim run test:local -- src/adapters/opencode-native.test.ts` runs native adapter tests on a developer machine: one at a time, in a disposable home, without your own runtime configuration, and with a check for leaked child processes.
 
-Build `@openkit/protocol`, `@openkit/storage`, `@openkit/codex-app-server-schema`, `@openkit/worker-protocol` and `@openkit/config-schema` first. The Pi tests start the host from the source of `packages/pi-runtime-host`.
+Build `@openkit/protocol`, `@openkit/storage`, `@openkit/codex-app-server-schema`, `@openkit/worker-protocol`, `@openkit/config-schema` and [`@openkit/pi-runtime-contract`](../pi-runtime-contract/README.md) first. The Pi tests start the host from the source of `packages/pi-runtime-host`.
 
 ## Tests
 

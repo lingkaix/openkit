@@ -18,6 +18,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Duplex } from 'node:stream';
 import { fileURLToPath } from 'node:url';
+import {
+  PI_CHANNEL_FRAME_MAX_BYTES,
+  PI_RESULT_CONTENT_MAX_BYTES,
+} from '@openkit/pi-runtime-contract';
 import type { ReasoningEffort } from '@openkit/protocol';
 import { allocateEntityId } from '@openkit/protocol';
 import { workerTurnCapturePaths } from '@openkit/worker-protocol';
@@ -137,13 +141,7 @@ import {
   piResidentAdapter,
   projectPiTurnSettlement,
 } from './pi.js';
-import {
-  createPiLineReader,
-  PI_CHANNEL_FRAME_MAX_BYTES,
-  PI_RESULT_CONTENT_MAX_BYTES,
-  parsePiHostFrame,
-  redactPiText,
-} from './pi-channel.js';
+import { createPiLineReader, parsePiHostFrame, redactPiText } from './pi-channel.js';
 
 type PiTurnSettledFrame = Parameters<typeof projectPiTurnSettlement>[0];
 

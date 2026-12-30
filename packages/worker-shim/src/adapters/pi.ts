@@ -3,6 +3,15 @@ import { createHash } from 'node:crypto';
 import { lstat, open } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { type Duplex, PassThrough } from 'node:stream';
+import {
+  PI_CHANNEL_FRAME_MAX_BYTES,
+  PI_CHANNEL_REQUEST_MAX_BYTES,
+  PI_FAILED_REASONS,
+  PI_INTERRUPT_REASON,
+  PI_PROMPT_MAX_BYTES,
+  PI_RESULT_CONTENT_MAX_BYTES,
+  PI_SESSION_HANDLE_MAX_BYTES,
+} from '@openkit/pi-runtime-contract';
 import { isRecord, type ReasoningEffort, ReasoningEffortSchema } from '@openkit/protocol';
 import {
   HARNESS_STEER_INPUT_MAX_BYTES,
@@ -43,14 +52,7 @@ import { nativeJsonMember } from '../runtime-capture.js';
 import { containTurnLifecycleRecorder } from '../turn-timeline.js';
 import {
   createPiLineReader,
-  PI_CHANNEL_FRAME_MAX_BYTES,
-  PI_CHANNEL_REQUEST_MAX_BYTES,
   PI_DIAGNOSTIC_PREFIX_BYTES,
-  PI_FAILED_REASONS,
-  PI_INTERRUPT_REASON,
-  PI_PROMPT_MAX_BYTES,
-  PI_RESULT_CONTENT_MAX_BYTES,
-  PI_SESSION_HANDLE_MAX_BYTES,
   type PiHostResponse,
   type PiParsedFrame,
   type PiTurnSettledFrame,

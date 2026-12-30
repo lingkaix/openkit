@@ -31,6 +31,7 @@ COPY packages/protocol/package.json packages/protocol/package.json
 COPY packages/storage/package.json packages/storage/package.json
 COPY packages/worker-protocol/package.json packages/worker-protocol/package.json
 COPY packages/config-schema/package.json packages/config-schema/package.json
+COPY packages/pi-runtime-contract/package.json packages/pi-runtime-contract/package.json
 COPY packages/worker-shim/package.json packages/worker-shim/package.json
 COPY packages/codex-app-server-schema/package.json packages/codex-app-server-schema/package.json
 COPY packages/pi-runtime-host/package.json packages/pi-runtime-host/package.json
@@ -42,6 +43,7 @@ COPY packages/protocol packages/protocol
 COPY packages/storage packages/storage
 COPY packages/worker-protocol packages/worker-protocol
 COPY packages/config-schema packages/config-schema
+COPY packages/pi-runtime-contract packages/pi-runtime-contract
 COPY packages/worker-shim packages/worker-shim
 COPY packages/codex-app-server-schema packages/codex-app-server-schema
 COPY packages/pi-runtime-host packages/pi-runtime-host
@@ -51,6 +53,7 @@ RUN pnpm --filter @openkit/protocol build \
   && pnpm --filter @openkit/storage build \
   && pnpm --filter @openkit/worker-protocol build \
   && pnpm --filter @openkit/config-schema build \
+  && pnpm --filter @openkit/pi-runtime-contract build \
   && pnpm --filter @openkit/worker-shim build \
   && pnpm --filter @openkit/pi-runtime-host build \
   && pnpm --config.inject-workspace-packages=true --filter @openkit/worker-shim deploy --prod --offline /deploy/worker-shim \

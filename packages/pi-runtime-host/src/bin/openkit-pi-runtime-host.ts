@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Socket } from 'node:net';
-import { CHANNEL_FRAME_MAX_BYTES, createLineReader, encodeFrame } from '../channel.ts';
+import { PI_CHANNEL_FRAME_MAX_BYTES } from '@openkit/pi-runtime-contract';
+import { createLineReader, encodeFrame } from '../channel.ts';
 import { PiRuntimeHost } from '../host.ts';
 
 /*
@@ -41,7 +42,7 @@ const host = new PiRuntimeHost({
             }
           : {
               event: 'extension_error',
-              message: `Event exceeded ${CHANNEL_FRAME_MAX_BYTES} bytes.`,
+              message: `Event exceeded ${PI_CHANNEL_FRAME_MAX_BYTES} bytes.`,
             },
         host.secrets()
       );

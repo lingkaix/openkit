@@ -1,3 +1,8 @@
+import {
+  PI_INTERRUPT_REASON,
+  PI_RESULT_CONTENT_MAX_BYTES,
+  type PiFailureReason,
+} from '@openkit/pi-runtime-contract';
 import { isRecord } from '@openkit/protocol';
 
 /** Settled result of one prompt on the resident session. */
@@ -5,7 +10,7 @@ export type PiTurnOutcome =
   | { readonly status: 'completed'; readonly assistantText: string }
   | { readonly status: 'failed'; readonly reason: PiFailureReason }
   | { readonly status: 'length'; readonly reason: 'pi-length' }
-  | { readonly status: 'interrupted'; readonly reason: 'worker-interrupted' };
+  | { readonly status: 'interrupted'; readonly reason: typeof PI_INTERRUPT_REASON };
 
 /** The admitted route a settled assistant message must name. */
 export interface PiAdmittedRoute {
@@ -68,7 +73,7 @@ export class PiTurnOutcomeTracker {
     readonly promptFailed: boolean;
     readonly route: PiAdmittedRoute;
   }): PiTurnOutcome {
-    if (input.interrupted) return { status: 'interrupted', reason: 'worker-interrupted' };
+    if (input.interrupted) return { status: 'interrupted', reason: PI_INTERRUPT_REASON };
     if (input.promptFailed) return { status: 'failed', reason: 'pi-prompt-failed' };
     const candidate = this.#candidate;
     if (this.#contradicted || !this.#settled || !candidate) {

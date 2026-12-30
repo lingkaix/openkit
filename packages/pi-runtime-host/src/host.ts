@@ -20,6 +20,12 @@ import {
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
 import {
+  type HostErrorCode,
+  PI_FAILED_REASONS,
+  PI_INTERRUPT_REASON,
+  type PiFailureReason,
+} from '@openkit/pi-runtime-contract';
+import {
   REASONING_EFFORT_LEVELS,
   type ReasoningEffort,
   ReasoningEffortSchema,
@@ -27,7 +33,6 @@ import {
 import { loadPiMcpInternals, OpenKitMcpGate } from './capability-mcp.ts';
 import {
   CHANNEL_NATIVE_EVENT_MAX_BYTES,
-  type HostErrorCode,
   type HostEvent,
   type HostNativeHandle,
   type HostOpenRequest,
@@ -46,12 +51,7 @@ import {
   provePiSessionHeader,
   requireAbsentPiSession,
 } from './identity.ts';
-import {
-  PI_FAILED_REASONS,
-  type PiFailureReason,
-  type PiTurnOutcome,
-  PiTurnOutcomeTracker,
-} from './outcome.ts';
+import { type PiTurnOutcome, PiTurnOutcomeTracker } from './outcome.ts';
 
 /** The one adapter-owned provider alias every generated model descriptor uses. */
 export const PI_PROVIDER_ALIAS = 'openkit-worker-inference';
@@ -502,7 +502,7 @@ export class PiRuntimeHost {
     if (
       (outcome.status === 'failed' && !PI_FAILED_REASONS.includes(outcome.reason)) ||
       (outcome.status === 'length' && outcome.reason !== 'pi-length') ||
-      (outcome.status === 'interrupted' && outcome.reason !== 'worker-interrupted')
+      (outcome.status === 'interrupted' && outcome.reason !== PI_INTERRUPT_REASON)
     ) {
       outcome = { status: 'failed', reason: 'pi-output-malformed' };
     }

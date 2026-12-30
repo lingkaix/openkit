@@ -1,5 +1,6 @@
+import { PI_RESULT_CONTENT_MAX_BYTES } from '@openkit/pi-runtime-contract';
 import { describe, expect, it } from 'vitest';
-import { PI_RESULT_CONTENT_MAX_BYTES, PiTurnOutcomeTracker } from './outcome.ts';
+import { PiTurnOutcomeTracker } from './outcome.ts';
 
 const route = { model: 'logical-a', provider: 'openkit-worker-inference' };
 
