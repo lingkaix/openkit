@@ -509,6 +509,7 @@ describe('a deployment that starts again after a crash', () => {
     if ('error' in known) throw known.error;
     for (const [index, one] of known.kept.entries()) {
       const [earlier, now] = [known.replies[index], await read(one)] as [object, object];
+      // [C-G1]
       if (!one.may) expect(now, one.operation).toEqual(earlier);
       for (const [name, records] of one.may ? Object.entries(earlier) : []) {
         if (!Array.isArray(records)) continue;

@@ -2861,6 +2861,7 @@ describe('T1/T2 and J2: reservation inside the original preparation allowance', 
       });
       await disposed.promise;
       expect(advancedRevision).toBeGreaterThan(revision);
+      // [C-T2]
       await expect
         .poll(async () => (await getTurnMetadata(ctx.scope, turnId)).status, poll)
         .toBe('failed');

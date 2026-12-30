@@ -178,13 +178,16 @@ it('G1_ and G2_ require current Policy to resume or pause; G7_ requires a stoppe
   expect(() => transition('G2_', pause, false)).toThrow(LifecycleGateError);
   expect(state()).toBe('Active');
   transition('G2_', pause);
+  // [C-G2_]
   expect(state()).toBe('Blocked');
   expect(() => transition('G1_', { paused: null }, false)).toThrow(LifecycleGateError);
   expect(state()).toBe('Blocked');
   transition('G1_', { paused: null });
+  // [C-G1_]
   expect(state()).toBe('Active');
   const facts = { reason: 'Cancelled', actorId: userId, at };
   transition('G3_', { stopping: { ...facts, target_terminal: 'Cancelled' } });
+  // [C-G3_]
   expect(state()).toBe('Stopping');
   expect(() => transition('G7_', { disposition: { kind: 'cancelled', ...facts } })).toThrow(
     LifecycleGateError
@@ -202,6 +205,7 @@ it('G4_ and G7_ never treat a missing child record as terminal evidence', async 
   expect(() => transition('G7_', { disposition: { kind: 'cancelled', ...facts } })).toThrow(
     LifecycleGateError
   );
+  // [C-G4_]
   expect(state()).toBe('Stopping');
 });
 
@@ -315,6 +319,7 @@ it('K3 refuses cleanup markers before terminal Task settlement and K5/K6/K7 requ
   // Valid K3 enters Stopping without cleanup markers; stop the Task Agent before terminal checks.
   taskTransition('K3', { target_terminal: 'Cancelled' });
   const stopping = store.read((tx) => readTask(tx, key)!.fact);
+  // [C-K3]
   expect(stopping).toMatchObject({
     state: 'Stopping',
     cleanup_unresolved: false,
@@ -366,6 +371,7 @@ it('K3 refuses cleanup markers before terminal Task settlement and K5/K6/K7 requ
     { ...baseEnd, cleanup_unresolved: true, unresolvedIds: ['sandbox:sb_1'] },
     { kind: 'live', status: 'quarantined', unresolvedIds: ['sandbox:sb_1'] }
   );
+  // [C-K6]
   expect(store.read((tx) => readTask(tx, key)?.fact)).toMatchObject({
     state: 'Failed',
     cleanup_unresolved: true,
@@ -1422,6 +1428,7 @@ it('terminal Lost Volume does not block W5 archive, idle backup capture, or clea
       writer_hold: number;
       current_sandbox_binding_ref: string | null;
     };
+    // [C-V3]
     expect(volRow).toEqual({
       state: 'unknown',
       delete_loss_reason: 'host_fenced',

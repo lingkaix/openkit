@@ -142,6 +142,7 @@ it('ends every other pending request when expiry or withdrawal ends the waiting 
     actorAuthority: AUTHORITY,
     requestId: allocateEntityId('cap'),
   });
+  // [C-T7]
   expect(turnRow().status).toBe('Cancelled');
   expect(storedGates()).toEqual({ [other.requestId]: 'ended', [owning.requestId]: 'ended' });
   expect((await getTurn(history(), turnId)).status).toBe('cancelled');
@@ -155,6 +156,7 @@ it('ends a request that expires later when an earlier expiry fails the waiting T
     ...ending(owning),
     now: new Date(Date.now() + 90_000).toISOString(),
   });
+  // [C-T6]
   expect(turnRow().status).toBe('Failed');
   expect(storedGates()).toEqual({ [later.requestId]: 'ended', [owning.requestId]: 'ended' });
 });

@@ -1440,6 +1440,7 @@ describe('W6/W9 unarchive reopens archive-stopped chat Agents through A4', () =>
     expect(agentRow(first.threadId, 'chat', first.threadId)).toMatchObject({ state: 'Stopped' });
 
     // Path A: repeating workspace.unarchive with the same requestId finishes A4.
+    // [C-W6]
     expect(
       (await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: replayReq }))
         .state
@@ -1492,12 +1493,14 @@ describe('W6/W9 unarchive reopens archive-stopped chat Agents through A4', () =>
     await seedSandbox(dataRoot, workspaceId, caller.userId, 'lost');
     await expect(archive()).rejects.toMatchObject({ code: 'workspace_lifecycle_conflict' });
     expect(await lifecycleState()).toBe('archiving');
+    // [C-A2]
     expect(agentRow(threadId, 'chat', threadId)).toMatchObject({
       state: 'Stopping',
       active_turn_id: turnId,
     });
 
     // W9 cancels the blocked archive back to Active while the Turn is still Cancelling (Agent still Stopping).
+    // [C-W9]
     expect(
       (await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: randomUUID() }))
         .state

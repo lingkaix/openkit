@@ -980,6 +980,7 @@ describe('a Goal that a person cancels while a Worker works', () => {
       )
       .toBe('failed');
     const failedView = ok(await callOwner('goal.read', goal.address));
+    // [C-G6_, C-G5]
     expect(failedView.goal.disposition).toMatchObject({
       kind: 'failed',
       reason: cancelReason,
@@ -1187,6 +1188,7 @@ describe('a Goal that a person cancels while a Worker works', () => {
     expect(ok(await callOwner('goal.read', goalA.address)).goal.disposition).toBeNull();
     host.stops = true;
     await host.restart();
+    // [C-G7_]
     await expect
       .poll(async () => ok(await callOwner('goal.read', goalA.address)).goal.disposition, patient)
       .toMatchObject({ kind: 'cancelled', reason: 'Stop before deadline.' });

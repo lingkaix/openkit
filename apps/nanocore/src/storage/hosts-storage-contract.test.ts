@@ -366,6 +366,7 @@ describe('Hosts shared off-Main storage contract', () => {
       slotCount: 2,
       observedAt: '2026-12-22T01:01:00.000Z',
     });
+    // [C-H2]
     expect(ready1).toMatchObject({
       targetId: 'nh_1',
       connectionGeneration: 1,
@@ -467,6 +468,7 @@ describe('Hosts shared off-Main storage contract', () => {
       expectedPhysicalEpoch: epoch2,
       observedAt: '2026-12-22T01:04:30.000Z',
     });
+    // [C-H1]
     expect(lost).toMatchObject({
       connectionGeneration: 2,
       ready: false,
@@ -476,6 +478,7 @@ describe('Hosts shared off-Main storage contract', () => {
 
     // 6. Operator fence transitions Unreachable -> Fenced (H4), which is terminal and immutable.
     await fenceHost(dataRoot, 'nh_1');
+    // [C-H4]
     expect(await readNanoHostRuntimeTargetOffMain(dataRoot, 'nh_1')).toMatchObject({
       targetId: 'nh_1',
       connectionGeneration: 2,
