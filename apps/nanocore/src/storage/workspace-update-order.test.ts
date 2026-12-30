@@ -188,6 +188,15 @@ async function endReceipt(
   }
 }
 
+function loseUpdateReply(dataRoot: string) {
+  const client = getCoreStorageClient(dataRoot);
+  const original = client.write.bind(client);
+  return vi.spyOn(client, 'write').mockImplementationOnce(async (...args) => {
+    await original(...args);
+    throw new Error('Lost Workspace update reply');
+  });
+}
+
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 afterEach(async () => {
@@ -238,14 +247,8 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     const workspaceId = ws.id;
     const client = getCoreStorageClient(dataRoot);
     const fence = getChannelRefusalShutdownFence(dataRoot);
-    const original = client.write.bind(client);
-    const loseReply = () =>
-      vi.spyOn(client, 'write').mockImplementationOnce(async (...args) => {
-        await original(...args);
-        throw new Error('Lost Workspace update reply');
-      });
     const off = { workspaceId, requestId: randomUUID(), channels: 'off' } as const;
-    const lostOff = loseReply();
+    const lostOff = loseUpdateReply(dataRoot);
     await expect(runUpdate(off)).rejects.toThrow('Refuse Channels again.');
     lostOff.mockRestore();
     expect(fence.hasLiveOnlyRefusal(workspaceId)).toBe(true);
@@ -254,7 +257,7 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
     const on = await reviewedAllow(dataRoot, workspaceId);
     // Lose the reply after the allow commits. Repeating it must install the saved setting.
-    const lostOn = loseReply();
+    const lostOn = loseUpdateReply(dataRoot);
     await expect(runUpdate(on)).rejects.toThrow('Lost Workspace update reply');
     lostOn.mockRestore();
     expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
@@ -308,12 +311,14 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
     const outsider = allocateEntityId('usr');
     const requestId = randomUUID();
     await rejected(
-      ops['workspace.update']!(
-        { ...off, requestId },
-        {
-          ...makeAdminContext(outsider, workspaceId, requestId),
-          caller: { kind: 'user', userId: outsider, isDeploymentAdministrator: false },
-        }
+      Promise.resolve(
+        ops['workspace.update']!(
+          { ...off, requestId },
+          {
+            ...makeAdminContext(outsider, workspaceId, requestId),
+            caller: { kind: 'user', userId: outsider, isDeploymentAdministrator: false },
+          }
+        )
       ),
       'workspace_access_denied'
     );
@@ -366,9 +371,29 @@ describe('workspace.update single-owner name, freeze exclusion, and CAS refusal 
       expect.soft((await restarted.runUpdate(earlier)).channels).toBe('off');
       expect.soft(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
     }
-    expect(
-      await restarted.runUpdate(await reviewedAllow(dataRoot, workspaceId))
-    ).not.toHaveProperty('channels');
+    await expect(restarted.runUpdate({ ...off, name: 'Conflict' })).rejects.toMatchObject({
+      code: 'idempotency_key_conflict',
+    });
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+    expect(getChannelRefusalShutdownFence(dataRoot).hasLiveOnlyRefusal(workspaceId)).toBe(false);
+
+    // A later permission closes the Audit refusal, but Core loses the reply before publication.
+    const later = await reviewedAllow(dataRoot, workspaceId);
+    const lost = loseUpdateReply(dataRoot);
+    await expect(restarted.runUpdate(later)).rejects.toThrow('Lost Workspace update reply');
+    lost.mockRestore();
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+    const client = getCoreStorageClient(dataRoot);
+    const read = client.read.bind(client);
+    const unavailable = vi.spyOn(client, 'read').mockImplementation(async (...args) => {
+      if (args[1].op === workspaceStorageOperations.ops.openChannelRefusal.op)
+        throw new Error('Audit unavailable');
+      return read(...args);
+    });
+    await expect(restarted.runUpdate(later)).rejects.toThrow('Audit unavailable');
+    unavailable.mockRestore();
+    expect(runtimeConfig.refusesChannels(workspaceId)).toBe(true);
+    expect(await restarted.runUpdate(later)).not.toHaveProperty('channels');
     expect(runtimeConfig.refusesChannels(workspaceId)).toBe(false);
   });
 
