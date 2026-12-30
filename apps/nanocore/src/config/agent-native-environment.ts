@@ -26,7 +26,7 @@ import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { resolveNativeEnvironment } from '../runtime/native-environment.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import { configStorageOperations } from '../storage-operations/config.js';
@@ -269,13 +269,6 @@ export function createAgentNativeEnvironmentService(input: {
           requestId: randomUUID(),
           reason: `Update native environment for Agent ${manifest.id}`,
           actor: toStoragePolicyActor(actor),
-          actorRef: { kind: 'user', id: actor.userId },
-          caller: {
-            kind: 'user',
-            userId: actor.userId,
-            isDeploymentAdministrator: true,
-            closed: EMPTY_CLOSED_THREADS,
-          },
           serverMode: input.mode === 'server',
         })
         .catch((error: unknown) => {
