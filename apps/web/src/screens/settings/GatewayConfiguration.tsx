@@ -39,6 +39,7 @@ import {
   type ConfigProviderKeyBinding,
   type ConfigReadSet,
   type ConfigSource,
+  configKeyId,
   formatConfigDocument,
   formatProviderKeyBinding,
   isConfigUnknownOutcome,
@@ -551,6 +552,19 @@ async function readProviderConfigSource(
 }
 
 /** Submit-only API-key save (first key via `config.apply` or rotation via `vault.provider-api-key-set`) through `SettingsChangeStore`. */
+function matchesCommittedKeySource(
+  source: ConfigSource | null,
+  expectedRevisionId: string | null
+): source is ConfigSource {
+  return (
+    expectedRevisionId !== null &&
+    source !== null &&
+    source.exists &&
+    source.currentRevisionId === expectedRevisionId &&
+    inspectProviderKeyMode(source.document).kind === 'vault-key'
+  );
+}
+
 export function KeyProviderCard({
   client,
   profile,
@@ -584,20 +598,52 @@ export function KeyProviderCard({
   const current = sourceQuery.data ?? null;
   const { refetch: refetchSource } = sourceQuery;
   const [draft, setDraft] = useState<ConfigSource | null>(null);
+  const [pendingPostCommit, setPendingPostCommit] = useState<{
+    readonly committedRevisionId: string;
+    readonly priorRevisionId: string | null;
+    readonly committedDataUpdatedAt: number;
+  } | null>(null);
+  const providerKeyId = configKeyId(serverConfigKey('provider', profile.id));
+  const committedRevisionId =
+    changeState.phase === 'committed' ? (changeState.revisionIds[providerKeyId] ?? null) : null;
   const committedSource =
     changeState.phase === 'committed'
       ? (changeState.currentSources?.find(
           (source) => source.key.kind === 'provider' && source.key.instanceId === profile.id
         ) ?? null)
       : null;
-  const latestCurrent =
-    committedSource &&
-    committedSource.exists &&
-    committedSource.currentRevisionId !== current?.currentRevisionId
-      ? committedSource
-      : current;
-  const awaitingCommittedSource =
-    changeState.phase === 'committed' && !committedSource && sourceQuery.isFetching;
+  const verifiedCommittedSource = matchesCommittedKeySource(committedSource, committedRevisionId)
+    ? committedSource
+    : null;
+  const requiredCommittedRevisionId =
+    pendingPostCommit?.committedRevisionId ??
+    (committedRevisionId !== null &&
+    verifiedCommittedSource === null &&
+    (sourceQuery.isError || !matchesCommittedKeySource(current, committedRevisionId))
+      ? committedRevisionId
+      : null);
+  const freshObservedCommittedSource =
+    !sourceQuery.isError && matchesCommittedKeySource(current, requiredCommittedRevisionId)
+      ? current
+      : null;
+  const postCommitMatched =
+    requiredCommittedRevisionId === null ||
+    verifiedCommittedSource !== null ||
+    freshObservedCommittedSource !== null;
+  const awaitingCommittedSource = !postCommitMatched;
+  const postCommitReadFailed = awaitingCommittedSource && sourceQuery.isError;
+  const postCommitTargetChanged =
+    awaitingCommittedSource &&
+    !sourceQuery.isFetching &&
+    !sourceQuery.isError &&
+    ((committedSource !== null &&
+      !matchesCommittedKeySource(committedSource, requiredCommittedRevisionId)) ||
+      (pendingPostCommit !== null &&
+        current !== null &&
+        (current.currentRevisionId !== pendingPostCommit.priorRevisionId ||
+          sourceQuery.dataUpdatedAt > pendingPostCommit.committedDataUpdatedAt) &&
+        !matchesCommittedKeySource(current, requiredCommittedRevisionId)));
+  const latestCurrent = verifiedCommittedSource ?? current;
   const activeSource = draft ?? latestCurrent;
   const keyMode = inspectProviderKeyMode(activeSource?.document ?? null);
 
@@ -623,14 +669,56 @@ export function KeyProviderCard({
     changeState.error instanceof ApiCallError &&
     changeState.error.code === 'provider_api_key_reference_changed';
 
+  const latestSourceSnapshotRef = useRef({
+    current,
+    isError: sourceQuery.isError,
+    dataUpdatedAt: sourceQuery.dataUpdatedAt,
+  });
+  latestSourceSnapshotRef.current = {
+    current,
+    isError: sourceQuery.isError,
+    dataUpdatedAt: sourceQuery.dataUpdatedAt,
+  };
+
   useEffect(() => {
     if (reloadedUnknown || changeState.phase === 'committed') {
       setDraft(null);
     }
     if (changeState.phase === 'committed') {
+      const snap = latestSourceSnapshotRef.current;
+      if (
+        committedRevisionId !== null &&
+        verifiedCommittedSource === null &&
+        (snap.isError || !matchesCommittedKeySource(snap.current, committedRevisionId))
+      ) {
+        setPendingPostCommit((existing) =>
+          existing?.committedRevisionId === committedRevisionId
+            ? existing
+            : {
+                committedRevisionId,
+                priorRevisionId: snap.current?.currentRevisionId ?? null,
+                committedDataUpdatedAt: snap.dataUpdatedAt,
+              }
+        );
+      }
       void refetchSource();
     }
-  }, [reloadedUnknown, changeState.phase, refetchSource]);
+  }, [
+    reloadedUnknown,
+    changeState.phase,
+    committedRevisionId,
+    verifiedCommittedSource,
+    refetchSource,
+  ]);
+
+  useEffect(() => {
+    if (
+      pendingPostCommit !== null &&
+      (verifiedCommittedSource !== null || freshObservedCommittedSource !== null)
+    ) {
+      setPendingPostCommit(null);
+    }
+  }, [pendingPostCommit, verifiedCommittedSource, freshObservedCommittedSource]);
 
   async function submitKeyReplacement() {
     if (
@@ -730,14 +818,26 @@ export function KeyProviderCard({
   }
 
   async function reloadProvider() {
-    if (!refusedNeedsReview) return;
-    const reviewed =
-      changeState.phase === 'refused' && changeState.reviewedCurrentSources !== undefined
-        ? changeState
-        : await store.reviewCurrentStateForRefusal(changeId, client);
+    if (!refusedNeedsReview && !postCommitTargetChanged) return;
+    if (refusedNeedsReview) {
+      const reviewed =
+        changeState.phase === 'refused' && changeState.reviewedCurrentSources !== undefined
+          ? changeState
+          : await store.reviewCurrentStateForRefusal(changeId, client);
+      const result = await sourceQuery.refetch();
+      if (result.isError) return;
+      if (reviewed.phase === 'refused' && reviewed.reviewedCurrentSources) {
+        store.acceptReviewedState(changeId);
+      }
+      setPendingPostCommit(null);
+      setDraft(null);
+      onChanged();
+      return;
+    }
     const result = await sourceQuery.refetch();
     if (result.isError) return;
-    if (reviewed.phase === 'refused' && reviewed.reviewedCurrentSources) {
+    setPendingPostCommit(null);
+    if (changeState.phase === 'committed') {
       store.acceptReviewedState(changeId);
     }
     setDraft(null);
@@ -758,7 +858,7 @@ export function KeyProviderCard({
               onRetry={() => void sourceQuery.refetch()}
             />
           )
-        ) : acceptsKey && keyMode.kind === 'unsupported' ? (
+        ) : acceptsKey && !awaitingCommittedSource && keyMode.kind === 'unsupported' ? (
           <InlineAlert
             variant="notice"
             message="This provider configuration does not accept an API key here. Reload the provider or inspect its credentialSource in Configuration."
@@ -772,15 +872,17 @@ export function KeyProviderCard({
               autoComplete="off"
               value={key}
               description={
-                keyMode.kind === 'keyless-api-key'
-                  ? 'This provider has no API key yet. Saving assigns a new Vault reference and stores the key together without changing models or routes.'
-                  : undefined
+                awaitingCommittedSource
+                  ? 'Confirming the saved provider configuration before allowing another API key change.'
+                  : keyMode.kind === 'keyless-api-key'
+                    ? 'This provider has no API key yet. Saving assigns a new Vault reference and stores the key together without changing models or routes.'
+                    : undefined
               }
               onChange={(value) => {
                 if (!draft && latestCurrent && !awaitingCommittedSource) setDraft(latestCurrent);
                 setKey(value);
                 feedback?.setRefusal(profile.id, null);
-                if (changeState.phase === 'committed') {
+                if (changeState.phase === 'committed' && !awaitingCommittedSource) {
                   store.acceptReviewedState(changeId);
                 }
               }}
@@ -793,6 +895,17 @@ export function KeyProviderCard({
                 referenceRemoved
               }
             />
+            {postCommitReadFailed ? (
+              <InlineAlert
+                message="The API key was saved, but the updated provider configuration could not be read. Try again before saving another API key."
+                onRetry={() => void sourceQuery.refetch()}
+              />
+            ) : postCommitTargetChanged ? (
+              <InlineAlert
+                variant="notice"
+                message="The provider configuration changed after saving the API key. Reload the provider before saving another API key."
+              />
+            ) : null}
             {unfinishedElsewhere ? (
               <InlineAlert
                 variant="notice"
@@ -821,7 +934,7 @@ export function KeyProviderCard({
               </>
             ) : null}
             <div className="flex flex-wrap gap-2">
-              {refusedNeedsReview ? (
+              {refusedNeedsReview || postCommitTargetChanged ? (
                 <Button
                   size="sm"
                   variant="secondary"
