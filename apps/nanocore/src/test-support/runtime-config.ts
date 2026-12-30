@@ -8,20 +8,12 @@ import type { CoreClient } from '@openkit/core-client';
 import type { BootProcessEnv } from '../config/boot-config.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
 import {
-  createRuntimeConfigManager,
-  loadStartupBootAndConfig,
   type RuntimeConfigManager,
   selectAdmittedTurnConfigRefs,
 } from '../config/runtime-config.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import { configStorageOperations } from '../storage-operations/config.js';
-
-type ManagerOptions = Omit<
-  Parameters<typeof createRuntimeConfigManager>[0],
-  'dataRoot' | 'initialSnapshot'
->;
-type StartupMode = ReturnType<typeof loadStartupBootAndConfig>['mode'];
 
 /** Test-only secret matching `test-support/core-process.ts` for server-mode roots without explicit `env`. */
 const FIXTURE_AUTH_SECRET = 'core-process-fixture-only-secret-at-least-32-characters';
@@ -54,16 +46,6 @@ export async function openRuntimeConfig(
           BETTER_AUTH_SECRET: process.env.BETTER_AUTH_SECRET ?? FIXTURE_AUTH_SECRET,
           ...(mode !== undefined ? { OPENKIT_CORE_MODE: mode } : {}),
         };
-  const startup = loadStartupBootAndConfig({
-    dataRoot,
-    env: resolvedEnv,
-  });
-  const runtimeConfig = createRuntimeConfigManager({
-    ...managerOptions,
-    dataRoot,
-    initialSnapshot: startup.initialSnapshot,
-    s2ConfigActive: managerOptions.s2ConfigActive ?? startup.s2ConfigActive,
-  });
   if (hydrate) {
     await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig, signal);
   }
