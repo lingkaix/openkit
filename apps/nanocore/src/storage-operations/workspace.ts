@@ -10994,16 +10994,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
 
 const WORKSPACE_REPOSITORY_SOURCE_ID = 'workspace-repository';
 
-function isPublicGitHubRepositoryUrl(value: string): boolean {
-  const match = /^https:\/\/github\.com\/([a-z0-9-]{1,39})\/([a-z0-9_.-]{1,100})\.git$/i.exec(
-    value
-  );
-  if (!match) return false;
-  const [, owner, repository] = match;
-  if (!owner || !repository || repository === '.' || repository === '..') return false;
-  return value === `https://github.com/${owner.toLowerCase()}/${repository.toLowerCase()}.git`;
-}
-
 /** Off-Main Core Workspace registry read helper. */
 export async function readCoreWorkspaceRegistryOffMain(
   dataRoot: string,
