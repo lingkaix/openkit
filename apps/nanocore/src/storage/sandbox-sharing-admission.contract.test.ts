@@ -32,6 +32,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuthoredAgentConfigSchema } from '../agents/manifest.js';
 import { type ResolvedAgentSetup, resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
+import { commandSender } from '../catalog/catalog-operations.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import {
   createMcpOffMain,
@@ -85,7 +86,11 @@ import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { admitGoalWorker } from './test-support/goal-worker.js';
-import { createStorageFixture, initializeFixturePolicy } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  seedFixtureSession,
+} from './test-support/storage-fixture.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { publishFixtureWorkspacePolicy } from './test-support/workspace-restore-policy.js';
 import { recordNanoHostDatabase } from './user-database.js';
@@ -1280,12 +1285,9 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
 
   it('compares live Team Tool servers and per-operation Workspace & Server Vault grants via team-tool-credentials.ts', async () => {
     const f = await setupSharingFixture();
-    const adminCaller = {
-      kind: 'user' as const,
-      userId: f.userId,
-      isDeploymentAdministrator: true,
-    };
-    const sender = { actor: { kind: 'user' as const, id: f.userId } };
+    const admin = seedFixtureSession(f.fixture.dataRoot, f.userId, 'administrator');
+    const adminCaller = admin.caller;
+    const sender = commandSender(admin);
 
     // 1. Workspace-scoped team MCP server with a Vault grant naming agent-a and operation 'mcp.call-tool' ONLY.
     const wsRefId = allocateEntityId('vault');

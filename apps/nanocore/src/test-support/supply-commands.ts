@@ -1,10 +1,9 @@
-import { RUNTIME_FILE_SUPPLY_BY_KIND, SUPPLY_OPERATION_IDS } from '../policy/default-policy.js';
+import { SUPPLY_OPERATION_IDS } from '../policy/default-policy.js';
 import { PUBLISHED_OPERATIONS, publishedInput } from './operation-inputs.js';
 
 /** Every supply command has a well-formed input. Use a stale revision or an absent target so no outside service is called. */
 export function supplyCommands(workspaceId: string) {
-  const ids = [...SUPPLY_OPERATION_IDS, ...RUNTIME_FILE_SUPPLY_BY_KIND];
-  return ids.flatMap((id) => {
+  return SUPPLY_OPERATION_IDS.flatMap((id) => {
     const published = PUBLISHED_OPERATIONS.find((operation) => operation.id === id)!;
     const base = publishedInput(published, {
       workspaceId,

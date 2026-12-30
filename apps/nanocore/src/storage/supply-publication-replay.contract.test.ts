@@ -5,10 +5,13 @@ import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
-import type { Actor } from '../auth/identity.js';
+import { endAccessTokenRowInTx } from '../auth/identity-tx.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { createServerMcpOperationImplementations } from '../capability/server-mcp-operations.js';
-import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
+import {
+  commandSender,
+  createCatalogOperationImplementations,
+} from '../catalog/catalog-operations.js';
 import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import * as ecosystem from '../catalog/skill-ecosystem-source.js';
 import {
@@ -30,6 +33,7 @@ import {
 } from '../policy/admitted-document.js';
 import { disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
+import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
 import { CORE_CALLER } from './storage-caller.js';
@@ -38,6 +42,8 @@ import {
   initializeFixturePolicy,
   readFixtureSupplySet,
   type StorageFixture,
+  seedFixtureSession,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import { coreTarget, workspaceTarget } from './workspace-target.js';
 
@@ -167,54 +173,6 @@ function connectorConnection(workspaceId: string, region: 'US' | 'EU' | 'SEA') {
   };
 }
 
-function seedAdminUsers(fixture: StorageFixture, userIds: readonly string[]) {
-  for (const userId of userIds) {
-    fixture.core
-      .prepare(
-        `INSERT OR IGNORE INTO users (id, display_name, email, email_verified, kind, status, created_at, updated_at)
-         VALUES (?, ?, ?, 1, 'human', 'active', ?, ?)`
-      )
-      .run(userId, userId, `${userId}@example.test`, 1_766_361_600_000, 1_766_361_600_000);
-  }
-}
-
-function makeContext(
-  workspaceId: string,
-  userId: string,
-  isDeploymentAdministrator = true
-): AdmittedOperationContext {
-  const actor: Actor = {
-    kind: 'local',
-    userId,
-  };
-  return {
-    kind: 'public',
-    modelRole: null,
-    actor,
-    actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator },
-    scope: { kind: 'workspace', workspaceId },
-  };
-}
-
-function makeServerContext(
-  userId: string,
-  isDeploymentAdministrator = true
-): AdmittedOperationContext {
-  const actor: Actor = {
-    kind: 'local',
-    userId,
-  };
-  return {
-    kind: 'public',
-    modelRole: null,
-    actor,
-    actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator },
-    scope: { kind: 'server' },
-  };
-}
-
 function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
   const members = Array.from({ length: memberCount }, () => allocateEntityId('usr'));
   const fixture = createStorageFixture(members);
@@ -223,7 +181,10 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
     () => EMPTY_COMPILED_SERVER_POLICY
   );
   fixtures.push(fixture);
-  seedAdminUsers(fixture, members);
+  seedFixtureUsers(fixture);
+  const sessions = new Map<string, ReturnType<typeof seedFixtureSession>>(
+    members.map((id) => [id, seedFixtureSession(fixture.dataRoot, id, 'administrator')])
+  );
   initializeFixturePolicy(fixture);
 
   let reloads = 0;
@@ -257,10 +218,12 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
 
   const runWs = async <T>(
     userId: string,
-    fn: (context: AdmittedOperationContext) => T | Promise<T>,
-    isDeploymentAdministrator = true
+    fn: (context: AdmittedOperationContext) => T | Promise<T>
   ): Promise<Awaited<T>> => {
-    const context = makeContext(fixture.workspaceId, userId, isDeploymentAdministrator);
+    const context = {
+      ...sessions.get(userId)!,
+      scope: { kind: 'workspace' as const, workspaceId: fixture.workspaceId },
+    };
     return await withWorkerWorkspaceMembership(
       { dataRoot: fixture.dataRoot },
       { mode: 'workspace', workspaceId: fixture.workspaceId, memberUserIds: [userId] },
@@ -270,9 +233,8 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
 
   const runServer = async <T>(
     userId: string,
-    fn: (context: AdmittedOperationContext) => T | Promise<T>,
-    isDeploymentAdministrator = true
-  ): Promise<Awaited<T>> => await fn(makeServerContext(userId, isDeploymentAdministrator));
+    fn: (context: AdmittedOperationContext) => T | Promise<T>
+  ): Promise<Awaited<T>> => await fn(sessions.get(userId)!);
 
   let coreDb: Database.Database = fixture.core;
   let workspaceDb: Database.Database = fixture.workspace;
@@ -365,6 +327,7 @@ function makeHarness(fixtures: StorageFixture[], memberCount = 2) {
       return workspaceDb;
     },
     restartWorker,
+    sessions,
     members,
     catalogOps,
     serverOps,
@@ -1036,6 +999,11 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
 
     // 8. Revoked authority returns 403 BEFORE revealing replay, conflict, or recovery_required!
     // Remove adminA from Workspace membership and drop deployment administrator role.
+    const session = h.sessions.get(adminA)!;
+    controlStoreFor(h.coreDb).write((tx) =>
+      endAccessTokenRowInTx(tx, session.actor.adminTokenId!, new Date())
+    );
+    h.sessions.set(adminA, seedFixtureSession(h.fixture.dataRoot, adminA, 'member'));
     h.fixture.workspace
       .prepare(
         `UPDATE workspace_members
@@ -1044,30 +1012,27 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       )
       .run(adminA);
     await expect(
-      h.runServer(
-        adminA,
-        (ctx) =>
-          h.serverOps['administration.server-mcp-create'](
-            {
-              requestId: sharedServerReqId,
-              expectedReadSet: initialServer,
-              displayName: 'Admin A Tool',
-              allowedTools: ['a'],
-              declaration: { kind: 'http', endpoint: 'https://a.example.test/mcp' },
-            },
-            ctx
-          ),
-        false
+      h.runServer(adminA, (ctx) =>
+        h.serverOps['administration.server-mcp-create'](
+          {
+            requestId: sharedServerReqId,
+            expectedReadSet: initialServer,
+            displayName: 'Admin A Tool',
+            allowedTools: ['a'],
+            declaration: { kind: 'http', endpoint: 'https://a.example.test/mcp' },
+          },
+          ctx
+        )
       )
     ).rejects.toMatchObject({ status: 403 });
     await expect(
-      h.runWs(adminA, (ctx) => h.catalogOps['catalog.skill-import'](wsSkillInput, ctx), false)
+      h.runWs(adminA, (ctx) => h.catalogOps['catalog.skill-import'](wsSkillInput, ctx))
     ).rejects.toMatchObject({ status: 403 });
     await expect(
-      h.runWs(adminA, (ctx) => h.catalogOps['catalog.skill-import'](earlyLostInput, ctx), false)
+      h.runWs(adminA, (ctx) => h.catalogOps['catalog.skill-import'](earlyLostInput, ctx))
     ).rejects.toMatchObject({ status: 403 });
     await expect(
-      h.runWs(adminA, (ctx) => h.catalogOps['catalog.skill-import'](unknownInput, ctx), false)
+      h.runWs(adminA, (ctx) => h.catalogOps['catalog.skill-import'](unknownInput, ctx))
     ).rejects.toMatchObject({ status: 403 });
   });
 
@@ -1154,8 +1119,8 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       await workspaceTarget(h.fixture.dataRoot, h.fixture.workspaceId, { access: 'write' }),
       supplyStorageOperations.ops.commandAdmit,
       {
-        caller: { kind: 'user', userId: adminA, isDeploymentAdministrator: true },
-        sender: { actor: { kind: 'user', id: adminA } },
+        caller: h.sessions.get(adminA)!.caller,
+        sender: commandSender(h.sessions.get(adminA)!),
         dataRoot: h.fixture.dataRoot,
         admissionAuditEventId: allocateEntityId('aud'),
         commandName: 'catalog.mcp-create',
@@ -1236,8 +1201,8 @@ describe('CR-SUPPLY-REPLAY-1222 per-target Supply publication proof contract', (
       coreTarget(h.fixture.dataRoot),
       supplyStorageOperations.ops.serverCommandAdmit,
       {
-        caller: { kind: 'user', userId: adminA, isDeploymentAdministrator: true },
-        sender: { actor: { kind: 'user', id: adminA } },
+        caller: h.sessions.get(adminA)!.caller,
+        sender: commandSender(h.sessions.get(adminA)!),
         dataRoot: h.fixture.dataRoot,
         admissionAuditEventId: allocateEntityId('aud'),
         commandName: 'administration.server-mcp-create',

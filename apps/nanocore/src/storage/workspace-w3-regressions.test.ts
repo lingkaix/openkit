@@ -30,7 +30,10 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import { isScopeAdmitted } from '../bootstrap/readiness.js';
-import { createCatalogOperationImplementations } from '../catalog/catalog-operations.js';
+import {
+  commandSender,
+  createCatalogOperationImplementations,
+} from '../catalog/catalog-operations.js';
 import { importWorkspaceSkill, readWorkspaceResourceCatalog } from '../catalog/resource-catalog.js';
 import { importSkillOffMain, readWorkspaceCatalogOffMain } from '../catalog/supply-storage.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
@@ -112,6 +115,7 @@ import {
 import { runLifecycleTransition } from './lifecycle-commit-p03.js';
 import { applyMigrations } from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS, type UserStorageCaller } from './storage-caller.js';
+import { seedFixtureSession } from './test-support/storage-fixture.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from './workspace-target.js';
 
@@ -2215,9 +2219,10 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
       requestId: randomUUID(),
       name: 'A1 Skill Closure',
     });
+    const importer = seedFixtureSession(dataRoot, adminId, 'administrator');
     const { value: imported } = await importSkillOffMain(dataRoot, {
-      caller: admin,
-      sender: { actor: { kind: 'user', id: adminId } },
+      caller: importer.caller,
+      sender: commandSender(importer),
       publicInput: {
         requestId: randomUUID(),
         workspaceId: skillWs.id,
@@ -2688,7 +2693,7 @@ describe('Workspace W-3 review-n1-694f1fa66 regressions (A1-A7, B1-B2)', () => {
     seedUser(adminId, 'rev-b3b9-a1@example.com');
     const admin = makeUserCaller(adminId, { isDeploymentAdministrator: true });
     const actor = seedRestoreActor(dataRoot, admin);
-    const adminCtx = makeAdmittedContext(adminId, true);
+    const adminCtx = seedFixtureSession(dataRoot, adminId, 'administrator');
 
     const ws = await createWorkspaceOffMain(dataRoot, {
       caller: admin,

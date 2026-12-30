@@ -41,6 +41,7 @@ import {
   startCore,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
+import { supplyAdministrator } from '../test-support/stored-credentials.js';
 
 let team: Awaited<ReturnType<typeof seedActionRequesters>>;
 beforeAll(async () => {
@@ -80,7 +81,7 @@ async function setup() {
     await readAdmittedPolicyDocumentOffMain(dataRoot)
   );
   onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
-  const sender = { actor: { kind: 'user' as const, id: administrator.userId } };
+  const admin = await supplyAdministrator(dataRoot, administrator.userId);
   const entryId = 'orders';
   const scope = { kind: 'server' as const };
   const version = compileConnectorDeclaration(declaration).digest;
@@ -95,8 +96,7 @@ async function setup() {
     grants: {},
   };
   const stage = await stageConnectorOffMain(dataRoot, {
-    caller: CORE_CALLER,
-    sender,
+    ...admin,
     command: {
       catalogScope: scope,
       entryId,
@@ -107,8 +107,7 @@ async function setup() {
   });
   await selectConnectorOffMain(dataRoot, {
     reviewPolicy: readSupplyPolicy,
-    caller: CORE_CALLER,
-    sender,
+    ...admin,
     authorized: true,
     command: {
       catalogScope: scope,
@@ -216,8 +215,7 @@ async function setup() {
   const reselect = async (value: ConnectorConnection) => {
     await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: scope,

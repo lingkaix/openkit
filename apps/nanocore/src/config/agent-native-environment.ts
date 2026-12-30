@@ -16,6 +16,7 @@ import { mayUseThread } from '../history/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { readWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
 import { pageBytesContainCredentialPattern } from '../knowledge/credential-review.js';
+import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import {
   authorizedWorkspaceSet,
@@ -26,7 +27,7 @@ import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { resolveNativeEnvironment } from '../runtime/native-environment.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import { configStorageOperations } from '../storage-operations/config.js';
@@ -218,7 +219,8 @@ export function createAgentNativeEnvironmentService(input: {
 
   return {
     view,
-    async update(actor: Actor, unsafeRequest: unknown) {
+    async update(context: AdmittedOperationContext, unsafeRequest: unknown) {
+      const actor = publicOperationActor(context);
       const parsedRequest = UpdateAgentNativeEnvironmentRequestSchema.safeParse(unsafeRequest);
       if (!parsedRequest.success)
         throw new OperationError('invalid_request', 'Agent environment update is invalid.', 400);
@@ -269,13 +271,8 @@ export function createAgentNativeEnvironmentService(input: {
           requestId: randomUUID(),
           reason: `Update native environment for Agent ${manifest.id}`,
           actor: toStoragePolicyActor(actor),
-          actorRef: { kind: 'user', id: actor.userId },
-          caller: {
-            kind: 'user',
-            userId: actor.userId,
-            isDeploymentAdministrator: true,
-            closed: EMPTY_CLOSED_THREADS,
-          },
+          actorRef: context.actorRef,
+          caller: context.caller,
           serverMode: input.mode === 'server',
         })
         .catch((error: unknown) => {

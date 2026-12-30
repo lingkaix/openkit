@@ -183,6 +183,9 @@ test('configuration publication refuses retired publishers, copied review schema
   const core = 'apps/nanocore/src';
   for (const [path, source] of [
     [`${core}/config/config-kind-descriptors.ts`, 'applyTextConfigChangeInTx'],
+    [`${core}/catalog/supply-storage.ts`, 'hasConfigurationAuthority: true,'],
+    [`${core}/generative-kernel/light-app-operations.ts`, 'function authorizeSupply('],
+    [`${core}/config/agent-native-environment.ts`, "actorRef: { kind: 'user', id: actor.userId },"],
     [`${core}/config/config-bundle.ts`, 'args.expectedRevisions'],
     [`${core}/storage-operations/config.ts`, 'ConfigReadSetPayloadSchema'],
     [

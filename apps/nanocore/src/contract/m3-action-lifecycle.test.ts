@@ -61,6 +61,7 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import { seedActionRequesters } from '../test-support/action-requester.js';
 import { copyRoot, disposeCores } from '../test-support/core-process.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { supplyAdministrator } from '../test-support/stored-credentials.js';
 import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-unlock-state.js';
 
 /**
@@ -430,14 +431,11 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     const digest = compileConnectorDeclaration(decl).digest;
 
     // Stage and select connector via real SQLite publication proof (workers=false first).
-    const adminSender = {
-      actor: { kind: 'user' as const, id: team.administrator.userId },
-    };
+    const admin = await supplyAdministrator(dataRoot, team.administrator.userId);
     const initialSet = (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet;
     const stageRequestId = randomUUID();
     const staged = await stageConnectorOffMain(dataRoot, {
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'public-tracker',
@@ -449,8 +447,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     expect(staged.value.versionDigest).toBe(digest);
     // Lost-reply replay with same requestId returns exact result without duplicate mutation!
     const stagedReplay = await stageConnectorOffMain(dataRoot, {
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'public-tracker',
@@ -465,8 +462,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     // The same earlier set under a new request ID is stale.
     await expect(
       stageConnectorOffMain(dataRoot, {
-        caller: CORE_CALLER,
-        sender: adminSender,
+        ...admin,
         command: {
           catalogScope: { kind: 'server' },
           entryId: 'public-tracker',
@@ -489,8 +485,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     };
     await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
@@ -590,8 +585,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     };
     await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
@@ -844,7 +838,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     const declB = makeDeclaration({ authKind: 'none', versionHeader: '2026-02' });
     const digestA = compileConnectorDeclaration(declA).digest;
     const digestB = compileConnectorDeclaration(declB).digest;
-    const adminSender = { actor: { kind: 'user' as const, id: team.administrator.userId } };
+    const admin = await supplyAdministrator(dataRoot, team.administrator.userId);
     const conn: ConnectorConnection = {
       kind: 'http-openapi',
       connectionId: 'conn-consent',
@@ -857,8 +851,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     };
 
     const stA = await stageConnectorOffMain(dataRoot, {
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'consent-tracker',
@@ -869,8 +862,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     });
     await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
@@ -978,8 +970,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
     // 3) Switch A (rev 1) -> B (rev 2) -> A (rev 3) while approval is pending!
     const stB = await stageConnectorOffMain(dataRoot, {
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'consent-tracker',
@@ -990,8 +981,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     });
     await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
@@ -1004,8 +994,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     });
     await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
@@ -1031,12 +1020,11 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const digest = compileConnectorDeclaration(decl).digest;
-    const adminSender = { actor: { kind: 'user' as const, id: team.administrator.userId } };
+    const admin = await supplyAdministrator(dataRoot, team.administrator.userId);
 
     // Install one Worker-enabled connector and one people-only connector in the Server catalog.
     const stWorker = await stageConnectorOffMain(dataRoot, {
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'worker-pinned-tracker',
@@ -1047,8 +1035,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     });
     await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
@@ -1069,8 +1056,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       },
     });
     const stPeople = await stageConnectorOffMain(dataRoot, {
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'people-only-tracker',
@@ -1081,8 +1067,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     });
     await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
@@ -1240,8 +1225,7 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     // Negative 2: Catalog advances bindingRevision (1 -> 2) while Turn's frozen pin stays at 1 -> stale denied!
     await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },

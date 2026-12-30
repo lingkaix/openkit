@@ -5,6 +5,10 @@ import { join } from 'node:path';
 import { type ConfigReadSet, selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 import { formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { auditStorageOperations } from '../audit-events.js';
+import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
+import { userTarget } from '../storage/workspace-target.js';
 import { arrangePolicy, restrictionOf } from '../test-support/conversation-policy.js';
 import {
   applyStandingConfig,
@@ -23,7 +27,7 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { issueToken } from '../test-support/outside-agent.js';
-import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
+import { openOperator, placeVaultKey, registerTool } from '../test-support/stored-credentials.js';
 import { supplyCommands } from '../test-support/supply-commands.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -199,6 +203,90 @@ it.each(['revoked', 'expired'])(
   },
   180_000
 );
+
+it('lets a member mask only an existing shared MCP entry and checks configure again on replay', async () => {
+  const { administrator, member, workspaceId } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  await placeVaultKey(dataRoot);
+  let core = await startCore({ dataRoot, mode: 'server' });
+  try {
+    const operator = await openOperator(core, administrator);
+    const { mcpId, readSet: serverSet } = await registerTool(
+      core,
+      operator,
+      { kind: 'server' },
+      'https://notes.example.test/mcp'
+    );
+    const read = async () =>
+      ok(await core.call('catalog.shared-mcp-list', { workspaceId }, member.session));
+    const edit = (input: Record<string, unknown>) =>
+      callBound(core, 'catalog.shared-mcp-set-disabled', input, member.session);
+    const before = await read();
+    expect(before.items).toMatchObject([{ id: mcpId, disabled: false }]);
+    const disable = {
+      workspaceId,
+      mcpId,
+      disabled: true,
+      expectedReadSet: before.readSet,
+      requestId: randomUUID(),
+    };
+    const saved = ok(await edit(disable));
+    expect(ok(await edit(disable))).toEqual(saved);
+    const masked = await read();
+    expect(masked.items).toMatchObject([{ id: mcpId, disabled: true }]);
+    expect(masked.revision).toBe(before.revision + 1);
+    ok(
+      await edit({
+        ...disable,
+        disabled: false,
+        expectedReadSet: masked.readSet,
+        requestId: randomUUID(),
+      })
+    );
+    const restored = await read();
+    expect(restored.items).toEqual(before.items);
+    expect(restored.revision).toBe(masked.revision + 1);
+    expect(ok(await core.call('administration.server-mcp-list', {}, operator)).readSet).toEqual(
+      serverSet
+    );
+    const fresh = { ...disable, requestId: randomUUID(), expectedReadSet: restored.readSet };
+    expect((await edit({ ...fresh, mcpId: 'not-supplied' })).status).toBe(404);
+    expect((await read()).readSet).toEqual(restored.readSet);
+    await core.stop();
+    await arrangePolicy(dataRoot, administrator.userId, [
+      {
+        id: 'prohibit-member-mask',
+        effect: 'prohibit',
+        scope: {
+          subjects: [{ kind: 'human', id: member.userId }],
+          actions: ['workspace.configure'],
+          resources: [
+            {
+              kind: 'container',
+              container: {
+                owner: { kind: 'workspace', workspaceId },
+                kind: 'workspace',
+                id: workspaceId,
+              },
+            },
+          ],
+        },
+        lifetime: { anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' } },
+      },
+    ]);
+    core = await startCore({ dataRoot, mode: 'server' });
+    const restricted = await read();
+    expect((await edit(disable)).status).toBe(403);
+    expect(
+      (await edit({ ...disable, requestId: randomUUID(), expectedReadSet: restricted.readSet }))
+        .status
+    ).toBe(403);
+    expect(await read()).toEqual(restricted);
+    expect(restricted.items).toEqual(before.items);
+  } finally {
+    await core.stop();
+  }
+}, 120_000);
 
 it('keeps the Workspace lifecycle check for a signed-in administrator', async () => {
   const { workspaceId, administrator, owner } = team;
@@ -760,7 +848,7 @@ it('refuses standing configuration for workspace.read alone and for a restricted
   await core.stop();
 }, 120_000);
 
-it('refuses cross-owner configuration identically for present and absent targets and blocks administrators from writing another User preferences', async () => {
+it('hides other owners from members and records the administrator editing another User’s preferences', async () => {
   const { administrator, owner, member, outsider, workspaceId } = team;
   const core = await startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
 
@@ -899,25 +987,69 @@ it('refuses cross-owner configuration identically for present and absent targets
     }
   }
 
-  // An administrator cannot write another User's preferences (present or absent), while own preferences still work.
-  const adminWriteOther = await callBound(
-    core,
-    'config.apply',
-    {
-      requestId: randomUUID(),
-      key: presentUserKey,
-      expectedReadSet: ownerHead.readSet,
-      text: JSON.stringify({ schemaVersion: 1, workspaces: [] }),
-      remove: false,
-      reason: 'Administrator must not write another User preferences.',
-    },
-    administrator.session
+  const adminOwnKey = { ...presentUserKey, ownerId: administrator.userId };
+  const adminOwnHead = await readStandingConfig(core, administrator.session, adminOwnKey);
+  const target = { scopeKind: 'user', ownerId: owner.userId } as const;
+  const { manifest, files } = ok(
+    await core.call('config.bundle-export', target, administrator.session)
   );
+  const cleared = { schemaVersion: 1, workspaces: [] };
+  const edit = {
+    requestId: randomUUID(),
+    key: presentUserKey,
+    expectedReadSet: ownerHead.readSet,
+    text: JSON.stringify(cleared),
+    remove: false,
+    reason: 'Administrator clears the owner preferences.',
+  };
+  const apply = (operation: string, input: Record<string, unknown>) =>
+    callBound(core, operation, input, administrator.session);
+  const changed = ok(await apply('config.apply', edit));
+  expect(changed).toMatchObject({
+    outcome: 'active',
+    key: presentUserKey,
+    predecessorId: ownerHead.currentRevisionId,
+  });
+  expect(changed.revisionId).not.toBe(ownerHead.currentRevisionId);
+  expect(ok(await apply('config.apply', edit))).toMatchObject({
+    replayed: true,
+    revisionId: changed.revisionId,
+  });
+  const readOwner = async () =>
+    ok(await core.call('config.read', { key: presentUserKey }, owner.session));
+  const saved = await readOwner();
+  expect(saved.currentRevisionId).toBe(changed.revisionId);
+  expect(saved.document).toEqual(cleared);
+  expect(saved.selectedRevision).toMatchObject({
+    auditEventId: changed.auditEventId,
+    decisionId: changed.decisionId,
+  });
+
+  const bundleRequestId = randomUUID();
+  const { command, preview } = await reviewBundle(core, administrator.session, {
+    ...target,
+    manifest,
+    files,
+    requestId: bundleRequestId,
+    expectedReadSets: { 'user.preferences/default': saved.readSet },
+    reason: 'Administrator restores the owner preferences.',
+  });
+  expect(preview).toMatchObject({ dryRun: true, ...target, results: [{ key: presentUserKey }] });
+  expect((await readOwner()).currentRevisionId).toBe(changed.revisionId);
+  const restored = ok(await apply('config.bundle-apply', command));
+  expect(restored).toMatchObject({ dryRun: false, ...target, results: [{ key: presentUserKey }] });
+  expect(ok(await apply('config.bundle-apply', command))).toEqual(restored);
+  const ownerAfter = await readOwner();
+  expect(ownerAfter.currentRevisionId).toBe(restored.results[0].revisionId);
+  expect(ownerAfter.selectedRevision.predecessorId).toBe(changed.revisionId);
+  expect(ownerAfter.document).toEqual(ownerHead.document);
+
+  const absentRequestId = randomUUID();
   const adminWriteAbsent = await callBound(
     core,
     'config.apply',
     {
-      requestId: randomUUID(),
+      requestId: absentRequestId,
       key: absentUserKey,
       expectedReadSet: {
         expectedRevision: null,
@@ -930,16 +1062,14 @@ it('refuses cross-owner configuration identically for present and absent targets
     },
     administrator.session
   );
-  expect(adminWriteOther.status).toBe(403);
-  expect(adminWriteOther.body?.code).not.toBe('bound_input_conflict');
   expect(adminWriteAbsent.status).toBe(403);
-  expect(adminWriteOther.body).toEqual(adminWriteAbsent.body);
-  expect(adminWriteOther.raw).not.toContain(userMarker);
-  const ownerAfter = await readStandingConfig(core, owner.session, presentUserKey);
-  expect(ownerAfter.currentRevisionId).toBe(ownerHead.currentRevisionId);
-
-  const adminOwnKey = { ...presentUserKey, ownerId: administrator.userId };
-  const adminOwnHead = await readStandingConfig(core, administrator.session, adminOwnKey);
+  expect(adminWriteAbsent.body?.code).not.toBe('bound_input_conflict');
+  for (const secret of [userMarker, ownerSaved.currentRevisionId!, ownerHead.targetGeneration]) {
+    expect(adminWriteAbsent.raw).not.toContain(secret);
+  }
+  expect(
+    (await readStandingConfig(core, administrator.session, adminOwnKey)).currentRevisionId
+  ).toBe(adminOwnHead.currentRevisionId);
   await applyStandingConfig(
     core,
     administrator.session,
@@ -949,6 +1079,40 @@ it('refuses cross-owner configuration identically for present and absent targets
     'Administrator writes own preferences control.'
   );
   await core.stop();
+
+  // The User database owns these events. The Server Audit list does not include them.
+  const user = userTarget(core.dataRoot, owner.userId);
+  try {
+    const events = await getCoreStorageClient(core.dataRoot).read(
+      user,
+      auditStorageOperations.ops.list,
+      {
+        dbKey: user.dbKey,
+        caller: CORE_CALLER,
+      }
+    );
+    for (const [requestId, action, revision] of [
+      [edit.requestId, 'config.apply', saved.selectedRevision],
+      [bundleRequestId, 'config.bundle-apply', ownerAfter.selectedRevision],
+    ] as const) {
+      expect(
+        events.filter((event) => event.requestId === requestId && event.outcome === 'succeeded')
+      ).toMatchObject([
+        {
+          id: revision.auditEventId,
+          permissionDecisionId: revision.decisionId,
+          action,
+          actor: { kind: 'user', id: administrator.userId },
+          resource: `user:${owner.userId}:user.preferences:default`,
+        },
+      ]);
+    }
+    expect(
+      events.some((event) => event.requestId === absentRequestId && event.outcome === 'succeeded')
+    ).toBe(false);
+  } finally {
+    await shutdownCoreStorageClient(core.dataRoot);
+  }
 }, 120_000);
 
 it('refuses standing configuration saves and replays after losing authority without changing state or leaking evidence', async () => {
@@ -2057,6 +2221,180 @@ it('refuses single and bundled catalog reviews after only Server Policy advances
     held.currentRevisionId
   );
   await restarted.stop();
+}, 120_000);
+
+it('checks the administrator’s own User container even with unrestricted Server access', async () => {
+  const { administrator, owner } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  const { userId, session } = administrator;
+  const scope = { scopeKind: 'user', ownerId: userId } as const;
+  const key = { ...scope, kind: 'user.preferences', instanceId: 'default' } as const;
+  let core = await startCore({ dataRoot, mode: 'server' });
+  try {
+    await issueToken(core, administrator, owner, { scope: 'server-admin' });
+    const prior = await readStandingConfig(core, session, key);
+    const head = await applyStandingConfig(
+      core,
+      session,
+      key,
+      {
+        ...(prior.document ?? { schemaVersion: 1, workspaces: [] }),
+        knowledgeMaintenance: {
+          enabled: false,
+          schedule: { enabled: true },
+          reviewRequiredPageIds: ['restricted-admin-marker'],
+        },
+      },
+      prior,
+      'Verify the User container restriction.'
+    );
+    const requests = [
+      ['config.read', { key }],
+      ['config.list', scope],
+      ['config.list-revisions', { key }],
+      [
+        'config.validate',
+        {
+          key,
+          expectedRevisionId: head.currentRevisionId,
+          text: JSON.stringify(head.document),
+          remove: false,
+        },
+      ],
+      ['config.export', { key }],
+      ['config.bundle-export', scope],
+    ] as const;
+    for (const [op, input] of requests) ok(await core.call(op, input, session));
+    await core.stop();
+    await arrangePolicy(dataRoot, userId, [
+      {
+        id: 'prohibit-admin-own-user',
+        effect: 'prohibit',
+        scope: {
+          subjects: [{ kind: 'human', id: userId }],
+          actions: ['api.call'],
+          resources: [
+            {
+              kind: 'container',
+              container: { owner: { kind: 'user', userId }, kind: 'user', id: userId },
+            },
+          ],
+        },
+        lifetime: { anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' } },
+      },
+    ]);
+    core = await startCore({ dataRoot, mode: 'server' });
+    ok(await core.call('config.list', { scopeKind: 'server', ownerId: 'server' }, session));
+    for (const [op, input] of requests) {
+      const reply = await core.call(op, input, session);
+      expect(reply.status, op).toBe(403);
+      expect(reply.raw).not.toContain('restricted-admin-marker');
+    }
+  } finally {
+    await core.stop();
+  }
+}, 120_000);
+
+it('withholds repository history and source summaries after replacement without hiding unrelated exports', async () => {
+  const { administrator, workspaceId } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  const scope = { scopeKind: 'workspace', ownerId: workspaceId } as const;
+  const source = { kind: 'workspace.data-sources', instanceId: 'default' } as const;
+  const settings = { kind: 'workspace.settings', instanceId: 'default' } as const;
+  const key = { ...scope, ...source };
+  const caller = administrator.session;
+  const commit = 'c'.repeat(40);
+  const url = 'https://github.com/openkit-example/private-history.git';
+  const reason = `Attach repository at ${commit}`;
+  let core = await startCore({ dataRoot, mode: 'server' });
+  try {
+    const attached = await applyStandingConfig(
+      core,
+      caller,
+      key,
+      {
+        schemaVersion: 2,
+        sources: [
+          {
+            id: 'workspace-repository',
+            kind: 'git',
+            displayName: 'Repository',
+            locator: { kind: 'git', url, commit },
+            access: 'read-write',
+            sensitivity: 'public',
+            allowedSlotKinds: ['worktree'],
+            status: 'active',
+            repository: { role: 'primary', worktreeMode: 'public-readonly' },
+          },
+        ],
+      },
+      await readStandingConfig(core, caller, key),
+      reason
+    );
+    const revisionId = attached.currentRevisionId;
+    expect(revisionId).toBeTruthy();
+    const replaced = await applyStandingConfig(
+      core,
+      caller,
+      key,
+      { schemaVersion: 2, sources: [] },
+      attached,
+      'Replace the source catalog.'
+    );
+    expect(replaced.currentRevisionId).not.toBe(revisionId);
+    expect(ok(await core.call('config.list-revisions', { key }, caller)).revisions).toContainEqual(
+      expect.objectContaining({ revisionId, reason })
+    );
+    const list = { ...scope, kind: source.kind };
+    expect(ok(await core.call('config.list', list, caller)).items).toMatchObject([
+      { key, revisionId: replaced.currentRevisionId },
+    ]);
+    const selected = { ...scope, keys: [settings] };
+    const unrelated = ok(await core.call('config.bundle-export', selected, caller));
+    expect(unrelated.manifest.documents).toMatchObject([settings]);
+    await core.stop();
+    await arrangePolicy(dataRoot, administrator.userId, [
+      {
+        id: 'prohibit-admin-attachment-configure',
+        effect: 'prohibit',
+        scope: {
+          subjects: [{ kind: 'human', id: administrator.userId }],
+          actions: ['workspace.configure'],
+          resources: [
+            {
+              kind: 'container',
+              container: {
+                owner: { kind: 'workspace', workspaceId },
+                kind: 'workspace',
+                id: workspaceId,
+              },
+            },
+          ],
+        },
+        lifetime: { anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' } },
+      },
+    ]);
+    core = await startCore({ dataRoot, mode: 'server' });
+    expect(ok(await core.call('config.bundle-export', selected, caller)).files).toEqual(
+      unrelated.files
+    );
+    expect.soft(ok(await core.call('config.list', list, caller)).items).toEqual([]);
+    for (const [op, input] of [
+      ['config.read', { key }],
+      ['config.read', { key, revisionId }],
+      ['config.export', { key, revisionId }],
+      ['config.list-revisions', { key }],
+      ['config.bundle-export', scope],
+      ['config.bundle-export', { ...scope, keys: [settings, source] }],
+    ] as const) {
+      const reply = await core.call(op, input, caller);
+      expect.soft(reply.status, op).toBe(403);
+      expect.soft(reply.raw, op).not.toContain(commit);
+      expect.soft(reply.raw, op).not.toContain(url);
+    }
+  } finally {
+    await core.stop();
+  }
 }, 120_000);
 
 // A-POL-60, A-POL-75: unfiltered config.list respects a Server restriction identically to explicit technical list.

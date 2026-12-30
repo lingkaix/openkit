@@ -10,6 +10,7 @@ import {
 } from '@openkit/config-schema';
 import {
   type ActorRef,
+  type AuditEvent,
   allocateEntityId,
   PolicyDigestV1Schema,
   type PolicyDocumentV1,
@@ -40,7 +41,11 @@ import {
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
 import { readRevisionGenerationContextInTx } from '../storage/installation-audit.js';
-import { readActiveMemberRevision, type StorageCaller } from '../storage/storage-caller.js';
+import {
+  authorizeWorkspaceCaller,
+  readActiveMemberRevision,
+  type StorageCaller,
+} from '../storage/storage-caller.js';
 import {
   type AuthorityFactReader,
   evaluateWithClientAuthority,
@@ -54,6 +59,7 @@ import { compiledPolicyDigest } from './compiled-policy.js';
 import {
   type ResolvedConfigScopeAuthority,
   resolveConfigScopeAuthority,
+  type SupplyPublicationOperation,
 } from './config-scope-authority.js';
 import { statementAuthorApplies } from './default-policy.js';
 import { readActiveCompiledPolicyInTx } from './policy-revision-kind.js';
@@ -444,7 +450,12 @@ function refuse(check: string, cause?: unknown): never {
 }
 
 /** Replay authorizes the original operation and target without treating today's head as its base. */
-function currentAuthority(ctx: StorageReadContext, input: ConfigPublicationAuthorityInput) {
+function currentAuthority(
+  ctx: StorageReadContext,
+  input: Omit<ConfigPublicationAuthorityInput, 'operation'> & {
+    readonly operation: ConfigPublicationAuthorityInput['operation'] | SupplyPublicationOperation;
+  }
+) {
   const { scopeKind, ownerId, key, actorRef, caller, operation } = input;
   const core = ctx.scope === 'core' ? ctx.tx : ctx.coreTx;
   const workspaceId = scopeKind === 'workspace' ? ownerId : null;
@@ -454,15 +465,17 @@ function currentAuthority(ctx: StorageReadContext, input: ConfigPublicationAutho
     caller.kind !== 'user' ||
     caller.userId !== actor.userId ||
     !RequestIdSchema.safeParse(input.requestId).success ||
-    (operation === 'config.apply' ? !key : operation !== 'config.bundle-apply' || key !== null) ||
+    (operation === 'config.bundle-apply' ? key !== null : !key) ||
+    (operation !== 'config.apply' &&
+      operation !== 'config.bundle-apply' &&
+      (key?.kind !== 'supply.catalog' || key.instanceId !== 'default' || scopeKind === 'user')) ||
     (key &&
       (!ConfigEntityKeySchema.safeParse(key).success ||
         key.ownerId !== ownerId ||
         key.scopeKind !== scopeKind)) ||
     (scopeKind === 'server'
       ? ctx.scope !== 'core' || ctx.dbKey !== 'core' || ownerId !== 'server'
-      : ctx.scope !== scopeKind || ctx.dbKey !== `${scopeKind}:${ownerId}`) ||
-    (scopeKind === 'user' && ownerId !== actor.userId)
+      : ctx.scope !== scopeKind || ctx.dbKey !== `${scopeKind}:${ownerId}`)
   )
     refuse('config-publication-target');
 
@@ -514,14 +527,14 @@ function currentAuthority(ctx: StorageReadContext, input: ConfigPublicationAutho
     refuse('config-publication-credential');
   const server = readActiveCompiledPolicyInTx(core, { kind: 'server' });
   const serverPolicy = { document: server.revision.document, now: now.getTime() };
-  const requirement: ResolvedConfigScopeAuthority =
-    operation === 'config.apply'
-      ? resolveConfigScopeAuthority({ operation: 'config.apply', key: key! }, actor.userId)
-      : resolveConfigScopeAuthority(
-          { operation: 'config.bundle-apply', scopeKind, ownerId, dryRun: false },
-          actor.userId
-        );
-  if (requirement.effect === 'deny') refuse(requirement.check);
+  const requirement: ResolvedConfigScopeAuthority = resolveConfigScopeAuthority(
+    operation === 'config.bundle-apply'
+      ? { operation, scopeKind, ownerId, dryRun: false }
+      : operation === 'config.apply'
+        ? { operation, key: key! }
+        : { operation, catalog: key! },
+    actor.userId
+  );
   const { target, policyOperation: action, requireServerAdmin } = requirement;
   const apiTarget = { kind: 'server' } as const;
   const entryTarget = requireServerAdmin ? apiTarget : target;
@@ -576,6 +589,60 @@ function currentAuthority(ctx: StorageReadContext, input: ConfigPublicationAutho
     generation: generation.generationDigest,
     authentication: auditAuthenticationFromActor(actor),
   };
+}
+
+/** Catalog commands retain their own receipt and Audit. Authority follows the admitted principal. */
+export function authorizeSupplyPublicationInTx(
+  ctx: StorageReadContext,
+  input: {
+    readonly operation: SupplyPublicationOperation;
+    readonly actor: StoragePolicyActor;
+    readonly sender: {
+      readonly actor: ActorRef;
+      readonly authentication?: AuditEvent['authentication'] | undefined;
+    };
+    readonly caller: StorageCaller;
+    readonly key: ConfigEntityKey;
+    readonly requestId: string;
+  }
+) {
+  const authority = {
+    operation: input.operation,
+    actor: input.actor,
+    actorRef: input.sender.actor,
+    caller: input.caller,
+    serverMode: ctx.coreMode !== 'local',
+    scopeKind: input.key.scopeKind,
+    ownerId: input.key.ownerId,
+    key: input.key,
+    requestId: input.requestId,
+  };
+  const check = () => {
+    // Keep the Workspace invisible to outsiders before checking command-specific rights.
+    if (authority.scopeKind === 'workspace') {
+      const access = authorizeWorkspaceCaller(ctx, authority.ownerId, authority.caller);
+      if (!access.allowed)
+        throw new StorageOperationRefusalError(WORKSPACE_ACCESS_DENIED.code, {
+          owner: 'Policy',
+          check: 'supply-publication-workspace',
+          stage: 'authorize',
+        });
+    }
+    const current = currentAuthority(ctx, authority);
+    if (!isDeepStrictEqual(input.sender.authentication, current.authentication))
+      refuse('supply-publication-authentication');
+  };
+  check();
+  return { allowed: true as const, grant: check };
+}
+
+/** Recheck after the receipt and answer have been assembled, before the transaction commits. */
+export function recheckSupplyPublication(
+  _ctx: StorageReadContext,
+  _input: unknown,
+  check: () => void
+) {
+  check();
 }
 
 /** Every check precedes the first member write. The final check re-reads authority, not the edited configuration. */

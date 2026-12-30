@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   CATALOG_OPERATION_DEFINITIONS,
@@ -21,6 +21,8 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { setOperationsDelegationInTx } from '../auth/identity-tx.js';
+import { commandSender } from '../catalog/catalog-operations.js';
 import { projectCatalogExportInTx } from '../catalog/catalog-portability.js';
 import { computeConnectorProposalDigest } from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
@@ -66,7 +68,6 @@ import {
   removeMcpOffMain,
   removeServerMcpOffMain,
   removeSkillOffMain,
-  type SupplyCommandSender,
   selectConnectorOffMain,
   selectSkillOffMain,
   setSharedMcpDisabledOffMain,
@@ -102,12 +103,12 @@ import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
-import type { StorageCaller } from './storage-caller.js';
 import {
   createStorageFixture,
   initializeFixturePolicy,
   readFixtureSupplySet,
   type StorageFixture,
+  seedFixtureSession,
   seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 import type { WorkspaceRestore } from './workspace-copy.js';
@@ -222,24 +223,32 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     fixtures.push(fixture);
     seedFixtureUsers(fixture);
     initializeFixturePolicy(fixture);
-    const adminCaller: StorageCaller = {
-      kind: 'user',
-      userId: ownerId,
-      isDeploymentAdministrator: true,
-    };
-    const memberCaller: StorageCaller = {
-      kind: 'user',
-      userId: memberId,
-      isDeploymentAdministrator: false,
-    };
-    const adminSender: SupplyCommandSender = {
-      actor: { kind: 'user', id: ownerId },
-      authentication: { credentialKind: 'session', credentialId: null },
-    };
-    const memberSender: SupplyCommandSender = {
-      actor: { kind: 'user', id: memberId },
-      authentication: { credentialKind: 'session', credentialId: null },
-    };
+    const admin = seedFixtureSession(fixture.dataRoot, ownerId, 'administrator');
+    const member = seedFixtureSession(fixture.dataRoot, memberId, 'member');
+    const adminCaller = admin.caller;
+    const memberCaller = member.caller;
+    const adminSender = commandSender(admin);
+    const memberSender = commandSender(member);
+    function setDelegation(enabled: boolean) {
+      const tokenId = admin.actor.adminTokenId!;
+      const changed = controlStoreFor(fixture.core).write((tx) =>
+        setOperationsDelegationInTx(tx, admin.actor, tokenId, enabled)
+      );
+      if (!changed) throw new Error('Fixture delegation refused.');
+      return tokenId;
+    }
+    function operator(): AdmittedOperationContext {
+      const tokenId = setDelegation(true);
+      return {
+        kind: 'public',
+        modelRole: null,
+        authentication: { credentialKind: 'token', credentialId: tokenId },
+        actor: { kind: 'token', userId: ownerId, tokenScope: 'server-admin', tokenId },
+        actorRef: { kind: 'integration', id: tokenId, responsibleUserId: ownerId },
+        caller: adminCaller,
+        scope: { kind: 'workspace', workspaceId: fixture.workspaceId },
+      };
+    }
     return {
       fixture,
       ownerId,
@@ -249,11 +258,13 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       memberCaller,
       adminSender,
       memberSender,
+      operator,
+      setDelegation,
     };
   }
 
   it('runs real Workspace Skill, MCP, Connector, Light App, export, and restore operations with ZERO catalog.json', async () => {
-    const { fixture, ownerId, adminCaller, adminSender } = setupFixture();
+    const { fixture, ownerId, adminCaller, adminSender, operator } = setupFixture();
     const { dataRoot, workspaceId } = fixture;
     const wsOwner: ResourceCatalogOwner = { kind: 'workspace', workspaceId };
     const wsKey = supplyCatalogConfigKey(wsOwner);
@@ -340,16 +351,7 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     expect(workerPinned.selectionSource).toBe('pin');
 
     // 2. Light App definition import + instantiate + export on SQLite with zero catalog.json.
-    const tokenId = allocateEntityId('tok');
-    const lightAppCaller: AdmittedOperationContext = {
-      kind: 'public',
-      modelRole: null,
-      authentication: { credentialKind: 'token', credentialId: tokenId },
-      actor: { kind: 'token', userId: ownerId, tokenScope: 'server-admin', tokenId },
-      actorRef: { kind: 'user', id: ownerId },
-      caller: { kind: 'user', userId: ownerId, isDeploymentAdministrator: true },
-      scope: { kind: 'workspace', workspaceId },
-    };
+    const lightAppCaller = operator();
     const defOps = createDefinitionOperations(dataRoot);
     const kernelOps = createKernelOperations(dataRoot, () => false);
     const proposal: OperationInput<'catalog.light-app-import'> = {
@@ -898,6 +900,18 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
         mcpId: 'mcp-gone',
       },
     });
+    await createServerMcpOffMain(dataRoot, {
+      caller: adminCaller,
+      sender: adminSender,
+      command: {
+        requestId: randomUUID(),
+        expectedReadSet: await readFixtureSupplySet(fixture, 'server'),
+        id: 'shared-masked',
+        displayName: 'Shared MCP',
+        allowedTools: [],
+        declaration: { kind: 'http', endpoint: 'https://shared.example.test/mcp', headers: {} },
+      },
+    });
     await setSharedMcpDisabledOffMain(dataRoot, {
       caller: adminCaller,
       sender: adminSender,
@@ -954,6 +968,71 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       inputHash: sha256CanonicalJson({ rollback: true }),
     });
     assertNoCatalogJson(dataRoot, workspaceId);
+  });
+
+  // A-POL-75, A-POL-79, A-POL-80 apply to both the current request and the earlier receipt.
+  it('refuses Skill purge and replay when delegation ends between admission and deletion', async () => {
+    const { fixture, adminCaller, adminSender, operator, setDelegation } = setupFixture();
+    const { dataRoot, workspaceId } = fixture;
+    const skillId = 'delegated-purge';
+    async function publish(body: string) {
+      const { value } = await importSkillOffMain(dataRoot, {
+        caller: adminCaller,
+        sender: adminSender,
+        publicInput: {
+          workspaceId,
+          requestId: randomUUID(),
+          id: skillId,
+          displayName: 'Delegated purge',
+          activate: true,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
+        },
+        tree: skillTree(skillId, body),
+      });
+      return value.version.digest;
+    }
+    const first = await publish('first');
+    const retained = await publish('retained');
+    await publish('current');
+    const path = join(skillSnapshotPath(dataRoot, workspaceId, skillId, retained), 'SKILL.md');
+    const original = readFileSync(path);
+    const sender = commandSender(operator());
+    const command = {
+      workspaceId,
+      skillId,
+      digest: first,
+      requestId: randomUUID(),
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
+    };
+    const purge = () => purgeSkillOffMain(dataRoot, { caller: adminCaller, sender, command });
+    const saved = await purge();
+    expect(await purge()).toEqual({ replayed: true, value: saved.value });
+
+    // The same administrator stays a Workspace member. Only operations delegation ends.
+    let admitted = false;
+    await expect
+      .soft(
+        purgeSkillOffMain(dataRoot, {
+          caller: adminCaller,
+          sender,
+          command: { ...command, requestId: randomUUID(), digest: retained },
+          onAfterAdmit() {
+            setDelegation(false);
+            admitted = true;
+          },
+        })
+      )
+      .rejects.toMatchObject({ code: 'forbidden', status: 403 });
+    expect(admitted).toBe(true);
+    await expect.soft(purge()).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+    expect(readFileSync(path)).toEqual(original);
+    expect(
+      inspectSkillPayloadStateInTx(sqlHandle(fixture.workspace), {
+        entryId: skillId,
+        digest: retained,
+        bytesPresentAndVerified: true,
+      })
+    ).toBe('available');
   });
 
   it('enforces candidate submitter/owner withdrawal, atomic promotion, zero-revision rejection/withdrawal, purge protection of both digests, damaged retained refusal, and exact reimport with first origin', async () => {
@@ -1035,6 +1114,8 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
 
     // Non-submitter non-owner CANNOT withdraw; submitter CAN withdraw with ZERO new config_revisions!
     const thirdUserId = allocateEntityId('usr');
+    seedFixtureUsers(fixture, [thirdUserId]);
+    const third = seedFixtureSession(dataRoot, thirdUserId, 'member');
     fixture.workspace
       .prepare(
         `INSERT INTO workspace_members (workspace_id, user_id, status, joined_at, revision, created_at, updated_at)
@@ -1043,11 +1124,8 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
       .run(workspaceId, thirdUserId);
     await expect(
       withdrawSkillCandidateOffMain(dataRoot, {
-        caller: { kind: 'user', userId: thirdUserId, isDeploymentAdministrator: false },
-        sender: {
-          actor: { kind: 'user', id: thirdUserId },
-          authentication: { credentialKind: 'session', credentialId: null },
-        },
+        caller: third.caller,
+        sender: commandSender(third),
         command: {
           workspaceId,
           requestId: randomUUID(),
@@ -1191,9 +1269,10 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
     ).rejects.toMatchObject({ code: 'resource_unavailable' });
 
     // Exact reimport of purged v1 restores retained bytes AND preserves FIRST origin!
+    const reimporter = seedFixtureSession(dataRoot, memberId, 'administrator');
     const reimported = await importSkillOffMain(dataRoot, {
-      caller: memberCaller,
-      sender: memberSender,
+      caller: reimporter.caller,
+      sender: commandSender(reimporter),
       publicInput: {
         workspaceId,
         requestId: randomUUID(),
@@ -2033,18 +2112,9 @@ describe('Supply live SQLite cutover (S2 §§4.6–4.8, 5.3–5.5, R1 #2/#3, zer
   });
 
   it('refuses Server, Workspace, Promotion, and Light App Supply writes on unconverted or mixed roots before admission, file staging, or head creation (P1, S2 §§4.6,5.4)', async () => {
-    const { fixture, ownerId, adminCaller, adminSender } = setupFixture();
+    const { fixture, ownerId, adminCaller, adminSender, operator } = setupFixture();
     const { dataRoot, workspaceId } = fixture;
-    const tokenId = allocateEntityId('tok');
-    const lightAppCaller: AdmittedOperationContext = {
-      kind: 'public',
-      modelRole: null,
-      authentication: { credentialKind: 'token', credentialId: tokenId },
-      actor: { kind: 'token', userId: ownerId, tokenScope: 'server-admin', tokenId },
-      actorRef: { kind: 'user', id: ownerId },
-      caller: { kind: 'user', userId: ownerId, isDeploymentAdministrator: true },
-      scope: { kind: 'workspace', workspaceId },
-    };
+    const lightAppCaller = operator();
     const defOps = createDefinitionOperations(dataRoot);
     const p1LightAppDefinition = {
       format: 'openkit.light-app' as const,

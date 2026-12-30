@@ -32,9 +32,10 @@ import { OperationError } from '../operation-error.js';
 import { listWorkspacePermissionDecisionsOffMain } from '../policy/permission-decisions.js';
 import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
-import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { publishServerPolicy } from '../test-support/conversation-policy.js';
+import { supplyAdministrator } from '../test-support/stored-credentials.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
 import { recordAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
@@ -144,13 +145,7 @@ async function arrangeEcho(
     expiresAt: new Date(now + 3_600_000).toISOString(),
   });
 
-  const caller = {
-    kind: 'user' as const,
-    userId: adminId,
-    isDeploymentAdministrator: true,
-    closed: EMPTY_CLOSED_THREADS,
-  };
-  const sender = { actor: { kind: 'user' as const, id: adminId } };
+  const { caller, sender } = await supplyAdministrator(dataRoot, adminId);
   await createMcpOffMain(dataRoot, {
     caller,
     sender,

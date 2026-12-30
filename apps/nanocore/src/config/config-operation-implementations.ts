@@ -124,7 +124,6 @@ async function resolveAdmittedConfigAuthority(
   const requirement: ResolvedConfigScopeAuthority =
     request.operation === 'runtime.tls-renew'
       ? {
-          effect: 'evaluate',
           requireServerAdmin: true,
           target: { kind: 'server' },
           policyOperation: 'api.call',
@@ -132,7 +131,7 @@ async function resolveAdmittedConfigAuthority(
         }
       : resolveConfigScopeAuthority(request, actor.userId);
   const selector =
-    requirement.effect === 'evaluate' && requirement.target.kind === 'workspace'
+    requirement.target.kind === 'workspace'
       ? {
           mode: 'workspace' as const,
           workspaceId: requirement.target.workspaceId,
@@ -143,9 +142,7 @@ async function resolveAdmittedConfigAuthority(
           mode: 'none' as const,
           memberUserIds: [actor.userId],
           actor: actorInput,
-          ...(requirement.effect === 'evaluate' &&
-          requirement.target.kind === 'user' &&
-          'userId' in requirement.target
+          ...(requirement.target.kind === 'user' && 'userId' in requirement.target
             ? { extraUserIds: [requirement.target.userId] }
             : {}),
         };
@@ -397,8 +394,9 @@ export function createConfigOperationImplementations(
       const items = result.items
         .map(rowToRevisionSummary)
         .filter(
-          (item) =>
-            !filter || (item.key.kind === filter.kind && item.key.instanceId === filter.instanceId)
+          ({ key }) =>
+            key.kind !== authority.omitKind &&
+            (!filter || (key.kind === filter.kind && key.instanceId === filter.instanceId))
         );
       return {
         targetGeneration: result.targetGeneration,
@@ -898,6 +896,7 @@ export function createConfigOperationImplementations(
         operation: 'config.bundle-export',
         scopeKind: input.scopeKind,
         ownerId: input.ownerId,
+        keys: input.keys,
       });
       const target = await resolveScopeTarget(
         dataRoot,
