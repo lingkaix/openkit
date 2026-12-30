@@ -227693,6 +227693,26 @@
                   }
                 ]
               },
+              "loginRequired": {
+                "type": "object",
+                "properties": {
+                  "renewer": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "renewer"
+                ],
+                "additionalProperties": false
+              },
               "requiresApproval": {
                 "type": "boolean"
               }
@@ -228061,6 +228081,26 @@
                   "kind"
                 ],
                 "additionalProperties": false
+              },
+              "loginRequired": {
+                "type": "object",
+                "properties": {
+                  "renewer": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "renewer"
+                ],
+                "additionalProperties": false
               }
             },
             "required": [
@@ -228422,6 +228462,26 @@
                 },
                 "required": [
                   "kind"
+                ],
+                "additionalProperties": false
+              },
+              "loginRequired": {
+                "type": "object",
+                "properties": {
+                  "renewer": {
+                    "anyOf": [
+                      {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "renewer"
                 ],
                 "additionalProperties": false
               },
@@ -297735,5 +297795,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:0d55bf79240ebbb6e7ab6adeb9393fb3880e847dd63d337a040544c1b777ab15"
+  "x-openkit-source-digest": "sha256:01054db645ebb7ca124a8581fa7bc772a0b2ef5facfc7e5a41eeeaeba0b0a026"
 }
