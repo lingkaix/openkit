@@ -52,6 +52,11 @@
       ]
     },
     {
+      "path": "apps/nanocore/src/conversation",
+      "owner": "conversations",
+      "entries": []
+    },
+    {
       "path": "apps/nanocore/src/diagnostics",
       "owner": "diagnostics",
       "entries": [
