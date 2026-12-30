@@ -2317,23 +2317,24 @@ export function ThreadStream({
   const catchUpOrder = catchUp ? (runOrder.get(catchUp.turnId) ?? null) : null;
   const digest = timelineWindow.data?.digest;
   const boundary = catchUpRefs.find((item) => item.id === catchUp?.itemId);
-  // Reserve space only for answers after the viewer's latest activity. The
-  // digest sizes the gap, but only the read receipt can show an Unread mark.
+  // Only completed messages in the receipt request can acquire a mark.
+  // Core locates the earliest unread item even when it precedes the boundary.
   const pendingAnswers = new Set<string>();
   if (
     historyReady &&
     !readSettled &&
     catchUpOrder !== null &&
-    frozenDivider.current?.key !== visitKey &&
-    digest?.lines.some((line) => line.kind === 'new-messages')
+    frozenDivider.current?.key !== visitKey
   ) {
+    const requested = new Set(readKey[4]);
+    const hasNewMessages = digest?.lines.some((line) => line.kind === 'new-messages');
     for (const item of catchUpRefs) {
-      if (item.type !== 'assistant-message') continue;
+      if (item.type !== 'assistant-message' || !requested.has(item.id)) continue;
       const order = runOrder.get(item.turnId);
-      if (
+      const afterBoundary =
         (order !== undefined && order > catchUpOrder) ||
-        (order === catchUpOrder && boundary && item.index > boundary.index)
-      ) {
+        (order === catchUpOrder && boundary && item.index > boundary.index);
+      if (item.id === earlier?.oldest?.itemId || (hasNewMessages && afterBoundary)) {
         pendingAnswers.add(item.id);
       }
     }
