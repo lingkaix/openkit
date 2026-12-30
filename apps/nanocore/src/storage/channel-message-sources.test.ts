@@ -208,6 +208,25 @@ describe('channel_message_sources storage and backup exclusion (A-STO-30, A-STO-
     expect(afterPrune.missingOrInvalid).toEqual([id2]);
   });
 
+  it('prunes only the unlisted occurrence of identical pending Channel text', async () => {
+    const { dataRoot, workspaceId } = await seededWorkspace();
+    const pair = { workspaceId, channelId: 'ch-1', bindingId: 'b-1', generation: 1 };
+    const bodyText = 'Identical pending Channel text';
+    const contentDigest = digestOf(bodyText);
+    const listed = { sourceId: sourceIdOf('listed'), contentDigest };
+    const unlisted = { sourceId: sourceIdOf('unlisted'), contentDigest };
+    const request = { ...pair, items: [listed, unlisted] };
+    for (const item of request.items) {
+      await stageChannelMessageSource(dataRoot, { ...pair, ...item, bodyText });
+    }
+    expect((await readChannelMessageSources(dataRoot, request)).missingOrInvalid).toEqual([]);
+
+    await pruneChannelMessageSources(dataRoot, [listed.sourceId]);
+    const result = await readChannelMessageSources(dataRoot, request);
+    expect(result.items).toMatchObject([{ sourceId: listed.sourceId, bodyText }]);
+    expect(result.missingOrInvalid).toEqual([unlisted.sourceId]);
+  });
+
   it('excludes pending text from Workspace portable copies (with and without Vault scrub) and deployment backups', async () => {
     const { root, dataRoot, workspaceId, wsDbPath } = await seededWorkspace();
     const pendingMarker = 'PENDING_DESKTOP_CHANNEL_TEXT_94827163_MUST_NOT_BACKUP';
