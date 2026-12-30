@@ -39,6 +39,7 @@ import {
   useRefreshWorkspaceDiscovery,
   useRefreshWorkspaceLifecycleState,
   useSettingsWorkspace,
+  useSharedUnarchiveWorkspaceState,
   useUnarchiveWorkspace,
   useUpdateWorkspaceName,
   useWorkspaceSummaries,
@@ -644,9 +645,9 @@ export function ReopenWorkspaceDialog({
   workspace: Pick<WorkspaceRecord, 'id' | 'name' | 'status'>;
 }) {
   const [open, setOpen] = useState(false);
-  const [pendingRequestId, setPendingRequestId] = useState<string | null>(null);
   const submitInFlight = useRef(false);
-  const unarchiveWorkspace = useUnarchiveWorkspace();
+  const unarchiveWorkspace = useUnarchiveWorkspace(workspace.id);
+  const sharedUnarchive = useSharedUnarchiveWorkspaceState(workspace.id, workspace.status);
   const refreshLifecycleState = useRefreshWorkspaceLifecycleState(workspace.id);
   const reopenPreview = useCascadePreview(
     { workspaceId: workspace.id, action: 'workspace.archive' },
@@ -655,19 +656,29 @@ export function ReopenWorkspaceDialog({
   const enabledAutomations = (reopenPreview.data?.affected as ExtendedCascadeSummary | undefined)
     ?.enabledAutomationCount;
 
+  const isPending = unarchiveWorkspace.isPending || sharedUnarchive.isPending;
+  const unknownRequestId = sharedUnarchive.unresolvedUnknownRequestId;
+  const unknownOutcome = unknownRequestId !== null;
   const errorForWorkspace =
-    unarchiveWorkspace.isError && unarchiveWorkspace.variables?.workspaceId === workspace.id
+    !unknownOutcome &&
+    unarchiveWorkspace.isError &&
+    unarchiveWorkspace.variables?.workspaceId === workspace.id
       ? unarchiveWorkspace.error
       : null;
-  const unknownOutcome = errorForWorkspace !== null && isUnknownLifecycleOutcome(errorForWorkspace);
-  const confirmDisabled = disconnected || unarchiveWorkspace.isPending || unknownOutcome;
+  const confirmDisabled = disconnected || isPending || unknownOutcome;
+
+  useEffect(() => {
+    if (workspace.status === 'active' && open) {
+      onReopened?.();
+      setOpen(false);
+    }
+  }, [onReopened, open, workspace.status]);
 
   function changeOpen(next: boolean) {
-    if (!next && unarchiveWorkspace.isPending) return;
+    if (!next && isPending) return;
     setOpen(next);
-    if (!next && !unknownOutcome) {
-      setPendingRequestId(null);
-      if (unarchiveWorkspace.isError) unarchiveWorkspace.reset();
+    if (!next && !unknownOutcome && unarchiveWorkspace.isError) {
+      unarchiveWorkspace.reset();
     }
   }
 
@@ -678,7 +689,6 @@ export function ReopenWorkspaceDialog({
       { workspaceId: workspace.id, requestId },
       {
         onSuccess: () => {
-          setPendingRequestId(null);
           onReopened?.();
           setOpen(false);
         },
@@ -691,15 +701,13 @@ export function ReopenWorkspaceDialog({
 
   function submit() {
     if (confirmDisabled) return;
-    const nextRequestId = pendingRequestId ?? createRequestId();
-    setPendingRequestId(nextRequestId);
-    sendReopen(nextRequestId);
+    sendReopen(createRequestId());
   }
 
   function checkAfterUnknown() {
-    if (disconnected || unarchiveWorkspace.isPending || !pendingRequestId) return;
+    if (disconnected || isPending || !unknownRequestId) return;
     void refreshLifecycleState();
-    sendReopen(pendingRequestId);
+    sendReopen(unknownRequestId);
   }
 
   const automationLine =
@@ -709,22 +717,18 @@ export function ReopenWorkspaceDialog({
 
   return (
     <Modal
-      isDismissable={!unarchiveWorkspace.isPending}
+      isDismissable={!isPending}
       isOpen={open}
       onOpenChange={changeOpen}
       trigger={
-        <Button
-          variant="secondary"
-          size="sm"
-          isDisabled={disconnected || unarchiveWorkspace.isPending}
-        >
+        <Button variant="secondary" size="sm" isDisabled={disconnected || isPending}>
           {triggerLabel}
         </Button>
       }
     >
       <Dialog
         title="Reopen Workspace"
-        closeLabel={unarchiveWorkspace.isPending ? undefined : 'Close reopen confirmation'}
+        closeLabel={isPending ? undefined : 'Close reopen confirmation'}
       >
         <p>
           Reopen {workspace.name}? Members will be able to send the next message or start the next
@@ -758,7 +762,7 @@ export function ReopenWorkspaceDialog({
               <Button
                 variant="secondary"
                 size="sm"
-                isDisabled={disconnected || unarchiveWorkspace.isPending}
+                isDisabled={disconnected || isPending}
                 onPress={checkAfterUnknown}
               >
                 Check Workspace
@@ -769,7 +773,7 @@ export function ReopenWorkspaceDialog({
           <ArchiveOrReopenFailure action="reopen" error={errorForWorkspace} />
         ) : null}
         <DialogFooter>
-          <Button slot="close" variant="secondary" isDisabled={unarchiveWorkspace.isPending}>
+          <Button slot="close" variant="secondary" isDisabled={isPending}>
             Cancel
           </Button>
           <Button variant="primary" isDisabled={confirmDisabled} onPress={submit}>

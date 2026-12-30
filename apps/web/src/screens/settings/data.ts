@@ -5,12 +5,14 @@ import {
   type QueryClient,
   useInfiniteQuery,
   useMutation,
+  useMutationState,
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useCallback } from 'react';
+import { useCallback, useEffect } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { useObservedQuery } from '../../primitives';
+import { accountGeneration } from '../account/generation';
 import { accountAdmissionKey } from '../account/session';
 import {
   chatKeys,
@@ -37,6 +39,8 @@ export const settingsKeys = {
     ['settings', 'aep-snapshot', workspaceId, snapshotId] as const,
   usage: (workspaceId: string) => ['settings', 'usage', workspaceId] as const,
   aiInterface: ['settings', 'ai-interface'] as const,
+  unarchiveMutation: (callerKey: string, workspaceId: string) =>
+    ['settings', 'workspace-unarchive', callerKey, workspaceId] as const,
 };
 
 /** One bounded governance page. Omitted limit returns the whole remainder. */
@@ -1629,14 +1633,21 @@ export function useArchiveWorkspace() {
   });
 }
 
+function useLifecycleCallerKey(): string {
+  const selectionUserKey = useWorkspaceStore((state) => state.selectionUserKey);
+  return `${accountGeneration()}:${selectionUserKey ?? 'local'}`;
+}
+
 /** Reopens an archived or archiving Workspace with exact command replay. */
-export function useUnarchiveWorkspace() {
+export function useUnarchiveWorkspace(workspaceId?: string) {
   const client = useCoreClient();
   const queryClient = useQueryClient();
+  const callerKey = useLifecycleCallerKey();
   return useMutation({
+    ...(workspaceId ? { mutationKey: settingsKeys.unarchiveMutation(callerKey, workspaceId) } : {}),
     retry: false,
-    mutationFn: ({ requestId, workspaceId }: UnarchiveWorkspaceVariables) =>
-      client.operations['workspace.unarchive']({ workspaceId }, { requestId }),
+    mutationFn: ({ requestId, workspaceId: targetWorkspaceId }: UnarchiveWorkspaceVariables) =>
+      client.operations['workspace.unarchive']({ workspaceId: targetWorkspaceId }, { requestId }),
     onSuccess: (_result, variables) => {
       void Promise.all([
         invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId),
@@ -1645,6 +1656,47 @@ export function useUnarchiveWorkspace() {
       ]);
     },
   });
+}
+
+/** Shares one in-flight or unresolved unknown Reopen request identity across every entry point for the same caller and Workspace. */
+export function useSharedUnarchiveWorkspaceState(
+  workspaceId: string,
+  workspaceStatus: WorkspaceRecord['status']
+) {
+  const queryClient = useQueryClient();
+  const callerKey = useLifecycleCallerKey();
+  const states = useMutationState({
+    filters: { exact: true, mutationKey: settingsKeys.unarchiveMutation(callerKey, workspaceId) },
+    select: (mutation) => ({
+      status: mutation.state.status,
+      error: mutation.state.error,
+      variables: mutation.state.variables as UnarchiveWorkspaceVariables | undefined,
+    }),
+  });
+  useEffect(() => {
+    if (workspaceStatus !== 'active') return;
+    const cache = queryClient.getMutationCache();
+    for (const entry of cache.findAll({
+      exact: true,
+      mutationKey: settingsKeys.unarchiveMutation(callerKey, workspaceId),
+    })) {
+      cache.remove(entry);
+    }
+  }, [callerKey, queryClient, workspaceId, workspaceStatus]);
+  const latest = states.at(-1);
+  const isPending = latest?.status === 'pending';
+  const unresolvedUnknownRequestId =
+    workspaceStatus !== 'active' &&
+    latest?.status === 'error' &&
+    latest.variables?.workspaceId === workspaceId &&
+    latest.variables.requestId &&
+    isUnknownLifecycleOutcome(latest.error)
+      ? latest.variables.requestId
+      : null;
+  return {
+    isPending,
+    unresolvedUnknownRequestId,
+  };
 }
 
 /**
