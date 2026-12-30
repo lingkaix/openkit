@@ -1,0 +1,7 @@
+[
+  {
+    "scope": ["apps/nanohost/src/exec_core/kernel.rs"],
+    "symbol": "EndGeneration",
+    "allowedModules": []
+  }
+]

@@ -3594,6 +3594,7 @@ mod tests {
             matches!(actions.as_slice(), [KernelAction::StopObject {
                 id, kind: HostObjectKind::Sandbox, spec, attempt, ..
             }] if id == &original.id && spec == &original.spec && *attempt > create_id),
+            "A1: expected one exact Stop after Create cancellation, got {actions:?}"
         );
 
         // A real Stop with an unknown result still owns its slot and volume.
@@ -3658,6 +3659,8 @@ mod tests {
         assert!(
             release.iter().any(|action| matches!(action,
                 KernelAction::StopObject { id, .. } if id == "old"
+            )),
+            "B9: absent must drive exact release: {release:?}"
         );
     }
 
@@ -4417,6 +4420,7 @@ mod tests {
         let mut t = 2_000;
         while t < 60_000 {
             let actions = kernel.decide(KernelEvent::Tick, t);
+            assert!(actions.is_empty(), "offline review before deadline: {actions:?}");
             t += 2_000;
         }
         let actions = kernel.decide(KernelEvent::Tick, 60_000);
