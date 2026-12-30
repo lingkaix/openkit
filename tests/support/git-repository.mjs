@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { administratorCliCommand } from '../../scripts/check-generated-files.mjs';
@@ -37,16 +37,15 @@ export function repository(t) {
 export function prepareOperationsSource(dir) {
   const [bin, ...args] = administratorCliCommand();
   const options = { cwd: dir, stdio: 'pipe' };
-  execFileSync('pnpm', ['init', '--bare'], options);
-  execFileSync(
-    'npm',
-    [
-      'pkg',
-      'set',
-      '--offline',
-      `scripts.bundle:openkit='${bin.replaceAll("'", "'\\''")}' ${args.join(' ')}`,
-    ],
-    options
+  const { packageManager } = JSON.parse(
+    readFileSync(new URL('../../package.json', import.meta.url), 'utf8')
+  );
+  writeFileSync(
+    join(dir, 'package.json'),
+    JSON.stringify({
+      packageManager,
+      scripts: { 'bundle:openkit': `'${bin.replaceAll("'", "'\\''")}' ${args.join(' ')}` },
+    })
   );
   execFileSync('pnpm', ['install', '--lockfile-only', '--offline', '--ignore-scripts'], options);
   mkdirSync(join(dir, 'skills/openkit-ops'), { recursive: true });
