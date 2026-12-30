@@ -160,9 +160,17 @@ export function plainApprovalEffect(
 ): PlainApprovalEffect | null {
   if (effect?.status !== 'available') return null;
   if (effect.action !== undefined) {
-    const typed = parseTypedActionPreview(effect.action);
-    if (!typed) return null;
-    return buildActionApprovalEffect(effect.summary, typed);
+    if (
+      isRecord(effect.action) &&
+      isRecord(effect.action.key) &&
+      effect.action.key.origin === 'app'
+    ) {
+      if (!isValidTypedAppActionPreview(effect.action)) return null;
+    } else {
+      const typed = parseTypedActionPreview(effect.action);
+      if (!typed) return null;
+      return buildActionApprovalEffect(effect.summary, typed);
+    }
   }
   const value = parseJson(effect.detail);
   if (!isRecord(value)) return null;
@@ -261,6 +269,46 @@ function parseConditionalWrite(raw: unknown): ActionConditionalWrite | null | un
     return { kind: 'body-field', field: raw.field };
   }
   return undefined;
+}
+
+function isValidTypedAppActionPreview(raw: Record<string, unknown>): boolean {
+  return (
+    typeof raw.requestId === 'string' &&
+    raw.requestId.length > 0 &&
+    typeof raw.turnId === 'string' &&
+    raw.turnId.length > 0 &&
+    isRecord(raw.actor) &&
+    typeof raw.actor.kind === 'string' &&
+    raw.actor.kind.length > 0 &&
+    typeof raw.actor.id === 'string' &&
+    raw.actor.id.length > 0 &&
+    typeof raw.representedPerson === 'string' &&
+    raw.representedPerson.length > 0 &&
+    isRecord(raw.requiredApprover) &&
+    (raw.requiredApprover.kind === 'responsible-person' ||
+      raw.requiredApprover.kind === 'responsible-person-or-admin') &&
+    typeof raw.requiredApprover.responsibleUserId === 'string' &&
+    raw.requiredApprover.responsibleUserId.length > 0 &&
+    isRecord(raw.key) &&
+    raw.key.origin === 'app' &&
+    typeof raw.key.appId === 'string' &&
+    raw.key.appId.length > 0 &&
+    typeof raw.key.actionId === 'string' &&
+    raw.key.actionId.length > 0 &&
+    typeof raw.version === 'string' &&
+    raw.version.length > 0 &&
+    typeof raw.bindingRevision === 'number' &&
+    Number.isSafeInteger(raw.bindingRevision) &&
+    raw.bindingRevision >= 0 &&
+    (raw.effect === 'read' || raw.effect === 'write') &&
+    typeof raw.appTitle === 'string' &&
+    raw.appTitle.length > 0 &&
+    typeof raw.purpose === 'string' &&
+    raw.purpose.length > 0 &&
+    isRecord(raw.arguments) &&
+    typeof raw.consequence === 'string' &&
+    raw.consequence.length > 0
+  );
 }
 
 function parseTypedActionPreview(raw: unknown): TypedActionPreview | null {
