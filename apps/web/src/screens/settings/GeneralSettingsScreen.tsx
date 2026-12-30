@@ -28,7 +28,7 @@ import {
   hasCascadePreviewSupport,
   useCascadePreview,
 } from '../chat/CascadeImpactList';
-import { useWorkspaceAcceptsChanges } from '../chat/data';
+import { useWorkspaceAcceptsChanges, type WorkspaceKnownLifecycleCommandState } from '../chat/data';
 import { WorkspaceRepositoryCard } from '../workspace/WorkspaceRepositoryCard';
 import { parseWorkspaceFreezeRefusal, WorkspaceFreezeRefusalPanel } from '../workspace-freeze';
 import {
@@ -63,7 +63,10 @@ export function GeneralSettingsScreen() {
   const { failed: disconnected } = useConnection();
 
   const [displayName, setDisplayName] = useState('');
-  const [archivingWorkspaceId, setArchivingWorkspaceId] = useState<string | null>(null);
+  const [lifecycleCommand, setLifecycleCommand] = useState<{
+    readonly workspaceId: string;
+    readonly state: WorkspaceKnownLifecycleCommandState;
+  } | null>(null);
 
   useEffect(() => {
     if (workspace.data?.name) {
@@ -76,18 +79,39 @@ export function GeneralSettingsScreen() {
   const workspaceSummary = summaries.data?.find((item) => item.workspace.id === workspaceId);
   const deletionOutcome = deleteWorkspace.isSuccess ? deleteWorkspace.data.deletion : null;
   const deletionVariables = deleteWorkspace.variables ?? null;
-  const rawAcceptsChanges = useWorkspaceAcceptsChanges(workspaceId, workspace.data);
+  const activeCommandState =
+    workspaceId && lifecycleCommand?.workspaceId === workspaceId ? lifecycleCommand.state : null;
+
+  useEffect(() => {
+    if (!workspaceId || lifecycleCommand?.workspaceId !== workspaceId) return;
+    if (workspace.data?.deletionPending) {
+      setLifecycleCommand(null);
+      return;
+    }
+    if (
+      workspace.data?.status === 'archived' &&
+      (!workspaceSummary || workspaceSummary.workspace.status === 'archived')
+    ) {
+      setLifecycleCommand(null);
+    }
+  }, [
+    lifecycleCommand,
+    workspace.data?.deletionPending,
+    workspace.data?.status,
+    workspaceId,
+    workspaceSummary,
+  ]);
+
+  const projectionAcceptsChanges = useWorkspaceAcceptsChanges(workspaceId, workspace.data);
+  const acceptsChanges = useWorkspaceAcceptsChanges(
+    workspaceId,
+    workspace.data,
+    activeCommandState
+  );
   const deletionPending = Boolean(workspace.data?.deletionPending);
-  const settledArchived = !deletionPending && !rawAcceptsChanges;
   const archiving =
-    !settledArchived &&
-    !deletionPending &&
-    Boolean(workspaceId && archivingWorkspaceId === workspaceId);
-  const acceptsChanges = rawAcceptsChanges && !archiving;
-  const effectiveWorkspace =
-    archiving && workspace.data
-      ? { ...workspace.data, status: 'archived' as const }
-      : workspace.data;
+    !deletionPending && projectionAcceptsChanges && activeCommandState === 'archiving';
+  const settledArchived = !deletionPending && !archiving && !acceptsChanges;
 
   function retry() {
     void workspace.refetch();
@@ -211,7 +235,8 @@ export function GeneralSettingsScreen() {
             <WorkspaceRepositoryCard
               key={workspace.data.id}
               workspaceId={workspace.data.id}
-              directWorkspace={effectiveWorkspace}
+              directWorkspace={workspace.data}
+              knownCommandState={activeCommandState}
               repository={workspace.data.repositorySupply}
               disconnected={disconnected}
               refresh={workspace.refetch}
@@ -226,8 +251,10 @@ export function GeneralSettingsScreen() {
             archiving={archiving}
             disconnected={disconnected}
             deleteWorkspace={deleteWorkspace}
-            onArchiving={() => setArchivingWorkspaceId(workspace.data.id)}
-            onReopened={() => setArchivingWorkspaceId(null)}
+            onCommandState={(state) =>
+              setLifecycleCommand({ workspaceId: workspace.data.id, state })
+            }
+            onReopened={() => setLifecycleCommand(null)}
             registryRevision={workspaceSummary?.registryRevision ?? null}
             relation={workspaceSummary ?? null}
             workspace={workspace.data}
@@ -312,7 +339,7 @@ function WorkspaceLifecycleSection({
   archiving,
   deleteWorkspace,
   disconnected,
-  onArchiving,
+  onCommandState,
   onReopened,
   registryRevision,
   relation,
@@ -322,7 +349,7 @@ function WorkspaceLifecycleSection({
   archiving: boolean;
   deleteWorkspace: ReturnType<typeof useDeleteWorkspace>;
   disconnected: boolean;
-  onArchiving: () => void;
+  onCommandState: (state: WorkspaceKnownLifecycleCommandState) => void;
   onReopened: () => void;
   registryRevision: number | null;
   relation: WorkspaceLifecycleRelation | null;
@@ -403,7 +430,7 @@ function WorkspaceLifecycleSection({
           <ArchiveWorkspaceDialog
             key={`archive:${workspace.id}`}
             disconnected={disconnected}
-            onArchiving={onArchiving}
+            onCommandState={onCommandState}
             workspace={workspace}
           />
         ) : (
@@ -535,11 +562,11 @@ function ArchiveConsequencesSummary({ affected }: { readonly affected?: CascadeA
 /** Digest-bound confirmation dialog for archiving one active non-personal Workspace. */
 function ArchiveWorkspaceDialog({
   disconnected,
-  onArchiving,
+  onCommandState,
   workspace,
 }: {
   disconnected: boolean;
-  onArchiving: () => void;
+  onCommandState: (state: WorkspaceKnownLifecycleCommandState) => void;
   workspace: WorkspaceRecord;
 }) {
   const [open, setOpen] = useState(false);
@@ -595,8 +622,8 @@ function ArchiveWorkspaceDialog({
       {
         onSuccess: (result) => {
           setPendingRequestId(null);
-          if (result.state === 'archiving' && !result.deletionPending) {
-            onArchiving();
+          if (!result.deletionPending) {
+            onCommandState(result.state === 'archiving' ? 'archiving' : 'archived');
           }
           setOpen(false);
         },
@@ -604,7 +631,7 @@ function ArchiveWorkspaceDialog({
           if (isArchiveDrainingError(error)) {
             setPendingRequestId(null);
             archiveWorkspace.reset();
-            onArchiving();
+            onCommandState('archiving');
             setOpen(false);
             return;
           }

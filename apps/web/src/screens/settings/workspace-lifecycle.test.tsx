@@ -1409,29 +1409,57 @@ describe('Workspace lifecycle settings', () => {
         directWorkspace = updated;
         return Promise.resolve(updated);
       });
-    const archiveWorkspace = vi.fn().mockImplementation(() => {
-      const archived: WorkspaceRecord = {
-        ...WORKSPACE,
-        status: 'archived',
-        updatedAt: '2026-12-05T00:00:00.000Z',
-      };
-      listedWorkspace = archived;
-      directWorkspace = archived;
-      return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'archived' as const });
-    });
-    const unarchiveWorkspace = vi.fn().mockImplementation(() => {
-      directWorkspace = {
-        ...WORKSPACE,
-        status: 'active',
-        updatedAt: '2026-12-05T00:10:00.000Z',
-      };
-      listedWorkspace = {
-        ...WORKSPACE,
-        status: 'archived',
-        updatedAt: '2026-12-05T00:00:00.000Z',
-      };
-      return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'active' as const });
-    });
+    let releasePostArchiveReads: (() => void) | null = null;
+    let postArchiveGate: Promise<void> | null = null;
+    const archiveWorkspace = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        const archived: WorkspaceRecord = {
+          ...WORKSPACE,
+          status: 'archived',
+          updatedAt: '2026-12-05T00:00:00.000Z',
+        };
+        listedWorkspace = archived;
+        directWorkspace = archived;
+        postArchiveGate = new Promise<void>((resolve) => {
+          releasePostArchiveReads = resolve;
+        });
+        return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'archived' as const });
+      })
+      .mockImplementationOnce(() => {
+        listedWorkspace = {
+          ...WORKSPACE,
+          name: 'Renamed Trail',
+          status: 'active',
+          updatedAt: '2026-12-09T00:00:00.000Z',
+        };
+        return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'archiving' as const });
+      });
+    const unarchiveWorkspace = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        directWorkspace = {
+          ...WORKSPACE,
+          status: 'active',
+          updatedAt: '2026-12-05T00:10:00.000Z',
+        };
+        listedWorkspace = {
+          ...WORKSPACE,
+          status: 'archived',
+          updatedAt: '2026-12-05T00:00:00.000Z',
+        };
+        return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'active' as const });
+      })
+      .mockImplementationOnce(() => {
+        directWorkspace = {
+          ...WORKSPACE,
+          name: 'Renamed Trail',
+          status: 'active',
+          updatedAt: '2026-12-10T00:00:00.000Z',
+        };
+        listedWorkspace = directWorkspace;
+        return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'active' as const });
+      });
 
     useWorkspaceStore.getState().setCurrentWorkspaceId(WORKSPACE_ID);
     const { queryClient } = renderSettings(
@@ -1441,14 +1469,14 @@ describe('Workspace lifecycle settings', () => {
         'workspace.unarchive': unarchiveWorkspace,
         'workspace.update': updateWorkspace,
         'workspace.repository-supply': supplyRepository,
-        'workspace.list': vi
-          .fn()
-          .mockImplementation(() =>
-            Promise.resolve({ items: [workspaceSummary(listedWorkspace)] })
-          ),
-        'workspace.read': vi
-          .fn()
-          .mockImplementation(() => Promise.resolve({ ...directWorkspace, repositorySupply })),
+        'workspace.list': vi.fn().mockImplementation(async () => {
+          if (postArchiveGate) await postArchiveGate;
+          return { items: [workspaceSummary(listedWorkspace)] };
+        }),
+        'workspace.read': vi.fn().mockImplementation(async () => {
+          if (postArchiveGate) await postArchiveGate;
+          return { ...directWorkspace, repositorySupply };
+        }),
       })
     );
 
@@ -1519,12 +1547,26 @@ describe('Workspace lifecycle settings', () => {
       expect(screen.queryByRole('dialog', { name: 'Archive Workspace' })).toBeNull()
     );
 
-    await waitFor(() => expect(screen.getByLabelText('Display name')).toBeDisabled());
+    // Before delayed workspace.read / workspace.list invalidation resolves, the known archived command outcome already blocks both write entries and Try again.
+    expect(screen.getByLabelText('Display name')).toBeDisabled();
     expect(screen.getByLabelText('Repository URL')).toBeDisabled();
+    expect(screen.getByLabelText('Branch')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Attach repository' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+    expect(
+      within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' })
+    ).toBeEnabled();
     expect(updateWorkspace).toHaveBeenCalledTimes(1);
     expect(supplyRepository).not.toHaveBeenCalled();
+
+    await act(async () => {
+      postArchiveGate = null;
+      releasePostArchiveReads?.();
+    });
+    expect(screen.getByLabelText('Display name')).toBeDisabled();
+    expect(screen.getByLabelText('Repository URL')).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
 
     await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' }));
     const reopenDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
@@ -1537,5 +1579,43 @@ describe('Workspace lifecycle settings', () => {
     expect(screen.getByLabelText('Repository URL')).toBeEnabled();
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
     await waitFor(() => expect(updateWorkspace).toHaveBeenCalledTimes(2));
+
+    // 4. Draining archive (W4) with a newer active workspace.list projection keeps both Display name and Repository locked while preserving W9 Reopen.
+    await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Archive Workspace' }));
+    const drainingArchiveDialog = await screen.findByRole('dialog', { name: 'Archive Workspace' });
+    await waitFor(() =>
+      expect(
+        within(drainingArchiveDialog).getByRole('button', { name: 'Archive Workspace' })
+      ).toBeEnabled()
+    );
+    await user.click(
+      within(drainingArchiveDialog).getByRole('button', { name: 'Archive Workspace' })
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Archive Workspace' })).toBeNull()
+    );
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: chatKeys.workspaces });
+    });
+
+    expect(within(lifecycleRegion()).getByText('Archiving Workspace')).toBeInTheDocument();
+    expect(
+      within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' })
+    ).toBeEnabled();
+    expect(screen.getByLabelText('Display name')).toBeDisabled();
+    expect(screen.getByLabelText('Repository URL')).toBeDisabled();
+    expect(screen.getByLabelText('Branch')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Attach repository' })).toBeDisabled();
+
+    await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' }));
+    const drainingReopenDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
+    await user.click(
+      within(drainingReopenDialog).getByRole('button', { name: 'Reopen Workspace' })
+    );
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Reopen Workspace' })).toBeNull()
+    );
+    await waitFor(() => expect(screen.getByLabelText('Display name')).toBeEnabled());
+    expect(screen.getByLabelText('Repository URL')).toBeEnabled();
   });
 });

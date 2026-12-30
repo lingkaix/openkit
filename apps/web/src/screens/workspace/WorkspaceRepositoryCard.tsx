@@ -4,7 +4,11 @@ import { useMutation } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { Button, Card, InlineAlert, TextField } from '../../primitives';
-import { useWorkspaceAcceptsChanges, type WorkspaceChangeStateProjection } from '../chat/data';
+import {
+  useWorkspaceAcceptsChanges,
+  type WorkspaceChangeStateProjection,
+  type WorkspaceKnownLifecycleCommandState,
+} from '../chat/data';
 
 type RepositorySupply = NonNullable<OperationOutput<'workspace.read'>['repositorySupply']>;
 
@@ -12,18 +16,24 @@ type RepositorySupply = NonNullable<OperationOutput<'workspace.read'>['repositor
 export function WorkspaceRepositoryCard({
   workspaceId,
   directWorkspace,
+  knownCommandState,
   repository,
   disconnected,
   refresh,
 }: {
   workspaceId: string;
   directWorkspace?: WorkspaceChangeStateProjection | null;
+  knownCommandState?: WorkspaceKnownLifecycleCommandState | null;
   repository: RepositorySupply;
   disconnected: boolean;
   refresh: () => Promise<unknown>;
 }) {
   const client = useCoreClient();
-  const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId, directWorkspace);
+  const acceptsChanges = useWorkspaceAcceptsChanges(
+    workspaceId,
+    directWorkspace,
+    knownCommandState
+  );
   const [urlDraft, setUrlDraft] = useState('');
   const [branch, setBranch] = useState('');
   const url = repository.state === 'configured' ? repository.url : urlDraft.trim();

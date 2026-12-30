@@ -457,6 +457,8 @@ export type WorkspaceChangeStateProjection = {
   readonly updatedAt?: string | null;
 };
 
+export type WorkspaceKnownLifecycleCommandState = 'archiving' | 'archived';
+
 /** Single owner decision for whether a Workspace currently accepts new work or content changes. */
 export function workspaceAcceptsChanges(
   workspace: WorkspaceChangeStateProjection | null | undefined
@@ -467,13 +469,19 @@ export function workspaceAcceptsChanges(
 
 /**
  * Reconciles a direct `workspace.read` projection against the discovered `workspace.list`
- * projection when one read is newer than the other, failing closed on deletion or equal timestamps.
+ * projection and any settled archive/draining command outcome before invalidation refreshes finish.
  */
 export function resolveWorkspaceAcceptsChanges(
   directWorkspace: WorkspaceChangeStateProjection | null | undefined,
-  discoveredWorkspace: WorkspaceChangeStateProjection | null | undefined
+  discoveredWorkspace: WorkspaceChangeStateProjection | null | undefined,
+  knownCommandState?: WorkspaceKnownLifecycleCommandState | null
 ): boolean {
-  if (directWorkspace?.deletionPending === true || discoveredWorkspace?.deletionPending === true) {
+  if (
+    knownCommandState === 'archiving' ||
+    knownCommandState === 'archived' ||
+    directWorkspace?.deletionPending === true ||
+    discoveredWorkspace?.deletionPending === true
+  ) {
     return false;
   }
   if (directWorkspace && discoveredWorkspace) {
@@ -499,22 +507,23 @@ export function resolveWorkspaceAcceptsChanges(
 
 /**
  * Reads whether the Workspace currently accepts changes from the shared discovery projections
- * (plus an optional direct Workspace read) without triggering an extra `workspace.list` request.
+ * (plus an optional direct Workspace read and known archive command state) without extra requests.
  */
 export function useWorkspaceAcceptsChanges(
   workspaceId: string | null,
-  directWorkspace?: WorkspaceChangeStateProjection | null
+  directWorkspace?: WorkspaceChangeStateProjection | null,
+  knownCommandState?: WorkspaceKnownLifecycleCommandState | null
 ): boolean {
   const queryClient = useQueryClient();
   const summaries = useWorkspaceSummaries();
-  if (!workspaceId) return workspaceAcceptsChanges(directWorkspace);
+  if (!workspaceId) return resolveWorkspaceAcceptsChanges(directWorkspace, null, knownCommandState);
   const summary = summaries.data?.find((entry) => entry.workspace.id === workspaceId);
   const listed =
     summary?.workspace ??
     queryClient
       .getQueryData<WorkspaceAdmission['workspace'][]>(chatKeys.workspaces)
       ?.find((entry) => entry.id === workspaceId);
-  return resolveWorkspaceAcceptsChanges(directWorkspace, listed);
+  return resolveWorkspaceAcceptsChanges(directWorkspace, listed, knownCommandState);
 }
 
 /** True only for an active caller membership, regardless of administrator eligibility. */
