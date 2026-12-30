@@ -288,3 +288,35 @@ it('creates one Goal with the origin Thread and retries the same command identit
     intent: 'Review a design',
   });
 });
+
+it('moves focus to the accepted completion when the decision comes back', async () => {
+  const data = view();
+  const candidate = {
+    intentRevision: 0,
+    intent: data.goal!.intent,
+    evidence: [],
+    acceptedCards: [],
+    unresolvedWork: ['Publication remains'],
+    summary: 'Review release evidence',
+  };
+  const request: (typeof data.requests)[number] = {
+    ...boardRequest(),
+    operation: 'goal.completion.accept',
+    exactIntent: { candidate },
+  };
+  data.requests = [request];
+  const accepted = view();
+  accepted.goal!.disposition = {
+    kind: 'accepted',
+    actorId: data.goal!.responsibleUserId,
+    pendingRequestId: request.requestId,
+    at,
+    candidate,
+  };
+  const operations = mount(data);
+  const accept = await screen.findByRole('button', { name: 'Accept completion' });
+  operations['goal.completion.accept'].mockResolvedValue(accepted);
+  operations['goal.read'].mockResolvedValue(accepted);
+  await userEvent.click(accept);
+  expect(await screen.findByRole('heading', { name: 'Accepted completion' })).toHaveFocus();
+});

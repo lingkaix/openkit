@@ -1,4 +1,4 @@
-import { ThreadTimelineResponseSchema } from '@openkit/app-api-schemas';
+import { type HumanAttentionRow, ThreadTimelineResponseSchema } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { ItemSchema } from '@openkit/protocol';
 import {
@@ -14,7 +14,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
 import { NewGoalDialog } from '../../app/StartWorkDialogs';
-import { boardDefaults, selectedCard } from '../../test/goal-fixtures';
+import { boardDefaults, firstAssignment, selectedCard } from '../../test/goal-fixtures';
 import type { GoalMentionDelivery } from '../chat/ItemView';
 import { ThreadScreen } from '../chat/ThreadScreen';
 import { GoalScreen } from './GoalScreen';
@@ -185,6 +185,7 @@ function mountGoal(
     readonly callerKind?: 'local' | 'session' | 'token';
     readonly canManageServerCredentials?: boolean;
     readonly callerError?: boolean;
+    readonly attention?: HumanAttentionRow[];
     readonly feedItems?: readonly Record<string, unknown>[];
     readonly participants?: readonly {
       readonly kind: 'agent' | 'user';
@@ -303,7 +304,7 @@ function mountGoal(
       composer: { disabled: true, defaultAgentId: null },
       itemLog: { href: '/' },
     })),
-    'attention.list': vi.fn(async () => ({ items: [] })),
+    'attention.list': vi.fn(async () => ({ items: options.attention ?? [] })),
     'thread.read-state': vi.fn(async () => ({
       scope: 'window',
       readItemIds: [],
@@ -2571,4 +2572,130 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     const fourthRequestId = callRequestId(3);
     expect(fourthRequestId).toBe(firstRequestId);
   });
+});
+
+it('explains the dependency, local start and return limit without exposing board identifiers', async () => {
+  const data = baseView();
+  data.cards[0]!.dependsOn = ['c_index'];
+  const startAt = '2099-11-19T18:30:00.000Z';
+  data.cards[0]!.startAt = startAt;
+  data.board!.cardStates.c_map = {
+    status: 'blocked',
+    blockedReasons: [
+      'waiting_dependency:c_index',
+      `scheduled_start:${startAt}`,
+      'stagnation_limit:3/3',
+    ],
+    returnCount: 3,
+    upstreamChanged: false,
+  };
+  mountGoal(data);
+  const card = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+  expect(card).toHaveTextContent('Proofread the index');
+  expect(card).toHaveTextContent(
+    new Date(startAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+  );
+  expect(card).toHaveTextContent(/returned 3 times/i);
+  expect(card).not.toHaveTextContent(/c_index|waiting_dependency|scheduled_start|stagnation_limit/);
+  expect(await within(card).findByRole('button', { name: 'Continue this card' })).toBeEnabled();
+});
+
+it('shows only the pending question on the linked Task and explains unavailable references', async () => {
+  const threadId = 'th_00000000-0000-7c8c-8c46-80c1c4a0361b';
+  const data = baseView({
+    tasks: [
+      {
+        goalId: 'g1',
+        cardId: 'c_map',
+        threadId,
+        ...firstAssignment,
+        cardRevision: 1,
+        intentRevision: 0,
+        admittedAt: AT,
+        missing: false,
+        turns: [{ turnId: TURN_1, status: 'running', completedAt: null }],
+      },
+    ],
+  });
+  data.board!.cardStates.c_map = {
+    status: 'blocked',
+    blockedReasons: ['pending_question:map-format'],
+    returnCount: 0,
+    upstreamChanged: false,
+  };
+  data.board!.cardStates.c_index = {
+    status: 'blocked',
+    blockedReasons: ['pending_question:unavailable', 'waiting_dependency:hidden-card'],
+    returnCount: 0,
+    upstreamChanged: false,
+  };
+  mountGoal(data, {
+    attention: [
+      {
+        id: 'question:map-format',
+        kind: 'question',
+        workspaceId: WS,
+        threadId,
+        severity: 'needs_input',
+        summary: 'Answer the question on its pending request.',
+        title: 'Answer required',
+        questionSummary: { text: 'Which map format?', truncated: false },
+        source: {
+          type: 'protocol_item',
+          itemType: 'user-input-request',
+          threadId,
+          workspaceId: WS,
+          turnId: TURN_1,
+          itemId: DELIVERY_1,
+        },
+        actions: [],
+      },
+    ],
+  });
+  const map = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+  await waitFor(() => expect(map).toHaveTextContent('Which map format?'));
+  expect(map).not.toHaveTextContent(/pending_question|map-format/);
+  const index = screen.getByRole('listitem', { name: 'Proofread the index' });
+  expect(index).toHaveTextContent(/question.*unavailable/i);
+  expect(index).toHaveTextContent(/card.*unavailable/i);
+  expect(index).not.toHaveTextContent(/Which map format|hidden-card|pending_question/);
+});
+
+it('keeps a lost result after a successful read and checks the same request on retry', async () => {
+  const user = userEvent.setup();
+  const { operations } = mountGoal(baseView());
+  const description = await screen.findByLabelText('New card description');
+  await user.type(description, 'Review map scale');
+  const create = operations['goal.card.create'];
+  create.mockRejectedValueOnce(new Error('Lost reply'));
+  await user.click(await screen.findByRole('button', { name: 'Add card' }));
+  await user.click(await screen.findByRole('button', { name: 'Refresh to check' }));
+  const notice = await screen.findByText(/shows the latest Goal state/i);
+  expect(notice).toHaveTextContent(/could not confirm/i);
+  expect(screen.queryByRole('button', { name: 'Refresh to check' })).toBeNull();
+  expect(create).toHaveBeenCalledOnce();
+  expect(screen.getByRole('button', { name: 'Start conversation' })).toBeDisabled();
+  await user.click(screen.getByRole('button', { name: 'Try again' }));
+  await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+  expect(create.mock.calls[1]).toEqual(create.mock.calls[0]);
+  await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+  expect(description).toHaveValue('');
+});
+
+it('keeps refresh guidance when reading fails and lets the person leave an uncertain change', async () => {
+  const user = userEvent.setup();
+  const { operations } = mountGoal(baseView());
+  const start = await screen.findByRole('button', { name: 'Start conversation' });
+  const link = operations['goal.conversation.link'];
+  link.mockRejectedValueOnce(new Error('Lost reply'));
+  await user.click(start);
+  operations['goal.read'].mockRejectedValueOnce(new Error('Offline'));
+  await user.click(await screen.findByRole('button', { name: 'Refresh to check' }));
+  await screen.findByText(/Couldn't refresh this Goal/);
+  expect(screen.getByRole('button', { name: 'Refresh to check' })).toBeEnabled();
+  await user.click(screen.getByRole('button', { name: 'Leave unconfirmed' }));
+  expect(screen.queryByText(/could not confirm/i)).toBeNull();
+  await user.click(start);
+  await waitFor(() => expect(link).toHaveBeenCalledTimes(2));
+  expect(link.mock.calls[1]).not.toEqual(link.mock.calls[0]);
 });

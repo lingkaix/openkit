@@ -750,3 +750,27 @@ test('non-responsible Workspace member proposes a card and posts a note; respons
     ])
   );
 });
+
+test('keeps the Goal heading in view when the Coordinator replies on a phone', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  stack = await startWorkerWebStack();
+  const { demo, provider } = stack;
+  if (!demo || !provider) throw new Error('Expected Demo Workspace and stand-in ModelProvider.');
+  provider.answer = () => ({ text: 'Ready to plan the guide.' });
+  await signInStandInOwner(stack, page);
+  await page.goto(`${stack.webUrl}/`);
+  await page.waitForURL((url) => url.pathname !== '/');
+  await page
+    .getByRole('navigation', { name: 'Sections' })
+    .getByRole('button', { name: 'More', exact: true })
+    .click();
+  await page.getByRole('button', { name: `${demo.workspaceName} options` }).click();
+  await page.getByRole('menuitem', { name: 'New Goal' }).click();
+  const dialog = page.getByRole('dialog', { name: 'New Goal' });
+  await dialog.getByLabel('Goal intent').fill('Publish a guide');
+  await dialog.getByRole('button', { name: 'Create Goal' }).click();
+  await expect(page.getByText('Ready to plan the guide.', { exact: true })).toBeVisible({
+    timeout: 30_000,
+  });
+  await expect(page.getByRole('heading', { name: 'Publish a guide', level: 1 })).toBeInViewport();
+});
