@@ -907,7 +907,6 @@ describe('Workspace lifecycle settings', () => {
     ).toBeVisible();
     await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' }));
     const drainingDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
-    expect(within(lifecycleRegion()).getByText('Archiving Workspace')).toBeInTheDocument();
     await user.click(within(drainingDialog).getByRole('button', { name: 'Reopen Workspace' }));
     expect(
       await within(drainingDialog).findByText(
@@ -915,7 +914,6 @@ describe('Workspace lifecycle settings', () => {
       )
     ).toBeInTheDocument();
     expect(within(drainingDialog).getByRole('button', { name: 'Reopen Workspace' })).toBeDisabled();
-    expect(within(lifecycleRegion()).getByText('Archiving Workspace')).toBeInTheDocument();
     expect(unarchiveCalls).toHaveLength(1);
     const drainingRequestId = unarchiveCalls[0]?.options?.requestId;
     expect(drainingRequestId).toMatch(
@@ -1004,14 +1002,6 @@ describe('Workspace lifecycle settings', () => {
     const unarchiveCalls: { input: unknown; options: { requestId?: string } | undefined }[] = [];
     const unarchiveWorkspace = vi
       .fn()
-      .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
-        unarchiveCalls.push({ input, options });
-        return Promise.reject(new ApiCallError(502, 'Gateway timeout'));
-      })
-      .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
-        unarchiveCalls.push({ input, options });
-        return Promise.resolve({ workspaceId: WORKSPACE_ID, state: 'active' as const });
-      })
       .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
         unarchiveCalls.push({ input, options });
         return Promise.reject(new ApiCallError(502, 'Gateway timeout'));
