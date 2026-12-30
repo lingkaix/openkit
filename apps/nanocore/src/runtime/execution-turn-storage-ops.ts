@@ -675,19 +675,6 @@ export const ParticipantCloseIntentV1Schema = z.strictObject({
 });
 export type ParticipantCloseIntentV1 = z.output<typeof ParticipantCloseIntentV1Schema>;
 
-/** Exact default transition intent written by pre-v1 (rc.7) `runLifecycleTransition` for J1. */
-const LegacyParticipantCloseIntentSchema = z.strictObject({
-  object: z.literal('SandboxParticipant'),
-  subjectId: z.string().min(1),
-  edgeId: z.literal('J1'),
-  nextState: z.literal('Closing'),
-});
-
-/** Decoded `sp-j1:` intent: either v1 with recorded deadline or pre-v1 rc.7 row with no deadline recorded. */
-export type DecodedParticipantCloseIntent =
-  | { readonly kind: 'v1'; readonly intent: ParticipantCloseIntentV1 }
-  | { readonly kind: 'legacy-no-deadline'; readonly closeDeadlineAt: null };
-
 /** Closed v1 payload stored in `lifecycle_original_commits.intent_json` for `sp-j2:...`. */
 export const ParticipantDisposeIntentV1Schema = z.strictObject({
   schemaVersion: z.literal(1),
@@ -699,19 +686,6 @@ export const ParticipantDisposeIntentV1Schema = z.strictObject({
   closeRef: z.string().min(1),
 });
 export type ParticipantDisposeIntentV1 = z.output<typeof ParticipantDisposeIntentV1Schema>;
-
-/** Exact default transition intent written by pre-v1 (rc.7) `runLifecycleTransition` for J2. */
-const LegacyParticipantDisposeIntentSchema = z.strictObject({
-  object: z.literal('SandboxParticipant'),
-  subjectId: z.string().min(1),
-  edgeId: z.literal('J2'),
-  nextState: z.literal('Disposed'),
-});
-
-/** Decoded `sp-j2:` intent: either v1 or exact pre-v1 rc.7 transition row. */
-export type DecodedParticipantDisposeIntent =
-  | { readonly kind: 'v1'; readonly intent: ParticipantDisposeIntentV1 }
-  | { readonly kind: 'legacy-unversioned' };
 
 /** Strict closed parser for `sbx-drain:<sbx>` `intent_json`; refuses corrupt or unknown versions. */
 export function parseSandboxDrainIntent(rawJson: string): SandboxDrainIntentV1 {
@@ -743,11 +717,6 @@ export function parseSandboxTokenFenceIntent(rawJson: string): SandboxTokenFence
   return parsed.data;
 }
 
-/**
- * Decodes a stored `sp-j1:` `intent_json` row. Pre-v1 rc.7 default transition rows decode as
- * deadline not recorded (neither unlimited nor expired); any versioned or malformed payload is
- * strictly validated and fails closed with `recovery_required`.
- */
 export function parseParticipantCloseIntent(rawJson: string): DecodedParticipantCloseIntent {
   let decoded: unknown;
   try {
@@ -762,16 +731,9 @@ export function parseParticipantCloseIntent(rawJson: string): DecodedParticipant
   if (v1.success) {
     return { kind: 'v1', intent: v1.data };
   }
-  if (LegacyParticipantCloseIntentSchema.safeParse(decoded).success) {
-    return { kind: 'legacy-no-deadline', closeDeadlineAt: null };
-  }
   refuseExecution('recovery_required', 'participant-close-intent-schema', 'load');
 }
 
-/**
- * Decodes a stored `sp-j2:` `intent_json` row. Accepts closed v1 or exact pre-v1 rc.7 default
- * transition rows; refuses corrupt payloads or unknown versions with `recovery_required`.
- */
 export function parseParticipantDisposeIntent(rawJson: string): DecodedParticipantDisposeIntent {
   let decoded: unknown;
   try {
@@ -782,9 +744,6 @@ export function parseParticipantDisposeIntent(rawJson: string): DecodedParticipa
   const v1 = ParticipantDisposeIntentV1Schema.safeParse(decoded);
   if (v1.success) {
     return { kind: 'v1', intent: v1.data };
-  }
-  if (LegacyParticipantDisposeIntentSchema.safeParse(decoded).success) {
-    return { kind: 'legacy-unversioned' };
   }
   refuseExecution('recovery_required', 'participant-dispose-intent-schema', 'load');
 }
@@ -839,7 +798,6 @@ function isUnusedReservationInTx(nanohostTx: StorageReadTx, participant: Partici
   );
   if (!row) return false;
   const proof = parseParticipantDisposeIntent(row.intentJson);
-  if (proof.kind !== 'v1') return false;
   const { intent } = proof;
   return (
     intent.proofKind === 'never-sent-pre-t1' &&
@@ -1321,7 +1279,6 @@ export interface SandboxParticipantSummary {
   readonly harnessHandleId: string;
   /** Derived from J2, never inferred from disposal alone. */
   readonly unusedReservation?: true;
-  /** Recorded member-close deadline from `sp-j1:` (`null` if not closing or pre-v1 legacy row). */
   readonly closeDeadlineAt: string | null;
 }
 

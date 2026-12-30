@@ -3483,30 +3483,6 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       )
     ).toThrow(/Recovery is required/u);
 
-    // Exact pre-v1 rc.7 default transition rows decode cleanly; arbitrary legacy objects fail closed.
-    expect(
-      parseParticipantCloseIntent(
-        JSON.stringify({
-          object: 'SandboxParticipant',
-          subjectId: 'sp_rc7',
-          edgeId: 'J1',
-          nextState: 'Closing',
-        })
-      )
-    ).toEqual({
-      kind: 'legacy-no-deadline',
-      closeDeadlineAt: null,
-    });
-    expect(
-      parseParticipantDisposeIntent(
-        JSON.stringify({
-          object: 'SandboxParticipant',
-          subjectId: 'sp_rc7',
-          edgeId: 'J2',
-          nextState: 'Disposed',
-        })
-      )
-    ).toEqual({ kind: 'legacy-unversioned' });
     expect(() => parseParticipantCloseIntent(JSON.stringify({ kind: 'legacy' }))).toThrow();
     expect(() => parseParticipantDisposeIntent(JSON.stringify({ kind: 'legacy' }))).toThrow();
     // Unknown schemaVersion or corrupt JSON fails closed with recovery_required for all four readers.
