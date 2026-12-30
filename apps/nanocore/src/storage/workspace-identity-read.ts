@@ -3,7 +3,11 @@ import { readRetainedV1, WorkspaceIdSchema } from '@openkit/protocol';
 import type { z } from 'zod';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
-import { readConfigHeadInTx } from '../config/config-spine-sql.js';
+import {
+  assertConfigDatabaseOwnerInTx,
+  hasConfigTables,
+  readConfigHeadInTx,
+} from '../config/config-spine-sql.js';
 import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import { OperationError } from '../operation-error-core.js';
 import type { StorageReadTx } from './core-write-operation-table.js';
@@ -98,7 +102,7 @@ export function readWorkspaceIdentityInTx(
   }
   const { schemaVersion: _schemaVersion, name: rowName, ...record } = parsedSystem;
 
-  if (!hasConfigHeadsTable || !hasConfigRevisionsTable) {
+  if (!hasConfigTables(readSql)) {
     throw new OperationError(
       'recovery_required',
       `Workspace ${validatedId} is missing the S2 configuration spine.`,
@@ -106,6 +110,7 @@ export function readWorkspaceIdentityInTx(
     );
   }
 
+  assertConfigDatabaseOwnerInTx(readSql, { scopeKind: 'workspace', ownerId: validatedId });
   let settingsHead: ReturnType<typeof readConfigHeadInTx<WorkspaceSettingsConfigV2>>;
   try {
     settingsHead = readConfigHeadInTx(readSql, workspaceSettingsKindDescriptor, {

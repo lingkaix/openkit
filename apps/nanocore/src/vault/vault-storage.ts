@@ -19,7 +19,7 @@ import type { Actor } from '../auth/identity.js';
 import { revokeOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { providerKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
-import { readConfigHeadInTx } from '../config/config-spine-sql.js';
+import { hasConfigTables, readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { readThreadRow } from '../history/history-records.js';
 import {
   readSubscriptionAccountObservationInTx,
@@ -8080,7 +8080,7 @@ function readServerProviderKeyHeadInTx(
     tx.get<{ readonly ok: number }>(
       `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_provider_bodies'`
     )?.ok === 1;
-  if (!hasHeads || !hasRevisions || !hasBodies) {
+  if (!hasConfigTables(tx) || !hasBodies) {
     refuse('recovery_required', 'provider-config-tables-missing');
   }
 

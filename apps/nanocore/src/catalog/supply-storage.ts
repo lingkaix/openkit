@@ -59,7 +59,7 @@ import { createPrivateTreeSync, removePrivateTreeSync } from '@openkit/storage';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { assertS2ConfigWriteAdmitted } from '../config/boot-config.js';
-import { checkConfigReadSet } from '../config/config-spine-sql.js';
+import { checkConfigReadSet, hasAnyConfigHeadInTx } from '../config/config-spine-sql.js';
 import { type EvidenceBundleRow, evidenceBundleFromRow } from '../files/evidence-bundle-records.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import {

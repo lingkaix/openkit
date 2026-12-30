@@ -80,6 +80,7 @@ import {
 } from '../config/config-kind-descriptors.js';
 import {
   checkConfigReadSet,
+  hasConfigHeadsTableInTx,
   initializeConfigRevisionInTx,
   publishConfigRevisionInTx,
   readConfigHeadInTx,
@@ -6637,7 +6638,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             ctx.now
           );
           if (
-            hasConfigSpine &&
+            hasConfigHeadsTableInTx(wsTx) &&
             (!ctx.dataRoot || classifyDataRootConfigAuthority(ctx.dataRoot) === 's2-sqlite')
           ) {
             const wsSql = {

@@ -28,6 +28,7 @@ import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseScopeKnowledgeSchema } from '../knowledge/okf.js';
+import { assertWorkspacePolicyOwnerInTx } from '../policy/policy-head-read.js';
 import { evaluateThreadVisibility } from '../policy/policy-port.js';
 import {
   readPolicyHeadIdInTx,
@@ -308,6 +309,7 @@ export function readScopedWorkspacePolicyForRestoreInTx(tx: StorageReadTx, works
       throw new Error(`Workspace Policy table missing: ${table}`);
     }
   }
+  assertWorkspacePolicyOwnerInTx(tx, workspaceId);
   const scope = { kind: 'workspace' as const, workspaceId };
   const headId = readPolicyHeadIdInTx(tx, scope);
   if (!headId) {

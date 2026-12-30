@@ -3,7 +3,11 @@ import type { Item, Turn, UserMessageItemSchema } from '@openkit/protocol';
 import { deriveEntityId, responsibleUserIdForActor, TurnIdSchema } from '@openkit/protocol';
 import type { z } from 'zod';
 import type { CommittedConfigRevisionRef } from '../config/config-spine-contract.js';
-import { recordTurnConfigRefsInTx } from '../config/config-spine-sql.js';
+import {
+  hasConfigHeadsTableInTx,
+  isActiveConfigRevisionInTx,
+  recordTurnConfigRefsInTx,
+} from '../config/config-spine-sql.js';
 import type { GoalAuthorityReadContext } from '../goals/goal-decisions.js';
 import { continueGoalTask } from '../goals/goal-task-admission.js';
 import { requireTaskTakesWork, whyNoTaskWork } from '../goals/goal-task-state.js';
@@ -153,20 +157,25 @@ function assertExpectedAgentConfigInTx(
       stage: 'load',
     });
   }
-  if (!hasHeads) {
+  if (!hasConfigHeadsTableInTx(coreTx)) {
     throw new StorageOperationRefusalError('conflict', {
       owner: 'History',
       check: 'expected-agent-config-heads-missing',
       stage: 'load',
     });
   }
+  const active = isActiveConfigRevisionInTx(
+    coreTx,
+    {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: expected.agentId,
+    },
+    expected.expectedRevisionId
+  );
   const generation = readRevisionGenerationContextInTx(coreTx, []);
-  if (
-    !head ||
-    head.removed !== 0 ||
-    head.revision_id !== expected.expectedRevisionId ||
-    generation.generationDigest !== expected.targetGeneration
-  ) {
+  if (!active || generation.generationDigest !== expected.targetGeneration) {
     throw new StorageOperationRefusalError('conflict', {
       owner: 'History',
       check: 'expected-agent-config-stale',

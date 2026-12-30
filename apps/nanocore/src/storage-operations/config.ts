@@ -59,7 +59,11 @@ import {
 } from '../config/config-spine-contract.js';
 import {
   checkConfigReadSet,
+  findConfigRequestRowInTx,
+  findConfigRevisionByRequestKeyInTx,
+  hasConfigTables,
   listConfigHeadsInTx,
+  listConfigRequestEvidenceInTx,
   listConfigRevisionsInTx,
   publishConfigRevisionInTx,
   type RawRevisionRow,
@@ -1193,6 +1197,7 @@ function verifyConfigPublicationEvidenceInTx(
     return args.mode === 'miss' ? 'never-happened' : 'unknown';
   }
   const expectedWorkspaceId = args.scopeKind === 'workspace' ? args.ownerId : null;
+  const rows = listConfigRequestEvidenceInTx(tx, args, args.operation, args.commandRequestKey);
 
   const requestAudits = tx.all<{
     readonly audit_event_id: string;
@@ -1804,20 +1809,18 @@ function projectSingleApplyAnswer(
       stage: 'replay',
     });
   }
-  if (!row) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Entry',
-      check: 'config-apply-replay-revision-missing',
-      stage: 'replay',
-    });
-  }
   const sql = wrapReadTx(tx);
   const descriptor = requireDescriptor(input.key.kind);
-  const revision = readConfigRevisionInTx(sql, descriptor, input.key, row.revision_id);
+  const revision = findConfigRevisionByRequestKeyInTx(
+    sql,
+    descriptor,
+    input.key,
+    commandRequestKey
+  );
   if (!revision) {
     throw new StorageOperationRefusalError('recovery_required', {
       owner: 'Entry',
-      check: 'config-apply-replay-body-missing',
+      check: 'config-apply-replay-revision-missing',
       stage: 'replay',
     });
   }
@@ -1872,6 +1875,7 @@ function verifyCommittedInitialBrowserOriginRevisionInTx(
     readonly expectedOrigin?: string | undefined;
   }
 ): { readonly origin: string; readonly previousOrigin: string | null } | null {
+  const row = findConfigRequestRowInTx(tx, INITIAL_BROWSER_ORIGIN_KEY, args.commandRequestKey);
   if (!row || !row.decision_id) return null;
 
   const decision = tx.get<{
@@ -2159,19 +2163,12 @@ function projectBundleApplyAnswer(
       instanceId: doc.instanceId,
     });
     const memberRequestKey = `${commandRequestKey}:${key.kind}/${key.instanceId}`;
-    if (!row) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Entry',
-        check: 'config-bundle-replay-member-missing',
-        stage: 'replay',
-      });
-    }
     const descriptor = requireDescriptor(key.kind);
-    const revision = readConfigRevisionInTx(sql, descriptor, key, row.revision_id);
+    const revision = findConfigRevisionByRequestKeyInTx(sql, descriptor, key, memberRequestKey);
     if (!revision) {
       throw new StorageOperationRefusalError('recovery_required', {
         owner: 'Entry',
-        check: 'config-bundle-replay-body-missing',
+        check: 'config-bundle-replay-member-missing',
         stage: 'replay',
       });
     }
@@ -2387,6 +2384,12 @@ function collectBundleReplayMemberKeysInTx(
     keys.set(`${key.kind}/${key.instanceId}`, key);
   }
   if (hasConfigTables(tx)) {
+    const rows = listConfigRequestEvidenceInTx(
+      tx,
+      input,
+      'config.bundle-apply',
+      bundleCommandRequestKey(input)
+    );
     for (const row of rows) {
       const parsed = parseStoredConfigKey(
         {

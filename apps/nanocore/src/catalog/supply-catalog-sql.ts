@@ -27,11 +27,14 @@ import {
 } from '../config/config-spine-contract.js';
 import {
   type AutomaticRestoreSystemActor,
+  assertConfigDatabaseOwnerInTx,
+  countConfigRevisionsInTx,
   publishAutomaticRestoreNarrowingInTx,
   publishConfigRevisionInTx,
   readConfigHeadIdInTx,
   readConfigHeadInTx,
   readConfigRevisionInTx,
+  readConfigRevisionLinkInTx,
 } from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
 import { readPolicyHeadIdInTx } from '../policy/policy-head-read.js';
@@ -1675,6 +1678,7 @@ function assertSupplyDatabaseOwnershipInTx(
       );
     }
   }
+  assertConfigDatabaseOwnerInTx(tx, key, key.kind);
 }
 
 /** Reads the current `supply.catalog/default` head, verified digest, and monotonic revision count inside a transaction. */
@@ -1691,7 +1695,7 @@ export function readSupplyCatalogHeadStateInTx(
   const key = supplyCatalogConfigKey(owner);
   assertSupplyDatabaseOwnershipInTx(tx, owner, key);
   const head = readConfigHeadInTx(tx as ConfigSqlHandle, supplyCatalogKindDescriptor, key);
-  const revisionCount = Number(countRow?.count ?? 0);
+  const revisionCount = countConfigRevisionsInTx(tx, key);
   if (head !== null) {
     if (head.removed || head.document === null) {
       throw new OperationError(
@@ -1793,6 +1797,7 @@ export function reviewedSupplyHistoryInTx(
   let ordinal = revisionCount;
   let successor: { revisionId: string; auditEventId: string } | undefined;
   while (cursor !== expected.expectedRevision) {
+    const row = cursor && ordinal > 0 ? readConfigRevisionLinkInTx(tx, key, cursor) : undefined;
     if (!row || !cursor)
       throw new StorageOperationRefusalError('recovery_required', {
         owner: 'Supply',

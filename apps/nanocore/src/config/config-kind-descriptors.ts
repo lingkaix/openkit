@@ -43,6 +43,7 @@ import {
   computeCanonicalDocumentDigest,
   formatCanonicalConfigExport,
 } from './config-spine-contract.js';
+import { readRevisionExtensionsInTx } from './config-spine-sql.js';
 import { formatZodIssueJsonPath } from './model-presets.js';
 
 function formatDescriptorZodError(kind: ConfigKindId, error: z.ZodError): string {

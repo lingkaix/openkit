@@ -21,6 +21,7 @@ import {
   supplyReadSetInTx,
 } from '../catalog/supply-catalog-sql.js';
 import { assertS2ConfigWriteAdmitted } from '../config/boot-config.js';
+import { hasAnyConfigHeadInTx } from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
 import {
   authorizeSupplyPublicationInTx,
@@ -81,6 +82,7 @@ function assertLightAppRootWriteAdmitted(
   check: string,
   stage: 'authorize' | 'handler'
 ): void {
+  const hasAnyHead = hasAnyConfigHeadInTx(tx);
   try {
     assertS2ConfigWriteAdmitted(dataRoot, hasAnyHead);
   } catch (error) {

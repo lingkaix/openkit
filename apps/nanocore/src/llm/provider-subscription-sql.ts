@@ -23,7 +23,11 @@ import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { subscriptionKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
-import { publishConfigRevisionInTx, readConfigHeadInTx } from '../config/config-spine-sql.js';
+import {
+  hasConfigHeadsTableInTx,
+  publishConfigRevisionInTx,
+  readConfigHeadInTx,
+} from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -162,7 +166,7 @@ export function readSubscriptionStandingSettingsInTx(
   tx: ConfigSqlHandle,
   pair: ProviderSubscriptionAccountPair
 ): SubscriptionAccountConfigV1 | null {
-  if (!hasTable(tx, 'config_heads') || !hasTable(tx, 'config_subscription_bodies')) return null;
+  if (!hasConfigHeadsTableInTx(tx) || !hasTable(tx, 'config_subscription_bodies')) return null;
   const head = readConfigHeadInTx(tx, subscriptionKindDescriptor, subscriptionConfigKey(pair));
   if (!head || head.removed || !head.document) return null;
   return head.document;
