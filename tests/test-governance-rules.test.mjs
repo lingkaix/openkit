@@ -247,6 +247,34 @@ client.prepare('request UPDATE status');
   }
 });
 
+// The timeline fixtures share the provider and delayed-response setup (D-P6).
+test('timeline data fixtures cannot re-export a second mount or a deferred reply', async () => {
+  const { validateTestGovernance } = await loadGovernance();
+  const fixtures = 'apps/web/src/screens/chat/timeline/__fixtures__';
+  const root = writeFixtureRepo({
+    [`${fixtures}/tw9verify.tsx`]: `
+      export function Frame() {}
+      export const queryOwner = () => {};
+      export function client() {}
+    `,
+    [`${fixtures}/tw57fix.tsx`]: `
+      export { deferred } from '../../../../test/deferred';
+      export function queryOwner() {}
+      export function Harness() {}
+    `,
+    'apps/web/src/test/deferred.ts': 'export function deferred() {}',
+  });
+  try {
+    const errors = validateTestGovernance(root);
+    assert.equal(errors.length, 3);
+    for (const name of ['Frame', 'queryOwner', 'deferred']) {
+      assert.ok(errors.some((error) => error.includes(`retired fixture export ${name}`)));
+    }
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
 // DESIGN.md §§3.4 and 10 keep phone navigation and live updates with their consumers.
 test('the Web timeline excludes synthetic harnesses and retired calculations', async () => {
   const { validateTestGovernance } = await loadGovernance();
