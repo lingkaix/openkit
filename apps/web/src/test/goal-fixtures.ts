@@ -1,4 +1,4 @@
-import type { GoalCard, GoalRecord, GoalView } from '@openkit/protocol/retained';
+import type { GoalCard, GoalRecord, GoalView } from '../screens/goal/data';
 
 /** A convergent Goal with no authority to start work. */
 export const boardDefaults = {

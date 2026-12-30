@@ -1,7 +1,9 @@
-import { ListAuthorizedWorkspacesResponseSchema } from '@openkit/app-api-schemas';
+import {
+  type ListAuthorizedWorkspacesResponse,
+  ListAuthorizedWorkspacesResponseSchema,
+} from '@openkit/app-api-schemas';
 import { createCoreClient, type WorkspaceRecord } from '@openkit/core-client';
 import { PROTOCOL_VERSION } from '@openkit/protocol';
-import type { AuthorizedWorkspaceSummary } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -12,6 +14,8 @@ import { Sidebar } from '../../app/Sidebar';
 import { chatKeys, useCurrentWorkspaceId } from '../chat/data';
 import { AdministrationScreen } from '../settings/AdministrationScreen';
 import { useWorkspaceStore, WORKSPACE_SELECTION_STORAGE_KEY } from '../workspace-store';
+
+type AuthorizedWorkspaceSummary = ListAuthorizedWorkspacesResponse['items'][number];
 
 const TIMESTAMP = '2026-10-15T00:00:00.000Z';
 const CALLER_ID = 'usr_00000000-0000-7ed7-bc55-952204fd7048';

@@ -1,8 +1,8 @@
 /// <reference types="node" />
 
 import { createHash, webcrypto } from 'node:crypto';
+import type { GetGenerativePresentationResponse } from '@openkit/app-api-schemas';
 import type { CoreClient } from '@openkit/core-client';
-import type { GenerativePresentation } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
@@ -42,7 +42,7 @@ const presentation = {
     itemId: source.id,
     contentDigest: `sha256:${createHash('sha256').update(source.text).digest('hex')}`,
   },
-} as GenerativePresentation;
+} as GetGenerativePresentationResponse;
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -96,7 +96,7 @@ describe('exact source and presentation grouping', () => {
     const native = {
       ...presentation,
       source: { kind: 'kernel-records' },
-    } as GenerativePresentation;
+    } as GetGenerativePresentationResponse;
     const client = {
       operations: { 'generative-ui.get': vi.fn().mockResolvedValue(native) },
     } as unknown as CoreClient;

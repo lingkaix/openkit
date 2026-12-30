@@ -1,8 +1,12 @@
+import type { OperationOutput } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import type { JudgementRecord } from '@openkit/protocol/retained';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
 import { materialKeys } from '../material/data';
+
+/** App API judgement projection returned on Artifact review and candidate-set reads. */
+export type EvaluationJudgement =
+  OperationOutput<'artifact.review-list'>['reviews'][number]['judgements'][number];
 
 /** Inputs derive from the composed public operation contracts. */
 export type AssessmentInput = Parameters<CoreClient['operations']['evaluation.judgement-add']>[0];
@@ -11,8 +15,8 @@ export type CorrectionInput = Parameters<CoreClient['operations']['material.rang
 
 /** Compares the closed exact target without treating descriptive additions as identity. */
 export function sameJudgementTarget(
-  left: JudgementRecord['target'],
-  right: JudgementRecord['target']
+  left: EvaluationJudgement['target'],
+  right: EvaluationJudgement['target']
 ): boolean {
   if (left.kind !== right.kind) return false;
   switch (left.kind) {
@@ -77,7 +81,7 @@ export function useArtifactJudgements(
 /** Invalidates existing owners after an accepted judgement, without installing a receipt as current content. */
 function useInvalidateJudgement() {
   const cache = useQueryClient();
-  return async (workspaceId: string, target: JudgementRecord['target']) => {
+  return async (workspaceId: string, target: EvaluationJudgement['target']) => {
     if (target.kind === 'artifact-version') {
       await cache.invalidateQueries({
         queryKey: ['artifact-reviews', workspaceId, target.artifactId],

@@ -1,4 +1,7 @@
-import type { ThreadDashboardResponse } from '@openkit/app-api-schemas';
+import type {
+  ListAuthorizedWorkspacesResponse,
+  ThreadDashboardResponse,
+} from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import {
   ArtifactReferenceItemSchema,
@@ -7,7 +10,6 @@ import {
   TurnSchema,
   WorkspaceRecordSchema,
 } from '@openkit/protocol';
-import type { AuthorizedWorkspaceSummary } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -835,9 +837,7 @@ describe('chat starter (board 01)', () => {
 
   it('falls back from an unavailable selected Workspace before loading threads', async () => {
     useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-7afd-8124-c249cdaf069a' });
-    const workspaces = deferred<{
-      items: AuthorizedWorkspaceSummary[];
-    }>();
+    const workspaces = deferred<ListAuthorizedWorkspacesResponse>();
     const listConversationNavigation = vi.fn().mockResolvedValue({ items: [] });
     const client = makeClient(
       {
@@ -899,9 +899,7 @@ describe('chat starter (board 01)', () => {
   });
 
   it('shows Recent empty only after Workspace discovery and navigation succeed', async () => {
-    const workspaces = deferred<{
-      items: AuthorizedWorkspaceSummary[];
-    }>();
+    const workspaces = deferred<ListAuthorizedWorkspacesResponse>();
     const navigation = deferred<{ items: [] }>();
     const listWorkspaces = vi.fn().mockReturnValue(workspaces.promise);
     const listConversationNavigation = vi.fn().mockReturnValue(navigation.promise);

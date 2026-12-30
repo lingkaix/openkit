@@ -1,4 +1,3 @@
-import type { GoalCard, GoalRecord } from '@openkit/protocol/retained';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, InlineAlert, RadioGroup, TextField } from '../../primitives';
 import {
@@ -8,8 +7,10 @@ import {
   cardTitle,
   formatGoalTimestamp,
   type GoalAgentChoice,
+  type GoalCard,
   type GoalDelegationProposal,
   type GoalPermissionAction,
+  type GoalRecord,
   parseOptionalFutureTimestamp,
   summarizeCoordinatorPermission,
 } from './goal-authority';

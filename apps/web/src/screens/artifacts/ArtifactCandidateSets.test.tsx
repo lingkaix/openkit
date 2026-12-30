@@ -1,4 +1,4 @@
-import type { JudgementRecord } from '@openkit/protocol/retained';
+import type { OperationOutput } from '@openkit/app-api-schemas';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -106,7 +106,7 @@ beforeEach(() => {
       },
     ],
   });
-  const judgements: JudgementRecord[] = [];
+  const judgements: OperationOutput<'evaluation.candidate-set-read'>['judgements'] = [];
   select.mockImplementation((input) => {
     judgements.push({
       schemaVersion: 1,

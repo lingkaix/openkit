@@ -1,5 +1,5 @@
+import type { GetGenerativePresentationResponse } from '@openkit/app-api-schemas';
 import type { WorkOwner } from '@openkit/protocol';
-import type { GenerativePresentation } from '@openkit/protocol/retained';
 import { useQueries } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { useCoreClient } from '../app/core-client';
@@ -115,7 +115,7 @@ export function useGenerativeSourceGroups(
 export async function exactGenerativeSource(
   items: readonly ThreadItem[],
   reference: Extract<ThreadItem, { type: 'generative-ui-reference' }>,
-  presentation: GenerativePresentation
+  presentation: GetGenerativePresentationResponse
 ): Promise<GenerativeTextSource | null> {
   const referenceWorkspaceId = workspaceIdFromOwner(reference.owner);
   if (

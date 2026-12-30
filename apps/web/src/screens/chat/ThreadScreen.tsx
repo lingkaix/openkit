@@ -1,5 +1,4 @@
 import { ApiCallError } from '@openkit/core-client';
-import type { GoalView } from '@openkit/protocol/retained';
 import { useMutationState } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
@@ -25,7 +24,7 @@ import {
 } from '../../primitives';
 import { useSteerController } from '../../primitives/steer-context';
 import { useArtifacts, useArtifactVersion } from '../artifacts/data';
-import { useGoalView } from '../goal/data';
+import { type GoalView, useGoalView } from '../goal/data';
 import { PartOfGoal } from '../goal/PartOfGoal';
 import {
   CascadeImpactList,

@@ -1,6 +1,5 @@
 import type { HumanAttentionRow } from '@openkit/app-api-schemas';
 import type { CoreClient } from '@openkit/core-client';
-import type { GoalView } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -16,6 +15,7 @@ import {
 import { threadActivityHint } from '../chat/data';
 import { ThreadScreen } from '../chat/ThreadScreen';
 import { lintCopyText, timelineCopy } from '../chat/timeline/copy';
+import type { GoalView } from './data';
 import { GoalScreen } from './GoalScreen';
 
 vi.mock('../../app/core-client', async (original) => ({

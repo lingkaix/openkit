@@ -1,11 +1,7 @@
 import { type HumanAttentionRow, ThreadTimelineResponseSchema } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { ItemSchema } from '@openkit/protocol';
-import {
-  GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE,
-  type GoalCard,
-  type GoalView,
-} from '@openkit/protocol/retained';
+import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -17,6 +13,7 @@ import { NewGoalDialog } from '../../app/StartWorkDialogs';
 import { boardDefaults, firstAssignment, selectedCard } from '../../test/goal-fixtures';
 import type { GoalMentionDelivery } from '../chat/ItemView';
 import { ThreadScreen } from '../chat/ThreadScreen';
+import type { GoalCard, GoalView } from './data';
 import { GoalScreen } from './GoalScreen';
 
 vi.mock('../../app/core-client', async (original) => ({

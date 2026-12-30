@@ -1,5 +1,4 @@
-import type { GoalCard, GoalView } from '@openkit/protocol/retained';
-import { cardTitle } from './goal-authority';
+import { cardTitle, type GoalCard, type GoalView } from './goal-authority';
 
 type GoalBoardCardStatus = NonNullable<GoalView['board']>['cardStates'][string];
 

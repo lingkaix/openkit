@@ -1,11 +1,5 @@
 import { ApiCallError } from '@openkit/core-client';
-import {
-  GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE,
-  type GoalCard,
-  type GoalRecord,
-  type GoalSettings,
-  type GoalView,
-} from '@openkit/protocol/retained';
+import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useConnection, useOptionalCoreClient } from '../../app/core-client';
@@ -39,6 +33,10 @@ import { looksLikeIdentifier } from '../chat/timeline/present';
 import { selectAgentProfile } from '../chat/timeline/profiles';
 import { anchorFromSearch, timelineJump } from '../chat/timeline/window';
 import {
+  type GoalCard,
+  type GoalRecord,
+  type GoalSettings,
+  type GoalView,
   isConfirmedGoalCommandRefusal,
   useCreateGoal,
   useCurrentWorkspaceId,
