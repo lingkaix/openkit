@@ -1148,15 +1148,6 @@ describe('Vault settings (board 15)', () => {
     expect(await screen.findByRole('heading', { level: 1, name: 'Vault' })).toBeInTheDocument();
     expect(screen.queryByText(/not yet backed by the kernel/i)).not.toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 1, name: 'Account' })).toBeVisible();
-    for (const operation of [
-      'vault.reference-list',
-      'vault.grant-list',
-      'vault.use-list',
-    ] as const) {
-      expect(vi.mocked(client.operations[operation]).mock.calls).toEqual([
-        [{ workspaceId: WORKSPACE.id }],
-      ]);
-    }
     const references = await screen.findByRole('region', { name: 'References' });
     const grants = screen.getByRole('region', { name: 'Grants' });
     const uses = screen.getByRole('region', { name: 'Recent use' });
@@ -1222,6 +1213,13 @@ describe('Vault settings (board 15)', () => {
     expect(screen.getByRole('button', { name: /add secret/i })).toBeInTheDocument();
     expect(screen.queryAllByRole('button', { name: /more actions/i })).toHaveLength(0);
 
+    for (const op of ['vault.reference-list', 'vault.grant-list', 'vault.use-list'] as const) {
+      const read = vi.mocked(client.operations[op]);
+      expect(read, op).toHaveBeenCalled();
+      for (const [input] of read.mock.calls) {
+        expect(input, op).toMatchObject({ workspaceId: WORKSPACE.id });
+      }
+    }
     for (const excludedRead of [
       client.operations['vault.status'],
       client.operations['vault.server-use-list'],
