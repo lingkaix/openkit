@@ -97,7 +97,7 @@ import {
   toRuntimeActor,
 } from './policy-storage.js';
 import { verifyResourcePolicyGrantInTx } from './resource-policy-edit.js';
-import { checkPolicyDocument, validatePolicyDocument } from './statements.js';
+import { groupWithoutSwitch } from './statements.js';
 import {
   buildEvaluatedRulesOrUndefined,
   canPersonChangePolicy,
@@ -108,22 +108,6 @@ import {
 } from './workspace-access.js';
 
 const EMPTY_POLICY_DOCUMENT: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
-const GROUPS_WITHOUT_SWITCH = new Set(['worker-control', 'nanohost']);
-
-function forbiddenSwitchGroup(statement: PolicyDocumentV1['statements'][number]): string | null {
-  for (const resource of statement.scope.resources) {
-    if (
-      resource.kind === 'container' &&
-      resource.container.owner.kind === 'server' &&
-      resource.container.kind === 'route-group-switch' &&
-      GROUPS_WITHOUT_SWITCH.has(resource.container.id)
-    ) {
-      return resource.container.id;
-    }
-  }
-  return null;
-}
-
 const MAX_POLICY_TEXT_BYTES = 512 * 1024;
 const SHIPPED_TEMPLATE_VERSION = 'openkit-policy-defaults-v1';
 
@@ -300,13 +284,16 @@ function parseSubmittedPolicyDocument(scope: RevisionScope, raw: unknown): Polic
       { cause: error }
     );
   }
-  const checked = checkPolicyDocument(parsed);
-  if (!(checked instanceof Error)) return checked;
-  throw new StorageOperationRefusalError(
-    'invalid_request',
-    { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
-    { cause: checked }
-  );
+  try {
+    for (const statement of parsed.statements) groupWithoutSwitch(statement);
+  } catch (error) {
+    throw new StorageOperationRefusalError(
+      'invalid_request',
+      { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
+      { cause: error }
+    );
+  }
+  return parsed;
 }
 
 function parsePolicyTextForScope(scope: RevisionScope, text: string): PolicyDocumentV1 {
@@ -811,7 +798,7 @@ function assertNoForbiddenRouteGroupSwitches(
   const touched = new Set([...diff.addedStatementIds, ...diff.changedStatementIds]);
   for (const statement of proposedDoc.statements) {
     if (!touched.has(statement.id)) continue;
-    const forbidden = forbiddenSwitchGroup(statement);
+    const forbidden = groupWithoutSwitch(statement);
     if (forbidden) {
       throw new StorageOperationRefusalError('conflict', {
         owner: 'Policy',
@@ -1595,12 +1582,13 @@ function createPolicyRevisionKindDefinition(
             });
           }
         }
-        const parsedDocument =
+        const document =
           input.origin === 'shipped-defaults'
             ? parsePolicyDocumentForScope(scope, input.document ?? EMPTY_POLICY_DOCUMENT)
             : parsePolicyDocumentForScope(scope, input.document);
-        const document =
-          scope.kind === 'server' ? validatePolicyDocument(parsedDocument) : parsedDocument;
+        if (scope.kind === 'server') {
+          for (const statement of document.statements) groupWithoutSwitch(statement);
+        }
         const contentDigest = policyDigest(document);
         const sourceIdentity = buildPolicyInitialSourceIdentity({
           scope,
@@ -1882,6 +1870,17 @@ export function readActiveCompiledPolicyInTx(
       check: 'policy-active-revision-missing',
       stage: 'load',
     });
+  }
+  if (scope.kind === 'server') {
+    try {
+      for (const statement of revision.document.statements) groupWithoutSwitch(statement);
+    } catch (error) {
+      throw new StorageOperationRefusalError(
+        'recovery_required',
+        { owner: 'Policy', check: 'policy-revision-document-validation', stage: 'validate' },
+        { cause: error }
+      );
+    }
   }
   const compiled = getCachedCompiledPolicyDocument(
     scope.kind,
