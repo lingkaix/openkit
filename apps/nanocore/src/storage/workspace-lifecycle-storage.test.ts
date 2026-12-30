@@ -367,7 +367,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         workspaceSettings: {
           revisionId: 'cfg_1',
           documentDigest: 'sha256:0000',
-          document: WorkspaceSettingsConfigV2Schema.parse({}),
+          document: WorkspaceSettingsConfigV2Schema.parse({ schemaVersion: 2 }),
         },
         workspaceDataSources: null,
         workspaceMcpCatalog: null,
