@@ -76,16 +76,6 @@ export function recurringPrefixThrough(
   return { count, last: checkedDate(last).getTime(), next: nextOrNull(timing, last) };
 }
 
-/** Preserves exact covered instants when only their successor is outside the calendar. */
-function nextOrNull(cadence: AutomationCadence, instant: number): number | null {
-  try {
-    return advanceRecurringNominal(cadence, instant);
-  } catch (error) {
-    if (!(error instanceof RecurringCadenceExhaustedError)) throw error;
-    return null;
-  }
-}
-
 /** Validates immutable range coverage without granting live actor or admission authority. */
 export function validateRecurringRangeCoverage(
   range: AutomationCadence & {
