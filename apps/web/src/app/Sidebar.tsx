@@ -277,7 +277,7 @@ function WorkspaceGroups({ onStart }: { onStart: (request: StartRequest) => void
             size="sm"
             aria-expanded={showArchived}
             aria-controls={showArchived ? 'archived-workspace-groups' : undefined}
-            className="justify-between px-3 text-xs font-bold text-fg-muted"
+            className="w-full justify-start gap-1 px-3 text-xs font-bold text-fg-muted"
             onPress={() => setArchivedOpen(!showArchived)}
           >
             <span className="min-w-0 truncate">{`Archived Workspaces (${archivedWorkspaces.length})`}</span>
