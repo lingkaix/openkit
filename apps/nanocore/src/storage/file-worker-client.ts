@@ -128,7 +128,6 @@ type FileWorkerCallRequest =
   | Omit<Extract<FileWorkerRequest, { kind: 'validate-memory-candidate' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'compute-suppression-impact' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'remint-knowledge-package' }>, 'id'>
-  | Omit<Extract<FileWorkerRequest, { kind: 'append-text-durable' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'read-jsonl-dir' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'assert-knowledge-mount-namespaces' }>, 'id'>
   | Omit<Extract<FileWorkerRequest, { kind: 'dir-is-empty' }>, 'id'>
@@ -214,7 +213,6 @@ function isMutatingFileWorkerRequest(request: FileWorkerCallRequest): boolean {
     request.kind === 'write-content-verified' ||
     request.kind === 'sync-tree' ||
     request.kind === 'ensure-workspace-kb-config' ||
-    request.kind === 'append-text-durable' ||
     request.kind === 'write-derived-text' ||
     request.kind === 'write-derived-texts' ||
     request.kind === 'remove-derived-tree' ||
@@ -796,20 +794,6 @@ export function fileWorkerRemintKnowledgePackage(
   signal?: AbortSignal
 ): Promise<RemintedKnowledgePackage | FileWorkerNotebookRefusal> {
   return sharedFileWorker.call({ kind: 'remint-knowledge-package', content }, signal);
-}
-
-export function fileWorkerAppendTextDurable(
-  input: {
-    readonly parentDir: string;
-    readonly dir: string;
-    readonly fileName: string;
-    readonly text: string;
-  },
-  signal?: AbortSignal
-): Promise<void> {
-  return sharedFileWorker
-    .call<{ readonly ok: true }>({ kind: 'append-text-durable', ...input }, signal)
-    .then(() => undefined);
 }
 
 export function fileWorkerReadJsonlDir(

@@ -7,13 +7,11 @@ import {
   copyFileSync,
   existsSync,
   fstatSync,
-  fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readSync,
-  writeSync,
 } from 'node:fs';
 import { open, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -1400,26 +1398,6 @@ async function handleRequest(request: FileWorkerRequest, signal: AbortSignal): P
 
     case 'remint-knowledge-package':
       return orRefusal(() => remintKnowledgePackage(request.content));
-
-    case 'append-text-durable': {
-      assertCanonicalDirectory(request.parentDir);
-      if (!lstatSync(request.dir, { throwIfNoEntry: false })) {
-        mkdirSync(request.dir, { mode: 0o700 });
-      }
-      assertCanonicalDirectory(request.dir);
-      const targetPath = join(request.dir, request.fileName);
-      const flags =
-        constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | (constants.O_NOFOLLOW ?? 0);
-      const fd = openSync(targetPath, flags, 0o600);
-      try {
-        writeSync(fd, request.text, undefined, 'utf8');
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      syncCanonicalDirectory(request.dir);
-      return { ok: true };
-    }
 
     case 'read-jsonl-dir': {
       if (!lstatSync(request.parentDir, { throwIfNoEntry: false })) {
