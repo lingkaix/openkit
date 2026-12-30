@@ -572,27 +572,38 @@ describe('Workspace-scoped administration MCP preview and connector operations (
     const token = `late-token-${randomUUID()}`;
     const session = `late-session-${randomUUID()}`;
     const wsTool = await registerTool(core, operator, workspaceScope, localUpstream.url);
-    const created = ok(
+    const tokenSecret = ok(
       await core.call(
         'vault.secret-create',
         {
           workspaceId,
           secretKind: 'mcp-credential',
-          fields: [
-            { id: 'token', type: 'concealed', value: token },
-            { id: 'session', type: 'concealed', value: session },
-          ],
+          fields: [{ id: 'token', type: 'concealed', value: token }],
           destinations: [origin],
         },
         administrator.session
       )
     );
+    const sessionSecret = ok(
+      await core.call(
+        'vault.secret-create',
+        {
+          workspaceId,
+          secretKind: 'mcp-credential',
+          fields: [{ id: 'session', type: 'concealed', value: session }],
+          destinations: [origin],
+        },
+        administrator.session
+      )
+    );
+    expect(tokenSecret.currentVersion).toBe(1);
+    expect(sessionSecret.currentVersion).toBe(1);
     const tokenGrant = ok(
       await core.call(
         'vault.grant-create',
         {
           workspaceId,
-          referenceId: created.referenceId,
+          referenceId: tokenSecret.referenceId,
           field: 'token',
           injectionPath: 'gateway-only',
           destination: origin,
@@ -605,7 +616,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         'vault.grant-create',
         {
           workspaceId,
-          referenceId: created.referenceId,
+          referenceId: sessionSecret.referenceId,
           field: 'session',
           injectionPath: 'gateway-only',
           destination: origin,
@@ -648,11 +659,8 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         await rotate(
           {
             workspaceId,
-            referenceId: created.referenceId,
-            fields: [
-              { id: 'token', type: 'concealed', value: token },
-              { id: 'session', type: 'concealed', value: `late-session-${randomUUID()}` },
-            ],
+            referenceId: sessionSecret.referenceId,
+            fields: [{ id: 'session', type: 'concealed', value: `late-session-${randomUUID()}` }],
           },
           admittedContext
         );
@@ -719,6 +727,15 @@ describe('Workspace-scoped administration MCP preview and connector operations (
 
     const restarted = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
     try {
+      const references = ok(
+        await restarted.call('vault.reference-list', { workspaceId }, administrator.session)
+      ).items as { readonly referenceId: string; readonly currentVersion: number }[];
+      expect(
+        references.find((item) => item.referenceId === tokenSecret.referenceId)?.currentVersion
+      ).toBe(1);
+      expect(
+        references.find((item) => item.referenceId === sessionSecret.referenceId)?.currentVersion
+      ).toBe(2);
       const uses = ok(
         await restarted.call('vault.use-list', { workspaceId }, administrator.session)
       ).vaultUseRecords as PreviewUseRecord[];
