@@ -81,6 +81,45 @@ test('permits the explicit retired-file refusal and marker/template modules and 
   );
 });
 
+test('keeps Config and Policy head and history reads with their SQL owners', () => {
+  const config = 'apps/nanocore/src/config/config-spine-sql.ts';
+  const policy = 'apps/nanocore/src/policy/policy-head-read.ts';
+  const revisions = 'apps/nanocore/src/policy/policy-revision-sql.ts';
+  for (const [table, owner, other] of [
+    ['config_heads', config, policy],
+    ['config_revisions', config, revisions],
+    ['policy_heads', policy, config],
+    ['policy_revisions', revisions, config],
+  ]) {
+    for (const verb of ['FROM', 'JOIN']) {
+      const sql = `${verb} ${table}`;
+      assert.deepEqual(checkWorkspaceConfigFileText(owner, sql), []);
+      assert.equal(checkWorkspaceConfigFileText(other, sql).length, 1, sql);
+    }
+  }
+  assert.deepEqual(
+    checkWorkspaceConfigFileText(
+      'apps/nanocore/src/config/config-copy.ts',
+      "['config_heads', 'config_revisions']"
+    ),
+    []
+  );
+});
+
+test('rejects name-only activation, duplicate Server Policy and a second Boot sequence', () => {
+  const opener = 'apps/nanocore/src/test-support/runtime-config.ts';
+  for (const [path, source] of [
+    [
+      'apps/nanocore/src/config/config-operation-implementations.ts',
+      'existing.config.workspace.name === name',
+    ],
+    ['apps/nanocore/src/config/runtime-config.ts', 'compiledServerPolicy'],
+    [opener, 'const startup = loadStartupBootAndConfig({});\ncreateRuntimeConfigManager({});'],
+  ])
+    assert.equal(checkWorkspaceConfigFileText(path, source).length, 1, path);
+  assert.deepEqual(checkWorkspaceConfigFileText(opener, 'createRuntimeConfigManager({});'), []);
+});
+
 test('fails when an allowlist entry is stale or has no reason', () => {
   const stale = checkWorkspaceConfigFiles(REPO_ROOT, {
     ...ALLOWED_MODULES,
