@@ -265,6 +265,7 @@ it('counts only confirmed Channels connected to the target Workspace and fails c
     ]);
     expect(readWorkspaceConnectedChannelIds(root, 'other')).toEqual(['inbox-work', 'other-work']);
 
+    // write-time-exception: intentional corruption of Channel configuration to prove readWorkspaceConnectedChannelIds fails closed
     writeFileSync(join(extDir, 'channels.json'), '{');
     expect(() => readWorkspaceConnectedChannelIds(root, 'work')).toThrow(
       'configuration unavailable'
