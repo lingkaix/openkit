@@ -99,6 +99,8 @@ describe('security posture backup environment classification and token inventory
           tokenId,
           tokenHash: hashOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret()),
           ownerUserId,
+          issuerRef: { kind: 'user', id: ownerUserId },
+          principalRef: { kind: 'integration', id: tokenId },
           scope: 'user',
           workspaceIds: [],
           issuedAt: at(0).toISOString(),
