@@ -6,10 +6,7 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { CoreClientProvider } from '../../app/core-client';
-import { AiInterfaceScreen } from './AiInterfaceScreen';
 import type { ConfigEntityKey, ConfigFieldHorizon } from './config-draft';
 import { settingsKeys } from './data';
 
@@ -449,22 +446,6 @@ function observationState(root: HTMLElement, label: string) {
     .closest('[data-observed-state]');
   expect(node).not.toBeNull();
   return node as HTMLElement;
-}
-
-function renderScreen(
-  client: CoreClient,
-  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-) {
-  const rendered = render(
-    <QueryClientProvider client={queryClient}>
-      <CoreClientProvider client={client}>
-        <MemoryRouter>
-          <AiInterfaceScreen />
-        </MemoryRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
-  return { ...rendered, queryClient };
 }
 
 beforeEach(() => {
@@ -3148,26 +3129,6 @@ describe('Unified Gateway acceptance', () => {
     // codex-pending on retained slot primary is refused BEFORE slot creation, and repeating
     // codex-pending from the notice above commits it without launching login for primary.
     pendingHeadMode = 'absent';
-    const remountInSameSession = () => {
-      firstRender.rerender(
-        <QueryClientProvider client={firstRender.queryClient}>
-          <CoreClientProvider client={client}>
-            <MemoryRouter>
-              <div>other page</div>
-            </MemoryRouter>
-          </CoreClientProvider>
-        </QueryClientProvider>
-      );
-      firstRender.rerender(
-        <QueryClientProvider client={firstRender.queryClient}>
-          <CoreClientProvider client={client}>
-            <MemoryRouter>
-              <AiInterfaceScreen />
-            </MemoryRouter>
-          </CoreClientProvider>
-        </QueryClientProvider>
-      );
-    };
     remountInSameSession();
     await user.type(await screen.findByLabelText('Setup Provider id'), 'codex-pending');
     await user.click(screen.getByRole('switch', { name: 'Use a retained account slot' }));

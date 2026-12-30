@@ -1,12 +1,8 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { parse } from 'jsonc-parser';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { CoreClientProvider } from '../../app/core-client';
-import { AiInterfaceScreen } from './AiInterfaceScreen';
 import type { ConfigEntityKey } from './config-draft';
 
 const TIMESTAMP = '2026-12-28T00:00:00.000Z';
@@ -495,22 +491,6 @@ function makeClient(
       ...overrides.operations,
     },
   } as unknown as CoreClient;
-}
-
-function renderScreen(
-  client: CoreClient,
-  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-) {
-  const rendered = render(
-    <QueryClientProvider client={queryClient}>
-      <CoreClientProvider client={client}>
-        <MemoryRouter>
-          <AiInterfaceScreen />
-        </MemoryRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
-  return { ...rendered, queryClient };
 }
 
 beforeEach(() => {
