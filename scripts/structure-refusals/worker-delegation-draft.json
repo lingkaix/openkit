@@ -1,0 +1,12 @@
+[
+  {
+    "scope": "production",
+    "symbol": "WorkerDelegationDraftSchema",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "createWorkerDelegationDraft",
+    "allowedModules": []
+  }
+]
