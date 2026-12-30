@@ -160,10 +160,15 @@ test('keeps the message time on one line while a long Agent name wraps at 360 px
         (span) => span.textContent === expectedAuthor
       );
       if (!time || !author) throw new Error('Message header is missing author or time.');
+      const lineCount = (node: Element) => {
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        return range.getClientRects().length;
+      };
       const timeRect = time.getBoundingClientRect();
       return {
-        authorLines: author.getClientRects().length,
-        timeLines: time.getClientRects().length,
+        authorLines: lineCount(author),
+        timeLines: lineCount(time),
         timeRight: timeRect.right,
         timeText: time.textContent ?? '',
       };
