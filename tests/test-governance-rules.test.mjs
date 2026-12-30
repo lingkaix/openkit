@@ -267,6 +267,22 @@ test('the Web timeline excludes synthetic harnesses and retired calculations', a
   }
 });
 
+// apps/web/README.md puts keyboard and reading-order acceptance in p6-accept.
+test('phone paging and history share the single acceptance fixture', async () => {
+  const { validateTestGovernance } = await loadGovernance();
+  const root = writeFixtureRepo({
+    'apps/web/e2e/p6-accept.spec.ts': '',
+    'apps/web/e2e/p6fix.spec.ts': '',
+  });
+  try {
+    const errors = validateTestGovernance(root);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0], /p6fix\.spec\.ts: retired phone fixture/);
+  } finally {
+    rmSync(root, { force: true, recursive: true });
+  }
+});
+
 // apps/web/README.md directs first-run administrators to Server settings.
 test('first-run guidance rejects retired file instructions without banning configuration fixtures', async () => {
   const { validateTestGovernance } = await loadGovernance();

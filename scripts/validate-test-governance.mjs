@@ -98,6 +98,8 @@ export function validateTestGovernance(root) {
       hasExactPragma(text, PLATFORM_DIVERGENCE_PRAGMA);
     const osBindings = nodeOsBindings(source);
     const relativePath = relative(resolvedRoot, path).split('\\').join('/');
+    if (relativePath === 'apps/web/e2e/p6fix.spec.ts')
+      errors.push(`${path}: retired phone fixture. Use p6-accept.spec.ts. Allowed modules: []`);
     const storageOwner = STORAGE_OWNER_TEST_ROOTS.some((prefix) => relativePath.startsWith(prefix));
     if (!storageOwner) errors.push(...storageTestSupportImports(path, relativePath, source));
     visit(source, (node) => {
