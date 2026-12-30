@@ -65,10 +65,6 @@ impl EpochCoordinator {
         self.fixture_storage_failure
     }
 
-    pub(crate) fn release_renewed_writers(&mut self) -> Result<(), &'static str> {
-        self.release_renewed_writers_inner()
-    }
-
     pub(crate) fn reserve_incarnation(
         &mut self,
         id: &str,

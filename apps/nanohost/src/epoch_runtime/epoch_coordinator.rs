@@ -2260,23 +2260,6 @@ impl EpochCoordinator {
         self.monitor.inspection.clone()
     }
 
-    /// Settles predecessor writers once, after the successor completes readiness.
-    #[cfg(test)]
-    fn release_renewed_writers_inner(&mut self) -> Result<(), &'static str> {
-        match &self.enable_state {
-            EpochEnableState::Pending(proof) => {
-                if self.monitor.member_failure_signal.is_failed() {
-                    return Err("epoch writer renewal readiness unproved");
-                }
-                self.persistent_volumes.release_writer(proof)?;
-                self.enable_state = EpochEnableState::Done;
-                Ok(())
-            }
-            EpochEnableState::Done => Ok(()),
-            EpochEnableState::InFlight => Err("epoch writer renewal readiness in flight"),
-        }
-    }
-
     /// Transitions `EpochEnableState` for one off-loop readiness commit (`Pending(proof) -> InFlight`
     /// or `Done -> Done`), returning narrow ports without sharing or locking `EpochCoordinator`
     /// (R2-4 C6 / H10 / U8). Never treats `InFlight` as `Done`; faults the Epoch if invoked while
