@@ -85,17 +85,6 @@ export interface PolicyAdmissionSnapshot {
   readonly fromRevisionStore?: boolean | undefined;
 }
 
-/** Runtime configuration surface carrying optional fallback Server Policy for test fixtures. */
-export interface CompiledServerPolicyRuntimeConfig {
-  readonly current: () => { readonly compiledServerPolicy: CompiledServerPolicy };
-}
-
-/** Minimal owner shape carrying `dataRoot` and optional `runtimeConfig`. */
-export interface PolicySnapshotOwner {
-  readonly dataRoot: string;
-  readonly runtimeConfig?: CompiledServerPolicyRuntimeConfig | undefined;
-}
-
 const policyAdmissionStorage = new AsyncLocalStorage<PolicyAdmissionSnapshot>();
 const fallbackTestPolicies = new Map<string, () => CompiledServerPolicy>();
 

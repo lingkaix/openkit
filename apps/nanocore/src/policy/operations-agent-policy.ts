@@ -1,5 +1,4 @@
 import { type PolicyDocumentV1, WorkerMaintenanceAgentOperationsSchema } from '@openkit/protocol';
-import type { CompiledServerPolicyRuntimeConfig } from './admitted-document.js';
 import {
   currentMaintenance,
   evaluateMaintenance,
@@ -55,8 +54,6 @@ export interface OperationsAgentStatementPin {
   readonly statementId: string;
   readonly statementDigest: string;
 }
-
-type Owner = { dataRoot: string; runtimeConfig: CompiledServerPolicyRuntimeConfig };
 
 export function evaluateOperationsAgentOperation(
   document: PolicyDocumentV1,

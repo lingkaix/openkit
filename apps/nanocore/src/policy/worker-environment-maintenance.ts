@@ -1,10 +1,5 @@
-import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import {
-  type CompiledServerPolicyRuntimeConfig,
-  isPolicyAdmissionUnavailable,
-  readAdmittedPolicyDocument,
-} from './admitted-document.js';
+import { isPolicyAdmissionUnavailable, readAdmittedPolicyDocument } from './admitted-document.js';
 import { compiledPolicyDocument } from './compiled-policy.js';
 import {
   evaluateMaintenance,
@@ -29,7 +24,6 @@ export {
 
 const apply = 'worker-environment.maintenance-apply';
 type Operation = OperationsAgentOperation | typeof apply;
-type Owner = { dataRoot: string; runtimeConfig: CompiledServerPolicyRuntimeConfig };
 
 export async function currentMaintenance(
   owner: Owner,
@@ -43,22 +37,10 @@ export async function currentMaintenance(
     policyRevision: 'unknown',
     evaluatedRules: undefined,
   });
-  const compiled = owner.runtimeConfig.current().compiledServerPolicy;
-  if (compiled.invalidError) return unknown('policy_unreadable');
-  const authors = compiledPolicyDocument(compiled.document).authorIds;
   return withWorkerWorkspaceMembership(
     owner,
     { mode: 'none', extraUserIds: authors, includeAdminTokensForUserIds: authors },
     () => {
-      if (owner.runtimeConfig.current().compiledServerPolicy !== compiled)
-        return unknown('policy_changed');
-      let document: PolicyDocumentV1;
-      try {
-        document = readAdmittedPolicyDocument(owner, compiled.document);
-      } catch (error) {
-        if (isPolicyAdmissionUnavailable(error)) return unknown('policy_unreadable');
-        throw error;
-      }
       const now = Date.now();
       return evaluateMaintenance(
         document,
