@@ -65,6 +65,16 @@ describe('closed recurring cadence arithmetic', () => {
     ).toBe(119976);
   });
 
+  it('keeps the inclusive monthly prefix when the UTC calendar ends', () => {
+    const first = at('9999-11-28T09:00:00.000Z');
+    const last = at('9999-12-28T09:00:00.000Z');
+    expect(recurringPrefixThrough(monthly, first, last)).toEqual({
+      count: 2,
+      last,
+      next: null,
+    });
+  });
+
   it('preserves fixed interval anchors, fractional milliseconds and exact boundary counts', () => {
     const fixed = { intervalSeconds: 5 };
     const first = at('2027-01-01T00:00:00.123Z');
