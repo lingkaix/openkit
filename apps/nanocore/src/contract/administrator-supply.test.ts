@@ -2139,6 +2139,108 @@ it('refuses single and bundled catalog reviews after only Server Policy advances
   await restarted.stop();
 }, 120_000);
 
+it('withholds repository history and source summaries after replacement without hiding unrelated exports', async () => {
+  const { administrator, workspaceId } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  const scope = { scopeKind: 'workspace', ownerId: workspaceId } as const;
+  const source = { kind: 'workspace.data-sources', instanceId: 'default' } as const;
+  const settings = { kind: 'workspace.settings', instanceId: 'default' } as const;
+  const key = { ...scope, ...source };
+  const caller = administrator.session;
+  const commit = 'c'.repeat(40);
+  const url = 'https://github.com/openkit-example/private-history.git';
+  const reason = `Attach repository at ${commit}`;
+  let core = await startCore({ dataRoot, mode: 'server' });
+  try {
+    const attached = await applyStandingConfig(
+      core,
+      caller,
+      key,
+      {
+        schemaVersion: 2,
+        sources: [
+          {
+            id: 'workspace-repository',
+            kind: 'git',
+            displayName: 'Repository',
+            locator: { kind: 'git', url, commit },
+            access: 'read-write',
+            sensitivity: 'public',
+            allowedSlotKinds: ['worktree'],
+            status: 'active',
+            repository: { role: 'primary', worktreeMode: 'public-readonly' },
+          },
+        ],
+      },
+      await readStandingConfig(core, caller, key),
+      reason
+    );
+    const revisionId = attached.currentRevisionId;
+    expect(revisionId).toBeTruthy();
+    const replaced = await applyStandingConfig(
+      core,
+      caller,
+      key,
+      { schemaVersion: 2, sources: [] },
+      attached,
+      'Replace the source catalog.'
+    );
+    expect(replaced.currentRevisionId).not.toBe(revisionId);
+    expect(ok(await core.call('config.list-revisions', { key }, caller)).revisions).toContainEqual(
+      expect.objectContaining({ revisionId, reason })
+    );
+    const list = { ...scope, kind: source.kind };
+    expect(ok(await core.call('config.list', list, caller)).items).toMatchObject([
+      { key, revisionId: replaced.currentRevisionId },
+    ]);
+    const selected = { ...scope, keys: [settings] };
+    const unrelated = ok(await core.call('config.bundle-export', selected, caller));
+    expect(unrelated.manifest.documents).toMatchObject([settings]);
+    await core.stop();
+    await arrangePolicy(dataRoot, administrator.userId, [
+      {
+        id: 'prohibit-admin-attachment-configure',
+        effect: 'prohibit',
+        scope: {
+          subjects: [{ kind: 'human', id: administrator.userId }],
+          actions: ['workspace.configure'],
+          resources: [
+            {
+              kind: 'container',
+              container: {
+                owner: { kind: 'workspace', workspaceId },
+                kind: 'workspace',
+                id: workspaceId,
+              },
+            },
+          ],
+        },
+        lifetime: { anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' } },
+      },
+    ]);
+    core = await startCore({ dataRoot, mode: 'server' });
+    expect(ok(await core.call('config.bundle-export', selected, caller)).files).toEqual(
+      unrelated.files
+    );
+    expect.soft(ok(await core.call('config.list', list, caller)).items).toEqual([]);
+    for (const [op, input] of [
+      ['config.read', { key }],
+      ['config.read', { key, revisionId }],
+      ['config.export', { key, revisionId }],
+      ['config.list-revisions', { key }],
+      ['config.bundle-export', scope],
+      ['config.bundle-export', { ...scope, keys: [settings, source] }],
+    ] as const) {
+      const reply = await core.call(op, input, caller);
+      expect.soft(reply.status, op).toBe(403);
+      expect.soft(reply.raw, op).not.toContain(commit);
+      expect.soft(reply.raw, op).not.toContain(url);
+    }
+  } finally {
+    await core.stop();
+  }
+}, 120_000);
+
 // A-POL-60, A-POL-75: unfiltered config.list respects a Server restriction identically to explicit technical list.
 it('enforces technical config.list parity when a current administrator has a Server restriction', async () => {
   const { administrator, workspaceId } = team;
