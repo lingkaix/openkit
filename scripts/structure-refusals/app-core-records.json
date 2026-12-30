@@ -1,7 +1,37 @@
 [
   {
     "scope": "packages/app-api-schemas/src/administration.ts",
-    "literal": "export {\n  PolicyConfigurationProposalSchema,",
+    "literal": "export {\n  PolicyConfigurationProposalSchema",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/administration.ts",
+    "literal": "export { PolicyConfigurationProposalSchema",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/administration.ts",
+    "symbol": "PolicyConfigurationWarning",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/administration.ts",
+    "symbol": "SHIPPED_CONTEXT_PRESETS",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/administration.ts",
+    "symbol": "ShippedContextPreset",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/administration.ts",
+    "symbol": "ValidatedPolicyEdit",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/app-api-schemas/src/administration.ts",
+    "symbol": "ValidatedPolicyEditSchema",
     "allowedModules": []
   },
   {
