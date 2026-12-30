@@ -4,6 +4,7 @@ import { useMutation } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { Button, Card, InlineAlert, TextField } from '../../primitives';
+import { useWorkspaceAcceptsChanges } from '../chat/data';
 
 type RepositorySupply = NonNullable<OperationOutput<'workspace.read'>['repositorySupply']>;
 
@@ -20,6 +21,7 @@ export function WorkspaceRepositoryCard({
   refresh: () => Promise<unknown>;
 }) {
   const client = useCoreClient();
+  const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId);
   const [urlDraft, setUrlDraft] = useState('');
   const [branch, setBranch] = useState('');
   const url = repository.state === 'configured' ? repository.url : urlDraft.trim();
@@ -30,7 +32,7 @@ export function WorkspaceRepositoryCard({
     onSettled: () => refresh(),
   });
 
-  const disabled = disconnected || mutation.isPending;
+  const disabled = disconnected || !acceptsChanges || mutation.isPending;
   return (
     <section className="flex flex-col gap-3" aria-labelledby="settings-repository">
       <h2

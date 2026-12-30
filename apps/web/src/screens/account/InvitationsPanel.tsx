@@ -126,19 +126,36 @@ function CallerInvitations() {
             >
               <tbody>
                 {myInvitations.invitations.data.items.map((invitation) => {
+                  const workspaceName = invitation.workspaceName?.trim() || null;
+                  const inviterName = invitation.inviterName?.trim() || null;
                   return (
                     <tr
-                      key={JSON.stringify([invitation.invitationId, invitation.revision])}
+                      key={JSON.stringify([
+                        invitation.invitationId,
+                        invitation.revision,
+                        workspaceName,
+                        inviterName,
+                      ])}
                       className="align-top"
                     >
                       <td className="min-w-0 py-3 pr-3">
-                        <p className="text-sm font-bold text-fg-strong">{invitation.workspaceId}</p>
+                        <p className="text-sm font-bold text-fg-strong">
+                          {workspaceName ?? invitation.workspaceId}
+                        </p>
+                        {workspaceName ? (
+                          <p className="mt-1 font-mono text-xs text-fg-muted">
+                            {invitation.workspaceId}
+                          </p>
+                        ) : null}
                         <div className="mt-2 flex flex-wrap items-center gap-2">
                           <StatusLight
                             tone={invitation.effectiveStatus === 'pending' ? 'notice' : 'neutral'}
                           >
                             {invitation.effectiveStatus}
                           </StatusLight>
+                          {inviterName ? (
+                            <span className="text-xs text-fg-muted">Invited by {inviterName}</span>
+                          ) : null}
                           <span className="text-xs text-fg-muted">Full member access</span>
                           <span className="text-xs text-fg-muted">
                             Expires{' '}
@@ -172,9 +189,14 @@ function CallerInvitations() {
                                   >
                                     <p className="wrap-anywhere">
                                       {accepting
-                                        ? 'Join this Workspace as a full member?'
-                                        : 'Decline this invitation to the Workspace? You will need another invitation to join.'}
+                                        ? `Join ${workspaceName ?? 'this Workspace'} as a full member?`
+                                        : `Decline this invitation to ${workspaceName ?? 'the Workspace'}? You will need another invitation to join.`}
                                     </p>
+                                    {inviterName ? (
+                                      <p className="text-sm text-fg-muted">
+                                        Invited by {inviterName}
+                                      </p>
+                                    ) : null}
                                     <p>Expires {new Date(invitation.expiresAt).toLocaleString()}</p>
                                     <DialogFooter>
                                       <Button variant="secondary" slot="close">

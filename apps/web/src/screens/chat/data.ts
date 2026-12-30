@@ -451,6 +451,43 @@ export function useWorkspaceSummaries() {
   });
 }
 
+/** Single owner decision for whether a Workspace currently accepts new work or content changes. */
+export function workspaceAcceptsChanges(
+  workspace:
+    | {
+        readonly status?: string | null;
+        readonly deletionPending?: boolean;
+      }
+    | null
+    | undefined
+): boolean {
+  if (!workspace) return true;
+  return workspace.status !== 'archived' && workspace.deletionPending !== true;
+}
+
+/**
+ * Reads whether the Workspace currently accepts changes from the shared discovery projections
+ * (plus an optional direct Workspace read) without triggering an extra `workspace.list` request.
+ */
+export function useWorkspaceAcceptsChanges(
+  workspaceId: string | null,
+  directWorkspace?: {
+    readonly status?: string | null;
+    readonly deletionPending?: boolean;
+  } | null
+): boolean {
+  const queryClient = useQueryClient();
+  const summaries = useWorkspaceSummaries();
+  if (directWorkspace && !workspaceAcceptsChanges(directWorkspace)) return false;
+  if (!workspaceId) return true;
+  const summary = summaries.data?.find((entry) => entry.workspace.id === workspaceId);
+  if (summary) return workspaceAcceptsChanges(summary.workspace);
+  const listed = queryClient
+    .getQueryData<WorkspaceAdmission['workspace'][]>(chatKeys.workspaces)
+    ?.find((entry) => entry.id === workspaceId);
+  return workspaceAcceptsChanges(listed);
+}
+
 /** True only for an active caller membership, regardless of administrator eligibility. */
 export function workspaceBelongsToCaller(item: WorkspaceAdmission): boolean {
   return (

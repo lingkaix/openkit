@@ -23,6 +23,7 @@ import {
   useCreateThread,
   useCurrentWorkspaceId,
   useSendTurn,
+  useWorkspaceAcceptsChanges,
   useWorkspaces,
 } from './data';
 import { classifySendFailure } from './timeline/degraded';
@@ -43,6 +44,7 @@ import { composerVoice } from './voice';
 export function ChatStarter() {
   const navigate = useNavigate();
   const workspaceId = useCurrentWorkspaceId();
+  const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId);
   const workspaces = useWorkspaces();
   const navigation = useConversationNavigation(workspaceId);
   const targets = useConversationTargets(workspaceId);
@@ -222,7 +224,7 @@ export function ChatStarter() {
   }
 
   async function start(draft: ComposerDraft) {
-    if (startInFlight.current) return;
+    if (!acceptsChanges || startInFlight.current) return;
     startInFlight.current = true;
     const unknownRetry =
       failureKind === 'unknown' && commandFailure?.draft.requestId === draft.requestId;
@@ -266,12 +268,12 @@ export function ChatStarter() {
         <InlineAlert message={routeFailure.message} onRetry={() => void retryClassification()} />
       ) : null}
 
-      <AssistantGuidance catalog={targets.data} />
+      {acceptsChanges ? <AssistantGuidance catalog={targets.data} /> : null}
       <Composer
         draftKey={composerDraftKey(workspaceId ?? '', 'starter')}
         variant="assistant"
         holdSubmit={
-          !workspaceId || disconnected || targets.isError
+          !acceptsChanges || !workspaceId || disconnected || targets.isError
             ? undefined
             : navigation.isSuccess
               ? undefined
@@ -290,11 +292,13 @@ export function ChatStarter() {
         }))}
         workerEnvironments={workerEnvironments}
         disabledReason={
-          disconnected
-            ? 'OpenKit needs a connection.'
-            : targets.isError
-              ? "Couldn't load conversation agents."
-              : undefined
+          !acceptsChanges
+            ? 'This Workspace is archived, read only.'
+            : disconnected
+              ? 'OpenKit needs a connection.'
+              : targets.isError
+                ? "Couldn't load conversation agents."
+                : undefined
         }
         frozenRequestId={
           failureKind === 'unknown'

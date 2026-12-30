@@ -28,6 +28,7 @@ import {
   hasCascadePreviewSupport,
   useCascadePreview,
 } from '../chat/CascadeImpactList';
+import { useWorkspaceAcceptsChanges } from '../chat/data';
 import { WorkspaceRepositoryCard } from '../workspace/WorkspaceRepositoryCard';
 import { parseWorkspaceFreezeRefusal, WorkspaceFreezeRefusalPanel } from '../workspace-freeze';
 import {
@@ -90,8 +91,14 @@ export function GeneralSettingsScreen() {
   }
 
   const dirty = Boolean(workspace.data && displayName.trim() !== workspace.data.name);
+  const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId, workspace.data);
   const saveDisabled =
-    expired || disconnected || !dirty || updateName.isPending || !displayName.trim();
+    !acceptsChanges ||
+    expired ||
+    disconnected ||
+    !dirty ||
+    updateName.isPending ||
+    !displayName.trim();
 
   return (
     <Page>
@@ -140,7 +147,7 @@ export function GeneralSettingsScreen() {
                 label="Display name"
                 value={displayName}
                 onChange={setDisplayName}
-                isDisabled={disconnected}
+                isDisabled={disconnected || !acceptsChanges}
                 description="Shown in the sidebar and in Needs you for this Workspace."
               />
               <p className="text-xs text-fg-muted">
@@ -173,7 +180,7 @@ export function GeneralSettingsScreen() {
                 <ActionButton
                   isQuiet
                   size="sm"
-                  isDisabled={disconnected || !dirty || updateName.isPending}
+                  isDisabled={disconnected || !acceptsChanges || !dirty || updateName.isPending}
                   onPress={() => setDisplayName(workspace.data?.name ?? '')}
                 >
                   Reset
@@ -403,14 +410,93 @@ function WorkspaceLifecycleSection({
   );
 }
 
+function formatEnglishList(parts: readonly string[]): string {
+  if (parts.length <= 1) return parts[0] ?? '';
+  if (parts.length === 2) return `${parts[0]} and ${parts[1]}`;
+  return `${parts.slice(0, -1).join(', ')}, and ${parts[parts.length - 1]}`;
+}
+
 /** Summarizes Core's numeric archive preview plus who can still read the Workspace afterwards. */
 function ArchiveConsequencesSummary({ affected }: { readonly affected?: CascadeAffectedSummary }) {
-  void affected;
+  const runningGoalCount = affected ? affected.goals.filter((goal) => goal.running).length : null;
+  const runningTaskCount = affected ? affected.tasks.filter((task) => task.running).length : null;
+  const runningWorkCount = affected ? affected.runningCount : null;
+  const waitingRequestCount = affected ? affected.pendingRequests.length : null;
+  const enabledAutomations = affected?.enabledAutomationCount;
+  const connectedChannels = affected?.connectedChannelCount;
+
+  const runningParts: string[] = [];
+  if (runningGoalCount !== null && runningGoalCount > 0) {
+    runningParts.push(`${runningGoalCount} running ${runningGoalCount === 1 ? 'Goal' : 'Goals'}`);
+  }
+  if (runningTaskCount !== null && runningTaskCount > 0) {
+    runningParts.push(`${runningTaskCount} running ${runningTaskCount === 1 ? 'Task' : 'Tasks'}`);
+  }
+  if (runningWorkCount !== null && runningWorkCount > 0) {
+    runningParts.push(
+      `${runningWorkCount} running work ${runningWorkCount === 1 ? 'item' : 'items'}`
+    );
+  }
+
+  const bullets: string[] = [];
+  if (runningParts.length > 0) {
+    bullets.push(`${formatEnglishList(runningParts)} will stop, and open Sandboxes will close.`);
+  }
+  if (waitingRequestCount !== null && waitingRequestCount > 0) {
+    bullets.push(
+      `${waitingRequestCount} waiting ${waitingRequestCount === 1 ? 'request' : 'requests'} will end.`
+    );
+  }
+  if (typeof enabledAutomations === 'number') {
+    const hasAutomations = enabledAutomations > 0;
+    const automationWords = `${enabledAutomations} enabled ${enabledAutomations === 1 ? 'Automation' : 'Automations'} will stop`;
+    if (typeof connectedChannels === 'number') {
+      const hasChannels = connectedChannels > 0;
+      const channelWords = `${connectedChannels} connected ${connectedChannels === 1 ? 'Channel' : 'Channels'} will stop`;
+      if (hasAutomations && hasChannels) {
+        bullets.push(`${automationWords}, and ${channelWords}.`);
+      } else if (hasAutomations) {
+        bullets.push(`${automationWords}.`);
+      } else if (hasChannels) {
+        bullets.push(`${channelWords}.`);
+      }
+    } else if (hasAutomations) {
+      bullets.push(
+        `${automationWords}. The number of connected Channels is not known; connected Channels will also stop.`
+      );
+    } else {
+      bullets.push('The number of connected Channels is not known; connected Channels will stop.');
+    }
+  } else if (affected !== undefined) {
+    bullets.push('Enabled Automations and connected Channels will stop.');
+  }
+
+  const noRunningWorkOrRequests =
+    affected !== undefined && runningParts.length === 0 && waitingRequestCount === 0;
+
   return (
     <section
       aria-label="What archiving changes"
       className="flex flex-col gap-1.5 rounded-ok border border-separator bg-sunken/40 p-3 text-xs text-fg-muted"
     >
+      {affected === undefined ? (
+        <p className="text-fg">
+          Enabled Automations and connected Channels will stop. Open Sandboxes will also close.
+        </p>
+      ) : bullets.length === 0 ? (
+        <p className="text-fg">Nothing is running in this Workspace right now.</p>
+      ) : (
+        <>
+          {noRunningWorkOrRequests ? (
+            <p className="text-fg">No work or waiting requests are running right now.</p>
+          ) : null}
+          <ul className="flex list-disc flex-col gap-1 pl-4 text-fg">
+            {bullets.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        </>
+      )}
       <p>
         After archiving, this Workspace is archived, read only. Members and administrators who have
         access can still read earlier Threads, Knowledge pages, and Artifacts.
@@ -681,7 +767,9 @@ export function ReopenWorkspaceDialog({
 
   const automationLine =
     typeof enabledAutomations === 'number'
-      ? `${enabledAutomations} ${enabledAutomations === 1 ? 'Automation is' : 'Automations are'} enabled and will run again at ${enabledAutomations === 1 ? 'its' : 'their'} next scheduled time.`
+      ? enabledAutomations === 0
+        ? 'No Automations are enabled right now.'
+        : `${enabledAutomations} ${enabledAutomations === 1 ? 'Automation is' : 'Automations are'} enabled and will run again at ${enabledAutomations === 1 ? 'its' : 'their'} next scheduled time.`
       : 'Enabled Automations will run again at their next scheduled time.';
 
   return (

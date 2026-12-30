@@ -47,6 +47,7 @@ import {
   useSendTurn,
   useThread,
   useThreadDashboard,
+  useWorkspaceAcceptsChanges,
   useWorkspaces,
 } from './data';
 import type { GoalMentionDelivery } from './ItemView';
@@ -364,6 +365,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       state.variables.turnId === activeTurn?.id
   );
   const { failed: disconnected } = useConnection();
+  const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId);
   const panelHost = useRef<HTMLDivElement>(null);
   const phone = !usePersistentNavigation();
   const sheets = useTimelineSheets();
@@ -427,20 +429,23 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
           (target) => target.kind === 'goal-coordinator' && target.availability === 'available'
         );
 
-  const composerDisabledReason = disconnected
-    ? 'OpenKit needs a connection.'
-    : submissionFailureKind === 'kept' &&
-        (latestTurn?.status === 'running' || latestTurn?.status === 'pending')
-      ? timelineCopy.keepDraft
-      : targets.isError
-        ? "Couldn't load conversation agents."
-        : candidateUnavailable
-          ? 'The selected candidate is unavailable or has changed.'
-          : hasCandidateInput && !unfinishedSubmission && candidate.isFetching
-            ? 'Checking the selected candidate.'
-            : undefined;
+  const composerDisabledReason = !acceptsChanges
+    ? 'This Workspace is archived, read only.'
+    : disconnected
+      ? 'OpenKit needs a connection.'
+      : submissionFailureKind === 'kept' &&
+          (latestTurn?.status === 'running' || latestTurn?.status === 'pending')
+        ? timelineCopy.keepDraft
+        : targets.isError
+          ? "Couldn't load conversation agents."
+          : candidateUnavailable
+            ? 'The selected candidate is unavailable or has changed.'
+            : hasCandidateInput && !unfinishedSubmission && candidate.isFetching
+              ? 'Checking the selected candidate.'
+              : undefined;
 
   async function submitConversation(draft: ComposerDraft) {
+    if (!acceptsChanges) return;
     const original = submission?.variables?.draft;
     const unknownRetry =
       submissionFailureKind === 'unknown' && original?.requestId === draft.requestId;
@@ -849,7 +854,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   onRetry={candidateContextMatches ? () => void candidate.refetch() : undefined}
                 />
               ) : null}
-              {mode === 'chat' && !isGoalConversation ? (
+              {mode === 'chat' && !isGoalConversation && acceptsChanges ? (
                 <AssistantGuidance catalog={targets.data} />
               ) : null}
               {candidateLoading ? (

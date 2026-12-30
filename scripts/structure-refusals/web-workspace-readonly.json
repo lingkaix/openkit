@@ -1,0 +1,14 @@
+[
+  {
+    "scope": "apps/web/src/screens/settings/GeneralSettingsScreen.tsx",
+    "literal": "ExtendedCascadeSummary",
+    "allowedModules": [],
+    "message": "CascadeAffectedSummary in @openkit/app-api-schemas owns enabledAutomationCount and connectedChannelCount; do not reintroduce a local shim."
+  },
+  {
+    "scope": "apps/web/src/screens/account/InvitationsPanel.tsx",
+    "literal": "authorizedName",
+    "allowedModules": [],
+    "message": "Core projects workspaceName and inviterName on WorkspaceInvitationProjection; do not join workspace.list for My invitations row labels."
+  }
+]
