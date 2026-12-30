@@ -27,7 +27,7 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { issueToken } from '../test-support/outside-agent.js';
-import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
+import { openOperator, placeVaultKey, registerTool } from '../test-support/stored-credentials.js';
 import { supplyCommands } from '../test-support/supply-commands.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
@@ -203,6 +203,90 @@ it.each(['revoked', 'expired'])(
   },
   180_000
 );
+
+it('lets a member mask only an existing shared MCP entry and checks configure again on replay', async () => {
+  const { administrator, member, workspaceId } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  await placeVaultKey(dataRoot);
+  let core = await startCore({ dataRoot, mode: 'server' });
+  try {
+    const operator = await openOperator(core, administrator);
+    const { mcpId, readSet: serverSet } = await registerTool(
+      core,
+      operator,
+      { kind: 'server' },
+      'https://notes.example.test/mcp'
+    );
+    const read = async () =>
+      ok(await core.call('catalog.shared-mcp-list', { workspaceId }, member.session));
+    const edit = (input: Record<string, unknown>) =>
+      callBound(core, 'catalog.shared-mcp-set-disabled', input, member.session);
+    const before = await read();
+    expect(before.items).toMatchObject([{ id: mcpId, disabled: false }]);
+    const disable = {
+      workspaceId,
+      mcpId,
+      disabled: true,
+      expectedReadSet: before.readSet,
+      requestId: randomUUID(),
+    };
+    const saved = ok(await edit(disable));
+    expect(ok(await edit(disable))).toEqual(saved);
+    const masked = await read();
+    expect(masked.items).toMatchObject([{ id: mcpId, disabled: true }]);
+    expect(masked.revision).toBe(before.revision + 1);
+    ok(
+      await edit({
+        ...disable,
+        disabled: false,
+        expectedReadSet: masked.readSet,
+        requestId: randomUUID(),
+      })
+    );
+    const restored = await read();
+    expect(restored.items).toEqual(before.items);
+    expect(restored.revision).toBe(masked.revision + 1);
+    expect(ok(await core.call('administration.server-mcp-list', {}, operator)).readSet).toEqual(
+      serverSet
+    );
+    const fresh = { ...disable, requestId: randomUUID(), expectedReadSet: restored.readSet };
+    expect((await edit({ ...fresh, mcpId: 'not-supplied' })).status).toBe(404);
+    expect((await read()).readSet).toEqual(restored.readSet);
+    await core.stop();
+    await arrangePolicy(dataRoot, administrator.userId, [
+      {
+        id: 'prohibit-member-mask',
+        effect: 'prohibit',
+        scope: {
+          subjects: [{ kind: 'human', id: member.userId }],
+          actions: ['workspace.configure'],
+          resources: [
+            {
+              kind: 'container',
+              container: {
+                owner: { kind: 'workspace', workspaceId },
+                kind: 'workspace',
+                id: workspaceId,
+              },
+            },
+          ],
+        },
+        lifetime: { anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' } },
+      },
+    ]);
+    core = await startCore({ dataRoot, mode: 'server' });
+    const restricted = await read();
+    expect((await edit(disable)).status).toBe(403);
+    expect(
+      (await edit({ ...disable, requestId: randomUUID(), expectedReadSet: restricted.readSet }))
+        .status
+    ).toBe(403);
+    expect(await read()).toEqual(restricted);
+    expect(restricted.items).toEqual(before.items);
+  } finally {
+    await core.stop();
+  }
+}, 120_000);
 
 it('keeps the Workspace lifecycle check for a signed-in administrator', async () => {
   const { workspaceId, administrator, owner } = team;
@@ -2137,6 +2221,78 @@ it('refuses single and bundled catalog reviews after only Server Policy advances
     held.currentRevisionId
   );
   await restarted.stop();
+}, 120_000);
+
+it('checks the administrator’s own User container even with unrestricted Server access', async () => {
+  const { administrator, owner } = team;
+  const dataRoot = await copyRoot(team.dataRoot);
+  const { userId, session } = administrator;
+  const scope = { scopeKind: 'user', ownerId: userId } as const;
+  const key = { ...scope, kind: 'user.preferences', instanceId: 'default' } as const;
+  let core = await startCore({ dataRoot, mode: 'server' });
+  try {
+    await issueToken(core, administrator, owner, { scope: 'server-admin' });
+    const prior = await readStandingConfig(core, session, key);
+    const head = await applyStandingConfig(
+      core,
+      session,
+      key,
+      {
+        ...(prior.document ?? { schemaVersion: 1, workspaces: [] }),
+        knowledgeMaintenance: {
+          enabled: false,
+          schedule: { enabled: true },
+          reviewRequiredPageIds: ['restricted-admin-marker'],
+        },
+      },
+      prior,
+      'Verify the User container restriction.'
+    );
+    const requests = [
+      ['config.read', { key }],
+      ['config.list', scope],
+      ['config.list-revisions', { key }],
+      [
+        'config.validate',
+        {
+          key,
+          expectedRevisionId: head.currentRevisionId,
+          text: JSON.stringify(head.document),
+          remove: false,
+        },
+      ],
+      ['config.export', { key }],
+      ['config.bundle-export', scope],
+    ] as const;
+    for (const [op, input] of requests) ok(await core.call(op, input, session));
+    await core.stop();
+    await arrangePolicy(dataRoot, userId, [
+      {
+        id: 'prohibit-admin-own-user',
+        effect: 'prohibit',
+        scope: {
+          subjects: [{ kind: 'human', id: userId }],
+          actions: ['api.call'],
+          resources: [
+            {
+              kind: 'container',
+              container: { owner: { kind: 'user', userId }, kind: 'user', id: userId },
+            },
+          ],
+        },
+        lifetime: { anchor: { owner: { kind: 'server' }, kind: 'server', id: 'server' } },
+      },
+    ]);
+    core = await startCore({ dataRoot, mode: 'server' });
+    ok(await core.call('config.list', { scopeKind: 'server', ownerId: 'server' }, session));
+    for (const [op, input] of requests) {
+      const reply = await core.call(op, input, session);
+      expect(reply.status, op).toBe(403);
+      expect(reply.raw).not.toContain('restricted-admin-marker');
+    }
+  } finally {
+    await core.stop();
+  }
 }, 120_000);
 
 it('withholds repository history and source summaries after replacement without hiding unrelated exports', async () => {
