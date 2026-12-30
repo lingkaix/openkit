@@ -313,14 +313,9 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     const userId = allocateEntityId('usr');
     seedUser(userId, 'session-owner@example.invalid');
 
-    const { initialSnapshot } = loadStartupBootAndConfig({
+    const { initialSnapshot, runtimeConfig } = loadStartupBootAndConfig({
       dataRoot,
       env: { OPENKIT_CORE_MODE: 'server', BETTER_AUTH_SECRET: 's'.repeat(32) },
-      hasActiveS2Config: true,
-    });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot,
     });
     let publishCalls = 0;
     let activePublishes = 0;
