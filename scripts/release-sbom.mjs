@@ -43,7 +43,8 @@ export function bomFromOsv(report, { stripPrefix = '' } = {}) {
         !/^pkg:[a-z][a-z0-9.+-]*\//u.test(value.purl)
       )
         throw new SbomRefusal('Incomplete native package identity');
-      if (purlVersion(value.purl) !== value.version)
+      const version = purlVersion(value.purl);
+      if (!matchesNativeVersion(value, version))
         throw new SbomRefusal('Native purl version mismatch');
       let component = components.get(value.purl);
       if (!component) {
@@ -51,7 +52,7 @@ export function bomFromOsv(report, { stripPrefix = '' } = {}) {
           type: 'library',
           'bom-ref': value.purl,
           name: value.os_package_name ?? value.name,
-          version: value.version,
+          version,
           purl: value.purl,
           evidence: { occurrences: [] },
         };
@@ -66,6 +67,22 @@ export function bomFromOsv(report, { stripPrefix = '' } = {}) {
   for (const component of ordered)
     component.evidence.occurrences.sort((a, b) => a.location.localeCompare(b.location));
   return { bomFormat: 'CycloneDX', specVersion: '1.6', version: 1, components: ordered };
+}
+
+/** OSV's Debian purl names the installed binary. Its source qualifiers describe the lookup pair. */
+function matchesNativeVersion(value, version) {
+  if (!value.purl.startsWith('pkg:deb/debian/')) return value.version === version;
+  const url = new URL(value.purl);
+  const binary = /^deb\/debian\/([^/@]+)@[^/@]+$/u.exec(url.pathname);
+  if (!binary || decodeURIComponent(binary[1]) !== value.os_package_name) return false;
+  const names = url.searchParams.getAll('source');
+  const versions = url.searchParams.getAll('sourceversion');
+  return (
+    names.length <= 1 &&
+    versions.length <= 1 &&
+    (names[0] ?? value.os_package_name) === value.name &&
+    (versions[0] ?? version) === value.version
+  );
 }
 
 const sha256 = /^sha256:[a-f0-9]{64}$/u;
@@ -436,10 +453,28 @@ function imageBom(image, digest, identity) {
     reference: `${image}@${digest}`,
   });
 }
-/** Produce eight checksum-bound SBOM attachments from the selected published image/archive subjects. */
+/** The main candidate has inspected indexes, not tag publication records. */
+function candidateRecords(path, { repository, tag, sha }) {
+  const registry = JSON.parse(readFileSync(path, 'utf8'));
+  if (registry.repository !== repository || registry.tag !== tag || registry.sha !== sha)
+    throw new SbomRefusal('Candidate registry binding refused');
+  return registry.images.map(({ candidate, inspectedDigest }) => {
+    if (
+      candidate.repository !== repository ||
+      candidate.tag !== tag ||
+      candidate.sha !== sha ||
+      candidate.digest !== inspectedDigest
+    )
+      throw new SbomRefusal('Candidate image binding refused');
+    return candidate;
+  });
+}
+
+/** Produce eight checksum-bound SBOM attachments from the selected image/archive subjects. */
 export async function generateReleaseSboms({
   repoRoot = process.cwd(),
   recordsDir,
+  registryPath,
   assetsDir,
   repository,
   tag,
@@ -456,9 +491,11 @@ export async function generateReleaseSboms({
   )
     throw new SbomRefusal('Release source identity refused');
   const catalog = releaseImages();
-  const records = readdirSync(recordsDir)
-    .filter((name) => name.endsWith('.json'))
-    .map((name) => JSON.parse(readFileSync(join(recordsDir, name), 'utf8')));
+  const records = registryPath
+    ? candidateRecords(registryPath, { repository, tag, sha })
+    : readdirSync(recordsDir)
+        .filter((name) => name.endsWith('.json'))
+        .map((name) => JSON.parse(readFileSync(join(recordsDir, name), 'utf8')));
   if (
     records.length !== catalog.length ||
     new Set(records.map((record) => record.id)).size !== catalog.length
@@ -593,6 +630,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         repository: { type: 'string' },
         tag: { type: 'string' },
         records: { type: 'string' },
+        registry: { type: 'string' },
         assets: { type: 'string' },
         output: { type: 'string' },
       },
@@ -601,9 +639,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const bom = rootfsBom(values);
       mkdirSync(resolve(values.output, '..'), { recursive: true });
       writeFileSync(values.output, `${JSON.stringify(bom, null, 2)}\n`, { flag: 'wx' });
-    } else if (mode === 'release')
+    } else if (mode === 'release' || mode === 'candidate')
       await generateReleaseSboms({
-        recordsDir: resolve(values.records),
+        ...(mode === 'candidate'
+          ? { registryPath: resolve(values.registry) }
+          : { recordsDir: resolve(values.records) }),
         assetsDir: resolve(values.assets),
         repository: values.repository,
         tag: values.tag,
@@ -619,7 +659,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
         sha: values.sha,
       });
       writeFileSync(values.output, provenanceSubjects({ manifest, assetsDir }), { flag: 'wx' });
-    } else throw new SbomRefusal('Select rootfs, release or subjects mode');
+    } else throw new SbomRefusal('Select rootfs, candidate, release or subjects mode');
   } catch (error) {
     console.error('Release SBOM generation refused; no private input was printed');
     if (error instanceof SbomRefusal) console.error(`Reason: ${error.message}`);

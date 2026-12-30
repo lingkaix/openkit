@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { parseArgs } from 'node:util';
 import { parse } from 'yaml';
 import { candidateMatrix } from '../scripts/release-candidate.mjs';
 import { candidateJobs, publicationInputsAt } from '../scripts/release-publication-check.mjs';
@@ -985,7 +986,7 @@ test('artifact reuse refuses malformed or ambiguous successful proof before publ
   }
 });
 
-/** Evaluate the finite GitHub job expressions with synthetic event contexts only. */
+/** Evaluate the finite GitHub job and step expressions with synthetic event contexts only. */
 function jobRuns(id, event, ref, gate = '', overrides = {}, status = {}) {
   const tag = ref.startsWith('refs/tags/');
   const applicable = tag ? 'success' : 'skipped';
@@ -999,8 +1000,11 @@ function jobRuns(id, event, ref, gate = '', overrides = {}, status = {}) {
     ])
   );
   Object.assign(needs, overrides);
-  const condition = workflow.jobs[id].if ?? 'true';
-  if (!/\b(?:always|cancelled|success|failure)\(/u.test(condition) && status.ancestorSkipped)
+  const condition = (typeof id === 'string' ? workflow.jobs[id] : id).if ?? 'true';
+  if (
+    !/\b(?:always|cancelled|success|failure)\(/u.test(condition) &&
+    (status.ancestorSkipped || status.failed)
+  )
     return false;
   return Boolean(
     new Function(
@@ -1011,6 +1015,8 @@ function jobRuns(id, event, ref, gate = '', overrides = {}, status = {}) {
       'startsWith',
       'always',
       'cancelled',
+      'success',
+      'failure',
       'needs',
       `return (${condition.replace(/needs\.([a-z0-9-]+)/g, "needs['$1']")});`
     )(
@@ -1021,6 +1027,8 @@ function jobRuns(id, event, ref, gate = '', overrides = {}, status = {}) {
       (value, prefix) => value.startsWith(prefix),
       () => true,
       () => Boolean(status.cancelled),
+      () => !status.failed && !status.cancelled && !status.ancestorSkipped,
+      () => Boolean(status.failed),
       needs
     )
   );
@@ -1761,19 +1769,42 @@ test('Web browser jobs keep their siblings and diagnostics and gate one candidat
 test('registry admission runs only after the complete gates, with read-only package authority', () => {
   const job = workflow.jobs['candidate-registry'];
   assert.deepEqual(job.permissions, { contents: 'read', actions: 'read', packages: 'read' });
-  assert.deepEqual(job.needs, [
-    'candidate-plan',
+  assert.deepEqual(job.needs.toSorted(), [
+    'app-image-admin-recovery',
     'candidate-app-index',
+    'candidate-plan',
     'l0-l2',
     'nano-core-e2e',
-    'web-e2e',
-    'smoke',
-    'app-image-admin-recovery',
     'nanohost-installer',
+    'qualify-nanohost',
+    'smoke',
+    'web-e2e',
   ]);
-  for (const prerequisite of job.needs.filter((n) => n !== 'candidate-plan'))
-    assert.ok(job.if.includes(`needs.${prerequisite}.result == 'success'`));
-  assert.equal(job.if.includes('||'), false, 'no second way in beside the complete gates');
+  const selected = Object.fromEntries(job.needs.map((id) => [id, { result: 'success' }]));
+  selected['candidate-plan'].outputs = { enabled: 'true', direct: 'false' };
+  for (const [event, ref] of [
+    ['push', 'refs/heads/main'],
+    ['workflow_dispatch', 'refs/heads/main'],
+    ['workflow_dispatch', 'refs/heads/release/v0.2.0-rc.9'],
+  ]) {
+    const runs = (overrides) =>
+      jobRuns('candidate-registry', event, ref, event === 'push' ? '' : 'full', {
+        ...selected,
+        ...overrides,
+      });
+    assert.equal(runs({}), true, ref);
+    assert.equal(runs({ 'candidate-plan': { outputs: { enabled: 'false' } } }), false);
+    for (const id of job.needs.filter((name) => name !== 'candidate-plan')) {
+      for (const result of ['failure', 'skipped', 'cancelled']) {
+        const qualificationNotRequired = ref !== 'refs/heads/main' && id === 'qualify-nanohost';
+        assert.equal(
+          runs({ [id]: { result } }),
+          qualificationNotRequired,
+          `${ref} ${id} ${result}`
+        );
+      }
+    }
+  }
   const inspect = step(job, 'Inspect retained candidate indexes and immutable release identities');
   assert.match(inspect.run, /release-registry-evidence.mjs/);
   assert.equal(inspect.env.GITHUB_TOKEN, actionExpression('secrets.GITHUB_TOKEN'));
@@ -1781,6 +1812,88 @@ test('registry admission runs only after the complete gates, with read-only pack
   assert.equal(retain.with.name, 'registry-admission-$' + '{{ github.run_attempt }}');
   assert.equal(retain.with['if-no-files-found'], 'error');
   assert.ok(!job.steps.some((s) => s.uses?.startsWith('docker/build-push-action@')));
+});
+
+test('main prerelease admission requires SBOM generation from the inspected indexes and qualified assets', () => {
+  const job = workflow.jobs['candidate-registry'];
+  const generate = job.steps.find((s) => s.run?.includes('scripts/release-sbom.mjs'));
+  assert.ok(generate, 'The registry gate must exercise the release SBOM CLI');
+  const inspect = step(job, 'Inspect retained candidate indexes and immutable release identities');
+  const retain = step(job, 'Retain exact-P registry admission evidence');
+  const download = job.steps.find(
+    (s) =>
+      s.uses?.startsWith('actions/download-artifact@') &&
+      s.with.name === `release-portable-assets-${actionExpression('github.run_attempt')}`
+  );
+  assert.ok(download, 'Use the portable assets from this attempt');
+  const main = 'refs/heads/main';
+  const scanner = job.steps.find((s) => s.run?.includes('scripts/install-security-tools.mjs'));
+  assert.ok(scanner, 'Provision the pinned scanner on the prerelease path');
+  const inputs = [scanner, download];
+  for (const [event, gate] of [
+    ['push', ''],
+    ['workflow_dispatch', 'full'],
+    ['workflow_dispatch', 'release-gate'],
+  ]) {
+    const runs = (entry, direct, failed = false) =>
+      jobRuns(
+        entry,
+        event,
+        main,
+        gate,
+        {
+          'candidate-plan': { outputs: { enabled: 'true', direct } },
+        },
+        { failed }
+      );
+    for (const entry of [...inputs, generate]) {
+      assert.equal(runs(entry, 'false'), true, entry.name);
+      assert.equal(runs(entry, 'true'), false, entry.name);
+    }
+    assert.equal(runs(retain, 'false'), true);
+    assert.equal(runs(retain, 'false', true), false, 'Failed generation cannot retain admission');
+  }
+  for (const entry of [...inputs, generate]) {
+    assert.equal(
+      jobRuns(entry, 'workflow_dispatch', 'refs/heads/release/v0.2.0-rc.9', 'full', {
+        'candidate-plan': { outputs: { enabled: 'true', direct: 'false' } },
+      }),
+      false,
+      entry.name
+    );
+    assert.ok(!entry['continue-on-error']);
+  }
+  assert.ok(!job['continue-on-error']);
+  const before = job.steps.slice(0, job.steps.indexOf(generate));
+  assert.ok([inspect, ...inputs].every((entry) => before.includes(entry)));
+  assert.ok(job.steps.indexOf(generate) < job.steps.indexOf(retain));
+  assert.equal(generate.env.CANDIDATE_TAG, actionExpression('needs.candidate-plan.outputs.tag'));
+  // Capture the expanded arguments and return a failing CLI status without touching the registry.
+  const env = {
+    GITHUB_REPOSITORY: 'example/openkit',
+    GITHUB_SHA: 'a'.repeat(40),
+    CANDIDATE_TAG: 'v0.2.0-rc.10',
+  };
+  const failure = spawnSync(
+    'bash',
+    ['-ec', `node() { printf '%s\\n' "$@"; return 7; }\n${generate.run}`],
+    { env, encoding: 'utf8' }
+  );
+  assert.equal(failure.status, 7, failure.stderr);
+  const [cli, mode, ...args] = failure.stdout.trimEnd().split('\n');
+  assert.equal(cli, 'scripts/release-sbom.mjs');
+  assert.equal(mode, 'candidate');
+  const expected = {
+    registry: retain.with.path,
+    assets: download.with.path,
+    repository: env.GITHUB_REPOSITORY,
+    tag: env.CANDIDATE_TAG,
+    sha: env.GITHUB_SHA,
+  };
+  const options = Object.fromEntries(
+    Object.keys(expected).map((name) => [name, { type: 'string' }])
+  );
+  assert.deepEqual({ ...parseArgs({ args, options }).values }, expected);
 });
 
 test('the bootstrap jobs run for every push, tag and dispatch gate except the job-local pull request path', () => {

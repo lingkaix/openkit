@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 
-const { bomFromOsv, imageInventory } = await import(
+const { assertSbom, bomFromOsv, imageInventory } = await import(
   pathToFileURL(join(process.cwd(), 'scripts/release-sbom.mjs')).href
 );
 
@@ -84,6 +84,88 @@ test('CycloneDX 1.6 preserves native Node and OS identities without ecosystem re
   }
 });
 
+// OSV 2.8.1 on Debian 13 dpkg entries with package names replaced.
+// The scanner reports the source version and the purl identifies the installed binary.
+const epoch = {
+  name: 'example-tools',
+  os_package_name: 'example-bin',
+  version: '2.41.5-0+deb13u1',
+  ecosystem: 'Debian:13',
+  purl: 'pkg:deb/debian/example-bin@1:2.41.5-0%2Bdeb13u1?arch=amd64&distro=trixie&source=example-tools&sourceversion=2.41.5-0%2Bdeb13u1',
+};
+const binNMU = {
+  name: 'example-shell',
+  os_package_name: 'example-shell',
+  version: '5.2.37-2',
+  ecosystem: 'Debian:13',
+  purl: 'pkg:deb/debian/example-shell@5.2.37-2%2Bb10?arch=amd64&distro=trixie&source=example-shell&sourceversion=5.2.37-2',
+};
+
+function debianReport(identity) {
+  const report = nativeReport();
+  report.results[1].packages[0].package = { ...identity };
+  return report;
+}
+
+function verifyBinary(report, identity, binaryVersion) {
+  const bom = bomFromOsv(report);
+  const subject = {
+    kind: 'image',
+    id: 'worker-common',
+    platform: 'linux/amd64',
+    sha: 'a'.repeat(40),
+  };
+  bom.metadata = {
+    properties: [
+      { name: 'openkit:artifact-source', value: 'image:worker-common:linux/amd64' },
+      { name: 'openkit:platform', value: subject.platform },
+      { name: 'openkit:source-commit', value: subject.sha },
+    ],
+  };
+  const projected = component(bom, identity.purl);
+  assert.equal(projected.version, binaryVersion);
+  assert.equal(projected.name, identity.os_package_name);
+  assert.equal(assertSbom(bom, subject), bom);
+  projected.version = identity.version;
+  assert.throws(() => assertSbom(bom, subject), { message: 'SBOM package identity refused' });
+}
+
+// The expected versions come from the installed binary records used to produce the report.
+for (const [kind, identity, binaryVersion] of [
+  ['epoch', epoch, '1:2.41.5-0+deb13u1'],
+  ['binNMU', binNMU, '5.2.37-2+b10'],
+]) {
+  test(`Debian ${kind} retains the installed binary version and exact purl through image verification`, () => {
+    verifyBinary(debianReport(identity), identity, binaryVersion);
+  });
+}
+
+test('Debian binary and source identities must agree without ambiguous qualifiers', () => {
+  for (const [reason, identity] of [
+    ['missing source version', { ...binNMU, purl: binNMU.purl.split('&sourceversion=')[0] }],
+    ['binary name', { ...epoch, os_package_name: 'another-bin' }],
+    ['source name', { ...epoch, name: 'another-source' }],
+    [
+      'source version',
+      { ...epoch, purl: epoch.purl.replace('sourceversion=2', 'sourceversion=3') },
+    ],
+    ['ambiguous source', { ...epoch, purl: `${epoch.purl}&source=another-source` }],
+    ['ambiguous version', { ...binNMU, purl: `${binNMU.purl}&sourceversion=5.2.37-3` }],
+  ]) {
+    assert.throws(
+      () => bomFromOsv(debianReport(identity)),
+      { message: 'Native purl version mismatch' },
+      reason
+    );
+  }
+});
+
+test('an npm version must still match its purl in a mixed native inventory', () => {
+  const report = nativeReport();
+  report.results[0].packages[0].package.version = '1.4.1';
+  assert.throws(() => bomFromOsv(report), { message: 'Native purl version mismatch' });
+});
+
 test('one purl groups source occurrences while qualified siblings remain separate', () => {
   const report = nativeReport();
   const repeated = structuredClone(report.results[1]);
@@ -152,15 +234,14 @@ test('missing or empty selected-artifact inventory refuses instead of emitting a
   }
 });
 
-test('image inventory records installed JavaScript packages beside OS packages', () => {
+function inventoryFromDpkg(osRelease, status) {
   const directory = mkdtempSync(join(tmpdir(), 'openkit-image-inventory-'));
   try {
     // A minimal docker-save archive: one layer with a dpkg database and one global npm package.
     const root = join(directory, 'root');
     const files = {
-      'etc/os-release': 'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n',
-      'var/lib/dpkg/status':
-        'Package: adduser\nStatus: install ok installed\nArchitecture: all\nVersion: 3.134\n\n',
+      'etc/os-release': osRelease,
+      'var/lib/dpkg/status': status,
       'usr/local/lib/node_modules/left-pad/package.json': '{"name":"left-pad","version":"1.3.0"}\n',
     };
     for (const [path, content] of Object.entries(files)) {
@@ -190,18 +271,47 @@ test('image inventory records installed JavaScript packages beside OS packages',
     const archive = join(directory, 'image.tar');
     tar(['-C', image, '-cf', archive, 'manifest.json', 'config.json', 'layer.tar']);
 
-    const purls = bomFromOsv(imageInventory(['--archive', archive])).components.map(
-      (entry) => entry.purl
-    );
-    assert.ok(
-      purls.some((purl) => purl.startsWith('pkg:npm/left-pad@1.3.0')),
-      'npm inventory'
-    );
-    assert.ok(
-      purls.some((purl) => purl.startsWith('pkg:deb/debian/adduser@3.134')),
-      'OS inventory'
-    );
+    return imageInventory(['--archive', archive]);
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
+}
+
+test('image inventory records installed JavaScript packages beside OS packages', () => {
+  const report = inventoryFromDpkg(
+    'ID=debian\nVERSION_ID="12"\nVERSION_CODENAME=bookworm\n',
+    'Package: adduser\nStatus: install ok installed\nArchitecture: all\nVersion: 3.134\n\n'
+  );
+  const purls = bomFromOsv(report).components.map((entry) => entry.purl);
+  assert.ok(
+    purls.some((purl) => purl.startsWith('pkg:npm/left-pad@1.3.0')),
+    'npm inventory'
+  );
+  assert.ok(
+    purls.some((purl) => purl.startsWith('pkg:deb/debian/adduser@3.134')),
+    'OS inventory'
+  );
+});
+
+test('image inventory retains a binary version unrelated to its Debian source version', () => {
+  const report = inventoryFromDpkg(
+    'ID=debian\nVERSION_ID="13"\nVERSION_CODENAME=trixie\n',
+    `Package: example-driver
+Status: install ok installed
+Architecture: amd64
+Version: 4:14.2.0-1
+Source: example-defaults (1.220)
+Description: fixture
+
+`
+  );
+  const installed = report.results.find((result) => result.source.path === '/var/lib/dpkg/status');
+  const identity = installed.packages[0].package;
+  assert.equal(identity.version, '1.220');
+  assert.equal(identity.os_package_name, 'example-driver');
+  assert.equal(
+    identity.purl,
+    'pkg:deb/debian/example-driver@4:14.2.0-1?arch=amd64&distro=trixie&source=example-defaults&sourceversion=1.220'
+  );
+  verifyBinary(report, identity, '4:14.2.0-1');
 });
