@@ -122,7 +122,11 @@ export async function stageOriginal(
   const assessed = await assessing;
   expect(assessed.status()).toBe(201);
   const judgement = JudgementRecordSchema.parse((await assessed.json()).judgement);
-  await expect(assessment.getByText('Keep this original.', { exact: true })).toBeVisible();
+  await expect(
+    assessment
+      .getByRole('list', { name: 'Judgement history' })
+      .getByText('Keep this original.', { exact: true })
+  ).toBeVisible();
   await history.getByRole('button', { name: 'Add exact version to comparison' }).click();
   const comparison = page.getByRole('region', { name: 'Artifact comparisons' });
   const creating = page.waitForResponse(
