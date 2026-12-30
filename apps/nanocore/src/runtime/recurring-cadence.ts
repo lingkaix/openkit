@@ -63,7 +63,7 @@ export function recurringPrefixThrough(
     return {
       count: lastMonth - firstMonth + 1,
       last,
-      next: nextOrNull(timing, last),
+      next: nextRecurringNominal(timing, last),
     };
   }
   // An unsafe millisecond step is larger than the complete supported calendar. Only
@@ -73,7 +73,7 @@ export function recurringPrefixThrough(
   const step = intervalStep(timing.intervalSeconds!);
   const count = Math.floor((through - first) / step) + 1;
   const last = first + (count - 1) * step;
-  return { count, last: checkedDate(last).getTime(), next: nextOrNull(timing, last) };
+  return { count, last: checkedDate(last).getTime(), next: nextRecurringNominal(timing, last) };
 }
 
 /** Validates immutable range coverage without granting live actor or admission authority. */

@@ -1,0 +1,7 @@
+[
+  {
+    "scope": "apps/nanocore/src/runtime/recurring-cadence.ts",
+    "symbol": "nextOrNull",
+    "allowedModules": []
+  }
+]
