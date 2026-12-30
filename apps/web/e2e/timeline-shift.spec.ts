@@ -72,6 +72,10 @@ async function phonePositions(page: Page) {
     help: await position('button[aria-keyshortcuts="Control+Shift+5"]'),
     timeline: await position('.ok-timeline'),
     run: await position('article[data-timeline-entry]'),
+    answer: await page
+      .getByRole('article')
+      .getByText('The work is done.', { exact: true })
+      .evaluate((node) => node.getBoundingClientRect().y),
   };
 }
 
