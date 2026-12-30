@@ -18,16 +18,16 @@ import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { readTeamToolSupply } from '../runtime/team-tools.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
-import type { StorageWriteTx } from './control-store.js';
 import { workspaceLiveDir } from './fs-layout.js';
-import type { StorageCaller } from './storage-caller.js';
 import {
   createStorageFixture,
+  initializeFixturePolicy,
   readFixtureSupplySet,
   type StorageFixture,
+  seedFixtureSession,
+  seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 
 // S2 §4.8, A-STO-43, d762defc: live SQLite Supply snapshot projection via projectCommittedSupplyMcpSnapshot,
@@ -54,30 +54,15 @@ function wrapDbSql(db: StorageFixture['workspace']): ConfigSqlHandle {
   };
 }
 
-function seedFixturePolicies(fixture: StorageFixture): void {
-  const wrapTx = (db: StorageFixture['core']): StorageWriteTx =>
-    ({
-      get: (sql: string, ...params: unknown[]) => db.prepare(sql).get(...params),
-      all: (sql: string, ...params: unknown[]) => db.prepare(sql).all(...params),
-      run: (sql: string, ...params: unknown[]) => db.prepare(sql).run(...params),
-      exec: (sql: string) => db.exec(sql),
-    }) as unknown as StorageWriteTx;
-  ensureInitialPolicyRevisionInTx(wrapTx(fixture.core), { kind: 'server' });
-  ensureInitialPolicyRevisionInTx(wrapTx(fixture.workspace), {
-    kind: 'workspace',
-    workspaceId: fixture.workspaceId,
-  });
-}
-
-function makeAdminContext(userId: string): Extract<AdmittedOperationContext, { kind: 'public' }> {
+function makeAdminContext(
+  fixture: StorageFixture,
+  userId: string
+): Extract<AdmittedOperationContext, { kind: 'public' }> {
+  seedFixtureUsers(fixture);
+  initializeFixturePolicy(fixture);
   return {
-    kind: 'public',
+    ...seedFixtureSession(fixture.dataRoot, userId, 'administrator'),
     delivery: 'human',
-    modelRole: null,
-    actor: { kind: 'local', userId },
-    actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator: true } satisfies StorageCaller,
-    scope: { kind: 'server' },
     signal: new AbortController().signal,
   };
 }
@@ -87,7 +72,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([adminId]);
     fixtures.push(fixture);
-    seedFixturePolicies(fixture);
+    const ctx = makeAdminContext(fixture, adminId);
     const { dataRoot, workspaceId } = fixture;
 
     // Seed workspace.settings/default in Workspace SQLite so publishActiveWorkspaceConfigFromS2Storage
@@ -113,7 +98,6 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
 
     const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createCatalogOperationImplementations({ dataRoot, runtimeConfig });
-    const ctx = makeAdminContext(adminId);
     const runWs = <T>(fn: () => Promise<T>) =>
       withWorkerWorkspaceMembership(
         { dataRoot },
@@ -254,12 +238,11 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([adminId]);
     fixtures.push(fixture);
-    seedFixturePolicies(fixture);
+    const ctx = makeAdminContext(fixture, adminId);
     const { dataRoot, workspaceId } = fixture;
 
     const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createCatalogOperationImplementations({ dataRoot, runtimeConfig });
-    const ctx = makeAdminContext(adminId);
     const signal = new AbortController().signal;
     const runWs = <T>(fn: () => Promise<T>) =>
       withWorkerWorkspaceMembership(

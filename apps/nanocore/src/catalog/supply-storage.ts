@@ -59,7 +59,7 @@ import { createPrivateTreeSync, removePrivateTreeSync } from '@openkit/storage';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { assertS2ConfigWriteAdmitted } from '../config/boot-config.js';
-import { checkConfigReadSet } from '../config/config-spine-sql.js';
+import { checkConfigReadSet, hasAnyConfigHeadInTx } from '../config/config-spine-sql.js';
 import { type EvidenceBundleRow, evidenceBundleFromRow } from '../files/evidence-bundle-records.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
 import {
@@ -949,11 +949,6 @@ function normalizeTree(
     ...(entry.contentBase64 !== undefined ? { contentBase64: entry.contentBase64 } : {}),
     ...(entry.executable !== undefined ? { executable: entry.executable } : {}),
   }));
-}
-
-function hasAnyConfigHeadInTx(tx: StorageReadTx): boolean {
-  const row = tx.get<{ readonly ok: number }>('SELECT 1 AS ok FROM config_heads LIMIT 1');
-  return row?.ok === 1;
 }
 
 function assertSupplyRootWriteAdmitted(

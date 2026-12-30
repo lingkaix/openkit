@@ -24,7 +24,6 @@ import {
   allocateEntityId,
   isEntityId,
   POLICY_OPERATION_REFERENCE_INPUT_V1,
-  type PolicyDocumentV1,
   PolicySubjectV1Schema,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
@@ -291,7 +290,6 @@ export function createVaultOperationImplementations(dependencies: {
   readonly vaultUnlockState?: VaultUnlockState | undefined;
   readonly runtimeConfigManager: RuntimeConfigManager;
   readonly policyInterception?: PolicyInterception | undefined;
-  readonly readRuntimePolicy?: (() => PolicyDocumentV1 | undefined) | undefined;
   readonly closeMcpCredentialGrants?: ((grantIds: readonly string[]) => Promise<void>) | undefined;
 }) {
   const dataRoot = dependencies.dataRoot ?? dependencies.coreDb?.dataRoot;
@@ -1056,8 +1054,7 @@ export function createVaultOperationImplementations(dependencies: {
       context.kind !== 'public' ||
       !coreDb ||
       !dependencies.policyInterception ||
-      !context.recheckAdmission ||
-      (!dependencies.readRuntimePolicy && !dependencies.runtimeConfigManager)
+      !context.recheckAdmission
     )
       throw new OperationError(
         withdrawal ? 'vault_withdrawal_unavailable' : 'vault_login_unavailable',
@@ -1091,10 +1088,7 @@ export function createVaultOperationImplementations(dependencies: {
     let decisionId: string | undefined;
     const change = async () => {
       await recheckAdmission();
-      const readPolicy =
-        dependencies.readRuntimePolicy ??
-        (() => dependencies.runtimeConfigManager!.current().openKitConfig.policy?.mediation);
-      const document = readAdmittedPolicyDocument(coreDb, readPolicy());
+      const document = readAdmittedPolicyDocument(coreDb);
       const policyRevision = policyDigest(document);
       const authorityRevision = policyDigest(selected);
       const userCurrent = (id: string) => isCanonicalUserActive(coreDb, id);
@@ -1136,7 +1130,7 @@ export function createVaultOperationImplementations(dependencies: {
           statementAuthorApplies(binding, authorCurrent),
         stillCurrent: () =>
           !context.signal?.aborted &&
-          policyDigest(readAdmittedPolicyDocument(coreDb, readPolicy())) === policyRevision &&
+          policyDigest(readAdmittedPolicyDocument(coreDb)) === policyRevision &&
           userCurrent(userId),
         finalKernel: () => selected.kernel,
       };
@@ -1159,7 +1153,7 @@ export function createVaultOperationImplementations(dependencies: {
           ...policyInput,
           stillCurrent: () =>
             !context.signal?.aborted &&
-            policyDigest(readAdmittedPolicyDocument(coreDb, readPolicy())) === policyRevision &&
+            policyDigest(readAdmittedPolicyDocument(coreDb)) === policyRevision &&
             userCurrent(userId),
         });
       return { result, observe };

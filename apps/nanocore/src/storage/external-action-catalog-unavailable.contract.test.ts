@@ -19,7 +19,7 @@ import {
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
 import { resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
 import { composeCore } from '../composition/compose.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -29,7 +29,7 @@ import { mcpToolDef } from '../test-support/mcp-action-fixture.js';
 import { createMcpHttpStub } from '../test-support/mcp-http-stub.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { prepareDatabases } from './boot-preparation.js';
-import { shutdownCoreStorageClient } from './core-write-entry.js';
+import { configureCoreStorageMode, shutdownCoreStorageClient } from './core-write-entry.js';
 import { admitDataRootForBoot } from './db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 import { shutdownFileWorker } from './file-worker-client.js';
@@ -120,11 +120,8 @@ describe('External Action fail-closed 503 when Workspace SQLite Supply catalog i
       dataRoot,
       env: { OPENKIT_CORE_MODE: 'local' },
     });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
-    });
+    configureCoreStorageMode(dataRoot, startup.mode);
+    const { runtimeConfig } = startup;
 
     const composition = composeCore(
       {

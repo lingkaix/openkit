@@ -45,7 +45,6 @@ import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
 import * as admitted from '../policy/admitted-document.js';
-import { compileServerPolicy } from '../policy/admitted-document.js';
 import { parsePolicyDocumentForScope } from '../policy/policy-revision-sql.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
 import {
@@ -74,6 +73,7 @@ import {
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { readWorkerSupply } from '../runtime/worker-supply.js';
 import { publishServerPolicy } from '../test-support/conversation-policy.js';
+import { workspaceSettingsFixture } from '../test-support/runtime-config.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import {
   createVaultGrantOffMain,
@@ -160,8 +160,6 @@ function makeManifest(workspaceId: string): SandboxStaticManifest {
 function makeRuntimeConfig(
   workspaceId: string,
   options?: {
-    readonly workspacePolicy?: PolicyDocumentV1 | Record<string, unknown>;
-    readonly serverPolicy?: PolicyDocumentV1;
     readonly agentManifests?: readonly AgentManifestStub[];
     readonly workspaceAgents?: ReadonlyArray<{
       readonly agentId: string;
@@ -181,39 +179,15 @@ function makeRuntimeConfig(
     mcp: stub.mcp ?? [],
     profiles: [],
   }));
-  const compiledServerPolicy = compileServerPolicy(options?.serverPolicy);
-  const serverMediation =
-    options?.serverPolicy !== undefined
-      ? compiledServerPolicy.invalidError
-        ? options.serverPolicy
-        : compiledServerPolicy.document
-      : undefined;
+  const settings = workspaceSettingsFixture(workspaceId, 'Shared S8 Workspace', {
+    agents: options?.workspaceAgents ?? [],
+  });
   return {
     current: () =>
       ({
-        openKitConfig: {
-          schemaVersion: 1,
-          ...(serverMediation !== undefined ? { policy: { mediation: serverMediation } } : {}),
-        },
-        compiledServerPolicy,
+        openKitConfig: { schemaVersion: 1 },
         agentManifests: manifests,
-        workspaceConfigs: [
-          {
-            workspaceId,
-            workspaceRoot: `/tmp/${workspaceId}`,
-            config: {
-              schemaVersion: 1,
-              workspace: {
-                id: workspaceId,
-                name: 'Shared S8 Workspace',
-                ...(options?.workspaceAgents ? { agents: options.workspaceAgents } : {}),
-                ...(options?.workspacePolicy
-                  ? { policy: { mediation: options.workspacePolicy } }
-                  : {}),
-              },
-            },
-          },
-        ],
+        ...settings,
       }) as unknown as ReturnType<RuntimeConfigManager['current']>,
   };
 }
@@ -918,7 +892,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
         ],
       };
       await publishServerPolicy(dataRoot, f.userId, serverPolicy);
-      const owner = { dataRoot, runtimeConfig: makeRuntimeConfig(workspaceId, { serverPolicy }) };
+      const owner = { dataRoot, runtimeConfig: makeRuntimeConfig(workspaceId) };
       const join = await evaluateSandboxSharingAdmission({
         owner,
         candidate: b,
@@ -1010,9 +984,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     await publishServerPolicy(f.fixture.dataRoot, f.userId, serverProhibitPolicy);
     const serverPolicyOwner = {
       dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
-        serverPolicy: serverProhibitPolicy,
-      }),
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
     };
 
     // At join: agent-a and agent-b get separate Sandboxes.
@@ -1097,7 +1069,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     await publishServerPolicy(f.fixture.dataRoot, f.userId, serverGatePolicy);
     const gateOwner = {
       dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { serverPolicy: serverGatePolicy }),
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
     };
     const gateDecision = await evaluateSandboxSharingAdmission({
       owner: gateOwner,
@@ -2128,7 +2100,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     f.publishWorkspace(narrowedPolicy);
     const narrowedOwner = {
       dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { workspacePolicy: narrowedPolicy }),
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
     };
 
     const narrowedResult = await evaluateSharedSandboxCallParity({
@@ -2400,7 +2372,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     await publishServerPolicy(f.fixture.dataRoot, administrator, withoutMember);
     const ownerWithout = {
       dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { serverPolicy: withoutMember }),
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
     };
     const admitted = await evaluateSandboxSharingAdmission({
       owner: ownerWithout,
@@ -2424,7 +2396,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     await publishServerPolicy(f.fixture.dataRoot, administrator, withMember);
     const ownerWith = {
       dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { serverPolicy: withMember }),
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
     };
     const freshAdmitWithMember = await evaluateSandboxSharingAdmission({
       owner: ownerWith,
@@ -2560,10 +2532,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     f.publishWorkspace(withoutWorkspaceMember);
     const wsOwnerWithout = {
       dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
-        serverPolicy: withoutMember,
-        workspacePolicy: withoutWorkspaceMember,
-      }),
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
     };
     const wsAdmitBefore = await evaluateSandboxSharingAdmission({
       owner: wsOwnerWithout,
@@ -2594,10 +2563,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     f.publishWorkspace(withWorkspaceMember);
     const wsOwnerWith = {
       dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
-        serverPolicy: withoutMember,
-        workspacePolicy: withWorkspaceMember,
-      }),
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
     };
     expect(
       await evaluateSandboxSharingAdmission({
@@ -2641,9 +2607,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     f.publishWorkspace(groupFree);
     const groupFreeOwner = {
       dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, {
-        workspacePolicy: groupFree,
-      }),
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
     };
     const groupFreeAdmit = await evaluateSandboxSharingAdmission({
       owner: groupFreeOwner,
@@ -2792,27 +2756,15 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     const piManifest = loadDefaultManifest('pi.agent.jsonc');
     const opencodeManifest = loadDefaultManifest('opencode-server.agent.jsonc');
     const allManifests = [codexManifest, piManifest, opencodeManifest];
-    const emptyCompiledPolicy = compileServerPolicy(undefined);
+    const settings = workspaceSettingsFixture(f.fixture.workspaceId, 'Default Agents Workspace');
 
     const runtimeConfig = {
       current: () => ({
         openKitConfig: {
-          policy: { mediation: { schemaVersion: 1, statements: [] } },
           gateway: { enabled: true },
         },
-        compiledServerPolicy: emptyCompiledPolicy,
         providerRegistry: { providers: [] },
-        workspaceConfigs: [
-          {
-            workspaceId: f.fixture.workspaceId,
-            config: {
-              workspace: {
-                name: 'Default Agents Workspace',
-                policy: { mediation: { schemaVersion: 1, statements: [] } },
-              },
-            },
-          },
-        ],
+        ...settings,
         agentManifests: allManifests,
       }),
     } as unknown as Pick<RuntimeConfigManager, 'current'>;
@@ -3166,7 +3118,7 @@ describe('shared-Sandbox admission and call-time parity contracts', () => {
     await publishServerPolicy(f.fixture.dataRoot, f.userId, largeServerPolicy);
     const largeOwner = {
       dataRoot: f.fixture.dataRoot,
-      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId, { serverPolicy: largeServerPolicy }),
+      runtimeConfig: makeRuntimeConfig(f.fixture.workspaceId),
     };
     const workerA = f.makeWorker({
       threadId: f.threadA,

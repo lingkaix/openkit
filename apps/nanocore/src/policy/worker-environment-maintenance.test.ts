@@ -1,8 +1,14 @@
 import { parseWorkspacePolicyDocument } from '@openkit/config-schema';
 import { policyDigest } from '@openkit/protocol/digest';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as identity from '../auth/identity-storage.js';
+import {
+  buildPolicySnapshotFromActiveServerPolicy,
+  EMPTY_COMPILED_SERVER_POLICY,
+  runWithAdmittedPolicySnapshot,
+} from './admitted-document.js';
 import { preparePolicyDocument, validatePolicyDocument } from './statements.js';
-import { evaluateWorkerMaintenance } from './worker-environment-maintenance.js';
+import { currentMaintenance, evaluateWorkerMaintenance } from './worker-environment-maintenance.js';
 import { evaluatePolicyKernel } from './workspace-access.js';
 
 const human = { kind: 'human' as const, id: 'usr_00000000-0000-7000-8000-000000000001' };
@@ -105,6 +111,68 @@ describe('Worker environment maintenance in Server Policy', () => {
           },
         }).effect
       ).toBe('deny');
+    }
+  });
+
+  it('captures the bound permission author and refuses a replaced or missing head during membership capture', async () => {
+    const dataRoot = '/maintenance-authority';
+    const active = validatePolicyDocument(document(permission));
+    const head = {
+      headRevisionId: 'first',
+      origin: 'publication' as const,
+      installationAuditId: null,
+      contentDigest: policyDigest(active),
+      document: active,
+      shippedDefaultsApply: false,
+      writes: 1,
+    };
+    const bound = buildPolicySnapshotFromActiveServerPolicy(dataRoot, head);
+    // A stale empty runtime view must neither hide the author nor vouch for an unchanged head.
+    const source = {
+      dataRoot,
+      runtimeConfig: { current: () => ({ compiledServerPolicy: EMPTY_COMPILED_SERVER_POLICY }) },
+    };
+    const check = () =>
+      runWithAdmittedPolicySnapshot(bound, () =>
+        currentMaintenance(source, agent.id, ['worker-environment.maintenance-apply'])
+      );
+    const read = vi.spyOn(identity, 'readCoreAuthorityOffMain');
+    try {
+      const facts: identity.CoreAuthorityReadResult = {
+        visibleWorkspaces: [],
+        authority: {
+          dataRoot,
+          mode: 'none',
+          workspaces: {},
+          workspacesComplete: false,
+          users: { [human.id]: { active: true, kind: 'local' } },
+          tokensById: {},
+        },
+      };
+      read.mockResolvedValueOnce({ ...facts, serverPolicy: head });
+      await expect(check()).resolves.toMatchObject({
+        effect: 'allow',
+        responsibleUserId: human.id,
+        policyRevision: head.contentDigest,
+      });
+      expect.soft(read).toHaveBeenCalledWith(
+        dataRoot,
+        expect.objectContaining({
+          extraUserIds: [human.id],
+          includeAdminTokensForUserIds: [human.id],
+        })
+      );
+      read.mockResolvedValueOnce({
+        ...facts,
+        serverPolicy: { ...head, headRevisionId: 'second', writes: 2 },
+      });
+      await expect
+        .soft(check())
+        .resolves.toMatchObject({ effect: 'deny', reason: 'policy_changed' });
+      read.mockResolvedValueOnce(facts);
+      await expect(check()).resolves.toMatchObject({ effect: 'deny', reason: 'policy_unreadable' });
+    } finally {
+      read.mockRestore();
     }
   });
 

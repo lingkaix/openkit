@@ -1,9 +1,11 @@
-import type { PolicyDocumentV1 } from '@openkit/protocol';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import {
-  type CompiledServerPolicyRuntimeConfig,
   isPolicyAdmissionUnavailable,
+  type PolicySnapshotOwner as Owner,
   readAdmittedPolicyDocument,
+  readAdmittedPolicyRevisionsOffMain,
+  resolveAdmittedPolicySnapshot,
+  runWithAdmittedPolicySnapshot,
 } from './admitted-document.js';
 import { compiledPolicyDocument } from './compiled-policy.js';
 import {
@@ -29,7 +31,6 @@ export {
 
 const apply = 'worker-environment.maintenance-apply';
 type Operation = OperationsAgentOperation | typeof apply;
-type Owner = { dataRoot: string; runtimeConfig: CompiledServerPolicyRuntimeConfig };
 
 export async function currentMaintenance(
   owner: Owner,
@@ -43,33 +44,39 @@ export async function currentMaintenance(
     policyRevision: 'unknown',
     evaluatedRules: undefined,
   });
-  const compiled = owner.runtimeConfig.current().compiledServerPolicy;
-  if (compiled.invalidError) return unknown('policy_unreadable');
-  const authors = compiledPolicyDocument(compiled.document).authorIds;
-  return withWorkerWorkspaceMembership(
-    owner,
-    { mode: 'none', extraUserIds: authors, includeAdminTokensForUserIds: authors },
-    () => {
-      if (owner.runtimeConfig.current().compiledServerPolicy !== compiled)
-        return unknown('policy_changed');
-      let document: PolicyDocumentV1;
-      try {
-        document = readAdmittedPolicyDocument(owner, compiled.document);
-      } catch (error) {
-        if (isPolicyAdmissionUnavailable(error)) return unknown('policy_unreadable');
-        throw error;
-      }
-      const now = Date.now();
-      return evaluateMaintenance(
-        document,
-        agentId,
-        now,
-        (id) => isCurrentServerPolicyAuthor(owner, id, now),
-        operations,
-        requested
+  try {
+    const bound =
+      resolveAdmittedPolicySnapshot(owner.dataRoot) ??
+      (await readAdmittedPolicyRevisionsOffMain(owner.dataRoot));
+    return await runWithAdmittedPolicySnapshot(bound, () => {
+      const document = readAdmittedPolicyDocument(owner);
+      const authors = compiledPolicyDocument(document).authorIds;
+      return withWorkerWorkspaceMembership(
+        owner,
+        { mode: 'none', extraUserIds: authors, includeAdminTokensForUserIds: authors },
+        () => {
+          // Even an edit with identical content can replace the head during identity capture.
+          const current = readAdmittedPolicyDocument(owner);
+          if (
+            resolveAdmittedPolicySnapshot(owner.dataRoot)?.headRevisionId !== bound.headRevisionId
+          )
+            return unknown('policy_changed');
+          const now = Date.now();
+          return evaluateMaintenance(
+            current,
+            agentId,
+            now,
+            (id) => isCurrentServerPolicyAuthor(owner, id, now),
+            operations,
+            requested
+          );
+        }
       );
-    }
-  );
+    });
+  } catch (error) {
+    if (isPolicyAdmissionUnavailable(error)) return unknown('policy_unreadable');
+    throw error;
+  }
 }
 
 export async function currentWorkerMaintenance(

@@ -9,7 +9,6 @@ import {
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest } from '@openkit/protocol/digest';
 import type { Actor } from '../auth/identity.js';
-import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import {
   admittedPolicyWrites,
@@ -54,9 +53,7 @@ export type {
 type Thread = import('zod').infer<typeof ThreadSchema>;
 
 /** What the Action conditions and unified Action authority are read from: loaded authority facts and current Policy. */
-export interface ActionConditionOwner extends AuthorityDataRoot {
-  readonly runtimeConfig: Pick<RuntimeConfigManager, 'current'>;
-}
+export type ActionConditionOwner = AuthorityDataRoot;
 
 type DirectOrDelegatedCaller = {
   readonly kind: 'direct' | 'delegated';
@@ -352,10 +349,7 @@ export function evaluateActionAuthority(
   let policyRevision: string;
   let policyWrites: number;
   try {
-    policyDocument = readAdmittedPolicyDocument(
-      owner,
-      owner.runtimeConfig.current().openKitConfig.policy?.mediation
-    );
+    policyDocument = readAdmittedPolicyDocument(owner);
     policyRevision = compiledPolicyDigest(policyDocument);
     policyWrites = admittedPolicyWrites(owner);
   } catch (error) {
@@ -678,10 +672,7 @@ export function actionConditionsWithDigests(
       memberName: app.actionId,
     });
   if (member?.memberName === null) throw new Error('App authority requires an exact member.');
-  const document = readAdmittedPolicyDocument(
-    owner,
-    owner.runtimeConfig.current().openKitConfig.policy?.mediation
-  );
+  const document = readAdmittedPolicyDocument(owner);
   return selectHumanActionConditions({
     document,
     workspaceId,
@@ -709,10 +700,7 @@ export function externalActionWriteExceptionsWithDigests(
   workerPeople?: readonly string[],
   now = new Date()
 ): { readonly condition: HumanCondition; readonly digest: string }[] {
-  const document = readAdmittedPolicyDocument(
-    owner,
-    owner.runtimeConfig.current().openKitConfig.policy?.mediation
-  );
+  const document = readAdmittedPolicyDocument(owner);
   const userIds =
     entry.kind === 'worker'
       ? (workerPeople ?? [responsibleUserIdForActor(entry.actor) ?? ''])

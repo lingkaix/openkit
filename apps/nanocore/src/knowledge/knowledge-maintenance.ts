@@ -21,7 +21,7 @@ import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import { contextIsExternallyInfluenced } from '../history/context-influence.js';
 import {
   conversationAnswerId,
@@ -1442,7 +1442,7 @@ export function createKnowledgeMaintenanceOperations(
       read: (threadId, during, withheld) =>
         readNotebookPages({ ...history, signal: during }, threadId, { withheldSources: withheld }),
       setting: () =>
-        findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace
+        projectedWorkspaceSettings(runtimeConfig.current(), workspaceId)?.config.workspace
           .knowledgeMaintenance,
       keepSource: async ({ content, origin, ...source }, given) =>
         (

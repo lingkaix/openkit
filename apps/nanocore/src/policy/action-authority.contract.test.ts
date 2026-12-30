@@ -196,16 +196,7 @@ async function runInAuthority<T>(
     ? validatePolicyDocument(options.policy)
     : validatePolicyDocument({ schemaVersion: 1, statements: [] });
   const compiled = compileServerPolicy(policyDoc);
-  const owner: ActionConditionOwner = {
-    dataRoot,
-    runtimeConfig: {
-      current: () =>
-        ({
-          openKitConfig: { policy: { mediation: policyDoc } },
-          compiledServerPolicy: compiled,
-        }) as ReturnType<ActionConditionOwner['runtimeConfig']['current']>,
-    },
-  };
+  const owner: ActionConditionOwner = { dataRoot };
   const adminToken = makeToken({
     tokenId: adminTokenId,
     ownerUserId: adminId,

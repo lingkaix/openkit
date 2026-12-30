@@ -22,7 +22,11 @@ import {
   type ConfigStoredRevision,
   parseStrictConfigJsonc,
 } from './config-spine-contract.js';
-import { initializeConfigRevisionInTx, readConfigHeadInTx } from './config-spine-sql.js';
+import {
+  hasServerConfigHistoryInTx,
+  initializeConfigRevisionInTx,
+  readConfigHeadInTx,
+} from './config-spine-sql.js';
 
 /**
  * Provider templates shipped strictly as opt-in `.example` references, never active first-boot
@@ -457,13 +461,7 @@ export function initializeFreshCoreShippedDefaultsInTx(
     );
   }
 
-  const existingHeads = tx.get<{ readonly count: number }>(
-    `SELECT COUNT(*) AS count FROM config_heads WHERE scope_kind = 'server'`
-  );
-  const existingRevisions = tx.get<{ readonly count: number }>(
-    `SELECT COUNT(*) AS count FROM config_revisions WHERE scope_kind = 'server'`
-  );
-  if (Number(existingHeads?.count ?? 0) > 0 || Number(existingRevisions?.count ?? 0) > 0) {
+  if (hasServerConfigHistoryInTx(tx)) {
     throw new OperationError(
       'config_revision_conflict',
       'Refusing to initialize shipped defaults on a Core database with existing configuration history.',

@@ -19,6 +19,20 @@ export function corruptPolicyError(check: string, cause?: unknown): StorageOpera
   );
 }
 
+/** A Workspace restore must reject foreign history even when the selected head is local. */
+export function assertWorkspacePolicyOwnerInTx(tx: StorageReadTx, workspaceId: string): void {
+  for (const table of ['policy_heads', 'policy_revisions'] as const) {
+    if (
+      tx.get(
+        `SELECT 1 FROM ${table} WHERE scope_kind <> 'workspace' OR scope_id <> ? LIMIT 1`,
+        workspaceId
+      )
+    ) {
+      throw new Error(`Workspace database holds a ${table} row for another scope.`);
+    }
+  }
+}
+
 /**
  * Reads the single active head revision ID for `scope` from `policy_heads`.
  * Fails closed when revisions exist in `policy_revisions` for this scope without a head row.

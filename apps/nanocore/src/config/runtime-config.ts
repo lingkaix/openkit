@@ -14,7 +14,6 @@ import {
   type ProviderProfile,
   ProviderProfileSchema,
   parseWorkspaceDataSourceCatalog,
-  parseWorkspacePolicyDocument,
   type ResourceCatalogDocument,
   type ServerRuntimeConfigV1,
   type UserConfig,
@@ -39,8 +38,6 @@ import {
   resolveLogicalModelCatalog,
 } from '../llm/logical-models.js';
 import { OperationError } from '../operation-error-core.js';
-import { type CompiledServerPolicy, compileServerPolicy } from '../policy/admitted-document.js';
-import { registerCompiledPolicyDocument } from '../policy/compiled-policy.js';
 import type { ProviderDiagnosticsSnapshot } from '../providers/diagnostics.js';
 import { createProviderDiagnostics } from '../providers/diagnostics.js';
 import { ProviderRegistry } from '../providers/registry.js';
@@ -64,7 +61,12 @@ import type {
 import type { CoreMode } from './mode.js';
 import { extendProviderModelMetadata } from './model-catalog.js';
 import type { OpenKitConfig } from './openkit-config.js';
-import { findWorkspaceConfig, type LoadedWorkspaceConfig } from './workspace-config-lookup.js';
+import {
+  type LoadedWorkspaceConfig,
+  projectedWorkspaceSettings,
+  projectWorkspaceSettings,
+  workspaceSettingsKey,
+} from './workspace-config-lookup.js';
 
 /** Shared truthful refusal for source kinds outside the release's work-slot importer. */
 export const WORKSPACE_MATERIALIZATION_UNSUPPORTED_MESSAGE =
@@ -338,8 +340,6 @@ export interface RuntimeConfigSnapshot {
   sources: RuntimeConfigSource[];
   /** Parsed OpenKit server config. */
   openKitConfig: OpenKitConfig;
-  /** Server Policy parsed and digested once for this immutable config snapshot. */
-  compiledServerPolicy: CompiledServerPolicy;
   /** Runtime provider registry. */
   providerRegistry: ProviderRegistry;
   /** Deployment model extension metadata captured with the Provider registry. */
@@ -401,24 +401,13 @@ export class StaleWorkspaceConfigRefreshError extends Error {
 }
 
 /**
- * O(1) check that one specific Workspace currently has both its projected settings and its
- * authoritative `workspace.settings/default` SQLite revision reference installed (no rescan).
+ * Returns whether the scoped settings reference and its projection are installed together.
  */
 export function hasInstalledWorkspaceSettings(
   snapshot: RuntimeConfigSnapshot,
   workspaceId: string
 ): boolean {
-  return (
-    findWorkspaceConfig(snapshot, workspaceId) !== undefined &&
-    snapshot.committedConfigRefs.has(
-      configEntityRefKey({
-        scopeKind: 'workspace',
-        ownerId: workspaceId,
-        kind: 'workspace.settings',
-        instanceId: 'default',
-      })
-    )
-  );
+  return projectedWorkspaceSettings(snapshot, workspaceId) !== undefined;
 }
 
 export interface RuntimeConfigManager {
@@ -532,7 +521,7 @@ export function captureCoverageOf(
 ): CaptureCoverageBinding {
   return captureCoverageBindingFromOpenKitConfig(
     snapshot.openKitConfig,
-    workspaceId ? findWorkspaceConfig(snapshot, workspaceId)?.config : undefined,
+    workspaceId ? projectedWorkspaceSettings(snapshot, workspaceId)?.config : undefined,
     taskId
   );
 }
@@ -616,30 +605,44 @@ export interface StartupConfigResolution {
   readonly mode: CoreMode;
   readonly boot: ResolvedBootConfig | null;
   readonly initialSnapshot: RuntimeConfigSnapshot;
+  readonly runtimeConfig: RuntimeConfigManager;
   readonly s2ConfigActive: boolean;
 }
 
 /**
- * Real NanoCore startup entry point for pre-database boot configuration (S2 §§4.6, 5.4).
- *
- * Refuses any Data Root that still carries an earlier-release marker, then loads Boot and the
- * S2 SQLite standing-configuration snapshot. This release never boots a legacy file root.
+ * Resolve Boot and construct its unhydrated manager before opening storage. Recovery installs
+ * the committed revisions later. NanoHost facts become available only after composition.
  */
 export function loadStartupBootAndConfig(options: {
   readonly dataRoot: string;
   readonly env?: BootProcessEnv | undefined;
-  readonly hasActiveS2Config?: boolean | undefined;
+  readonly facts?: Pick<
+    RuntimeConfigManagerOptions,
+    'readNanoHostResidentTurnLimit' | 'readNanoHostSandboxCapacity'
+  >;
 }): StartupConfigResolution {
   const { dataRoot, env = process.env as BootProcessEnv } = options;
   assertEarlierReleaseRootRefused(dataRoot);
   const boot = loadBootConfig({ dataRoot, env });
   const initialSnapshot = createBootRuntimeConfigSnapshot(dataRoot, boot);
+  const runtimeConfig = createRuntimeConfigManager({
+    dataRoot,
+    initialSnapshot,
+    s2ConfigActive: true,
+    get readNanoHostResidentTurnLimit() {
+      return options.facts?.readNanoHostResidentTurnLimit;
+    },
+    get readNanoHostSandboxCapacity() {
+      return options.facts?.readNanoHostSandboxCapacity;
+    },
+  });
   return {
     authority: 's2-sqlite',
     mode: boot.launchView.mode,
     boot,
     initialSnapshot,
-    s2ConfigActive: true,
+    runtimeConfig,
+    s2ConfigActive: runtimeConfig.hasActiveS2Config(),
   };
 }
 
@@ -813,7 +816,7 @@ export function createRuntimeConfigManager(
     edit: Partial<Record<keyof AuthoredWorkspace, unknown>>
   ): void {
     WorkspaceIdSchema.parse(workspaceId);
-    const previous = findWorkspaceConfig(current, workspaceId);
+    const previous = projectedWorkspaceSettings(current, workspaceId);
     if (previous && isPublished(previous.config.workspace)) return;
     if (!previous) throw new Error('Committed Workspace configuration is unavailable.');
     const config = WorkspaceConfigSchema.parse({
@@ -844,7 +847,7 @@ export function createRuntimeConfigManager(
   return {
     current: () => current,
     refusesChannels: (workspaceId) => {
-      const loaded = findWorkspaceConfig(current, workspaceId);
+      const loaded = projectedWorkspaceSettings(current, workspaceId);
       return (
         !loaded || loaded.config.workspace.channels === 'off' || channelsBlocked.has(workspaceId)
       );
@@ -981,7 +984,7 @@ export function createRuntimeConfigManager(
           knowledgeMounts: _prevKnowledgeMounts,
           knowledgeMaintenance: _prevKnowledgeMaintenance,
           nanohost: prevNanohost,
-          policy: prevPolicy,
+          policy: _previousPolicy,
           ...bootPreserved
         } = current.openKitConfig;
 
@@ -1022,23 +1025,15 @@ export function createRuntimeConfigManager(
             })()
           : undefined;
 
-        const nextPolicy: OpenKitConfig['policy'] =
-          prevPolicy?.mediation !== undefined || sr?.workDataCapture !== undefined
-            ? {
-                ...(prevPolicy?.mediation !== undefined ? { mediation: prevPolicy.mediation } : {}),
-                ...(sr?.workDataCapture !== undefined
-                  ? { workDataCapture: sr.workDataCapture }
-                  : {}),
-              }
-            : undefined;
-
         const nextOpenKitConfig: OpenKitConfig = {
           ...bootPreserved,
           ...(sr?.auth !== undefined ? { auth: sr.auth } : {}),
           ...(nextServer !== undefined ? { server: nextServer } : {}),
           ...(sr?.security !== undefined ? { security: sr.security } : {}),
           ...(sr?.defaults !== undefined ? { defaults: sr.defaults } : {}),
-          ...(nextPolicy !== undefined ? { policy: nextPolicy } : {}),
+          ...(sr?.workDataCapture !== undefined
+            ? { policy: { workDataCapture: sr.workDataCapture } }
+            : {}),
           ...(sr?.appUpdate !== undefined ? { appUpdate: sr.appUpdate } : {}),
           ...(sr?.knowledgeMounts !== undefined ? { knowledgeMounts: sr.knowledgeMounts } : {}),
           ...(sr?.knowledgeMaintenance !== undefined
@@ -1184,46 +1179,16 @@ export function createRuntimeConfigManager(
 
       if (key.kind === 'workspace.settings' && !removed && document) {
         const ws = document as WorkspaceSettingsConfigV2;
-        const previous = findWorkspaceConfig(current, key.ownerId);
+        const previous = projectedWorkspaceSettings(current, key.ownerId);
         const resolvedName = meta?.workspaceName?.trim() || previous?.config.workspace.name?.trim();
-        if (!resolvedName) {
+        const ref = meta && nextRefs.get(configEntityRefKey(key));
+        if (!resolvedName || !ref) {
           throw new OperationError(
             'recovery_required',
-            `Workspace ${key.ownerId} settings projection requires an authoritative Workspace name.`,
+            `Workspace ${key.ownerId} settings projection requires an authoritative Workspace name and revision.`,
             409
           );
         }
-        const prevPolicy = previous?.config.workspace.policy;
-        const nextWsPolicy =
-          prevPolicy?.mediation !== undefined || ws.workDataCapture !== undefined
-            ? {
-                ...(prevPolicy?.mediation !== undefined ? { mediation: prevPolicy.mediation } : {}),
-                ...(ws.workDataCapture !== undefined
-                  ? { workDataCapture: ws.workDataCapture }
-                  : {}),
-              }
-            : undefined;
-        const defaultKnowledgeBaseId =
-          previous?.config.workspace.defaultKnowledgeBaseId ??
-          ws.knowledgeMounts?.find((mount) => mount.default)?.knowledgeBaseId;
-        const mergedConfig = WorkspaceConfigSchema.parse({
-          schemaVersion: 1,
-          workspace: {
-            name: resolvedName,
-            ...(defaultKnowledgeBaseId !== undefined ? { defaultKnowledgeBaseId } : {}),
-            ...(ws.channels === 'off' ? { channels: 'off' } : {}),
-            ...(ws.defaultAgentId !== undefined ? { defaultAgentId: ws.defaultAgentId } : {}),
-            ...(ws.knowledgeMounts !== undefined ? { knowledgeMounts: ws.knowledgeMounts } : {}),
-            ...(ws.knowledgeMaintenance !== undefined
-              ? { knowledgeMaintenance: ws.knowledgeMaintenance }
-              : {}),
-            ...(nextWsPolicy !== undefined ? { policy: nextWsPolicy } : {}),
-            agents: ws.agents,
-            internalRoles: ws.internalRoles,
-            assistant: ws.assistant,
-            roots: ws.roots,
-          },
-        });
         installSnapshot(
           createRuntimeConfigSnapshot({
             ...current,
@@ -1232,15 +1197,7 @@ export function createRuntimeConfigManager(
             loadedAt: now,
             workspaceConfigs: replaceWorkspaceConfigEntries(
               current.workspaceConfigs,
-              [
-                {
-                  workspaceId: key.ownerId,
-                  path:
-                    previous?.path ??
-                    `sqlite://workspaces/${key.ownerId}/workspace.settings/default`,
-                  config: mergedConfig,
-                },
-              ],
+              [projectWorkspaceSettings(ref, resolvedName, ws)],
               key.ownerId
             ),
             committedConfigRefs: nextRefs,
@@ -1388,8 +1345,7 @@ export function createRuntimeConfigManager(
       const dataRoot = options.dataRoot;
       const now = new Date().toISOString();
       const ws = loaded.workspaceSettings.document;
-      const previous = findWorkspaceConfig(current, workspaceId);
-      const resolvedName = loaded.workspaceName?.trim() || previous?.config.workspace.name?.trim();
+      const resolvedName = loaded.workspaceName?.trim();
       if (!resolvedName) {
         throw new OperationError(
           'recovery_required',
@@ -1397,36 +1353,6 @@ export function createRuntimeConfigManager(
           409
         );
       }
-      const prevPolicy = previous?.config.workspace.policy;
-      const nextWsPolicy =
-        prevPolicy?.mediation !== undefined || ws.workDataCapture !== undefined
-          ? {
-              ...(prevPolicy?.mediation !== undefined ? { mediation: prevPolicy.mediation } : {}),
-              ...(ws.workDataCapture !== undefined ? { workDataCapture: ws.workDataCapture } : {}),
-            }
-          : undefined;
-      const defaultKnowledgeBaseId =
-        ws.knowledgeMounts !== undefined
-          ? ws.knowledgeMounts.find((mount) => mount.default)?.knowledgeBaseId
-          : previous?.config.workspace.defaultKnowledgeBaseId;
-      const mergedConfig = WorkspaceConfigSchema.parse({
-        schemaVersion: 1,
-        workspace: {
-          name: resolvedName,
-          ...(defaultKnowledgeBaseId !== undefined ? { defaultKnowledgeBaseId } : {}),
-          ...(ws.channels === 'off' ? { channels: 'off' } : {}),
-          ...(ws.defaultAgentId !== undefined ? { defaultAgentId: ws.defaultAgentId } : {}),
-          ...(ws.knowledgeMounts !== undefined ? { knowledgeMounts: ws.knowledgeMounts } : {}),
-          ...(ws.knowledgeMaintenance !== undefined
-            ? { knowledgeMaintenance: ws.knowledgeMaintenance }
-            : {}),
-          ...(nextWsPolicy !== undefined ? { policy: nextWsPolicy } : {}),
-          agents: ws.agents,
-          internalRoles: ws.internalRoles,
-          assistant: ws.assistant,
-          roots: ws.roots,
-        },
-      });
       const nextDataSources: LoadedWorkspaceDataSourceCatalog[] = loaded.workspaceDataSources
         ? [
             {
@@ -1454,17 +1380,12 @@ export function createRuntimeConfigManager(
       for (const refKey of [...nextRefs.keys()]) {
         if (refKey.startsWith(workspacePrefix)) nextRefs.delete(refKey);
       }
-      const settingsKey: ConfigEntityKey = {
-        scopeKind: 'workspace',
-        ownerId: workspaceId,
-        kind: 'workspace.settings',
-        instanceId: 'default',
-      };
-      nextRefs.set(configEntityRefKey(settingsKey), {
-        key: settingsKey,
+      const settingsRef = {
+        key: workspaceSettingsKey(workspaceId),
         revisionId: loaded.workspaceSettings.revisionId,
         documentDigest: loaded.workspaceSettings.documentDigest,
-      });
+      };
+      nextRefs.set(configEntityRefKey(settingsRef.key), settingsRef);
       if (loaded.workspaceDataSources) {
         const dsKey: ConfigEntityKey = {
           scopeKind: 'workspace',
@@ -1504,13 +1425,7 @@ export function createRuntimeConfigManager(
         loadedAt: now,
         workspaceConfigs: replaceWorkspaceConfigEntries(
           current.workspaceConfigs,
-          [
-            {
-              workspaceId,
-              path: `sqlite://workspaces/${workspaceId}/workspace.settings/default`,
-              config: mergedConfig,
-            },
-          ],
+          [projectWorkspaceSettings(settingsRef, resolvedName, ws)],
           workspaceId
         ),
         workspaceDataSourceCatalogs: replaceWorkspaceConfigEntries(
@@ -1615,7 +1530,7 @@ export function resolveDefaultAgentId(
 ): string | null {
   return (
     findUserWorkspacePreference(snapshot, userId, workspaceId)?.agentId ??
-    findWorkspaceConfig(snapshot, workspaceId)?.config.workspace.defaultAgentId ??
+    projectedWorkspaceSettings(snapshot, workspaceId)?.config.workspace.defaultAgentId ??
     snapshot.openKitConfig.defaults?.defaultAgentId ??
     null
   );
@@ -1647,47 +1562,8 @@ function createRuntimeConfigSnapshot(
   input: RuntimeConfigSnapshotConstructionInput
 ): RuntimeConfigSnapshot {
   const loadedAt = input.loadedAt ?? new Date().toISOString();
-  const compiledServerPolicy = compileServerPolicy(input.openKitConfig.policy?.mediation);
-  const openKitConfig =
-    !compiledServerPolicy.invalidError && input.openKitConfig.policy?.mediation !== undefined
-      ? {
-          ...input.openKitConfig,
-          policy: {
-            ...input.openKitConfig.policy,
-            mediation: compiledServerPolicy.document,
-          },
-        }
-      : input.openKitConfig;
-  const workspaceConfigs = input.workspaceConfigs.map((entry) => {
-    const configured = entry.config.workspace.policy?.mediation;
-    if (configured === undefined) return entry;
-    try {
-      const normalized = registerCompiledPolicyDocument(
-        parseWorkspacePolicyDocument(entry.workspaceId, configured)
-      );
-      if (normalized === configured) return entry;
-      return {
-        ...entry,
-        config: {
-          ...entry.config,
-          workspace: {
-            ...entry.config.workspace,
-            policy: {
-              ...entry.config.workspace.policy,
-              mediation: normalized,
-            },
-          },
-        },
-      };
-    } catch {
-      return entry;
-    }
-  });
   const snapshot = {
     ...input,
-    openKitConfig,
-    workspaceConfigs,
-    compiledServerPolicy,
     committedConfigRefs: input.committedConfigRefs ?? new Map(),
     loadedAt,
     contentHash: '',

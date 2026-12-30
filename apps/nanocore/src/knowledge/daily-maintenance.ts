@@ -9,6 +9,7 @@ import type { WorkspaceAuthorityUserFact } from '../auth/workspace-membership-co
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
+import { isInstalledProjection } from '../config/workspace-config-lookup.js';
 import { KNOWLEDGE_MANAGER_AGENT_ID } from '../history/core-run-turns.js';
 import type { TurnMetadata } from '../history/history-records.js';
 import { closedThreadsOf, policyAuthorFacts } from '../history/thread-access.js';
@@ -257,7 +258,8 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
   async function collect(): Promise<Due[]> {
     const snapshot = runtimeConfig.current();
     const scheduledWorkspaces = snapshot.workspaceConfigs.flatMap((entry) =>
-      entry.config.workspace.knowledgeMaintenance?.schedule?.enabled === true
+      entry.config.workspace.knowledgeMaintenance?.schedule?.enabled === true &&
+      isInstalledProjection(snapshot, entry)
         ? [entry.workspaceId]
         : []
     );
@@ -367,7 +369,7 @@ export function createDailyKnowledgeMaintenance(services: CoreServices, gateway:
         continue;
       }
       const actor: Actor = { kind: 'local', userId };
-      const authors = policyAuthorFacts({ runtimeConfig: services.runtimeConfig }, workspaceId);
+      const authors = policyAuthorFacts({ dataRoot }, workspaceId);
       const closed = await withWorkerWorkspaceMembership(
         services.admission,
         {

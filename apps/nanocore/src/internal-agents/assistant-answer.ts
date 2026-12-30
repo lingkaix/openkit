@@ -2,7 +2,7 @@ import { ASSISTANT_RUN_DEADLINE_MS } from '@openkit/config-schema';
 import type { ActorRef, Item, ReasoningEffort } from '@openkit/protocol';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import type { ConversationMessage } from '../history/conversation-turns.js';
 import { gatewayProviderProblem, projectGatewayFailure } from '../llm/gateway-routes.js';
 import { resolveLogicalModelSupply } from '../llm/logical-models.js';
@@ -141,7 +141,7 @@ export function inspectRoleModel(
 ) {
   const { roleId, userId, workspaceId, logicalModelId } = role;
   const snapshot = runtimeConfig.current();
-  const workspaceConfig = workspaceId && findWorkspaceConfig(snapshot, workspaceId)?.config;
+  const workspaceConfig = workspaceId && projectedWorkspaceSettings(snapshot, workspaceId)?.config;
   const userConfig = snapshot.userConfigs.find((entry) => entry.userId === userId)?.config;
   return inspectInternalRoleModel({
     roleId,

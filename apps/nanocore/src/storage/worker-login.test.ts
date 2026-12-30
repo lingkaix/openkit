@@ -644,7 +644,6 @@ it('keeps the Worker running on ordinary withdrawal and stops it on quarantine',
     vaultUnlockState: vault,
     runtimeConfigManager: worker.runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
   const quarantined = await asOwner(dataRoot, ownerId, async () =>
@@ -702,7 +701,6 @@ it('stops the Worker that a use names, and reports the holder list incomplete, w
     vaultUnlockState: vault,
     runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
   const quarantined = await asOwner(dataRoot, ownerId, async () =>
@@ -746,7 +744,6 @@ it('stops the Workers that it knows, and reports the holder list incomplete whil
     vaultUnlockState: vault,
     runtimeConfigManager: worker.runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
   const first = await asOwner(dataRoot, ownerId, async () =>
@@ -797,7 +794,6 @@ it('reports stillMayHave incomplete on vault.login-quarantine when stop-wish mar
     vaultUnlockState: vault,
     runtimeConfigManager: worker.runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
 
@@ -877,7 +873,6 @@ it('captures a Sandbox launchId even when members does not list it during vault.
     vaultUnlockState: vault,
     runtimeConfigManager: worker.runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
   const quarantined = await asOwner(dataRoot, ownerId, async () =>
@@ -926,7 +921,6 @@ it('keeps unproved holders in stillMayHave and counts zero stopped when the seco
     vaultUnlockState: vault,
     runtimeConfigManager: worker.runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
   const quarantined = await asOwner(dataRoot, ownerId, async () =>
@@ -994,7 +988,6 @@ it('records Audit on failed and unknown emergency secret withdrawal and marks st
     vaultUnlockState: vault,
     runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
 
@@ -1266,7 +1259,6 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
     vaultUnlockState: vault,
     runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf: (...args) => runner.stopWorkersOf(...args),
   });
 
@@ -1655,7 +1647,6 @@ it.each([false, true])(
         vaultUnlockState: vault,
         runtimeConfigManager,
         policyInterception: new PolicyInterception(),
-        readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
       });
       await asOwner(dataRoot, ownerId, () =>
         ops['vault.user-secret-edit'](

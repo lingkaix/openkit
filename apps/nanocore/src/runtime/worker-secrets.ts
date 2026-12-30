@@ -384,7 +384,7 @@ export async function openWorkerSecrets(
     );
     const workspaceResource = workspaceContainerResource(workspaceId);
     const person = selectorForSchedulerAdmission(authority);
-    const authors = policyAuthorFacts({ runtimeConfig }, workspaceId);
+    const authors = policyAuthorFacts({ dataRoot }, workspaceId);
     return withWorkerWorkspaceMembership(
       { dataRoot },
       {
@@ -408,7 +408,7 @@ export async function openWorkerSecrets(
             `This Agent needs the secret ${declaration.id}, and its person may not use the Vault.`
           );
         return decideWorkspaceVaultEffect(
-          { coreDb: { dataRoot }, runtimeConfigManager: runtimeConfig, policyInterception },
+          { coreDb: { dataRoot }, policyInterception },
           {
             userId: decisionSubject.responsibleHumanId,
             subject: decisionSubject.subject,

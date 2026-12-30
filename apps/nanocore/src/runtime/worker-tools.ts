@@ -544,10 +544,7 @@ export function createWorkerTools(
   /** What limits the Tools of this Worker now: the Policy, and the Goal that it works for. */
   async function readToolLimits({ environment, kernel, goal, decisionSubject }: PolicyWorker) {
     const { workspaceId } = environment.scope;
-    const document = await readAdmittedPolicyDocumentOffMain(
-      dataRoot,
-      runtimeConfig.current().openKitConfig.policy?.mediation
-    );
+    const document = await readAdmittedPolicyDocumentOffMain(dataRoot);
     /** The Worker of a Task may use what its message names, and only as far as the Plan gives it. */
     const isInTask = (serverId: string, toolName: string) =>
       !goal ||
@@ -882,10 +879,7 @@ export function createWorkerTools(
       };
     const worker = await authorize();
     const { workspaceId, threadId, turnId } = environment.scope;
-    const document = await readAdmittedPolicyDocumentOffMain(
-      dataRoot,
-      runtimeConfig.current().openKitConfig.policy?.mediation
-    );
+    const document = await readAdmittedPolicyDocumentOffMain(dataRoot);
     const proposal = workerToolProposal(worker, server, toolName, callId, input);
     // Required gates survive author authority loss via statementAuthorApplies; any non-restriction
     // or agent accountability check fails closed here without an author snapshot.
@@ -945,12 +939,7 @@ export function createWorkerTools(
       });
       const decisionId = decision.routineBaselineCallAllow ? undefined : decision.decisionId;
       const recorded = decisionId !== undefined;
-      const current = policyDigest(
-        await readAdmittedPolicyDocumentOffMain(
-          dataRoot,
-          runtimeConfig.current().openKitConfig.policy?.mediation
-        )
-      );
+      const current = policyDigest(await readAdmittedPolicyDocumentOffMain(dataRoot));
       if (current !== policyRevision || signal.aborted)
         return recorded && decision.result !== 'allow'
           ? {

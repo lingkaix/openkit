@@ -14,7 +14,7 @@ import { createBrowserOriginCheck } from '../browser-origin.js';
 import { composeCore } from '../composition/compose.js';
 import { bootConfigPath, legacyMixedServerConfigPath } from '../config/boot-config.js';
 import { hydrateRuntimeConfigFromS2Storage } from '../config/config-operation-implementations.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -96,11 +96,7 @@ describe('S2 server.runtime/default auth and server projection (S2 §§4.6-4.8, 
 
     const bootId = createBootId();
     const stopping = new AbortController();
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
-    });
+    const { runtimeConfig } = startup;
     await hydrateRuntimeConfigFromS2Storage(dataRoot, runtimeConfig);
     const composition = composeCore(
       {
@@ -229,11 +225,7 @@ describe('S2 server.runtime/default auth and server projection (S2 §§4.6-4.8, 
         dataRoot,
         env: { OPENKIT_CORE_MODE: 'local' },
       });
-      const restartedManager1 = createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: restartedStartup1.initialSnapshot,
-        s2ConfigActive: restartedStartup1.s2ConfigActive,
-      });
+      const restartedManager1 = restartedStartup1.runtimeConfig;
       const hydrated1 = await hydrateRuntimeConfigFromS2Storage(dataRoot, restartedManager1);
       expect(hydrated1.hydratedCount).toBeGreaterThanOrEqual(1);
       const afterRestart1 = restartedManager1.current().openKitConfig;
@@ -282,11 +274,7 @@ describe('S2 server.runtime/default auth and server projection (S2 §§4.6-4.8, 
         dataRoot,
         env: { OPENKIT_CORE_MODE: 'local' },
       });
-      const restartedManager2 = createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: restartedStartup2.initialSnapshot,
-        s2ConfigActive: restartedStartup2.s2ConfigActive,
-      });
+      const restartedManager2 = restartedStartup2.runtimeConfig;
       await hydrateRuntimeConfigFromS2Storage(dataRoot, restartedManager2);
       const afterRestart2 = restartedManager2.current().openKitConfig;
       expect(afterRestart2.auth).toEqual({ signup: { enabled: false } });

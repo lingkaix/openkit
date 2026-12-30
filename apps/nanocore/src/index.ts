@@ -36,11 +36,7 @@ import type { LiveFacts } from './composition/core-module.js';
 import { assertEarlierReleaseRootRefused } from './config/boot-config.js';
 import { resolveDataRoot } from './config/data-root.js';
 import type { CoreMode } from './config/mode.js';
-import {
-  createRuntimeConfigManager,
-  loadStartupBootAndConfig,
-  type RuntimeConfigManager,
-} from './config/runtime-config.js';
+import { loadStartupBootAndConfig, type RuntimeConfigManager } from './config/runtime-config.js';
 import {
   type BootReleaseIdentity,
   readBootReleaseIdentity,
@@ -136,28 +132,13 @@ const boot = await runBootPhases({
       critical: true,
       run: async () => {
         bootReleaseIdentity = readBootReleaseIdentity();
-        const startup = loadStartupBootAndConfig({
-          dataRoot,
-          env: process.env,
-        });
+        const startup = loadStartupBootAndConfig({ dataRoot, env: process.env, facts });
         mode = startup.mode;
         configureCoreStorageMode(dataRoot, mode);
         resolveBetterAuthSecret(process.env, mode);
         const initialSnapshot = startup.initialSnapshot;
         listeners = await prepareListeners(process.env, mode, initialSnapshot.openKitConfig);
-        runtimeConfig = createRuntimeConfigManager({
-          dataRoot,
-          initialSnapshot,
-          s2ConfigActive: startup.s2ConfigActive,
-          bootLaunchView: startup.boot?.launchView ?? null,
-          // The modules that hold these facts do not exist yet; each check reads them when it runs.
-          get readNanoHostResidentTurnLimit() {
-            return facts.readNanoHostResidentTurnLimit;
-          },
-          get readNanoHostSandboxCapacity() {
-            return facts.readNanoHostSandboxCapacity;
-          },
-        });
+        runtimeConfig = startup.runtimeConfig;
         for (const { message } of initialSnapshot.diagnostics) console.warn(message);
         return { status: 'ok' };
       },

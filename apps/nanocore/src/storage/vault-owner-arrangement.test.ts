@@ -686,7 +686,6 @@ describe('Vault rows only the storage owner can arrange', () => {
       dataRoot,
       vaultUnlockState: unlockState,
       policyInterception: new PolicyInterception(),
-      readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     });
     const coreSpy = vi.spyOn(coreDb.sqlite, 'prepare');
     const wsSpy = vi.spyOn(workspaceDb.sqlite, 'prepare');
@@ -981,7 +980,6 @@ describe('Vault rows only the storage owner can arrange', () => {
       dataRoot,
       vaultUnlockState: unlockState,
       policyInterception,
-      readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     });
     const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write' });
     /** Asks as the owner of the Workspace, and lets the administrator approve and issue. */
@@ -1173,7 +1171,6 @@ describe('Vault rows only the storage owner can arrange', () => {
       dataRoot,
       vaultUnlockState: unlockState,
       policyInterception: new PolicyInterception(),
-      readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     });
 
     await withWorkerWorkspaceMembership(

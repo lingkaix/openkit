@@ -42,7 +42,7 @@ import {
   type RuntimeConfigManager,
   type RuntimeConfigSnapshot,
 } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import {
   createWorkerFiles,
@@ -4147,7 +4147,7 @@ export function createWorkerTurnRunner(deps: {
       });
       return;
     }
-    const workspaceConfig = findWorkspaceConfig(setupSnapshot, workspaceId)?.config;
+    const workspaceConfig = projectedWorkspaceSettings(setupSnapshot, workspaceId)?.config;
     const userConfig = responsibleUserId
       ? setupSnapshot.userConfigs.find(({ userId }) => userId === responsibleUserId)?.config
       : undefined;

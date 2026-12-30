@@ -4,7 +4,7 @@ import type { Actor } from '../auth/identity.js';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import { isConversationTurnSubmitted } from '../history/conversation-turns.js';
 import { QUICK_CHAT_AGENT_ID } from '../history/core-agent-ids.js';
 import { getThread, workspaceHistory } from '../history/work-history.js';
@@ -67,7 +67,6 @@ export function createAssistantReplies(
           }) !== null &&
           PolicyInterception.isConversationAvailable({
             coreDb: admission,
-            policy: runtimeConfig.current().openKitConfig.policy?.mediation,
             store: { getThread: () => thread },
             actor,
             workspaceId,
@@ -136,8 +135,8 @@ export function createAssistantReplies(
       admitHandoff: (handoff, callSignal) => handoffs.admitProposal(actor, handoff, callSignal),
       skill: {
         skillIds:
-          findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace.assistant
-            ?.resources?.skillIds ?? [],
+          projectedWorkspaceSettings(runtimeConfig.current(), workspaceId)?.config.workspace
+            .assistant?.resources?.skillIds ?? [],
         invoke: (id, value, callSignal) => invoke(id, value, asPerson(callSignal)),
       },
     });

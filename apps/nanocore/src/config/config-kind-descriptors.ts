@@ -43,6 +43,7 @@ import {
   computeCanonicalDocumentDigest,
   formatCanonicalConfigExport,
 } from './config-spine-contract.js';
+import { readRevisionExtensionsInTx } from './config-spine-sql.js';
 import { formatZodIssueJsonPath } from './model-presets.js';
 
 function formatDescriptorZodError(kind: ConfigKindId, error: z.ZodError): string {
@@ -157,24 +158,6 @@ function readKnowledgeMountsInTx(
     root: row.root_path,
     default: row.is_default === 1,
   }));
-}
-
-function readRevisionExtensionsInTx(
-  tx: ConfigSqlHandle,
-  key: ConfigEntityKey,
-  revisionId: string
-): Record<string, unknown> | undefined {
-  const row = tx.get<{ extensions_json: string | null }>(
-    `SELECT extensions_json FROM config_revisions
-     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`,
-    key.scopeKind,
-    key.ownerId,
-    key.kind,
-    key.instanceId,
-    revisionId
-  );
-  if (!row?.extensions_json) return undefined;
-  return JSON.parse(row.extensions_json) as Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------

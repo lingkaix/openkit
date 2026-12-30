@@ -2,9 +2,11 @@
 // Anchors: A-KNW-15 in docs/core/knowledge.md. The accepted section "Knowledge Manager daily maintenance"
 // in legacy:docs/specs/20260711-scheduler_recurring_event_triggers.md. A failed dependency is a
 // visible skip, an independent enabled scope still runs, and a failed read does not consume the day.
+import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
+import { workspaceSettingsFixture } from '../test-support/runtime-config.js';
 
 const audits: { outcome: string; summary: string; resource: string }[] = [];
 const listWorkspaces = vi.fn();
@@ -34,7 +36,7 @@ vi.mock('../auth/identity-storage.js', async (importOriginal) => {
 
 const { createDailyKnowledgeMaintenance } = await import('./daily-maintenance.js');
 
-const WORKSPACE_ID = 'ws_daily';
+const WORKSPACE_ID = allocateEntityId('ws');
 const USER_ID = 'user_daily';
 
 function snapshot(options: {
@@ -43,14 +45,15 @@ function snapshot(options: {
   readonly server?: boolean;
 }) {
   return {
-    workspaceConfigs: options.workspace
-      ? [
-          {
-            workspaceId: WORKSPACE_ID,
-            config: { workspace: { knowledgeMaintenance: { schedule: { enabled: true } } } },
+    ...(options.workspace
+      ? workspaceSettingsFixture(WORKSPACE_ID, 'Daily', {
+          knowledgeMaintenance: {
+            enabled: false,
+            schedule: { enabled: true },
+            reviewRequiredPageIds: [],
           },
-        ]
-      : [],
+        })
+      : { workspaceConfigs: [] }),
     userConfigs: options.user
       ? [{ userId: USER_ID, config: { knowledgeMaintenance: { schedule: { enabled: true } } } }]
       : [],

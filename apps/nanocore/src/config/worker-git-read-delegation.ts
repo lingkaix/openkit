@@ -46,10 +46,7 @@ export const delegationRequired = (cause?: unknown) =>
 async function evaluate({ dataRoot, runtimeConfig }: Services, repair: DelegatedRepair) {
   const { facts, threadId, turnId, userId, workspaceId } = repair;
   const snapshot = runtimeConfig.current();
-  const document = await readAdmittedPolicyDocumentOffMain(
-    dataRoot,
-    snapshot.openKitConfig.policy?.mediation
-  ).catch((error: unknown) => {
+  const document = await readAdmittedPolicyDocumentOffMain(dataRoot).catch((error: unknown) => {
     throw delegationRequired(error);
   });
   const now = new Date();

@@ -15,6 +15,7 @@ import { buildWorkerEnvironmentPackage } from '../runtime/worker-package.js';
 import { EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { gateway, leaf, model, profile, supply } from '../test-support/gateway-routing-fixture.js';
 import { startPrivateTurn } from '../test-support/running-turn.js';
+import { workspaceSettingsFixture } from '../test-support/runtime-config.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { registerWorkerInferenceRoutes } from './gateway-routes.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';
@@ -433,16 +434,7 @@ async function workerRoute(format: Format) {
     providerRegistry: registry,
     openKitConfig: { schemaVersion: 1 },
     agentManifests: [manifest],
-    workspaceConfigs: [
-      {
-        workspaceId,
-        path: 'workspace.jsonc',
-        config: {
-          schemaVersion: 1,
-          workspace: { id: workspaceId, displayName: 'Test', agents: [] },
-        },
-      },
-    ],
+    ...workspaceSettingsFixture(workspaceId, 'Test'),
   } as unknown as RuntimeConfigSnapshot;
 
   const app = new Hono<{ Variables: AuthVariables }>();

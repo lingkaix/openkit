@@ -3,7 +3,11 @@ import { readRetainedV1, WorkspaceIdSchema } from '@openkit/protocol';
 import type { z } from 'zod';
 import { workspaceSettingsKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
-import { readConfigHeadInTx } from '../config/config-spine-sql.js';
+import {
+  assertConfigDatabaseOwnerInTx,
+  hasConfigTables,
+  readConfigHeadInTx,
+} from '../config/config-spine-sql.js';
 import { StoredWorkspaceV1Schema } from '../history/retained-work-metadata-v1.js';
 import { OperationError } from '../operation-error-core.js';
 import type { StorageReadTx } from './core-write-operation-table.js';
@@ -98,43 +102,7 @@ export function readWorkspaceIdentityInTx(
   }
   const { schemaVersion: _schemaVersion, name: rowName, ...record } = parsedSystem;
 
-  const hasConfigHeadsTable =
-    readSql.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
-    )?.ok === 1;
-  const hasConfigRevisionsTable =
-    readSql.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_revisions'`
-    )?.ok === 1;
-
-  if (
-    hasConfigHeadsTable &&
-    readSql.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM config_heads WHERE scope_kind <> 'workspace' OR owner_id <> ? LIMIT 1`,
-      validatedId
-    )?.ok === 1
-  ) {
-    throw new OperationError(
-      'recovery_required',
-      `Workspace ${validatedId} config_heads holds a row for another owner.`,
-      409
-    );
-  }
-  if (
-    hasConfigRevisionsTable &&
-    readSql.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM config_revisions WHERE scope_kind <> 'workspace' OR owner_id <> ? LIMIT 1`,
-      validatedId
-    )?.ok === 1
-  ) {
-    throw new OperationError(
-      'recovery_required',
-      `Workspace ${validatedId} config_revisions holds a row for another owner.`,
-      409
-    );
-  }
-
-  if (!hasConfigHeadsTable || !hasConfigRevisionsTable) {
+  if (!hasConfigTables(readSql)) {
     throw new OperationError(
       'recovery_required',
       `Workspace ${validatedId} is missing the S2 configuration spine.`,
@@ -142,6 +110,7 @@ export function readWorkspaceIdentityInTx(
     );
   }
 
+  assertConfigDatabaseOwnerInTx(readSql, { scopeKind: 'workspace', ownerId: validatedId });
   let settingsHead: ReturnType<typeof readConfigHeadInTx<WorkspaceSettingsConfigV2>>;
   try {
     settingsHead = readConfigHeadInTx(readSql, workspaceSettingsKindDescriptor, {

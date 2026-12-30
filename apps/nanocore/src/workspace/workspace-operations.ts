@@ -49,7 +49,7 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import { publishActiveWorkspaceConfigFromS2Storage } from '../config/config-operation-implementations.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import { workspaceResourcePolicy } from '../history/thread-access.js';
 import { mayRead } from '../knowledge/notebook-audience.js';
 import {
@@ -473,7 +473,7 @@ export function createWorkspaceOperations(
     return {
       workspaceId,
       workspaceName: () =>
-        findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace.name,
+        projectedWorkspaceSettings(runtimeConfig.current(), workspaceId)?.config.workspace.name,
       caller: context.caller,
       actor: publicOperationActor(context),
       recheck: context.recheckAdmission,
@@ -1053,7 +1053,7 @@ export function createWorkspaceOperations(
           throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
         }
         const snapshot = runtimeConfig.current();
-        const wsConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
+        const wsConfig = projectedWorkspaceSettings(snapshot, workspaceId)?.config;
         const counts = {
           threadCount: projection.visibleThreadCount ?? 0,
           artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,

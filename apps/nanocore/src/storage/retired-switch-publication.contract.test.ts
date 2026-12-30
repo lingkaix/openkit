@@ -75,7 +75,6 @@ function installation(groups: readonly string[]) {
       () =>
         PolicyInterception.isExposureAvailable({
           coreDb: { dataRoot },
-          policy: head().document,
           exposure: { kind: 'switchable', owner: 'channel', group: 'channel' },
         })
     );

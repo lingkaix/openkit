@@ -79,6 +79,21 @@ export function clearCompiledPolicyDocumentCache(): void {
   compiledPolicyCache.clear();
 }
 
+/** The final approval check may see its own new revision, but never another use. */
+export function workspaceApprovalUsedInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  requestId: string,
+  writtenRevisionId?: string | undefined
+): boolean {
+  return !!tx.get(
+    `SELECT 1 FROM policy_revisions WHERE scope_kind = 'workspace' AND scope_id = ? AND approval_request_id = ? AND revision_id <> ?`,
+    workspaceId,
+    requestId,
+    writtenRevisionId ?? ''
+  );
+}
+
 /** A restore successor must not revive shipped defaults when the last allowance is removed. */
 export function countPublishedPolicyRevisionsInTx(tx: StorageReadTx, scope: RevisionScope): number {
   const { scopeKind, scopeId } = scopeKey(scope);

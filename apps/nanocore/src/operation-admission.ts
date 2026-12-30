@@ -1122,7 +1122,6 @@ function requireAgentWork(owner: OperationAdmissionOwner): void {
 const isExposed = (owner: OperationAdmissionOwner, { exposure }: OperationDefinition): boolean =>
   PolicyInterception.isExposureAvailable({
     coreDb: owner,
-    policy: owner.runtimeConfig.current().openKitConfig.policy?.mediation,
     exposure,
   });
 
