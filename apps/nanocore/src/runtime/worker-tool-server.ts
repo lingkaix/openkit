@@ -74,11 +74,10 @@ export const resultTooLong = () =>
 
 /** A call failed after its effect can have happened. */
 export class UnknownToolOutcomeError extends Error {
-  constructor(
-    options?: ErrorOptions,
-    readonly login?: ActionLoginRequiredError
-  ) {
+  readonly login: ActionLoginRequiredError | undefined;
+  constructor(options?: ErrorOptions & { login?: ActionLoginRequiredError | undefined }) {
     super('It is not known whether this call took effect.', options);
+    this.login = options?.login;
   }
 }
 

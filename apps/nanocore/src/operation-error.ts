@@ -110,14 +110,14 @@ export class ActionLoginRequiredError extends OperationError {
     readonly renewer: null;
   };
 
-  constructor(outcome: 'failed' | 'unknown') {
+  constructor(outcome: 'failed' | 'unknown', options?: ErrorOptions) {
     super(
       outcome === 'unknown' ? 'outcome_unknown' : 'login_required',
       outcome === 'unknown'
         ? 'Login required. The write may have taken effect. Inspect the original request before any new call.'
         : 'Login required to use this connection.',
       409,
-      { details: { status: 'login-required', outcome, renewer: null } }
+      { ...options, details: { status: 'login-required', outcome, renewer: null } }
     );
   }
 }

@@ -91,12 +91,12 @@ const conflict = () =>
     'This requestId was already used for another call.',
     409
   );
-const recovery = () =>
-  new OperationError(
-    'recovery_required',
-    'The original write cannot be proved. Inspect the external system before making a new request.',
-    409
-  );
+const recoveryDetails = [
+  'recovery_required',
+  'The original write cannot be proved. Inspect the external system before making a new request.',
+  409,
+] as const;
+const recovery = () => new OperationError(...recoveryDetails);
 const stale = () =>
   new OperationError(
     'policy_changed',
@@ -789,7 +789,8 @@ export function createActionCalls(
           await checkCurrent();
         } catch (error) {
           // Withholding a recorded write cannot turn its winning receipt into a failed call.
-          if (writeRecorded && !(error instanceof ActionLoginRequiredError)) throw recovery();
+          if (writeRecorded && !(error instanceof ActionLoginRequiredError))
+            throw new OperationError(...recoveryDetails, { cause: error });
           throw error;
         }
       },
@@ -878,7 +879,7 @@ export function createActionCalls(
         await current.recheckAdmission();
       } catch (refusal) {
         if (refusal instanceof ActionLoginRequiredError)
-          throw new ActionLoginRequiredError(unknown ? 'unknown' : 'failed');
+          throw new ActionLoginRequiredError(unknown ? 'unknown' : 'failed', { cause: refusal });
         if (!unknown) throw refusal;
       }
       throw unknown ? recovery() : stale();

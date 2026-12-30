@@ -159,10 +159,10 @@ export function createOpenkitGenerativeTools(
               mayHaveChanged ||
               (error instanceof OperationError && error.code === 'outcome_unknown')
             )
-              throw new UnknownToolOutcomeError(
-                { cause: error },
-                error instanceof ActionLoginRequiredError ? error : undefined
-              );
+              throw new UnknownToolOutcomeError({
+                login: error instanceof ActionLoginRequiredError ? error : undefined,
+                cause: error,
+              });
             throw error;
           }
         };

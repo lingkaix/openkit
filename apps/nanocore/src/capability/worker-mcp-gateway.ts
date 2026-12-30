@@ -347,18 +347,20 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
       await this.transition(input, 'ready');
       return live;
     } catch (error) {
-      const normalized = normalizeMcpListError(credentialCause(error), connected);
-      const failure = evidence.failure(normalized, error === cancellationReason);
+      const failure = normalizeMcpListError(credentialCause(error), connected);
       if (this.sessions.get(key) === pending) {
         await this.transition(input, connected ? 'degraded' : 'failed');
         try {
           await this.discard(key, undefined, pending);
-        } catch {
-          throw cleanupRecoveryError(failure);
+        } catch (cause) {
+          throw new McpExchangeFailure(evidence, failure, { cleanup: true, cause });
         }
       }
-      if (normalized instanceof OperationError && !evidence.delivered) throw normalized;
-      throw failure;
+      if (error instanceof OperationError && !evidence.delivered) throw error;
+      throw new McpExchangeFailure(evidence, failure, {
+        cancelled: error === cancellationReason,
+        cause: error,
+      });
     } finally {
       try {
         await this.release(key, pending);
@@ -397,16 +399,18 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
     try {
       session = await pending;
     } catch (error) {
-      const failure = evidence.failure(
-        normalizeMcpCallError(credentialCause(error), 'not-contacted', error === cancellationReason)
+      const failure = normalizeMcpCallError(
+        credentialCause(error),
+        'not-contacted',
+        error === cancellationReason
       );
       try {
         if (this.sessions.get(key) === pending) {
           await this.transition(input, 'failed');
           try {
             await this.discard(key, undefined, pending);
-          } catch {
-            throw cleanupRecoveryError(failure);
+          } catch (cause) {
+            throw new McpExchangeFailure(evidence, failure, { cleanup: true, cause });
           }
         }
       } finally {
@@ -416,7 +420,7 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           input.signal?.removeEventListener('abort', forwardCancellation);
         }
       }
-      throw failure;
+      throw new McpExchangeFailure(evidence, failure, { cause: error });
     }
 
     try {
@@ -424,8 +428,10 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
         const admission = input.recheckAdmission?.();
         if (admission !== undefined) await admission;
       } catch (error) {
-        throw evidence.failure(
-          normalizeMcpCallError(error, 'not-contacted', error === cancellationReason)
+        throw new McpExchangeFailure(
+          evidence,
+          normalizeMcpCallError(error, 'not-contacted', error === cancellationReason),
+          { cause: error }
         );
       }
       if (
@@ -444,11 +450,12 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
         // No Tool request was entered, but the original HTTP session can still require recovery.
         if (this.sessions.get(key) === pending && this.teardownRequired.has(key)) {
           const teardown = this.teardowns.get(key);
-          if (!teardown) throw cleanupRecoveryError(refused);
+          if (!teardown)
+            throw new McpExchangeFailure(evidence, refused, { cleanup: true, cause: refused });
           try {
             await teardown;
-          } catch {
-            throw cleanupRecoveryError(refused);
+          } catch (cause) {
+            throw new McpExchangeFailure(evidence, refused, { cleanup: true, cause });
           }
         }
         throw refused;
@@ -462,22 +469,20 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
           )
         );
       } catch (error) {
-        const failure = evidence.failure(
-          normalizeMcpCallError(
-            credentialCause(error),
-            evidence.effect,
-            error === cancellationReason
-          )
+        const failure = normalizeMcpCallError(
+          credentialCause(error),
+          evidence.effect,
+          error === cancellationReason
         );
         if (this.sessions.get(key) === pending) {
           await this.transition(input, 'degraded');
           try {
             await this.discard(key, undefined, pending);
-          } catch {
-            throw cleanupRecoveryError(failure);
+          } catch (cause) {
+            throw new McpExchangeFailure(evidence, failure, { cleanup: true, cause });
           }
         }
-        throw failure;
+        throw new McpExchangeFailure(evidence, failure, { cause: error });
       }
       if (this.sessions.get(key) !== pending || this.teardownRequired.has(key)) {
         throw new WorkerMcpGatewayCallError(
@@ -513,8 +518,8 @@ class DefaultWorkerMcpGateway implements WorkerMcpGateway {
         );
         try {
           await this.discard(key, undefined, pending);
-        } catch {
-          throw cleanupRecoveryError(rejected);
+        } catch (cause) {
+          throw new McpExchangeFailure(evidence, rejected, { cleanup: true, cause });
         }
         throw rejected;
       }
@@ -1085,6 +1090,27 @@ class McpExchange {
       // Legacy SDK timeout can settle without cancelling the fetch that is still waiting for Vault.
       leg.active = false;
     }
+  }
+}
+
+/** Keep contact and delivery separate from the private cause of a call or cleanup failure. */
+class McpExchangeFailure extends WorkerMcpGatewayCallError {
+  constructor(
+    exchange: McpExchange,
+    failure: WorkerControlGatewayError | OperationError,
+    options: ErrorOptions & { cleanup?: true; cancelled?: boolean }
+  ) {
+    const call = failure instanceof WorkerMcpGatewayCallError ? failure : undefined;
+    super(
+      options.cleanup ? 'recovery_required' : failure.code,
+      options.cleanup ? 'MCP server cleanup recovery is required.' : failure.message,
+      options.cleanup ? 409 : failure.status,
+      exchange.effect,
+      !options.cleanup && (options.cancelled || call?.cancelled || false),
+      exchange.delivered,
+      failure instanceof McpCredentialRefusal ? failure : call,
+      options
+    );
   }
 }
 

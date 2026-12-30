@@ -1191,7 +1191,9 @@ export async function executeMcpActionWrite(
         await context.recheckAdmission?.();
       } catch (refusal) {
         if (refusal instanceof ActionLoginRequiredError)
-          throw new ActionLoginRequiredError(notContacted ? 'failed' : 'unknown');
+          throw new ActionLoginRequiredError(notContacted ? 'failed' : 'unknown', {
+            cause: refusal,
+          });
         if (notContacted) throw refusal;
       }
     }
