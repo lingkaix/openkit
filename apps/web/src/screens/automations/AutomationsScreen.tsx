@@ -89,6 +89,7 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
   const targets = (threads.data ?? []).filter(
     (thread) => thread.status === 'active' && thread.entryPath === 'conversation'
   );
+  const createdId = create.data && 'id' in create.data ? create.data.id : null;
   const unknown = create.isError && automationOutcomeUnknown(create.error);
   const blocked =
     create.isPending || unknown || connection.failed || listed.isError || !listed.isSuccess;
@@ -139,6 +140,7 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
             <AutomationRow
               key={`${record.id}:${record.detailsHidden === true}`}
               record={record}
+              created={record.id === createdId}
               disconnected={connection.failed}
               onRefresh={async () => !(await listed.refetch()).error}
               targets={targets.map((t) => ({ id: t.id, label: t.name || t.preview }))}
@@ -209,14 +211,21 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
   );
 }
 
+/** A confirmed creation returns the person to the schedule above the form. */
+function focusCreatedSchedule(heading: HTMLHeadingElement | null) {
+  heading?.focus();
+}
+
 /** One durable definition and its own revision-bound action form. */
 function AutomationRow({
   record,
+  created,
   disconnected,
   targets,
   onRefresh,
 }: {
   record: Automation;
+  created: boolean;
   disconnected: boolean;
   onRefresh: () => Promise<boolean>;
   targets: { id: string; label: string }[];
@@ -242,9 +251,19 @@ function AutomationRow({
     <Card className="flex flex-col gap-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 className="break-words text-sm font-bold text-fg-strong">{label}</h2>
+          <h2
+            ref={created ? focusCreatedSchedule : undefined}
+            tabIndex={-1}
+            className="break-words text-sm font-bold text-fg-strong"
+          >
+            {label}
+          </h2>
           <p className="text-xs text-fg-muted">
             {cadenceLabel(record)} · revision {record.revision}
+          </p>
+          <p className="break-words text-xs text-fg-muted">
+            Responsible user: {record.responsibleUserId}
+            {record.runsForUserId ? ` · Runs for: ${record.runsForUserId}` : null}
           </p>
           <p className="text-xs text-fg-muted">
             Changing who a schedule runs for doesn’t change a run that already started.
@@ -262,6 +281,10 @@ function AutomationRow({
       ) : (
         <>
           <p className="whitespace-pre-wrap break-words text-sm text-fg">{record.prompt}</p>
+          <p className="break-words text-xs text-fg-muted">
+            Target Thread:{' '}
+            {targets.find((thread) => thread.id === record.threadId)?.label || record.threadId}
+          </p>
         </>
       )}
       {record.status === 'deleted' ? (

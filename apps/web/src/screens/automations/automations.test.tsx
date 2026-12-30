@@ -260,6 +260,8 @@ it('creates a paused fixed-interval schedule in the selected Workspace and exist
   );
   expect(operations['automation.create']).toHaveBeenCalledTimes(1);
   expect(await screen.findByText('Daily check')).toBeInTheDocument();
+  await waitFor(() => expect(screen.getByRole('heading', { name: 'Daily check' })).toHaveFocus());
+  expect(screen.getByText('Target Thread: Target thread')).toBeInTheDocument();
   expect(screen.getByText('Automation created paused.')).toBeInTheDocument();
 });
 
