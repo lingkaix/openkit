@@ -6,27 +6,15 @@
  * A signal a wrong implementation would admit must not pass.
  */
 
-import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { WorkerAdapterResult, WorkerResidentTurnInput } from '../adapter-registry.js';
 import { createPiResidentAdapter, PiAdapterError, type PiResidentBinding } from '../adapters/pi.js';
 
 const HOST_BIN = fileURLToPath(
   new URL('../test-support/pi-qualification-host.mjs', import.meta.url)
 );
-
-interface OpRecord {
-  readonly input?: string;
-  readonly op: string;
-  readonly prompt?: string;
-  readonly status?: string;
-  readonly turnId?: string;
-}
 
 interface Prepared {
   readonly root: string;
@@ -46,63 +34,10 @@ afterEach(async () => {
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function credential(): string {
-  return randomBytes(32).toString('base64url');
-}
-
-function digestOf(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function readOps(root: string): OpRecord[] {
-  const path = join(root, 'ops.jsonl');
-  if (!existsSync(path)) return [];
-  return readFileSync(path, 'utf8')
-    .split('\n')
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as OpRecord);
-}
-
-async function waitMark(root: string, name: string): Promise<void> {
-  const path = join(root, name);
-  const started = Date.now();
-  while (!existsSync(path)) {
-    if (Date.now() - started > 5_000) throw new Error(`missing host mark ${name}`);
-    await delay(15);
-  }
-}
-
-async function proceed(root: string): Promise<void> {
-  await writeFile(join(root, 'proceed'), '1');
-}
-
 async function prepare(
   scenario: string,
   options: { readonly requestTimeoutMs?: number } = {}
 ): Promise<Prepared> {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'pi-qual-')));
-  roots.push(root);
-  const home = join(root, 'home');
-  const stateRoot = join(root, 'state');
-  const work = join(root, 'work');
-  const turnDirectory = join(root, 'turn');
-  const controlRoot = join(root, 'control');
-  for (const path of [home, stateRoot, work, turnDirectory, controlRoot]) {
-    await mkdir(path, { recursive: true });
-  }
   vi.stubEnv('HOME', home);
   const inferenceCredential = credential();
   let capabilityCredential = credential();
@@ -140,60 +75,7 @@ async function prepare(
       sessions.push(session);
       return session;
     },
-    turn(prompt: string, turnId: string): WorkerResidentTurnInput {
-      const llmRoute: WorkerResidentTurnInput['llmRoute'] = {
-        credentialVisibility: 'placeholder',
-        endpoint: { kind: 'openai-compatible', upstream: { kind: 'nanocore-gateway' } },
-        id: 'logical-a',
-        model: 'logical-a',
-        modelParameters: {
-          contextWindow: 32_000,
-          inputModalities: ['text'],
-          maxOutputTokens: 4_000,
-          reasoning: false,
-        },
-        providerInstanceId: 'provider-a',
-      };
-      return {
-        allowedLlmRoutes: [llmRoute],
-        llmRoute,
-        mcpServerIds: [],
-        runtimeCapture: {
-          captureCoverage: { scope: 'server', value: 'off' },
-          credentialValues: [],
-          emit: async () => undefined,
-          packageSnapshotId: 'package-qual',
-        },
-        skillTargetPaths: [],
-        turnDirectory,
-        turnId,
-        turnInput: prompt,
-        workingDirectory: work,
-      };
-    },
   };
-}
-
-async function hostPid(root: string): Promise<number> {
-  const started = Date.now();
-  const path = join(root, 'host.pid');
-  while (!existsSync(path)) {
-    if (Date.now() - started > 5_000) throw new Error('missing host pid');
-    await delay(15);
-  }
-  return Number((await readFile(path, 'utf8')).trim());
-}
-
-async function settledStatus(
-  settled: Promise<WorkerAdapterResult>
-): Promise<WorkerAdapterResult['status'] | 'pending' | 'rejected'> {
-  return Promise.race([
-    settled.then(
-      (result) => result.status,
-      () => 'rejected' as const
-    ),
-    delay(200).then(() => 'pending' as const),
-  ]);
 }
 
 describe('Pi admission qualification', () => {
