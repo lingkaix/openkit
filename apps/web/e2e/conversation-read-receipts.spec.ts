@@ -73,7 +73,7 @@ test('records an actually displayed reply and retains it after Core restart', as
     });
     await page.setViewportSize({ width: 1000, height: 900 });
     await signInStandInOwner(stack, page);
-    await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
+    await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
     await page.bringToFront();
     const body = page.getByRole('article').getByText(message.text, { exact: true });
     await expect(body).toBeVisible();
@@ -148,7 +148,7 @@ test('keeps the message time on one line while a long Agent name wraps at 360 px
 
     await page.setViewportSize({ width: 360, height: 800 });
     await signInStandInOwner(stack, page);
-    await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
+    await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
 
     const message = page.getByRole('article', { name: `Message from ${longAgentName}` });
     await expect(message).toBeVisible();

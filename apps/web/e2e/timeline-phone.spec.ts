@@ -105,7 +105,7 @@ test('fits S1–S3 on a phone: bar, decision sheet, steps, inspector, composer',
       }
     );
     expect(started.status(), await started.text()).toBe(202);
-    const taskUrl = `${stack.webUrl}/tasks/${workspaceId}/${thread.id}`;
+    const taskUrl = `${stack.webUrl}/w/${workspaceId}/t/${thread.id}`;
     await signInStandInOwner(stack, page);
     await page.goto(taskUrl);
     await expect(page.getByText('Which summary tone should the Worker use?')).toBeVisible({
@@ -179,7 +179,7 @@ test('fits S1–S3 on a phone: bar, decision sheet, steps, inspector, composer',
       visibility: 'workspace',
       requestId: randomUUID(),
     });
-    const runUrl = `${stack.webUrl}/tasks/${workspaceId}/${runThread.id}`;
+    const runUrl = `${stack.webUrl}/w/${workspaceId}/t/${runThread.id}`;
     host.worker = held.worker;
     const runRequestId = randomUUID();
     const runStarted = await postWhenCaptureAllows(

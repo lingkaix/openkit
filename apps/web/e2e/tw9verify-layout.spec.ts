@@ -323,7 +323,7 @@ test('TW9VERIFY keeps cumulative CLS at most 0.05 from navigation through divide
       timeout: 30_000,
     });
     await signInStandInOwner(stack, page);
-    await page.goto(`${stack.webUrl}/tasks/${workspaceId}/${threadId}`);
+    await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${threadId}`);
     await streamOpened;
     const live = page.getByText('Scale run 5000').last();
     await expect(live).toBeVisible({ timeout: 20_000 });

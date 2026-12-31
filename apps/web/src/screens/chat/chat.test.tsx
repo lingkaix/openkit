@@ -21,7 +21,7 @@ import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
 import { useWorkspaceStore } from '../workspace-store';
 import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from '../workspace-sync/__fixtures__/ordinary-diff';
-import { chatKeys } from './data';
+import { chatKeys, threadRouteState } from './data';
 
 const THREAD = {
   id: 'th_00000000-0000-70a0-9cde-4561f64881c6',
@@ -503,17 +503,23 @@ beforeEach(() => {
 });
 
 describe.each([
-  ['starter', '/new'],
+  ['starter', '/new', undefined],
   [
     'Thread',
-    `/chat/${THREAD.owner.kind === 'workspace' ? THREAD.owner.workspaceId : ''}/${THREAD.id}`,
+    `/w/${THREAD.owner.kind === 'workspace' ? THREAD.owner.workspaceId : ''}/t/${THREAD.id}`,
+    threadRouteState('chat'),
   ],
-])('Composer client file drafts on %s', (_surface, path) => {
+])('Composer client file drafts on %s', (_surface, path, state) => {
   it('keeps arbitrary files local and removes them without publishing an Artifact', async () => {
     const user = userEvent.setup();
     const imported = vi.fn();
     const submit = vi.fn();
-    renderApp(path, makeClient({}, { 'artifact.import': imported, 'conversation.submit': submit }));
+    renderApp(
+      path,
+      makeClient({}, { 'artifact.import': imported, 'conversation.submit': submit }),
+      undefined,
+      state
+    );
     const trigger = await screen.findByRole('button', {
       name: 'Add artifact or upload attachment',
     });
@@ -544,7 +550,9 @@ describe.each([
     const imported = vi.fn();
     const queryClient = renderApp(
       path,
-      makeClient({}, { 'artifact.import': imported, 'conversation.submit': submit })
+      makeClient({}, { 'artifact.import': imported, 'conversation.submit': submit }),
+      undefined,
+      state
     );
     const trigger = await screen.findByRole('button', {
       name: 'Add artifact or upload attachment',
@@ -579,14 +587,20 @@ describe.each([
 });
 
 describe.each([
-  ['starter', '/new', 'th_00000000-0000-75c2-bada-0a01c17d153e'],
-  ['starter with immediate acceptance', '/new', 'th_00000000-0000-75c2-bada-0a01c17d153e'],
+  ['starter', '/new', 'th_00000000-0000-75c2-bada-0a01c17d153e', undefined],
+  [
+    'starter with immediate acceptance',
+    '/new',
+    'th_00000000-0000-75c2-bada-0a01c17d153e',
+    undefined,
+  ],
   [
     'Thread',
-    '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+    '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
     'th_00000000-0000-70a0-9cde-4561f64881c6',
+    threadRouteState('task'),
   ],
-])('successful %s submission selection', (_surface, path, threadId) => {
+])('successful %s submission selection', (_surface, path, threadId, state) => {
   it('retains the chosen agent and model for a fresh second request', async () => {
     const user = userEvent.setup();
     const first = deferred<typeof CHAT_MODE_RESPONSE>();
@@ -644,7 +658,9 @@ describe.each([
             targets: [assistantTarget, selectedTarget],
           }),
         }
-      )
+      ),
+      undefined,
+      state
     );
     await screen.findByRole('textbox', { name: 'Message' });
     if (_surface === 'Thread') {
@@ -728,10 +744,10 @@ describe('conversation failure identity', () => {
     const user = userEvent.setup();
     const submitConversation = vi.fn().mockRejectedValue(error);
     renderApp(
-      targetRef === 'new-task-worker'
-        ? '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6'
-        : '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
-      makeClient({}, { 'conversation.submit': submitConversation })
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      makeClient({}, { 'conversation.submit': submitConversation }),
+      undefined,
+      targetRef === 'new-task-worker' ? threadRouteState('task') : undefined
     );
     if (targetRef === 'new-task-worker') await chooseNewTaskWorker(user);
     await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Retained request');
@@ -3817,8 +3833,10 @@ describe('thread lifecycle and attribution (S7)', () => {
       );
 
       renderApp(
-        '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-        client
+        '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+        client,
+        undefined,
+        threadRouteState('task')
       );
 
       expect(await screen.findByText(expected)).toBeInTheDocument();
@@ -5016,14 +5034,16 @@ describe('open thread external activity', () => {
         vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
       }
       renderApp(
-        '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+        '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
         makeClient(
           {
             'thread.items': vi.fn(async () => ({ items: ITEMS, nextCursor: null })),
             subscribeTurnEvents,
           },
           { 'conversation.targets': getConversationTargets, 'thread.dashboard': getThreadDashboard }
-        )
+        ),
+        undefined,
+        threadRouteState('task')
       );
       await user.click(await screen.findByRole('button', { name: /Conversation agent/ }));
       expect(await screen.findByRole('option', { name: /Current Worker/ })).toHaveAttribute(
@@ -5254,11 +5274,13 @@ describe('open thread external activity', () => {
     }
     const subscribeTurnEvents = vi.fn().mockReturnValue(stream());
     const queryClient = renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         { 'thread.items': listThreadItems, subscribeTurnEvents },
         { 'thread.dashboard': getThreadDashboard }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
     expect(await screen.findByRole('button', { name: 'Stop run' })).toBeInTheDocument();
     expect(screen.getByText('raw-input')).toBeVisible();
@@ -5593,8 +5615,10 @@ describe('task thread (board 04)', () => {
       'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
     });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     expect(await screen.findByRole('img', { name: 'Task' })).toBeInTheDocument();
     expect(await screen.findByText('Approve $5 spend')).toBeInTheDocument();
@@ -5620,8 +5644,10 @@ describe('task thread (board 04)', () => {
     );
 
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Ship the fix');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
@@ -5654,7 +5680,7 @@ describe('task thread (board 04)', () => {
       text: INITIATING_REQUEST_TEXT,
     });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         { 'thread.items': vi.fn().mockResolvedValue({ items: [item], nextCursor: null }) },
         {
@@ -5673,7 +5699,9 @@ describe('task thread (board 04)', () => {
             taskInputs: [{ itemId: item.id, objective: INITIATING_OBJECTIVE }],
           }),
         }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
 
     const article = await screen.findByRole('article', {
@@ -5703,7 +5731,7 @@ describe('task thread (board 04)', () => {
       text: '{"schemaVersion":1,"objective":"leave-verbatim"}',
     });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         {
           'thread.items': vi
@@ -5731,7 +5759,9 @@ describe('task thread (board 04)', () => {
             ],
           }),
         }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
 
     const self = await screen.findByRole('article', {
@@ -5810,7 +5840,7 @@ describe('task thread (board 04)', () => {
       text: `${INITIATING_REQUEST_TEXT}\n`,
     });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         {
           'thread.items': vi
@@ -5837,7 +5867,9 @@ describe('task thread (board 04)', () => {
             ],
           }),
         }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
 
     const self = await screen.findByRole('article', {
@@ -6584,8 +6616,10 @@ describe('Worker environment Advanced choice', () => {
       }
     );
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Fresh worker');
@@ -6635,7 +6669,7 @@ describe('Worker environment Advanced choice', () => {
       nextCursor: null,
     });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         {
           'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
@@ -6645,7 +6679,9 @@ describe('Worker environment Advanced choice', () => {
           'worker-environment.list': listWorkerEnvironments,
           'worker-environment.select': selectWorkerEnvironment,
         }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
@@ -6703,8 +6739,10 @@ describe('Worker environment Advanced choice', () => {
       }
     );
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await chooseRetainedEnvironment(user);
@@ -6785,8 +6823,10 @@ describe('Worker environment Advanced choice', () => {
       }
     );
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-75c2-bada-0a01c17d153e',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-75c2-bada-0a01c17d153e',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
@@ -6834,8 +6874,8 @@ describe('Worker environment Advanced choice', () => {
   });
 
   it.each([
-    '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-75c2-bada-0a01c17d153e',
-    '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+    '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-75c2-bada-0a01c17d153e',
+    '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
   ])(
     'starts a fresh request only on explicit Send from %s after definitive Chat cancellation and retries that identity after transport uncertainty',
     async (path) => {
@@ -6892,7 +6932,9 @@ describe('Worker environment Advanced choice', () => {
               .fn()
               .mockResolvedValue({ selected: WORKER_ENVIRONMENT }),
           }
-        )
+        ),
+        undefined,
+        threadRouteState('task')
       );
       await user.click(await screen.findByRole('button', { name: /Conversation agent/ }));
       await user.click(await screen.findByRole('option', { name: 'Assistant' }));
@@ -6993,8 +7035,10 @@ describe('Worker environment Advanced choice', () => {
       }
     );
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await chooseRetainedEnvironment(user);
@@ -7042,8 +7086,10 @@ describe('Worker environment Advanced choice', () => {
       }
     );
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await chooseRetainedEnvironment(user);
@@ -7086,7 +7132,7 @@ describe('Worker environment Advanced choice', () => {
       .mockResolvedValue({ items: [other], nextCursor: null });
     const selectWorkerEnvironment = vi.fn().mockResolvedValue({ selected: WORKER_ENVIRONMENT });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         {
           'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
@@ -7096,7 +7142,9 @@ describe('Worker environment Advanced choice', () => {
           'worker-environment.list': listWorkerEnvironments,
           'worker-environment.select': selectWorkerEnvironment,
         }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await chooseRetainedEnvironment(user);
@@ -7139,14 +7187,16 @@ describe('Worker environment Advanced choice', () => {
       nextCursor: null,
     });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         {
           'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
           'thread.list': vi.fn().mockResolvedValue({ items: [THREAD] }),
         },
         { 'worker-environment.list': listWorkerEnvironments }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
@@ -7182,8 +7232,10 @@ describe('Worker environment Advanced choice', () => {
       { 'worker-environment.list': listWorkerEnvironments }
     );
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
@@ -7199,7 +7251,7 @@ describe('Worker environment Advanced choice', () => {
 });
 
 describe('exact Review candidate draft handoff', () => {
-  const path = `/chat/${THREAD.owner.kind === 'workspace' ? THREAD.owner.workspaceId : ''}/${THREAD.id}`;
+  const path = `/w/${THREAD.owner.kind === 'workspace' ? THREAD.owner.workspaceId : ''}/t/${THREAD.id}`;
   const candidate = {
     workspaceId: THREAD.owner.kind === 'workspace' ? THREAD.owner.workspaceId : '',
     threadId: THREAD.id,
@@ -7251,7 +7303,7 @@ describe('exact Review candidate draft handoff', () => {
         'conversation.submit': submit,
       }),
       undefined,
-      { candidateInput: earlier }
+      { ...threadRouteState('chat'), candidateInput: earlier }
     );
     await screen.findByRole('button', { name: 'Remove Reviewed candidate' });
     expect(readExact).toHaveBeenCalledWith({
@@ -7283,7 +7335,7 @@ describe('exact Review candidate draft handoff', () => {
         'conversation.submit': submit,
       }),
       undefined,
-      { candidateInput: candidate }
+      { ...threadRouteState('chat'), candidateInput: candidate }
     );
     await screen.findByRole('button', { name: 'Remove Reviewed candidate' });
     expect(read).toHaveBeenCalledWith({
@@ -7349,7 +7401,7 @@ describe('exact Review candidate draft handoff', () => {
           }
         );
       },
-      { candidateInput: candidate }
+      { ...threadRouteState('chat'), candidateInput: candidate }
     );
     await screen.findByRole('button', { name: 'Remove Reviewed candidate' });
     const input = screen.getByRole('textbox', { name: 'Message' });
@@ -7409,7 +7461,7 @@ describe('exact Review candidate draft handoff', () => {
           }
         );
       },
-      { candidateInput: candidate }
+      { ...threadRouteState('chat'), candidateInput: candidate }
     );
     await screen.findByText(
       'The candidate was not added. Finish the existing message, then select Use in the next run again.'
@@ -7436,7 +7488,7 @@ describe('exact Review candidate draft handoff', () => {
         'conversation.submit': submit,
       }),
       undefined,
-      { candidateInput: candidate }
+      { ...threadRouteState('chat'), candidateInput: candidate }
     );
     await screen.findByText(
       'The selected candidate is unavailable or has changed. Return to its review and select an available candidate.'

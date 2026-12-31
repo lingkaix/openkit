@@ -168,7 +168,7 @@ function WindowHarness({
   return (
     <QueryClientProvider client={query}>
       <CoreClientProvider client={client}>
-        <MemoryRouter initialEntries={['/chat?catchUp=1']}>
+        <MemoryRouter initialEntries={[`/w/${workspaceId}/t/${threadId}?catchUp=1`]}>
           <AddressedWindow />
         </MemoryRouter>
       </CoreClientProvider>

@@ -50,14 +50,14 @@ test.beforeAll(async ({ request }) => {
       { timeout: 30_000 }
     )
     .toBe(true);
-  taskPath = `/tasks/${workspaceId}/${thread.id}`;
+  taskPath = `/w/${workspaceId}/t/${thread.id}`;
 });
 test.afterAll(async () => {
   await stack?.stop();
   stack = null;
 });
 
-const MAIN_ROUTES = ['/attention', '/assistant', '/knowledge', '/artifacts', '/automations'];
+const MAIN_ROUTES = ['/needs-you', '/assistant', '/knowledge', '/artifacts', '/automations'];
 
 async function newPage(browser: Browser, touch: boolean): Promise<Page> {
   const context = await browser.newContext({

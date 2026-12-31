@@ -759,6 +759,29 @@ test('production rejects retired Turn feedback table, export file, and feedback 
   }
 });
 
+test('production rejects retired Web legacy-routes module and legacyTarget helper', () => {
+  withTree(
+    {
+      'apps/web/src/app/routes.tsx': "export const threadRoute = '/w/:workspaceId/t/:threadId';\n",
+      'apps/nanocore/src/storage/restore-target.ts': "export const legacyTarget = 'legacy-data';\n",
+    },
+    (root) => {
+      assert.doesNotThrow(() => analyzeStructure(root));
+    }
+  );
+
+  withTree({ 'apps/web/src/app/legacy-routes.ts': 'export {};\n' }, (root) => {
+    assert.throws(() => analyzeStructure(root), /retired apps\/web\/src\/app\/legacy-routes\.ts/);
+  });
+
+  withTree(
+    { 'apps/web/src/app/routes.tsx': 'export function legacyTarget() { return null; }\n' },
+    (root) => {
+      assert.throws(() => analyzeStructure(root), /retired legacyTarget/);
+    }
+  );
+});
+
 test('missing docs/core/module-map.json fails closed and names the file and owner', () => {
   withTree(
     {

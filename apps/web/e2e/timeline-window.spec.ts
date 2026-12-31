@@ -434,7 +434,7 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
     await mkdir(shotsDir, { recursive: true });
     await armLayoutShift(page);
     await armEarlierRequestSample(page);
-    const prefix = `${stack.webUrl}/chat/${workspaceId}/${threadId}`;
+    const prefix = `${stack.webUrl}/w/${workspaceId}/t/${threadId}`;
 
     await signInStandInOwner(stack, page);
     for (const viewport of [

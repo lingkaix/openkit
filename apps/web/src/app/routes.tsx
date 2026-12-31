@@ -60,7 +60,6 @@ import { AppShell } from './AppShell';
 import { AssistantHome } from './AssistantHome';
 import { AssistantRoute } from './AssistantRoute';
 import { isSurfaceLive } from './flags';
-import { legacyTarget } from './legacy-routes';
 import { SURFACES, type Surface } from './surfaces';
 import { ThreadRoute } from './ThreadRoute';
 import { useDocumentTheme } from './theme-store';
@@ -167,15 +166,6 @@ function MovedTo({ to, from }: { to: string; from: string }) {
   return <Navigate to={{ pathname: to, search, hash }} replace state={{ movedFrom: from }} />;
 }
 
-/** A retired address (WEB-UX B1): replaced by its current one, keeping search, hash and state. */
-function LegacyRedirect() {
-  const { pathname, search, hash, state } = useLocation();
-  const target = legacyTarget(pathname, search, hash);
-  if (!target) return <NotFound />;
-  const kept = state && typeof state === 'object' ? state : {};
-  return <Navigate to={target.to} replace state={{ ...kept, ...target.state }} />;
-}
-
 /**
  * The concrete element for a cataloged surface.
  */
@@ -218,7 +208,6 @@ export function AppRoutes() {
           <Route element={<AssistantHome />}>
             <Route path="/" />
             <Route path="/needs-you" />
-            <Route path="/attention" />
           </Route>
           <Route path="/work" element={<WorkScreen />} />
           {SURFACES.filter((surface) => isSurfaceLive(surface) && surface.id !== 'needs-you').map(
@@ -226,10 +215,6 @@ export function AppRoutes() {
               <Route key={surface.id} path={surface.path} element={elementFor(surface)} />
             )
           )}
-          <Route path="/chat" element={<LegacyRedirect />} />
-          <Route path="/chat/:workspaceId/:threadId/*" element={<LegacyRedirect />} />
-          <Route path="/tasks/:workspaceId/:threadId/*" element={<LegacyRedirect />} />
-          <Route path="/goals/:workspaceId/:threadId/*" element={<LegacyRedirect />} />
           <Route path="/login" element={<Navigate to="/" replace />} />
           <Route path="/settings" element={<MovedTo to="/settings/account" from="/settings" />} />
           <Route path="/settings/appearance/components" element={SURFACE_ELEMENTS.appearance} />

@@ -129,7 +129,7 @@ test('shows Accepted from the real Worker steer after reload and in a second con
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     expect(retained).toBe(true);
-    const taskUrl = `${stack.webUrl}/tasks/${workspaceId}/${thread.id}`;
+    const taskUrl = `${stack.webUrl}/w/${workspaceId}/t/${thread.id}`;
     await page.setViewportSize({ width: 1280, height: 800 });
     await signInStandInOwner(stack, page);
     await page.goto(taskUrl);
@@ -198,7 +198,7 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
       }
     );
     expect(started.status(), await started.text()).toBe(202);
-    const taskUrl = `${stack.webUrl}/tasks/${workspaceId}/${thread.id}`;
+    const taskUrl = `${stack.webUrl}/w/${workspaceId}/t/${thread.id}`;
     const userId = allocateEntityId('usr');
     const turnId = allocateEntityId('tu');
     const itemId = allocateEntityId('it');

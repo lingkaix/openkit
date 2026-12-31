@@ -187,7 +187,7 @@ async function journey(page: Page, owner: 'self' | 'ancestor') {
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await signInStandInOwner(stack, page);
-  await page.goto(`${stack.webUrl}/chat/${workspaceId}/${threadId}`);
+  await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${threadId}`);
   await expect(page.getByRole('heading', { name, exact: true })).toBeVisible({ timeout: 30_000 });
   await expect(page.getByText('RA3 latest run', { exact: true })).toBeVisible({ timeout: 30_000 });
   await page.goto(`${stack.webUrl}/workspace/usage`);

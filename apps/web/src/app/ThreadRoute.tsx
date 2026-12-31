@@ -20,7 +20,7 @@ export type ThreadRouteMode =
 /**
  * The activity a Thread route visit opens with (DESIGN.md §3.1: one route, the page adapts).
  *
- * The opener's hint wins (a sidebar row, a redirected `/tasks/` link, a new Goal), then the
+ * The opener's hint wins (a sidebar row or a new Goal), then the
  * navigation row. Navigation is paged, so a Thread absent from the loaded rows is looked up on
  * the next pages until it is found or the list ends; only then does the visit open as Chat. A
  * failed read stays retryable and never decides the activity. The mode stays fixed for the

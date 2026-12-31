@@ -27,7 +27,6 @@ export function AssistantRoute() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { search, hash } = useLocation();
-  // The redirected address keeps its search and hash (`/chat?…#…` arrives here first).
   const tail = useRef('');
   tail.current = `${search}${hash}`;
   const workspaces = useWorkspaces();

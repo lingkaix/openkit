@@ -105,7 +105,7 @@ test('phone retains a stable layout through a Worker run', async ({ page }) => {
       }).observe({ type: 'layout-shift', buffered: true });
     });
     await signInStandInOwner(stack, page);
-    await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
+    await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
     await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible();
     const turnMarkMs = await page.evaluate(() => performance.now());
     const turn = await client.operations['turn.start']({

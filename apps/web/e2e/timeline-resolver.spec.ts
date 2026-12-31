@@ -439,8 +439,8 @@ test('resolves an exact output, hides a private source, and toasts within the ca
     await page.screenshot({ path: join(shotsDir, 'phone-toast-overflow.png'), fullPage: false });
 
     const turnId = allocateEntityId('tu');
-    await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
-    await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}?steps=${turnId}`);
+    await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
+    await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}?steps=${turnId}`);
     const sheet = page.getByRole('dialog', { name: 'Steps' });
     await expect(sheet).toBeVisible({ timeout: 20_000 });
     await page.screenshot({ path: join(shotsDir, 'phone-sheet.png'), fullPage: false });

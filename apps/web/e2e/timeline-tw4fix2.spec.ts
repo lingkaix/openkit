@@ -34,7 +34,7 @@ async function routeTimeline(page: Page, read: TimelineRead) {
   });
 }
 function url(search = '') {
-  return `${stack.webUrl}/chat/${workspaceId}/${threadId}${search}`;
+  return `${stack.webUrl}/w/${workspaceId}/t/${threadId}${search}`;
 }
 
 test('R1 an unpaged reader keeps the visible entry when latest advances', async ({ page }) => {
