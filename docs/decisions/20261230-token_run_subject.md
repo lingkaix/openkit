@@ -2,8 +2,8 @@
 status: Accepted
 id: token_run_subject
 date: "2026-12-30"
-level: L1
-decider: SUPERVISOR
+level: L2
+decider: SUPERVISOR with LINE-M under ENG-FORMAT-GRANT-020-1224
 ruling: "ENG-FORMAT-GRANT-020-1224, Sprint 9 D18, D19, D20, D36, D80, D139, D140 and D142, LINE-M 77d5c108"
 discussion: "RC10 Sprint 9 format and token authority review on 2026-12-29 and 2026-12-30"
 supersedes: none
