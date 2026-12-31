@@ -675,8 +675,8 @@ export function createWorkerEnvironmentOperations(
         const deleteDeadlineMs = pending.deleteDeadlineAt
           ? Date.parse(pending.deleteDeadlineAt)
           : Number.NaN;
-        let outcome: 'purged' | 'retained' | 'unknown';
-        let verifiedErasureProof: VolumeErasureProof | null = null;
+        let outcome: 'retained' | 'unknown' = 'unknown';
+        let erasureProof: VolumeErasureProof | null = null;
         if (!pinnedTarget) {
           outcome = 'unknown';
         } else {
@@ -704,52 +704,24 @@ export function createWorkerEnvironmentOperations(
                         volumeTarget: pinnedTarget.volumeTarget,
                       })
                     : null;
-                if (
-                  priorPurge &&
-                  priorPurge.state === 'purged' &&
-                  priorPurge.storageRef === storageRef &&
-                  matchesVolumeErasureProof(pending, pinnedTarget, priorPurge.erasureProof) &&
-                  isTimelyVolumeErasureProof(pending, priorPurge.erasureProof)
-                ) {
-                  outcome = 'purged';
-                  verifiedErasureProof = priorPurge.erasureProof;
-                } else if (isPurgeDeadlineExpired(pending) || hostFenced) {
-                  // Original delete deadline expired without timely pre-deadline proof: settle V8 (Lost).
-                  outcome = 'unknown';
-                  verifiedErasureProof = null;
-                } else {
+                if (priorPurge?.state === 'purged' && priorPurge.storageRef === storageRef) {
+                  erasureProof = priorPurge.erasureProof;
+                } else if (!isPurgeDeadlineExpired(pending) && !hostFenced) {
                   const inspection = await runtimeEffects.inspectStorage(effect);
-                  const classified = classifyPendingPurgeInspection(
-                    pending,
-                    inspection,
-                    pinnedTarget
-                  );
+                  const classified = classifyPendingPurgeInspection(pending, inspection);
                   outcome = classified.outcome;
-                  verifiedErasureProof = classified.erasureProof;
+                  erasureProof = classified.erasureProof;
                 }
-              } else if (isPurgeDeadlineExpired(pending) || hostFenced) {
-                outcome = 'unknown';
-                verifiedErasureProof = null;
-              } else {
+              } else if (!isPurgeDeadlineExpired(pending) && !hostFenced) {
                 const result = await runtimeEffects.purgeStorage(effect);
-                if (result.storageRef !== storageRef) {
-                  outcome = 'unknown';
-                } else if (
-                  result.state === 'purged' &&
-                  matchesVolumeErasureProof(pending, pinnedTarget, result.erasureProof) &&
-                  isTimelyVolumeErasureProof(pending, result.erasureProof)
-                ) {
-                  outcome = 'purged';
-                  verifiedErasureProof = result.erasureProof;
-                } else if (result.state === 'retained') {
-                  outcome = 'retained';
-                } else {
-                  outcome = 'unknown';
+                if (result.storageRef === storageRef) {
+                  if (result.state === 'purged') erasureProof = result.erasureProof ?? null;
+                  else if (result.state === 'retained') outcome = 'retained';
                 }
               }
             } catch {
               outcome = 'unknown';
-              verifiedErasureProof = null;
+              erasureProof = null;
             }
           }
         }
@@ -795,15 +767,19 @@ export function createWorkerEnvironmentOperations(
             throw refusal;
           }
 
-          if (hasTimelyProof || v8DeadlineExpired || hostFenced) {
+          if (erasureProof || isPurgeDeadlineExpired(pending) || hostFenced) {
             try {
               const settled = await mutateWorkerStorageBindingOffMain(dataRoot, {
                 kind: 'purge-settle',
                 storageRef,
                 expectedRevision: pending.revision,
+                outcome: 'unknown',
+                erasureProof: erasureProof ?? undefined,
                 settlementRequestId: input.requestId,
-                deleteRequestId: pending.deleteRequestId ?? input.requestId,
               });
+              const responseOutcome =
+                settled.state === 'purged' || settled.state === 'unknown' ? settled.state : outcome;
+              return { settled, responseOutcome };
             } catch (error) {
               if (
                 error instanceof WorkerEnvironmentOperationError ||
@@ -891,10 +867,9 @@ function purgeRevisionConflict(): WorkerEnvironmentOperationError {
 
 function classifyPendingPurgeInspection(
   pending: WorkerStorageBinding,
-  inspection: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectStorage']>>,
-  pinnedTarget: { readonly physicalEpoch: string; readonly receiptStoreId: string }
+  inspection: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectStorage']>>
 ): {
-  readonly outcome: 'purged' | 'retained' | 'unknown';
+  readonly outcome: 'retained' | 'unknown';
   readonly erasureProof: VolumeErasureProof | null;
 } {
   if (inspection.storageRef !== pending.storageRef) {
@@ -906,13 +881,7 @@ function classifyPendingPurgeInspection(
     (inspection.scopeDigest === null || inspection.scopeDigest === pending.scopeDigest) &&
     (inspection.layoutDigest === null || inspection.layoutDigest === pending.layoutDigest)
   ) {
-    if (
-      matchesVolumeErasureProof(pending, pinnedTarget, inspection.erasureProof) &&
-      isTimelyVolumeErasureProof(pending, inspection.erasureProof)
-    ) {
-      return { outcome: 'purged', erasureProof: inspection.erasureProof };
-    }
-    return { outcome: 'unknown', erasureProof: null };
+    return { outcome: 'unknown', erasureProof: inspection.erasureProof ?? null };
   }
   if (
     inspection.state !== 'available' ||
