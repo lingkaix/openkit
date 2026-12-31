@@ -7,7 +7,7 @@ import { CONVERSATION_FILE_MEDIA_TYPE } from '@openkit/app-api-schemas';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained';
 import { workerSessionInputPaths } from '@openkit/worker-protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -18,6 +18,7 @@ import {
   snapshotDataRoot,
   startCore,
 } from '../test-support/core-process.js';
+import { damageTurnRecord } from '../test-support/damaged-turn-record.js';
 import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import {
@@ -31,6 +32,7 @@ import {
   endOfTask,
   eventually,
   type OutsideHost,
+  openBeforeTheHost,
   openWorkers,
   seedWorkers,
   type WorkerSeed,
@@ -48,6 +50,8 @@ const NEW_TASK = 'new-task-worker';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
+// A second private Thread for the same person would reopen the first. Only one Task case uses it.
+let ordinary: Awaited<ReturnType<typeof openWorkers>>;
 
 beforeAll(async () => {
   provider = await startModelProvider();
@@ -55,6 +59,7 @@ beforeAll(async () => {
   seed = await seedWorkers(provider);
   const { dataRoot, administrator } = seed.team;
   await arrangeConversationPolicy(dataRoot, administrator.userId);
+  ordinary = await openWorkers(seed);
 });
 afterAll(async () => {
   await disposeCores();
@@ -151,11 +156,10 @@ const putFile = async (path: string, bytes: string | Buffer) => {
 /** Calls one operation of an administrator. It waits while another copy holds the Workspace. */
 async function administer(core: Core, operation: string, input: object = {}) {
   const { workspaceId, administrator } = seed.team;
-  for (;;) {
+  return eventually(operation, async () => {
     const reply = await core.call(operation, { workspaceId, ...input }, administrator.session);
-    if (!['workspace_frozen', 'capacity-exceeded'].includes(reply.body?.code)) return reply;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
+    return ['workspace_frozen', 'capacity-exceeded'].includes(reply.body?.code) ? undefined : reply;
+  });
 }
 const newBackupId = () => `wsbak_${randomUUID().replace(/^(.{14})./, '$17')}`;
 /** Asks for an export and a backup of the Workspace. */
@@ -255,18 +259,21 @@ describe('the Assistant', () => {
   });
 
   it('takes files without words, and says what it did not read of them', async () => {
-    const { core } = await openWorkers(seed);
+    const { core } = await openBeforeTheHost(seed);
     const { send } = await writer(core);
     const files = [
       textFile('long.txt', `First line curlew.\n${'word '.repeat(40_000)}last word gadwall`),
       ...Array.from({ length: 300 }, (_, n) => textFile(`note-${n}.txt`, 'x'.repeat(900))),
     ];
+    const before = provider.requests.length;
     expect((await send({}, files)).status).toBe(200);
-    const { raw } = provider.requests.at(-1)!;
+    const { raw } = provider.requests[before]!;
     expect(raw).toContain('First line curlew');
     expect(raw).not.toContain('gadwall');
     expect(raw).toContain(`of ${files[0]!.bytes.byteLength} bytes`);
-    expect(raw.length).toBeLessThan(200_000);
+    expect(raw).toContain('note-0.txt');
+    expect(raw).not.toContain('x'.repeat(900));
+    expect(raw).toContain('more files that are not shown');
   });
 });
 
@@ -274,9 +281,11 @@ describe('a Worker', () => {
   it.each(['private', 'workspace'] as const)(
     'gets the files of a new Task from a %s conversation, once the person confirmed that',
     async (visibility) => {
-      const { core, host } = await openWorkers(seed);
+      const { core, host } = ordinary;
       const { ask, send, items } = await writer(core, visibility);
-      const long = `The door is lapwing.\n${'line\n'.repeat(5000)}`;
+      const starts = host.turns.length;
+      const marker = `lapwing-${visibility}`;
+      const long = `The door is ${marker}.\n${'line\n'.repeat(5000)}`;
       const files = [
         textFile('door notes.txt', long),
         { name: 'door.bin', mediaType: 'image/png', bytes: Buffer.from([0xff, 0xfe, 0, 1]) },
@@ -293,7 +302,8 @@ describe('a Worker', () => {
       const requestId = randomUUID();
       expect((await ask(confirmed, files, requestId)).body.code).toBe('file_input_bytes_required');
       expect(await items()).toEqual([]);
-      expect(await filesWith(core, 'lapwing')).toEqual([]);
+      expect(await filesWith(core, marker)).toEqual([]);
+      const originals = files.map((file) => Buffer.from(file.bytes));
 
       const reply = await send(confirmed, files, requestId);
       expect(reply).toMatchObject({
@@ -306,10 +316,10 @@ describe('a Worker', () => {
       expect(sources).toEqual([
         {
           name: 'door notes.txt',
-          beginning: expect.stringMatching(/^The door is lapwing\.\n/),
-          original: files[0]!.bytes,
+          beginning: expect.stringContaining(`The door is ${marker}.\n`),
+          original: originals[0],
         },
-        { name: 'door.bin', beginning: expect.any(String), original: files[1]!.bytes },
+        { name: 'door.bin', beginning: expect.any(String), original: originals[1] },
       ]);
       expect(sources[0].beginning.length).toBeLessThan(long.length);
       const { call } = inThread(core, reply.body.receivingThreadId);
@@ -319,12 +329,12 @@ describe('a Worker', () => {
         )
       ).toMatchObject({ name: 'door notes.txt', visibility: 'workspace' });
       expect((await ask(confirmed, files, requestId)).body.turn.id).toBe(reply.body.turn.id);
-      expect(host.turns).toHaveLength(1);
+      expect(host.turns.slice(starts).map((t) => t.lineage.turnId)).toEqual([reply.body.turn.id]);
     }
   );
 
   it('gets the files of the next message in its Thread, and only these', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = ordinary;
     const { send } = await writer(core, 'workspace');
     const first = await send(
       { targetRef: NEW_TASK, input: 'Read it.', fileHandoffConfirmed: true },
@@ -336,26 +346,30 @@ describe('a Worker', () => {
     const { targets } = ok(await here.call('conversation.targets', { threadId }));
     const { targetRef } = targets.find(({ kind }: { kind: string }) => kind === 'running-worker');
     const files = [textFile('b.txt', 'Two'), textFile('b.txt', 'Three'), textFile('c.txt', '')];
+    const expected = files.map(({ name, bytes }) => ({
+      name,
+      beginning: String(bytes),
+      original: Buffer.from(bytes),
+    }));
     const next = await here.send({ targetRef, input: 'And these.' }, files);
     expect(next).toMatchObject({ status: 202, body: { receivingThreadId: threadId } });
     const { sources } = await workOf(core, host, next.body);
-    expect(sources).toEqual(
-      files.map(({ name, bytes }) => ({ name, beginning: String(bytes), original: bytes }))
-    );
+    expect(sources).toEqual(expected);
   });
 
   it('gets every file, also more text than it can take at once', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = ordinary;
     const { send } = await writer(core, 'workspace');
     // The message leaves room for the beginnings of only two of the four files.
     const input = `Read all. ${'word '.repeat(140_400)}`;
     const files = Array.from({ length: 4 }, (_, n) =>
       textFile(`page-${n}.txt`, `Page ${n}. ${'word '.repeat(500)}`)
     );
+    const originals = files.map(({ bytes }) => String(bytes)).sort();
     const reply = await send({ targetRef: NEW_TASK, input, fileHandoffConfirmed: true }, files);
     const { sources } = await workOf(core, host, reply.body);
     expect(sources.map(({ original }: { original: Buffer }) => String(original)).sort()).toEqual(
-      files.map(({ bytes }) => String(bytes)).sort()
+      originals
     );
     const isShown = ({ beginning }: { beginning: string }) => beginning.startsWith('Page ');
     expect(sources.some(isShown)).toBe(true);
@@ -365,9 +379,10 @@ describe('a Worker', () => {
 
 describe('a transfer that is not complete and exact', () => {
   it('leaves no message, no Turn and no file', async () => {
-    const { core } = await openWorkers(seed);
+    const { core } = await openBeforeTheHost(seed);
     const { threadId, call, frame, post, send, items } = await writer(core);
-    const files = [textFile('one.txt', 'First osprey'), textFile('two.txt', 'Second osprey')];
+    const marker = `osprey-${threadId}`;
+    const files = [textFile('one.txt', `First ${marker}`), textFile('two.txt', `Second ${marker}`)];
     const input = { input: 'Read them.' };
     const asked = provider.requests.length;
     const refused = async (body: (id: string) => BodyInit, answer: object) => {
@@ -415,7 +430,7 @@ describe('a transfer that is not complete and exact', () => {
 
     expect(await items()).toEqual([]);
     expect(ok(await call('thread.timeline', { threadId })).runs).toEqual([]);
-    expect(await filesWith(core, 'osprey')).toEqual([]);
+    expect(await filesWith(core, marker)).toEqual([]);
     expect(provider.requests).toHaveLength(asked);
     // The same request is still open: the person sends it again.
     expect((await send(input, files, requestId)).status).toBe(200);
@@ -473,6 +488,7 @@ describe('the Knowledge Manager', () => {
     });
     try {
       const answered = ok(await person.send(message, files, requestId));
+      expect(answered.outcome).toBe('answered');
       const [{ turnId }] = await person.items();
       return { core, person, requestId, answered, turnId: turnId as string };
     } finally {
@@ -482,6 +498,10 @@ describe('the Knowledge Manager', () => {
 
   it('A-WRK-18: a Goal Worker receives the original message and exact files kept by the receiving Task', async () => {
     const replies: unknown[] = [];
+    const before = provider.answer;
+    onTestFinished(() => {
+      provider.answer = before;
+    });
     const goal = await openGoal(seed, provider, ({ record, results }) => {
       if (results.length) replies.push(results[0]);
       if (record.tasks.length || results.length) return { text: 'Checked the dispatch.' };
@@ -489,17 +509,23 @@ describe('the Knowledge Manager', () => {
     });
     const core = goal.core();
     const person = await writer(core, 'workspace');
-    const ordinary = goal.host.worker;
-    goal.host.worker = completeTurn;
-    const handoff = await person.send(
-      { input: message.input, targetRef: NEW_TASK, fileHandoffConfirmed: true },
-      files
-    );
-    expect(handoff.status).toBe(202);
-    const { receivingThreadId, turn } = handoff.body;
-    expect(receivingThreadId).not.toBe(person.threadId);
-    await workOf(core, goal.host, handoff.body);
-    goal.host.worker = ordinary;
+    const previous = goal.host.worker;
+    const handoff = async () => {
+      goal.host.worker = completeTurn;
+      try {
+        const reply = await person.send(
+          { input: message.input, targetRef: NEW_TASK, fileHandoffConfirmed: true },
+          files
+        );
+        expect(reply.status).toBe(202);
+        expect(reply.body.receivingThreadId).not.toBe(person.threadId);
+        await workOf(core, goal.host, reply.body);
+        return reply.body;
+      } finally {
+        goal.host.worker = previous;
+      }
+    };
+    const { receivingThreadId, turn } = await handoff();
     const original = (await person.items()).find(
       (item: { type: string }) => item.type === 'user-message'
     );
@@ -622,7 +648,7 @@ describe('the Knowledge Manager', () => {
         upstreamInputs: pins,
       })
     );
-    expect(card.upstreamInputs).toEqual(pins);
+    expect(card).toMatchObject({ revision: 0, upstreamInputs: pins });
     const edit = {
       op: 'card.edit',
       cardId: card.cardId,
@@ -651,7 +677,9 @@ describe('the Knowledge Manager', () => {
         decision: 'granted',
       })
     );
-    expect(card.revision).toBe(0);
+    expect(ok(await call('goal.read', address)).cards).toMatchObject([
+      { cardId: card.cardId, revision: 1, upstreamInputs: pins.slice(1) },
+    ]);
 
     // Narrow both source threads after acceptance; every member now sees the exact same unavailable state.
     await restrictThread(core, workspaceId, owner, { target: openOne.threadId, readers: [owner] });
@@ -706,7 +734,15 @@ describe('the Knowledge Manager', () => {
   }, 120_000);
 
   it('gets the files with the question, and Core keeps their bytes once', async () => {
+    const before = provider.requests.length;
     const { core, person, requestId, answered, turnId } = await answeredQuestion();
+    const question = provider.requests[before]!.raw;
+    expect(question).toContain(message.input);
+    expect(question).toContain('Only heron knows.');
+    expect(question).toContain(`of ${files[0]!.bytes.byteLength} bytes`);
+    expect(question).toContain(files[1]!.name);
+    expect(question).toContain('bytes that are not shown');
+    expect(question).not.toContain(String(files[1]!.bytes));
     const { threadId, call, ask } = person;
     const fileInputs = inventory(files);
     expect(answered).toMatchObject({ outcome: 'answered', turn: { fileInputs } });
@@ -771,15 +807,7 @@ describe('the Knowledge Manager', () => {
     ];
     for (const damage of damages) {
       const dataRoot = await copyRoot(core.dataRoot);
-      const databases = join(dataRoot, 'workspaces', seed.team.workspaceId, 'db');
-      const [database] = await readdir(databases);
-      const path = join(databases, database!);
-      let content = String(await readFile(path, 'latin1'));
-      for (const [from, to] of damage) {
-        expect(content.includes(from), from).toBe(true);
-        content = content.replaceAll(from, to);
-      }
-      await writeFile(path, content, 'latin1');
+      await damageTurnRecord(dataRoot, seed.team.workspaceId, answered.turn.id, damage);
 
       const next = await startCore({ dataRoot, mode: 'server', identified: true });
       const asked = provider.requests.length;
@@ -815,10 +843,20 @@ describe('the files of a message', () => {
     const { exportId } = ok(exported!);
     // Every message keeps its own files here, so an older reader still understands this export.
     expect(await readFile(manifestOf(core, exportId), 'utf8')).not.toContain(GIVEN_FILES);
-    for (const { bytes } of files)
-      expect(await filesWith(core, String(bytes))).toContainEqual(
-        expect.stringMatching(new RegExp(`${exportId}.*/inputs/[01]/payload$`))
+    for (const [ordinal, { bytes }] of files.entries()) {
+      const path = join(
+        dirname(manifestOf(core, exportId)),
+        'workspace-files',
+        'threads',
+        threadId,
+        'turns',
+        turn.id,
+        'inputs',
+        String(ordinal),
+        'payload'
       );
+      expect(await readFile(path)).toEqual(bytes);
+    }
 
     const second = placeOf(core.dataRoot, threadId, turn.id, 1);
     await writeFile(second, 'And another.');
@@ -846,7 +884,8 @@ describe('the files of a message', () => {
     expect(ok(restored).disposition).toBe('restored');
     const inWorkspaces = async (text: string) =>
       (await filesWith(core, text)).filter((path) => path.startsWith('workspaces/'));
-    for (const { bytes } of files) expect(await inWorkspaces(String(bytes))).not.toEqual([]);
+    for (const [ordinal, { bytes }] of files.entries())
+      expect(await readFile(placeOf(core.dataRoot, threadId, turn.id, ordinal))).toEqual(bytes);
 
     const expectedRegistryRevision = await archive();
     ok(
@@ -947,11 +986,9 @@ describe('the files of a message', () => {
     const requestId = randomUUID();
     const { turn } = ok(await send(message, files, requestId));
     await core.stop();
-    const databases = join(core.dataRoot, 'workspaces', seed.team.workspaceId, 'db');
-    const [database] = await readdir(databases);
-    const path = join(databases, database!);
-    const intact = String(await readFile(path, 'latin1'));
-    await writeFile(path, intact.replaceAll('"fileInputs":[', damaged), 'latin1');
+    await damageTurnRecord(core.dataRoot, seed.team.workspaceId, turn.id, [
+      ['"fileInputs":[', damaged],
+    ]);
 
     const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
     await copies(next);
@@ -959,7 +996,9 @@ describe('the files of a message', () => {
       'Only merlin.'
     );
     const { ask } = inThread(next, threadId);
-    expect((await ask(message, files, requestId)).status).toBeGreaterThanOrEqual(400);
+    const replay = await ask(message, files, requestId);
+    expect(replay.status).toBeGreaterThanOrEqual(400);
+    expect(replay.body.code).toBe('recovery_required');
   });
 
   it('are complete before a repeat says that Core has the message', async () => {
@@ -1012,13 +1051,18 @@ describe('the files of a message', () => {
 
     // The other copy is where Core lost its power between the files and the message.
     const inputs = [0, 1].map((ordinal) => placeOf(dataRoot, threadId, turn.id, ordinal));
-    for (const path of inputs) await putFile(path, 'A wrong merlin');
     const core = await start(dataRoot);
+    for (const path of inputs) {
+      await putFile(path, 'A wrong merlin');
+      expect(await readFile(path, 'utf8')).toBe('A wrong merlin');
+    }
     const asked = provider.requests.length;
     const reply = await inThread(core, threadId).send({ input: 'Read.' }, files, requestId);
     expect(reply).toMatchObject({ status: 200, body: { turn: { id: turn.id } } });
     expect(provider.requests).toHaveLength(asked + 1);
     expect(provider.requests.at(-1)?.raw).toContain('The right merlin');
+    expect(await readFile(inputs[0]!)).toEqual(files[0]!.bytes);
+    await expect(readFile(inputs[1]!)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(await filesWith(core, 'A wrong merlin')).toEqual([]);
   });
 });

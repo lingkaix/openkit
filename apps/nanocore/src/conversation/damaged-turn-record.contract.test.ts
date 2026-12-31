@@ -98,7 +98,7 @@ describe('a damaged Turn record', () => {
     const first = ok(await submit(input, requestId));
     const turnId = first.turn.id as string;
     await core.stop();
-    breakTurnRecordJson(core.dataRoot, workspaceId, turnId);
+    await breakTurnRecordJson(core.dataRoot, workspaceId, turnId);
 
     const next = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
     const ask = (operation: string, body: object, id?: string) =>

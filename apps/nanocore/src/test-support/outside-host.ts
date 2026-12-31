@@ -495,6 +495,8 @@ export class OutsideHost {
   beforeReport: (status: HostObjectStatus) => Promise<void> = async () => {};
   /** The changes in each exchange that Core answered with 503. */
   readonly unstoredExchanges: (readonly HostObjectStatus[])[] = [];
+  /** The operation of each Harness result that Core answered with 503. The Harness reports it again. */
+  readonly unstoredResults: string[] = [];
   /** Whether the Host tells Core what it has. Otherwise it says nothing, and its connection stays open. */
   reports = true;
   /** When this Host sent its latest new report. */
@@ -1745,7 +1747,10 @@ export class OutsideHost {
   ): Promise<void> {
     const headers = besideResult(sandbox.bindings ?? {});
     const reply = await this.#post('/worker-control/harness/result', result, headers);
-    if (reply.status === 503) return;
+    if (reply.status === 503) {
+      this.unstoredResults.push(operationId);
+      return;
+    }
     if (reply.status !== 204)
       throw new Error(`Core refused a result of the Harness: ${reply.status} ${reply.text}`);
     slot.unsettled = undefined;

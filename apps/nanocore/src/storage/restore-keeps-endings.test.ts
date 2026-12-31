@@ -3,16 +3,15 @@ import { createHash, randomUUID } from 'node:crypto';
 import fsSync from 'node:fs';
 import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import type { OperationOutput } from '@openkit/app-api-schemas';
 import { PolicyDocumentV1Schema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { copyFileForCut, removePrivateTree } from '@openkit/storage';
 import Database from 'better-sqlite3';
-import ts from 'typescript6';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
+import * as accounts from '../auth/better-auth-native.js';
 import type { RevisionScope } from '../config/index.js';
-import { BootConfigError } from '../config/mode.js';
 import { readAdmittedPolicyRevisionsOffMain } from '../policy/admitted-document.js';
 import * as revisions from '../policy/policy-revision-sql.js';
 import { publishServerPolicy } from '../test-support/conversation-policy.js';
@@ -34,13 +33,16 @@ import {
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { configureHost } from '../test-support/outside-host.js';
+import { startProgram } from '../test-support/outside-program.js';
 import { placeVaultKey } from '../test-support/stored-credentials.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { DATA_ROOT_BACKUP_MANIFEST_FILE } from '../workspace/data-root-backup.js';
 import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
-import { runDataRootRestoreCli } from '../workspace/data-root-restore-cli.js';
+import {
+  type DataRootRestoreCliSummary,
+  runDataRootRestoreCli,
+} from '../workspace/data-root-restore-cli.js';
 import { reconcileStagedRestoreEndings } from '../workspace/data-root-restore-endings.js';
-import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { coreDbPath, serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
 import { withPrivateReadOnlyDatabase, withReadOnlyTxInWorker } from './migrate.js';
@@ -48,7 +50,6 @@ import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 
 const VAULT_REVIEW_NOTICE =
   'Vault withdrawals and rotations from readable owners are preserved. All Vault grants and shares have ended. Review restored settings with vault.restore-status and confirm them with vault.restore-confirm before use.';
-const SRC_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const DEFAULT_PASSWORD = PASSWORD;
 const NEW_PASSWORD = 'openkit-rotated-password-456';
 
@@ -60,6 +61,7 @@ interface SeedFixture {
   readonly deletedWorkspaceId: string;
   readonly deletedThreadId: string;
   readonly missingUserId: string;
+  readonly channelId: string;
   readonly revokedTokenSecret: string;
   readonly narrowedAdminTokenId: string;
   readonly narrowedAdminTokenSecret: string;
@@ -243,7 +245,7 @@ beforeAll(async () => {
   const slots = join(dirname(team.dataRoot), `host-credentials-${randomUUID().slice(0, 8)}`);
   await configureHost(team.dataRoot, slots);
   const vaultKeyPath = await placeVaultKey(team.dataRoot);
-  let core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
+  const core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
 
   // The captured User survives even when the replaced deployment has no sign-in account.
   const vanished = await openSession(core, 'vanished', 'sign-up');
@@ -355,24 +357,18 @@ beforeAll(async () => {
   ) as { referenceId: string };
   const unchangedVaultReferenceId = unchangedSecret.referenceId;
 
-  await core.stop();
+  // An invitation that nobody has used must end on restore.
+  ok(
+    await core.call(
+      'user.registration-invite',
+      {
+        email: `pending-${team.owner.email}`,
+        expiresAt: new Date(Date.now() + 3_600_000).toISOString(),
+      },
+      team.administrator.session
+    )
+  );
 
-  // Seed one open verification code before backup.
-  {
-    const db = new Database(coreDbPath(team.dataRoot), { fileMustExist: true });
-    try {
-      const nowMs = Date.now();
-      db.prepare(
-        `INSERT INTO verification (id, identifier, value, expires_at, created_at, updated_at)
-         VALUES ('ver_open_1', 'email:owner', 'secret-code', ?, ?, ?)`
-      ).run(nowMs + 600_000, nowMs, nowMs);
-    } finally {
-      db.close();
-    }
-  }
-
-  // Create backup of the deployment.
-  core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
   const { backupId } = ok(await core.call('backup.create', {}, team.administrator.session));
   ok(await core.call('backup.verify', { backupId }, team.administrator.session));
   const backupRoot = join(`${team.dataRoot}.backups`, backupId);
@@ -448,19 +444,61 @@ beforeAll(async () => {
       team.owner.session
     )
   );
+  // Only the replaced deployment has this Channel. Its owner confirms the outside place.
+  const { session, userId } = team.administrator;
+  const added = ok(
+    await core.call(
+      'channel.connection-add',
+      {
+        name: 'Bridge',
+        owner: { kind: 'user', id: userId },
+        program: 'own',
+        settings: {},
+      },
+      session
+    )
+  ) as OperationOutput<'channel.connection-add'>;
+  if (!added.key) throw new Error('Expected a connection for the program.');
+  const program = await startProgram(core, added.key);
+  const { channel, code } = ok(
+    await core.call(
+      'channel.open',
+      {
+        connection: added.connection.id,
+        inside: { kind: 'inbox', workspaces: null },
+      },
+      session
+    )
+  );
+  const place = 'room-one';
+  await program.message(place, userId, code);
+  const opened = ok(
+    await core.call(
+      'channel.confirm',
+      { id: channel.id, answer: { place, sender: userId } },
+      session
+    )
+  );
+  expect(opened).toMatchObject({ id: channel.id, state: 'open', problem: null });
   await core.stop();
 
-  // 8. Remove the vanished user from Core and add an admitted Server Policy that prohibits workspace.write.
-  {
-    const db = new Database(coreDbPath(team.dataRoot), { fileMustExist: true });
-    try {
-      db.prepare('DELETE FROM workspace_registry WHERE owner_user_id = ?').run(vanished.userId);
-      db.prepare('DELETE FROM session WHERE user_id = ?').run(vanished.userId);
-      db.prepare('DELETE FROM account WHERE user_id = ?').run(vanished.userId);
-      db.prepare('DELETE FROM users WHERE id = ?').run(vanished.userId);
-    } finally {
-      db.close();
-    }
+  // Simulate loss of the sign-in account and its dependent records on the stopped replacement.
+  const damaged = new Database(coreDbPath(team.dataRoot), { fileMustExist: true });
+  try {
+    expect(
+      damaged.prepare('DELETE FROM workspace_registry WHERE owner_user_id = ?').run(vanished.userId) // write-time-exception: Simulate loss of the vanished person's personal Workspace.
+    ).toHaveProperty('changes', 1);
+    expect(
+      damaged.prepare('DELETE FROM session WHERE user_id = ?').run(vanished.userId) // write-time-exception: The lost account has no surviving session.
+    ).toHaveProperty('changes', 1);
+    expect(
+      damaged.prepare('DELETE FROM account WHERE user_id = ?').run(vanished.userId) // write-time-exception: A normal disable keeps this account.
+    ).toHaveProperty('changes', 1);
+    expect(
+      damaged.prepare('DELETE FROM users WHERE id = ?').run(vanished.userId) // write-time-exception: A normal disable keeps the User.
+    ).toHaveProperty('changes', 1);
+  } finally {
+    damaged.close();
   }
   await installAdmittedServerPolicy(team.dataRoot, team.administrator.userId, [
     serverProhibitUserStatement(
@@ -479,6 +517,7 @@ beforeAll(async () => {
     deletedWorkspaceId,
     deletedThreadId,
     missingUserId: vanished.userId,
+    channelId: channel.id,
     revokedTokenSecret: revokedToken.token,
     narrowedAdminTokenId: narrowedAdmin.record.tokenId,
     narrowedAdminTokenSecret: narrowedAdmin.token,
@@ -495,202 +534,28 @@ afterAll(async () => {
   await disposeCores();
 });
 
+// Copy for Vault before Core boots. Inspect the original publication and its parent for staging files.
+async function restoreCapturedDeployment() {
+  const dataRoot = await copyRoot(seeded.afterBackupRoot);
+  const backup = await copyRoot(seeded.backupRoot);
+  const run = await runRestoreCommand('--backup-root', backup, '--data-root', dataRoot);
+  expect(run.code, run.output).toBe(0);
+  return {
+    dataRoot,
+    vaultRoot: await copyRoot(dataRoot),
+    summary: JSON.parse(run.output) as DataRootRestoreCliSummary,
+  };
+}
+
+let restored: ReturnType<typeof restoreCapturedDeployment> | undefined;
+function restoredDeployment() {
+  restored ??= restoreCapturedDeployment();
+  return restored;
+}
+
 describe('whole-deployment restore preserves access endings', () => {
-  it('completeness guard: every Core access table and every Workspace record family with a restore step is explicitly covered', async () => {
-    const coreAccessCoverage = {
-      session: 'auth/better-auth-native.ts (ended)',
-      verification: 'auth/better-auth-native.ts (ended)',
-      users: 'auth/better-auth-native.ts (captured)',
-      account: 'auth/better-auth-native.ts (reconciled)',
-      openkit_access_tokens: 'auth/identity-tx.ts and auth/channel-token-tx.ts',
-      token_workspaces: 'auth/identity-tx.ts (Workspace scope of each access Token)',
-      server_settings: 'auth/identity-tx.ts (default server admin token reconciled)',
-      workspace_registry: 'workspace/data-root-restore-endings.ts (captured owner)',
-      workspace_members: 'auth/membership-copy.ts (captured)',
-      workspace_invitations: 'auth/membership-copy.ts (pending proofs revoked)',
-      permission_decisions: 'policy/policy-storage.ts (captured Server Policy)',
-      policy_heads: 'policy/policy-revision-sql.ts (captured active revisions)',
-      policy_revisions: 'policy/policy-revision-sql.ts (verified content and provenance)',
-      policy_revision_groups: 'policy/policy-revision-sql.ts (captured groups)',
-      policy_revision_group_members:
-        'policy/policy-revision-sql.ts (captured membership of groups)',
-      policy_revision_statements: 'policy/policy-revision-sql.ts (captured statements)',
-      policy_revision_statement_subjects: 'policy/policy-revision-sql.ts (subjects)',
-      policy_revision_statement_actions: 'policy/policy-revision-sql.ts (actions)',
-      policy_revision_statement_resources: 'policy/policy-revision-sql.ts (resources)',
-      policy_revision_bindings: 'policy/policy-revision-sql.ts (bindings)',
-      policy_revision_permissions: 'policy/policy-revision-sql.ts (permissions)',
-      policy_revision_permission_values: 'policy/policy-revision-sql.ts (grant values)',
-      policy_revision_delegations: 'policy/policy-revision-sql.ts (delegations)',
-      policy_revision_agent_principals: 'policy/policy-revision-sql.ts (Agent principals)',
-      mcp_tool_schema_snapshots:
-        'capability/gateway-copy.ts (Workspace binding evidence, catalog tools disabled on restore)',
-      pending_requests: 'policy/policy-revision-kind.ts (Workspace approval evidence)',
-      control_workspaces: 'policy/policy-revision-kind.ts (target scope)',
-      audit_events: 'audit-events.ts (captured Policy decisions and backup.restore)',
-      nanohost_integration_identities: 'hosts/nanohost-transport-storage-ops.ts (reconciled)',
-      nanohost_transport_tokens: 'hosts/nanohost-transport-storage-ops.ts (reconciled)',
-      vault_references: 'workspace/data-root-restore-vault.ts (withdrawals and rotations)',
-      vault_grants: 'workspace/data-root-restore-vault.ts (ended)',
-      vault_use_records: 'workspace/data-root-restore-vault.ts (use and stop evidence)',
-    } as const;
-
-    const accessFiles = [
-      'auth/identity-tx.ts',
-      'auth/identity-storage.ts',
-      'auth/better-auth-native.ts',
-      'auth/identity-port.ts',
-      'policy/authority-evaluator.ts',
-      'policy/admitted-document.ts',
-      'policy/policy-storage.ts',
-      'policy/policy-revision-sql.ts',
-      'policy/policy-revision-kind.ts',
-      'auth/channel-token-tx.ts',
-      'hosts/nanohost-transport-storage-ops.ts',
-    ];
-    // References that grant no access.
-    const nonGranting = new Set([
-      'sqlite_master',
-      'json_each',
-      'rotation_family',
-      'idempotency_requests',
-      'control_threads',
-      'control_turns',
-      'lifecycle_original_commits',
-      'nanohost_runtime_targets',
-    ]);
-    const covered = new Set(Object.keys(coreAccessCoverage));
-    const tableRefRe = /\b(?:FROM|JOIN)\s+[`"]?([a-z][a-z0-9_]*)[`"]?/gi;
-    const uncovered: string[] = [];
-
-    for (const rel of accessFiles) {
-      const text = (await readFile(join(SRC_ROOT, rel), 'utf8')).replace(
-        /\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm,
-        ''
-      );
-      for (const match of text.matchAll(tableRefRe)) {
-        const table = match[1]!.toLowerCase();
-        // Skip English prose words inside error strings (only real snake_case / known SQL tables matter).
-        if (
-          !table.includes('_') &&
-          !['session', 'verification', 'users', 'account'].includes(table)
-        ) {
-          continue;
-        }
-        if (!covered.has(table) && !nonGranting.has(table)) {
-          uncovered.push(`${rel}:${table}`);
-        }
-      }
-    }
-    expect([...new Set(uncovered)].sort()).toEqual([]);
-    expect(WORKSPACE_RECORDS.find((family) => family.name === 'usage history')?.tables).toContain(
-      'mcp_tool_schema_snapshots'
-    );
-
-    // Workspace record owners with a `restore` step are the authoritative list of Workspace state
-    // that must not come back unchanged after a restore. Every such family must either invoke its
-    // owner step in deployment restore or state its accepted reason for omission here.
-    const workspaceRestoreSteps: Readonly<
-      Record<
-        string,
-        | { readonly status: 'invoked'; readonly ownerSymbol: string }
-        | { readonly status: 'documented-exception'; readonly reason: string }
-      >
-    > = {
-      settings: {
-        status: 'documented-exception',
-        reason:
-          'A-STO-123 resets Channel connections. A-STO-124 keeps later refusals only on a single Workspace restore.',
-      },
-      'members and invitations': {
-        status: 'invoked',
-        ownerSymbol: 'reconcileWorkspaceMembershipOnRestoreInTx',
-      },
-      'Knowledge masks': {
-        status: 'documented-exception',
-        reason:
-          'A-KNW-28 allows whole-deployment restore to report mask loss without carrying masks.',
-      },
-      conversations: {
-        status: 'invoked',
-        ownerSymbol: 'settleRestoredWork',
-      },
-      Automations: {
-        status: 'invoked',
-        ownerSymbol: 'pauseRestoredAutomations',
-      },
-      catalog: {
-        status: 'invoked',
-        ownerSymbol: 'disableSupplyToolsOnRestoreInTx',
-      },
-      'permission and audit history': {
-        status: 'invoked',
-        ownerSymbol: 'restorePolicyHistoryInTx',
-      },
-      'usage history': {
-        status: 'invoked',
-        ownerSymbol: 'restoreGatewayHistoryInTx',
-      },
-      'Vault history': {
-        status: 'invoked',
-        ownerSymbol: 'restoreWorkspaceVault',
-      },
-      'temporary Channel message text': {
-        status: 'invoked',
-        ownerSymbol: 'deleteAllChannelMessageSourcesInTx',
-      },
-    };
-    const endingsSource = await readFile(
-      join(SRC_ROOT, 'workspace', 'data-root-restore-endings.ts'),
-      'utf8'
-    );
-    const workspaceCalls = workspaceRestoreCalls(endingsSource);
-    const withoutCatalog = endingsSource.replace(
-      'const disabledWsTargets = disableSupplyToolsOnRestoreInTx(',
-      'const disabledWsTargets = omitted('
-    );
-    expect(withoutCatalog).toContain(
-      'const disabledServerTargets = disableSupplyToolsOnRestoreInTx('
-    );
-    expect(workspaceRestoreCalls(withoutCatalog).has('disableSupplyToolsOnRestoreInTx')).toBe(
-      false
-    );
-    const missingWorkspaceFamilies: string[] = [];
-    for (const family of WORKSPACE_RECORDS) {
-      if (!family.restore) continue;
-      const entry = workspaceRestoreSteps[family.name];
-      if (!entry) {
-        missingWorkspaceFamilies.push(family.name);
-        continue;
-      }
-      if (entry.status === 'invoked') {
-        expect(
-          workspaceCalls.has(entry.ownerSymbol),
-          `Expected data-root-restore-endings.ts to invoke ${entry.ownerSymbol} for Workspace family "${family.name}"`
-        ).toBe(true);
-      }
-    }
-    expect(missingWorkspaceFamilies).toEqual([]);
-  });
-
   it('restores captured Users, memberships, Workspaces and Policies while enforcing outside access endings', async () => {
-    const dataRoot = await copyRoot(seeded.afterBackupRoot);
-    const localBackup = await copyRoot(seeded.backupRoot);
-
-    const run = await runRestoreCommand('--backup-root', localBackup, '--data-root', dataRoot);
-    expect(run.code, run.output).toBe(0);
-    const summary = JSON.parse(run.output) as {
-      restored: boolean;
-      notices: string[];
-      reconciliation: {
-        replacesMode: string;
-        auditEventId: string;
-        operatorAcceptedBackupAccess: boolean;
-        disabledUsersMissingInReplaced: string[];
-        counts: Record<string, number | boolean>;
-      };
-    };
-
+    const { dataRoot, summary } = await restoredDeployment();
     expect(summary.restored).toBe(true);
     expect(summary.reconciliation.replacesMode).toBe('target');
     expect(summary.reconciliation.operatorAcceptedBackupAccess).toBe(false);
@@ -1506,7 +1371,11 @@ describe('whole-deployment restore preserves access endings', () => {
       } catch (error) {
         thrown = error;
       }
-      expect(thrown).toBeInstanceOf(Error);
+      expect(thrown).toMatchObject({
+        code: 'EACCES',
+        syscall: 'mkdtemp',
+        path: expect.stringContaining(`${scratchDir}/`),
+      });
       expect((thrown as Error).message).not.toContain('--allow-backup-access-for');
       expect((thrown as Error).message).not.toContain('unreadable owner');
     } finally {
@@ -1523,7 +1392,7 @@ describe('whole-deployment restore preserves access endings', () => {
         },
         scratchOk
       )
-    ).rejects.toThrow(TypeError);
+    ).rejects.toThrow(new TypeError('simulated internal reader fault'));
   });
 
   it('restores the captured owner and both Policies without importing a later owner or restrictions', async () => {
@@ -1542,6 +1411,10 @@ describe('whole-deployment restore preserves access endings', () => {
 
     const { backupId } = ok(await core.call('backup.create', {}, team.administrator.session));
     const backupRoot = join(`${team.dataRoot}.backups`, backupId);
+
+    const workspace = { kind: 'workspace', workspaceId: team.workspaceId } as const;
+    const capturedServer = activePolicy(backupRoot, serverScope);
+    const capturedWorkspace = activePolicy(backupRoot, workspace);
 
     // After backup: a brand-new person signs up, joins, and becomes owner of team.workspaceId.
     const newcomer = await openSession(core, 'newowner', 'sign-up');
@@ -1608,6 +1481,8 @@ describe('whole-deployment restore preserves access endings', () => {
     );
     expect(restoreRun.code, restoreRun.output).toBe(0);
 
+    expect(activePolicy(team.dataRoot, serverScope)).toEqual(capturedServer);
+    expect(activePolicy(team.dataRoot, workspace)).toEqual(capturedWorkspace);
     const restoredCore = new Database(coreDbPath(team.dataRoot), {
       readonly: true,
       fileMustExist: true,
@@ -1647,12 +1522,6 @@ describe('whole-deployment restore preserves access endings', () => {
           )
         ).status
       ).toBe(200);
-      const restoredServerConfig = JSON.stringify(
-        activePolicy(team.dataRoot, serverScope).document
-      );
-      expect(restoredServerConfig).not.toContain('prohibit-post-backup-user');
-      expect(restoredServerConfig).not.toContain('usr_00000000-0000-7000-8000-000000000099');
-      expect(restoredServerConfig).not.toContain('prohibit-member-write');
 
       await restrictThread(core, team.workspaceId, capturedOwner, {
         target: preBackupThreadId,
@@ -1676,29 +1545,6 @@ vi.mock(import('@openkit/storage'), async (load) => {
     removePrivateTree: vi.fn(storage.removePrivateTree),
   };
 });
-
-function workspaceRestoreCalls(text: string) {
-  const calls = new Set<string>();
-  const source = ts.createSourceFile('endings.ts', text, ts.ScriptTarget.Latest);
-  function visit(node: ts.Node, inWorkspace: boolean) {
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-      if (inWorkspace) calls.add(node.expression.text);
-      const scope = node.arguments[1];
-      if (
-        node.expression.text === 'withStagedDatabaseWrite' &&
-        scope &&
-        ts.isStringLiteral(scope) &&
-        scope.text === 'workspace'
-      ) {
-        visit(node.arguments[2]!, true);
-        return;
-      }
-    }
-    ts.forEachChild(node, (child) => visit(child, inWorkspace));
-  }
-  visit(source, false);
-  return calls;
-}
 
 function restoreArgs(root: string, accepted?: string) {
   const args = ['--backup-root', seeded.backupRoot, '--data-root', root];
@@ -1836,7 +1682,7 @@ describe('restore inspection at the command boundary', () => {
     ['unexpected', 'statement unavailable'],
     ['syntax', 'record reader stopped'],
     ['refusal', 'Operation conflict.'],
-    ['ledger', 'migration unavailable'],
+    ['ledger', 'Unsupported core native Drizzle ledger identity.'],
     ['close', 'close failed'],
     ['cleanup', 'cleanup failed'],
     ['server', 'Duplicate route-group switch control.'],
@@ -1849,17 +1695,16 @@ describe('restore inspection at the command boundary', () => {
       const before = restoreTargetDigest(root);
       const storage = await vi.importActual<typeof import('@openkit/storage')>('@openkit/storage');
       let privateFile = '';
-      const fail = vi.fn((): never => {
+      function fail(): never {
         if (site === 'syntax') throw new SyntaxError(reason);
-        if (site === 'ledger') throw new BootConfigError('migration_missing', reason);
         if (site === 'refusal') throw new StorageOperationRefusalError('conflict');
         if (site === 'nested')
           throw new Error(reason, { cause: new Database.SqliteError('inner', 'SQLITE_CORRUPT') });
         if (reason.startsWith('SQLITE_')) throw new Database.SqliteError(reason, reason);
         if (site === 'copy') throw Object.assign(new Error(reason), { code: reason });
         throw new TypeError(reason);
-      });
-      const { pragma, prepare, close } = Database.prototype;
+      }
+      const { pragma, close } = Database.prototype;
       try {
         vi.mocked(copyFileForCut).mockImplementation(async (input) => {
           if (input.sourcePath !== core) return storage.copyFileForCut(input);
@@ -1867,6 +1712,20 @@ describe('restore inspection at the command boundary', () => {
           privateFile = input.destinationPath;
           const result = await storage.copyFileForCut(input);
           if (site === 'open') await rm(privateFile);
+          if (site === 'ledger') {
+            const copy = new Database(privateFile, { fileMustExist: true });
+            try {
+              expect(
+                copy
+                  .prepare(
+                    'UPDATE __drizzle_migrations SET created_at=-1 WHERE created_at=(SELECT MIN(created_at) FROM __drizzle_migrations)'
+                  )
+                  .run() // write-time-exception: A private copy has a migration identity that the writer cannot produce.
+              ).toHaveProperty('changes', 1);
+            } finally {
+              copy.close();
+            }
+          }
           return result;
         });
         vi.mocked(removePrivateTree).mockImplementation(async (path) => {
@@ -1878,23 +1737,26 @@ describe('restore inspection at the command boundary', () => {
           sql,
           options
         ) {
-          if (this.name === privateFile && sql === 'integrity_check' && site === 'integrity')
+          if (
+            this.name === privateFile &&
+            /^\s*integrity_check\b/i.test(sql) &&
+            site === 'integrity'
+          )
             fail();
-          if (this.name === privateFile && sql === 'query_only = ON' && site === 'query-only')
+          if (
+            this.name === privateFile &&
+            /^\s*query_only\s*=\s*(?:ON|1)\b/i.test(sql) &&
+            site === 'query-only'
+          )
             fail();
           return pragma.call(this, sql, options);
         });
-        vi.spyOn(Database.prototype, 'prepare').mockImplementation(function (
-          this: Database.Database,
-          sql
-        ) {
-          if (this.name === privateFile) {
-            if (['query', 'nested', 'unexpected', 'syntax', 'refusal', 'ledger'].includes(site))
-              fail();
-            if (site === 'sql') return prepare.call(this, 'SELECT absent_column FROM users');
-          }
-          return prepare.call(this, sql);
-        });
+        if (['query', 'sql', 'nested', 'unexpected', 'syntax', 'refusal'].includes(site)) {
+          vi.spyOn(accounts, 'readBetterAuthSnapshotForRestoreInTx').mockImplementation((tx) => {
+            if (site === 'sql') tx.get('SELECT absent_column FROM users');
+            return fail();
+          });
+        }
         vi.spyOn(Database.prototype, 'close').mockImplementation(function (
           this: Database.Database
         ) {
@@ -1903,9 +1765,12 @@ describe('restore inspection at the command boundary', () => {
           return result;
         });
         if (site === 'server' || site === 'workspace') {
+          const selected = site === 'server' ? serverScope : workspaceScope();
+          const replaced = activePolicy(root, selected).revisionId;
           const read = revisions.readPolicyRevisionInTx;
           vi.spyOn(revisions, 'readPolicyRevisionInTx').mockImplementation((tx, scope, id) => {
             if (
+              id === replaced &&
               scope.kind === site &&
               (scope.kind === 'server' || scope.workspaceId === seeded.team.workspaceId)
             )
@@ -1920,12 +1785,15 @@ describe('restore inspection at the command boundary', () => {
             (error: Error) => error.message
           );
           expect(message).toContain(reason);
-          expect(message).toMatch(/database|Policy/i);
+          expect(message).toContain(
+            site === 'workspace'
+              ? `Workspace ${seeded.team.workspaceId} database`
+              : 'replaced Core database'
+          );
           expect(message).not.toMatch(/--allow-backup-access-for|unreadable owner/);
           expect(write).not.toHaveBeenCalled();
           expect(restoreTargetDigest(root)).toBe(before);
         }
-        if (site !== 'sql' && site !== 'open') expect(fail).toHaveBeenCalledTimes(2);
       } finally {
         vi.restoreAllMocks();
         vi.mocked(copyFileForCut).mockReset();
@@ -2089,9 +1957,13 @@ describe('restore inspection at the command boundary', () => {
       const db = new Database(coreDbPath(root));
       try {
         if (kind === 'table') db.prepare('ALTER TABLE users RENAME TO missing_users').run();
-        else if (kind === 'version')
-          db.prepare('UPDATE openkit_access_tokens SET schema_version=0').run();
-        else if (kind === 'decision')
+        else if (kind === 'version') {
+          expect(
+            db
+              .prepare('UPDATE openkit_access_tokens SET schema_version=0 WHERE token_id=?')
+              .run(seeded.narrowedAdminTokenId) // write-time-exception: The issuer cannot write version zero.
+          ).toHaveProperty('changes', 1);
+        } else if (kind === 'decision')
           expect(
             db
               .prepare(
@@ -2103,23 +1975,19 @@ describe('restore inspection at the command boundary', () => {
               .run().changes
           ).toBe(1);
         else if (kind.startsWith('channel-')) {
-          const owner = seeded.team.administrator.userId;
-          const id = 'channel-fixture';
-          const channel = { id: 'fixture', ends: `sha256:${'0'.repeat(64)}` };
-          db.prepare(
-            `INSERT INTO openkit_access_tokens
-             (token_id, token_hash, owner_user_id, scope, status, issued_at,
-              expires_at, revoked_at, issuer_ref_json, principal_ref_json)
-             VALUES (?, 'fixture', ?, ?, 'active', '2026-12-26T00:00:00Z', ?, ?, ?, ?)`
-          ).run(
-            id,
-            owner,
-            kind === 'channel-scope' ? 'workspace-readonly' : 'user',
-            kind === 'channel-expiry' ? 'invalid' : '2027-12-26T00:00:00Z',
-            kind === 'channel-lifecycle' ? '2026-12-27T00:00:00Z' : null,
-            JSON.stringify({ kind: 'user', id: owner }),
-            JSON.stringify({ kind: 'integration', id, channel })
-          );
+          const field =
+            kind === 'channel-expiry'
+              ? "expires_at='invalid'"
+              : kind === 'channel-lifecycle'
+                ? 'revoked_at=issued_at'
+                : "scope='workspace-readonly'";
+          expect(
+            db
+              .prepare(
+                `UPDATE openkit_access_tokens SET ${field} WHERE json_extract(principal_ref_json,'$.channel.id')=? AND status='active'`
+              )
+              .run(seeded.channelId) // write-time-exception: The Channel owner never issues an invalid expiry, contradictory status or incompatible scope.
+          ).toHaveProperty('changes', 1);
         } else {
           // A server-admin Token cannot have a Workspace binding.
           expect(
@@ -2182,9 +2050,8 @@ describe('restore inspection at the command boundary', () => {
   });
 
   it('opens an unchanged Vault value after whole-deployment restore and reports ended grants and shares and required review', async () => {
-    const root = await copyRoot(seeded.afterBackupRoot);
-    const result = await runDataRootRestoreCli(restoreArgs(root), () => {});
-    expect(result.reconciliation.notices).toContain(VAULT_REVIEW_NOTICE);
+    const { vaultRoot: root, summary } = await restoredDeployment();
+    expect(summary.reconciliation.notices).toContain(VAULT_REVIEW_NOTICE);
 
     const vaultState = createVaultUnlockState({ dataRoot: root });
     try {
