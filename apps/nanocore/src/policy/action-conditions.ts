@@ -36,7 +36,6 @@ import {
 } from './policy-port.js';
 import {
   type ActionConditionRight,
-  type ExactExternalActionTarget,
   type HumanCondition,
   selectExternalActionWriteExceptions,
   selectHumanActionConditions,
@@ -683,34 +682,6 @@ export function actionConditionsWithDigests(
       entry.kind === 'worker'
         ? (workerPeople ?? [responsibleUserIdForActor(entry.actor) ?? ''])
         : peopleBehind(owner, entry.actor),
-  }).map((condition) => ({
-    condition,
-    digest: effectivePolicyStatementDigest(condition, document),
-  }));
-}
-
-/**
- * Returns active, current-author outside-write approval exception statements matching one exact
- * Workspace, Action version, Connection and individually named people, with their effective digests.
- */
-export function externalActionWriteExceptionsWithDigests(
-  owner: ActionConditionOwner,
-  entry: Exclude<OperationInvocationContext, { kind: 'bootstrap' }>,
-  target: ExactExternalActionTarget,
-  workerPeople?: readonly string[],
-  now = new Date()
-): { readonly condition: HumanCondition; readonly digest: string }[] {
-  const document = readAdmittedPolicyDocument(owner);
-  const userIds =
-    entry.kind === 'worker'
-      ? (workerPeople ?? [responsibleUserIdForActor(entry.actor) ?? ''])
-      : peopleBehind(owner, entry.actor);
-  return selectExternalActionWriteExceptions({
-    document,
-    target,
-    userIds,
-    now: now.getTime(),
-    authorCurrent: (authorId) => isCurrentServerPolicyAuthor(owner, authorId, now.getTime()),
   }).map((condition) => ({
     condition,
     digest: effectivePolicyStatementDigest(condition, document),
