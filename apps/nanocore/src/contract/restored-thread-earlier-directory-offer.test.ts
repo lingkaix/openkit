@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { workerEnvironmentPurgeConfirmation } from '@openkit/app-api-schemas';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { EMPTY_DIRECTORY, sameWorkspaceSnapshot } from '../files/workspace-collect-wire.js';
+import { HOST_SILENCE_MS } from '../hosts/nanohost-calls.js';
 import { serverStoragePath, workspaceGenerationPath } from '../storage/fs-layout.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
@@ -13,6 +14,7 @@ import {
   type Core,
   disposeCores,
   fixtureRoot,
+  MOVABLE_CLOCK,
   ok,
   readStandingConfig,
   startCore,
@@ -92,7 +94,6 @@ const SECRETS: readonly DeclaredSecret[] = [
 ];
 
 const HOST = 'stand-in-host';
-const SHORT_SILENCE = { shorterWaits: { overMs: 5 * 60_000, by: 60 } };
 
 const hostPatch = (name: string): Buffer => {
   const step = hostCandidates.find((entry) => entry.name === name);
@@ -705,7 +706,7 @@ describe('earlierDirectory on thread.read and /mcp thread_read', () => {
 
     // 2. Fenced Host reports storage_unavailable with a plain message naming no storage/slot refs.
     {
-      const { core, host } = await openWorkers(seed, undefined, SHORT_SILENCE);
+      const { core, host } = await openWorkers(seed, undefined, MOVABLE_CLOCK);
       await host.disconnect();
       host.canLoseNetwork = true;
       await host.connect();
@@ -723,9 +724,11 @@ describe('earlierDirectory on thread.read and /mcp thread_read', () => {
             fenceView = ok(
               await core.call('nanohost.fence-read', { hostId: HOST }, administrator.session)
             );
+            // Core can see the end of the connection only after a first jump, and it counts as a sign of the Host.
+            if (fenceView.refusal) await core.passTime(HOST_SILENCE_MS);
             return fenceView.refusal?.code;
           },
-          { timeout: 100_000, interval: 250 }
+          { timeout: 45_000, interval: 100 }
         )
         .toBeUndefined();
       ok(

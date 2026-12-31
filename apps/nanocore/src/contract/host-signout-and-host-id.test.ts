@@ -2,11 +2,13 @@
 import { chmod, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { afterAll, expect, it } from 'vitest';
+import { HOST_SILENCE_MS } from '../hosts/nanohost-calls.js';
 import {
   type Core,
   configuredCorePorts,
   disposeCores,
   enableTestWebOrigin,
+  MOVABLE_CLOCK,
   mergeBootConfig,
   ok,
   openSession,
@@ -28,7 +30,6 @@ import { configureNewHost, openWorkers, seedWorkers } from '../test-support/outs
  */
 
 const HOST = 'stand-in-host';
-const SHORT_SILENCE = { shorterWaits: { overMs: 5 * 60_000, by: 60 } };
 
 let provider: ModelProvider | undefined;
 
@@ -333,7 +334,7 @@ it('refuses nanohost.decommission on a fenced Host with nanohost_fenced and writ
   provider ??= await startModelProvider();
   const seed = await seedWorkers(provider);
   const { administrator } = seed.team;
-  const { core, host } = await openWorkers(seed, undefined, SHORT_SILENCE);
+  const { core, host } = await openWorkers(seed, undefined, MOVABLE_CLOCK);
   await host.disconnect();
 
   let view: {
@@ -345,9 +346,11 @@ it('refuses nanohost.decommission on a fenced Host with nanohost_fenced and writ
     .poll(
       async () => {
         view = ok(await core.call('nanohost.fence-read', { hostId: HOST }, administrator.session));
+        // Core can see the end of the connection only after a first jump, and it counts as a sign of the Host.
+        if (view.refusal) await core.passTime(HOST_SILENCE_MS);
         return view.refusal?.code;
       },
-      { timeout: 100_000, interval: 250 }
+      { timeout: 45_000, interval: 100 }
     )
     .toBeUndefined();
 

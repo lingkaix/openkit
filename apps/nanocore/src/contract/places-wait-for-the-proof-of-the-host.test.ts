@@ -1,6 +1,12 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, ok, type Person, startCore } from '../test-support/core-process.js';
+import {
+  disposeCores,
+  MOVABLE_CLOCK,
+  ok,
+  type Person,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   applyOneWorkerPerSandbox,
@@ -98,12 +104,21 @@ describe('the place of a Worker on the Host', () => {
     await core.kill();
     await host.disconnect();
 
-    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    const next = await startCore({
+      dataRoot: core.dataRoot,
+      mode: 'server',
+      identified: true,
+      ...MOVABLE_CLOCK,
+    });
     await host.connect();
     host.worker = ordinary;
     const second = await startTask(next, workspaceId, owner);
     // Core asks for a stop for two minutes. After that the Sandbox counts as lost, and its place is taken.
-    await new Promise((resolve) => setTimeout(resolve, 130_000));
+    for (let step = 0; step < 5; step += 1) {
+      await next.passTime(26_000);
+      // The Host stays connected, so it reports again within the time that Core waits for a silent one.
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    }
     expect(host.failure).toBeUndefined();
     expect(host.turns).toHaveLength(1);
 

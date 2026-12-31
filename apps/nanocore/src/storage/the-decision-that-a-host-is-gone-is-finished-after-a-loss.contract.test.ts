@@ -7,6 +7,7 @@ import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { createHostFenceOperations } from '../hosts/host-fence.js';
 import { settleHostFencesOffMain } from '../hosts/host-fence-storage.js';
+import { HOST_SILENCE_MS } from '../hosts/nanohost-calls.js';
 import {
   type Core,
   disposeCores,
@@ -46,8 +47,6 @@ import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
  */
 
 const HOST = 'stand-in-host';
-/** Longer than the ten minutes in which a call of the Host speaks against the decision. */
-const SILENCE_MS = 11 * 60_000;
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -100,8 +99,14 @@ async function decide(
 ) {
   const { session } = seed.team.administrator;
   const read = async () => ok(await core.call('nanohost.fence-read', { hostId: HOST }, session));
-  if ((await read()).refusal !== null) await core.passTime(SILENCE_MS);
-  await expect.poll(async () => (await read()).refusal, PATIENCE).toBeNull();
+  await expect
+    .poll(async () => {
+      const { refusal } = await read();
+      // Core can see the end of a connection only after a first jump, and it counts as a sign of the Host.
+      if (refusal !== null) await core.passTime(HOST_SILENCE_MS);
+      return refusal;
+    }, PATIENCE)
+    .toBeNull();
   const view = await read();
   const { expectedRevision } = view;
   const input = { hostId: HOST, expectedRevision, machineCannotRunAgain: true };

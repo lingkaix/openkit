@@ -3,11 +3,13 @@ import { randomUUID } from 'node:crypto';
 import { cp, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { HOST_SILENCE_MS } from '../hosts/nanohost-calls.js';
 import transportRevision from '../hosts/nanohost-transport-revision.json' with { type: 'json' };
 import {
   type Core,
   disposeCores,
   fixtureRoot,
+  MOVABLE_CLOCK,
   ok,
   startCore,
 } from '../test-support/core-process.js';
@@ -35,8 +37,6 @@ import { ARCHIVE, fileRecords, heldSandboxes, released } from '../test-support/w
  */
 
 const HOST = 'stand-in-host';
-/** Ten minutes without a call of the Host become ten seconds. */
-const SHORT_SILENCE = { shorterWaits: { overMs: 5 * 60_000, by: 60 } };
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -77,16 +77,18 @@ const fence = (
     requestId
   );
 
-/** Waits until Core gives this reason, or none, and gives what it says then. */
+/** Waits until Core gives this reason, or none after a silence of the Host, and gives what it says then. */
 async function untilRefusalIs(core: Core, code: string | undefined, hostId = HOST): Promise<View> {
   let view: View;
   await expect
     .poll(
       async () => {
         view = await read(core, hostId);
+        // Core can see the end of a connection only after a first jump, and it counts as a sign of the Host.
+        if (code === undefined && view.refusal) await core.passTime(HOST_SILENCE_MS);
         return view.refusal?.code;
       },
-      { timeout: 100_000, interval: 250 }
+      { timeout: 45_000, interval: 100 }
     )
     .toBe(code);
   return view;
@@ -117,7 +119,7 @@ const refusal = (code: string) => ({ status: 409, body: { code } });
 it('names what the decision ends, and frees every place with it', async () => {
   // A-FLT-18, A-FLT-50, A-FLT-54
   const { workspaceId, owner, administrator } = seed.team;
-  const { core, host } = await openWorkers(seed, undefined, SHORT_SILENCE);
+  const { core, host } = await openWorkers(seed, undefined, MOVABLE_CLOCK);
   await host.disconnect();
   host.canLoseNetwork = true;
   await host.connect();
@@ -144,8 +146,9 @@ it('names what the decision ends, and frees every place with it', async () => {
   await host.loseNetwork();
 
   // Core hears nothing of the loss. It gives the Host up a minute after its last call, and then ends the Turn.
+  await core.passTime(61_000);
   await expect
-    .poll(async () => (await read(core)).state, { timeout: 100_000, interval: 250 })
+    .poll(async () => (await read(core)).state, { timeout: 45_000, interval: 100 })
     .toBe('unreachable');
   expect((await endOfTask(core, host, lost, owner)).status).toBe('interrupted');
   const view = await untilRefusalIs(core, undefined);
@@ -236,7 +239,7 @@ it('names what the decision ends, and frees every place with it', async () => {
 it('refuses the decision for a Host that still runs, whatever Core answers to it', async () => {
   // A-FLT-54
   const { workspaceId, owner } = seed.team;
-  const { core, host } = await openWorkers(seed, undefined, SHORT_SILENCE);
+  const { core, host } = await openWorkers(seed, undefined, MOVABLE_CLOCK);
   const task = await startTask(core, workspaceId, owner);
   expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
   await host.disconnect();
@@ -254,7 +257,7 @@ it('refuses the decision for a Host that still runs, whatever Core answers to it
   host.transportRevision = String(transportRevision);
   host.reportsReady = false;
   await host.connect();
-  await new Promise((resolve) => setTimeout(resolve, 12_000));
+  await core.passTime(HOST_SILENCE_MS);
   expect(await fence(core, called)).toMatchObject(refusal('nanohost_connected'));
   await host.disconnect();
   await untilRefusalIs(core, 'nanohost_not_silent');
@@ -278,7 +281,7 @@ it('says that a Host without a valid Token can come back with a new one', async 
   // Twenty minutes later the Token of the Host is not valid any more.
   const core = await startCore({
     ...{ dataRoot: before.dataRoot, mode: 'server', identified: true },
-    ...{ ...SHORT_SILENCE, daysLater: 20 / 1_440 },
+    ...{ ...MOVABLE_CLOCK, daysLater: 20 / 1_440 },
   });
   await untilRefusalIs(core, undefined, 'new-host');
   await expect(host.connect()).rejects.toThrow('401');
@@ -291,7 +294,7 @@ it('says that a Host without a valid Token can come back with a new one', async 
 it('waits also after its Tokens were withdrawn, but not for what that machine calls later', async () => {
   // A-FLT-54: nobody can switch this machine off, so it is likely still at work.
   const { administrator } = seed.team;
-  const { core, host } = await openWorkers(seed, undefined, SHORT_SILENCE);
+  const { core, host } = await openWorkers(seed, undefined, MOVABLE_CLOCK);
   await host.disconnect();
   const { lastContactAt } = await untilRefusalIs(core, undefined);
   // It calls once more. Core refuses it for its release, and the administrator withdraws its Tokens.
@@ -307,31 +310,17 @@ it('waits also after its Tokens were withdrawn, but not for what that machine ca
   });
   expect(await fence(core, withdrawn)).toMatchObject(refusal('nanohost_not_silent'));
 
-  // The machine still has its Token and calls without a pause. That cannot hold the decision up for ever.
+  // The machine still has its Token and calls again before the silence is over. That cannot hold the decision up.
   await cp(credentials, seed.place.slots, { recursive: true });
+  await core.passTime(HOST_SILENCE_MS / 2);
   await expect(host.connect()).rejects.toThrow('401');
-  // A refused admission closes its connection. Each call needs its own while others are pending.
-  const calls: Promise<void>[] = [];
-  const isCalling = setInterval(() => {
-    const caller = host.secondConnection();
-    caller.transportRevision = host.transportRevision;
-    calls.push(
-      caller
-        .connect()
-        .catch(() => {})
-        .finally(() => caller.disconnect())
-    );
-  }, 1_000);
-  try {
-    const silent = await untilRefusalIs(core, undefined);
-    await expect(host.connect()).rejects.toThrow('401');
-    expect(await read(core)).toEqual(silent);
-    expect(silent.lastContactAt).toBe(withdrawn.lastContactAt);
-    ok(await fence(core, silent));
-  } finally {
-    clearInterval(isCalling);
-    await Promise.all(calls);
-  }
+  await core.passTime(HOST_SILENCE_MS / 2);
+  const silent = await read(core);
+  expect(silent.refusal).toBeNull();
+  await expect(host.connect()).rejects.toThrow('401');
+  expect(await read(core)).toEqual(silent);
+  expect(silent.lastContactAt).toBe(withdrawn.lastContactAt);
+  ok(await fence(core, silent));
   await core.stop();
   const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
   expect((await read(next)).lastContactAt).not.toBeNull();
@@ -344,15 +333,15 @@ it('ends an old Host beside the new one, after Core listened long enough for it'
   const task = await startTask(before, workspaceId, owner);
   expect((await endOfTask(before, old, task, owner)).status).toBe('completed');
   await old.disconnect();
-  const { core, host } = await configureNewHost(before, 'new-host', SHORT_SILENCE);
+  const { core, host } = await configureNewHost(before, 'new-host', MOVABLE_CLOCK);
   old.moveTo(host);
   expect((await read(core)).refusal.code).toBe('nanohost_not_observed');
   await enrollHost(core, administrator);
-  await host.connect();
   await expect(old.connect()).rejects.toThrow('nanohost_transport_other_host_configured');
   expect((await read(core)).refusal.code).toBe('nanohost_not_silent');
 
   const view = await untilRefusalIs(core, undefined);
+  await host.connect();
   expect(view).toMatchObject({ isConfigured: false, ends: { threadStorages: { count: 1 } } });
   host.worker = (turn) => turn.start();
   const running = await startTask(core, workspaceId, owner);

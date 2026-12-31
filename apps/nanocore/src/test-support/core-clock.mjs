@@ -27,18 +27,21 @@ globalThis.Date = new Proxy(Date, {
 /** The timer stays the one that Node made, so that `clearTimeout`, `unref` and `refresh` work on it. */
 function movable(run, ms, ...input) {
   if (!(ms >= LONG_MS)) return wait(run, ms, ...input);
-  const entry = { due: performance.now() + ms, early: undefined };
+  const entry = { due: performance.now() + ms, early: undefined, ranEarly: false, wasHeld: false };
   const settle = () => {
     waiting.delete(entry);
     clearTimeout(entry.early);
   };
   const timer = wait(() => {
+    if (entry.ranEarly) return;
     settle();
     run(...input);
   }, ms);
   const refresh = timer.refresh.bind(timer);
   timer.refresh = () => {
     settle();
+    if (entry.wasHeld) timer.ref();
+    entry.ranEarly = false;
     entry.due = performance.now() + ms;
     waiting.add(entry);
     return refresh();
@@ -47,7 +50,10 @@ function movable(run, ms, ...input) {
   entry.run = () => {
     settle();
     if (entry.isCleared()) return;
-    clearTimeout(timer);
+    // `clearTimeout` would end it for good, and a later `refresh` must start it again.
+    entry.ranEarly = true;
+    entry.wasHeld = timer.hasRef();
+    timer.unref();
     run(...input);
   };
   waiting.add(entry);

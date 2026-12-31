@@ -1,6 +1,12 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  MOVABLE_CLOCK,
+  ok,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -64,10 +70,11 @@ async function isRefusedBeside(host: OutsideHost, other: OutsideHost) {
 }
 
 /** Tries it for longer than Core waits for a silent Host. */
-async function isRefusedAgainAndAgain(host: OutsideHost, other: OutsideHost) {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
+async function isRefusedAgainAndAgain(core: Core, host: OutsideHost, other: OutsideHost) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
     await isRefusedBeside(host, other);
-    await pause(14_000);
+    await core.passTime(26_000);
+    await pause(2_000); // The Host that works reports again.
   }
 }
 
@@ -145,11 +152,11 @@ describe('a second process with the credential of the Host', () => {
   it('gets no work while the first one works, and does not end the work of it', async () => {
     // A-FLT-22, A-FLT-24
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await openWorkers(seed, undefined, MOVABLE_CLOCK);
     const { task, worker } = await workingTask(core, host);
     const second = host.another();
 
-    await isRefusedAgainAndAgain(host, second);
+    await isRefusedAgainAndAgain(core, host, second);
     worker.say('The work is done.');
     accepted(await worker.finish());
     expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
@@ -162,7 +169,7 @@ describe('a second process with the credential of the Host', () => {
   it('takes the place of the first one when that is gone, and keeps it when the first one is back', async () => {
     // A-FLT-22, A-FLT-24, A-FLT-41
     const { workspaceId, owner } = seed.team;
-    const { core, host: first } = await openWorkers(seed);
+    const { core, host: first } = await openWorkers(seed, undefined, MOVABLE_CLOCK);
     const { task: lost } = await workingTask(core, first);
     await first.disconnect();
     const second = first.another();
@@ -175,7 +182,7 @@ describe('a second process with the credential of the Host', () => {
 
     // The first process still has its Sandbox. It gets no place next to the second one, nor in its absence.
     const { task, worker } = await workingTask(core, second, lost.threadId);
-    await isRefusedAgainAndAgain(second, first);
+    await isRefusedAgainAndAgain(core, second, first);
     await second.disconnect();
     await expect(first.connect()).rejects.toThrow(replaced);
     await second.connect();
@@ -232,7 +239,7 @@ describe('a second process with the credential of the Host', () => {
   it('refuses a replaced Host process even after its successor loses its lease and becomes unreachable', async () => {
     // A-FLT-22, A-FLT-24
     const { workspaceId, owner, administrator } = seed.team;
-    const { core, host: first } = await openWorkers(seed);
+    const { core, host: first } = await openWorkers(seed, undefined, MOVABLE_CLOCK);
     const { task: lost } = await workingTask(core, first);
     await first.disconnect();
 
@@ -244,11 +251,12 @@ describe('a second process with the credential of the Host', () => {
 
     // Now the successor disappears until its 60 s lease expires and the Host becomes Unreachable.
     await second.disconnect();
+    await core.passTime(61_000);
     await expect
       .poll(
         async () =>
           ok(await core.call('nanohost.runtime-target', {}, administrator.session)).physicalEpoch,
-        { timeout: 75_000, interval: 500 }
+        { timeout: 30_000, interval: 100 }
       )
       .toBeNull();
 
