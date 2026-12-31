@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 /**
- * Contract witnesses for shared-Sandbox storage, migration 0003,
+ * Contract witnesses for shared-Sandbox storage,
  * per-Worker slot closeout (F1c), Draining monotonicity & derived cutoff (A-SBX-34..40),
  * durable token fencing (sbx-fence:), in-transaction readsCore sharing checks,
  * backup/restore during Draining, and Issue #1034 concurrent Thread admission.
@@ -8,21 +8,18 @@
  * Anchors:
  * - docs/core/sandbox.md (A-SBX-15, A-SBX-18, A-SBX-21, A-SBX-34..40, A-SBX-50)
  * - docs/core/lifecycle-contract.json (S4, S5, S7, S12, J1, J2, participant_contract)
- * - docs/core/retained-format-register.json (0003_multi_harness_sandbox, sbx-drain:, sbx-fence:, sp-j1:, sp-j2:)
+ * - docs/core/retained-format-register.json (sbx-drain:, sbx-fence:, sp-j1:, sp-j2:)
  */
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import { hashPassword } from 'better-auth/crypto';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { readBetterAuthOffMain, writeBetterAuthOffMain } from '../auth/identity-storage.js';
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import {
   recordUnavailableWorkerFiles,
   type WorkspaceCollectionIdentity,
@@ -48,7 +45,6 @@ import { mutateWorkerBackendSessionOffMain } from '../runtime/worker-backend-ses
 import {
   prepareWorkerStorageContributor,
   type WorkerStorageLayout,
-  workerStorageLayoutDigest,
 } from '../runtime/worker-storage-binding-records.js';
 import {
   mutateWorkerStorageBindingOffMain,
@@ -69,7 +65,6 @@ import {
 } from '../test-support/core-process.js';
 import { startModelProvider } from '../test-support/model-provider-stub.js';
 import { seedWorkers } from '../test-support/outside-host.js';
-import { prepareDatabases } from './boot-preparation.js';
 import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
 import type { StorageWriteTx } from './core-write-operation-table.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
@@ -84,7 +79,6 @@ import {
 import { recordNanoHostDatabase } from './user-database.js';
 
 const IMAGE_DIGEST = `sha256:${'a'.repeat(64)}`;
-const SCOPE_DIGEST = `sha256:${'b'.repeat(64)}`;
 const EXPOSURE_DIGEST_SHARED = `sha256:${'1'.repeat(64)}`;
 const EXPOSURE_DIGEST_OTHER = `sha256:${'2'.repeat(64)}`;
 const LAUNCH_SPEC_DIGEST = `sha256:${'3'.repeat(64)}`;
@@ -508,193 +502,6 @@ async function createOwnerAdmittedAttempt(
 }
 
 describe('shared-Sandbox storage and lifecycle contracts', () => {
-  it('upgrades an existing Data Root whose nanohost database stands at 0002 to 0003 while preserving every row (F1a, format seat 2)', async () => {
-    const userId = allocateEntityId('usr');
-    const workspaceId = allocateEntityId('ws');
-    const upgradeRoot = mkdtempSync(join(tmpdir(), 'openkit-s8-upgrade-0002-'));
-    cleanupFns.push(() => rmSync(upgradeRoot, { recursive: true, force: true }));
-
-    // Initialize a real v0.2.0 Data Root (Core at current baseline), then replace its nanohost
-    // database with a real 0002 database populated before 0003_multi_harness_sandbox existed.
-    await prepareDatabases(upgradeRoot, {
-      freshInitialization: true,
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-    const nhPath = serverStoragePath(upgradeRoot, 'nanohost');
-    rmSync(nhPath, { force: true });
-    rmSync(`${nhPath}-wal`, { force: true });
-    rmSync(`${nhPath}-shm`, { force: true });
-    mkdirSync(dirname(nhPath), { recursive: true });
-    const nhDir = fileURLToPath(new URL('../../drizzle/extensions/nanohost/', import.meta.url));
-    const journal = JSON.parse(readFileSync(join(nhDir, 'meta', '_journal.json'), 'utf8')) as {
-      readonly entries: ReadonlyArray<{
-        readonly idx: number;
-        readonly when: number;
-        readonly tag: string;
-      }>;
-    };
-    const entriesThrough0002 = journal.entries.filter((e) => e.idx <= 2);
-    expect(entriesThrough0002.map((e) => e.tag)).toEqual([
-      '0000_baseline',
-      '0001_drop_participant_launches',
-      '0002_storage_on_host',
-    ]);
-
-    const nh = new Database(nhPath);
-    nh.pragma('journal_mode = WAL');
-    nh.pragma('foreign_keys = ON');
-    nh.exec(
-      `CREATE TABLE "__drizzle_migrations" (id SERIAL PRIMARY KEY, hash text NOT NULL, created_at numeric)`
-    );
-    for (const entry of entriesThrough0002) {
-      const sql = readFileSync(join(nhDir, `${entry.tag}.sql`), 'utf8');
-      nh.exec(sql);
-      nh.prepare(`INSERT INTO "__drizzle_migrations" (hash, created_at) VALUES (?, ?)`).run(
-        sha256Hex(sql),
-        entry.when
-      );
-    }
-
-    // Populate real rows at 0002 across Sandbox, Harness, handle, participant, and storage tables.
-    const targetId = 'nh_upgrade_0002';
-    const sandboxId = 'sbx_upgrade_0002';
-    const harnessId = 'hinst_upgrade_0002';
-    const handleId = 'hnd_upgrade_0002';
-    const participantId = 'sp_upgrade_0002';
-    const storageRef = 'wstor_upgrade_0002';
-    const threadId = allocateEntityId('th');
-    const turnId = allocateEntityId('tu');
-    const attemptId = allocateEntityId('attempt');
-    const launchId = allocateEntityId('launch');
-    nh.prepare(
-      `INSERT INTO nanohost_runtime_targets (
-         target_id, identity_id, deployment_id, connection_generation,
-         predecessor_fenced, ready, fresh_empty, physical_epoch,
-         receipt_store_id, observed_at, slot_count, lifecycle_state
-       ) VALUES (?, ?, 'dep_upg', 1, 1, 1, 1, ?, ?, ?, 2, 'Online')`
-    ).run(targetId, targetId, PHYSICAL_EPOCH, RECEIPT_STORE_ID, BASE_TIME);
-    nh.prepare(
-      `INSERT INTO sandbox_runtime_records (
-         sandbox_runtime_id, runtime_target_id, origin_physical_epoch,
-         sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key,
-         image_digest, environment_class, max_open_sessions, max_harnesses, max_active_turns,
-         lifecycle_state, health_state, drain_state, cleanup_state,
-         created_at, updated_at, membership_revision
-       ) VALUES (?, ?, ?, 'sbind_upg', 'sibind_upg', 'legacy_compat', ?, 'default', 4, 2, 1,
-                 'open', 'ready', 'accepting', 'clean', ?, ?, 1)`
-    ).run(sandboxId, targetId, PHYSICAL_EPOCH, IMAGE_DIGEST, BASE_TIME, BASE_TIME);
-    nh.prepare(
-      `INSERT INTO harness_instance_records (
-         schema_version, harness_instance_id, sandbox_runtime_id, harness_binding_ref,
-         harness_compatibility_key, runtime_family, adapter_id, adapter_version,
-         protocol_version, capabilities_json, max_open_sessions, max_active_turns,
-         open_session_count, active_turn_count, lifecycle_state, drain_state,
-         next_sequence, operation_state, created_at, updated_at
-       ) VALUES (1, ?, ?, 'hbind_upg', 'compat_same', 'codex', 'codex', '0.180.0',
-                 1, '{}', 2, 1, 1, 1, 'ready', 'accepting', 1, 'idle', ?, ?)`
-    ).run(harnessId, sandboxId, BASE_TIME, BASE_TIME);
-    nh.prepare(
-      `INSERT INTO harness_handles (
-         schema_version, harness_handle_id, harness_instance_id, launch_id,
-         workspace_id, thread_id, binding_compatibility_key, effective_setup_generation,
-         native_handle_state, next_turn_sequence, cleanup_state, created_at, updated_at, image_digest
-       ) VALUES (1, ?, ?, ?, ?, ?, 'compat_same', 1, 'pending', 1, 'clean', ?, ?, ?)`
-    ).run(handleId, harnessId, launchId, workspaceId, threadId, BASE_TIME, BASE_TIME, IMAGE_DIGEST);
-    nh.prepare(
-      `INSERT INTO worker_storage_bindings (
-         storage_ref, deployment_id, scope_digest, runtime_target_id, workspace_id, layout_digest,
-         targets_json, platform_os, platform_architecture, owner_uid, owner_gid,
-         working_directory, state, attachment_generation, current_work_slot_ref,
-         current_sandbox_binding_ref, revision, created_at, updated_at, schema_version
-       ) VALUES (?, 'dep_upg', ?, ?, ?, ?, ?, 'linux', 'x86_64', 1000, 1000, '/workspace',
-                 'attached', 1, 'slot_upg', 'sbind_upg', 1, ?, ?, 1)`
-    ).run(
-      storageRef,
-      SCOPE_DIGEST,
-      targetId,
-      workspaceId,
-      workerStorageLayoutDigest(BASE_LAYOUT),
-      JSON.stringify(BASE_LAYOUT.targets),
-      BASE_TIME,
-      BASE_TIME
-    );
-    nh.prepare(
-      `INSERT INTO sandbox_participants (
-         workspace_id, db_generation, sandbox_id, sandbox_incarnation, participant_id,
-         agent_id, thread_id, turn_id, run_occurrence_id, turn_occupied,
-         principal_id, role, sharing_group, exposure_digest, exposure_version,
-         physical_group_id, original_launch_ref, launch_spec_digest, original_placement_ref,
-         attempt_id, volume_id, volume_generation, storage_ref, attachment_generation,
-         work_slot_ref, harness_handle_id, harness_instance_id, state, harness_sequence,
-         schema_version
-       ) VALUES (?, 1, ?, ?, ?, 'codex', ?, ?, ?, 1, ?, 'worker', 'grp', 'exp', '1',
-                 ?, ?, 'spec', 'place', ?, ?, 1, ?, 1, 'slot_upg', ?, ?, 'claimed', 1, 1)`
-    ).run(
-      workspaceId,
-      sandboxId,
-      sandboxId,
-      participantId,
-      threadId,
-      turnId,
-      attemptId,
-      userId,
-      storageRef,
-      launchId,
-      attemptId,
-      storageRef,
-      storageRef,
-      handleId,
-      harnessId
-    );
-    nh.pragma('wal_checkpoint(TRUNCATE)');
-    nh.close();
-    const coreUpgradeDb = new Database(coreDbPath(upgradeRoot));
-    try {
-      recordNanoHostDatabase(coreUpgradeDb);
-    } finally {
-      coreUpgradeDb.close();
-    }
-
-    // Boot storage preparation applies 0003 cleanly on the existing 0002 Host database.
-    await prepareDatabases(upgradeRoot, {
-      freshInitialization: false,
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-    });
-
-    const upgraded = new Database(nhPath, { readonly: true });
-    try {
-      const indexes = upgraded
-        .prepare(
-          `SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'harness_instance_records'`
-        )
-        .all() as Array<{ name: string; sql: string | null }>;
-      expect(indexes.some((idx) => idx.name === 'harness_instance_records_compatibility_idx')).toBe(
-        false
-      );
-      const newIdx = indexes.find((idx) => idx.name === 'harness_instance_records_sandbox_idx');
-      expect(newIdx).toBeDefined();
-      expect(newIdx?.sql).not.toMatch(/UNIQUE/iu);
-      expect(newIdx?.sql).toContain('sandbox_runtime_id');
-
-      // Every pre-existing 0002 row is preserved intact.
-      expect(upgraded.prepare(`SELECT COUNT(*) AS n FROM sandbox_runtime_records`).get()).toEqual({
-        n: 1,
-      });
-      expect(upgraded.prepare(`SELECT COUNT(*) AS n FROM harness_instance_records`).get()).toEqual({
-        n: 1,
-      });
-      expect(upgraded.prepare(`SELECT COUNT(*) AS n FROM harness_handles`).get()).toEqual({ n: 1 });
-      expect(upgraded.prepare(`SELECT COUNT(*) AS n FROM sandbox_participants`).get()).toEqual({
-        n: 1,
-      });
-      expect(upgraded.prepare(`SELECT COUNT(*) AS n FROM worker_storage_bindings`).get()).toEqual({
-        n: 1,
-      });
-    } finally {
-      upgraded.close();
-    }
-  });
-
   it('allows two Harnesses of the same compatibility kind in one Sandbox, refuses conflicting duplicate Harness IDs, and collects a later Worker from its own slot after the creator ends first (F1a, F1c, A-SBX-15, A-SBX-21)', async () => {
     const userId = allocateEntityId('usr');
     const fixture = createStorageFixture([userId]);

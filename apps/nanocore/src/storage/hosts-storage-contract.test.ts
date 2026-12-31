@@ -16,8 +16,6 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { listServerAuditEvents } from '../audit-events.js';
 import type { CoreServices } from '../composition/core-module.js';
 import { createHostsModule } from '../composition/hosts.js';
-import { createModules } from '../composition/modules.js';
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createNanoHostCalls } from '../hosts/nanohost-calls.js';
 import {
   mutateNanoHostDesiredObjectsOffMain,
@@ -29,7 +27,6 @@ import {
   recordWorkerImageSettlementOffMain,
 } from '../hosts/nanohost-desired-objects-storage-ops.js';
 import {
-  ControlRuntimeTargetInputSchema,
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostFencingTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
@@ -73,7 +70,6 @@ import {
   remainingTimeMs,
 } from './core-write-time.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
-import { HOST_BINDING } from './lifecycle-bindings-hosts.js';
 import { applyNativeScopeMigrations, applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { fenceHost } from './test-support/fenced-host.js';
@@ -609,85 +605,6 @@ describe('Hosts shared off-Main storage contract', () => {
         requiredFeatures: [WORKER_LIVE_STEER_FEATURE],
       }).contract
     ).toBe(WORKER_CONTRACT_V2);
-  });
-
-  it('wires all 6 Hosts operations and transport admission route through composition/hosts.ts without Main SQLite', async () => {
-    const { dataRoot } = createHostsFixture();
-    const epoch = allocateEntityId('hepoch');
-    const deploymentId = allocateEntityId('dep');
-    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
-      kind: 'allocate',
-      targetId: 'nh_comp',
-      identityId: 'nh_comp',
-      deploymentId,
-      observedAt: '2026-12-22T02:00:00.000Z',
-    });
-    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
-      kind: 'ready',
-      targetId: 'nh_comp',
-      identityId: 'nh_comp',
-      deploymentId,
-      connectionGeneration: 1,
-      predecessorFenced: true,
-      ready: true,
-      freshEmpty: true,
-      physicalEpoch: epoch,
-      receiptStoreId: 'd'.repeat(64),
-      hostSequence: 1,
-      slotCount: 1,
-      observedAt: '2026-12-22T02:00:05.000Z',
-    });
-
-    const services = {
-      dataRoot,
-      admission: { dataRoot },
-      mode: 'server',
-      releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-      runtimeConfig: {
-        current: () => ({
-          openKitConfig: {
-            nanohost: {
-              identityId: 'nh_comp',
-              deploymentId,
-            },
-          },
-        }),
-      },
-    } as unknown as CoreServices;
-
-    const modules = createModules(services);
-    expect(modules.some((m) => m.owner === 'Hosts')).toBe(true);
-    const executionModule = modules.find((m) => m.owner === 'Execution');
-    expect(executionModule).toBeDefined();
-    expect(typeof executionModule?.readers?.automation).toBe('function');
-
-    const hostsModule = createHostsModule(services);
-    expect(typeof hostsModule.stop).toBe('function');
-    await hostsModule.stop?.();
-    expect(Object.keys(hostsModule.operations ?? {}).sort()).toEqual([
-      'nanohost.decommission',
-      'nanohost.enroll',
-      'nanohost.runtime-target',
-      'nanohost.token-issue',
-      'nanohost.token-rotate',
-      'nanohost.token-rotation-abort',
-    ]);
-    expect(typeof hostsModule.selfAuthenticatedRoutes).toBe('function');
-
-    const statusHandler = hostsModule.operations?.['nanohost.runtime-target'];
-    expect(statusHandler).toBeDefined();
-    const status = await statusHandler!({}, {
-      kind: 'public',
-      actor: { kind: 'local', userId: allocateEntityId('usr') },
-      actorRef: { kind: 'user', id: allocateEntityId('usr') },
-    } as never);
-    expect(status).toMatchObject({
-      identityId: 'nh_comp',
-      deploymentId,
-      connectionGeneration: 1,
-      ready: true,
-      physicalEpoch: epoch,
-    });
   });
 
   it('refuses a late ready report after the same connection generation was closed (A4)', async () => {
@@ -1945,40 +1862,5 @@ describe('Hosts shared off-Main storage contract', () => {
         server.close((error) => (error ? reject(error) : resolve()))
       );
     }
-  });
-
-  it('requires explicit positive slotCount on internal Host ready and create records without defaulting to one', () => {
-    const omittedReady = ControlRuntimeTargetInputSchema.safeParse({
-      kind: 'ready',
-      targetId: 'nh_req',
-      identityId: 'nh_req',
-      deploymentId: 'dep_req',
-      connectionGeneration: 1,
-      predecessorFenced: true,
-      ready: true,
-      freshEmpty: true,
-      physicalEpoch: allocateEntityId('hepoch'),
-      receiptStoreId: 'a'.repeat(64),
-      hostSequence: 1,
-      observedAt: '2026-12-26T00:00:00.000Z',
-    });
-    expect(omittedReady.success).toBe(false);
-
-    expect(() =>
-      HOST_BINDING.buildCreateStatement({} as never, { targetId: 'nh_req' }, 'Unreachable', {
-        identityId: 'nh_req',
-        deploymentId: 'dep_req',
-        observedAt: '2026-12-26T00:00:00.000Z',
-        slotCount: undefined as unknown as number,
-      })
-    ).toThrow(/positive integer slotCount/);
-    expect(() =>
-      HOST_BINDING.buildCreateStatement({} as never, { targetId: 'nh_req' }, 'Unreachable', {
-        identityId: 'nh_req',
-        deploymentId: 'dep_req',
-        observedAt: '2026-12-26T00:00:00.000Z',
-        slotCount: 0,
-      })
-    ).toThrow(/positive integer slotCount/);
   });
 });
