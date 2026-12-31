@@ -1,0 +1,8 @@
+[
+  {
+    "scope": "apps/nanocore/src/worker-environments/worker-environment-preparation.ts",
+    "literal": "desiredImage(binding, runtimeImage, authorize, signal).catch(",
+    "allowedModules": [],
+    "message": "Decide the end of background preparation after all checks so that a sign-out takes precedence over a refusal."
+  }
+]

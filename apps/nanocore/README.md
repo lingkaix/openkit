@@ -75,7 +75,7 @@ For a Worker, `turn.read` includes [child activity](src/history/turn-child-activ
 
 Before claiming a Worker place, Core asks that Host to check the admitted archive digest. Only a definite miss can move an unpinned Turn to another Host. Acquisition and installed inspection still run on the selected Host.
 
-For [image preparation](src/worker-environments/README.md), `turn.read` explains a Host interruption or refusal in both the error message and the displayed summary. An interruption keeps the original candidate available for recovery.
+For [image preparation](src/worker-environments/README.md), `turn.read` explains a Host interruption or refusal in both the error message and the displayed summary. An interruption keeps the original candidate available for recovery. If the person has signed out when Core checks a refusal, the Turn directs them to inspect the original preparation.
 
 People and tools use one HTTP/1.1 listener. Configured NanoHosts share a separate HTTP/2 listener at `nanohost.bind`, and only that listener serves `/api/nanohost/transport/*` and the private routes of Workers. A reverse proxy must expose only the first one. At startup, NanoCore reads `config/boot.jsonc` and accepts the default `nanohost.identityId` and any `nanohost.additionalIdentityIds`, each with its own valid enrollment in this Data Root. Editing `config/boot.jsonc` reports `nanohost.transport` restart required in diagnostics without rebinding, admitting, or fencing live sessions until restart or an independent lifecycle event. Removing an identity cannot prove its machine has stopped.
 

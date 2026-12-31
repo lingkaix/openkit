@@ -824,7 +824,14 @@ export function createWorkerEnvironmentPreparation(
     signal: AbortSignal
   ): Promise<void> {
     if (shutdown?.aborted) return;
+    const { workspaceId, userId, originalAuth } = pending;
+    const isWithdrawn = async () =>
+      !originalAuth ||
+      (await dependencies
+        .resumeActor(workspaceId, userId, originalAuth)
+        .catch(onlyLostPermission)) === null;
     let binding: ImageBinding | undefined;
+    let authorize: (() => Promise<void>) | undefined;
     try {
       const authoredBody = parseStoredAuthoredBody(pending.authoredBodyJson);
       const runtimeImage = materializeRuntimeImage(authoredBody.declaration);
@@ -858,10 +865,7 @@ export function createWorkerEnvironmentPreparation(
           threadId: pending.threadId,
           turnId: pending.turnId,
           authoredCandidate: pending.authoredCandidate,
-          error: {
-            code: 'recovery_required',
-            message: 'Inspect the original Worker environment preparation.',
-          },
+          error: preparationRecoveryRequired,
           signal: shutdown,
         });
         return;
@@ -870,11 +874,6 @@ export function createWorkerEnvironmentPreparation(
         await imageObjects.waitForReady(shutdown);
         if (shutdown?.aborted) return;
       }
-      const { workspaceId, userId, originalAuth } = pending;
-      const isWithdrawn = async () =>
-        (await dependencies
-          .resumeActor(workspaceId, userId, originalAuth)
-          .catch(onlyLostPermission)) === null;
       if (await isWithdrawn()) {
         // Withdrawal of original authority stops new admission and B publication without discarding an already-admitted desire.
         try {
@@ -885,9 +884,14 @@ export function createWorkerEnvironmentPreparation(
         }
         throw recoveryRequired('Preparation authority unavailable.');
       }
-      await requirePendingBaseline(pending, authoredBody);
+      authorize = async () => {
+        await requirePendingBaseline(pending, authoredBody);
+      };
+      await authorize();
       if (shutdown?.aborted) return;
-      await requirePendingBaseline(pending, authoredBody);
+      const inspected = await desiredImage(binding, runtimeImage, authorize, signal);
+      if (shutdown?.aborted) return;
+      await authorize();
       if (shutdown?.aborted) return;
 
       const resolvedBody = WorkerEnvironmentResolvedCandidateArtifactSchema.parse({
@@ -911,15 +915,36 @@ export function createWorkerEnvironmentPreparation(
         resolvedBody,
         signal: shutdown,
       });
-    } catch (error) {
-      if (shutdown?.aborted) return;
-      if (error instanceof ImageAdmissionPending) return;
+    } catch (cause) {
+      if (shutdown?.aborted || cause instanceof ImageAdmissionPending) return;
+      // A current refusal takes precedence over the end of the inspection time.
+      let error = cause;
+      if (cause instanceof ImagePreparationError && cause.failure === imagePreparationInterrupted) {
+        try {
+          await authorize?.();
+        } catch (refusal) {
+          if (storageGaveNoAnswer(refusal)) throw refusal;
+          error = refusal;
+        }
+        if (shutdown?.aborted) return;
+      }
       const isDecided =
         error instanceof ImagePreparationError ||
         error instanceof WorkerEnvironmentOperationError ||
         error instanceof WorkerReleaseIncompatibleError;
       if (!isDecided && storageGaveNoAnswer(error)) throw error;
-      const failure = preparationFailure(error);
+      let failure = preparationFailure(error);
+      // Any check can stop an effect. Only Policy can tell whether the original credential
+      // still counts. A sign-out is permanent for that credential, so ask last.
+      if (failure !== preparationRecoveryRequired) {
+        try {
+          if (await isWithdrawn()) failure = preparationRecoveryRequired;
+        } catch (unavailable) {
+          if (storageGaveNoAnswer(unavailable)) throw unavailable;
+          failure = preparationRecoveryRequired;
+        }
+        if (shutdown?.aborted) return;
+      }
       if (
         binding &&
         (failure === imagePreparationFailed || failure === imagePreparationInterrupted)
@@ -1274,11 +1299,8 @@ function digest(value: string): string {
   return `sha256:${createHash('sha256').update(value, 'utf8').digest('hex')}`;
 }
 
-function recoveryRequired(
-  message: string,
-  options?: ErrorOptions
-): WorkerEnvironmentOperationError {
-  return new WorkerEnvironmentOperationError('recovery_required', message, options);
+function recoveryRequired(message: string): WorkerEnvironmentOperationError {
+  return new WorkerEnvironmentOperationError('recovery_required', message);
 }
 
 const LASTING_ADMISSION_REFUSAL_CODES = new Set([
@@ -1340,6 +1362,11 @@ function onlyLostPermission(error: unknown): undefined {
   if (!(error instanceof DeploymentAdminRequiredError)) throw error;
 }
 
+const preparationRecoveryRequired = {
+  code: 'recovery_required',
+  message: 'Inspect the original Worker environment preparation.',
+} as const;
+
 function preparationFailure(error: unknown) {
   if (error instanceof WorkerReleaseIncompatibleError) {
     return { code: 'worker_release_incompatible', message: error.message } as const;
@@ -1365,8 +1392,5 @@ function preparationFailure(error: unknown) {
       message: boundErrorText(error.message.trim()) || 'Worker environment preparation failed.',
     } as const;
   }
-  return {
-    code: 'recovery_required',
-    message: 'Inspect the original Worker environment preparation.',
-  } as const;
+  return preparationRecoveryRequired;
 }
