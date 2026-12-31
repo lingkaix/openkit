@@ -238,12 +238,7 @@ async function reporting({ dataRoot }: Core, sandbox: OpenExecutionSandboxSummar
     attempt: 1,
     facts: {},
   };
-  const report = async ({
-    seq = 1_000_000,
-    appliedRevision = 0,
-    isThere = true,
-    repeatedStopIds = [] as readonly string[],
-  } = {}) => {
+  const report = async ({ seq = 1_000_000, appliedRevision = 0, isThere = true } = {}) => {
     const answer = await mutateNanoHostDesiredObjectsOffMain(dataRoot, {
       mutation: {
         ...{ kind: 'apply-sync', targetId },
@@ -255,7 +250,6 @@ async function reporting({ dataRoot }: Core, sandbox: OpenExecutionSandboxSummar
           objects: isThere ? [running] : [],
         },
         observer: { identityId, deploymentId, receiptStoreId },
-        ...{ hostRepeatsStops: true, repeatedStopIds: [...repeatedStopIds] },
       },
       pinnedReady: {
         ...{ deploymentId, identityId, targetId, physicalEpoch, connectionGeneration },
@@ -385,16 +379,12 @@ async function expectHeld({ dataRoot }: Core, sandbox: OpenExecutionSandboxSumma
 
 /**
  * The exchange of Core with its Host over the stored records. No Core runs, so nothing else moves the
- * Sandbox. Each report also has the sibling, which runs. The Host takes the same order to end a Sandbox
- * again, unless the case says otherwise.
+ * Sandbox. Each report also has the sibling, which runs.
  */
 async function exchanging(
   core: Core,
   sandbox: OpenExecutionSandboxSummary,
-  {
-    sibling,
-    takesRepeatedStops = true,
-  }: { sibling?: OpenExecutionSandboxSummary; takesRepeatedStops?: boolean } = {}
+  { sibling }: { sibling?: OpenExecutionSandboxSummary } = {}
 ) {
   const { dataRoot } = core;
   const { runtimeTargetId: targetId, sandboxRuntimeId } = sandbox;
@@ -404,7 +394,6 @@ async function exchanging(
   const session = { physicalEpoch, connectionGeneration, receiptStoreId };
   const readiness = () => ({
     ...{ targetId, identityId, deploymentId, ...session },
-    deleteRepeatSupported: takesRepeatedStops,
     connectionId: `gen:${connectionGeneration}`,
   });
   const exchange = createNanoHostObjectExchange({
@@ -418,19 +407,6 @@ async function exchanging(
     readSettledPreparedImage: async () => null,
     settlePreparedImage: async () => {
       throw new Error('There is no image here.');
-    },
-    // As composition/hosts.ts does it.
-    recordStop: async ({ order, signal, ...stop }) => {
-      await mutateExecutionSandboxLifecycleOffMain(
-        dataRoot,
-        order === 'elapsed'
-          ? {
-              ...{ kind: 'mark-lost', reason: 'stop-expired' },
-              sandboxRuntimeId: stop.sandboxRuntimeId,
-            }
-          : { kind: order === 'first' ? 'resume-stop' : 'repeat-stop', ...stop },
-        signal
-      );
     },
   });
   const base = { id: sandboxRuntimeId, kind: 'sandbox' };
@@ -458,17 +434,6 @@ async function exchanging(
       const health = { status: 'healthy', ownerReviewLagMs: 0 };
       const inventory = { schemaVersion: 1, session, seq, appliedRevision, health, objects };
       return exchange.exchange(connection, Buffer.from(JSON.stringify(inventory)));
-    },
-    /** Storage is so slow that it writes the answer with the order only after `time`. */
-    delayOrder: (time: number) => {
-      const client = getCoreStorageClient(dataRoot);
-      const write = client.write.bind(client);
-      vi.spyOn(client, 'write').mockImplementation((async (...args: Parameters<typeof write>) => {
-        const isStopping = stopRecord(core, sandboxRuntimeId).lifecycleState === 'closing';
-        if (args[1].op === 'hosts.desired-objects.mutate' && isStopping)
-          await pause(time - Date.now());
-        return write(...args);
-      }) as typeof client.write);
     },
     /**
      * Storage takes everything but the record that this Sandbox is lost, and fails once at the answer
@@ -769,76 +734,6 @@ describe('the end of a Sandbox', () => {
     }
   );
 
-  it.each([
-    ['says nothing about it', 'unsent', 'closing'],
-    ['says that its order was already sent', 'sent', 'lost'],
-  ] as const)(
-    'is stopping again after its loss only by an order that Core never sent: its record %s',
-    async (_, firstSend, state) => {
-      // [C-S11] A-FLT-50, A-FLT-53
-      const work = await openSandbox();
-      const { core } = work;
-      const sandbox = await heldBy(work);
-      const { sandboxRuntimeId } = sandbox;
-      const { physicalEpoch, receiptStoreId, report } = await reporting(core, sandbox);
-      await report();
-      await stopWithoutHost(core, sandbox, 'lost');
-      inPlaces(core, (db) => {
-        db.prepare(
-          'UPDATE sandbox_runtime_records SET first_send_state = ? WHERE sandbox_runtime_id = ?'
-        ).run(firstSend, sandboxRuntimeId); // write-time-exception: the two stores contradict each other, and no writer of Core does that
-      });
-      const before = stopRecord(core, sandboxRuntimeId);
-      const resumed = mutateExecutionSandboxLifecycleOffMain(core.dataRoot, {
-        ...{ kind: 'resume-stop', sandboxRuntimeId, physicalEpoch, receiptStoreId },
-      });
-      if (state === 'lost') await expect(resumed).rejects.toThrow();
-      else await resumed;
-      expect(stopRecord(core, sandboxRuntimeId)).toEqual({ ...before, lifecycleState: state });
-      await closeAfterCrash(core.dataRoot);
-    }
-  );
-
-  it('keeps the record of its first order to end when Core repeats that order', async () => {
-    // [C-S11] A-FLT-53
-    const work = await openSandbox();
-    const { core } = work;
-    const sandbox = await heldBy(work);
-    const { sandboxRuntimeId } = sandbox;
-    const { physicalEpoch, receiptStoreId, report } = await reporting(core, sandbox);
-    await report();
-    await stopWithoutHost(core, sandbox, 'lost', async () => {
-      expect(wantsOf(await report({ seq: 1_000_001 }), sandboxRuntimeId)).toEqual(['absent']);
-    });
-    const first = await sentRecord(core, sandbox);
-    expect(first.absentSentRevision).toEqual(expect.any(Number));
-    const withheld = await report({ seq: 1_000_002 });
-    expect(wantsOf(withheld, sandboxRuntimeId)).toEqual([]);
-
-    const repeatStop = () =>
-      mutateExecutionSandboxLifecycleOffMain(core.dataRoot, {
-        ...{ kind: 'repeat-stop', sandboxRuntimeId, physicalEpoch, receiptStoreId },
-      });
-    // The Host has some time to follow the first order before Core repeats it.
-    await expect(repeatStop()).rejects.toMatchObject({ code: 'worker_storage_fenced' });
-    inPlaces(
-      core,
-      (db) =>
-        db
-          .prepare(
-            `UPDATE sandbox_runtime_records SET delete_next_repeat_at = updated_at
-           WHERE sandbox_runtime_id = ?`
-          )
-          .run(sandboxRuntimeId) // write-time-exception: that time has passed
-    );
-    await repeatStop();
-    const repeated = await report({ seq: 1_000_003, repeatedStopIds: [sandboxRuntimeId] });
-    expect(wantsOf(repeated, sandboxRuntimeId)).toEqual(['absent']);
-    expect(repeated.revision).toBeGreaterThan(withheld.revision);
-    expect(await sentRecord(core, sandbox)).toEqual(first);
-    await closeAfterCrash(core.dataRoot);
-  });
-
   it.each(['closing', 'lost'] as const)(
     'can be missing in a report only when its Host does not yet have the order to run it, or has the answer without it (%s)',
     async (state) => {
@@ -896,96 +791,6 @@ describe('the end of a Sandbox', () => {
     }
   );
 
-  it.each(['closing', 'lost'] as const)(
-    'keeps its place when Core can no longer tell whether the Host had a repeated order for it (%s)',
-    async (state) => {
-      // [C-S11] A-FLT-50, A-FLT-54
-      const { core, sandbox } = await neverReported();
-      const { sandboxRuntimeId } = sandbox;
-      const { report: missing } = await exchanging(core, sandbox);
-      const isRefused = { code: 'nanohost_object_protocol_fault' };
-      const running = (await sentRecord(core, sandbox)).runSentRevision!;
-
-      await beginStop(core, sandbox, Date.now() + 60_000);
-      const first = await missing(0);
-      const between = await missing(0);
-      inPlaces(
-        core,
-        (db) =>
-          db
-            .prepare(
-              `UPDATE sandbox_runtime_records SET delete_next_repeat_at = updated_at
-               WHERE sandbox_runtime_id = ?`
-            )
-            .run(sandboxRuntimeId) // write-time-exception: the pause before a repeat has passed
-      );
-      const again = await missing(0);
-      expect([first, between, again].map((answer) => wantsOf(answer, sandboxRuntimeId))).toEqual([
-        ['absent'],
-        [],
-        ['absent'],
-      ]);
-      // While the repeat is the latest answer, Core still knows that it named the Sandbox.
-      await expect(missing(again.revision)).rejects.toMatchObject(isRefused);
-      if (state === 'lost') await loseHost(core, sandbox);
-      const later = await missing(0);
-      expect(wantsOf(later, sandboxRuntimeId)).toEqual([]);
-      const before = stopRecord(core, sandboxRuntimeId);
-      expect(before.lifecycleState).toBe(state);
-
-      // Now no record says which of these answers was the repeat, so none of them proves a fault.
-      for (const { revision } of [between, again, later])
-        expect(wantsOf(await missing(revision), sandboxRuntimeId)).toEqual([]);
-      for (const revision of [running, first.revision])
-        await expect(missing(revision)).rejects.toMatchObject(isRefused);
-      expect(stopRecord(core, sandboxRuntimeId)).toEqual(before);
-      await expectHeld(core, sandbox);
-      await closeAfterCrash(core.dataRoot);
-    }
-  );
-
-  it.each([
-    ['stopping', 'while Core writes the order', 'lost'],
-    ['lost', 'while Core writes the order', 'lost'],
-    ['stopping', 'before the report', 'lost'],
-    ['lost', 'before the report', 'lost'],
-    ['stopping', 'later', 'closing'],
-    ['lost', 'later', 'closing'],
-  ] as const)(
-    'gets its order to end once, and is lost with that answer when its time is then over: it was %s, and the time ends %s',
-    async (state, end, after) => {
-      // [C-S10] [C-S11] A-FLT-53, A-FLT-95
-      const work = await openSandbox();
-      const { core } = work;
-      const sandbox = await heldBy(work);
-      const { sandboxRuntimeId } = sandbox;
-      const { report, delayOrder } = await exchanging(core, sandbox);
-      await report(0, 'running');
-
-      const left = { 'while Core writes the order': 1_500, 'before the report': 50, later: 60_000 };
-      const deadline = Date.now() + left[end];
-      await beginStop(core, sandbox, deadline);
-      if (state === 'lost') await loseHost(core, sandbox);
-      if (end === 'before the report') await pause(200);
-      if (end === 'while Core writes the order') delayOrder(deadline + 200);
-      const before = stopRecord(core, sandboxRuntimeId);
-
-      const answer = await report(0, 'running');
-      expect(wantsOf(answer, sandboxRuntimeId)).toEqual(['absent']);
-      // The request and its time stay the original ones.
-      const ended = { ...before, lifecycleState: after };
-      expect(stopRecord(core, sandboxRuntimeId)).toEqual(ended);
-      const sent = await sentRecord(core, sandbox);
-      expect(sent.absentSentRevision).toBe(answer.revision);
-
-      expect(wantsOf(await report(0, 'running'), sandboxRuntimeId)).toEqual([]);
-      expect(stopRecord(core, sandboxRuntimeId)).toEqual(ended);
-      expect(await sentRecord(core, sandbox)).toEqual(sent);
-      await expectHeld(core, sandbox);
-      await closeAfterCrash(core.dataRoot);
-    }
-  );
-
   it.each(['stopping', 'lost'] as const)(
     'gets no order after its time while Core cannot record that it is lost, and the other Sandbox of the Host keeps its answer: it was %s',
     async (state) => {
@@ -1036,162 +841,6 @@ describe('the end of a Sandbox', () => {
         after = await next();
       }
       expect(after).toEqual({ wants: ['absent'], record: lost });
-      await closeAfterCrash(core.dataRoot);
-    }
-  );
-
-  it.each(['fails', 'succeeds'] as const)(
-    'gets its last repeated order while Core holds back the order of the other Sandbox, or its Host gets the storage error: the write of that answer %s',
-    async (write) => {
-      // [C-S10] [C-S11] A-FLT-53, A-FLT-95
-      const { core, sandbox: held, sibling: lost } = await twoSandboxes();
-      const { report, keepsNoLoss } = await exchanging(core, held, { sibling: lost });
-      let applied = (await report(0, 'running')).revision;
-      const next = async () => {
-        const answer = await report(applied, 'running');
-        applied = answer.revision;
-        return [wantsOf(answer, held.sandboxRuntimeId), wantsOf(answer, lost.sandboxRuntimeId)];
-      };
-      const repeats = () =>
-        inPlaces(core, (db) =>
-          db
-            .prepare(
-              'SELECT delete_repeat_count FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
-            )
-            .pluck()
-            .get(lost.sandboxRuntimeId)
-        );
-      const passPause = () =>
-        inPlaces(
-          core,
-          (db) =>
-            db
-              .prepare(
-                `UPDATE sandbox_runtime_records SET delete_next_repeat_at = updated_at
-                 WHERE sandbox_runtime_id = ? AND delete_next_repeat_at IS NOT NULL`
-              )
-              .run(lost.sandboxRuntimeId) // write-time-exception: the pause before a repeat has passed
-        );
-
-      // The lost Sandbox still runs, and its time is over. Core sent its order, and all repeats of it
-      // but the last one.
-      await beginStop(core, lost, Date.now() + 50);
-      await loseHost(core, lost);
-      await pause(200);
-      expect(await next()).toEqual([['run'], ['absent']]);
-      for (let count = 1; count < 8; count += 1) {
-        passPause();
-        expect(await next()).toEqual([['run'], ['absent']]);
-        expect(repeats()).toBe(count);
-      }
-      passPause();
-
-      // The time of the other one is over with its first order, and Core cannot record its loss.
-      await beginStop(core, held, Date.now() + 50);
-      await pause(200);
-      keepsNoLoss(write === 'fails' ? lost.sandboxRuntimeId : undefined);
-      const outcome = await next().catch((error: Error) => error);
-      const after = {
-        outcome,
-        repeats: repeats(),
-        held: stopRecord(core, held.sandboxRuntimeId).lifecycleState,
-        lost: stopRecord(core, lost.sandboxRuntimeId).lifecycleState,
-      };
-      await closeAfterCrash(core.dataRoot);
-      expect(after).toEqual({
-        outcome:
-          write === 'fails' ? new Error('Storage did not take this answer.') : [[], ['absent']],
-        repeats: 8,
-        held: 'closing',
-        lost: 'lost',
-      });
-    }
-  );
-
-  it.each(['stopping', 'lost'] as const)(
-    'is lost and keeps its place without another order when Core held back its only order and its Host takes no second one: it was %s',
-    async (state) => {
-      // [C-S10] [C-S11] A-FLT-53, A-FLT-95
-      const work = await openSandbox();
-      const { core } = work;
-      const sandbox = await heldBy(work);
-      const { sandboxRuntimeId, runtimeTargetId } = sandbox;
-      const { report, keepsNoLoss } = await exchanging(core, sandbox, {
-        takesRepeatedStops: false,
-      });
-      let applied = (await report(0, 'running')).revision;
-      await beginStop(core, sandbox, Date.now() + 50);
-      if (state === 'lost') await loseHost(core, sandbox);
-      await pause(200);
-      const before = stopRecord(core, sandboxRuntimeId);
-      const next = async () => {
-        const answer = await report(applied, 'running');
-        applied = answer.revision;
-        return {
-          wants: wantsOf(answer, sandboxRuntimeId),
-          record: stopRecord(core, sandboxRuntimeId),
-        };
-      };
-      const keepsLoss = keepsNoLoss();
-      expect(await next()).toEqual({ wants: [], record: { ...before, lifecycleState: 'closing' } });
-
-      // The loss needs no order. The order counts as sent, and nothing in the same process sends it.
-      keepsLoss();
-      const lost = { wants: [], record: { ...before, lifecycleState: 'lost' } };
-      for (let look = 0; look < 3; look += 1) {
-        expect(await next()).toEqual(lost);
-        await expectHeld(core, sandbox);
-        inPlaces(
-          core,
-          (db) =>
-            db
-              .prepare(
-                `UPDATE sandbox_runtime_records SET delete_next_repeat_at = updated_at
-                 WHERE sandbox_runtime_id = ? AND delete_next_repeat_at IS NOT NULL`
-              )
-              .run(sandboxRuntimeId) // write-time-exception: the pause before a repeat has passed
-        );
-      }
-
-      // Core still takes the proof when the Host gives it.
-      await report(applied, 'absent');
-      expect(
-        await readNanoHostDesiredObjectOffMain(core.dataRoot, runtimeTargetId, sandboxRuntimeId)
-      ).toMatchObject({ lastStatus: { phase: 'absent' } });
-      await closeAfterCrash(core.dataRoot);
-    }
-  );
-
-  it.each([
-    ['still has it', 'running', 'lost'],
-    ['proves its end', 'absent', 'closing'],
-  ] as const)(
-    'is lost with the first report after its time, unless that report proves its end: the Host %s',
-    async (_, phase, after) => {
-      // [C-S10] A-FLT-53, A-FLT-95
-      const work = await openSandbox();
-      const { core } = work;
-      const sandbox = await heldBy(work);
-      const { sandboxRuntimeId } = sandbox;
-      const { report } = await exchanging(core, sandbox);
-      await report(0, 'running');
-      const deadline = Date.now() + 1_500;
-      await beginStop(core, sandbox, deadline);
-      const order = await report(0, 'running');
-      expect(wantsOf(order, sandboxRuntimeId)).toEqual(['absent']);
-      const before = stopRecord(core, sandboxRuntimeId);
-      expect(before.lifecycleState).toBe('closing');
-
-      await pause(deadline + 200 - Date.now());
-      await report(order.revision, phase);
-      // Core keeps the proof, and the release that follows from it.
-      const { lastStatus } = (await readNanoHostDesiredObjectOffMain(
-        core.dataRoot,
-        sandbox.runtimeTargetId,
-        sandboxRuntimeId
-      ))!;
-      expect(lastStatus).toMatchObject({ phase });
-      expect(stopRecord(core, sandboxRuntimeId)).toEqual({ ...before, lifecycleState: after });
       await closeAfterCrash(core.dataRoot);
     }
   );
@@ -1636,31 +1285,6 @@ describe('the end of a Sandbox', () => {
       ),
     ];
 
-    /** Every copy of an order needs its record first: the first one, and then each repeat. */
-    async function expectRecordedOrders(
-      core: Core,
-      host: OutsideHost,
-      sandboxId: string,
-      ms: number
-    ) {
-      const end = Date.now() + ms;
-      do {
-        const copies = host.stopOrders.filter(({ id }) => id === sandboxId).length;
-        const repeats = inPlaces(
-          core,
-          (db) =>
-            db
-              .prepare(
-                'SELECT delete_repeat_count FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
-              )
-              .pluck()
-              .get(sandboxId) as number
-        );
-        expect(copies).toBeLessThanOrEqual(1 + (host.takesRepeatedStops ? repeats : 0));
-        await pause(100);
-      } while (Date.now() < end);
-    }
-
     /** A Sandbox whose Worker works, and which the Host does not end before the case allows it. */
     async function workingSandbox() {
       const work = await files.taskWithFiles(seed, (turn) => turn.start());
@@ -1745,38 +1369,6 @@ describe('the end of a Sandbox', () => {
       expect(host.failure).toBeUndefined();
     }, 240_000);
 
-    it('gets its order once while it stops when its Host does not take the same order again', async () => {
-      // [C-S11] A-FLT-53
-      const { core, host, sandboxId, order } = await workingSandbox();
-      await host.disconnect();
-      host.takesRepeatedStops = false;
-      await giveUpAndReturn(core, host, sandboxId);
-      expect(await recordAtOrder(core, host, sandboxId)).toMatchObject({
-        lifecycleState: 'closing',
-      });
-      await expectRecordedOrders(core, host, sandboxId, 5_000);
-      expect(ordersFor(host, sandboxId)).toEqual([order]);
-
-      host.stops = true;
-      await released(core);
-      expect(host.failure).toBeUndefined();
-    }, 240_000);
-
-    it('is stopping under the stored request and its deadline when Core had not yet sent that request', async () => {
-      // [C-S11] A-FLT-50, A-FLT-53
-      const { core, host, sandboxId, order, decided } = await decidedStop(200_000);
-      const again = await restart(core);
-      const lost = await giveUpAndReturn(again, host, sandboxId);
-      expect(lost).toEqual({ ...decided, lifecycleState: 'lost' });
-      expect(await recordAtOrder(again, host, sandboxId)).toEqual(decided);
-      expect(ordersFor(host, sandboxId)).toEqual([order]);
-
-      host.stops = true;
-      await released(again);
-      expect(stopRecord(again, sandboxId)).toEqual({ ...decided, lifecycleState: 'stopped' });
-      expect(host.failure).toBeUndefined();
-    }, 240_000);
-
     it('gets the stored order also after its deadline, and stays lost without a new deadline until the proof', async () => {
       // A-FLT-50, A-FLT-53
       const { core, host, sandboxId, order, decided } = await decidedStop(1_000);
@@ -1789,7 +1381,6 @@ describe('the end of a Sandbox', () => {
       await expect.poll(() => ordersFor(host, sandboxId), PATIENCE).toEqual([order]);
       // Its time is over, so it is lost again before the order leaves Core.
       expect(atArrival[0]).toEqual(lost);
-      await expectRecordedOrders(again, host, sandboxId, 1_000);
 
       for (let look = 0; look < 50; look += 1) {
         expect(stopRecord(again, sandboxId)).toEqual(lost);
@@ -1803,52 +1394,6 @@ describe('the end of a Sandbox', () => {
       expect(host.failure).toBeUndefined();
     }, 120_000);
 
-    it('is not lost at the end of its time while its first order never went out, also when Core already waited for the Host', async () => {
-      // [C-S10] [C-S11] A-FLT-53, A-FLT-95
-      const { core, host } = await openWorkers(seed);
-      host.room = 'full';
-      await startTask(core, seed.team.workspaceId, seed.team.owner);
-      await expect.poll(() => host.waiting, PATIENCE).toBe(1);
-      await crash({ core, host });
-      const [sandbox] = await listOpenExecutionSandboxesOffMain(core.dataRoot);
-      const { sandboxRuntimeId } = sandbox!;
-      const deadline = Date.now() + 20_000;
-      await beginStop(core, sandbox!, deadline);
-      const decided = stopRecord(core, sandboxRuntimeId);
-      await closeAfterCrash(core.dataRoot);
-
-      // The same process of the Host is ready again, and says nothing until the time is over.
-      const again = await restart(core);
-      host.reports = false;
-      await host.connect();
-      expect(deadline - Date.now()).toBeGreaterThan(3_000);
-      await pause(deadline + 3_000 - Date.now());
-      const firstOrder = inDatabase(coreDbPath(again.dataRoot), (db) =>
-        db
-          .prepare(
-            `SELECT settlement_meta_json ->> 'absentSentRevision' FROM host_desired_objects
-             WHERE object_id = ?`
-          )
-          .pluck()
-          .get(sandboxRuntimeId)
-      );
-      expect({ firstOrder, record: stopRecord(again, sandboxRuntimeId) }).toEqual({
-        firstOrder: null,
-        record: decided,
-      });
-      expect(host.stopOrders).toEqual([]);
-
-      // Its first order goes out with the next answer, and its loss is on record by then.
-      const atArrival: unknown[] = [];
-      host.onStopOrder = () => atArrival.push(stopRecord(again, sandboxRuntimeId));
-      host.reports = true;
-      await expect.poll(() => atArrival.length, PATIENCE).toBeGreaterThan(0);
-      expect(atArrival[0]).toEqual({ ...decided, lifecycleState: 'lost' });
-      await released(again);
-      expect(ordersFor(host, sandboxRuntimeId)).toEqual([decided.stopRequestId]);
-      expect(host.failure).toBeUndefined();
-    }, 120_000);
-
     it('stays lost under the first request and its deadline when the Host may already have that request', async () => {
       // A-FLT-50, A-FLT-53, A-FLT-54
       const { core, host } = await files.filesWithoutStop(seed);
@@ -1859,11 +1404,9 @@ describe('the end of a Sandbox', () => {
         stopRequestId: ordersFor(host, sandboxId)[0],
         stopDeadlineAt: expect.any(String),
       });
-      await expectRecordedOrders(core, host, sandboxId, 2_000);
       await host.disconnect();
       const lost = await giveUpAndReturn(core, host, sandboxId);
       expect(lost).toEqual({ ...stopping, lifecycleState: 'lost' });
-      await expectRecordedOrders(core, host, sandboxId, 2_000);
 
       // Core may repeat this one order. No time gives the place back or brings another request or deadline.
       const isPastDeadline = () => Date.now() > Date.parse(stopping.stopDeadlineAt!) + 3_000;

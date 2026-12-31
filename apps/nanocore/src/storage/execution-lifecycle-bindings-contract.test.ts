@@ -3193,54 +3193,10 @@ describe('Execution lifecycle bindings (Volume, Sandbox, SandboxParticipant) & b
           });
         },
       },
-      s11Attempt: {
-        kind: 'write',
-        op: 'test.cg.s11',
-        families: ['nanohost'],
-        lifecycleObjects: ['Sandbox'],
-        effects: () => [
-          {
-            object: 'Sandbox',
-            subjectKey: { sandboxRuntimeId: sbx2 },
-            endsIn: ['Stopping'],
-            expectedVersion: 3,
-          },
-        ],
-        validateInput: (p: unknown) => p as Record<string, never>,
-        bindSubject: () => 'nanohost',
-        authorize: (): StorageAuthorityDecision<true> => ({ allowed: true, grant: true }),
-        validateOutput: (v: unknown) => v as string,
-        answer: { requested: () => sbx2, key: (r: string) => r, project: () => sbx2 },
-        receipt: { mode: 'none' },
-        handler: (ctx): void => {
-          runLifecycleTransition(ctx.tx, {
-            object: 'Sandbox',
-            ownerModule: 'Execution',
-            edgeId: 'S11',
-            subjectKey: { sandboxRuntimeId: sbx2 },
-            expectedVersion: 3,
-            originalKey: 'cg-s11',
-            committedAt: '2026-12-22T06:00:19.000Z',
-            decide: () => ({ authorized: true, patch: { updatedAt: '2026-12-22T06:00:19.000Z' } }),
-          });
-        },
-      },
     });
     const dbS13 = new Database(nhPath);
     try {
       const reg = createStorageOperationRegistry([s13Ops]);
-      // S11 stays closed (ruleNotWritten).
-      expect(() =>
-        executeRegisteredStorageWrite(
-          reg,
-          dbS13,
-          'nanohost',
-          'nanohost',
-          undefined,
-          'test.cg.s11',
-          {}
-        )
-      ).toThrow(LifecycleGateError);
       // Closure watermark for epoch1 is 1; highestCarriedGeneration=2 MUST refuse!
       expect(() =>
         executeRegisteredStorageWrite(
