@@ -4,6 +4,7 @@ import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef, useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
+import { useAccountVisit } from '../account/AccountScope';
 import { accountGeneration } from '../account/generation';
 import { useAccountCredentials, useAccountIdentity } from '../account/session';
 import { workspaceKeys } from '../workspace/data';
@@ -77,6 +78,7 @@ export function useGoalViewerAuthority(
 ): { readonly userId: string | null; readonly isAdministrator: boolean } {
   const client = useCoreClient();
   const identity = useAccountIdentity();
+  const visit = useAccountVisit();
   const hasCallerRead = typeof client.operations?.['caller.read'] === 'function';
   const hasCredentialList = typeof client.operations?.['credential.list'] === 'function';
   const fallbackCaller = useQuery<{
@@ -88,7 +90,7 @@ export function useGoalViewerAuthority(
     retry: false,
     gcTime: 0,
     queryFn: async ({ signal }) => {
-      const caller = await client.operations['caller.read']({}, { signal });
+      const caller = await visit.caller(client, signal);
       return { userId: caller.userId, kind: caller.credential?.kind ?? null };
     },
   });

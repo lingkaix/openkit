@@ -31,13 +31,19 @@ import {
 } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useConnectionFailure, useCoreClient, useOptionalCoreClient } from '../../app/core-client';
+import {
+  useConnectionFailure,
+  useCoreClient,
+  useOptionalCoreClient,
+  useWorkspaceCheck,
+} from '../../app/core-client';
 import {
   type ComposerWorkerEnvironmentOption,
   type ComposerWorkerEnvironments,
   toastQueue,
   useObservedQueries,
 } from '../../primitives';
+import { useAccountChanging } from '../account/AccountScope';
 import { accountGeneration } from '../account/generation';
 import { admitWorkspaceReads } from '../account/leave-scope';
 import { reuseAdmissionList } from '../account/session';
@@ -424,18 +430,26 @@ export function commitDiscoveredWorkspaces(
 
 /** List the workspaces the user can act in. */
 export function useWorkspaces() {
-  const client = useCoreClient();
+  const check = useWorkspaceCheck();
+  const changing = useAccountChanging();
   return useQuery({
     queryKey: chatKeys.workspaces,
+    enabled: !changing,
     // A late personal-only list must not stay fresh and suppress the next account's read.
     staleTime: 0,
     queryFn: async ({ signal, client: discoveryClient }) => {
       const epoch = beginWorkspaceDiscovery(discoveryClient);
-      const admitted = await reuseAdmissionList(discoveryClient);
-      const items = admitted
-        ? admitted.items
-        : (await client.operations['workspace.list']({}, { signal })).items;
-      return commitDiscoveredWorkspaces(discoveryClient, signal, epoch, items);
+      try {
+        const admitted = await reuseAdmissionList(discoveryClient);
+        const rows = admitted ?? (await check(signal));
+        return commitDiscoveredWorkspaces(discoveryClient, signal, epoch, rows.items);
+      } catch (error) {
+        const previous = discoveryClient.getQueryData<WorkspaceAdmission['workspace'][]>(
+          chatKeys.workspaces
+        );
+        if (previous && error instanceof TypeError) return previous;
+        throw error;
+      }
     },
   });
 }
@@ -1434,6 +1448,7 @@ function handoffToast(
  * @returns A mutation whose variables retain the original route owner and input.
  */
 export function useSendTurn() {
+  const generation = accountGeneration();
   const client = useCoreClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
@@ -1442,6 +1457,7 @@ export function useSendTurn() {
     mutationFn: async (input: ConversationSubmission) =>
       submitConversationDraft(client, input.workspaceId, input.threadId, input.draft),
     onSuccess: (response, input) => {
+      if (generation !== accountGeneration()) return;
       const toast = handoffToast(input, response);
       if (toast) {
         const { path, activity } = toast;

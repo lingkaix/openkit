@@ -8,7 +8,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
 import { deferred } from '../../test/deferred';
+import { AccountScope } from '../account/AccountScope';
 import { accountGeneration, advanceAccountGeneration } from '../account/generation';
+import { AccountBoundary } from '../account/SignInScreen';
 import { accountAdmissionKey, useAccountMutation } from '../account/session';
 import { MyChannelsScreen } from './MyChannelsScreen';
 import {
@@ -253,7 +255,20 @@ function setup(
   return {
     core,
     queryClient,
-    wrapper,
+    showAccount: () =>
+      renderHook(() => useAccountMutation(), {
+        wrapper: ({ children }) =>
+          wrapper({
+            children: (
+              <AccountScope>
+                {children}
+                <AccountBoundary>
+                  <MyChannelsScreen />
+                </AccountBoundary>
+              </AccountScope>
+            ),
+          }),
+      }).result,
     commits,
     user: userEvent.setup(),
     show,
@@ -267,8 +282,6 @@ function setup(
       };
       await read();
     },
-    /** The account gate has read the Workspaces of the person again. */
-    admit: () => act(() => void queryClient.setQueryData(accountAdmissionKey, { ...admission })),
     checkIdentity: () =>
       settle(() => void queryClient.invalidateQueries({ queryKey: ['account', 'session-user'] })),
   };
@@ -742,18 +755,16 @@ describe('My channels', () => {
 
     it('drops an answer that belongs to an earlier sign-in of the same person', async () => {
       const page = setup(listOf());
-      page.show();
+      const account = page.showAccount();
       await unlocked();
       const answer = deferred<unknown>();
       page.core.open.mockImplementationOnce(() => answer.promise);
       await press(page, 'Open channel');
       await send(page, 'Start confirmation');
-      const account = renderHook(() => useAccountMutation(), { wrapper: page.wrapper }).result;
       for (const operation of ['signOut', 'signIn'] as const)
         await act(() =>
           account.current.mutateAsync({ operation, email: '', password: '', name: '' })
         );
-      page.admit();
       page.core.now = listOf({ channels: [waiting] });
       await settle(() => answer.resolve({ channel: waiting, code: CODE }));
       await unlocked();

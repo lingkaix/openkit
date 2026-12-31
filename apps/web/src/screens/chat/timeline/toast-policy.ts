@@ -1,4 +1,5 @@
 import type { AttentionListRow } from '@openkit/app-api-schemas';
+import { defineAccountState } from '../../account/generation';
 import { fillCopy } from './copy';
 import { timelineNotices } from './notices';
 
@@ -488,29 +489,31 @@ export function stepToastPolicy(session: ToastSession, input: ToastPolicyInput):
   };
 }
 
-let liveSession = emptyToastSession();
-const sessionListeners = new Set<() => void>();
+const policy = defineAccountState(() => ({
+  liveSession: emptyToastSession(),
+  sessionListeners: new Set<() => void>(),
+}));
 
 /** Session for the mounted timeline toasts. Unit tests use stepToastPolicy directly. */
 export function getToastSession(): ToastSession {
-  return liveSession;
+  return policy().liveSession;
 }
 
 /** Publishes a step. Does not notify, so a render effect can store it without looping. */
 export function publishToastSession(session: ToastSession): void {
-  liveSession = session;
+  policy().liveSession = session;
 }
 
 /** Account switch and a denied read start over. The next attention read is a baseline. */
 export function resetToastPolicy(): void {
-  liveSession = emptyToastSession();
-  for (const listener of sessionListeners) listener();
+  policy().liveSession = emptyToastSession();
+  for (const listener of policy().sessionListeners) listener();
 }
 
 /** Fires after resetToastPolicy. */
 export function subscribeToastSession(listener: () => void): () => void {
-  sessionListeners.add(listener);
-  return () => sessionListeners.delete(listener);
+  policy().sessionListeners.add(listener);
+  return () => policy().sessionListeners.delete(listener);
 }
 
 /** Dismiss one toast. The attention rows stay. */

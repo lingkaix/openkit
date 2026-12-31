@@ -7,6 +7,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
+import { RequestNotSentError } from './account-visit';
 
 const denied = new ApiCallError(403, 'Not authorized', { code: 'forbidden' });
 const loggedOut = new ApiCallError(401, 'Sign in', { code: 'core.auth.unauthenticated' });
@@ -139,6 +140,7 @@ describe('Account authority after admission', () => {
   });
 
   it.each([
+    [new RequestNotSentError(), /not sent/i],
     [new ApiCallError(429, 'private-contact'), /too many attempts/i],
     [
       new ApiCallError(401, 'private-contact', { code: 'core.auth.unauthenticated' }),

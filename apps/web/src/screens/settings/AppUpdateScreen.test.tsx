@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { deferred } from '../../test/deferred';
+import { deniedCommands } from '../../test/observed-commands';
 import { AppUpdateScreen } from './AppUpdateScreen';
 
 const COMMIT = 'a'.repeat(40);
@@ -469,12 +470,13 @@ describe('App update administration', () => {
     'hides update observations after start HTTP %s and Retry refetches both owners',
     async (statusCode) => {
       const user = userEvent.setup();
-      const client = makeClient({
-        'app-update.start': vi
-          .fn()
-          .mockRejectedValue(new ApiCallError(statusCode, 'private-start-denial')),
-      });
-      const { container } = renderScreen(client);
+      const client = makeClient();
+      const { container, queryClient } = renderScreen(client);
+      vi.mocked(client.operations['app-update.start']).mockImplementation(
+        deniedCommands(queryClient, new ApiCallError(statusCode, 'private-start-denial'))[
+          'app-update.start'
+        ]
+      );
       await fillPublishedSource(user);
       await user.click(screen.getByRole('button', { name: 'Prepare' }));
       await screen.findByText(REQUEST_ID);

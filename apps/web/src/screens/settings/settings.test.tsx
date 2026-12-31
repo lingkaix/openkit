@@ -700,7 +700,10 @@ function makeClient(
     },
     repositories: {},
     operations: {
-      'caller.read': vi.fn().mockResolvedValue({ userId: 'local', credential: { kind: 'local' } }),
+      'caller.read': vi.fn().mockResolvedValue({
+        userId: 'usr_00000000-0000-7000-8000-000000000001',
+        credential: { kind: 'local' },
+      }),
       'diagnostics.app': vi.fn().mockResolvedValue(DIAGNOSTICS),
       'config.list': vi.fn().mockResolvedValue({
         targetGeneration: 'sha256:0000000000000000000000000000000000000000000000000000000000000001',

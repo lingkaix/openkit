@@ -1,15 +1,20 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
-import { type QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useMutation, useQuery } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
-import { useCoreClient } from '../../app/core-client';
-import { toastQueue } from '../../primitives/Toast';
+import { useCoreClient, useWorkspaceCheck } from '../../app/core-client';
 import { retainShellCacheOnLogout } from '../../pwa/shell-cache';
-import { clearDashboardClockSamples } from '../chat/timeline/clock-offset';
-import { resetToastPolicy } from '../chat/timeline/toast-policy';
-import { useWorkspaceStore } from '../workspace-store';
-import { advanceAccountGeneration } from './generation';
-import { admitWorkspaceReads, resetDepartedWorkspaces } from './leave-scope';
+import {
+  accountAdmissionKey,
+  isUnauthenticated,
+  useAccountChanging,
+  useAccountVisit,
+} from './AccountScope';
+
+import { notSentMessage } from './account-visit';
+import { admitWorkspaceReads } from './leave-scope';
+
+export { accountAdmissionKey, isUnauthenticated } from './AccountScope';
 
 /** No answer must lead to recovery even when the connection stays open. */
 export async function waitForSetupAnswer<T>(request: Promise<T>): Promise<T> {
@@ -43,9 +48,6 @@ export function useRegistrationOpen() {
   }, [refetch]);
   return policy;
 }
-
-/** The single TanStack owner for protected account admission reads. */
-export const accountAdmissionKey = ['account', 'authorized-workspaces'] as const;
 
 type AuthorizedWorkspaceList = Awaited<ReturnType<CoreClient['operations']['workspace.list']>>;
 
@@ -86,10 +88,10 @@ export async function reuseAdmissionList(
   return offered;
 }
 
-/** The user-scoped TanStack query removed at every successful account transition. */
+/** Invitation list for this account. */
 export const myInvitationsKey = ['account', 'my-workspace-invitations'] as const;
 
-/** The feature-scoped TanStack mutation removed at every successful account transition. */
+/** Invitation decisions for this account. */
 export const myInvitationDecisionMutationKey = [
   'account',
   'my-workspace-invitation-decision',
@@ -185,6 +187,7 @@ export async function consumeBootstrapOwner(
     }
     return issued;
   } catch (error) {
+    if (notSentMessage(error)) throw error;
     if (isUnauthenticated(error)) throw new BootstrapSessionPresentError();
     throw new BootstrapConsumeFailedError();
   } finally {
@@ -201,19 +204,10 @@ export interface AccountMutationRequest {
   name: string;
 }
 
-/** True only for the exact typed response that opens the account gate. */
-export function isUnauthenticated(error: unknown): boolean {
-  return (
-    error instanceof ApiCallError &&
-    error.status === 401 &&
-    error.code === 'core.auth.unauthenticated'
-  );
-}
-
 /**
  * Reads the protected authorized-Workspace collection that owns account admission.
  *
- * TanStack Query clears an error that has no data when the next fetch starts. The retained error keeps that settled failure mounted through a background refetch. Resetting the query clears its fetched state, so that error is not shown and sign-in, sign-up, sign-out, and explicit retry settle from the new protected read.
+ * TanStack Query clears an error that has no data when the next fetch starts. The retained error keeps that settled failure mounted through a background refetch. A fresh account visit and an explicit retry both start from a new protected read.
  *
  * @param options.enabled When false, observes the existing admission cache without fetching.
  */
@@ -221,11 +215,12 @@ export function useAccountAdmission(options?: {
   readonly enabled?: boolean;
   readonly registration?: boolean;
 }) {
-  const client = useCoreClient();
+  const check = useWorkspaceCheck();
+  const changing = useAccountChanging();
   const admission = useQuery({
     queryKey: accountAdmissionKey,
     queryFn: async ({ signal, client: queryClient }) => {
-      const result = await client.operations['workspace.list']({}, { signal });
+      const result = await check(signal);
       // Reading the signal lets an account transition cancel this fetch before a late response commits.
       signal.throwIfAborted();
       admitWorkspaceReads(result.items);
@@ -234,7 +229,7 @@ export function useAccountAdmission(options?: {
     },
     retry: false,
     structuralSharing: false,
-    enabled: options?.enabled ?? true,
+    enabled: !changing && (options?.enabled ?? true),
     refetchOnWindowFocus: options?.registration ? 'always' : true,
   });
   const retainedError = useRef<unknown>(null);
@@ -261,6 +256,7 @@ export function useAccountAdmission(options?: {
 
 /** Project identity only after admission. Never cache the session response or a mismatched name. */
 export function useAccountIdentity() {
+  const visit = useAccountVisit();
   const client = useCoreClient();
   const admission = useAccountAdmission({ enabled: false });
   return useQuery({
@@ -270,7 +266,7 @@ export function useAccountIdentity() {
     retry: false,
     queryFn: async ({ signal }) => {
       for (let attempt = 0; attempt < 2; attempt++) {
-        const caller = await client.operations['caller.read']({}, { signal });
+        const caller = await visit.caller(client, signal);
         signal.throwIfAborted();
         const kind = caller.credential.kind;
         const userId = caller.userId;
@@ -317,8 +313,8 @@ export function accountOriginFailure(error: unknown) {
 
 /** The only errors returned to the form are local messages, not server diagnostics. */
 function authFailure(operation: AccountMutationRequest['operation'], error: unknown) {
-  const origin = accountOriginFailure(error);
-  if (origin) return new Error(origin);
+  const reason = notSentMessage(error) ?? accountOriginFailure(error);
+  if (reason) return new Error(reason);
   if (error instanceof ApiCallError && error.status === 429) {
     return new Error('Too many attempts. Wait a little, then try again.');
   }
@@ -340,23 +336,26 @@ function authFailure(operation: AccountMutationRequest['operation'], error: unkn
 
 /** Discard request fields before waiting, then replace account-scoped state before readmission. */
 export function useAccountMutation() {
+  const visit = useAccountVisit();
   const client = useCoreClient();
-  const queryClient = useQueryClient();
 
-  return useMutation({
+  const changing = useAccountChanging();
+  const mutation = useMutation({
+    networkMode: 'always',
     mutationFn: async (request: AccountMutationRequest) => {
       const { email, name, password } = request;
       request.email = '';
       request.password = '';
       request.name = '';
       try {
-        if (request.operation === 'signIn') {
-          await client.auth.email.signIn({ email, password });
-        } else if (request.operation === 'signUp') {
-          await client.auth.email.signUp({ email, name, password });
-        } else {
+        await visit.change(request.operation === 'signOut', async () => {
+          if (request.operation === 'signIn')
+            return (await client.auth.email.signIn({ email, password }))?.user?.id;
+          if (request.operation === 'signUp')
+            return (await client.auth.email.signUp({ email, name, password }))?.user?.id;
           await client.auth.email.signOut();
-        }
+          return null;
+        });
       } catch (error) {
         if (request.operation === 'signUp' && isIncompleteBootstrapRefusal(error)) {
           throw new ServerBootstrapRequiredError();
@@ -365,46 +364,16 @@ export function useAccountMutation() {
       }
     },
     onSuccess: (_data, variables) => {
-      advanceAccountGeneration();
-      resetDepartedWorkspaces();
-      clearDashboardClockSamples();
-      toastQueue.clear();
-      resetToastPolicy();
-      queryClient.removeQueries({ queryKey: ['items'] });
-      // Goal, attention, timeline, open Item windows, and the run-start clock
-      // are account-owned reads. Cancel in-flight work first so a late response
-      // cannot publish after removal. advanceAccountGeneration above qualifies
-      // any response that is already in flight.
-      void queryClient.cancelQueries({ queryKey: ['goal'] });
-      queryClient.removeQueries({ queryKey: ['goal'] });
-      void queryClient.cancelQueries({ queryKey: ['attention'] });
-      queryClient.removeQueries({ queryKey: ['attention'] });
-      void queryClient.cancelQueries({ queryKey: ['thread-timeline'] });
-      queryClient.removeQueries({ queryKey: ['thread-timeline'] });
-      void queryClient.cancelQueries({ queryKey: ['thread-timeline-items'] });
-      queryClient.removeQueries({ queryKey: ['thread-timeline-items'] });
-      void queryClient.cancelQueries({ queryKey: ['timeline-run-start'] });
-      queryClient.removeQueries({ queryKey: ['timeline-run-start'] });
+      visit.retire();
       if (variables.operation === 'signOut') void retainShellCacheOnLogout();
-      const mutationCache = queryClient.getMutationCache();
-      for (const mutation of mutationCache.findAll({
-        exact: true,
-        mutationKey: myInvitationDecisionMutationKey,
-      })) {
-        mutationCache.remove(mutation);
-      }
-      queryClient.removeQueries({ queryKey: myInvitationsKey, exact: true });
-      // Drop the previous account's rows without detaching the mounted observer.
-      // The refetch below joins the admission read that replaces them.
-      queryClient.setQueryData(['workspaces'], []);
-      queryClient.removeQueries({ queryKey: ['workspaces', 'summaries'], exact: true });
-      queryClient.removeQueries({ queryKey: ['account', 'session-user'] });
-      queryClient.removeQueries({ queryKey: ['thread-dashboard'] });
-      queryClient.removeQueries({ queryKey: ['settings'] });
-      queryClient.removeQueries({ queryKey: ['operations'] });
-      useWorkspaceStore.getState().setCurrentWorkspaceId(null);
-      void queryClient.resetQueries({ queryKey: accountAdmissionKey, exact: true });
-      void queryClient.refetchQueries({ queryKey: ['workspaces'], exact: true });
     },
   });
+  return {
+    ...mutation,
+    waitingToSignOut:
+      changing &&
+      mutation.isPending &&
+      mutation.variables?.operation === 'signOut' &&
+      !visit.sending,
+  };
 }

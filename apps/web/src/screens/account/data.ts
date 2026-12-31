@@ -5,6 +5,8 @@ import { useConnection, useCoreClient } from '../../app/core-client';
 import { chatKeys, useCurrentWorkspaceId } from '../chat/data';
 import { parseWorkspaceFreezeRefusal } from '../workspace-freeze';
 import { useWorkspaceStore } from '../workspace-store';
+import { useAccountVisit } from './AccountScope';
+import { notSentMessage, RequestNotSentError } from './account-visit';
 import {
   beginWorkspaceLeave,
   completeWorkspaceLeave,
@@ -123,6 +125,8 @@ export const memberManagementKeys = {
 
 /** Converts one request failure through the closed sharing parser into safe UI state. */
 function safeSharingFailure(error: unknown): WorkspaceSharingFailure {
+  const local = notSentMessage(error);
+  if (local) return { code: 'not_sent', message: local };
   const refusal = parseWorkspaceFreezeRefusal(error);
   if (refusal?.retryable) {
     return {
@@ -625,6 +629,7 @@ export function useMyWorkspaceInvitations() {
 
 /** Owns confirmed self-leave for the exact selected active non-owner membership. */
 export function useSelfLeave() {
+  const visit = useAccountVisit();
   const client = useCoreClient();
   const queryClient = useQueryClient();
   const { selectedWorkspace, selectedWorkspaceId } = useSelectedAccountWorkspace();
@@ -673,6 +678,7 @@ export function useSelfLeave() {
   >({
     retry: false,
     mutationFn: async (variables) => {
+      if (visit.ended) throw safeSharingFailure(new RequestNotSentError());
       // Every read scoped to this Workspace stops before membership changes.
       // Discovery lists are included because they recheck admission and otherwise finish as a 403.
       watchWorkspaceLeave(queryClient);
@@ -688,31 +694,27 @@ export function useSelfLeave() {
           expectedRevision: variables.expectedRevision,
         });
       } catch (error) {
-        const failure = safeSharingFailure(error);
-        const departed =
-          failure.resource === 'membership' &&
-          (failure.current as AccountWorkspaceMember | undefined)?.status === 'removed';
-        if (departed) {
-          completeWorkspaceLeave(variables.workspaceId);
-          queryClient.removeQueries(scoped);
-        } else {
-          resumeWorkspaceReads(variables.workspaceId);
-          void queryClient.invalidateQueries(scoped);
-          void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
-          void queryClient.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true });
-        }
-        throw failure;
+        throw safeSharingFailure(error);
       }
     },
-    onSuccess: ({ member }) => {
-      completeWorkspaceLeave(member.workspaceId);
-      queryClient.removeQueries(workspaceQueryFilter(member.workspaceId));
-      settleMembership(member);
-    },
-    onError: (error) => {
-      if (error.resource === 'membership' && error.current) {
-        settleMembership(error.current as AccountWorkspaceMember);
+    onSettled: (result, error, { workspaceId }) => {
+      if (visit.ended) return;
+      const member =
+        result?.member ??
+        (error?.resource === 'membership'
+          ? (error.current as AccountWorkspaceMember | undefined)
+          : undefined);
+      const scoped = workspaceQueryFilter(workspaceId);
+      if (result || member?.status === 'removed') {
+        completeWorkspaceLeave(workspaceId);
+        queryClient.removeQueries(scoped);
+      } else {
+        resumeWorkspaceReads(workspaceId);
+        void queryClient.invalidateQueries(scoped);
+        void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+        void queryClient.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true });
       }
+      if (member) settleMembership(member);
     },
   });
 

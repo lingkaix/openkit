@@ -4,18 +4,34 @@ import {
   ProtocolValidationError,
   parseWorkspaceSharingError,
 } from '@openkit/core-client';
-import { focusManager, QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import {
+  focusManager,
+  QueryClient,
+  QueryClientProvider,
+  useQueryClient,
+} from '@tanstack/react-query';
+import { act, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { type ReactNode, useState } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
+import { DisconnectedBanner } from '../../app/DisconnectedBanner';
+import {
+  readNotifyOnCompletion,
+  useNotifyOnCompletion,
+  writeNotifyOnCompletion,
+} from '../../app/notification-prefs';
 import { AppRoutes } from '../../app/routes';
 import { useThemeStore } from '../../app/theme-store';
+import { Composer } from '../../primitives';
 import { deferred } from '../../test/deferred';
+import { classifySendFailure } from '../chat/timeline/degraded';
+import { claimCrossTabToast } from '../chat/timeline/toast-broadcast';
+import { isConfigUnknownOutcome } from '../settings/config-draft';
 import { useWorkspaceStore } from '../workspace-store';
+import { AccountScope, type AccountVisit, useAccountVisit } from './AccountScope';
 import { useMyWorkspaceInvitations } from './data';
 import { AccountBoundary } from './SignInScreen';
 import { useAccountAdmission, useAccountMutation } from './session';
@@ -483,7 +499,10 @@ function makeClient(overrides: ClientOverrides = {}) {
     },
     core: { meta: forbidden.meta },
     operations: {
-      'caller.read': vi.fn().mockResolvedValue({ userId: 'local', credential: { kind: 'local' } }),
+      'caller.read': vi.fn().mockResolvedValue({
+        userId: PRODUCT_WORKSPACES.items[0].ownerUserId,
+        credential: { kind: 'local' },
+      }),
       'diagnostics.app': forbidden.diagnostics,
       'diagnostics.setup': forbidden.setup,
       'config.read': forbidden.runtimeConfig,
@@ -556,6 +575,10 @@ function makeSharingClient(overrides: SharingOverrides = {}) {
         .fn()
         .mockResolvedValue(overrides.authorizedWorkspaces ?? OWNER_WORKSPACES),
       operations: {
+        'caller.read': vi.fn().mockResolvedValue({
+          userId: OWNER_WORKSPACES.items[0].ownerUserId,
+          credential: { kind: 'local' },
+        }),
         'workspace.member-list': methods.listWorkspaceMembers,
         'workspace.invitation-list': methods.listWorkspaceInvitations,
         'workspace.invitation-create': methods.createWorkspaceInvitation,
@@ -589,72 +612,20 @@ function renderApp(path: string, client: CoreClient) {
   return { ...view, queryClient };
 }
 
-/** Exposes each existing auth transition beside the active unrelated-query sentinel it must preserve. */
-function AccountCacheTransitionHarness({
-  unrelatedRead,
-}: {
-  unrelatedRead: () => Promise<{ retained: boolean }>;
-}) {
-  useAccountAdmission();
-  const accountMutation = useAccountMutation();
-  const myInvitations = useMyWorkspaceInvitations();
-  const operations = ['signIn', 'signUp', 'signOut'] as const;
-  useQuery({
-    queryFn: unrelatedRead,
-    queryKey: ['account', 's22-q-unrelated'],
-    staleTime: Number.POSITIVE_INFINITY,
-  });
-
+/** The first invitation of the current person, as the page shows it. */
+function MyFirstInvitation({ onClient }: { onClient: (client: QueryClient) => void }) {
+  onClient(useQueryClient());
+  const { decision, invitations } = useMyWorkspaceInvitations();
+  const invitation = invitations.data?.items[0];
+  if (!invitation) return null;
   return (
-    <main aria-label="Account cache transition">
-      {myInvitations.invitations.data?.items.map((invitation) => (
-        <p key={invitation.invitationId}>
-          {invitation.invitationId} {invitation.inviteeUserId} {invitation.workspaceId}
-        </p>
-      ))}
-      {operations.map((operation) => (
-        <button
-          key={operation}
-          onClick={() =>
-            accountMutation.mutate({
-              email: operation === 'signOut' ? '' : EMAIL,
-              name: operation === 'signUp' ? 'Account User' : '',
-              operation,
-              password: operation === 'signOut' ? '' : PASSWORD,
-            })
-          }
-          type="button"
-        >
-          {operation}
-        </button>
-      ))}
-    </main>
-  );
-}
-
-/** Exposes one current-user invitation decision before one successful account transition. */
-function AccountDecisionCacheTransitionHarness({
-  operation,
-}: {
-  operation: 'signIn' | 'signUp' | 'signOut';
-}) {
-  useAccountAdmission();
-  const accountMutation = useAccountMutation();
-  const myInvitations = useMyWorkspaceInvitations();
-  const invitation = myInvitations.invitations.data?.items[0];
-
-  return (
-    <main aria-label="Account decision cache transition">
-      {invitation ? (
-        <p>
-          {invitation.invitationId} {invitation.inviteeUserId} {invitation.workspaceId}
-        </p>
-      ) : null}
+    <>
+      <p>
+        Invitation {invitation.invitationId} {invitation.inviteeUserId} {invitation.workspaceId}
+      </p>
       <button
-        disabled={!invitation}
         onClick={() =>
-          invitation &&
-          myInvitations.decision.mutate({
+          decision.mutate({
             expectedRevision: invitation.revision,
             invitationId: invitation.invitationId,
             operation: 'accept',
@@ -662,22 +633,22 @@ function AccountDecisionCacheTransitionHarness({
         }
         type="button"
       >
-        settle invitation decision
+        Accept
       </button>
-      <button
-        onClick={() =>
-          accountMutation.mutate({
-            email: operation === 'signOut' ? '' : EMAIL,
-            name: operation === 'signUp' ? 'Account User' : '',
-            operation,
-            password: operation === 'signOut' ? '' : PASSWORD,
-          })
-        }
-        type="button"
-      >
-        {operation}
-      </button>
-    </main>
+      <output aria-label="Decision">{decision.status}</output>
+    </>
+  );
+}
+
+/** The account action beside it, which stays on the page. */
+function ChangeAccount({ operation }: { operation: 'signIn' | 'signUp' | 'signOut' }) {
+  useAccountAdmission();
+  const mutation = useAccountMutation();
+  const request = { operation, email: EMAIL, name: 'Account User', password: PASSWORD };
+  return (
+    <button onClick={() => mutation.mutate({ ...request })} type="button">
+      {operation}
+    </button>
   );
 }
 
@@ -1101,13 +1072,6 @@ describe('email/password session operations', () => {
       authOperation.resolve(authResponse);
       await waitFor(() => expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(2));
       await waitFor(expectProtectedReadPending);
-      expectFetchingAccountQuery(queryClient);
-      expectSanitizedAccountMutation(queryClient, 'success', [
-        EMAIL,
-        PASSWORD,
-        RESPONSE_EMAIL,
-        RESPONSE_TOKEN,
-      ]);
       expect(forbidden.meta).toHaveBeenCalledTimes(metaCallsBeforeAuthSettlement);
       expect(auth.mock.invocationCallOrder[0]).toBeLessThan(
         listAuthorizedWorkspaces.mock.invocationCallOrder[1] as number
@@ -1118,7 +1082,6 @@ describe('email/password session operations', () => {
         protectedRead.resolve(response);
         expect(await screen.findByRole('navigation')).toBeInTheDocument();
         expect(screen.queryByRole('form', { name: /account access/i })).not.toBeInTheDocument();
-        expectSettledAccountQuery(queryClient, 'success', response);
         expectMetaAfterProtectedRead(
           forbidden,
           listAuthorizedWorkspaces,
@@ -1129,7 +1092,6 @@ describe('email/password session operations', () => {
         const failure = AUTH_REQUIRED();
         protectedRead.reject(failure);
         await waitFor(expectAccountGate);
-        expectSettledAccountQuery(queryClient, 'error', failure);
         expect(forbidden.meta).toHaveBeenCalledTimes(metaCallsBeforeAuthSettlement);
       } else {
         const failure = new TypeError('Failed to fetch');
@@ -1137,18 +1099,15 @@ describe('email/password session operations', () => {
         const retry = await screen.findByRole('button', { name: /try again|retry/i });
         expect(screen.getByRole('alert')).toHaveTextContent(/couldn.t|failed|try again/i);
         expect(screen.queryByRole('form', { name: /account access/i })).not.toBeInTheDocument();
-        expectSettledAccountQuery(queryClient, 'error', failure);
         expect(forbidden.meta).toHaveBeenCalledTimes(metaCallsBeforeAuthSettlement);
         await userEvent.click(retry);
         await waitFor(() => expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(3));
         await waitFor(expectProtectedReadPending);
-        expectFetchingAccountQuery(queryClient);
         expect(forbidden.meta).toHaveBeenCalledTimes(metaCallsBeforeAuthSettlement);
         expect(auth).toHaveBeenCalledTimes(1);
         const retryResponse = { items: [] };
         retryRead.resolve(retryResponse);
         expect(await screen.findByRole('navigation')).toBeInTheDocument();
-        expectSettledAccountQuery(queryClient, 'success', retryResponse);
         expectMetaAfterProtectedRead(
           forbidden,
           listAuthorizedWorkspaces,
@@ -1196,9 +1155,9 @@ describe('email/password session operations', () => {
       expect(screen.getByRole('status')).toHaveTextContent(/signing in|signing up|working/i);
       expect(inputs.password).toBeDisabled();
       authPending.reject(failure);
-      await waitFor(() => expect(inputs.password).toHaveValue(''));
+      expect(await screen.findByRole('alert')).toHaveTextContent(/couldn.t|failed|try again/i);
+      expect(inputs.password).toHaveValue('');
       expect(inputs.email).toHaveValue(EMAIL);
-      expect(screen.getByRole('alert')).toHaveTextContent(/couldn.t|failed|try again/i);
       expect(auth).toHaveBeenCalledWith(
         mode === 'signIn'
           ? { email: EMAIL, password: PASSWORD }
@@ -1251,8 +1210,6 @@ describe('email/password session operations', () => {
       authOperation.resolve(authResponse);
       await waitFor(() => expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(2));
       await waitFor(expectProtectedReadPending);
-      expectFetchingAccountQuery(queryClient);
-      expectSanitizedAccountMutation(queryClient, 'success', poisonValues);
       expect(forbidden.meta).not.toHaveBeenCalled();
       expect(auth).toHaveBeenCalledWith(
         mode === 'signIn'
@@ -1266,7 +1223,6 @@ describe('email/password session operations', () => {
       const response = { items: [] };
       protectedRead.resolve(response);
       expect(await screen.findByRole('navigation')).toBeInTheDocument();
-      expectSettledAccountQuery(queryClient, 'success', response);
       expectMetaAfterProtectedRead(forbidden, listAuthorizedWorkspaces, 1);
       for (const poison of poisonValues) {
         expect(retainedAccountSurfaces(queryClient, guards)).not.toContain(poison);
@@ -1275,587 +1231,109 @@ describe('email/password session operations', () => {
     }
   );
 
-  it.each(['signIn', 'signUp', 'signOut'] as const)(
-    '%s independently isolates My invitations before admission refetch on one QueryClient',
-    async (operation) => {
-      const actorAInvitation = {
+  it.each([
+    ['signIn', 'was only read'],
+    ['signUp', 'was only read'],
+    ['signOut', 'was only read'],
+    ['signIn', 'was accepted'],
+    ['signIn', 'could not be accepted'],
+    ['signIn', 'is accepted only then'],
+    ['signIn', 'cannot be accepted, which Core says only then'],
+  ] as const)(
+    '%s leaves nothing of the invitation of the person before, which %s',
+    async (operation, decision) => {
+      const before = {
         ...PENDING_INVITATION,
         invitationId: 'inv_00000000-0000-7b87-a43d-43110c5af97d',
         inviteeUserId: 'usr_00000000-0000-754f-a2d3-9b6be9284dc4',
         workspaceId: 'ws_00000000-0000-7722-a92c-91dbcdd3cc2b',
       };
-      const actorBInvitation = {
+      const next = {
         ...PENDING_INVITATION,
         invitationId: 'inv_00000000-0000-7a8c-af79-5ac14b8eeadc',
         inviteeUserId: 'usr_00000000-0000-706e-9d8d-e7df35cc2ab2',
         workspaceId: 'ws_00000000-0000-7d56-970a-929068c925db',
       };
-      const actorAValues = [
-        actorAInvitation.invitationId,
-        actorAInvitation.inviteeUserId,
-        actorAInvitation.workspaceId,
-        'ws_00000000-0000-78af-bc8c-cfa7324da1ab',
-        'usr_00000000-0000-7ff3-9f32-dc25d3615313',
-        'actor-a-only-outward-activity',
-      ];
-      const transitionAdmission = deferred<typeof PRODUCT_WORKSPACES>();
-      let actorBMountStarted = false;
-      let actorBReadStartedAfterMount = false;
+      const privateValues = [before.invitationId, before.inviteeUserId, before.workspaceId];
+      useWorkspaceStore.setState({ currentWorkspaceId: before.workspaceId });
+      const guards = guardSensitiveSinks(privateValues);
+      const answer = deferred<unknown>();
+      const settle = () =>
+        decision.startsWith('is') || decision === 'was accepted'
+          ? answer.resolve({
+              invitation: {
+                ...before,
+                acceptedAt: MEMBER_UPDATED_AT,
+                effectiveStatus: 'accepted' as const,
+                revision: 22,
+              },
+            })
+          : answer.reject(
+              new ApiCallError(409, 'Invitation changed.', {
+                code: 'revision_conflict',
+                details: { current: { ...before, revision: 23 }, resource: 'invitation' },
+              })
+            );
+      const nextList = deferred<{ items: (typeof next)[] }>();
       const listMyWorkspaceInvitations = vi
         .fn()
-        .mockResolvedValueOnce({ items: [actorAInvitation] })
-        .mockImplementationOnce(() => {
-          actorBReadStartedAfterMount = actorBMountStarted;
-          return Promise.resolve({ items: [actorBInvitation] });
-        });
-      const { client, listAuthorizedWorkspaces } = makeSharingClient({
-        methods: { listMyWorkspaceInvitations },
-      });
-      let queryClient!: QueryClient;
-      let queriesAtAdmissionStart: string | undefined;
-      let unrelatedQueryAtAdmissionStart: unknown;
-      let unrelatedStateAtAdmissionStart: unknown;
-      let unrelatedObserversAtAdmissionStart: number | undefined;
-      listAuthorizedWorkspaces.mockReset().mockResolvedValueOnce(PRODUCT_WORKSPACES);
-      listAuthorizedWorkspaces.mockImplementationOnce(() => {
-        queriesAtAdmissionStart = inspectRetained(
-          queryClient
-            .getQueryCache()
-            .getAll()
-            .map((query) => ({ key: query.queryKey, state: query.state }))
-        );
-        unrelatedQueryAtAdmissionStart = queryClient
-          .getQueryCache()
-          .find({ exact: true, queryKey: ['account', 's22-q-unrelated'] });
-        unrelatedStateAtAdmissionStart = (
-          unrelatedQueryAtAdmissionStart as { state?: unknown } | undefined
-        )?.state;
-        unrelatedObserversAtAdmissionStart = (
-          unrelatedQueryAtAdmissionStart as { getObserversCount?: () => number } | undefined
-        )?.getObserversCount?.();
-        return transitionAdmission.promise;
-      });
-      listAuthorizedWorkspaces.mockResolvedValue(PRODUCT_WORKSPACES);
-      const signIn = client.auth.email.signIn as ReturnType<typeof vi.fn>;
-      const signOut = client.auth.email.signOut as ReturnType<typeof vi.fn>;
-      const signUp = client.auth.email.signUp as ReturnType<typeof vi.fn>;
-      signIn.mockResolvedValue({ redirect: false, token: RESPONSE_TOKEN, user: AUTH_USER });
-      signOut.mockResolvedValue({ success: true });
-      signUp.mockResolvedValue({ token: RESPONSE_TOKEN, user: AUTH_USER });
-      const unrelatedKey = ['account', 's22-q-unrelated'] as const;
-      const unrelatedValue = { retained: true };
-      const unrelatedRead = vi.fn().mockResolvedValue(unrelatedValue);
-      queryClient = new QueryClient({
-        defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
-      });
-      queryClient.setQueryData(unrelatedKey, unrelatedValue);
-      queryClient.setQueryData(['workspaces'], [{ id: 'ws_00000000-0000-78af-bc8c-cfa7324da1ab' }]);
-      queryClient.setQueryData(
-        ['workspaces', 'summaries'],
-        [{ ownerUserId: 'usr_00000000-0000-754f-a2d3-9b6be9284dc4' }]
-      );
-      queryClient.setQueryData(
-        ['account', 'session-user'],
-        'usr_00000000-0000-754f-a2d3-9b6be9284dc4'
-      );
-      queryClient.setQueryData(
-        ['thread-dashboard', 'ws_00000000-0000-7b10-9af8-12fd37a880e0', 'th1'],
-        {
-          viewerUserId: 'usr_00000000-0000-7ff3-9f32-dc25d3615313',
-          participants: [],
-          thread: { preview: 'actor-a-only-outward-activity' },
-        }
-      );
-      useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-78af-bc8c-cfa7324da1ab' });
-      const guards = guardSensitiveSinks(actorAValues);
-      const unrelatedQuery = queryClient
-        .getQueryCache()
-        .find({ exact: true, queryKey: unrelatedKey });
-      expect(unrelatedQuery).toBeDefined();
-      const unrelatedState = unrelatedQuery?.state;
-      const mountHarness = () =>
-        render(
-          <QueryClientProvider client={queryClient}>
-            <CoreClientProvider client={client}>
-              <AccountCacheTransitionHarness unrelatedRead={unrelatedRead} />
-            </CoreClientProvider>
-          </QueryClientProvider>
-        );
-      const actorAView = mountHarness();
-
-      await screen.findByText(
-        /inv_00000000-0000-7b87-a43d-43110c5af97d.*usr_00000000-0000-754f-a2d3-9b6be9284dc4.*ws_00000000-0000-7722-a92c-91dbcdd3cc2b/i
-      );
-      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(1);
-      for (const actorAValue of actorAValues) {
-        expect(retainedAccountSurfaces(queryClient, guards)).toContain(actorAValue);
-      }
-      await userEvent.click(screen.getByRole('button', { name: operation }));
-
-      await waitFor(() => expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(2));
-      expect(useWorkspaceStore.getState().currentWorkspaceId).toBeNull();
-      expect(queryClient.getQueryData(['workspaces', 'summaries'])).toBeUndefined();
-      expect(queryClient.getQueryData(['account', 'session-user'])).toBeUndefined();
-      const auth = operation === 'signIn' ? signIn : operation === 'signUp' ? signUp : signOut;
-      expect(auth).toHaveBeenCalledTimes(1);
-      expect(auth.mock.invocationCallOrder[0]).toBeLessThan(
-        listAuthorizedWorkspaces.mock.invocationCallOrder[1] as number
-      );
-      expect(unrelatedQueryAtAdmissionStart).toBe(unrelatedQuery);
-      expect(unrelatedStateAtAdmissionStart).toBe(unrelatedState);
-      expect(unrelatedObserversAtAdmissionStart).toBe(1);
-      expect(unrelatedRead).not.toHaveBeenCalled();
-      for (const actorAValue of actorAValues) {
-        expect(queriesAtAdmissionStart).not.toContain(actorAValue);
-      }
-      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(1);
-      transitionAdmission.resolve(PRODUCT_WORKSPACES);
-      actorAView.unmount();
-      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(1);
-      expect(queryClient.getQueryCache().find({ exact: true, queryKey: unrelatedKey })).toBe(
-        unrelatedQuery
-      );
-      expect(unrelatedQuery?.state).toBe(unrelatedState);
-      expect(unrelatedRead).not.toHaveBeenCalled();
-      for (const actorAValue of actorAValues) {
-        expect(retainedAccountSurfaces(queryClient, guards)).not.toContain(actorAValue);
-      }
-
-      actorBMountStarted = true;
-      mountHarness();
-      await screen.findByText(
-        /inv_00000000-0000-7a8c-af79-5ac14b8eeadc.*usr_00000000-0000-706e-9d8d-e7df35cc2ab2.*ws_00000000-0000-7d56-970a-929068c925db/i
-      );
-      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(2);
-      expect(actorBReadStartedAfterMount).toBe(true);
-      expect(queryClient.getQueryCache().find({ exact: true, queryKey: unrelatedKey })).toBe(
-        unrelatedQuery
-      );
-      expect(unrelatedQuery?.state).toBe(unrelatedState);
-      expect(unrelatedQuery?.getObserversCount()).toBe(1);
-      expect(unrelatedRead).not.toHaveBeenCalled();
-      for (const actorAValue of actorAValues) {
-        expect(retainedAccountSurfaces(queryClient, guards)).not.toContain(actorAValue);
-      }
-    }
-  );
-
-  it.each(
-    (['signIn', 'signUp', 'signOut'] as const).flatMap((operation) =>
-      (['success', 'error'] as const).map(
-        (decisionOutcome) => [operation, decisionOutcome] as const
-      )
-    )
-  )(
-    '%s removes only the settled My-invitation %s mutation before admission refetch',
-    async (operation, decisionOutcome) => {
-      const actorAInvitation = {
-        ...PENDING_INVITATION,
-        invitationId: 'inv_00000000-0000-770d-9f70-2e25f1e20157',
-        inviteeUserId: 'usr_00000000-0000-71af-b726-a4a47581cdb1',
-        workspaceId: 'ws_00000000-0000-778d-8646-db72befa34f6',
-      };
-      const actorASettled = {
-        ...actorAInvitation,
-        acceptedAt: MEMBER_UPDATED_AT,
-        effectiveStatus: 'accepted' as const,
-        revision: 22,
-      };
-      const actorBInvitation = {
-        ...PENDING_INVITATION,
-        invitationId: 'inv_00000000-0000-7c75-a340-c02f9717d692',
-        inviteeUserId: 'usr_00000000-0000-790b-8ffe-f5509f5ff9e9',
-        workspaceId: 'ws_00000000-0000-760a-be30-3eb166082eed',
-      };
-      const actorAValues = [
-        actorAInvitation.invitationId,
-        actorAInvitation.inviteeUserId,
-        actorAInvitation.workspaceId,
-      ];
-      const guards = guardSensitiveSinks(actorAValues);
-      const transitionAdmission = deferred<typeof PRODUCT_WORKSPACES>();
-      let actorBMountStarted = false;
-      let actorBReadStartedAfterMount = false;
-      let queriesAtAdmissionStart: string | undefined;
-      let mutationsAtAdmissionStart: unknown[] | undefined;
-      const listMyWorkspaceInvitations = vi
-        .fn()
-        .mockResolvedValueOnce({ items: [actorAInvitation] })
-        .mockImplementationOnce(() => {
-          actorBReadStartedAfterMount = actorBMountStarted;
-          return Promise.resolve({ items: [actorBInvitation] });
-        });
-      const decisionFailure = new ApiCallError(409, 'Invitation changed.', {
-        code: 'revision_conflict',
-        details: { current: { ...actorAInvitation, revision: 23 }, resource: 'invitation' },
-      });
-      const acceptWorkspaceInvitation =
-        decisionOutcome === 'success'
-          ? vi.fn().mockResolvedValue({ invitation: actorASettled })
-          : vi.fn().mockRejectedValue(decisionFailure);
+        .mockResolvedValueOnce({ items: [before] })
+        .mockReturnValue(nextList.promise);
+      const acceptWorkspaceInvitation = vi.fn(() => answer.promise);
       const { client, listAuthorizedWorkspaces } = makeSharingClient({
         methods: { acceptWorkspaceInvitation, listMyWorkspaceInvitations },
       });
-      let queryClient!: QueryClient;
-      listAuthorizedWorkspaces.mockReset().mockResolvedValueOnce(PRODUCT_WORKSPACES);
-      listAuthorizedWorkspaces.mockImplementationOnce(() => {
-        queriesAtAdmissionStart = inspectRetained(
-          queryClient
-            .getQueryCache()
-            .getAll()
-            .map((query) => ({ key: query.queryKey, state: query.state }))
-        );
-        mutationsAtAdmissionStart = queryClient.getMutationCache().getAll();
-        return transitionAdmission.promise;
-      });
-      listAuthorizedWorkspaces.mockResolvedValue(PRODUCT_WORKSPACES);
-      queryClient = new QueryClient({
+      const auth = client.auth.email[operation] as ReturnType<typeof vi.fn>;
+      auth.mockResolvedValue({ success: true });
+      const queryClient = new QueryClient({
         defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
       });
-      const unrelatedKey = ['account', 's22-q-unrelated-mutation'] as const;
-      const unrelatedValue = { retained: true };
-      const unrelatedMutation = queryClient.getMutationCache().build(queryClient, {
-        mutationFn: async () => unrelatedValue,
-        mutationKey: unrelatedKey,
-      });
-      await unrelatedMutation.execute(undefined);
-      const mountHarness = () =>
-        render(
-          <QueryClientProvider client={queryClient}>
-            <CoreClientProvider client={client}>
-              <AccountDecisionCacheTransitionHarness operation={operation} />
-            </CoreClientProvider>
-          </QueryClientProvider>
+      /** The client that the page uses now. */
+      let current = queryClient;
+      const tree = (isShown: boolean) => (
+        <QueryClientProvider client={queryClient}>
+          <CoreClientProvider client={client}>
+            <AccountScope>
+              <ChangeAccount operation={operation} />
+              {isShown ? (
+                <MyFirstInvitation
+                  onClient={(used) => {
+                    current = used;
+                  }}
+                />
+              ) : null}
+            </AccountScope>
+          </CoreClientProvider>
+        </QueryClientProvider>
+      );
+      const page = render(tree(true));
+      await screen.findByText(new RegExp(before.invitationId));
+      if (decision !== 'was only read') {
+        await userEvent.click(screen.getByRole('button', { name: 'Accept' }));
+        await waitFor(() => expect(acceptWorkspaceInvitation).toHaveBeenCalledTimes(1));
+      }
+      if (decision === 'was accepted' || decision === 'could not be accepted') {
+        settle();
+        await waitFor(() =>
+          expect(screen.getByLabelText('Decision')).toHaveTextContent(/success|error/)
         );
-      const actorAView = mountHarness();
-      await screen.findByText(
-        /inv_00000000-0000-770d-9f70-2e25f1e20157.*usr_00000000-0000-71af-b726-a4a47581cdb1.*ws_00000000-0000-778d-8646-db72befa34f6/i
-      );
-      await userEvent.click(screen.getByRole('button', { name: 'settle invitation decision' }));
-      await waitFor(() => expect(acceptWorkspaceInvitation).toHaveBeenCalledTimes(1));
-      const decisionMutation = await waitFor(() => {
-        const mutations = queryClient
-          .getMutationCache()
-          .getAll()
-          .filter((candidate) => candidate !== unrelatedMutation);
-        expect(mutations).toHaveLength(1);
-        expect(mutations[0]?.state.status).toBe(decisionOutcome);
-        return mutations[0];
-      });
-      const decisionKey = decisionMutation?.options.mutationKey;
-      expect(inspectRetained(decisionMutation?.state.variables)).toContain(
-        actorAInvitation.invitationId
-      );
-      if (decisionOutcome === 'success') {
-        for (const actorAValue of actorAValues) {
-          expect(inspectRetained(decisionMutation?.state.data)).toContain(actorAValue);
-        }
-        expect(decisionMutation?.state.error).toBeNull();
-      } else {
-        expect(decisionMutation?.state.data).toBeUndefined();
-        expect(decisionMutation?.state.error).toMatchObject({
-          code: 'revision_conflict',
-          current: {
-            invitationId: actorAInvitation.invitationId,
-            inviteeUserId: actorAInvitation.inviteeUserId,
-            workspaceId: actorAInvitation.workspaceId,
-          },
-          resource: 'invitation',
-        });
-        for (const actorAValue of actorAValues) {
-          expect(inspectRetained(decisionMutation?.state.error)).toContain(actorAValue);
-        }
       }
-      for (const actorAValue of actorAValues) {
-        expect(retainedAccountSurfaces(queryClient, guards)).toContain(actorAValue);
-      }
-      await userEvent.click(screen.getByRole('button', { name: operation }));
-      await waitFor(() => expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(2));
-      expect(mutationsAtAdmissionStart).not.toContain(decisionMutation);
-      expect(mutationsAtAdmissionStart).toContain(unrelatedMutation);
-      expect(decisionKey).toEqual(expect.any(Array));
-      expect(decisionKey).not.toHaveLength(0);
-      expect(decisionKey).not.toEqual(unrelatedKey);
-      expect(unrelatedMutation.state).toMatchObject({ data: unrelatedValue, status: 'success' });
-      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(1);
-      for (const actorAValue of actorAValues) {
-        expect(queriesAtAdmissionStart).not.toContain(actorAValue);
-      }
-      transitionAdmission.resolve(PRODUCT_WORKSPACES);
-      actorAView.unmount();
-      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(1);
-      for (const actorAValue of actorAValues) {
-        expect(retainedAccountSurfaces(queryClient, guards)).not.toContain(actorAValue);
-      }
-
-      actorBMountStarted = true;
-      mountHarness();
-      await screen.findByText(
-        /inv_00000000-0000-7c75-a340-c02f9717d692.*usr_00000000-0000-790b-8ffe-f5509f5ff9e9.*ws_00000000-0000-760a-be30-3eb166082eed/i
-      );
-      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(2);
-      expect(actorBReadStartedAfterMount).toBe(true);
-      expect(queryClient.getMutationCache().getAll()).toContain(unrelatedMutation);
-      for (const actorAValue of actorAValues) {
-        expect(retainedAccountSurfaces(queryClient, guards)).not.toContain(actorAValue);
-      }
-    }
-  );
-
-  it.each(
-    (['signIn', 'signUp', 'signOut'] as const).flatMap((operation) =>
-      (['success', 'error'] as const).map(
-        (decisionOutcome) => [operation, decisionOutcome] as const
-      )
-    )
-  )(
-    '%s detaches a pending My-invitation mutation through late %s settlement',
-    async (operation, decisionOutcome) => {
-      const actorAInvitation = {
-        ...PENDING_INVITATION,
-        invitationId: 'inv_00000000-0000-7357-b6d9-17d13db784a2',
-        inviteeUserId: 'usr_00000000-0000-76c0-a71e-a4adac054a50',
-        workspaceId: 'ws_00000000-0000-7d62-a07c-c544c1e4e1eb',
-      };
-      const actorASettled = {
-        ...actorAInvitation,
-        acceptedAt: MEMBER_UPDATED_AT,
-        effectiveStatus: 'accepted' as const,
-        revision: 22,
-      };
-      const actorBInvitation = {
-        ...PENDING_INVITATION,
-        invitationId: 'inv_00000000-0000-7061-b221-49e0c19ef2b2',
-        inviteeUserId: 'usr_00000000-0000-7c9c-b1a5-dce445bd2166',
-        workspaceId: 'ws_00000000-0000-7b7d-b55e-92dd4c91d877',
-      };
-      const actorAValues = [
-        actorAInvitation.invitationId,
-        actorAInvitation.inviteeUserId,
-        actorAInvitation.workspaceId,
-      ];
-      const guards = guardSensitiveSinks(actorAValues);
-      const decisionSettlement = deferred<{ invitation: typeof actorASettled }>();
-      const transitionAdmission = deferred<typeof PRODUCT_WORKSPACES>();
-      const unrelatedPendingQuerySettlement = deferred<{ retained: 'pending-query' }>();
-      const unrelatedPendingMutationSettlement = deferred<{ retained: 'pending-mutation' }>();
-      let actorBMountStarted = false;
-      let actorBReadStartedAfterMount = false;
-      let decisionKey: readonly unknown[] | undefined;
-      let invitationsKey: readonly unknown[] | undefined;
-      let featureMutationsAtAdmissionStart: unknown[] | undefined;
-      let invitationsQueryAtAdmissionStart: unknown;
-      let unrelatedQueriesAtAdmissionStart:
-        | { pending: unknown; pendingState: unknown; settled: unknown; settledState: unknown }
-        | undefined;
-      let unrelatedMutationsAtAdmissionStart:
-        | { pending: unknown[]; pendingState: unknown; settled: unknown[]; settledState: unknown }
-        | undefined;
-      const listMyWorkspaceInvitations = vi
-        .fn()
-        .mockResolvedValueOnce({ items: [actorAInvitation] })
-        .mockImplementationOnce(() => {
-          actorBReadStartedAfterMount = actorBMountStarted;
-          return Promise.resolve({ items: [actorBInvitation] });
-        });
-      const decisionFailure = new ApiCallError(409, 'Invitation changed.', {
-        code: 'revision_conflict',
-        details: { current: { ...actorAInvitation, revision: 23 }, resource: 'invitation' },
-      });
-      const acceptWorkspaceInvitation = vi.fn().mockReturnValue(decisionSettlement.promise);
-      const { client, listAuthorizedWorkspaces } = makeSharingClient({
-        methods: { acceptWorkspaceInvitation, listMyWorkspaceInvitations },
-      });
-      const unrelatedPendingQueryKey = ['account', 's22-q-p-unrelated-pending-query'] as const;
-      const unrelatedSettledQueryKey = ['account', 's22-q-p-unrelated-settled-query'] as const;
-      const unrelatedPendingMutationKey = [
-        'account',
-        's22-q-p-unrelated-pending-mutation',
-      ] as const;
-      const unrelatedSettledMutationKey = [
-        'account',
-        's22-q-p-unrelated-settled-mutation',
-      ] as const;
-      let queryClient!: QueryClient;
-      listAuthorizedWorkspaces.mockReset().mockResolvedValueOnce(PRODUCT_WORKSPACES);
-      listAuthorizedWorkspaces.mockImplementationOnce(() => {
-        featureMutationsAtAdmissionStart = decisionKey
-          ? queryClient.getMutationCache().findAll({ exact: true, mutationKey: decisionKey })
-          : undefined;
-        invitationsQueryAtAdmissionStart = invitationsKey
-          ? queryClient.getQueryCache().find({ exact: true, queryKey: invitationsKey })
-          : undefined;
-        const pendingQuery = queryClient
-          .getQueryCache()
-          .find({ exact: true, queryKey: unrelatedPendingQueryKey });
-        const settledQuery = queryClient
-          .getQueryCache()
-          .find({ exact: true, queryKey: unrelatedSettledQueryKey });
-        const pendingMutations = queryClient
-          .getMutationCache()
-          .findAll({ exact: true, mutationKey: unrelatedPendingMutationKey });
-        const settledMutations = queryClient
-          .getMutationCache()
-          .findAll({ exact: true, mutationKey: unrelatedSettledMutationKey });
-        unrelatedQueriesAtAdmissionStart = {
-          pending: pendingQuery,
-          pendingState: pendingQuery?.state,
-          settled: settledQuery,
-          settledState: settledQuery?.state,
-        };
-        unrelatedMutationsAtAdmissionStart = {
-          pending: pendingMutations,
-          pendingState: pendingMutations[0]?.state,
-          settled: settledMutations,
-          settledState: settledMutations[0]?.state,
-        };
-        return transitionAdmission.promise;
-      });
-      listAuthorizedWorkspaces.mockResolvedValue(PRODUCT_WORKSPACES);
-      const signIn = client.auth.email.signIn as ReturnType<typeof vi.fn>;
-      const signOut = client.auth.email.signOut as ReturnType<typeof vi.fn>;
-      const signUp = client.auth.email.signUp as ReturnType<typeof vi.fn>;
-      signIn.mockResolvedValue({ redirect: false, token: RESPONSE_TOKEN, user: AUTH_USER });
-      signOut.mockResolvedValue({ success: true });
-      signUp.mockResolvedValue({ token: RESPONSE_TOKEN, user: AUTH_USER });
-      queryClient = new QueryClient({
-        defaultOptions: { mutations: { retry: false }, queries: { retry: false } },
-      });
-      const unrelatedPendingQueryRead = vi.fn(() => unrelatedPendingQuerySettlement.promise);
-      void queryClient.fetchQuery({
-        queryFn: unrelatedPendingQueryRead,
-        queryKey: unrelatedPendingQueryKey,
-      });
-      queryClient.setQueryData(unrelatedSettledQueryKey, { retained: 'settled-query' });
-      const unrelatedPendingQuery = queryClient.getQueryCache().find({
-        exact: true,
-        queryKey: unrelatedPendingQueryKey,
-      });
-      const unrelatedSettledQuery = queryClient.getQueryCache().find({
-        exact: true,
-        queryKey: unrelatedSettledQueryKey,
-      });
-      expect(unrelatedPendingQuery).toBeDefined();
-      expect(unrelatedSettledQuery).toBeDefined();
-      const unrelatedPendingMutation = queryClient.getMutationCache().build(queryClient, {
-        mutationFn: () => unrelatedPendingMutationSettlement.promise,
-        mutationKey: unrelatedPendingMutationKey,
-      });
-      const unrelatedPendingMutationPromise = unrelatedPendingMutation.execute(undefined);
-      const unrelatedSettledMutation = queryClient.getMutationCache().build(queryClient, {
-        mutationFn: async () => ({ retained: 'settled-mutation' }),
-        mutationKey: unrelatedSettledMutationKey,
-      });
-      await unrelatedSettledMutation.execute(undefined);
-      const unrelatedPendingQueryState = unrelatedPendingQuery?.state;
-      const unrelatedSettledQueryState = unrelatedSettledQuery?.state;
-      const unrelatedPendingMutationState = unrelatedPendingMutation.state;
-      const unrelatedSettledMutationState = unrelatedSettledMutation.state;
-      const mountHarness = () =>
-        render(
-          <QueryClientProvider client={queryClient}>
-            <CoreClientProvider client={client}>
-              <AccountDecisionCacheTransitionHarness operation={operation} />
-            </CoreClientProvider>
-          </QueryClientProvider>
-        );
-      const actorAView = mountHarness();
-      await screen.findByText(
-        /inv_00000000-0000-7357-b6d9-17d13db784a2.*usr_00000000-0000-76c0-a71e-a4adac054a50.*ws_00000000-0000-7d62-a07c-c544c1e4e1eb/i
-      );
-      const invitationsQuery = queryClient
-        .getQueryCache()
-        .getAll()
-        .find((query) => inspectRetained(query.state.data).includes(actorAInvitation.invitationId));
-      invitationsKey = invitationsQuery?.queryKey;
-      expect(invitationsKey).toEqual(expect.any(Array));
-      expect(invitationsKey).not.toHaveLength(0);
-      await userEvent.click(screen.getByRole('button', { name: 'settle invitation decision' }));
-      await waitFor(() => expect(acceptWorkspaceInvitation).toHaveBeenCalledTimes(1));
-      const decisionMutation = queryClient
-        .getMutationCache()
-        .getAll()
-        .find((mutation) =>
-          inspectRetained(mutation.state.variables).includes(actorAInvitation.invitationId)
-        );
-      expect(decisionMutation?.state.status).toBe('pending');
-      decisionKey = decisionMutation?.options.mutationKey;
-      expect(decisionKey).toEqual(expect.any(Array));
-      expect(decisionKey).not.toHaveLength(0);
-      const featureMutationsBeforeAuth = queryClient
-        .getMutationCache()
-        .findAll({ exact: true, mutationKey: decisionKey });
-      expect(featureMutationsBeforeAuth).toHaveLength(1);
-      expect(featureMutationsBeforeAuth[0]).toBe(decisionMutation);
-      expect(inspectRetained(decisionMutation?.state.variables)).toContain(
-        actorAInvitation.invitationId
-      );
 
       await userEvent.click(screen.getByRole('button', { name: operation }));
       await waitFor(() => expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(2));
-      expect(featureMutationsAtAdmissionStart).toHaveLength(0);
-      expect(invitationsQueryAtAdmissionStart).toBeUndefined();
-      expect(unrelatedQueriesAtAdmissionStart?.pending).toBe(unrelatedPendingQuery);
-      expect(unrelatedQueriesAtAdmissionStart?.pendingState).toBe(unrelatedPendingQueryState);
-      expect(unrelatedQueriesAtAdmissionStart?.settled).toBe(unrelatedSettledQuery);
-      expect(unrelatedQueriesAtAdmissionStart?.settledState).toBe(unrelatedSettledQueryState);
-      expect(unrelatedMutationsAtAdmissionStart?.pending).toHaveLength(1);
-      expect(unrelatedMutationsAtAdmissionStart?.pending[0]).toBe(unrelatedPendingMutation);
-      expect(unrelatedMutationsAtAdmissionStart?.pendingState).toBe(unrelatedPendingMutationState);
-      expect(unrelatedMutationsAtAdmissionStart?.settled).toHaveLength(1);
-      expect(unrelatedMutationsAtAdmissionStart?.settled[0]).toBe(unrelatedSettledMutation);
-      expect(unrelatedMutationsAtAdmissionStart?.settledState).toBe(unrelatedSettledMutationState);
-      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(1);
-      expect(unrelatedPendingQueryRead).toHaveBeenCalledTimes(1);
-
-      if (decisionOutcome === 'success') {
-        decisionSettlement.resolve({ invitation: actorASettled });
-      } else {
-        decisionSettlement.reject(decisionFailure);
-      }
-      await waitFor(() => expect(decisionMutation?.state.status).toBe(decisionOutcome));
-      if (decisionOutcome === 'success') {
-        expect(decisionMutation?.state.data).toEqual({ invitation: actorASettled });
-      } else {
-        expect(decisionMutation?.state.error).toMatchObject({
-          code: 'revision_conflict',
-          current: {
-            invitationId: actorAInvitation.invitationId,
-            inviteeUserId: actorAInvitation.inviteeUserId,
-            workspaceId: actorAInvitation.workspaceId,
-          },
-          resource: 'invitation',
-        });
-      }
-      expect(queryClient.getMutationCache().getAll()).not.toContain(decisionMutation);
-      for (const actorAValue of actorAValues) {
-        expect(
-          inspectRetained(
-            queryClient
-              .getQueryCache()
-              .getAll()
-              .map((query) => query.state.data)
-          )
-        ).not.toContain(actorAValue);
-        expect(retainedAccountSurfaces(queryClient, guards)).not.toContain(actorAValue);
-      }
-
-      transitionAdmission.resolve(PRODUCT_WORKSPACES);
-      actorAView.unmount();
-      actorBMountStarted = true;
-      mountHarness();
-      await screen.findByText(
-        /inv_00000000-0000-7061-b221-49e0c19ef2b2.*usr_00000000-0000-7c9c-b1a5-dce445bd2166.*ws_00000000-0000-7b7d-b55e-92dd4c91d877/i
-      );
-      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(2);
-      expect(actorBReadStartedAfterMount).toBe(true);
-      expect(queryClient.getMutationCache().getAll()).not.toContain(decisionMutation);
-      for (const actorAValue of actorAValues) {
-        expect(retainedAccountSurfaces(queryClient, guards)).not.toContain(actorAValue);
-      }
-      unrelatedPendingQuerySettlement.resolve({ retained: 'pending-query' });
-      unrelatedPendingMutationSettlement.resolve({ retained: 'pending-mutation' });
-      await unrelatedPendingMutationPromise;
+      page.rerender(tree(false));
+      page.rerender(tree(true));
+      await waitFor(() => expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(2));
+      const expectNothingBefore = () => {
+        const retained = retainedAccountSurfaces(current, guards);
+        for (const value of privateValues) expect(retained).not.toContain(value);
+      };
+      expectNothingBefore();
+      if (decision !== 'was only read') await act(async () => settle());
+      expectNothingBefore();
+      await act(async () => nextList.resolve({ items: [next] }));
+      expect(await screen.findByText(new RegExp(next.invitationId))).toBeVisible();
+      expectNothingBefore();
     }
   );
 });
@@ -3519,7 +2997,8 @@ describe('account admission background refetch', () => {
     const listAuthorizedWorkspaces = vi
       .fn()
       .mockResolvedValueOnce(PRODUCT_WORKSPACES)
-      .mockReturnValueOnce(refetch.promise);
+      .mockReturnValueOnce(refetch.promise)
+      .mockRejectedValue(AUTH_REQUIRED());
     const { client } = makeClient({ listAuthorizedWorkspaces });
     renderAdmissionBoundary(client, <StatefulAdmissionChild />);
     const user = userEvent.setup();
@@ -3541,9 +3020,25 @@ describe('account admission background refetch', () => {
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('shows the retryable failure when a focus refetch fails for another reason, without the checking frame during that read', async () => {
+  it('keeps the admitted page when the next account read returns an untyped 401', async () => {
     const refetch = deferred<typeof PRODUCT_WORKSPACES>();
-    const failure = new TypeError('Failed to fetch');
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(PRODUCT_WORKSPACES)
+      .mockReturnValueOnce(refetch.promise);
+    const { client } = makeClient({ listAuthorizedWorkspaces: list });
+    renderAdmissionBoundary(client, <StatefulAdmissionChild />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Keep state' }));
+    returnToAccountPage();
+    await screen.findByText('admission refetching');
+    refetch.reject(new ApiCallError(401, 'Unauthorized'));
+    await screen.findByText('admission idle');
+    expect(screen.getByText('kept-across-refetch')).toBeInTheDocument();
+  });
+
+  it('shows the retryable failure when Core refuses a focus refetch for another reason, without the checking frame during that read', async () => {
+    const refetch = deferred<typeof PRODUCT_WORKSPACES>();
+    const failure = new ApiCallError(403, 'Not authorized', { code: 'forbidden' });
     const listAuthorizedWorkspaces = vi
       .fn()
       .mockResolvedValueOnce(PRODUCT_WORKSPACES)
@@ -3566,6 +3061,45 @@ describe('account admission background refetch', () => {
     expect(screen.queryByRole('main', { name: 'Stateful product' })).not.toBeInTheDocument();
     expect(screen.queryByRole('form', { name: /account access/i })).not.toBeInTheDocument();
     expect(screen.queryByText(/checking account access/i)).not.toBeInTheDocument();
+  });
+
+  it('keeps a shown product and its state while the connection is lost, and goes on when it is back', async () => {
+    const lost = new TypeError('Failed to fetch');
+    const listAuthorizedWorkspaces = vi.fn().mockResolvedValue(PRODUCT_WORKSPACES);
+    const { client, forbidden } = makeClient({ listAuthorizedWorkspaces });
+    renderAdmissionBoundary(
+      client,
+      <>
+        <DisconnectedBanner />
+        <StatefulAdmissionChild />
+      </>
+    );
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Keep state' }));
+    await waitFor(() => expect(forbidden.meta).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText('admission idle')).toBeInTheDocument());
+    expect(screen.queryByText('Offline')).not.toBeInTheDocument();
+
+    listAuthorizedWorkspaces.mockRejectedValue(lost);
+    forbidden.meta.mockRejectedValue(lost);
+    returnToAccountPage();
+    // The probe of the connection tries twice before it says so.
+    const offline = await screen.findByText('Offline', undefined, { timeout: 5_000 });
+    const banner = within(offline.closest('[role="status"]') as HTMLElement);
+    expect(screen.getByText('kept-across-refetch')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.queryByRole('form', { name: /account access/i })).not.toBeInTheDocument();
+
+    listAuthorizedWorkspaces.mockResolvedValue(PRODUCT_WORKSPACES);
+    forbidden.meta.mockResolvedValue({});
+    const checks = listAuthorizedWorkspaces.mock.calls.length;
+    await user.click(banner.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByText('Offline')).not.toBeInTheDocument());
+    // The account is checked again before the page goes on.
+    await waitFor(() => expect(listAuthorizedWorkspaces.mock.calls.length).toBeGreaterThan(checks));
+    await waitFor(() => expect(screen.getByText('admission idle')).toBeInTheDocument());
+    expect(screen.getByText('kept-across-refetch')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('keeps typed sign-in input mounted while a focus refetch of the account gate is in flight', async () => {
@@ -3595,4 +3129,261 @@ describe('account admission background refetch', () => {
     expect(screen.queryByRole('main', { name: 'Stateful product' })).not.toBeInTheDocument();
     expect(screen.queryByText(/checking account access/i)).not.toBeInTheDocument();
   });
+});
+
+function DraftPage({
+  capture,
+  browser,
+}: {
+  capture: (visit: AccountVisit) => void;
+  browser?: boolean;
+}) {
+  const visit = useAccountVisit();
+  if (browser) visit.connect(async () => PRODUCT_WORKSPACES.items[0].ownerUserId);
+  capture(visit);
+  return (
+    <AccountBoundary>
+      <Composer />
+      {!browser && <ChangeAccount operation="signOut" />}
+    </AccountBoundary>
+  );
+}
+
+function pageWithDraft(browser = true) {
+  let visit!: AccountVisit;
+  const { client, listAuthorizedWorkspaces } = makeClient({
+    signOut: vi.fn().mockResolvedValue({ success: true }),
+  });
+  render(
+    <CoreClientProvider client={client} queryClient={new QueryClient()}>
+      <DraftPage
+        browser={browser}
+        capture={(current) => {
+          visit = current;
+        }}
+      />
+    </CoreClientProvider>
+  );
+  return {
+    client,
+    listAuthorizedWorkspaces,
+    get visit() {
+      return visit;
+    },
+  };
+}
+
+/** Browser storage in another tab is visible before its storage event is delivered. */
+function otherTabAccount() {
+  const userId = PRODUCT_WORKSPACES.items[0].ownerUserId;
+  const confirmed = JSON.stringify({ userId });
+  let marker: string | null = confirmed;
+  const original = Storage.prototype.getItem;
+  vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function (this: Storage, key) {
+    return key === 'openkit-account' ? marker : original.call(this, key);
+  });
+  const announce = () =>
+    act(() => {
+      window.dispatchEvent(
+        new StorageEvent('storage', { key: 'openkit-account', newValue: marker })
+      );
+    });
+  return {
+    start() {
+      marker = JSON.stringify({
+        userId,
+        pending: { id: 'another-tab', until: Date.now() + 10_000, phase: 'change' },
+      });
+      announce();
+    },
+    samePerson() {
+      marker = confirmed;
+      announce();
+    },
+    switchTo(next: string) {
+      marker = JSON.stringify({ userId: next });
+    },
+    signOut(event: boolean) {
+      marker = null;
+      if (event) announce();
+    },
+  };
+}
+
+describe('one account per visit', () => {
+  it.each([true, false])(
+    'checks who returned even while the workspace read is fresh (initial caller known: %s)',
+    async (known) => {
+      const caller = vi.fn();
+      if (!known) caller.mockRejectedValueOnce(new TypeError('Offline'));
+      caller.mockResolvedValue({ userId: 'next', credential: { kind: 'local' } });
+      const list = vi
+        .fn()
+        .mockResolvedValueOnce(known ? PRODUCT_WORKSPACES : { items: [] })
+        .mockRejectedValue(AUTH_REQUIRED());
+      const { client } = makeClient({
+        operations: { 'caller.read': caller },
+        listAuthorizedWorkspaces: list,
+      });
+      const queries = new QueryClient({
+        defaultOptions: { queries: { staleTime: 5000, retry: false } },
+      });
+      render(
+        <CoreClientProvider client={client} queryClient={queries}>
+          <AccountBoundary>
+            <StatefulAdmissionChild />
+          </AccountBoundary>
+        </CoreClientProvider>
+      );
+      await userEvent.click(await screen.findByRole('button', { name: 'Keep state' }));
+      expect(screen.getByText('kept-across-refetch')).toBeInTheDocument();
+      expect(list).toHaveBeenCalledTimes(1);
+      act(() => {
+        window.dispatchEvent(new Event('focus'));
+      });
+      await screen.findByRole('form', { name: /account access/i });
+      expect(screen.queryByText('kept-across-refetch')).toBeNull();
+    }
+  );
+
+  it('a cancelled check leaves the next request available', async () => {
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(PRODUCT_WORKSPACES)
+      .mockReturnValueOnce(deferred<unknown>().promise)
+      .mockResolvedValue(PRODUCT_WORKSPACES);
+    const { client } = makeClient({ listAuthorizedWorkspaces: list });
+    const { queryClient } = renderAdmissionBoundary(client, <StatefulAdmissionChild />);
+    await userEvent.click(await screen.findByRole('button', { name: 'Keep state' }));
+    returnToAccountPage();
+    await screen.findByText('admission refetching');
+    await act(() => queryClient.cancelQueries());
+    await act(() => queryClient.refetchQueries({ type: 'active' }));
+    await screen.findByText('admission idle');
+    expect(list).toHaveBeenCalledTimes(3);
+    expect(screen.getByText('kept-across-refetch')).toBeInTheDocument();
+  });
+
+  it('keeps the draft until Core confirms the end of the sign-in', async () => {
+    const page = pageWithDraft(false);
+    const message = await screen.findByRole('textbox', { name: 'Message' });
+    await userEvent.type(message, 'For later');
+    page.listAuthorizedWorkspaces.mockRejectedValue(AUTH_REQUIRED());
+    const refuse = (body: object) =>
+      page.visit.bindFetch(async () => Response.json(body, { status: 401 }))(
+        '/api/app/operations/caller.read'
+      );
+    const code = 'core.auth.unauthenticated';
+    await act(async () => {
+      await refuse({ code });
+    });
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('For later');
+    await act(async () => {
+      await refuse({ protocolVersion: '1', code, message: 'Sign in.' });
+    });
+    await screen.findByRole('form', { name: /account access/i });
+    expect(screen.queryByDisplayValue('For later')).toBeNull();
+  });
+
+  it('keeps the current person’s browser choices when another tab wakes', async () => {
+    const other = otherTabAccount();
+    const page = pageWithDraft();
+    await userEvent.type(await screen.findByRole('textbox', { name: 'Message' }), 'For later');
+    const previousSelection = useWorkspaceStore.getState().setCurrentWorkspaceId;
+    const previousPreference = renderHook(useNotifyOnCompletion);
+    const setPreference = previousPreference.result.current[1];
+    previousPreference.unmount();
+    const next = 'usr_00000000-0000-7108-840f-833c46c69723';
+    page.listAuthorizedWorkspaces.mockResolvedValue({
+      items: [{ ...PRODUCT_WORKSPACES.items[0], ownerUserId: next }],
+    });
+    other.switchTo(next);
+    const workspace = 'ws_00000000-0000-7b10-9af8-12fd37a880e1';
+    useWorkspaceStore.getState().setCurrentWorkspaceId(workspace);
+    writeNotifyOnCompletion(true);
+    expect(claimCrossTabToast('current-turn')).toBe(true);
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    await waitFor(() => expect(screen.queryByDisplayValue('For later')).toBeNull());
+    await screen.findByRole('textbox', { name: 'Message' });
+    previousSelection(null);
+    setPreference(false);
+    await useWorkspaceStore.persist.rehydrate();
+    expect(useWorkspaceStore.getState().currentWorkspaceId).toBe(workspace);
+    expect(readNotifyOnCompletion()).toBe(true);
+    expect(claimCrossTabToast('current-turn')).toBe(false);
+  });
+
+  it('distinguishes a local refusal from a write that left the browser', async () => {
+    const page = pageWithDraft(false);
+    await screen.findByRole('button', { name: 'signOut' });
+    const visit = page.visit;
+    const reply = deferred<Response>();
+    const send = vi.fn(() => reply.promise);
+    const transport = visit.bindFetch(send);
+    const write = () =>
+      transport('/api/app/operations/conversation.submit', { method: 'POST' }).catch(
+        (error) => error
+      );
+    const first = write();
+    page.listAuthorizedWorkspaces.mockRejectedValue(AUTH_REQUIRED());
+    await userEvent.click(screen.getByRole('button', { name: 'signOut' }));
+    await screen.findByRole('form', { name: /account access/i });
+    const refused = await write();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(classifySendFailure(refused)).toBe('not-sent');
+    expect(isConfigUnknownOutcome(refused)).toBe(false);
+    reply.resolve(Response.json({}));
+    const sent = await first;
+    expect(classifySendFailure(sent)).toBe('unknown');
+    expect(isConfigUnknownOutcome(sent)).toBe(true);
+  });
+
+  it('a sign-in by the same person in another tab keeps this visit open', async () => {
+    const other = otherTabAccount();
+    const page = pageWithDraft();
+    const user = userEvent.setup();
+    const message = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(message, 'For later');
+    await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
+    const file = new File(['local'], 'notes.txt', { type: 'text/plain' });
+    await user.upload(document.querySelector('input[type=file]') as HTMLInputElement, file);
+    const remove = await screen.findByRole('button', { name: 'Remove file notes.txt' });
+    const send = vi.fn(async () => Response.json({}));
+    const write = page.visit.bindFetch(send);
+    other.start();
+    expect(message).toHaveValue('For later');
+    expect(remove).toBeInTheDocument();
+    await expect(
+      write('/api/app/operations/conversation.submit', { method: 'POST' })
+    ).rejects.toMatchObject({ status: 412 });
+    expect(send).not.toHaveBeenCalled();
+    const before = page.listAuthorizedWorkspaces.mock.calls.length;
+    other.samePerson();
+    await waitFor(() =>
+      expect(page.listAuthorizedWorkspaces.mock.calls.length).toBeGreaterThan(before)
+    );
+    await write('/api/app/operations/conversation.submit', { method: 'POST' });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('For later');
+    expect(screen.getByRole('button', { name: 'Remove file notes.txt' })).toBe(remove);
+  });
+
+  it.each(['storage event', 'wake'] as const)(
+    'starts a fresh page after another tab signs out on %s',
+    async (event) => {
+      const other = otherTabAccount();
+      const page = pageWithDraft();
+      await userEvent.type(await screen.findByRole('textbox', { name: 'Message' }), 'For later');
+      page.listAuthorizedWorkspaces.mockRejectedValue(AUTH_REQUIRED());
+      other.signOut(event === 'storage event');
+      if (event === 'wake')
+        act(() => {
+          window.dispatchEvent(new Event('focus'));
+        });
+      await screen.findByRole('form', { name: /account access/i });
+      expect(screen.queryByDisplayValue('For later')).toBeNull();
+    }
+  );
 });

@@ -17,6 +17,7 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { useBrowserOnline, useCoreClient } from '../../app/core-client';
 import { Button, Card, InlineAlert, Skeleton, TextField } from '../../primitives';
 import { readRetryAfterSeconds } from '../chat/timeline/degraded';
+import { notSentMessage } from './account-visit';
 import {
   accountAdmissionKey,
   accountOriginFailure,
@@ -102,7 +103,7 @@ function ExistingAccount({ name, blocked }: { name: string | undefined; blocked:
             mutation.mutate({ operation: 'signOut', email: '', name: '', password: '' })
           }
         >
-          Sign out
+          {mutation.waitingToSignOut ? 'Waiting to sign out…' : 'Sign out'}
         </Button>
         <Button isDisabled={mutation.isPending} onPress={() => navigate('/')}>
           Continue
@@ -192,6 +193,8 @@ function limited(error: ApiCallError) {
 
 function registrationRefusal(error: unknown, invalidMessage = invalid) {
   if (!(error instanceof ApiCallError)) return;
+  const local = notSentMessage(error);
+  if (local) return { message: local, retry: true };
   const origin = accountOriginFailure(error);
   if (origin) return { message: origin, retry: false };
   if (error.status === 429) return { message: limited(error), retry: true };

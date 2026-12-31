@@ -1,3 +1,5 @@
+import { defineAccountState } from '../../account/generation';
+
 /** Pauses a failure toast's 8s close while the pointer or focus is inside it. */
 
 interface Lifetime {
@@ -8,7 +10,13 @@ interface Lifetime {
   close: (key: string) => void;
 }
 
-const lifetimes = new Map<string, Lifetime>();
+const timers = defineAccountState((signal) => {
+  const entries = new Map<string, Lifetime>();
+  signal.addEventListener('abort', () => {
+    for (const item of entries.values()) clearHandle(item);
+  });
+  return entries;
+});
 
 function clearHandle(lifetime: Lifetime) {
   if (lifetime.handle) clearTimeout(lifetime.handle);
@@ -21,7 +29,7 @@ export function armToastLifetime(
   lifetimeMs: number,
   close: (key: string) => void
 ): void {
-  const previous = lifetimes.get(key);
+  const previous = timers().get(key);
   if (previous) clearHandle(previous);
   const lifetime: Lifetime = {
     remaining: lifetimeMs,
@@ -31,15 +39,15 @@ export function armToastLifetime(
     close,
   };
   lifetime.handle = setTimeout(() => {
-    lifetimes.delete(key);
+    timers().delete(key);
     close(key);
   }, lifetimeMs);
-  lifetimes.set(key, lifetime);
+  timers().set(key, lifetime);
 }
 
 /** Hover or focus holds the remaining time. Leaving resumes it. */
 export function pauseToastLifetime(key: string, paused: boolean): void {
-  const lifetime = lifetimes.get(key);
+  const lifetime = timers().get(key);
   if (!lifetime || lifetime.paused === paused) return;
   if (paused) {
     lifetime.remaining -= Date.now() - lifetime.started;
@@ -51,20 +59,20 @@ export function pauseToastLifetime(key: string, paused: boolean): void {
   lifetime.started = Date.now();
   const wait = Math.max(0, lifetime.remaining);
   lifetime.handle = setTimeout(() => {
-    lifetimes.delete(key);
+    timers().delete(key);
     lifetime.close(key);
   }, wait);
 }
 
 /** Drops a timer when the toast is already gone. */
 export function clearToastLifetime(key: string): void {
-  const lifetime = lifetimes.get(key);
+  const lifetime = timers().get(key);
   if (!lifetime) return;
   clearHandle(lifetime);
-  lifetimes.delete(key);
+  timers().delete(key);
 }
 
 /** Test hook. Production reset goes through clearToastLifetime per key. */
 export function clearAllToastLifetimes(): void {
-  for (const key of [...lifetimes.keys()]) clearToastLifetime(key);
+  for (const key of [...timers().keys()]) clearToastLifetime(key);
 }

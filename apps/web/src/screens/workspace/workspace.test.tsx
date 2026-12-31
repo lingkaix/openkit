@@ -3123,12 +3123,12 @@ describe('Needs you (board 07)', () => {
       }
     );
 
-    it('shows Workspace discovery failure with retry instead of indefinite loading', async () => {
+    it('offers a retry when Core cannot list Workspaces', async () => {
       const user = userEvent.setup();
       const listWorkspaces = vi
         .fn()
         .mockResolvedValueOnce(admissions([WORKSPACE_A]))
-        .mockRejectedValueOnce(new TypeError('network dropped'))
+        .mockRejectedValueOnce(operationFailed('Workspace list unavailable'))
         .mockResolvedValue(admissions([WORKSPACE_A]));
       const client = makeClient({
         operations: { 'workspace.list': listWorkspaces },
@@ -3143,6 +3143,27 @@ describe('Needs you (board 07)', () => {
       await user.click(screen.getByRole('button', { name: 'Try again' }));
       expect(await screen.findByText("You're all caught up")).toBeInTheDocument();
       expect(listWorkspaces).toHaveBeenCalledTimes(3);
+    });
+
+    it('keeps Needs you when the connection drops and the same person reconnects', async () => {
+      const listWorkspaces = vi
+        .fn()
+        .mockResolvedValueOnce(admissions([WORKSPACE_A]))
+        .mockRejectedValueOnce(new TypeError('network dropped'))
+        .mockResolvedValueOnce(admissions([WORKSPACE_A]));
+      const client = makeClient({
+        operations: { 'workspace.list': listWorkspaces },
+      });
+      const queryClient = renderApp('/needs-you', client);
+      expect(await screen.findByText("You're all caught up")).toBeVisible();
+
+      for (const call of [2, 3]) {
+        await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
+        expect(listWorkspaces).toHaveBeenCalledTimes(call);
+        expect(await screen.findByText("You're all caught up")).toBeVisible();
+        expect(screen.queryByText("Couldn't load workspaces.")).not.toBeInTheDocument();
+        expect(screen.queryByLabelText('Loading')).not.toBeInTheDocument();
+      }
     });
 
     function bothWorkspaceAttention(listAttention: ReturnType<typeof vi.fn>) {

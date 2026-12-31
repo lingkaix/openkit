@@ -5,6 +5,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { type ReactNode, StrictMode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { deniedCommands } from '../../test/observed-commands';
 import { GenerativePresentationView } from './GenerativePresentationView';
 
 const ITEM = GenerativeUiReferenceItemSchema.parse({
@@ -338,8 +339,9 @@ describe('GenerativePresentationView', () => {
       },
     } as unknown as CoreClient;
     const getPresentation = vi.mocked(client.operations['generative-ui.get']);
+    const queryClient = presentationQueries();
     const rendered = render(
-      <Providers client={client}>
+      <Providers client={client} queryClient={queryClient}>
         <GenerativePresentationView item={ITEM} />
       </Providers>
     );
@@ -355,7 +357,11 @@ describe('GenerativePresentationView', () => {
 
     // The command starts verification; deny that read so the owner remains denied.
     getPresentation.mockRejectedValueOnce(new ApiCallError(403, 'private read denial'));
-    action.mockRejectedValueOnce(new ApiCallError(403, 'private submit denial'));
+    action.mockImplementationOnce(
+      deniedCommands(queryClient, new ApiCallError(403, 'private submit denial'))[
+        'generative-ui.action'
+      ]
+    );
     fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
     await waitFor(() =>
       expect(screen.queryByRole('textbox', { name: 'Draft note' })).not.toBeInTheDocument()
@@ -611,7 +617,10 @@ describe('GenerativePresentationView', () => {
           if (sameTurn) oldRefresh.resolve(result);
           throw new ApiCallError(503, 'verification unavailable');
         });
-      const action = vi.fn().mockRejectedValue(new ApiCallError(403, 'denied'));
+      const queryClient = presentationQueries();
+      const action = vi.fn(
+        deniedCommands(queryClient, new ApiCallError(403, 'denied'))['generative-ui.action']
+      );
       const client = {
         operations: {
           'generative-ui.get': read,
@@ -619,7 +628,6 @@ describe('GenerativePresentationView', () => {
           'generative-ui.action': action,
         },
       } as unknown as CoreClient;
-      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       render(
         <QueryClientProvider client={queryClient}>
           <CoreClientProvider client={client}>

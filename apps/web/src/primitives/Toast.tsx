@@ -6,6 +6,7 @@ import {
   UNSTABLE_ToastRegion as AriaToastRegion,
   Text,
 } from 'react-aria-components';
+import { defineAccountState } from '../screens/account/generation';
 import { Icon } from './Icon';
 
 export interface ToastProps {
@@ -135,7 +136,20 @@ export function Toast({ message, actionLabel = 'View', onAction, onDismissAction
 }
 
 /** Shared app-level notification queue consumed by the mounted ToastProvider. */
-export const toastQueue = new AriaToastQueue<string | QueuedToast>();
+const notices = defineAccountState((signal) => {
+  const queue = new AriaToastQueue<string | QueuedToast>();
+  signal.addEventListener('abort', () => queue.clear());
+  return queue;
+});
+
+export const toastQueue = {
+  add: (...args: Parameters<ReturnType<typeof notices>['add']>) => notices().add(...args),
+  close: (key: string) => notices().close(key),
+  clear: () => notices().clear(),
+  get visibleToasts() {
+    return notices().visibleToasts;
+  },
+};
 
 /**
  * Mounted React Aria toast region for queued OpenKit notifications.
@@ -144,7 +158,7 @@ export const toastQueue = new AriaToastQueue<string | QueuedToast>();
  * remains the single presentational owner for message and dismissal controls.
  */
 export function ToastProvider({
-  queue = toastQueue,
+  queue = notices(),
 }: {
   /** Queue consumed by this region; defaults to the app-level notification owner. */
   queue?: AriaToastQueue<string | QueuedToast>;

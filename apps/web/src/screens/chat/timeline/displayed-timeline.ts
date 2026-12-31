@@ -1,3 +1,4 @@
+import { defineAccountState } from '../../account/generation';
 import type { HeldTimeline } from './window';
 
 /** The window the mounted stream is actually showing. Receipts read this, not the URL. */
@@ -13,11 +14,13 @@ interface Claim {
 }
 
 let issued = 0;
-let current: Claim | null = null;
-const listeners = new Set<() => void>();
+const display = defineAccountState(() => ({
+  current: null as Claim | null,
+  listeners: new Set<() => void>(),
+}));
 
 function notify(): void {
-  for (const listener of listeners) listener();
+  for (const listener of display().listeners) listener();
 }
 
 function sameWindow(snapshot: DisplayedTimeline, next: DisplayedTimeline): boolean {
@@ -35,12 +38,12 @@ function sameWindow(snapshot: DisplayedTimeline, next: DisplayedTimeline): boole
 export function publishDisplayedTimeline(next: DisplayedTimeline): number {
   issued += 1;
   const ticket = issued;
-  const previous = current?.snapshot;
+  const previous = display().current?.snapshot;
   if (previous && sameWindow(previous, next)) {
-    current = { ticket, snapshot: previous };
+    display().current = { ticket, snapshot: previous };
     return ticket;
   }
-  current = {
+  display().current = {
     ticket,
     snapshot: {
       workspaceId: next.workspaceId,
@@ -54,18 +57,18 @@ export function publishDisplayedTimeline(next: DisplayedTimeline): number {
 
 /** Drop this claim when the stream unmounts. A newer claim for the same thread stays. */
 export function clearDisplayedTimeline(ticket: number): void {
-  if (current?.ticket !== ticket) return;
-  current = null;
+  if (display().current?.ticket !== ticket) return;
+  display().current = null;
   notify();
 }
 
 export function subscribeDisplayedTimeline(listener: () => void): () => void {
-  listeners.add(listener);
+  display().listeners.add(listener);
   return () => {
-    listeners.delete(listener);
+    display().listeners.delete(listener);
   };
 }
 
 export function getDisplayedTimeline(): DisplayedTimeline | null {
-  return current?.snapshot ?? null;
+  return display().current?.snapshot ?? null;
 }

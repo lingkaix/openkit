@@ -10,7 +10,7 @@ import {
   TurnSchema,
   WorkspaceRecordSchema,
 } from '@openkit/protocol';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
@@ -7529,4 +7529,101 @@ describe('Archived Workspace conversation composer', () => {
     expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
     expect(submit).not.toHaveBeenCalled();
   });
+});
+
+it('keeps the open Thread, unsent text and selected file when the same person reconnects', async () => {
+  const user = userEvent.setup();
+  const path = `/w/${THREAD.owner.workspaceId}/t/${THREAD.id}`;
+  const rows = await makeClient().operations['workspace.list']({});
+  const list = vi.fn().mockResolvedValue(rows);
+  const client = makeClient({ 'workspace.list': list });
+  renderApp(path, client, undefined, threadRouteState('chat'));
+  const message = await screen.findByRole('textbox', { name: 'Message' });
+  await user.type(message, 'My unsent message');
+  await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
+  const file = new File(['local'], 'notes.txt', { type: 'text/plain' });
+  await user.upload(document.querySelector('input[type=file]') as HTMLInputElement, file);
+  const remove = await screen.findByRole('button', { name: 'Remove file notes.txt' });
+  const offline = new TypeError('Failed to fetch');
+  list.mockRejectedValue(offline);
+  vi.mocked(client.core.meta).mockRejectedValue(offline);
+  focusManager.setFocused(false);
+  focusManager.setFocused(true);
+  await screen.findByText('Offline', undefined, { timeout: 5000 });
+  expect(message).toBeInTheDocument();
+  expect(remove).toBeInTheDocument();
+  list.mockResolvedValue(rows);
+  vi.mocked(client.core.meta).mockResolvedValue(await makeClient().core.meta());
+  const reads = list.mock.calls.length;
+  await user.click(screen.getByRole('button', { name: 'Try again' }));
+  await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(reads));
+  await waitFor(() => expect(screen.queryByText('Offline')).toBeNull());
+  expect(screen.getByRole('textbox', { name: 'Message' })).toBe(message);
+  expect(message).toHaveValue('My unsent message');
+  expect(screen.getByRole('button', { name: 'Remove file notes.txt' })).toBe(remove);
+});
+
+function ThreadHistory({ path }: { path: string }) {
+  const navigate = useNavigate();
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() =>
+          navigate(path, {
+            state: {
+              candidateInput: {
+                workspaceId: THREAD.owner.workspaceId,
+                threadId: THREAD.id,
+                artifactId: 'art_00000000-0000-7000-8000-000000000001',
+                artifactVersion: 1,
+                contentDigest: `sha256:${'a'.repeat(64)}`,
+              },
+            },
+          })
+        }
+      >
+        Open candidate
+      </button>
+      <button type="button" onClick={() => navigate('/new')}>
+        Leave Thread
+      </button>
+      <button type="button" onClick={() => navigate(-1)}>
+        Previous page
+      </button>
+    </>
+  );
+}
+
+it('Back opens a shared Thread with only the current visit’s route state', async () => {
+  const user = userEvent.setup();
+  const path = `/w/${THREAD.owner.workspaceId}/t/${THREAD.id}`;
+  const rows = await makeClient().operations['workspace.list']({});
+  const list = vi.fn().mockResolvedValue(rows);
+  const client = makeClient({
+    'workspace.list': list,
+    'artifact.version-read': vi.fn().mockRejectedValue(new Error('Unavailable')),
+  });
+
+  renderApp('/new', client, undefined, undefined, <ThreadHistory path={path} />);
+  await screen.findByRole('textbox', { name: 'Message' });
+  await user.click(screen.getByText('Open candidate'));
+  await screen.findByText(/selected candidate is unavailable or has changed. Return/);
+  await user.click(screen.getByText('Leave Thread'));
+  await screen.findByRole('textbox', { name: 'Message' });
+  list.mockResolvedValue({
+    items: rows.items.map((row) => ({
+      ...row,
+      ownerUserId: 'usr_00000000-0000-7000-8000-000000000002',
+    })),
+  });
+  const input = screen.getByRole('textbox', { name: 'Message' });
+  focusManager.setFocused(false);
+  focusManager.setFocused(true);
+  await waitFor(() => expect(input).not.toBeInTheDocument());
+  await screen.findByRole('textbox', { name: 'Message' });
+  await user.click(screen.getByText('Previous page'));
+  await screen.findByRole('heading', { name: THREAD.name });
+  await waitFor(() => expect(screen.getByRole('textbox', { name: 'Message' })).toBeEnabled());
+  expect(screen.queryByText(/selected candidate is unavailable/)).toBeNull();
 });

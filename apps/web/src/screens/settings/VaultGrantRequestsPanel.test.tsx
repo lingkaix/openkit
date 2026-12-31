@@ -2,12 +2,12 @@ import type { VaultGrantRequestTerms, VaultGrantRequestView } from '@openkit/app
 import type { CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { deferred } from '../../test/deferred';
+import { AccountScope } from '../account/AccountScope';
 import { useAccountMutation } from '../account/session';
 import { approval, dashboard, ITEM } from '../chat/timeline/__fixtures__/tw57fix';
 import { VaultGrantRequestsPanel } from './VaultGrantRequestsPanel';
@@ -271,6 +271,18 @@ it('rejects secret-shaped request fields before operation or mutation-cache admi
   expect(document.body.textContent).not.toContain(canary);
 });
 
+function SignIn() {
+  const account = useAccountMutation();
+  return (
+    <button
+      type="button"
+      onClick={() => account.mutate({ operation: 'signIn', email: '', password: '', name: '' })}
+    >
+      Sign in
+    </button>
+  );
+}
+
 it('rechecks private request reads after account transition and cached remount without reviving departed work', async () => {
   const currentThreadId = allocateEntityId('th');
   const previous = {
@@ -325,46 +337,24 @@ it('rechecks private request reads after account transition and cached remount w
     },
     operations,
   } as unknown as CoreClient;
-  const wrapper = ({ children }: { children: ReactNode }) => (
+  const tree = (key: number) => (
     <QueryClientProvider client={cache}>
-      <CoreClientProvider client={client}>{children}</CoreClientProvider>
+      <CoreClientProvider client={client}>
+        <AccountScope>
+          <SignIn />
+          <VaultGrantRequestsPanel key={key} references={references} workspaceId={WORKSPACE_ID} />
+        </AccountScope>
+      </CoreClientProvider>
     </QueryClientProvider>
   );
-  const account = renderHook(() => useAccountMutation(), { wrapper });
-  const mount = () =>
-    render(<VaultGrantRequestsPanel references={references} workspaceId={WORKSPACE_ID} />, {
-      wrapper,
-    });
-  const previousView = mount();
+  const page = render(tree(0));
   await userEvent.click(await screen.findByRole('button', { name: 'Issue approved grant' }));
   await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
   await waitFor(() => expect(operations['vault.grant-issue']).toHaveBeenCalledTimes(1));
-  const mutation = cache
-    .getMutationCache()
-    .getAll()
-    .find((entry) => entry.state.status === 'pending');
-  expect(mutation).toBeDefined();
-  await act(async () => {
-    await account.result.current.mutateAsync({
-      operation: 'signIn',
-      email: '',
-      password: '',
-      name: '',
-    });
-  });
-  previousView.unmount();
-  const currentView = mount();
+  await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
   expect(screen.queryByText('apr_previous_account')).not.toBeInTheDocument();
   expect(screen.queryByText('Previous private Thread')).not.toBeInTheDocument();
   expect(screen.getByRole('button', { name: /Requested credential/ })).toBeDisabled();
-  expect(
-    JSON.stringify(
-      cache
-        .getQueryCache()
-        .getAll()
-        .map((entry) => entry.state)
-    )
-  ).not.toContain('apr_previous_account');
   await act(async () => {
     threadRead.resolve(currentThreads);
   });
@@ -375,8 +365,7 @@ it('rechecks private request reads after account transition and cached remount w
   const departedRead = requestRead;
   threadRead = deferred<typeof currentThreads>();
   requestRead = deferred<typeof currentRows>();
-  currentView.unmount();
-  mount();
+  page.rerender(tree(1));
   await waitFor(() => expect(operations['thread.list']).toHaveBeenCalledTimes(3));
   expect(screen.queryByRole('button', { name: 'Review exact effect' })).not.toBeInTheDocument();
   expect(screen.queryByText('apr_current_account')).not.toBeInTheDocument();
@@ -388,14 +377,6 @@ it('rechecks private request reads after account transition and cached remount w
   });
   expect(screen.queryByRole('button', { name: 'Review exact effect' })).not.toBeInTheDocument();
   expect(screen.queryByText('apr_current_account')).not.toBeInTheDocument();
-  expect(
-    JSON.stringify(
-      cache
-        .getQueryCache()
-        .getAll()
-        .map((entry) => entry.state)
-    )
-  ).not.toContain('apr_current_account');
   await act(async () => {
     threadRead.resolve(currentThreads);
   });
@@ -407,11 +388,13 @@ it('rechecks private request reads after account transition and cached remount w
   });
   await screen.findByRole('button', { name: 'Review exact effect' });
   expect(screen.getByRole('button', { name: /Requested credential/ })).toBeEnabled();
+  // The late answer to the person before changes nothing that the current person sees.
   await act(async () => {
     issue.resolve({ ...previous, grantId: GRANT_ID });
+    await new Promise((resolve) => setTimeout(resolve, 50));
   });
-  await waitFor(() => expect(mutation?.state.status).toBe('success'));
-  expect(cache.getMutationCache().getAll()).toContain(mutation);
+  expect(screen.getByRole('button', { name: 'Review exact effect' })).toBeVisible();
+  expect(screen.getByRole('button', { name: /Requested credential/ })).toBeEnabled();
   expect(operations['vault.grant-issue']).toHaveBeenCalledTimes(1);
   expect(operations['vault.grant-request-list']).toHaveBeenCalledTimes(3);
   expect(screen.queryByText('apr_previous_account')).not.toBeInTheDocument();

@@ -1,15 +1,18 @@
 import { OPERATION_DEFINITIONS, type OperationDefinition } from '@openkit/app-api-schemas';
 import type { Query, QueryClient, QueryKey } from '@tanstack/react-query';
+import { defineAccountState } from './generation';
 
 const OPERATION_PATH_PREFIX = '/api/app/operations/';
 const ARCHIVE_DOWNLOAD_PATTERN = /^\/api\/app\/workspaces\/([^/]+)\/exports\/[^/]+\/archive$/;
 const TURN_EVENTS_PATTERN = /^\/api\/workspaces\/([^/]+)\/threads\//;
 
-const controllers = new Map<string, AbortController>();
-const halted = new Set<string>();
-const pendingLeaves = new Set<string>();
-const watched = new WeakSet<QueryClient>();
-const watchedRefs = new Set<WeakRef<QueryClient>>();
+const leave = defineAccountState(() => ({
+  controllers: new Map<string, AbortController>(),
+  halted: new Set<string>(),
+  pendingLeaves: new Set<string>(),
+  watched: new WeakSet<QueryClient>(),
+  watchedRefs: new Set<WeakRef<QueryClient>>(),
+}));
 
 function leaveAbortError(): DOMException {
   return new DOMException('Workspace leave cancelled this read.', 'AbortError');
@@ -22,37 +25,37 @@ export function queryKeyIncludesWorkspace(queryKey: QueryKey, workspaceId: strin
 
 /** True after leave starts and until that Workspace is readable again. */
 export function workspaceReadsHalted(workspaceId: string): boolean {
-  return halted.has(workspaceId);
+  return leave().halted.has(workspaceId);
 }
 
 function scopeController(workspaceId: string): AbortController {
-  const current = controllers.get(workspaceId);
+  const current = leave().controllers.get(workspaceId);
   if (current && !current.signal.aborted) return current;
   const next = new AbortController();
-  controllers.set(workspaceId, next);
+  leave().controllers.set(workspaceId, next);
   return next;
 }
 
 /**
  * Combines a query's AbortSignal with its Workspace leave controller, or throws immediately
- * when reads for that Workspace are halted.
+ * when reads for that Workspace are leave().halted.
  */
 export function workspaceReadSignal(workspaceId: string, signal?: AbortSignal): AbortSignal {
   signal?.throwIfAborted();
-  if (halted.has(workspaceId)) throw leaveAbortError();
+  if (leave().halted.has(workspaceId)) throw leaveAbortError();
   const scope = scopeController(workspaceId);
   return signal ? AbortSignal.any([signal, scope.signal]) : scope.signal;
 }
 
 /** Abort in-flight reads for one Workspace and refuse new ones. */
 export function haltWorkspaceReads(workspaceId: string): void {
-  halted.add(workspaceId);
-  controllers.get(workspaceId)?.abort(leaveAbortError());
+  leave().halted.add(workspaceId);
+  leave().controllers.get(workspaceId)?.abort(leaveAbortError());
   const filter = workspaceQueryFilter(workspaceId);
-  for (const ref of watchedRefs) {
+  for (const ref of leave().watchedRefs) {
     const queryClient = ref.deref();
     if (!queryClient) {
-      watchedRefs.delete(ref);
+      leave().watchedRefs.delete(ref);
       continue;
     }
     void queryClient.cancelQueries(filter, { revert: true });
@@ -61,20 +64,20 @@ export function haltWorkspaceReads(workspaceId: string): void {
 
 /** Starts a pending Workspace leave so selection or stale discovery cannot reopen reads. */
 export function beginWorkspaceLeave(workspaceId: string): void {
-  pendingLeaves.add(workspaceId);
+  leave().pendingLeaves.add(workspaceId);
   haltWorkspaceReads(workspaceId);
 }
 
-/** Settles a confirmed departure while keeping reads halted until fresh admission. */
+/** Settles a confirmed departure while keeping reads leave().halted until fresh admission. */
 export function completeWorkspaceLeave(workspaceId: string): void {
-  pendingLeaves.delete(workspaceId);
+  leave().pendingLeaves.delete(workspaceId);
 }
 
 /** Allow reads for one Workspace after a non-departing leave failure or fresh admission. */
 export function resumeWorkspaceReads(workspaceId: string): void {
-  pendingLeaves.delete(workspaceId);
-  halted.delete(workspaceId);
-  if (controllers.get(workspaceId)?.signal.aborted) controllers.delete(workspaceId);
+  leave().pendingLeaves.delete(workspaceId);
+  leave().halted.delete(workspaceId);
+  if (leave().controllers.get(workspaceId)?.signal.aborted) leave().controllers.delete(workspaceId);
 }
 
 /**
@@ -89,24 +92,22 @@ export function admitWorkspaceReads(
 ): void {
   for (const item of items) {
     const id = item.workspace.id;
-    if (item.membershipStatus === 'active' && halted.has(id) && !pendingLeaves.has(id)) {
+    if (
+      item.membershipStatus === 'active' &&
+      leave().halted.has(id) &&
+      !leave().pendingLeaves.has(id)
+    ) {
       resumeWorkspaceReads(id);
     }
   }
 }
 
-/** Clears settled departed-Workspace holds when the authenticated account session changes. */
-export function resetDepartedWorkspaces(): void {
-  for (const workspaceId of [...halted]) {
-    if (!pendingLeaves.has(workspaceId)) resumeWorkspaceReads(workspaceId);
-  }
-}
-
-/** Cancel a refetch that starts while this Workspace's reads are halted. */
+/** Cancel a refetch that starts while this Workspace's reads are leave().halted. */
 export function watchWorkspaceLeave(queryClient: QueryClient): void {
-  if (watched.has(queryClient)) return;
-  watched.add(queryClient);
-  watchedRefs.add(new WeakRef(queryClient));
+  const { halted } = leave();
+  if (leave().watched.has(queryClient)) return;
+  leave().watched.add(queryClient);
+  leave().watchedRefs.add(new WeakRef(queryClient));
   queryClient.getQueryCache().subscribe((event) => {
     if (event.type !== 'updated' || event.query.state.fetchStatus !== 'fetching') return;
     const workspaceId = event.query.queryKey.find(
@@ -115,7 +116,7 @@ export function watchWorkspaceLeave(queryClient: QueryClient): void {
     if (!workspaceId) return;
     const query = event.query;
     queueMicrotask(() => {
-      if (workspaceReadsHalted(workspaceId) && query.state.fetchStatus === 'fetching') {
+      if (halted.has(workspaceId) && query.state.fetchStatus === 'fetching') {
         void query.cancel({ revert: true });
       }
     });
@@ -172,7 +173,7 @@ export function bindWorkspaceFetch(base: typeof fetch): typeof fetch {
     const workspaceId = readOperationWorkspaceId(url, init);
     if (!workspaceId) return base(input, init);
     if (init?.signal?.aborted) return Promise.reject(init.signal.reason ?? leaveAbortError());
-    if (halted.has(workspaceId)) return Promise.reject(leaveAbortError());
+    if (leave().halted.has(workspaceId)) return Promise.reject(leaveAbortError());
     const scope = scopeController(workspaceId);
     const signal = init?.signal ? AbortSignal.any([init.signal, scope.signal]) : scope.signal;
     return base(input, { ...init, signal });

@@ -7,6 +7,8 @@ import { QueryClient } from '@tanstack/react-query';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { deferred } from '../../test/deferred';
+import { deniedCommands } from '../../test/observed-commands';
 import type { ConfigEntityKey, ConfigFieldHorizon } from './config-draft';
 import { settingsKeys } from './data';
 import { renderScreen } from './gateway-test-support';
@@ -1349,8 +1351,8 @@ describe('Gateway deployment-admin workflow', () => {
     expect(within(card).queryByText('Fresh')).not.toBeInTheDocument();
     expect(card.querySelector('time')?.getAttribute('dateTime')).toBe(first);
 
-    vi.mocked(client.operations['local-ai.enable']).mockRejectedValueOnce(
-      new ApiCallError(403, 'denied')
+    vi.mocked(client.operations['local-ai.enable']).mockImplementationOnce(
+      deniedCommands(queryClient, new ApiCallError(403, 'denied'))['local-ai.enable']
     );
     localStatus.mockRejectedValueOnce(new ApiCallError(403, 'denied'));
     await user.click(within(card).getByRole('switch', { name: 'I accept the model license' }));
@@ -1386,10 +1388,13 @@ describe('Gateway deployment-admin workflow', () => {
             },
           ],
         }),
-        'local-ai.disable': vi.fn().mockRejectedValue(new ApiCallError(403, 'private llm denial')),
+        'local-ai.disable': vi.fn(),
       },
     });
-    renderScreen(client);
+    const { queryClient } = renderScreen(client);
+    vi.mocked(client.operations['local-ai.disable']).mockImplementation(
+      deniedCommands(queryClient, new ApiCallError(403, 'private llm denial'))['local-ai.disable']
+    );
     await screen.findByText('Local Small LLM');
     const card = screen.getByText('Local Small LLM').parentElement as HTMLElement;
     expect(await within(card).findByText(/ready/)).toBeInTheDocument();
@@ -4244,8 +4249,9 @@ describe('Gateway save feedback during verification', () => {
         return PROVIDERS;
       });
     const client = makeClient({ listProviders, operations });
-    renderScreen(client);
+    const { queryClient } = renderScreen(client);
     return {
+      queryClient,
       user: userEvent.setup(),
       listProviders,
       resume,
@@ -4261,11 +4267,25 @@ describe('Gateway save feedback during verification', () => {
     };
   }
 
+  function setupRefusedApply(operations: Record<string, unknown> = {}) {
+    const apply = vi.fn();
+    const page = setup({ ...operations, 'config.apply': apply });
+    apply.mockImplementation(
+      deniedCommands(page.queryClient, new ApiCallError(403, 'private diagnostic'))['config.apply']
+    );
+    return { ...page, apply };
+  }
+
   it.each([401, 403])(
     'reports a rejected key save after HTTP %s without retaining or resending the value',
     async (status) => {
-      const save = vi.fn().mockRejectedValue(new ApiCallError(status, 'private diagnostic'));
-      const { user, verify } = setup({ 'vault.provider-api-key-set': save });
+      const save = vi.fn();
+      const { user, verify, queryClient } = setup({ 'vault.provider-api-key-set': save });
+      save.mockImplementation(
+        deniedCommands(queryClient, new ApiCallError(status, 'private diagnostic'))[
+          'vault.provider-api-key-set'
+        ]
+      );
       const input = await screen.findByLabelText('Provider API key');
       await user.type(input, 'synthetic-input');
       await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
@@ -4283,12 +4303,10 @@ describe('Gateway save feedback during verification', () => {
   );
 
   it('reserves a key submission before another press can reuse the same input', async () => {
-    let refuse!: (error: Error) => void;
-    const pending = new Promise<never>((_, reject) => {
-      refuse = reject;
-    });
-    const save = vi.fn().mockReturnValue(pending);
-    const { user, verify } = setup({ 'vault.provider-api-key-set': save });
+    const { promise, resolve: refuse } = deferred<ApiCallError>();
+    const save = vi.fn();
+    const { user, verify, queryClient } = setup({ 'vault.provider-api-key-set': save });
+    save.mockImplementation(deniedCommands(queryClient, promise)['vault.provider-api-key-set']);
     await user.type(await screen.findByLabelText('Provider API key'), 'synthetic-input');
     const button = screen.getByRole('button', { name: 'Save or Replace API key' });
     await act(async () => {
@@ -4303,12 +4321,9 @@ describe('Gateway save feedback during verification', () => {
   });
 
   it('restores each refused save to its own Provider row after one verification', async () => {
-    let refuse!: (error: Error) => void;
-    const pending = new Promise<never>((_, reject) => {
-      refuse = reject;
-    });
-    const save = vi.fn().mockReturnValue(pending);
-    const { user, listProviders, resume } = setup({
+    const { promise, resolve: refuse } = deferred<ApiCallError>();
+    const save = vi.fn();
+    const { user, listProviders, resume, queryClient } = setup({
       'vault.provider-api-key-set': save,
       'diagnostics.app': vi.fn().mockResolvedValue({
         ...DIAGNOSTICS,
@@ -4321,6 +4336,7 @@ describe('Gateway save feedback during verification', () => {
         },
       }),
     });
+    save.mockImplementation(deniedCommands(queryClient, promise)['vault.provider-api-key-set']);
     const rows = ['Demo provider', 'Second'];
     for (const name of rows) {
       const row = within(await screen.findByRole('region', { name }));
@@ -4359,8 +4375,7 @@ describe('Gateway save feedback during verification', () => {
       kind: 'gateway',
       instanceId: 'default',
     };
-    const apply = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
-    const { user, verify } = setup({
+    const { user, verify, apply } = setupRefusedApply({
       'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
       'config.read': vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) =>
         key.kind === 'gateway'
@@ -4371,7 +4386,6 @@ describe('Gateway save feedback during verification', () => {
             })
           : defaultProviderRead(key)
       ),
-      'config.apply': apply,
     });
     await user.click(await screen.findByRole('button', { name: 'Edit route' }));
     const routes = await screen.findByLabelText('Ordered routes JSON');
@@ -4399,8 +4413,7 @@ describe('Gateway save feedback during verification', () => {
       kind: 'gateway',
       instanceId: 'default',
     };
-    const apply = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
-    const { user, verify } = setup({
+    const { user, verify, apply } = setupRefusedApply({
       'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
       'config.read': vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) =>
         key.kind === 'gateway'
@@ -4411,7 +4424,6 @@ describe('Gateway save feedback during verification', () => {
             })
           : defaultProviderRead(key)
       ),
-      'config.apply': apply,
     });
     await user.click(await screen.findByRole('button', { name: /Title model/ }));
     await user.click(await screen.findByRole('option', { name: 'Tier' }));
@@ -4472,10 +4484,8 @@ describe('Gateway save feedback during verification', () => {
   });
 
   it('shows a refused removal on the original provider after verification', async () => {
-    const apply = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
-    const { user, verify } = setup({
+    const { user, verify, apply } = setupRefusedApply({
       'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
-      'config.apply': apply,
     });
     const card = await screen.findByRole('region', { name: 'Demo provider' });
     vi.spyOn(window, 'confirm').mockReturnValue(true);
@@ -4488,8 +4498,7 @@ describe('Gateway save feedback during verification', () => {
   });
 
   it('keeps an unsaved provider draft after its creation is refused', async () => {
-    const apply = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
-    const { user, verify } = setup({ 'config.apply': apply });
+    const { user, verify, apply } = setupRefusedApply();
     await user.click(await screen.findByText('Add a Provider profile manually'));
     await user.type(screen.getByLabelText('Provider id'), 'sample');
     await user.type(screen.getByLabelText('Provider display name'), 'Sample provider');

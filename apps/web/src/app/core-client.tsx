@@ -1,21 +1,30 @@
-import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import {
+  CONVERSATION_FILE_MEDIA_TYPE,
+  MAX_CONVERSATION_FILE_METADATA_BYTES,
+  OPERATION_DEFINITIONS,
+} from '@openkit/app-api-schemas';
 import { type CoreClient, createCoreClient } from '@openkit/core-client';
-import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useQuery } from '@tanstack/react-query';
 import {
   createContext,
   type ReactNode,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from 'react';
+import { markObservedOwnersUnverified, type ObservedCommandScope } from '../primitives';
 import {
-  isObservedAccessDenied,
-  markObservedOwnersUnverified,
-  type ObservedCommandScope,
-} from '../primitives';
+  AccountProvider,
+  type AccountVisit,
+  accountAdmissionKey,
+  isUnauthenticated,
+  useAccountChanging,
+  useAccountVisit,
+} from '../screens/account/AccountScope';
 import { bindWorkspaceFetch, watchWorkspaceLeave } from '../screens/account/leave-scope';
 import {
   type ConnectionPosture,
@@ -38,6 +47,7 @@ export type ConnectionFailureKind = 'reconnecting' | 'busy' | 'out-of-date';
 
 /** One live transport failure and the exact retry action that owns it. */
 interface ConnectionFailure {
+  visit: AccountVisit;
   owner: object;
   retry: () => void;
   kind: ConnectionFailureKind;
@@ -102,146 +112,60 @@ function commandScopes(
   return [{ kind: 'all' }];
 }
 
-/** Routes one canonical command's transport denial through the observed-state owner. */
-function wrapCommandMethod<Input, Options extends unknown[], Result>(
-  operation: string,
-  method: (input: Input, ...options: Options) => Promise<Result>,
-  queryClient: QueryClient
-): (input: Input, ...options: Options) => Promise<Result> {
-  return async (input, ...options) => {
-    try {
-      return await method(input, ...options);
-    } catch (error) {
-      if (isObservedAccessDenied(error)) {
-        markObservedOwnersUnverified(
-          queryClient,
-          commandScopes(operation, input, (error as { status: number }).status)
-        );
+async function commandInput(url: URL, init?: RequestInit) {
+  const body = init?.body;
+  if (typeof body === 'string') return JSON.parse(body);
+  if (
+    body instanceof Blob &&
+    new Headers(init?.headers).get('content-type') === CONVERSATION_FILE_MEDIA_TYPE
+  ) {
+    const prefix = await body.slice(0, 4).arrayBuffer();
+    const size = new DataView(prefix).getUint32(0);
+    if (size <= MAX_CONVERSATION_FILE_METADATA_BYTES)
+      return JSON.parse(await body.slice(4, size + 4).text());
+    return null;
+  }
+  return Object.fromEntries(url.searchParams);
+}
+
+/** Denied commands invalidate the same observed scopes for JSON and file submissions. */
+export function bindObservedCommands(base: typeof fetch, queries: QueryClient): typeof fetch {
+  return async (input, init) => {
+    const response = await base(input, init);
+    if (response.status === 401 || response.status === 403) {
+      const url = new URL(input instanceof Request ? input.url : input, location.href);
+      const operation = url.pathname.split('/api/app/operations/')[1];
+      if (operation && operationDenialMetadata[operation]?.mutating) {
+        const value =
+          response.status === 401 ? null : await commandInput(url, init).catch(() => null);
+        markObservedOwnersUnverified(queries, commandScopes(operation, value, response.status));
       }
-      throw error;
     }
+    return response;
   };
 }
 
-/** Lazily wraps command methods so transport denial reaches the observed-state owner. */
-function wrapCommandOperations(
-  operations: CoreClient['operations'],
-  queryClient: QueryClient
-): CoreClient['operations'] {
-  const wrapped = new Map<unknown, unknown>();
-  return new Proxy(operations, {
-    get(target, property, receiver) {
-      const method = Reflect.get(target, property, receiver) as unknown;
-      const definition =
-        typeof property === 'string' ? operationDenialMetadata[property] : undefined;
-      if (typeof method !== 'function' || definition?.mutating !== true) return method;
-      if (!wrapped.has(property)) {
-        wrapped.set(
-          property,
-          wrapCommandMethod(
-            String(property),
-            method as (input: unknown, ...options: unknown[]) => Promise<unknown>,
-            queryClient
-          )
-        );
-      }
-      return wrapped.get(property);
-    },
-  }) as CoreClient['operations'];
-}
-
-/** Lazily wraps binary write methods that use the same canonical operations. */
-function wrapFileCommandClient<Client extends object>(
-  fileClient: Client,
-  commandOperations: Readonly<Record<string, string>>,
-  queryClient: QueryClient
-): Client {
-  const wrapped = new Map<unknown, unknown>();
-  return new Proxy(fileClient, {
-    get(target, property, receiver) {
-      const operation = typeof property === 'string' ? commandOperations[property] : undefined;
-      const method = Reflect.get(target, property, receiver) as unknown;
-      if (!operation || typeof method !== 'function') return method;
-      if (!wrapped.has(property)) {
-        wrapped.set(
-          property,
-          wrapCommandMethod(
-            operation,
-            method as (input: unknown, ...options: unknown[]) => Promise<unknown>,
-            queryClient
-          )
-        );
-      }
-      return wrapped.get(property);
-    },
+function browserClient(visit: AccountVisit) {
+  const baseUrl = import.meta.env.VITE_CORE_BASE_URL ?? '';
+  visit.connect(async (signal) => {
+    try {
+      const caller = await createCoreClient({ baseUrl, signal }).operations['caller.read']({});
+      return caller.userId;
+    } catch (error) {
+      if (isUnauthenticated(error)) return null;
+      throw error;
+    }
   });
-}
-
-const artifactFileCommands = {
-  commitVersion: 'artifact.version-file-commit',
-  import: 'artifact.import',
-} as const;
-
-const conversationFileCommands = { submit: 'conversation.submit' } as const;
-
-/** Lazily scopes only command surfaces; unrelated client members remain untouched. */
-function withObservedCommandDenials(client: CoreClient, queryClient: QueryClient): CoreClient {
-  let operations: CoreClient['operations'] | null = null;
-  let artifactFiles: CoreClient['artifactFiles'] | null = null;
-  let conversationFiles: CoreClient['conversationFiles'] | null = null;
-  return new Proxy(client, {
-    get(target, property, receiver) {
-      if (property === 'operations') {
-        if (!operations) {
-          operations = wrapCommandOperations(
-            Reflect.get(target, property, receiver) as CoreClient['operations'],
-            queryClient
-          );
-        }
-        return operations;
-      }
-      if (property === 'artifactFiles') {
-        if (!artifactFiles) {
-          artifactFiles = wrapFileCommandClient(
-            Reflect.get(target, property, receiver) as CoreClient['artifactFiles'],
-            artifactFileCommands,
-            queryClient
-          );
-        }
-        return artifactFiles;
-      }
-      if (property === 'conversationFiles') {
-        if (!conversationFiles) {
-          conversationFiles = wrapFileCommandClient(
-            Reflect.get(target, property, receiver) as CoreClient['conversationFiles'],
-            conversationFileCommands,
-            queryClient
-          );
-        }
-        return conversationFiles;
-      }
-      return Reflect.get(target, property, receiver);
-    },
+  const transport = bindWorkspaceFetch(globalThis.fetch.bind(globalThis));
+  return createCoreClient({
+    baseUrl,
+    fetch: bindObservedCommands(visit.bindFetch(transport), visit.queries),
   });
-}
-
-let defaultClient: CoreClient | null = null;
-
-/** The process-wide client, created against the dev-proxied `/api` origin. */
-export function getDefaultCoreClient(): CoreClient {
-  if (!defaultClient) {
-    defaultClient = createCoreClient({
-      baseUrl: import.meta.env.VITE_CORE_BASE_URL ?? '',
-      fetch: bindWorkspaceFetch(globalThis.fetch.bind(globalThis)),
-    });
-  }
-  return defaultClient;
 }
 
 /**
  * Provides the composed Core client and app-wide transport failure posture.
- * This provider must stay inside `QueryClientProvider` because command denial
- * verification is owned by that query cache.
+ * The first visit uses the supplied query client or one provided by the caller.
  *
  * @param client Composed client used by all descendant data hooks.
  * @param children React descendants that consume the client.
@@ -250,12 +174,30 @@ export function getDefaultCoreClient(): CoreClient {
 export function CoreClientProvider({
   client,
   children,
+  queryClient,
 }: {
-  client: CoreClient;
+  queryClient?: QueryClient;
+  client?: CoreClient | undefined;
   children: ReactNode;
 }) {
-  const queryClient = useQueryClient();
-  watchWorkspaceLeave(queryClient);
+  return (
+    <AccountProvider queryClient={queryClient}>
+      <CoreBindings client={client}>{children}</CoreBindings>
+    </AccountProvider>
+  );
+}
+
+function CoreBindings({
+  client,
+  children,
+}: {
+  client: CoreClient | undefined;
+  children: ReactNode;
+}) {
+  const visit = useAccountVisit();
+  const scopedClient = useMemo(() => client ?? browserClient(visit), [client, visit]);
+  useEffect(() => visit.watch(scopedClient), [visit, scopedClient]);
+  watchWorkspaceLeave(visit.queries);
   const [failure, setFailure] = useState<ConnectionFailure | null>(null);
   const report = useCallback(
     (
@@ -264,18 +206,17 @@ export function CoreClientProvider({
       kind: ConnectionFailureKind = 'reconnecting',
       retryAfterSeconds: number | null = null
     ) => {
-      setFailure({ owner, retry, kind, retryAfterSeconds });
+      setFailure({ visit, owner, retry, kind, retryAfterSeconds });
     },
-    []
+    [visit]
   );
   const clear = useCallback((owner: object) => {
     setFailure((current) => (current?.owner === owner ? null : current));
   }, []);
-  const scopedClient = useMemo(
-    () => withObservedCommandDenials(client, queryClient),
-    [client, queryClient]
+  const connectionFailure = useMemo(
+    () => ({ failure: failure?.visit === visit ? failure : null, report, clear }),
+    [clear, failure, report, visit]
   );
-  const connectionFailure = useMemo(() => ({ failure, report, clear }), [clear, failure, report]);
 
   return (
     <CoreClientContext.Provider value={scopedClient}>
@@ -291,6 +232,13 @@ export function useCoreClient(): CoreClient {
   const client = useContext(CoreClientContext);
   if (!client) throw new Error('useCoreClient must be used within CoreClientProvider');
   return client;
+}
+
+/** Admission and discovery share the same identity decision. */
+export function useWorkspaceCheck() {
+  const visit = useAccountVisit();
+  const client = useCoreClient();
+  return (signal: AbortSignal) => visit.workspaces(client, signal);
 }
 
 /** The mounted client, or null where a timeline fold is rendered outside the provider. */
@@ -355,6 +303,13 @@ export function useConnection(): Connection {
   const client = useCoreClient();
   const stream = useConnectionFailure();
   const online = useBrowserOnline();
+  const visit = useAccountVisit();
+  const cache = visit.queries.getQueryCache();
+  const disconnected = useSyncExternalStore(
+    useCallback((notify: () => void) => cache.subscribe(notify), [cache]),
+    () => visit.queries.getQueryState(accountAdmissionKey)?.error instanceof TypeError
+  );
+  const offline = useAccountChanging() || disconnected;
   const loadedAt = useRef<number | null>(null);
   const query = useQuery({
     queryKey: ['core', 'meta'],
@@ -378,7 +333,7 @@ export function useConnection(): Connection {
   if (!online) posture = 'offline';
   else if (streamKind === 'out-of-date') posture = 'out-of-date';
   else if (probeBusy || streamKind === 'busy') posture = 'busy';
-  else if (query.isError) posture = 'unreachable';
+  else if (query.isError || offline) posture = 'unreachable';
   else if (streamKind === 'reconnecting') posture = 'reconnecting';
   else if (checking) posture = 'checking';
   const retryAfterSeconds =
@@ -399,6 +354,9 @@ export function useConnection(): Connection {
     lastLoadedAt: loadedAt.current,
     retryAfterSeconds,
     retry: () => {
+      if (offline) visit.retryAccountCheck();
+      if (disconnected)
+        void visit.queries.refetchQueries({ queryKey: accountAdmissionKey, exact: true });
       void query.refetch();
       stream.failure?.retry();
     },

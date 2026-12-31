@@ -19,6 +19,8 @@ import {
   TextField,
 } from '../../primitives';
 import { useWorkspaceStore } from '../workspace-store';
+import { AccountScope, useAccountChanging, useAccountVisit } from './AccountScope';
+import { CHANGE_LIMIT_MS, notSentMessage } from './account-visit';
 import {
   type ChangePasswordIdentityState,
   ChangePasswordSection,
@@ -59,10 +61,29 @@ export function AccountFrame({ children }: { children: ReactNode }) {
 
 /** Stable account-admission progress shown only before any admission result exists. */
 function AccountChecking() {
+  const visit = useAccountVisit();
+  const changing = useAccountChanging();
+  const [retry, setRetry] = useState(false);
+  useEffect(() => {
+    if (!changing || retry) return;
+    const timer = setTimeout(() => setRetry(true), CHANGE_LIMIT_MS);
+    return () => clearTimeout(timer);
+  }, [changing, retry]);
+  if (changing && retry)
+    return (
+      <AccountReadFailure
+        retry={() => {
+          visit.retryAccountCheck();
+          setRetry(false);
+        }}
+      />
+    );
   return (
     <AccountFrame>
       <div className="text-center" role="status" aria-live="polite">
-        <p className="text-sm font-bold text-fg-strong">Checking account access…</p>
+        <p className="text-sm font-bold text-fg-strong">
+          {changing ? 'Signing in…' : 'Checking account access…'}
+        </p>
       </div>
     </AccountFrame>
   );
@@ -87,7 +108,15 @@ const NAME_LENGTH_SENTENCE =
   'Display name must contain at least one character and at most 256 Unicode code points.';
 
 /** Route setup immediately so its visit can accept the link while admission is pending. */
-export function AccountBoundary({
+export function AccountBoundary(props: Parameters<typeof Admission>[0]) {
+  return (
+    <AccountScope>
+      <Admission {...props} />
+    </AccountScope>
+  );
+}
+
+function Admission({
   children,
   registration = false,
   readFailureMessage,
@@ -105,7 +134,11 @@ export function AccountBoundary({
       </AccountFrame>
     );
   if (admission.isPending) return <AccountChecking />;
-  if (admission.isSuccess) return children;
+  if (
+    admission.isSuccess ||
+    (admission.data && admission.error instanceof TypeError && !readFailureMessage)
+  )
+    return children;
   if (isUnauthenticated(admission.error)) return <SignInScreen />;
   return (
     <AccountReadFailure
@@ -171,7 +204,7 @@ function AccountEntry({
   const [adminToken, setAdminToken] = useState('');
   const [consumePending, setConsumePending] = useState(false);
   const [consumeClosed, setConsumeClosed] = useState(false);
-  const [consumeFailure, setConsumeFailure] = useState<'recovery' | 'session' | null>(null);
+  const [consumeFailure, setConsumeFailure] = useState<string | null>(null);
   const mutation = useAccountMutation();
   const showingToken = adminToken.length > 0;
   const failure =
@@ -182,7 +215,7 @@ function AccountEntry({
       : mutation.error?.message;
   const formBusy = mutation.isPending || consumePending;
 
-  /** Submits live form values as one immediate request and clears password after failure. */
+  /** Clear the password on submit, before a successful sign-in can unmount the form. */
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (showingToken || formBusy) return;
@@ -197,8 +230,8 @@ function AccountEntry({
       name,
       password,
     };
+    setPassword('');
     mutation.mutate(request, {
-      onSettled: () => setPassword(''),
       onError: (error, variables) => {
         if (variables.operation !== 'signUp') return;
         if (isServerBootstrapRequired(error)) setMode('owner');
@@ -220,8 +253,14 @@ function AccountEntry({
       mutation.reset();
       setAdminToken(issued);
     } catch (error) {
-      setConsumeClosed(true);
-      setConsumeFailure(error instanceof BootstrapSessionPresentError ? 'session' : 'recovery');
+      const local = notSentMessage(error);
+      setConsumeClosed(!local);
+      setConsumeFailure(
+        local ??
+          (error instanceof BootstrapSessionPresentError
+            ? 'A session is already present on this browser. Sign out, then return to finish bootstrap. The bootstrap token will not be sent again.'
+            : 'This attempt did not finish. The bootstrap token will not be sent again. If the owner was created, sign in. A lost administrator token is recovered on a stopped server and does not reopen bootstrap.')
+      );
     } finally {
       input.token = '';
       input.password = '';
@@ -367,12 +406,7 @@ function AccountEntry({
                 {signingUp ? 'Signing up…' : 'Signing in…'}
               </p>
             ) : null}
-            {consumeFailure === 'session' ? (
-              <InlineAlert message="A session is already present on this browser. Sign out, then return to finish bootstrap. The bootstrap token will not be sent again." />
-            ) : null}
-            {consumeFailure === 'recovery' ? (
-              <InlineAlert message="This attempt did not finish. The bootstrap token will not be sent again. If the owner was created, sign in. A lost administrator token is recovered on a stopped server and does not reopen bootstrap." />
-            ) : null}
+            {consumeFailure && <InlineAlert message={consumeFailure} />}
             {mutation.isError &&
             !isServerBootstrapRequired(mutation.error) &&
             consumeFailure === null ? (
@@ -487,8 +521,8 @@ function AccountSection({
 }
 
 function displayNameFailure(error: unknown): string {
-  const origin = accountOriginFailure(error);
-  if (origin) return origin;
+  const reason = notSentMessage(error) ?? accountOriginFailure(error);
+  if (reason) return reason;
   if (error instanceof ApiCallError && error.status === 429) {
     return 'Too many attempts. Wait a little, then try again.';
   }
@@ -631,7 +665,7 @@ export function AccountScreen({
             );
           }}
         >
-          Sign out
+          {mutation.waitingToSignOut ? 'Waiting to sign out…' : 'Sign out'}
         </Button>
       </Card>
       {caller?.kind === 'session' ? (
@@ -646,7 +680,7 @@ export function AccountScreen({
           {displayNameSaved ? <p role="status">Display name saved.</p> : null}
         </>
       ) : null}
-      {mutation.isPending ? (
+      {mutation.isPending && !mutation.waitingToSignOut ? (
         <p role="status" aria-live="polite" className="text-sm text-fg-muted">
           Signing out…
         </p>
@@ -763,7 +797,12 @@ function SignIns({
       <h2 className="text-lg font-heading text-fg-strong">Browser sign-ins</h2>
       {end.isPending ? <p role="status">Ending sign-in…</p> : null}
       {end.isError ? (
-        <InlineAlert message="We couldn't confirm the change. Check your sign-ins before trying again." />
+        <InlineAlert
+          message={
+            notSentMessage(end.error) ??
+            "We couldn't confirm the change. Check your sign-ins before trying again."
+          }
+        />
       ) : null}
       {end.isSuccess ? (
         <p role="status">

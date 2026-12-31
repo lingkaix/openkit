@@ -7,6 +7,7 @@ import { axe } from 'vitest-axe';
 import { AppProviders } from '../../app/providers';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
+import { RequestNotSentError } from './account-visit';
 
 const offer = {
   workspaceId: 'ws_field',
@@ -209,6 +210,13 @@ it('retries a failed preview without making a decision', async () => {
   await user.click(screen.getByRole('button', { name: 'Try again' }));
   expect(await screen.findByText(/Field studies/)).toBeVisible();
   expect(operations['workspace.invitation-redeem']).not.toHaveBeenCalled();
+});
+
+it('says when accepting the invitation did not send a request', async () => {
+  const { operations, user } = openLink();
+  operations['workspace.invitation-redeem'].mockRejectedValueOnce(new RequestNotSentError());
+  await user.click(await screen.findByRole('button', { name: 'Accept' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/not sent/i);
 });
 
 it.each([unavailable, new TypeError('diagnostic')])(

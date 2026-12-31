@@ -38,6 +38,10 @@ function makeClient(
       meta: metaOk ? vi.fn().mockResolvedValue({}) : vi.fn().mockRejectedValue(new Error('down')),
     },
     operations: {
+      'caller.read': vi.fn().mockResolvedValue({
+        userId: USER,
+        credential: { kind: 'session', scope: null },
+      }),
       'credential.list': vi.fn().mockRejectedValue(
         new ApiCallError(403, 'Server-admin authority is required.', {
           code: 'forbidden',
@@ -73,7 +77,7 @@ function makeClient(
             workspace,
             isOwner: true,
             membershipRevision: 1,
-            ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+            ownerUserId: USER,
             registryRevision: 1,
           })),
         })
@@ -85,7 +89,7 @@ function makeClient(
               workspace,
               isOwner: true,
               membershipRevision: 1,
-              ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+              ownerUserId: USER,
               registryRevision: 1,
             })),
           })
@@ -235,10 +239,6 @@ describe('app shell — published destinations (DESIGN.md §§3.1, 11)', () => {
       },
       operations: {
         ...base.operations,
-        'caller.read': async () => ({
-          userId: USER,
-          credential: { kind: 'session', scope: null },
-        }),
         'credential.list': async () => ({
           items: admin ? [owned] : [],
           canManageServerCredentials: admin,

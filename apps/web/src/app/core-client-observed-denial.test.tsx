@@ -7,7 +7,7 @@ import type { ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { ObservedState, useObservedQueries, useObservedQuery } from '../primitives';
 import { deferred } from '../test/deferred';
-import { CoreClientProvider, useCoreClient } from './core-client';
+import { bindObservedCommands, CoreClientProvider, useCoreClient } from './core-client';
 
 const WORKSPACE_A = 'ws_00000000-0000-7000-8000-00000000000a';
 const WORKSPACE_B = 'ws_00000000-0000-7000-8000-00000000000b';
@@ -108,7 +108,14 @@ function renderOwner({
   queryClient?: QueryClient;
   status?: 401 | 403;
 }) {
-  const commandMock = vi.fn().mockRejectedValue(new ApiCallError(status, 'private command denial'));
+  const send = bindObservedCommands(async () => new Response('{}', { status }), queryClient);
+  const commandMock = vi.fn(async (value: unknown) => {
+    const response = await send(`/api/app/operations/${command}`, {
+      method: 'POST',
+      body: JSON.stringify(value),
+    });
+    throw new ApiCallError(response.status, 'private command denial');
+  });
   const client = {
     operations: {
       [command]: commandMock,
@@ -537,9 +544,12 @@ describe('client-level command denial invalidation', () => {
             })
           : new Response('{}', { status })
       );
-      const client = createCoreClient({ baseUrl: 'http://127.0.0.1', fetch: fetcher });
-      let wrapped: CoreClient | null = null;
       const queryClient = new QueryClient();
+      const client = createCoreClient({
+        baseUrl: 'http://127.0.0.1',
+        fetch: bindObservedCommands(fetcher, queryClient),
+      });
+      let wrapped: CoreClient | null = null;
       const key = ['review-owner-a'];
       const otherKey = ['review-owner-b'];
       const refetch = deferred<unknown>();
@@ -617,7 +627,18 @@ describe('client-level command denial invalidation', () => {
   it.each(['import', 'commitVersion'] as const)(
     'routes binary artifact.%s denial through the same command scope',
     async (method) => {
-      const command = vi.fn().mockRejectedValue(new ApiCallError(403, 'private command denial'));
+      const operation = method === 'import' ? 'artifact.import' : 'artifact.version-file-commit';
+      const command = vi.fn(async ({ workspaceId }: { workspaceId: string }, body: Blob) => {
+        const send = bindObservedCommands(
+          async () => new Response('{}', { status: 403 }),
+          queryClient
+        );
+        const response = await send(`/api/app/operations/${operation}?workspaceId=${workspaceId}`, {
+          method: 'POST',
+          body,
+        });
+        throw new ApiCallError(response.status, 'private command denial');
+      });
       const artifactFiles = {
         import: vi.fn(),
         commitVersion: vi.fn(),

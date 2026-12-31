@@ -1,3 +1,4 @@
+import { defineAccountState } from '../../account/generation';
 /** Discarding a draft for 10 s. Undo restores it until this window ends. */
 export const DRAFT_DISCARD_UNDO_MS = 10_000;
 
@@ -16,7 +17,7 @@ export function restoreDiscardedDraft<T>(undo: DiscardedDraftUndo<T>, now: numbe
   return undo.draft;
 }
 
-const discardedComposerSeeds = new Set<string>();
+const seeds = defineAccountState(() => new Set<string>());
 
 export function composerDraftKey(workspaceId: string, surface: string): string {
   return `${workspaceId}\0${surface}`;
@@ -27,15 +28,15 @@ function composerSeedIdentity(key: string, requestId: string): string {
 }
 
 export function discardComposerSeed(key: string, requestId: string): void {
-  discardedComposerSeeds.add(composerSeedIdentity(key, requestId));
+  seeds().add(composerSeedIdentity(key, requestId));
 }
 
 export function restoreComposerSeed(key: string, requestId: string): void {
-  discardedComposerSeeds.delete(composerSeedIdentity(key, requestId));
+  seeds().delete(composerSeedIdentity(key, requestId));
 }
 
 export function clearDiscardedComposerSeeds(): void {
-  discardedComposerSeeds.clear();
+  seeds().clear();
 }
 
 /** Composer mount seed. Discard clears the copy and leaves the command record intact. */
@@ -43,8 +44,7 @@ export function seededComposerDraft<T extends { input?: string; requestId?: stri
   draft: T | undefined,
   key: string
 ): T | undefined {
-  if (!draft?.requestId || !discardedComposerSeeds.has(composerSeedIdentity(key, draft.requestId)))
-    return draft;
+  if (!draft?.requestId || !seeds().has(composerSeedIdentity(key, draft.requestId))) return draft;
   return {
     ...draft,
     input: '',

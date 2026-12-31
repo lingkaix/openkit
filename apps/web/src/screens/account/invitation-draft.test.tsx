@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { useWorkspaceStore } from '../workspace-store';
+import { RequestNotSentError } from './account-visit';
 import { MembersScreen } from './MembersScreen';
 import { accountAdmissionKey } from './session';
 
@@ -136,6 +137,15 @@ describe('workspace.invitation-create · full membership and a transient address
       expect(field).toHaveValue('');
     }
   );
+
+  it('keeps the invitation draft and says when the request was not sent', async () => {
+    const { operations, user, field } = await openMembers();
+    operations['workspace.invitation-create'].mockRejectedValueOnce(new RequestNotSentError());
+    await user.type(field, address);
+    await user.keyboard('{Enter}');
+    expect(await screen.findByRole('alert')).toHaveTextContent(/not sent/i);
+    expect(field).toHaveValue(address);
+  });
 
   it('checks outstanding invitations after an uncertain result and never resends automatically', async () => {
     const { operations, user, field } = await openMembers();

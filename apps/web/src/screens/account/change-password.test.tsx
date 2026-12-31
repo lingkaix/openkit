@@ -1,6 +1,6 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
@@ -335,6 +335,7 @@ describe('Account password change (change-password-rc8)', () => {
       },
     });
 
+    await user.click(await screen.findByRole('button', { name: 'Password' }));
     const otherForm = within(screen.getByRole('form', { name: 'Change password' }));
     expect(screen.queryByText('Changing password…')).not.toBeInTheDocument();
     expect(screen.queryByText(/Password changed/i)).not.toBeInTheDocument();
@@ -416,7 +417,7 @@ describe('Account password change (change-password-rc8)', () => {
     expect(changePassword).toHaveBeenCalledTimes(1);
   });
 
-  it('clears pending state and drops late settlement on actual departure (confirmed 401 unauthenticated)', async () => {
+  it('shows the next person nothing of a password change that was under way when Core ended the sign-in', async () => {
     let resolveChange!: (value: unknown) => void;
     const changePassword = vi.fn(
       () =>
@@ -424,7 +425,7 @@ describe('Account password change (change-password-rc8)', () => {
           resolveChange = resolve;
         })
     );
-    const { user, operations, queryClient } = renderAccount({ changePassword });
+    const { user, operations, email, queryClient } = renderAccount({ changePassword });
     await user.click(await screen.findByRole('button', { name: 'Password' }));
     const form = within(screen.getByRole('form', { name: 'Change password' }));
 
@@ -434,31 +435,44 @@ describe('Account password change (change-password-rc8)', () => {
     await user.click(form.getByRole('button', { name: 'Change password' }));
     expect(screen.getByText('Changing password…')).toBeVisible();
 
-    // Confirmed 401 unauthenticated is an actual departure: form hides and controller clears state.
-    operations['caller.read'].mockRejectedValueOnce(
-      new ApiCallError(401, 'Authentication required', { code: 'core.auth.unauthenticated' })
-    );
-    void queryClient.invalidateQueries({ queryKey: ['account', 'session-user'] });
-    expect(await screen.findByText("Couldn't verify your account name.")).toBeVisible();
-    expect(screen.queryByRole('button', { name: 'Password' })).not.toBeInTheDocument();
-
-    // Late settlement from the departed session is discarded and never resurfaces if a new session arrives.
-    resolveChange({
-      token: 'stale-departed-token',
-      user: {
-        id: USER_ID,
-        email: 'person@example.invalid',
-        name: 'Robin',
-        emailVerified: true,
-        createdAt: '2026-12-26T00:00:00.000Z',
-        updatedAt: '2026-12-26T00:00:00.000Z',
-      },
+    // Core no longer knows this sign-in.
+    const signedOut = new ApiCallError(401, 'Authentication required', {
+      code: 'core.auth.unauthenticated',
     });
-    await user.click(screen.getByRole('button', { name: 'Try again' }));
-    const freshForm = within(await screen.findByRole('form', { name: 'Change password' }));
-    expect(screen.queryByText('Changing password…')).not.toBeInTheDocument();
-    expect(screen.queryByText(/Password changed/i)).not.toBeInTheDocument();
-    expect(freshForm.getByLabelText('Current password')).toBeEnabled();
+    operations['caller.read'].mockRejectedValue(signedOut);
+    operations['workspace.list'].mockRejectedValue(signedOut);
+    void queryClient.invalidateQueries({ queryKey: ['account', 'session-user'] });
+    const signIn = within(await screen.findByRole('form', { name: 'Account access' }));
+    expect(screen.queryByRole('form', { name: 'Change password' })).not.toBeInTheDocument();
+
+    // The next person signs in and opens the same form.
+    const next = { id: 'usr_00000000-0000-7108-840f-833c46c69733', name: 'Kim' };
+    email.signIn.mockImplementation(async () => {
+      operations['caller.read'].mockResolvedValue({ ...SESSION_CALLER, userId: next.id });
+      operations['workspace.list'].mockResolvedValue({ items: [] });
+      email.getSession.mockResolvedValue({ user: next });
+      return { user: next };
+    });
+    await user.type(signIn.getByLabelText('Email'), 'next@example.invalid');
+    await user.type(signIn.getByLabelText('Password'), 'next-secret-1');
+    await user.click(signIn.getByRole('button', { name: 'Sign in' }));
+    await user.click(await screen.findByRole('button', { name: 'Password' }));
+    const expectUntouchedForm = () => {
+      const nextForm = within(screen.getByRole('form', { name: 'Change password' }));
+      expect(nextForm.getByLabelText('Current password')).toBeEnabled();
+      expect(nextForm.getByLabelText('Current password')).toHaveValue('');
+      expect(screen.queryByText('Changing password…')).not.toBeInTheDocument();
+      expect(screen.queryByText(/Password changed/i)).not.toBeInTheDocument();
+    };
+    expectUntouchedForm();
+
+    // The answer to the person before comes only now.
+    await act(async () => {
+      resolveChange({ token: 'stale-departed-token', user: { id: USER_ID, name: 'Robin' } });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expectUntouchedForm();
+    expect(changePassword).toHaveBeenCalledTimes(1);
   });
 
   it('clears pending state and drops late settlement when sign-out succeeds', async () => {
@@ -493,6 +507,7 @@ describe('Account password change (change-password-rc8)', () => {
         updatedAt: '2026-12-26T00:00:00.000Z',
       },
     });
+    await user.click(await screen.findByRole('button', { name: 'Password' }));
     const reenteredForm = within(await screen.findByRole('form', { name: 'Change password' }));
     expect(screen.queryByText('Changing password…')).not.toBeInTheDocument();
     expect(screen.queryByText(/Password changed/i)).not.toBeInTheDocument();

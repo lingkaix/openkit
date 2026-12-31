@@ -1,6 +1,13 @@
 import type { ReactNode } from 'react';
-import { useLayoutEffect } from 'react';
-import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { useLayoutEffect, useRef } from 'react';
+import {
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useNavigationType,
+} from 'react-router-dom';
 import { EmptyState, Page, PageHeader } from '../primitives';
 import {
   AccountBoundary,
@@ -8,6 +15,7 @@ import {
   McpAuthorizationRoute,
   WorkspaceInvitationRoute,
 } from '../screens/account';
+import { useAccountVisit } from '../screens/account/AccountScope';
 import { ArtifactsScreen } from '../screens/artifacts';
 import { AutomationsScreen } from '../screens/automations';
 import { ChatStarter } from '../screens/chat';
@@ -188,7 +196,31 @@ function elementFor(surface: Surface) {
  */
 export function AppRoutes() {
   useDocumentTheme();
-  const { pathname, search } = useLocation();
+  const location = useLocation();
+  const { pathname, search } = location;
+  const action = useNavigationType();
+  const visit = useAccountVisit();
+  // History survives a sign-in and even a reload. Only this visit can supply transient state.
+  const native = window.history.state;
+  const stored = (native?.key ?? 'default') === location.key && native?.usr != null;
+  const history = useRef({
+    visit,
+    key: location.key,
+    entries: new Set(stored ? [] : [location.key]),
+  });
+  const current = history.current;
+  const created = current.visit === visit && current.key !== location.key && action !== 'POP';
+  const clean = location.state == null && !stored;
+  const owned = created || clean || (current.visit === visit && current.entries.has(location.key));
+  useLayoutEffect(() => {
+    if (current.visit !== visit) current.entries.clear();
+    if (created || clean) current.entries.add(location.key);
+    current.visit = visit;
+    current.key = location.key;
+  }, [clean, created, current, visit, location.key]);
+  // Replace the entry before mounting readers, including timeline readers of native history.
+  if (!owned)
+    return <Navigate replace to={{ pathname, search, hash: location.hash }} state={null} />;
   if (pathname === '/oauth/authorize') return <McpAuthorizationRoute />;
   if (pathname === '/invite/workspace') return <WorkspaceInvitationRoute />;
   const registration = pathname === '/' && new URLSearchParams(search).get('register') === '1';

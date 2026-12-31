@@ -7,6 +7,8 @@ import { useConnection, useCoreClient } from '../../app/core-client';
 import { Button, Card, InlineAlert, Skeleton } from '../../primitives';
 import { callerQuickChatWorkspace, chatKeys, workspaceBelongsToCaller } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
+import { AccountScope } from './AccountScope';
+import { notSentMessage } from './account-visit';
 import { AccountBoundary, AccountFrame } from './SignInScreen';
 import {
   accountAdmissionKey,
@@ -43,7 +45,11 @@ export function WorkspaceInvitationRoute() {
   }, [hash, navigate, pathname, search]);
 
   if (search || hash) return null;
-  return <InvitationVisit code={code} />;
+  return (
+    <AccountScope>
+      <InvitationVisit code={code} />
+    </AccountScope>
+  );
 }
 
 /** A new link unmounts this visit. Retrying admission only remounts the protected content. */
@@ -81,6 +87,8 @@ type Decision =
 
 /** Keep transport diagnostics out of both the screen and the cache. */
 function invitationFailure(error: unknown, stage: 'preview' | 'decision') {
+  const local = notSentMessage(error);
+  if (local) return new Error(local);
   if (error === unavailable) return unavailable;
   if (isUnauthenticated(error)) return new Error('Sign in again to check this invitation.');
   if (
@@ -310,17 +318,17 @@ function Invitation({
             <Button
               size="sm"
               variant="secondary"
-              isDisabled={busy}
+              isDisabled={decision.isPending || account.isPending}
               onPress={() =>
                 account.mutate({ operation: 'signOut', email: '', password: '', name: '' })
               }
             >
-              Switch account
+              {account.waitingToSignOut ? 'Waiting to sign out…' : 'Switch account'}
             </Button>
           )}
         </div>
       )}
-      {account.isPending && <p role="status">Signing out…</p>}
+      {account.isPending && !account.waitingToSignOut && <p role="status">Signing out…</p>}
       {account.isError && <InlineAlert message={account.error.message} />}
     </>
   );
