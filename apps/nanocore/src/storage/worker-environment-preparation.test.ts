@@ -14,6 +14,8 @@ import { effectivePolicyStatementDigest } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { DeploymentAdminRequiredError } from '../auth/access-token-store.js';
+import type { Actor } from '../auth/identity.js';
 import { disableCanonicalUserOffMain } from '../auth/identity-storage.js';
 import { createExecutionModule } from '../composition/execution.js';
 import {
@@ -90,6 +92,7 @@ import {
   writeInstallationAuditIdInTx,
 } from './installation-audit.js';
 import { CORE_CALLER } from './storage-caller.js';
+import { seedFixtureSession } from './test-support/storage-fixture.js';
 import {
   bringHostOnline,
   closeWorkerEnvironmentFixtures,
@@ -2537,7 +2540,7 @@ describe('The preparation of a Worker environment', () => {
     ] as const;
     type Step = (typeof steps)[number] | 'checks the person who asked at the start';
 
-    /** Prepares an image that the Host has at once. `before` may throw in a step, or take the permission away. */
+    /** The Host has the image at once. A step can fail or change the original sign-in. */
     async function preparing(
       before: (step: Step, dataRoot: string) => unknown,
       /** The Host was asked to check the image so long ago, and gives no answer. */
@@ -2554,7 +2557,18 @@ describe('The preparation of a Worker environment', () => {
       const since = new Date(Date.now() - (silentForMs ?? 0)).toISOString();
       let waited = false;
       let checks: Step | null = 'checks the person who asked at the start';
-      const permission = () => checks !== null && tell(checks) === 'refused';
+      let signedOut = false;
+      let nextSessionId: string | undefined;
+      const signedIn = (current: Actor, step: Step | null) => {
+        if (current.kind !== 'session') return false;
+        if (current.sessionId === nextSessionId) {
+          if (step) tell(step);
+          return true;
+        }
+        if (current.sessionId !== env.sessionId || signedOut) return false;
+        if (step && tell(step) === 'signed out') signedOut = true;
+        return !signedOut;
+      };
       const admissions = vi.fn();
       /** For each check of the image, whether its time was already over when it began. */
       const deadlines: boolean[] = [];
@@ -2610,12 +2624,15 @@ describe('The preparation of a Worker environment', () => {
           },
         },
         shutdown: shutdown.signal,
-        requireCurrentAdministrator: async () => {
-          // The start of an attempt asks for the person first, and a `recover` has no other question.
-          if (checks !== 'checks the person who asked at the start' && permission())
-            throw new Error('The administrator is gone.');
+        requireCurrentAdministrator: async (current) => {
+          // Acceptance precedes the first check of the original sign-in by the background work.
+          const step = checks === 'checks the person who asked at the start' ? null : checks;
+          if (!signedIn(current, step)) throw new DeploymentAdminRequiredError();
         },
-        resumeActor: async () => (permission() ? null : { actor, caller }),
+        resumeActor: async (_workspace, _user, auth) => {
+          if (auth.kind !== 'session' || auth.id !== env.sessionId) return null;
+          return signedIn(actor, checks) ? { actor, caller } : null;
+        },
         resolvePersonalWorkspaceId: async () => fixture.workspaceId,
         deriveAffectedStorage: async () => [],
         readSelectedAgentConfig: async (agentId) =>
@@ -2674,12 +2691,19 @@ describe('The preparation of a Worker environment', () => {
         ))!;
       return {
         ...{ admissions, deadlines, read },
-        /** The person asks for the same image again, after the preparation ended without a result. */
-        recover: (requestId: string, recoverFrom: WorkerEnvironmentCandidateRef) =>
-          preparation.recover(
-            { actor, caller },
-            { mode: 'recover', administrationThreadId: adminThreadId, recoverFrom, requestId }
-          ),
+        /** Both recovery requests use one new sign-in. The original session stays signed out. */
+        signInAgain: () => {
+          const next = seedFixtureSession(fixture.dataRoot, actor.userId, 'administrator');
+          nextSessionId = next.actor.sessionId;
+          const context = { actor: next.actor, caller };
+          return (requestId: string, recoverFrom: WorkerEnvironmentCandidateRef) =>
+            preparation.recover(context, {
+              mode: 'recover',
+              administrationThreadId: adminThreadId,
+              recoverFrom,
+              requestId,
+            });
+        },
         ended: () =>
           vi.waitFor(
             async () => {
@@ -2753,19 +2777,19 @@ describe('The preparation of a Worker environment', () => {
       ['while it asks for the image', 'asks for the image'],
       ['before it inspects the image', 'asks the Host for the image that it keeps'],
     ] as const)(
-      'ends without a result when the person who asked lost the permission %s',
+      'requires recovery when the person who asked signs out %s',
       async (moment, never) => {
-        // A-PRT-116. What Core still reads of the image afterwards changes nothing about the permission.
+        // A-PRT-116. What Core reads of the image after sign-out cannot restore the session.
         for (const storageHasTime of [true, false]) {
           const seen: Step[] = [];
-          let refused = false;
+          let signedOut = false;
           const { ended, close } = await preparing((step) => {
             seen.push(step);
             if (step === `checks the person who asked ${moment}`) {
-              refused = true;
-              return 'refused';
+              signedOut = true;
+              return 'signed out';
             }
-            if (refused && !storageHasTime) throw noTime(step);
+            if (signedOut && !storageHasTime) throw noTime(step);
           });
           expect((await ended()).state).toBe('recovery-required');
           expect(seen).not.toContain(never);
@@ -2778,17 +2802,19 @@ describe('The preparation of a Worker environment', () => {
       'checks the person who asked before it inspects the image',
       'asks the Host for the image that it keeps',
     ] as const)(
-      'gives the result to the same second request when storage had no time as it %s',
+      'after a new sign-in gives the result on retry when storage had no time as it %s',
       async (slow) => {
         // A-PRT-115
-        let is: 'refused' | 'slow' | 'well' = 'refused';
-        const { admissions, ended, recover, close } = await preparing((step) => {
+        let is: 'preparing' | 'slow' | 'well' = 'preparing';
+        const { admissions, ended, signInAgain, close } = await preparing((step) => {
           if (is === 'slow' && step === slow) throw noTime(step);
-          return is === 'refused' && step.endsWith('before it inspects the image') ? is : undefined;
+          if (is === 'preparing' && step.endsWith('before it inspects the image'))
+            return 'signed out';
         });
         const lost = await ended();
         if (lost.state !== 'recovery-required') throw new Error(`Unexpected ${lost.state}.`);
 
+        const recover = signInAgain();
         is = 'slow';
         const requestId = randomUUID();
         let error: unknown = await recover(requestId, lost.authoredCandidate).catch((e) => e);

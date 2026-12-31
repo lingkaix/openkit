@@ -232,55 +232,48 @@ export function createExecutionModule(
     userId: string,
     originalAuth: PreparationCredentialRef
   ): Promise<WorkerEnvironmentPreparationContext | null> => {
-    try {
-      if (originalAuth.kind === 'local' && mode !== 'local') return null;
-      const credential: Actor =
-        originalAuth.kind === 'local'
-          ? { kind: 'local', userId }
-          : originalAuth.kind === 'session'
-            ? { kind: 'session', userId, sessionId: originalAuth.id }
-            : { kind: 'token', userId, tokenId: originalAuth.id, tokenScope: 'server-admin' };
-      const { authority } = await readCoreAuthorityOffMain(dataRoot, {
-        dataRoot,
-        mode: 'none',
-        actor: credential,
-        includeAdminTokensForUserIds: [userId],
-      });
-      const user = authority.users[userId];
-      if (!user?.active || (credential.kind === 'local' && user.kind !== 'local')) return null;
-      const now = new Date();
-      const usableTokens = (user.ownedServerAdminTokens ?? []).filter(
-        (token) => evaluateOpenKitAccessTokenUsability(token, now).usable
-      );
-      const { tokenId: adminTokenId } =
-        usableTokens.find(({ tokenId }) => tokenId === user.defaultServerAdminTokenId) ??
-        usableTokens[0] ??
-        {};
-      const actor: Actor =
-        credential.kind === 'session' && adminTokenId
-          ? { ...credential, adminTokenId }
-          : credential;
-      const isUsable = await withWorkerWorkspaceMembership(
-        admission,
-        { ...workspaceAuthority(admission, actor), mode: 'all' },
-        () => {
-          if (!isUsablePresentedCredential(admission, actor)) return false;
-          if (user.personalWorkspaceId !== workspaceId) throw new DeploymentAdminRequiredError();
-          requireAdministratorOperation(admission, actor, 'workspace.configure');
-          return true;
-        }
-      );
-      if (!isUsable) return null;
-      const closed = await loadAdminClosed(actor, [workspaceId]);
-      return {
-        actor,
-        caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed },
-        signal: shutdown,
-      };
-    } catch (error) {
-      if (storageGaveNoAnswer(error) || error instanceof DeploymentAdminRequiredError) throw error;
-      return null;
-    }
+    if (originalAuth.kind === 'local' && mode !== 'local') return null;
+    const credential: Actor =
+      originalAuth.kind === 'local'
+        ? { kind: 'local', userId }
+        : originalAuth.kind === 'session'
+          ? { kind: 'session', userId, sessionId: originalAuth.id }
+          : { kind: 'token', userId, tokenId: originalAuth.id, tokenScope: 'server-admin' };
+    const { authority } = await readCoreAuthorityOffMain(dataRoot, {
+      dataRoot,
+      mode: 'none',
+      actor: credential,
+      includeAdminTokensForUserIds: [userId],
+    });
+    const user = authority.users[userId];
+    if (!user?.active || (credential.kind === 'local' && user.kind !== 'local')) return null;
+    const now = new Date();
+    const usableTokens = (user.ownedServerAdminTokens ?? []).filter(
+      (token) => evaluateOpenKitAccessTokenUsability(token, now).usable
+    );
+    const { tokenId: adminTokenId } =
+      usableTokens.find(({ tokenId }) => tokenId === user.defaultServerAdminTokenId) ??
+      usableTokens[0] ??
+      {};
+    const actor: Actor =
+      credential.kind === 'session' && adminTokenId ? { ...credential, adminTokenId } : credential;
+    const isUsable = await withWorkerWorkspaceMembership(
+      admission,
+      { ...workspaceAuthority(admission, actor), mode: 'all' },
+      () => {
+        if (!isUsablePresentedCredential(admission, actor)) return false;
+        if (user.personalWorkspaceId !== workspaceId) throw new DeploymentAdminRequiredError();
+        requireAdministratorOperation(admission, actor, 'workspace.configure');
+        return true;
+      }
+    );
+    if (!isUsable) return null;
+    const closed = await loadAdminClosed(actor, [workspaceId]);
+    return {
+      actor,
+      caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed },
+      signal: shutdown,
+    };
   };
 
   const resolvePersonalWorkspaceId = async (userId: string): Promise<string> => {

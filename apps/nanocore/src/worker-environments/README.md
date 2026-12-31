@@ -16,6 +16,8 @@ This directory lets an administrator look after the persistent storage of Worker
 2. **Recover** reads the result of a preparation whose end was lost. It never starts the image work a second time.
 3. **Activate** (`worker-environment-activation.ts`) needs a person who confirms exactly this candidate: the image, the defaults, the revision of the Agent file and the affected storage. Core inspects the image again, writes the Agent file, loads the configuration, and then replaces the affected Workers when the person asked for it. A repeat gets the first answer and repeats no step. When Core stops in between, its next start closes the activation as interrupted, and the same request answers `recovery_required`.
 
+Core checks the original credential and administrator right before each Host request and before it publishes the result. After a refusal, Core checks the credential last. If the person signed out, the preparation needs recovery. If only the administrator right was withdrawn, the preparation fails. If storage gives no answer, the Turn stays open until Core can check again.
+
 An activation is refused with `thread_busy` while other work runs in its Thread. Values of the default environment are taken over only with the activation; before that only their names are shown. An image that the Agent already uses can be activated again to confirm its defaults.
 
 ## Automatic selection after an App update
