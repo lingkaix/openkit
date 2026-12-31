@@ -1,6 +1,6 @@
 # Pi Runtime Host
 
-`@openkit/pi-runtime-host` is the process that runs the Pi SDK for one resident Pi session in the Worker image. The Pi adapter of the [Worker Shim](../worker-shim/README.md) (`src/adapters/pi.ts`) starts it and is its only client. User packages, Extensions, Skills and prompt templates run in this process, never in the Shim.
+`@openkit/pi-runtime-host` is the process that runs the Pi SDK for one resident Pi session in the Worker image. The Pi adapter of the [Worker Shim](../worker-shim/README.md) (`packages/worker-shim/src/adapters/pi.ts`) starts it and is its only client. User packages, Extensions, Skills and prompt templates run in this process, never in the Shim.
 
 ## Boundaries
 

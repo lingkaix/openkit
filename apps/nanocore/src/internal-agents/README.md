@@ -4,7 +4,7 @@ This directory owns the deterministic Workflow Coordinator, Internal Role Execut
 
 ## Boundaries
 
-- Keep Coordinator decisions request-scoped and deterministic; mode services own persistence and effects. Mode entries supply required trusted `entryIntent: explicit_task`, which selects eligible worker supply and composes the exact instruction without semantic reclassification. Direct `task.start` derives it from the operation; confirmed Assistant handoff derives it from the existing Pending Request's exact human selection. Ordinary conversation reaches the Assistant model and fixed Tools.
+- Keep Coordinator decisions request-scoped and deterministic; mode services own persistence and effects. A direct request and a confirmed Assistant handoff both call `task.start` (`../composition/turns.ts`, `../conversation/assistant-handoffs.ts`). There is no `entryIntent` field. Turn admission then takes the Task branch in `../turns/turn-admission.ts`: the default Agent first, then the other ready Agents in ID order. Ordinary conversation reaches the Assistant model and fixed Tools.
 - Every internal `AgentTool` carries only its validating Zod `input` schema; `internal-agent-loop.ts`, `rolling-context.ts`, and `assistant-answer.ts` derive the wire JSON Schema through `providerToolDefinitions` and `../tool-input.ts`. The loop validates arguments once and hands the parsed value to `execute`, returning a bounded `invalid_tool_input` refusal on failure without silent coercion or unknown-key echoing.
 
 

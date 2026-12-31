@@ -625,7 +625,7 @@ Web uses **Settings → Account → Vault administration → Workspace secrets**
 
 Start with local help: `openkit --help`, `openkit help ops search`, or `openkit ops call --help`. Help returns the normal JSON envelope with `command: help` and exit status 0. Help, search and describe require no endpoint or credential and make no network request.
 
-`openkit ops search <query>` returns only operation ids and one-line summaries. Search matches ids, capability groups, summary text and bounded discovery terms. Use `update` or `upgrade` to find the App update operations, `preflight` to find `app-update.preflight`, and `connection` or `version` to find `diagnostics.app`. These are discovery terms, not operation ids or call aliases.
+`openkit ops search <query>` returns `id`, `stability` and `summary` for each match. `skills/openkit-operations.mjs` builds that result. Search matches ids, capability groups, summary text and bounded discovery terms. Use `update` or `upgrade` to find the App update operations, `preflight` to find `app-update.preflight`, and `connection` or `version` to find `diagnostics.app`. These are discovery terms, not operation ids or call aliases.
 
 `openkit ops describe <operation-id>` returns the operation summary, mutation flag, sensitivity and required-access metadata, and a compact input contract. It lists required fields, value kinds and scalar constraints, preserves each flat input alternative, and leaves nested product structures compact. Defaulted input fields remain optional. Add `--schema` to describe for the full shared JSON input schema, or to search for full shared JSON input/output schemas.
 

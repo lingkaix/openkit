@@ -46,7 +46,7 @@ After a lost connector reply, use `audit.workspace-list` without issuing the Act
 1. `src/index.ts` runs the start and the end of the process. [Bootstrap](src/bootstrap/README.md) has the order of the steps. Startup and reload use the same [configuration reader](src/config/README.md) for Gateway settings.
 2. `src/composition/modules.ts` creates the owner modules. Each module says in one object what it offers: operations, readers, routes, and its steps for recovery, start and stop (`src/composition/core-module.ts`). `src/composition/compose.ts` joins them and refuses to start when two modules offer the same thing.
 3. `src/app.ts` puts the entry around them: the readiness check, authentication, the browser origin rule, the routes of the modules and the JSON operations.
-4. `src/storage-worker-entry.ts` joins the storage operations of all owners from `src/storage-operations/`. The storage worker runs every SQLite read and write, and file workers do the file work, so the main thread stays free. See [Storage](src/storage/README.md).
+4. `src/storage-worker-entry.ts` joins the storage operations of all owners from `src/storage-operations/`. The storage worker runs every SQLite read and write, and file workers do the product file work, so the main thread stays free. Local telemetry is the file work the main process still does after start. See [Storage](src/storage/README.md).
 
 For a fresh configuration write, the Storage Worker compares the reviewed revision, target generation and dependencies in the publishing transaction before it records the decision. See [configuration publication](src/config/README.md) for reads, validation and replay.
 
@@ -60,7 +60,8 @@ For `knowledge.maintain`, see [Knowledge maintenance](src/knowledge/README.md#bo
 
 | Interface | Who uses it |
 | --- | --- |
-| `POST /api/app/operations/<operation id>` | Every product operation as JSON. The operation definitions are in the two schema packages. |
+| `POST /api/app/operations/<operation id>` | Every product operation whose binding is `json`. `apps/nanocore/src/operation-json-routes.ts` skips any other binding, so `workspace.archive-download` is not on this path. The operation definitions are in the two schema packages. |
+| `GET /api/app/workspaces/{workspaceId}/exports/{exportId}/archive` | The Workspace export archive (`workspace.archive-download`). `apps/nanocore/src/workspace/workspace-operations.ts` registers the route, checks admission and streams the archive. |
 | `GET /api/openapi.json` | The generated description of the App API; [openapi](openapi/README.md) keeps a reviewed copy. The operations and their schemas are declared in [`packages/app-api-schemas`](../../packages/app-api-schemas/README.md). |
 | `/api/auth/*` | Browser sign-in and sign-out in server mode |
 | `GET /api/workspaces/<id>/threads/<id>/events` | The past and live events of one Turn (`turnId` is required) as server-sent events |

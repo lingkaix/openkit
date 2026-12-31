@@ -1,6 +1,6 @@
 # Agent Templates
 
-Core copies these files into `config/agents/` of a new Data Root. A later change here never changes a file that exists.
+A new Data Root creates `config/agents/` and uses these files to initialize Server Agent revisions in Core SQLite. `apps/nanocore/src/config/fresh-core-defaults.ts` loads the templates, and `apps/nanocore/src/storage/boot-preparation.ts` writes the revisions. A later change here never changes a Data Root that already has Server configuration revisions. Editing files under `config/agents/` does not change the active Agents.
 
 | File | Runtime |
 | --- | --- |

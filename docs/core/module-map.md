@@ -46,7 +46,7 @@ A running NanoCore is a list of owner modules. `apps/nanocore/src/composition/mo
 | `app-update` | The exchange with the host helper that updates the server | `app-update/` |
 | `entry` | Health, search, attention, and the entry for outside agents | `entry/` |
 
-Each owner module has its own directories (`auth/` holds `identity`, `runtime/` holds `execution`); the root of `apps/nanocore/src/` holds only server and operation platform code, and `storage/` holds only the storage engine and table schemas. The composition file decides.
+Each owner module has its own directories (`auth/` holds `identity`, `runtime/` holds `execution`); the root of `apps/nanocore/src/` holds only server and operation platform code. The composition file decides. `storage/` holds the storage engine, the table schemas, and the Volume lifecycle binding in `apps/nanocore/src/storage/lifecycle-bindings-execution.ts`. That binding accepts erasure evidence for transition V7, including a proof from an earlier admitted Host epoch on the same receipt store.
 
 ## Rules Between Modules
 

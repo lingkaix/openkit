@@ -217,7 +217,7 @@ Use this Server document to configure the models for the Assistant, Coordinator 
 }
 ```
 
-A profile declares only model-selection preferences currently consumed by the internal-role resolver. Workspace and User files may choose a profile or logical model for a role; they do not redefine the Server profile catalog. Prompt, Tool, context-limit, fuse, and fallback-profile fields are not accepted until a runtime owner consumes them.
+A profile selects a model and sets run limits. The Assistant uses the selected profile's `limits` for `maxModelTurns`, `maxToolCalls` and `deadlineMs` (`packages/config-schema/src/config-kinds.ts`, `apps/nanocore/src/internal-agents/assistant-answer.ts`, `apps/nanocore/src/internal-agents/internal-agent-loop.ts`). Workspace and User documents may choose a profile or logical model for a role; they do not redefine the Server profile catalog. Prompt, Tool, context-limit, fuse, and fallback-profile fields are not part of the profile.
 
 ## Agent (`agent/<id>`)
 
@@ -360,7 +360,7 @@ Authored Workspace roots are relative `host-dir` declarations with `read-only` o
 
 ### Named Thread Access
 
-`workspace.policy.mediation` stores the common version-one Policy document for shared-Thread privacy boundaries and exact human or Agent-process permissions. Use the reviewed request and confirmation commands to change it. Generic configuration writes cannot create, replace or remove this subtree. Membership, credentials and private-Thread audiences remain separate requirements. A managed Thread with no permission statements remains closed; explicit boundary removal is a separate reviewed change.
+The Workspace `policy` revision stores the common version-one Policy document for shared-Thread privacy boundaries and exact human or Agent-process permissions. `workspace.settings/default` does not hold it: schema version 2 forbids a `policy` field (`packages/config-schema/src/config-kinds.ts`). `workspace.resource-access-apply` publishes the revision (`apps/nanocore/src/policy/resource-policy-requests.ts`). Use the reviewed request and confirmation commands to change it. Generic configuration writes cannot put `policy` on the settings document. Membership, credentials and private-Thread audiences remain separate requirements. A managed Thread with no permission statements remains closed; explicit boundary removal is a separate reviewed change.
 
 Use `openkit ops describe workspace.resource-access-request`, then submit a new request on a Thread you can use. Replace `WORKSPACE`, `REQUEST-THREAD`, `RESOURCE-THREAD` and `USER` with current identifiers and `UNIQUE-UUID` with a new command request identity. The target must be a shared Thread in the same Workspace; creation captures only the terms and grants no access. Replace the example authored time with the current time; confirmed apply stamps the actual deciding human author and authority. The replacement document contains only this Thread, including its explicit boundary; null explicitly removes that boundary.
 

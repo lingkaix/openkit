@@ -5,8 +5,8 @@ This directory is the public entry of NanoCore for health, search, attention, an
 ## Entry files
 
 - `attention.ts` reads what waits for a person.
-- `app-search.ts` searches a Workspace.
+- `app-search.ts` searches a Workspace. It implements `app.search`. `../composition/entry.ts` passes the search sources into that operation.
 - `remote-mcp-routes.ts` serves `/mcp`.
-- `service-routes.ts` serves health and search routes.
+- `service-routes.ts` serves `/health`, `/api/health` and `/api/meta`. It does not serve search.
 
 Read the [source guide](../README.md) first.
