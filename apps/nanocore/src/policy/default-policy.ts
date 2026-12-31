@@ -595,7 +595,6 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'thread.mark-read',
   'thread.message-append',
   'thread.update',
-  'turn.feedback',
   'turn.interrupt',
   'turn.server.interrupt',
   'turn.start',

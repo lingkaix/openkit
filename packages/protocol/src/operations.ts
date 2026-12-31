@@ -64,11 +64,6 @@ export type OperationScope =
     }
   | {
       readonly kind: 'opaque-child-workspace';
-      readonly childOwner: 'turn';
-      readonly childField: string;
-    }
-  | {
-      readonly kind: 'opaque-child-workspace';
       readonly childOwner: 'scheduler-attempt';
       readonly childField: string;
     };
@@ -2296,21 +2291,6 @@ export const OPERATION_METADATA = deepFreeze({
     exposure: {
       kind: 'independent',
       owner: 'turn',
-    },
-  },
-  'turn.feedback': {
-    binding: 'json',
-    scope: {
-      kind: 'opaque-child-workspace',
-      childOwner: 'turn',
-      childField: 'turnId',
-    },
-    mutating: true,
-    policyOperation: 'workspace.write',
-    exposure: {
-      kind: 'switchable',
-      owner: 'turn',
-      group: 'turn',
     },
   },
   'turn.read': {
