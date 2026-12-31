@@ -11,10 +11,6 @@ import {
   verifyPrivateFileCopy,
 } from '@openkit/storage';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
-import type {
-  FileWorkerWorkspaceBackupEstimateResult,
-  FileWorkerWorkspaceBackupVerifyResult,
-} from '../storage/file-worker-protocol.js';
 import {
   readDataRootLayoutMarker,
   resolveDataRootPath,
@@ -48,6 +44,10 @@ import {
 } from '../storage/workspace-copy.js';
 import { makeVaultHistoryInert } from '../vault/vault-portable.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
+import type {
+  FileWorkerWorkspaceBackupEstimateResult,
+  FileWorkerWorkspaceBackupVerifyResult,
+} from './file-operations.js';
 import { assertWorkspaceArchiveFilePath } from './workspace-archive.js';
 import {
   isLiveLightAppBackupDbPath,

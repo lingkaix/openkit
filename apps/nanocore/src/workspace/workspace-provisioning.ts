@@ -37,11 +37,6 @@ import {
   fileWorkerScanWorkspaceRestoreSlots,
   fileWorkerVerifyKeptWorkspace,
 } from '../storage/file-worker-client.js';
-import type {
-  FileWorkerKeptWorkspace,
-  FileWorkerWorkspaceRestoreScan,
-  FileWorkerWorkspaceRestoreSlotEntry,
-} from '../storage/file-worker-protocol.js';
 import { workspaceGenerationPath, workspaceLiveDir } from '../storage/fs-layout.js';
 import {
   IncompleteWorkspaceGenerationError,
@@ -55,6 +50,11 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import type {
+  FileWorkerKeptWorkspace,
+  FileWorkerWorkspaceRestoreScan,
+  FileWorkerWorkspaceRestoreSlotEntry,
+} from './file-operations.js';
 import { WorkspaceOwnerMembershipRemovedError } from './workspace-owner-records.js';
 import {
   keptWorkspaceOf,

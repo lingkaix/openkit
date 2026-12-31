@@ -6,12 +6,6 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { measureCanonicalFile } from '@openkit/storage';
 import { type Header, type Pack, pack } from 'tar-stream';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
-import type {
-  FileWorkerKeepAsFoundInput,
-  FileWorkerKeptWorkspace,
-  FileWorkerWorkspaceDamage,
-  FileWorkerWorkspaceLoss,
-} from '../storage/file-worker-protocol.js';
 import {
   readDataRootLayoutMarker,
   workspaceGenerationPath,
@@ -25,6 +19,12 @@ import {
 import { measureTree, syncInstalledFile } from '../storage/stored-trees.js';
 import { findUnreadableRecords, WorkspaceCopy } from '../storage/workspace-copy.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
+import type {
+  FileWorkerKeepAsFoundInput,
+  FileWorkerKeptWorkspace,
+  FileWorkerWorkspaceDamage,
+  FileWorkerWorkspaceLoss,
+} from './file-operations.js';
 import {
   DATABASE_CHECK,
   isLiveLightAppBackupDbPath,

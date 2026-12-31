@@ -13,6 +13,7 @@ import { workspaceSettingsKindDescriptor } from '../config/config-kind-descripto
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { createThread } from '../history/work-history-writes.js';
+import { installPackageFilesSync } from '../knowledge/file-handlers.js';
 import {
   createKnowledgePackageStaging,
   KNOWLEDGE_PACKAGE_MEDIA_TYPE,

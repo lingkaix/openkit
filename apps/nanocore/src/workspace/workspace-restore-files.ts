@@ -33,16 +33,6 @@ import {
   planPolicyRestoreNarrowing,
 } from '../policy/policy-revision-sql.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
-import type {
-  FileWorkerRetireRestoreSlotInput,
-  FileWorkerReverseWorkspaceRestoreResult,
-  FileWorkerStageWorkspaceRestoreResult,
-  FileWorkerSwapWorkspaceRestoreResult,
-  FileWorkerVerifyPlacedRestoreResult,
-  FileWorkerWorkspaceRestoreScan,
-  FileWorkerWorkspaceRestoreSlotEntry,
-  FileWorkerWorkspaceRestoreSlots,
-} from '../storage/file-worker-protocol.js';
 import {
   ensureWorkspaceLayoutRoot,
   readDataRootLayoutMarker,
@@ -75,6 +65,16 @@ import {
 } from '../vault/vault-port.js';
 import { workspaceVaultRestoreId } from '../vault/vault-restore-merge.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
+import type {
+  FileWorkerRetireRestoreSlotInput,
+  FileWorkerReverseWorkspaceRestoreResult,
+  FileWorkerStageWorkspaceRestoreResult,
+  FileWorkerSwapWorkspaceRestoreResult,
+  FileWorkerVerifyPlacedRestoreResult,
+  FileWorkerWorkspaceRestoreScan,
+  FileWorkerWorkspaceRestoreSlotEntry,
+  FileWorkerWorkspaceRestoreSlots,
+} from './file-operations.js';
 import {
   DATABASE_CHECK,
   isLiveLightAppBackupDbPath,

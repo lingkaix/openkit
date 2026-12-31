@@ -9,7 +9,7 @@
 - `operation-invocation.ts` and `operation-admission.ts` run every public operation: they check the input, the caller and the permission, and then call the owner. `operation-json-routes.ts` serves the operations over HTTP.
 - `tool-input.ts` owns the model-facing JSON Schema projection (`modelToolInputSchema`, `io: 'input'` with `$schema` stripped and fail-closed top-level object check) and bounded Zod argument-validation error formatting (`formatToolInputError`, `boundErrorText`) shared across internal Agent Tools, Remote MCP, Worker MCP, and `operation-admission.ts`. Every Tool derives its published JSON Schema from its validating Zod schema without a separate hand-written copy, and invalid arguments report bounded field paths and Zod messages without echoing unknown keys, caller values, or custom refinement text.
 - `openapi.ts` holds the source catalog of the App API routes. The running server registers its routes from it, and [the OpenAPI document](../openapi/README.md) is generated from it.
-- `storage-worker-entry.ts` is the storage worker. It joins the operations that each owner registers in `storage-operations/`. `storage/file-worker-entry.ts` is the file worker.
+- `storage-worker-entry.ts` is the storage worker. It joins the operations that each owner registers in `storage-operations/`. `storage/file-worker-entry.ts` joins each owner's file handlers in the file worker.
 - `http-server-options.ts` holds the receive and idle deadlines of the App listener. The HTTP/2 listener for a NanoHost is separate (`nanohost-listener.ts`) and has no idle limit.
 - `telemetry.ts` records spans and durations of requests and process stages. `telemetry-local-exporter.ts` writes them to files that Core may drop, below `server/logs/`. They are never product records, audit or evidence, and low disk space stops them first.
 - `openkit-operator.ts` and `openkit-restore.ts` are the commands for a stopped server.
@@ -35,7 +35,7 @@
 ## Rules
 
 - Protocol and App API schemas belong to `packages/protocol` and `packages/app-api-schemas`. NanoCore uses them and defines no second version of them.
-- Main does no database work and no file work after the start. Register a storage operation, or use the file worker; see [the storage guide](storage/README.md).
+- Main does no database work and no file work after the start. Register a storage or file operation with its owner as described in [the storage guide](storage/README.md).
 - Do not add a layer (controller, service, repository, facade, container) that has no present need.
 - Read the `README.md` of a directory before you change it.
 

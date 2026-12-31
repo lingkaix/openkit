@@ -15,7 +15,7 @@ import {
   fileWorkerRemoveDerivedTree,
   fileWorkerWriteDerivedTexts,
 } from '../storage/file-worker-client.js';
-import type { FileWorkerDerivedTextOutcome } from '../storage/file-worker-protocol.js';
+import type { FileWorkerDerivedTextOutcome } from './file-operations.js';
 import type {
   FileDigestWindowScanInput,
   FileDigestWindowScanResult,

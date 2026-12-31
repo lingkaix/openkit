@@ -8,10 +8,10 @@ import {
 } from '../history/source-lineage-read.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { fileWorkerReadNotebookPages } from '../storage/file-worker-client.js';
-import type { FileWorkerStoredNotebook } from '../storage/file-worker-protocol.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { unresolvedNotebookSubjects } from './conflicts.js';
+import type { FileWorkerStoredNotebook } from './file-operations.js';
 import type { NotebookHeadRecord } from './knowledge-records.js';
 import type { KnowledgeNotebook, NotebookCommitMetadata, NotebookRevision } from './notebook.js';
 import { mayRead, originsAtRevision } from './notebook-audience.js';

@@ -19,7 +19,6 @@ import {
   fileWorkerRemoveUnusedDeletionCopies,
   fileWorkerSealWorkspaceDeletionClosure,
 } from '../storage/file-worker-client.js';
-import type { DeletedWorkspace } from '../storage/file-worker-protocol.js';
 import type { WorkspaceEdgeEvidence } from '../storage/lifecycle-bindings-workspace.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from '../storage/workspace-target.js';
@@ -31,6 +30,7 @@ import {
 import { notifyVaultEnding } from '../vault/vault-endings.js';
 import { remainingBackupIds } from './backup-removal.js';
 import { settleInterruptedWorkspaceExports } from './export-service.js';
+import type { DeletedWorkspace } from './file-operations.js';
 import { readWorkspaceMemberStatusOffMain, throwWorkspaceError } from './workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,

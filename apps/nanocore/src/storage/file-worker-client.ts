@@ -5,32 +5,37 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
-import type { AgentEnvironmentPackage, KnowledgeMount } from '@openkit/config-schema';
-import type { KnowledgeOwnerScope } from '@openkit/protocol';
-import type { BootDriftReport, BootLaunchView } from '../config/boot-config.js';
-import type { FileBackedEntry } from '../history/history-records.js';
-import type {
-  KnowledgePackageFile,
-  KnowledgePackageLimits,
-  KnowledgePackageManifest,
-  KnowledgePackageMetadata,
-} from '../knowledge/knowledge-package/format.js';
+import type { BootDriftReport } from '../config/boot-config.js';
+import { configFiles } from '../config/file-operations.js';
+import { type FileWorkerMatchedHistoryItem, historyFiles } from '../history/file-operations.js';
+import {
+  type FileWorkerDerivedTextOutcome,
+  type FileWorkerInstallPackageFilesResult,
+  type FileWorkerKnowledgeSearchMatch,
+  type FileWorkerNotebookListPage,
+  type FileWorkerNotebookPageOrigin,
+  type FileWorkerNotebookRefusal,
+  type FileWorkerNotebookValidation,
+  type FileWorkerPinnedNotebookPage,
+  type FileWorkerStoredNotebook,
+  type FileWorkerSuppressionImpact,
+  knowledgeFiles,
+} from '../knowledge/file-operations.js';
+import type { KnowledgePackageManifest } from '../knowledge/knowledge-package/format.js';
 import type {
   KnowledgePackageContent,
   RemintedKnowledgePackage,
 } from '../knowledge/knowledge-package-remint.js';
 import type { attributeNotebookPages, NotebookPageEdits } from '../knowledge/notebook-edit.js';
-import type {
-  NotebookChange,
-  NotebookComparison,
-  NotebookIdentity,
-} from '../knowledge/notebook-origins.js';
+import type { NotebookChange } from '../knowledge/notebook-origins.js';
 import type { ParseScopeKnowledgeSchemaResult } from '../knowledge/okf.js';
+import type { SerializedAepSnapshotRecord } from '../runtime/aep-snapshot-worker-ops.js';
+import { runtimeFiles } from '../runtime/file-operations.js';
 import type {
   ReadTranscriptInput,
   ReadTranscriptResult,
 } from '../runtime/worker-transcript-reading.js';
-import type {} from '../storage-operations/workspace.js';
+import { vaultFiles } from '../vault/file-operations.js';
 import type { VaultStep, VaultStepAnswer } from '../vault/vault-steps.js';
 import type {
   DataRootBackupPostureSummary,
@@ -38,10 +43,29 @@ import type {
   VerifiedDataRootBackup,
 } from '../workspace/data-root-backup.js';
 import type { CaptureDataRootInput, CapturedDataRoot } from '../workspace/data-root-capture.js';
-import type {
-  ServerWorkspaceBackupPurpose,
-  ServerWorkspaceBackupRequestBinding,
-} from '../workspace/workspace-backup-bundle.js';
+import {
+  type FileWorkerBackupDownloadChunkResult,
+  type FileWorkerBackupDownloadPlan,
+  type FileWorkerDeletedWorkspace,
+  type FileWorkerExportPlace,
+  type FileWorkerKeepAsFoundInput,
+  type FileWorkerRestoredWorkspaceSqlConfigResult,
+  type FileWorkerRetireRestoreSlotInput,
+  type FileWorkerReverseWorkspaceRestoreResult,
+  type FileWorkerSealClosureInput,
+  type FileWorkerStageWorkspaceRestoreResult,
+  type FileWorkerSwapWorkspaceRestoreResult,
+  type FileWorkerVerifyPlacedRestoreResult,
+  type FileWorkerWorkspaceBackupEstimateResult,
+  type FileWorkerWorkspaceBackupVerifyResult,
+  type FileWorkerWorkspaceDamage,
+  type FileWorkerWorkspaceExportVerifyResult,
+  type FileWorkerWorkspaceLoss,
+  type FileWorkerWorkspaceRestoreScan,
+  type FileWorkerWorkspaceRestoreSlots,
+  type FileWorkerWriteExportInput,
+  workspaceFiles,
+} from '../workspace/file-operations.js';
 import type {
   listWorkspaceBackups,
   WorkspaceBackupPostureSummary,
@@ -51,48 +75,14 @@ import type {
   ClosedWorkspaceInventory,
   InspectedRestoreCopy,
   RestoreCopyInput,
-  RestoreServerAuthority,
 } from '../workspace/workspace-restore-inventory.js';
-import type { ContentOwner } from './content-body.js';
+import { storageFiles } from './file-operations.js';
 import type {
-  FileWorkerBackupDownloadChunkResult,
-  FileWorkerBackupDownloadPlan,
-  FileWorkerDeletedWorkspace,
-  FileWorkerDerivedTextInput,
-  FileWorkerDerivedTextOutcome,
+  FileInput,
+  FileOperation,
+  FileWorkerCancelMessage,
   FileWorkerErrorCode,
-  FileWorkerExportPlace,
-  FileWorkerInstallPackageFilesResult,
-  FileWorkerKeepAsFoundInput,
-  FileWorkerKeptWorkspace,
-  FileWorkerKnowledgeSearchMatch,
-  FileWorkerMatchedHistoryItem,
-  FileWorkerMessage,
-  FileWorkerNotebookListPage,
-  FileWorkerNotebookPageOrigin,
-  FileWorkerNotebookRefusal,
-  FileWorkerNotebookValidation,
-  FileWorkerPinnedNotebookPage,
   FileWorkerReply,
-  FileWorkerRequest,
-  FileWorkerRestoredWorkspaceSqlConfigResult,
-  FileWorkerRetireRestoreSlotInput,
-  FileWorkerReverseWorkspaceRestoreResult,
-  FileWorkerSealClosureInput,
-  FileWorkerStageWorkspaceRestoreResult,
-  FileWorkerStoredNotebook,
-  FileWorkerSuppressionImpact,
-  FileWorkerSwapWorkspaceRestoreResult,
-  FileWorkerVerifyPlacedRestoreResult,
-  FileWorkerWorkspaceBackupEstimateResult,
-  FileWorkerWorkspaceBackupVerifyResult,
-  FileWorkerWorkspaceDamage,
-  FileWorkerWorkspaceExportVerifyResult,
-  FileWorkerWorkspaceLoss,
-  FileWorkerWorkspaceRestoreScan,
-  FileWorkerWorkspaceRestoreSlots,
-  FileWorkerWriteExportInput,
-  SerializedAepSnapshotRecord,
 } from './file-worker-protocol.js';
 import type { UnsupportedRecord } from './fs-layout.js';
 
@@ -213,17 +203,21 @@ class SharedFileWorkerClient {
     return slot;
   }
 
-  async call<T>(
-    request: FileWorkerCallRequest,
+  async call<Input extends object, Output>(
+    operation: FileOperation<Input, Output>,
+    input: NoInfer<Input>,
     signal?: AbortSignal,
     onAbortAfterPost?: () => void
-  ): Promise<T> {
+  ): Promise<Output> {
     if (signal?.aborted) {
       throw new FileWorkerError('io_error', 'File operation aborted.');
     }
     const slot = this.ensureWorker();
     const id = this.nextId++;
-    const mutating = isMutatingFileWorkerRequest(request);
+    const { kind, mutating: effect } = operation;
+    // Classify exactly the snapshot we post, including conditional writes.
+    const request = { ...input, kind, id };
+    const mutating = typeof effect === 'function' ? effect(request) : effect;
     const activeScope = postedFileWorkScope.getStore();
 
     let settleWorker!: PendingTask['settle'];
@@ -235,7 +229,7 @@ class SharedFileWorkerClient {
     slot.worker.ref();
 
     try {
-      slot.worker.postMessage({ ...request, id } as FileWorkerRequest);
+      slot.worker.postMessage(request);
     } catch (error) {
       slot.pending.delete(id);
       if (slot.pending.size === 0 && this.slot === slot) {
@@ -257,13 +251,13 @@ class SharedFileWorkerClient {
       // callers never discard a completed exclusive publication on a mid-flight client abort.
       // Batched disposable spill writes allow cooperative cancellation while still awaiting worker
       // completion so caller cleanup never races an in-flight write.
-      const canCancel = request.kind === 'write-derived-texts';
+      const canCancel = kind === knowledgeFiles['write-derived-texts'].kind;
       const onAbort = () => {
         try {
           slot.worker.postMessage({
             kind: 'cancel-task',
             targetId: id,
-          } satisfies FileWorkerMessage);
+          } satisfies FileWorkerCancelMessage);
         } catch {
           // Worker already exited.
         }
@@ -274,7 +268,7 @@ class SharedFileWorkerClient {
       }
       try {
         const outcome = await workerOutcome;
-        if (outcome.ok) return outcome.value as T;
+        if (outcome.ok) return outcome.value as Output;
         throw outcome.error;
       } finally {
         if (canCancel && signal) signal.removeEventListener('abort', onAbort);
@@ -283,7 +277,7 @@ class SharedFileWorkerClient {
 
     if (!signal) {
       const outcome = await workerOutcome;
-      if (outcome.ok) return outcome.value as T;
+      if (outcome.ok) return outcome.value as Output;
       throw outcome.error;
     }
     let abortNotified = false;
@@ -296,13 +290,13 @@ class SharedFileWorkerClient {
       notifyAbortAfterPost();
       throw new FileWorkerError('io_error', 'File operation aborted.');
     }
-    return new Promise<T>((resolve, reject) => {
+    return new Promise<Output>((resolve, reject) => {
       const onAbort = () => {
         try {
           slot.worker.postMessage({
             kind: 'cancel-task',
             targetId: id,
-          } satisfies FileWorkerMessage);
+          } satisfies FileWorkerCancelMessage);
         } catch {
           // Worker already exited.
         }
@@ -317,7 +311,7 @@ class SharedFileWorkerClient {
           reject(new FileWorkerError('io_error', 'File operation aborted.'));
           return;
         }
-        if (outcome.ok) resolve(outcome.value as T);
+        if (outcome.ok) resolve(outcome.value as Output);
         else reject(outcome.error);
       });
     });
@@ -350,15 +344,11 @@ export async function shutdownFileWorker(drainMs = 0): Promise<void> {
 }
 
 export function fileWorkerExists(path: string, signal?: AbortSignal): Promise<boolean> {
-  return sharedFileWorker
-    .call<{ readonly exists: boolean }>({ kind: 'exists', path }, signal)
-    .then((res) => res.exists);
+  return sharedFileWorker.call(storageFiles.exists, { path }, signal).then((res) => res.exists);
 }
 
 export function fileWorkerSyncTree(path: string, signal?: AbortSignal): Promise<void> {
-  return sharedFileWorker
-    .call<{ readonly ok: true }>({ kind: 'sync-tree', path }, signal)
-    .then(() => undefined);
+  return sharedFileWorker.call(storageFiles['sync-tree'], { path }, signal).then(() => undefined);
 }
 
 export function fileWorkerWriteAtomic(
@@ -374,8 +364,8 @@ export function fileWorkerWriteAtomic(
 ): Promise<{ readonly byteLength: number; readonly digest: string }> {
   const payload = typeof bytes === 'string' ? Buffer.from(bytes, 'utf8') : bytes;
   return sharedFileWorker.call(
+    storageFiles['write-atomic'],
     {
-      kind: 'write-atomic',
       path,
       createOnly: options?.createOnly,
       bytes: new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength),
@@ -396,8 +386,8 @@ export function fileWorkerWriteContentVerified(
   }
 ): Promise<{ readonly existed: boolean; readonly byteLength: number; readonly digest: string }> {
   return sharedFileWorker.call(
+    storageFiles['write-content-verified'],
     {
-      kind: 'write-content-verified',
       path,
       bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
       expectedDigest,
@@ -409,18 +399,12 @@ export function fileWorkerWriteContentVerified(
 
 /** Reads and verifies one regular file's exact byte length and SHA-256 digest off-Main. */
 export async function fileWorkerReadVerifiedBytes(
-  input: {
-    readonly root: string;
-    readonly relativePath: string;
-    readonly expectedByteLength?: number | undefined;
-    readonly expectedDigest?: string | undefined;
-    readonly maxBytes?: number | undefined;
-  },
+  input: FileInput<(typeof storageFiles)['read-verified']>,
   signal?: AbortSignal
 ): Promise<Uint8Array> {
-  const res = await sharedFileWorker.call<{ readonly bytes: Uint8Array }>(
+  const res = await sharedFileWorker.call(
+    storageFiles['read-verified'],
     {
-      kind: 'read-verified',
       root: input.root,
       relativePath: input.relativePath,
       expectedByteLength: input.expectedByteLength,
@@ -433,18 +417,12 @@ export async function fileWorkerReadVerifiedBytes(
 }
 
 export async function fileWorkerReadVerifiedText(
-  input: {
-    readonly root: string;
-    readonly relativePath: string;
-    readonly expectedByteLength?: number | undefined;
-    readonly expectedDigest?: string | undefined;
-    readonly maxBytes?: number | undefined;
-  },
+  input: FileInput<(typeof storageFiles)['read-verified']>,
   signal?: AbortSignal
 ): Promise<string> {
-  const res = await sharedFileWorker.call<{ readonly bytes: Uint8Array }>(
+  const res = await sharedFileWorker.call(
+    storageFiles['read-verified'],
     {
-      kind: 'read-verified',
       root: input.root,
       relativePath: input.relativePath,
       expectedByteLength: input.expectedByteLength,
@@ -465,22 +443,19 @@ export function fileWorkerReadText(
   options?: { readonly optional?: boolean | undefined; readonly signal?: AbortSignal | undefined }
 ): Promise<{ readonly exists: boolean; readonly text: string | null }> {
   return sharedFileWorker.call(
-    { kind: 'read-text', path, optional: options?.optional },
+    storageFiles['read-text'],
+    { path, optional: options?.optional },
     options?.signal
   );
 }
 
 export function fileWorkerEnsureWorkspaceKnowledgeConfig(
-  input: {
-    readonly workspaceRoot: string;
-    readonly workspaceId: string;
-    readonly preferredKnowledgeBaseId?: string | undefined;
-  },
+  input: FileInput<(typeof configFiles)['ensure-workspace-kb-config']>,
   signal?: AbortSignal
 ): Promise<{ readonly knowledgeBaseId: string }> {
   return sharedFileWorker.call(
+    configFiles['ensure-workspace-kb-config'],
     {
-      kind: 'ensure-workspace-kb-config',
       workspaceRoot: input.workspaceRoot,
       workspaceId: input.workspaceId,
       ...(input.preferredKnowledgeBaseId !== undefined
@@ -492,18 +467,13 @@ export function fileWorkerEnsureWorkspaceKnowledgeConfig(
 }
 
 export function fileWorkerSearchKnowledgePages(
-  input: {
-    readonly repoPath: string;
-    readonly revision: string;
-    readonly query: string;
-    readonly identity: NotebookIdentity;
-  },
+  input: FileInput<(typeof knowledgeFiles)['search-knowledge-pages']>,
   signal?: AbortSignal
 ): Promise<readonly FileWorkerKnowledgeSearchMatch[]> {
   return sharedFileWorker
-    .call<{ readonly matches: readonly FileWorkerKnowledgeSearchMatch[] }>(
+    .call(
+      knowledgeFiles['search-knowledge-pages'],
       {
-        kind: 'search-knowledge-pages',
         repoPath: input.repoPath,
         revision: input.revision,
         query: input.query,
@@ -515,21 +485,13 @@ export function fileWorkerSearchKnowledgePages(
 }
 
 export function fileWorkerListNotebookPages(
-  input: {
-    readonly repoPath: string;
-    readonly revision: string;
-    readonly identity: NotebookIdentity;
-  },
+  input: FileInput<(typeof knowledgeFiles)['list-notebook-pages']>,
   signal?: AbortSignal
 ): Promise<readonly FileWorkerNotebookListPage[]> {
   return sharedFileWorker
-    .call<{ readonly pages: readonly FileWorkerNotebookListPage[] }>(
-      {
-        kind: 'list-notebook-pages',
-        repoPath: input.repoPath,
-        revision: input.revision,
-        identity: input.identity,
-      },
+    .call(
+      knowledgeFiles['list-notebook-pages'],
+      { repoPath: input.repoPath, revision: input.revision, identity: input.identity },
       signal
     )
     .then((res) => res.pages);
@@ -537,14 +499,10 @@ export function fileWorkerListNotebookPages(
 
 /** Finds the work behind the texts that these comparisons name, without giving the texts to Main. */
 export function fileWorkerReadNotebookOrigins(
-  input: {
-    readonly repoPath: string;
-    readonly identity: NotebookIdentity;
-    readonly comparisons: readonly NotebookComparison[];
-  },
+  input: FileInput<(typeof knowledgeFiles)['read-notebook-origins']>,
   signal?: AbortSignal
 ): Promise<readonly NotebookChange[]> {
-  return sharedFileWorker.call({ kind: 'read-notebook-origins', ...input }, signal);
+  return sharedFileWorker.call(knowledgeFiles['read-notebook-origins'], input, signal);
 }
 
 /**
@@ -552,49 +510,29 @@ export function fileWorkerReadNotebookOrigins(
  * The page bytes stay in the file worker.
  */
 export function fileWorkerListNotebookPageOrigins(
-  input: {
-    readonly repoPath: string;
-    readonly revision: string;
-    readonly identity: NotebookIdentity;
-  },
+  input: FileInput<(typeof knowledgeFiles)['list-notebook-page-origins']>,
   signal?: AbortSignal
 ): Promise<readonly FileWorkerNotebookPageOrigin[]> {
   return sharedFileWorker
-    .call<{ readonly pages: readonly FileWorkerNotebookPageOrigin[] }>(
-      { kind: 'list-notebook-page-origins', ...input },
-      signal
-    )
+    .call(knowledgeFiles['list-notebook-page-origins'], input, signal)
     .then((res) => res.pages);
 }
 
 /** The newest text of one page whose digest matches, within 100 revisions of that page. */
 export function fileWorkerReadPinnedNotebookPage(
-  input: {
-    readonly repoPath: string;
-    readonly revision: string;
-    readonly identity: NotebookIdentity;
-    readonly objectId: string;
-    readonly contentDigest: string;
-  },
+  input: FileInput<(typeof knowledgeFiles)['read-pinned-notebook-page']>,
   signal?: AbortSignal
 ): Promise<FileWorkerPinnedNotebookPage> {
-  return sharedFileWorker.call({ kind: 'read-pinned-notebook-page', ...input }, signal);
+  return sharedFileWorker.call(knowledgeFiles['read-pinned-notebook-page'], input, signal);
 }
 
 export function fileWorkerReadNotebookPages(
-  input: {
-    readonly repoPath: string;
-    readonly revision: string;
-    readonly ownerKind: 'workspace' | 'user' | 'server';
-    readonly ownerScope?: KnowledgeOwnerScope | undefined;
-    readonly scopeSchemaText: string;
-    readonly paths?: readonly string[] | undefined;
-  },
+  input: FileInput<(typeof knowledgeFiles)['read-notebook-pages']>,
   signal?: AbortSignal
 ): Promise<FileWorkerStoredNotebook> {
-  return sharedFileWorker.call<FileWorkerStoredNotebook>(
+  return sharedFileWorker.call(
+    knowledgeFiles['read-notebook-pages'],
     {
-      kind: 'read-notebook-pages',
       repoPath: input.repoPath,
       revision: input.revision,
       ownerKind: input.ownerKind,
@@ -611,49 +549,37 @@ export function fileWorkerParseScopeSchema(
   signal?: AbortSignal
 ): Promise<ParseScopeKnowledgeSchemaResult> {
   // The file worker already parses this schema when it reads pages; Main only needs the same answer.
-  return sharedFileWorker.call<ParseScopeKnowledgeSchemaResult>(
-    { kind: 'parse-scope-schema', scopeSchemaText },
-    signal
-  );
+  return sharedFileWorker.call(knowledgeFiles['parse-scope-schema'], { scopeSchemaText }, signal);
 }
 
 /** Stamps only the submitted pages and returns their exact bytes and citations. */
 export function fileWorkerAttributeNotebookPages(
   input: NotebookPageEdits
 ): ReturnType<typeof attributeNotebookPages> {
-  return sharedFileWorker.call({ kind: 'attribute-notebook-pages', ...input });
+  return sharedFileWorker.call(knowledgeFiles['attribute-notebook-pages'], input);
 }
 
 export function fileWorkerValidateNotebookCandidate(
-  input: Omit<Extract<FileWorkerRequest, { kind: 'validate-notebook-candidate' }>, 'id' | 'kind'>,
+  input: FileInput<(typeof knowledgeFiles)['validate-notebook-candidate']>,
   signal?: AbortSignal
 ): Promise<FileWorkerNotebookValidation> {
-  return sharedFileWorker.call<FileWorkerNotebookValidation>(
-    {
-      kind: 'validate-notebook-candidate',
-      ...input,
-    },
-    signal
-  );
+  return sharedFileWorker.call(knowledgeFiles['validate-notebook-candidate'], input, signal);
 }
 
 /** Checks which Sources the pages of a personal memory cite, and then its whole candidate. */
 export function fileWorkerValidateMemoryCandidate(
-  input: Omit<Extract<FileWorkerRequest, { kind: 'validate-memory-candidate' }>, 'id' | 'kind'>,
+  input: FileInput<(typeof knowledgeFiles)['validate-memory-candidate']>,
   signal?: AbortSignal
 ): Promise<FileWorkerNotebookValidation | FileWorkerNotebookRefusal> {
-  return sharedFileWorker.call({ kind: 'validate-memory-candidate', ...input }, signal);
+  return sharedFileWorker.call(knowledgeFiles['validate-memory-candidate'], input, signal);
 }
 
 /** Parses notebook pages off-Main to compute citing pages, navigation changes, and confirmation digest. */
 export function fileWorkerComputeSuppressionImpact(
-  input: Omit<Extract<FileWorkerRequest, { kind: 'compute-suppression-impact' }>, 'id' | 'kind'>,
+  input: FileInput<(typeof knowledgeFiles)['compute-suppression-impact']>,
   signal?: AbortSignal
 ): Promise<FileWorkerSuppressionImpact> {
-  return sharedFileWorker.call<FileWorkerSuppressionImpact>(
-    { kind: 'compute-suppression-impact', ...input },
-    signal
-  );
+  return sharedFileWorker.call(knowledgeFiles['compute-suppression-impact'], input, signal);
 }
 
 /** Makes the content of a package the content of another Workspace. It writes nothing. */
@@ -661,37 +587,30 @@ export function fileWorkerRemintKnowledgePackage(
   content: KnowledgePackageContent,
   signal?: AbortSignal
 ): Promise<RemintedKnowledgePackage | FileWorkerNotebookRefusal> {
-  return sharedFileWorker.call({ kind: 'remint-knowledge-package', content }, signal);
+  return sharedFileWorker.call(knowledgeFiles['remint-knowledge-package'], { content }, signal);
 }
 
 export function fileWorkerReadJsonlDir(
-  input: {
-    readonly parentDir: string;
-    readonly dir: string;
-    readonly filePattern: string;
-  },
+  input: FileInput<(typeof storageFiles)['read-jsonl-dir']>,
   signal?: AbortSignal
 ): Promise<readonly { readonly name: string; readonly text: string }[]> {
   return sharedFileWorker
-    .call<{ readonly files: readonly { readonly name: string; readonly text: string }[] }>(
-      { kind: 'read-jsonl-dir', ...input },
-      signal
-    )
+    .call(storageFiles['read-jsonl-dir'], input, signal)
     .then((res) => res.files);
 }
 
 export function fileWorkerAssertKnowledgeMountNamespaces(
-  input: { readonly notebookRoot: string; readonly mounts: readonly KnowledgeMount[] },
+  input: FileInput<(typeof configFiles)['assert-knowledge-mount-namespaces']>,
   signal?: AbortSignal
 ): Promise<void> {
   return sharedFileWorker
-    .call<{ readonly ok: true }>({ kind: 'assert-knowledge-mount-namespaces', ...input }, signal)
+    .call(configFiles['assert-knowledge-mount-namespaces'], input, signal)
     .then(() => undefined);
 }
 
 export function fileWorkerDirIsEmpty(path: string, signal?: AbortSignal): Promise<boolean> {
   return sharedFileWorker
-    .call<{ readonly empty: boolean }>({ kind: 'dir-is-empty', path }, signal)
+    .call(storageFiles['dir-is-empty'], { path }, signal)
     .then((res) => res.empty);
 }
 
@@ -700,22 +619,17 @@ export function fileWorkerAssertCanonicalDirs(
   signal?: AbortSignal
 ): Promise<void> {
   return sharedFileWorker
-    .call<{ readonly ok: true }>({ kind: 'assert-canonical-dirs', paths }, signal)
+    .call(storageFiles['assert-canonical-dirs'], { paths }, signal)
     .then(() => undefined);
 }
 
 /** Counts the bytes of a derived tree. Anything but plain files and directories makes it fail. */
 export function fileWorkerMeasureDerivedTree(
-  input: {
-    readonly root: string;
-    /** Creates the root when it is missing. */
-    readonly ensure: boolean;
-    readonly stopAfterBytes: number;
-  },
+  input: FileInput<(typeof knowledgeFiles)['measure-derived-tree']>,
   signal?: AbortSignal
 ): Promise<number> {
   return sharedFileWorker
-    .call<{ readonly byteLength: number }>({ kind: 'measure-derived-tree', ...input }, signal)
+    .call(knowledgeFiles['measure-derived-tree'], input, signal)
     .then(({ byteLength }) => byteLength);
 }
 
@@ -725,18 +639,11 @@ export function fileWorkerMeasureDerivedTree(
  * of the file can be there, and the caller removes it.
  */
 export function fileWorkerWriteDerivedText(
-  input: {
-    readonly directory: string;
-    readonly name: string;
-    readonly text: string;
-    readonly byteLength: number;
-    readonly contentDigest: string;
-    readonly deadlineAt: number;
-  },
+  input: FileInput<(typeof knowledgeFiles)['write-derived-text']>,
   signal?: AbortSignal
 ): Promise<void> {
   return sharedFileWorker
-    .call<{ readonly ok: true }>({ kind: 'write-derived-text', ...input }, signal)
+    .call(knowledgeFiles['write-derived-text'], input, signal)
     .then(() => undefined);
 }
 
@@ -746,25 +653,18 @@ export function fileWorkerWriteDerivedText(
  * aborts fail the batch immediately.
  */
 export function fileWorkerWriteDerivedTexts(
-  input: {
-    readonly directory: string;
-    readonly files: readonly FileWorkerDerivedTextInput[];
-    readonly deadlineAt: number;
-  },
+  input: FileInput<(typeof knowledgeFiles)['write-derived-texts']>,
   signal?: AbortSignal
 ): Promise<readonly FileWorkerDerivedTextOutcome[]> {
   return sharedFileWorker
-    .call<{ readonly results: readonly FileWorkerDerivedTextOutcome[] }>(
-      { kind: 'write-derived-texts', ...input },
-      signal
-    )
+    .call(knowledgeFiles['write-derived-texts'], input, signal)
     .then(({ results }) => results);
 }
 
 /** Removes a file or a tree that can be made again. A missing path is removed already. */
 export function fileWorkerRemoveDerivedTree(path: string): Promise<void> {
   return sharedFileWorker
-    .call<{ readonly ok: true }>({ kind: 'remove-derived-tree', path })
+    .call(knowledgeFiles['remove-derived-tree'], { path })
     .then(() => undefined);
 }
 
@@ -773,108 +673,59 @@ export function fileWorkerMeasureFiles(
   signal?: AbortSignal
 ): Promise<readonly { readonly byteLength: number; readonly contentDigest: string }[]> {
   return sharedFileWorker
-    .call<{
-      readonly measurements: readonly {
-        readonly byteLength: number;
-        readonly contentDigest: string;
-      }[];
-    }>({ kind: 'measure-files', paths }, signal)
+    .call(storageFiles['measure-files'], { paths }, signal)
     .then((res) => res.measurements);
 }
 
 export function fileWorkerInstallPackageFiles(
-  input: {
-    readonly workspaceRoot: string;
-    readonly files: readonly {
-      readonly relativePath: string;
-      readonly sourcePath: string;
-      readonly expectedByteLength: number;
-      readonly expectedDigest: string;
-    }[];
-  },
+  input: FileInput<(typeof knowledgeFiles)['install-package-files']>,
   signal?: AbortSignal
 ): Promise<FileWorkerInstallPackageFilesResult> {
-  return sharedFileWorker.call<FileWorkerInstallPackageFilesResult>(
-    { kind: 'install-package-files', ...input },
-    signal
-  );
+  return sharedFileWorker.call(knowledgeFiles['install-package-files'], input, signal);
 }
 
 export function fileWorkerRemovePackageFiles(
-  input: {
-    readonly copied: readonly string[];
-    readonly createdDirectories: readonly string[];
-  },
+  input: FileInput<(typeof knowledgeFiles)['remove-package-files']>,
   signal?: AbortSignal
 ): Promise<void> {
   return sharedFileWorker
-    .call<{ readonly ok: true }>({ kind: 'remove-package-files', ...input }, signal)
+    .call(knowledgeFiles['remove-package-files'], input, signal)
     .then(() => undefined);
 }
 
 export function fileWorkerExecNotebookGit(
-  input: {
-    readonly repositoryPath: string;
-    readonly args: readonly string[];
-    readonly input?: string | undefined;
-    readonly author: string;
-    readonly maxBuffer: number;
-    readonly mutating: boolean;
-  },
+  input: FileInput<(typeof knowledgeFiles)['exec-notebook-git']>,
   signal?: AbortSignal
 ): Promise<Buffer> {
   return sharedFileWorker
-    .call<{ readonly bytes: Uint8Array }>({ kind: 'exec-notebook-git', ...input }, signal)
+    .call(knowledgeFiles['exec-notebook-git'], input, signal)
     .then((res) => Buffer.from(res.bytes.buffer, res.bytes.byteOffset, res.bytes.byteLength));
 }
 
 export function fileWorkerFindNotebookIntroducingCommits(
-  input: {
-    readonly repositoryPath: string;
-    readonly revision: string;
-    readonly expectedBlobs: Readonly<Record<string, string>>;
-  },
+  input: FileInput<(typeof knowledgeFiles)['find-notebook-introducing-commits']>,
   signal?: AbortSignal
 ): Promise<Readonly<Record<string, string>>> {
   return sharedFileWorker
-    .call<{ readonly commits: Readonly<Record<string, string>> }>(
-      { kind: 'find-notebook-introducing-commits', ...input },
-      signal
-    )
+    .call(knowledgeFiles['find-notebook-introducing-commits'], input, signal)
     .then(({ commits }) => commits);
 }
 
 export function fileWorkerWriteKnowledgePackageFormat(
-  input: {
-    readonly directory: string;
-    readonly limits: KnowledgePackageLimits;
-    readonly metadata: KnowledgePackageMetadata;
-    readonly inlineFiles: readonly { readonly path: string; readonly content: string }[];
-    readonly rawFiles: readonly KnowledgePackageFile[];
-    readonly canonicalDirs: readonly string[];
-  },
+  input: FileInput<(typeof knowledgeFiles)['write-knowledge-package-format']>,
   signal?: AbortSignal
 ): Promise<KnowledgePackageManifest> {
   return sharedFileWorker
-    .call<{ readonly manifest: KnowledgePackageManifest }>(
-      { kind: 'write-knowledge-package-format', ...input },
-      signal
-    )
+    .call(knowledgeFiles['write-knowledge-package-format'], input, signal)
     .then((res) => res.manifest);
 }
 
 export function fileWorkerVerifyKnowledgePackageFormat(
-  input: {
-    readonly directory: string;
-    readonly limits: KnowledgePackageLimits;
-  },
+  input: FileInput<(typeof knowledgeFiles)['verify-knowledge-package-format']>,
   signal?: AbortSignal
 ): Promise<KnowledgePackageManifest> {
   return sharedFileWorker
-    .call<{ readonly manifest: KnowledgePackageManifest }>(
-      { kind: 'verify-knowledge-package-format', ...input },
-      signal
-    )
+    .call(knowledgeFiles['verify-knowledge-package-format'], input, signal)
     .then((res) => res.manifest);
 }
 
@@ -885,19 +736,19 @@ export function fileWorkerCopyWorkspaceForExport(
     readonly maxAllowedBytes: number;
   }
 ): Promise<{ readonly bytes: number }> {
-  return sharedFileWorker.call({ kind: 'copy-workspace-for-export', ...input });
+  return sharedFileWorker.call(workspaceFiles['copy-workspace-for-export'], input);
 }
 
 export function fileWorkerMeasureWorkspaceExport(
   input: FileWorkerWriteExportInput
 ): Promise<{ readonly bytes: number }> {
-  return sharedFileWorker.call({ kind: 'measure-workspace-export', ...input });
+  return sharedFileWorker.call(workspaceFiles['measure-workspace-export'], input);
 }
 
 export function fileWorkerWriteWorkspaceExport(
   input: FileWorkerWriteExportInput & { readonly maxAllowedBytes: number }
 ): Promise<{ readonly fileCount: number; readonly totalBytes: number }> {
-  return sharedFileWorker.call({ kind: 'write-workspace-export', ...input });
+  return sharedFileWorker.call(workspaceFiles['write-workspace-export'], input);
 }
 
 /** Gives a recorded export its place if it has none yet, and proves that it is whole. */
@@ -905,89 +756,63 @@ export function fileWorkerOpenWorkspaceExport(
   input: FileWorkerExportPlace,
   signal?: AbortSignal
 ): Promise<FileWorkerWorkspaceExportVerifyResult> {
-  return sharedFileWorker.call({ kind: 'open-workspace-export', ...input }, signal);
+  return sharedFileWorker.call(workspaceFiles['open-workspace-export'], input, signal);
 }
 
 export async function fileWorkerRemoveStagedWorkspaceExport(
   input: FileWorkerExportPlace
 ): Promise<void> {
-  await sharedFileWorker.call({ kind: 'remove-staged-workspace-export', ...input });
+  await sharedFileWorker.call(workspaceFiles['remove-staged-workspace-export'], input);
 }
 
-export function fileWorkerListStagedWorkspaceExports(input: {
-  readonly dataRoot: string;
-  readonly workspaceId?: string | undefined;
-}): Promise<readonly { readonly workspaceId: string; readonly exportId: string }[]> {
-  return sharedFileWorker.call({ kind: 'list-staged-workspace-exports', ...input });
+export function fileWorkerListStagedWorkspaceExports(
+  input: FileInput<(typeof workspaceFiles)['list-staged-workspace-exports']>
+): Promise<readonly { readonly workspaceId: string; readonly exportId: string }[]> {
+  return sharedFileWorker.call(workspaceFiles['list-staged-workspace-exports'], input);
 }
 
 export function fileWorkerEstimateWorkspaceBackup(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly sourceGeneration: number;
-  },
+  input: FileInput<(typeof workspaceFiles)['estimate-workspace-backup']>,
   signal?: AbortSignal
 ): Promise<FileWorkerWorkspaceBackupEstimateResult> {
-  return sharedFileWorker.call<FileWorkerWorkspaceBackupEstimateResult>(
-    { kind: 'estimate-workspace-backup', ...input },
-    signal
-  );
+  return sharedFileWorker.call(workspaceFiles['estimate-workspace-backup'], input, signal);
 }
 
 export function fileWorkerCaptureWorkspaceBackup(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly backupId: string;
-    readonly sourceGeneration: number;
-    readonly capturedRevision: number;
-    readonly purpose: ServerWorkspaceBackupPurpose;
-    readonly request: ServerWorkspaceBackupRequestBinding | null;
-    readonly knowledgeBaseIds?: readonly string[] | undefined;
-    readonly omittedVolumes?: readonly string[] | undefined;
-    readonly createdAt: string;
-    readonly expectedWorkerLossDigest?: string | null | undefined;
-    readonly maxAllowedBytes?: number | undefined;
-  },
+  input: FileInput<(typeof workspaceFiles)['capture-workspace-backup']>,
   signal?: AbortSignal
 ): Promise<FileWorkerWorkspaceBackupVerifyResult> {
-  return sharedFileWorker.call<FileWorkerWorkspaceBackupVerifyResult>(
-    { kind: 'capture-workspace-backup', ...input },
-    signal
-  );
+  return sharedFileWorker.call(workspaceFiles['capture-workspace-backup'], input, signal);
 }
 
 /** Lists the backups of a Workspace from their sealed manifests, the newest first. */
 export function fileWorkerListWorkspaceBackups(
-  input: { readonly dataRoot: string; readonly workspaceId: string },
+  input: FileInput<(typeof workspaceFiles)['list-workspace-backups']>,
   signal?: AbortSignal
 ): Promise<ReturnType<typeof listWorkspaceBackups>> {
-  return sharedFileWorker.call({ kind: 'list-workspace-backups', ...input }, signal);
+  return sharedFileWorker.call(workspaceFiles['list-workspace-backups'], input, signal);
 }
 
 /**
  * Removes one backup of a Workspace, or what an earlier removal left of it. It answers only after no
  * name leads to its bytes. Only `workspace/backup-removal.ts` decides that a backup may go.
  */
-export function fileWorkerRemoveWorkspaceBackup(input: {
-  readonly dataRoot: string;
-  readonly workspaceId: string;
-  readonly backupId: string;
-}): Promise<void> {
-  return sharedFileWorker.call({ kind: 'remove-workspace-backup', ...input });
+export async function fileWorkerRemoveWorkspaceBackup(
+  input: FileInput<(typeof workspaceFiles)['remove-workspace-backup']>
+): Promise<void> {
+  await sharedFileWorker.call(workspaceFiles['remove-workspace-backup'], input);
 }
 
 /** Copies the whole Data Root, or brings an earlier copy of it up to date. */
 export function fileWorkerCaptureDataRoot(input: CaptureDataRootInput): Promise<CapturedDataRoot> {
-  return sharedFileWorker.call({ kind: 'capture-data-root', ...input });
+  return sharedFileWorker.call(workspaceFiles['capture-data-root'], input);
 }
 
 /** Checks a finished copy of the Data Root and makes it a backup. */
 export function fileWorkerSealDataRootBackup(
   input: SealDataRootBackupInput
 ): Promise<VerifiedDataRootBackup> {
-  return sharedFileWorker.call({ kind: 'seal-data-root-backup', ...input });
+  return sharedFileWorker.call(workspaceFiles['seal-data-root-backup'], input);
 }
 
 /** Checks a stored backup of the Data Root as a restore does. */
@@ -995,7 +820,7 @@ export function fileWorkerVerifyDataRootBackup(
   backupRoot: string,
   signal?: AbortSignal
 ): Promise<VerifiedDataRootBackup> {
-  return sharedFileWorker.call({ kind: 'verify-data-root-backup', backupRoot }, signal);
+  return sharedFileWorker.call(workspaceFiles['verify-data-root-backup'], { backupRoot }, signal);
 }
 
 /** Checks a closed Workspace. It fails when the check cannot finish. */
@@ -1003,14 +828,18 @@ export function fileWorkerReadRestoreCopy(
   input: RestoreCopyInput,
   signal?: AbortSignal
 ): Promise<InspectedRestoreCopy> {
-  return sharedFileWorker.call({ kind: 'read-workspace-restore-copy', input }, signal);
+  return sharedFileWorker.call(workspaceFiles['read-workspace-restore-copy'], { input }, signal);
 }
 
 export function fileWorkerReadClosedWorkspaceInventory(
   input: ClosedWorkspaceInput,
   signal?: AbortSignal
 ): Promise<ClosedWorkspaceInventory> {
-  return sharedFileWorker.call({ kind: 'read-closed-workspace-inventory', input }, signal);
+  return sharedFileWorker.call(
+    workspaceFiles['read-closed-workspace-inventory'],
+    { input },
+    signal
+  );
 }
 
 type DamageTarget = {
@@ -1031,7 +860,7 @@ export function fileWorkerFindWorkspaceDamage(
   input: DamageTarget & { readonly includeWorkerLoss?: boolean },
   signal?: AbortSignal
 ): Promise<FileWorkerWorkspaceDamage | FileWorkerWorkspaceLoss | null> {
-  return sharedFileWorker.call({ kind: 'find-workspace-damage', ...input }, signal);
+  return sharedFileWorker.call(workspaceFiles['find-workspace-damage'], input, signal);
 }
 
 /** Keeps a damaged Workspace as it was found, in a copy that nobody restores. */
@@ -1039,94 +868,47 @@ export function fileWorkerKeepWorkspaceAsFound(
   input: FileWorkerKeepAsFoundInput,
   signal?: AbortSignal
 ): Promise<{ readonly manifestDigest: string; readonly bytes: number }> {
-  return sharedFileWorker.call({ kind: 'keep-workspace-as-found', ...input }, signal);
+  return sharedFileWorker.call(workspaceFiles['keep-workspace-as-found'], input, signal);
 }
 
 export function fileWorkerVerifyWorkspaceBackup(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly backupId: string;
-    readonly expectedPurposes?: readonly ServerWorkspaceBackupPurpose[] | undefined;
-    readonly expectedSourceGeneration?: number | undefined;
-    readonly expectedRequest?: ServerWorkspaceBackupRequestBinding | null | undefined;
-  },
+  input: FileInput<(typeof workspaceFiles)['verify-workspace-backup']>,
   signal?: AbortSignal
 ): Promise<FileWorkerWorkspaceBackupVerifyResult> {
-  return sharedFileWorker.call<FileWorkerWorkspaceBackupVerifyResult>(
-    { kind: 'verify-workspace-backup', ...input },
-    signal
-  );
+  return sharedFileWorker.call(workspaceFiles['verify-workspace-backup'], input, signal);
 }
 
 export function fileWorkerStageWorkspaceRestoreTree(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly backupId: string;
-    readonly w7Revision: number;
-    readonly previousGeneration: number;
-    readonly nextGeneration: number;
-    readonly ownerUserId: string;
-    readonly server: RestoreServerAuthority;
-    readonly accessChangesDigest: string | undefined;
-    readonly failedChecks: readonly string[];
-    readonly restoredBy: { readonly userId: string; readonly requestId: string };
-    readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
-    readonly channelsBlocked: boolean;
-    readonly maxAllowedBytes?: number | undefined;
-  },
+  input: FileInput<(typeof workspaceFiles)['stage-workspace-restore-tree']>,
   signal?: AbortSignal
 ): Promise<FileWorkerStageWorkspaceRestoreResult> {
-  return sharedFileWorker.call<FileWorkerStageWorkspaceRestoreResult>(
-    { kind: 'stage-workspace-restore-tree', ...input },
-    signal
-  );
+  return sharedFileWorker.call(workspaceFiles['stage-workspace-restore-tree'], input, signal);
 }
 
 export function fileWorkerSwapWorkspaceRestoreRoots(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly w7Revision: number;
-    readonly previousGeneration: number;
-    readonly nextGeneration: number;
-  },
+  input: FileInput<(typeof workspaceFiles)['swap-workspace-restore-roots']>,
   signal?: AbortSignal
 ): Promise<FileWorkerSwapWorkspaceRestoreResult> {
-  return sharedFileWorker.call<FileWorkerSwapWorkspaceRestoreResult>(
-    { kind: 'swap-workspace-restore-roots', ...input },
-    signal
-  );
+  return sharedFileWorker.call(workspaceFiles['swap-workspace-restore-roots'], input, signal);
 }
 
 export function fileWorkerInspectAndReverseWorkspaceRestore(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly w7Revision: number;
-    readonly predecessorGeneration: number;
-    readonly candidateGeneration: number;
-    readonly inspectOnly?: boolean | undefined;
-  },
+  input: FileInput<(typeof workspaceFiles)['inspect-and-reverse-workspace-restore']>,
   signal?: AbortSignal
 ): Promise<FileWorkerReverseWorkspaceRestoreResult> {
-  return sharedFileWorker.call<FileWorkerReverseWorkspaceRestoreResult>(
-    { kind: 'inspect-and-reverse-workspace-restore', ...input },
+  return sharedFileWorker.call(
+    workspaceFiles['inspect-and-reverse-workspace-restore'],
+    input,
     signal
   );
 }
 
 /** Proves that the copy which a restore kept of the replaced Workspace is still complete. */
 export function fileWorkerVerifyKeptWorkspace(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly kept: FileWorkerKeptWorkspace;
-  },
+  input: FileInput<(typeof workspaceFiles)['verify-kept-workspace']>,
   signal?: AbortSignal
 ): Promise<{ readonly manifestDigest: string }> {
-  return sharedFileWorker.call({ kind: 'verify-kept-workspace', ...input }, signal);
+  return sharedFileWorker.call(workspaceFiles['verify-kept-workspace'], input, signal);
 }
 
 export function fileWorkerRetireWorkspaceRestoreSlot(
@@ -1134,7 +916,7 @@ export function fileWorkerRetireWorkspaceRestoreSlot(
   signal?: AbortSignal
 ): Promise<void> {
   return sharedFileWorker
-    .call<{ readonly ok: true }>({ kind: 'retire-workspace-restore-slot', ...input }, signal)
+    .call(workspaceFiles['retire-workspace-restore-slot'], input, signal)
     .then(() => undefined);
 }
 
@@ -1142,19 +924,17 @@ export function fileWorkerRetireWorkspaceRestoreSlot(
 export function fileWorkerScanWorkspaceRestoreSlots(
   dataRoot: string
 ): Promise<FileWorkerWorkspaceRestoreScan> {
-  return sharedFileWorker.call<FileWorkerWorkspaceRestoreScan>({
-    kind: 'scan-workspace-restore-slots',
-    dataRoot,
-  });
+  return sharedFileWorker.call(workspaceFiles['scan-workspace-restore-slots'], { dataRoot });
 }
 
 export async function fileWorkerListWorkspaceRestoreSlots(
-  input: { readonly dataRoot: string; readonly workspaceId: string },
+  input: FileInput<(typeof workspaceFiles)['list-workspace-restore-slots']>,
   signal?: AbortSignal
 ): Promise<FileWorkerWorkspaceRestoreSlots> {
   try {
-    return await sharedFileWorker.call<FileWorkerWorkspaceRestoreSlots>(
-      { kind: 'list-workspace-restore-slots', ...input },
+    return await sharedFileWorker.call(
+      workspaceFiles['list-workspace-restore-slots'],
+      input,
       signal
     );
   } catch (error) {
@@ -1164,48 +944,24 @@ export async function fileWorkerListWorkspaceRestoreSlots(
 }
 
 export function fileWorkerVerifyPlacedWorkspaceRestore(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly backupId: string;
-    readonly w7Revision: number;
-    readonly predecessorGeneration: number;
-    readonly nextGeneration: number;
-    readonly expectedManifestDigest: string;
-    readonly expectedInventoryDigest: string;
-    readonly expectedPurposes: readonly ServerWorkspaceBackupPurpose[];
-  },
+  input: FileInput<(typeof workspaceFiles)['verify-placed-workspace-restore']>,
   signal?: AbortSignal
 ): Promise<FileWorkerVerifyPlacedRestoreResult> {
-  return sharedFileWorker.call<FileWorkerVerifyPlacedRestoreResult>(
-    { kind: 'verify-placed-workspace-restore', ...input },
-    signal
-  );
+  return sharedFileWorker.call(workspaceFiles['verify-placed-workspace-restore'], input, signal);
 }
 
 /** Finds a record in the files of one Workspace that this release cannot read. */
-export function fileWorkerFindUnsupportedWorkspaceRecord(input: {
-  readonly dataRoot: string;
-  readonly workspaceId: string;
-}): Promise<UnsupportedRecord | null> {
-  return sharedFileWorker.call<UnsupportedRecord | null>({
-    kind: 'find-unsupported-workspace-record',
-    ...input,
-  });
+export function fileWorkerFindUnsupportedWorkspaceRecord(
+  input: FileInput<(typeof workspaceFiles)['find-unsupported-workspace-record']>
+): Promise<UnsupportedRecord | null> {
+  return sharedFileWorker.call(workspaceFiles['find-unsupported-workspace-record'], input);
 }
 
 export function fileWorkerReadRestoredWorkspaceSqlConfig(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly generation: number;
-  },
+  input: FileInput<(typeof workspaceFiles)['read-restored-workspace-sql-config']>,
   signal?: AbortSignal
 ): Promise<FileWorkerRestoredWorkspaceSqlConfigResult> {
-  return sharedFileWorker.call<FileWorkerRestoredWorkspaceSqlConfigResult>(
-    { kind: 'read-restored-workspace-sql-config', ...input },
-    signal
-  );
+  return sharedFileWorker.call(workspaceFiles['read-restored-workspace-sql-config'], input, signal);
 }
 
 export function fileWorkerPrepareBackupDownloadStream(
@@ -1217,8 +973,9 @@ export function fileWorkerPrepareBackupDownloadStream(
   signal?: AbortSignal
 ): Promise<FileWorkerBackupDownloadPlan> {
   const streamId = randomUUID();
-  return sharedFileWorker.call<FileWorkerBackupDownloadPlan>(
-    { kind: 'prepare-backup-download-stream', ...input, streamId },
+  return sharedFileWorker.call(
+    workspaceFiles['prepare-backup-download-stream'],
+    { ...input, streamId },
     signal,
     () => {
       // Post close synchronously on the same worker FIFO so abandoned preparations release their
@@ -1229,98 +986,55 @@ export function fileWorkerPrepareBackupDownloadStream(
 }
 
 export function fileWorkerReadBackupDownloadChunk(
-  input: {
-    readonly streamId: string;
-    readonly fileIndex: number;
-    readonly maxBytes: number;
-  },
+  input: FileInput<(typeof workspaceFiles)['read-backup-download-chunk']>,
   signal?: AbortSignal
 ): Promise<FileWorkerBackupDownloadChunkResult> {
-  return sharedFileWorker.call<FileWorkerBackupDownloadChunkResult>(
-    { kind: 'read-backup-download-chunk', ...input },
-    signal
-  );
+  return sharedFileWorker.call(workspaceFiles['read-backup-download-chunk'], input, signal);
 }
 
 export function fileWorkerRecordAepSnapshot(
-  input: {
-    readonly workspaceId: string;
-    readonly databasePath: string;
-    readonly environmentPackage: AgentEnvironmentPackage;
-    readonly createdAt: string;
-  },
+  input: FileInput<(typeof runtimeFiles)['record-aep-snapshot']>,
   signal?: AbortSignal
 ): Promise<SerializedAepSnapshotRecord> {
-  return sharedFileWorker.call<SerializedAepSnapshotRecord>(
-    { kind: 'record-aep-snapshot', ...input },
-    signal
-  );
+  return sharedFileWorker.call(runtimeFiles['record-aep-snapshot'], input, signal);
 }
 
 export function fileWorkerFindAepSnapshot(
-  input: {
-    readonly workspaceId: string;
-    readonly databasePath: string;
-    readonly launchId: string;
-    readonly snapshotId: string;
-  },
+  input: FileInput<(typeof runtimeFiles)['find-aep-snapshot']>,
   signal?: AbortSignal
 ): Promise<SerializedAepSnapshotRecord | null> {
-  return sharedFileWorker.call<SerializedAepSnapshotRecord | null>(
-    { kind: 'find-aep-snapshot', ...input },
-    signal
-  );
+  return sharedFileWorker.call(runtimeFiles['find-aep-snapshot'], input, signal);
 }
 
 export function fileWorkerListAepSnapshots(
-  input: {
-    readonly workspaceId: string;
-    readonly databasePath: string;
-    readonly threadIds?: readonly string[] | undefined;
-    readonly turnId?: string | undefined;
-  },
+  input: FileInput<(typeof runtimeFiles)['list-aep-snapshots']>,
   signal?: AbortSignal
 ): Promise<SerializedAepSnapshotRecord[]> {
-  return sharedFileWorker.call<SerializedAepSnapshotRecord[]>(
-    { kind: 'list-aep-snapshots', ...input },
-    signal
-  );
+  return sharedFileWorker.call(runtimeFiles['list-aep-snapshots'], input, signal);
 }
 
 export function fileWorkerReadAepSnapshotById(
-  input: {
-    readonly workspaceId: string;
-    readonly databasePath: string;
-    readonly threadIds?: readonly string[] | undefined;
-    readonly snapshotId: string;
-  },
+  input: FileInput<(typeof runtimeFiles)['read-aep-snapshot-by-id']>,
   signal?: AbortSignal
 ): Promise<SerializedAepSnapshotRecord | null> {
-  return sharedFileWorker.call<SerializedAepSnapshotRecord | null>(
-    { kind: 'read-aep-snapshot-by-id', ...input },
-    signal
-  );
+  return sharedFileWorker.call(runtimeFiles['read-aep-snapshot-by-id'], input, signal);
 }
 
 export function fileWorkerCloseBackupDownloadStream(
-  input: { readonly streamId: string },
+  input: FileInput<(typeof workspaceFiles)['close-backup-download-stream']>,
   signal?: AbortSignal
 ): Promise<void> {
   return sharedFileWorker
-    .call<{ readonly ok: true }>({ kind: 'close-backup-download-stream', ...input }, signal)
+    .call(workspaceFiles['close-backup-download-stream'], input, signal)
     .then(() => undefined);
 }
 
 /** Removes what an earlier attempt to delete a Workspace of this revision sealed and never used. */
 export function fileWorkerRemoveUnusedDeletionCopies(
-  input: {
-    readonly dataRoot: string;
-    readonly workspaceId: string;
-    readonly registryRevision: number;
-  },
+  input: FileInput<(typeof workspaceFiles)['remove-unused-deletion-copies']>,
   signal?: AbortSignal
 ): Promise<void> {
-  return sharedFileWorker.call({ kind: 'remove-unused-deletion-copies', ...input }, signal);
+  return sharedFileWorker.call(workspaceFiles['remove-unused-deletion-copies'], input, signal);
 }
 
 /** Seals the records that outlive a Workspace. */
@@ -1328,7 +1042,7 @@ export function fileWorkerSealWorkspaceDeletionClosure(
   input: FileWorkerSealClosureInput,
   signal?: AbortSignal
 ): Promise<{ readonly manifestDigest: string }> {
-  return sharedFileWorker.call({ kind: 'seal-workspace-deletion-closure', ...input }, signal);
+  return sharedFileWorker.call(workspaceFiles['seal-workspace-deletion-closure'], input, signal);
 }
 
 /** Removes what is left of a deleted Workspace, and nothing that somebody put at its place. */
@@ -1336,57 +1050,48 @@ export function fileWorkerRemoveDeletedWorkspace(
   victim: FileWorkerDeletedWorkspace,
   signal?: AbortSignal
 ): Promise<{ readonly removed: boolean }> {
-  return sharedFileWorker.call({ kind: 'remove-deleted-workspace', ...victim }, signal);
+  return sharedFileWorker.call(workspaceFiles['remove-deleted-workspace'], victim, signal);
 }
 
 /** Reads the private copies of a Worker's transcript. Their size bounds the time that this takes. */
 export function fileWorkerReadWorkerTranscript(
   transcript: ReadTranscriptInput
 ): Promise<ReadTranscriptResult> {
-  return sharedFileWorker.call({ kind: 'read-worker-transcript', transcript });
+  return sharedFileWorker.call(runtimeFiles['read-worker-transcript'], { transcript });
 }
 
 export function fileWorkerVault(step: VaultStep, signal?: AbortSignal): Promise<VaultStepAnswer> {
-  return sharedFileWorker.call({ kind: 'vault', step }, signal);
+  return sharedFileWorker.call(vaultFiles.vault, { step }, signal);
 }
 
 /** Observes deployment data-root backup posture off-Main. */
 export function fileWorkerInspectDataRootBackupPosture(
-  input: { readonly dataRoot: string; readonly deploymentId: string },
+  input: FileInput<(typeof workspaceFiles)['inspect-data-root-backup-posture']>,
   signal?: AbortSignal
 ): Promise<DataRootBackupPostureSummary> {
-  return sharedFileWorker.call({ kind: 'inspect-data-root-backup-posture', ...input }, signal);
+  return sharedFileWorker.call(workspaceFiles['inspect-data-root-backup-posture'], input, signal);
 }
 
 /** Observes one Workspace's backup posture off-Main. */
 export function fileWorkerInspectWorkspaceBackupPosture(
-  input: { readonly dataRoot: string; readonly workspaceId: string },
+  input: FileInput<(typeof workspaceFiles)['inspect-workspace-backup-posture']>,
   signal?: AbortSignal
 ): Promise<WorkspaceBackupPostureSummary> {
-  return sharedFileWorker.call({ kind: 'inspect-workspace-backup-posture', ...input }, signal);
+  return sharedFileWorker.call(workspaceFiles['inspect-workspace-backup-posture'], input, signal);
 }
 
 /** Compares observable on-disk `config/boot.jsonc` inputs against captured launch facts off-Main. */
 export function fileWorkerInspectBootDrift(
-  input: { readonly dataRoot: string; readonly captured: BootLaunchView },
+  input: FileInput<(typeof configFiles)['inspect-boot-drift']>,
   signal?: AbortSignal
 ): Promise<BootDriftReport> {
-  return sharedFileWorker.call({ kind: 'inspect-boot-drift', ...input }, signal);
+  return sharedFileWorker.call(configFiles['inspect-boot-drift'], input, signal);
 }
 
 /** Reads, verifies, matches, and projects file-backed history Items off the main loop. */
 export function fileWorkerMatchHistoryItems(
-  input: {
-    readonly dataRoot: string;
-    readonly owner: ContentOwner;
-    readonly query: string;
-    readonly entries: readonly FileBackedEntry[];
-    readonly projection: 'excerpt' | 'tool';
-    readonly excludeTurnId?: string | undefined;
-    readonly maxTextBytes?: number | undefined;
-    readonly limit?: number | undefined;
-  },
+  input: FileInput<(typeof historyFiles)['match-history-items']>,
   signal?: AbortSignal
 ): Promise<{ readonly matches: readonly FileWorkerMatchedHistoryItem[] }> {
-  return sharedFileWorker.call({ kind: 'match-history-items', ...input }, signal);
+  return sharedFileWorker.call(historyFiles['match-history-items'], input, signal);
 }

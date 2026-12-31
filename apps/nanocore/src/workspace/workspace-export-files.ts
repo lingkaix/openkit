@@ -34,11 +34,6 @@ import {
   WORK_OBSERVATION_TRUNCATION_FEATURE,
 } from '../history/work-observation-collection.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
-import type {
-  FileWorkerExportPlace,
-  FileWorkerWorkspaceExportVerifyResult,
-  FileWorkerWriteExportInput,
-} from '../storage/file-worker-protocol.js';
 import { readDataRootLayoutMarker, resolveDataRootPath } from '../storage/fs-layout.js';
 import { PORTABLE_WORKSPACE_DB_RELATIVE_PATH } from '../storage/migrate.js';
 import {
@@ -49,6 +44,11 @@ import {
 } from '../storage/stored-trees.js';
 import { exportWorkspaceRecords, type WorkspaceExportWriter } from '../storage/workspace-copy.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
+import type {
+  FileWorkerExportPlace,
+  FileWorkerWorkspaceExportVerifyResult,
+  FileWorkerWriteExportInput,
+} from './file-operations.js';
 import {
   assertWorkspaceArchiveFilePath,
   SUPPORTED_WORKSPACE_EXPORT_FEATURES,
