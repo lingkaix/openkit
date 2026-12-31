@@ -12,6 +12,8 @@ import { writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  digestMcpConfig,
+  McpHttpDeclarationSchema,
   type SupplyCatalogConfigV2,
   SupplyCatalogConfigV2Schema,
   WORKSPACE_RESOURCE_POLICY_FEATURE,
@@ -286,8 +288,16 @@ function buildSupplyCatalogWithActiveTargets(
   const mcpEnabledId = scope === 'server' ? 'srv-mcp-live' : 'ws-mcp-live';
   const mcpDisabledPersonId = scope === 'server' ? 'srv-mcp-person-only' : 'ws-mcp-person-only';
   const connId = scope === 'server' ? 'srv-conn-live' : 'ws-conn-live';
-  const mcpEnabledDigest = `sha256:${'1'.repeat(64)}`;
-  const mcpPersonDigest = `sha256:${'2'.repeat(64)}`;
+  const mcpEnabledDeclaration = McpHttpDeclarationSchema.parse({
+    kind: 'http',
+    endpoint: 'https://mcp-enabled.example.test/rpc',
+  });
+  const mcpPersonDeclaration = McpHttpDeclarationSchema.parse({
+    kind: 'http',
+    endpoint: 'https://mcp-person.example.test/rpc',
+  });
+  const mcpEnabledDigest = digestMcpConfig(mcpEnabledDeclaration, null);
+  const mcpPersonDigest = digestMcpConfig(mcpPersonDeclaration, null);
   const connDigest = `sha256:${'3'.repeat(64)}`;
   const grantPeople = allocateEntityId('grant');
   const grantWorkers = allocateEntityId('grant');
@@ -316,10 +326,7 @@ function buildSupplyCatalogWithActiveTargets(
           digest: mcpEnabledDigest,
           digestFormat: 'openkit-mcp-config-v1',
           createdAt: now,
-          declaration: {
-            kind: 'http',
-            endpoint: 'https://mcp-enabled.example.test/rpc',
-          },
+          declaration: mcpEnabledDeclaration,
           packageRootDigest: null,
           pluginVersionDigest: null,
           provenance: { pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null },
@@ -330,10 +337,7 @@ function buildSupplyCatalogWithActiveTargets(
           digest: mcpPersonDigest,
           digestFormat: 'openkit-mcp-config-v1',
           createdAt: now,
-          declaration: {
-            kind: 'http',
-            endpoint: 'https://mcp-person.example.test/rpc',
-          },
+          declaration: mcpPersonDeclaration,
           packageRootDigest: null,
           pluginVersionDigest: null,
           provenance: { pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null },
