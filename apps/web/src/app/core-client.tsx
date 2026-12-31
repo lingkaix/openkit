@@ -337,7 +337,7 @@ function subscribeBrowserOnline(onChange: () => void): () => void {
 }
 
 /** Follows the browser's online state, so going offline re-renders without another update. */
-function useBrowserOnline(): boolean {
+export function useBrowserOnline(): boolean {
   return useSyncExternalStore(
     subscribeBrowserOnline,
     () => navigator.onLine,

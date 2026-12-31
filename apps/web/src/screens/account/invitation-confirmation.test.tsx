@@ -50,13 +50,32 @@ async function openInvitations() {
   async function confirm(action: 'Accept' | 'Decline') {
     await user.click(screen.getByRole('button', { name: action }));
     const dialog = screen.getByRole('dialog');
-    expect(dialog.textContent?.includes(pending.workspaceId)).toBe(false);
+    expect(dialog.textContent?.includes(pending.workspaceId)).toBe(true);
     await user.click(within(dialog).getByRole('button', { name: 'Confirm' }));
   }
   return { user, operations, confirm, queryClient };
 }
 
 describe('workspace.my-invitation-accept and workspace.my-invitation-decline · pending revision', () => {
+  it('offers the joined Workspace even when another membership has the same name', async () => {
+    const { operations, user, confirm } = await openInvitations();
+    await confirm('Accept');
+    operations['workspace.my-invitation-list'].mockResolvedValue({ items: [accepted] });
+    operations['workspace.list'].mockResolvedValue({
+      items: [
+        {
+          workspace: { id: 'ws_00000000-0000-7288-a428-32334d5b78c6', name: 'Research' },
+          membershipStatus: 'active',
+        },
+        joined,
+      ],
+    });
+    await user.click(await screen.findByRole('button', { name: 'Refresh access' }));
+    expect(
+      await screen.findByRole('button', { name: `Open Research (${pending.workspaceId})` })
+    ).toBeVisible();
+  });
+
   it('cancels a stale confirmation and requires a new choice on the refreshed revision', async () => {
     const { user, operations, confirm, queryClient } = await openInvitations();
     expect(screen.getByText(/Expires/)).toBeVisible();
@@ -141,7 +160,9 @@ describe('workspace.my-invitation-accept and workspace.my-invitation-decline · 
       expect(screen.queryByRole('button', { name: /Open/ })).toBeNull();
       list.mockResolvedValueOnce({ items: [accepted] });
       await user.click(screen.getByRole('button', { name: 'Refresh access' }));
-      expect(await screen.findByRole('button', { name: 'Open Research' })).toBeVisible();
+      expect(
+        await screen.findByRole('button', { name: `Open Research (${accepted.workspaceId})` })
+      ).toBeVisible();
       expect(operations['workspace.list']).toHaveBeenCalled();
       expect(list).toHaveBeenCalledTimes(3);
     }
@@ -174,18 +195,17 @@ describe('workspace.my-invitation-accept and workspace.my-invitation-decline · 
       </MemoryRouter>
     );
     const user = userEvent.setup();
-    expect(await screen.findByText('Trail Team')).toBeVisible();
+    const offer = `Trail Team (${pending.workspaceId})`;
+    expect(await screen.findByText(offer)).toBeVisible();
     expect(screen.getByText('Invited by Ada Lovelace')).toBeVisible();
-    expect(screen.getByText(pending.workspaceId)).toBeVisible();
 
     await user.click(screen.getByRole('button', { name: 'Accept' }));
     const dialog = screen.getByRole('dialog');
-    expect(dialog).toHaveTextContent('Join Trail Team as a full member?');
-    expect(dialog.textContent?.includes(pending.workspaceId)).toBe(false);
+    expect(dialog).toHaveTextContent(`Join ${offer} as a full member?`);
     await user.click(within(dialog).getByRole('button', { name: 'Confirm' }));
 
     expect(await screen.findByText('accepted')).toBeVisible();
-    expect(screen.getByText('Trail Team')).toBeVisible();
+    expect(screen.getByText(`Trail Team (${pending.workspaceId})`)).toBeVisible();
     expect(screen.getByText('Invited by Ada Lovelace')).toBeVisible();
   });
 });

@@ -43,6 +43,7 @@ import {
   TextAreaField,
   useObservedQuery,
 } from '../../primitives';
+import { workspaceOfferText } from '../account/workspace-offer-label';
 import {
   callerQuickChatWorkspace,
   chatKeys,
@@ -127,24 +128,27 @@ function AdministratorWorkspaces() {
         </p>
       </div>
       <Card>
-        {foreign.map((item) => (
-          <ListRow key={item.workspace.id}>
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-bold text-fg-strong">{item.workspace.name}</p>
-              <p className="truncate text-xs text-fg-muted">Owner {item.ownerUserId}</p>
-            </div>
-            <Button
-              variant="secondary"
-              aria-label={`Open ${item.workspace.name} owned by ${item.ownerUserId}`}
-              onPress={() => {
-                setWorkspaceId(item.workspace.id);
-                navigate('/new');
-              }}
-            >
-              Open
-            </Button>
-          </ListRow>
-        ))}
+        {foreign.map((item) => {
+          const label = workspaceOfferText(item.workspace.name, item.workspace.id);
+          return (
+            <ListRow key={item.workspace.id}>
+              <div className="min-w-0 flex-1">
+                <p className="wrap-anywhere text-sm font-bold text-fg-strong">{label}</p>
+                <p className="truncate text-xs text-fg-muted">Owner {item.ownerUserId}</p>
+              </div>
+              <Button
+                variant="secondary"
+                aria-label={`Open ${label} owned by ${item.ownerUserId}`}
+                onPress={() => {
+                  setWorkspaceId(item.workspace.id);
+                  navigate('/new');
+                }}
+              >
+                Open
+              </Button>
+            </ListRow>
+          );
+        })}
       </Card>
     </section>
   );

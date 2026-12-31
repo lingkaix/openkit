@@ -77,7 +77,11 @@ function renderScreen(client: CoreClient, id = 'workspace-access-recovery') {
 /** Load a deliberately named fixture through the visible form. */
 async function chooseWorkspace() {
   await userEvent.click(await screen.findByRole('button', { name: /Workspace/ }));
-  await userEvent.click(await screen.findByRole('option', { name: 'Research' }));
+  await userEvent.click(
+    await screen.findByRole('option', {
+      name: `Research (${RECOVERY.recovery.workspaceId})`,
+    })
+  );
 }
 
 async function loadRecovery() {
@@ -148,7 +152,10 @@ describe('Web admin recovery and user disable', () => {
     const authorityKey = ['settings', 'workspace-access-recovery', 'admin-access'];
     try {
       await loadRecovery();
-      await userEvent.type(screen.getByLabelText('Confirm Workspace name'), 'Research');
+      await userEvent.type(
+        screen.getByLabelText('Confirm Workspace name'),
+        `Research (${RECOVERY.recovery.workspaceId})`
+      );
       const member = screen.getByRole('button', { name: 'Add myself as member' });
       const transfer = screen.getByRole('button', { name: 'Transfer ownership to myself' });
       expect(member).toBeEnabled();

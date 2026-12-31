@@ -469,6 +469,7 @@ function makeClient(overrides: ClientOverrides = {}) {
     auth: {
       email: {
         getSession: vi.fn(),
+        registrationOpen: vi.fn().mockResolvedValue({ open: true }),
         signIn: overrides.signIn ?? vi.fn(),
         signOut: overrides.signOut ?? vi.fn(),
         signUp: overrides.signUp ?? vi.fn(),
@@ -691,14 +692,14 @@ function credentialInputs() {
 /** Enters the exact request values and invokes one auth operation. */
 async function submitAuth(mode: 'signIn' | 'signUp') {
   const user = userEvent.setup();
-  if (mode === 'signUp' && !screen.queryByRole('textbox', { name: /^name$/i })) {
+  if (mode === 'signUp' && !screen.queryByRole('textbox', { name: /^display name$/i })) {
     const switcher =
       screen.queryByRole('tab', { name: /sign up/i }) ??
-      screen.getByRole('button', { name: /sign up/i });
+      (await screen.findByRole('button', { name: /sign up/i }));
     await user.click(switcher);
   }
   if (mode === 'signUp') {
-    await user.type(screen.getByRole('textbox', { name: /^name$/i }), 'Account User');
+    await user.type(screen.getByRole('textbox', { name: /^display name$/i }), 'Account User');
   }
   const inputs = credentialInputs();
   await user.type(inputs.email, EMAIL);
@@ -938,7 +939,7 @@ describe('protected-read account gate', () => {
     await screen.findByRole('form', { name: /account access/i });
     expectAccountGate();
     expect(screen.getByRole('button', { name: /sign in/i })).toBeEnabled();
-    expect(screen.getByRole('button', { name: /sign up/i })).toBeEnabled();
+    expect(await screen.findByRole('button', { name: /sign up/i })).toBeEnabled();
     expect(screen.getByRole('heading')).toHaveTextContent(/account|openkit/i);
     expect(
       await axe(container, { rules: { 'color-contrast': { enabled: false } } })
@@ -3041,8 +3042,9 @@ describe('account-level My invitations', () => {
     const named = await within(invitations).findByRole('row', {
       name: /team seven.*ws_00000000-0000-7174-8fab-67fae8e1decb.*pending|pending.*team seven.*ws_00000000-0000-7174-8fab-67fae8e1decb/i,
     });
-    expect(within(named).getByText('Team Seven')).toBeInTheDocument();
-    expect(within(named).getByText('ws_00000000-0000-7174-8fab-67fae8e1decb')).toBeInTheDocument();
+    expect(
+      within(named).getByText('Team Seven (ws_00000000-0000-7174-8fab-67fae8e1decb)')
+    ).toBeInTheDocument();
     const unknown = within(invitations).getByRole('row', {
       name: /ws_00000000-0000-7744-93d6-d2f551c62efa.*pending|pending.*ws_00000000-0000-7744-93d6-d2f551c62efa/i,
     });

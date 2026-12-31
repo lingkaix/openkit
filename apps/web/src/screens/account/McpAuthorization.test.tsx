@@ -89,16 +89,18 @@ function visit(
   };
 }
 
-it('omits both Workspaces with a shared name and submits only the distinct choice', async () => {
+it('keeps Workspaces that share a name and shows each as Name (ID)', async () => {
   const { user, approve } = visit(true, [
     { id: 'first', name: 'Notes' },
     { id: 'second', name: ' Notes ' },
     { id: 'third', name: 'Plans' },
   ]);
-  const choice = await screen.findByRole('checkbox', { name: 'Plans' });
+  const choice = await screen.findByRole('checkbox', { name: 'Plans (third)' });
   expect(choice).not.toBeChecked();
-  expect(screen.getAllByRole('checkbox')).toHaveLength(1);
-  expect(screen.getByText(/Each name must be unique/)).toBeVisible();
+  expect(screen.getByRole('checkbox', { name: 'Notes (first)' })).toBeVisible();
+  expect(screen.getByRole('checkbox', { name: 'Notes (second)' })).toBeVisible();
+  expect(screen.getAllByRole('checkbox')).toHaveLength(3);
+  expect(screen.queryByText(/Each name must be unique/)).toBeNull();
   const allow = screen.getByRole('button', { name: 'Approve' });
   expect(allow).toBeDisabled();
   await user.click(choice);
@@ -144,7 +146,7 @@ it('keeps one request through sign-in, starts read-only with nothing selected an
   ).toBeVisible();
   expect(allow).toBeDisabled();
   expect(await axe(view.container)).toHaveNoViolations();
-  await user.click(screen.getByRole('checkbox', { name: 'Plans' }));
+  await user.click(screen.getByRole('checkbox', { name: 'Plans (second)' }));
   await user.click(allow);
   expect(await screen.findByText(tokenId)).toBeVisible();
   expect(screen.getByRole('link', { name: 'Access Tokens' })).toHaveAttribute(
@@ -221,7 +223,8 @@ async function complete(choice: 'Approve' | 'Deny') {
     choice === 'Approve' ? { tokenId, expiresAt, redirectTo } : { redirectTo }
   );
   const button = await screen.findByRole('button', { name: choice });
-  if (choice === 'Approve') await user.click(screen.getByRole('checkbox', { name: 'Notes' }));
+  if (choice === 'Approve')
+    await user.click(screen.getByRole('checkbox', { name: 'Notes (first)' }));
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
   const returned = vi.fn();
   const observe = (event: HashChangeEvent) => {

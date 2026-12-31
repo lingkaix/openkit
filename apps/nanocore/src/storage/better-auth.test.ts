@@ -816,6 +816,132 @@ describe('createBetterAuth', () => {
     }
   });
 
+  it('counts a registration lookup with completion and keeps the open read off that budget', async () => {
+    const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-registration-lookup-'));
+    const coreDb = openCoreDb(dataRoot);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(Date.parse('2026-12-31T12:00:00.000Z'));
+    try {
+      applyMigrations(coreDb);
+      const baseURL = 'http://127.0.0.1:3000';
+      const secret = randomBytes(32).toString('hex');
+      const sendFrom = (
+        auth: ReturnType<typeof createBetterAuth>,
+        source: string,
+        path: string,
+        method: 'GET' | 'POST',
+        body?: Record<string, unknown>
+      ) =>
+        auth.handler(
+          new Request(`${baseURL}${path}`, {
+            method,
+            headers: {
+              'x-forwarded-for': source,
+              ...(body ? { 'content-type': 'application/json' } : {}),
+            },
+            ...(body ? { body: JSON.stringify(body) } : {}),
+          }),
+          '127.0.0.1'
+        );
+      const closed = createBetterAuth(coreDb, {
+        mode: 'server',
+        env: { BETTER_AUTH_SECRET: secret, BETTER_AUTH_URL: baseURL },
+        openKitConfig: { auth: { signup: { enabled: false }, trustedProxyHops: 1 } },
+      });
+      const openAnswer = await sendFrom(
+        closed,
+        '198.51.100.10',
+        '/api/auth/registration/open',
+        'GET'
+      );
+      expect(openAnswer.status).toBe(200);
+      expect(await openAnswer.json()).toEqual({ open: false });
+
+      const local = createBetterAuth(coreDb, {
+        mode: 'local',
+        env: { BETTER_AUTH_SECRET: secret, BETTER_AUTH_URL: baseURL },
+      });
+      const forbidden = await sendFrom(
+        local,
+        '198.51.100.11',
+        '/api/auth/registration/lookup',
+        'POST',
+        {
+          code: 'A'.repeat(43),
+        }
+      );
+      expect(forbidden.status).toBe(403);
+
+      const malformed = await sendFrom(
+        closed,
+        '198.51.100.12',
+        '/api/auth/registration/lookup',
+        'POST',
+        { code: 'short' }
+      );
+      expect(malformed.status).toBe(400);
+      const malformedBody: unknown = await malformed.json();
+      expect(JSON.stringify(malformedBody)).not.toContain(
+        'Registration invitation is invalid or expired.'
+      );
+
+      const source = '198.51.100.13';
+      const lookupBody = { code: 'B'.repeat(43) };
+      const completeBody = { code: 'C'.repeat(43), name: 'Burst', password: 'short' };
+      for (let i = 1; i <= 25; i += 1) {
+        const completed = await sendFrom(
+          closed,
+          source,
+          '/api/auth/registration/complete',
+          'POST',
+          completeBody
+        );
+        expect(completed.status, `complete ${i}`).not.toBe(429);
+        const looked = await sendFrom(
+          closed,
+          source,
+          '/api/auth/registration/lookup',
+          'POST',
+          lookupBody
+        );
+        expect(looked.status, `lookup ${i}`).not.toBe(429);
+      }
+      const blocked = await sendFrom(
+        closed,
+        source,
+        '/api/auth/registration/lookup',
+        'POST',
+        lookupBody
+      );
+      expect(blocked.status).toBe(429);
+      const stillOpen = await sendFrom(closed, source, '/api/auth/registration/open', 'GET');
+      expect(stillOpen.status).toBe(200);
+      expect(await stillOpen.json()).toEqual({ open: false });
+      const otherSource = await sendFrom(
+        closed,
+        '198.51.100.14',
+        '/api/auth/registration/complete',
+        'POST',
+        completeBody
+      );
+      expect(otherSource.status).not.toBe(429);
+
+      const opened = createBetterAuth(coreDb, {
+        mode: 'server',
+        env: { BETTER_AUTH_SECRET: secret, BETTER_AUTH_URL: baseURL },
+        openKitConfig: { auth: { signup: { enabled: true }, trustedProxyHops: 1 } },
+      });
+      const yes = await sendFrom(opened, '198.51.100.15', '/api/auth/registration/open', 'GET');
+      expect(yes.status).toBe(200);
+      expect(await yes.json()).toEqual({ open: true });
+    } finally {
+      vi.useRealTimers();
+      coreDb.sqlite.close();
+      await shutdownAllCoreStorageClients();
+      rmSync(dataRoot, { recursive: true, force: true });
+    }
+  });
+
   it('serves fresh sources when a route table is full, keeps over-limit sources blocked, isolates session checks from floods on other routes, and preserves the per-account password-change limit', async () => {
     const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-better-auth-pool-'));
     const coreDb = openCoreDb(dataRoot);

@@ -217,8 +217,8 @@ function Decision({
         {offer.workspaces.length === 0 && <p>Join a Workspace before connecting this client.</p>}
         {choices.length < offer.workspaces.length && (
           <p>
-            Some Workspaces are hidden. Each name must be unique, differ from the Workspace ID and
-            contain no @ sign.
+            Some Workspaces are hidden. Each name must differ from the Workspace ID and contain no @
+            sign.
           </p>
         )}
         {choices.map(({ id, label }) => (

@@ -467,7 +467,11 @@ describe('app shell — build-tier gating (DESIGN.md §11)', () => {
     expect(screen.getByRole('button', { name: 'General' })).toHaveAttribute('aria-current', 'page');
 
     await user.click(screen.getByRole('button', { name: 'Authoritative Workspace' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'Other Workspace' }));
+    await user.click(
+      await screen.findByRole('menuitem', {
+        name: 'Other Workspace (ws_00000000-0000-71f5-922f-6fd42f52f580)',
+      })
+    );
     expect(useWorkspaceStore.getState().currentWorkspaceId).toBe(
       'ws_00000000-0000-71f5-922f-6fd42f52f580'
     );

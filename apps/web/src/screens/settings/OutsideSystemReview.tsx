@@ -15,6 +15,7 @@ import {
   Switch,
   TextField,
 } from '../../primitives';
+import { workspaceOfferText } from '../account/workspace-offer-label';
 import { useWorkspaces } from '../workspace/data';
 import { useCurrentWorkspaceId } from './data';
 import { useInstalledOutsideSystems } from './InstalledOutsideSystems';
@@ -352,7 +353,7 @@ export function OutsideSystemReview({
 
   const workspaces = (workspacesQuery.data ?? []).map((item) => ({
     id: item.id,
-    label: item.name,
+    label: workspaceOfferText(item.name, item.id),
   }));
   const defaultWorkspaceId = currentWorkspaceId ?? workspaces[0]?.id ?? '';
   const checkWorkspaceId = source.workspaceId || defaultWorkspaceId;

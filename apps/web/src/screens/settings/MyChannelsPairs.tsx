@@ -14,6 +14,7 @@ import {
   TextField,
 } from '../../primitives';
 import { accountGeneration } from '../account/generation';
+import { workspaceOfferText } from '../account/workspace-offer-label';
 import {
   canPausePair,
   canRestorePairAuthority,
@@ -41,7 +42,6 @@ import {
   valuesOf,
   type WorkspaceMember,
   when,
-  workspaceLabel,
 } from './my-channels-model';
 
 export interface CredentialsState {
@@ -814,11 +814,14 @@ export function DesktopPairFields({
               })
             }
             isDisabled={frozen}
-            items={view.workspaces.map((workspace) => ({
-              id: workspace.id,
-              label: workspaceLabel(workspace.id, view),
-              content: <WorkspaceText id={workspace.id} view={view} />,
-            }))}
+            items={view.workspaces.map((workspace) => {
+              const offer = workspaceOfferText(workspace.name, workspace.id);
+              return {
+                id: workspace.id,
+                label: offer,
+                content: offer,
+              };
+            })}
           />
         )
       ) : null}

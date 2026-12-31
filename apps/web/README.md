@@ -23,6 +23,8 @@ Goal Mode sends back the exact delivery selected from the producing Task Turn in
 
 The Thread uses `thread.read` to distinguish a record of OpenKit work from a conversation. The composer uses `conversation.targets` for availability. The start page displays the reason from that catalog. Models and providers displays `gateway.modelNotice` from `diagnostics.app` and the status Core reports for each route. The transcription editor opens an empty list when the file omits transcription. If a transcription setting lacks a route list, the editor reports invalid source and withholds Save.
 
+Workspace choices use [workspaceOfferText](src/screens/account/workspace-offer-label.tsx) to distinguish equal names by ID. My channels marks previously selected Workspaces that are no longer visible without showing their IDs.
+
 ## Source map
 
 ```
@@ -52,6 +54,7 @@ focused-growth/       one Playwright check of timeline scrolling, with its own c
 
 ## Add or change something
 
+- Only the account setup address (`/?register=1`) consumes the invitation fragment. The page removes it before account checks and keeps the code and matching account for this visit only. Completing setup creates the account. The person then signs in.
 - The standalone `/oauth/authorize` page in `src/screens/account/McpAuthorization.tsx` keeps the request across sign-in. The signed approval and return code stay outside the query cache.
 - A screen: add it to `src/app/surfaces.ts`, which drives the routes and the sidebar. Only tier `A` surfaces are published.
 - An App API operation for ordinary users: add its entry to `src/app/operation-dispositions.ts`. The test beside it fails when an operation has no entry.

@@ -11,6 +11,7 @@ import {
   NavRow,
 } from '../primitives';
 import { useAccountCredentials, useAccountIdentity } from '../screens/account/session';
+import { workspaceOfferText } from '../screens/account/workspace-offer-label';
 import {
   useCurrentWorkspaceId,
   useMemberWorkspaces,
@@ -441,12 +442,10 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
                 selectedKey={workspaceId}
                 items={(summaries.data ?? [])
                   .filter((item) => workspaceBelongsToCaller(item))
-                  .map((item) => ({
-                    id: item.workspace.id,
+                  .map(({ workspace: { id, name, status } }) => ({
+                    id,
                     label:
-                      item.workspace.status === 'archived'
-                        ? `${item.workspace.name} (archived)`
-                        : item.workspace.name,
+                      workspaceOfferText(name, id) + (status === 'archived' ? ' (archived)' : ''),
                   }))}
                 onAction={(key) => setWorkspaceId(String(key))}
               />

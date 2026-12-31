@@ -46,11 +46,12 @@ test('registration delivery refuses an occupied path before issuance and prints 
     destinationPath,
     setupLink: 'https://app.example.test/?register=1',
   });
-  assert.equal(readFileSync(destinationPath, 'utf8') === code, true);
+  const deliveredFile = `${code}\nhttps://app.example.test/?register=1#${code}\n`;
+  assert.equal(readFileSync(destinationPath, 'utf8'), deliveredFile);
   issued = false;
   await assert.rejects(operation.handler(context, input));
   assert.equal(issued, false);
-  assert.equal(readFileSync(destinationPath, 'utf8') === code, true);
+  assert.equal(readFileSync(destinationPath, 'utf8'), deliveredFile);
 });
 
 test('the bundled invitation command returns a usable path without the recipient or code', {
@@ -112,5 +113,8 @@ test('the bundled invitation command returns a usable path without the recipient
     destinationPath: destination,
     setupLink: endpoint + '/?register=1',
   });
-  assert.equal(readFileSync(result.data.destinationPath, 'utf8') === code, true);
+  assert.equal(
+    readFileSync(result.data.destinationPath, 'utf8'),
+    `${code}\n${endpoint}/?register=1#${code}\n`
+  );
 });

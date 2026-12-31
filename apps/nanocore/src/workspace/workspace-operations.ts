@@ -1412,6 +1412,7 @@ export function createWorkspaceOperations(
             ]);
             const member = readLoadedMember(dataRoot, workspaceId, userId);
             return {
+              workspaceId,
               workspaceName: safeDisplayLabel(projection.metadata.name, workspaceId),
               inviterName: inviterNames.get(currentOffer.inviterUserId) ?? null,
               membershipStatus: member?.status ?? null,

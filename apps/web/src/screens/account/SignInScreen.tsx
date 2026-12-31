@@ -1,7 +1,8 @@
+import { ApiCallError } from '@openkit/core-client';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { type FormEvent, type ReactNode, useState } from 'react';
+import { type FormEvent, type ReactNode, useEffect, useState } from 'react';
 import { Link, useInRouterContext } from 'react-router-dom';
-import { useConnection, useCoreClient } from '../../app/core-client';
+import { useBrowserOnline, useConnection, useCoreClient } from '../../app/core-client';
 import type { Surface } from '../../app/surfaces';
 import {
   ActionButton,
@@ -26,10 +27,11 @@ import {
 import { useMyWorkspaceInvitations } from './data';
 import { InvitationsPanel } from './InvitationsPanel';
 import { MembersScreen } from './MembersScreen';
-import { RegistrationForm } from './RegistrationForm';
+import { RegistrationPage } from './RegistrationForm';
 import {
   type AccountMutationRequest,
   accountAdmissionKey,
+  accountOriginFailure,
   BOOTSTRAP_ADMIN_TOKEN_DURATION_LABEL,
   BootstrapSessionPresentError,
   consumeBootstrapOwner,
@@ -40,6 +42,7 @@ import {
   useAccountCredentials,
   useAccountIdentity,
   useAccountMutation,
+  useRegistrationOpen,
 } from './session';
 
 /** Full-viewport account-state frame shown before the product shell is admitted. */
@@ -80,11 +83,10 @@ function AccountReadFailure({
   );
 }
 
-/**
- * Global protected-read boundary for every route.
- *
- * @param children Product routes rendered only after the protected read succeeds.
- */
+const NAME_LENGTH_SENTENCE =
+  'Display name must contain at least one character and at most 256 Unicode code points.';
+
+/** Route setup immediately so its visit can accept the link while admission is pending. */
 export function AccountBoundary({
   children,
   registration = false,
@@ -95,47 +97,82 @@ export function AccountBoundary({
   readFailureMessage?: string | undefined;
 }) {
   const queryClient = useQueryClient();
-  const admission = useAccountAdmission();
-
-  if (admission.isPending) return <AccountChecking />;
-  if (admission.isError && isUnauthenticated(admission.error)) {
-    return registration ? (
-      <AccountFrame>
-        <RegistrationForm />
-      </AccountFrame>
-    ) : (
-      <SignInScreen />
-    );
-  }
-  if (admission.isError) {
+  const admission = useAccountAdmission({ registration });
+  if (registration)
     return (
-      <AccountReadFailure
-        message={readFailureMessage}
-        retry={() => {
-          void queryClient.resetQueries({ queryKey: accountAdmissionKey, exact: true });
-        }}
-      />
+      <AccountFrame>
+        <RegistrationPage admission={admission} />
+      </AccountFrame>
     );
-  }
-  return children;
+  if (admission.isPending) return <AccountChecking />;
+  if (admission.isSuccess) return children;
+  if (isUnauthenticated(admission.error)) return <SignInScreen />;
+  return (
+    <AccountReadFailure
+      message={readFailureMessage}
+      retry={() => {
+        void queryClient.resetQueries({ queryKey: accountAdmissionKey, exact: true });
+      }}
+    />
+  );
 }
 
-/** Email/password account gate backed only by existing Core Client auth operations. */
+type EntryMode = 'signIn' | 'signUp' | 'owner';
+
+/** Closing registration unmounts the entire public sign-up draft, including its password. */
 export function SignInScreen() {
+  const policy = useRegistrationOpen();
+  const online = useBrowserOnline();
+  const [mode, setMode] = useState<EntryMode>('signIn');
+  const signupOpen = online && policy.isSuccess && policy.data.open;
+  if (mode === 'signUp' && !signupOpen) {
+    return (
+      <AccountFrame>
+        <Card className="flex flex-col gap-4">
+          <h1 className="text-title font-heading text-fg-strong">Set up your account</h1>
+          <p role="status">Registration is by invitation.</p>
+          <Button onPress={() => setMode('signIn')}>Sign in</Button>
+        </Card>
+      </AccountFrame>
+    );
+  }
+  return (
+    <AccountEntry
+      mode={mode}
+      setMode={setMode}
+      signupOpen={signupOpen}
+      registrationClosed={!signupOpen && !policy.isPending}
+      refresh={() => void policy.refetch()}
+    />
+  );
+}
+
+function AccountEntry({
+  mode,
+  setMode,
+  signupOpen,
+  registrationClosed,
+  refresh,
+}: {
+  mode: EntryMode;
+  setMode: (mode: EntryMode) => void;
+  signupOpen: boolean;
+  registrationClosed: boolean;
+  refresh: () => void;
+}) {
   const client = useCoreClient();
   const inRouter = useInRouterContext();
-  const [mode, setMode] = useState<'signIn' | 'signUp'>('signIn');
+  const signingUp = mode !== 'signIn';
+  const bootstrapRequired = mode === 'owner';
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [bootstrapToken, setBootstrapToken] = useState('');
-  const [bootstrapRequired, setBootstrapRequired] = useState(false);
   const [adminToken, setAdminToken] = useState('');
   const [consumePending, setConsumePending] = useState(false);
   const [consumeClosed, setConsumeClosed] = useState(false);
   const [consumeFailure, setConsumeFailure] = useState<'recovery' | 'session' | null>(null);
   const mutation = useAccountMutation();
-  const signingUp = mode === 'signUp';
   const showingToken = adminToken.length > 0;
   const failure =
     mutation.error?.message === 'The account operation failed. Try again.'
@@ -148,14 +185,14 @@ export function SignInScreen() {
   /** Submits live form values as one immediate request and clears password after failure. */
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (showingToken) return;
-    if (signingUp && bootstrapRequired) {
+    if (showingToken || formBusy) return;
+    if (bootstrapRequired) {
       if (consumeClosed) return;
       void consumeOwner();
       return;
     }
     const request: AccountMutationRequest = {
-      operation: mode,
+      operation: signingUp ? 'signUp' : 'signIn',
       email,
       name,
       password,
@@ -163,9 +200,9 @@ export function SignInScreen() {
     mutation.mutate(request, {
       onSettled: () => setPassword(''),
       onError: (error, variables) => {
-        if (variables.operation === 'signUp' && isServerBootstrapRequired(error)) {
-          setBootstrapRequired(true);
-        }
+        if (variables.operation !== 'signUp') return;
+        if (isServerBootstrapRequired(error)) setMode('owner');
+        else refresh();
       },
     });
   }
@@ -204,7 +241,6 @@ export function SignInScreen() {
   function closeAdminToken() {
     setAdminToken('');
     setPassword('');
-    setBootstrapRequired(false);
     setMode('signIn');
     mutation.reset();
   }
@@ -215,7 +251,13 @@ export function SignInScreen() {
         <header>
           <p className="text-eyebrow font-bold tracking-eyebrow text-fg-muted">OpenKit</p>
           <h1 className="mt-1 text-title font-heading text-fg-strong">Account access</h1>
-          <p className="mt-1 text-sm text-fg-muted">Sign in or create an account to continue.</p>
+          <p className="mt-1 text-sm text-fg-muted">
+            {bootstrapRequired
+              ? 'Create the first owner of this server.'
+              : signingUp
+                ? 'Set up your account.'
+                : 'Sign in to continue.'}
+          </p>
         </header>
         {showingToken ? (
           <section aria-label="One-time administrator token" className="flex flex-col gap-3">
@@ -274,7 +316,8 @@ export function SignInScreen() {
           <form aria-label="Account access" className="flex flex-col gap-3" onSubmit={submit}>
             {signingUp ? (
               <TextField
-                label="Name"
+                label="Display name"
+                description="This is what other people see. You sign in with your email."
                 value={name}
                 onChange={setName}
                 isDisabled={formBusy}
@@ -297,7 +340,7 @@ export function SignInScreen() {
               isDisabled={formBusy}
               isRequired
             />
-            {signingUp && bootstrapRequired ? (
+            {bootstrapRequired ? (
               <>
                 <p className="text-sm text-fg-muted">
                   This server still needs its one-time bootstrap token.
@@ -344,8 +387,7 @@ export function SignInScreen() {
                     isQuiet
                     isDisabled={formBusy}
                     onPress={() => {
-                      setMode('signUp');
-                      setBootstrapRequired(true);
+                      setMode('owner');
                       setPassword('');
                       mutation.reset();
                     }}
@@ -353,8 +395,9 @@ export function SignInScreen() {
                     Use bootstrap token
                   </ActionButton>
                 </p>
+                {registrationClosed ? <p>Registration is by invitation.</p> : null}
                 <p>
-                  Have a setup code from an administrator?{' '}
+                  Have an invitation code from an administrator?{' '}
                   {inRouter ? (
                     <Link
                       to="/?register=1"
@@ -374,20 +417,23 @@ export function SignInScreen() {
               </div>
             ) : null}
             <div className="flex items-center justify-between gap-3 pt-1">
-              <ActionButton
-                type="button"
-                isQuiet
-                isDisabled={formBusy}
-                onPress={() => {
-                  setMode(signingUp ? 'signIn' : 'signUp');
-                  setPassword('');
-                  setBootstrapToken('');
-                  setBootstrapRequired(false);
-                  mutation.reset();
-                }}
-              >
-                {signingUp ? 'Sign in' : 'Sign up'}
-              </ActionButton>
+              {signupOpen || signingUp ? (
+                <ActionButton
+                  type="button"
+                  isQuiet
+                  isDisabled={formBusy}
+                  onPress={() => {
+                    setMode(signingUp ? 'signIn' : 'signUp');
+                    setPassword('');
+                    setBootstrapToken('');
+                    mutation.reset();
+                  }}
+                >
+                  {signingUp ? 'Sign in' : 'Sign up'}
+                </ActionButton>
+              ) : (
+                <span />
+              )}
               <Button type="submit" isDisabled={formBusy || (signingUp && consumeClosed)}>
                 {signingUp ? (bootstrapRequired ? 'Create owner' : 'Sign up') : 'Sign in'}
               </Button>
@@ -440,6 +486,69 @@ function AccountSection({
   );
 }
 
+function displayNameFailure(error: unknown): string {
+  const origin = accountOriginFailure(error);
+  if (origin) return origin;
+  if (error instanceof ApiCallError && error.status === 429) {
+    return 'Too many attempts. Wait a little, then try again.';
+  }
+  if (error instanceof ApiCallError && error.status === 401) {
+    return 'Your sign-in ended. Sign in again.';
+  }
+  if (error instanceof ApiCallError && error.status === 400) return NAME_LENGTH_SENTENCE;
+  return 'Couldn’t confirm the display name. Try again.';
+}
+
+function DisplayNameEditor({
+  current,
+  onSaved,
+}: {
+  current: string;
+  onSaved: () => Promise<unknown>;
+}) {
+  const client = useCoreClient();
+  const [name, setName] = useState(current);
+  const [pending, setPending] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  useEffect(() => setName(current), [current]);
+
+  async function save() {
+    const next = name.trim();
+    if (!next || [...next].length > 256) return;
+    setPending(true);
+    setFailure(null);
+    try {
+      await client.auth.email.updateDisplayName({ name: next });
+      await onSaved();
+    } catch (error) {
+      setFailure(displayNameFailure(error));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <Card className="flex flex-col gap-3">
+      <TextField
+        label="Display name"
+        description="This is what other people see. You sign in with your email."
+        value={name}
+        onChange={setName}
+        isDisabled={pending}
+        isRequired
+        autoComplete="name"
+      />
+      {failure ? <InlineAlert message={failure} /> : null}
+      <Button
+        isDisabled={pending || name.trim().length === 0 || [...name.trim()].length > 256}
+        onPress={() => void save()}
+      >
+        Save
+      </Button>
+    </Card>
+  );
+}
+
 export function AccountScreen({
   initialSection,
   accessTokens,
@@ -475,6 +584,7 @@ export function AccountScreen({
   const canSelectAdmin =
     caller?.kind === 'session' &&
     owned?.some((item) => item.kind === 'access-token' && item.record.scope === 'server-admin');
+  const [displayNameSaved, setDisplayNameSaved] = useState(false);
   const [section, setSection] = useState<string | null>(
     initialSection === 'my-admin-access' ? 'access-tokens' : (initialSection ?? 'workspace')
   );
@@ -524,6 +634,18 @@ export function AccountScreen({
           Sign out
         </Button>
       </Card>
+      {caller?.kind === 'session' ? (
+        <>
+          <DisplayNameEditor
+            current={caller.name ?? ''}
+            onSaved={async () => {
+              await identity.refetch();
+              setDisplayNameSaved(true);
+            }}
+          />
+          {displayNameSaved ? <p role="status">Display name saved.</p> : null}
+        </>
+      ) : null}
       {mutation.isPending ? (
         <p role="status" aria-live="polite" className="text-sm text-fg-muted">
           Signing out…

@@ -67,12 +67,22 @@ export interface SignInLimiterOptions {
   readonly maxRouteEntries?: number | undefined;
 }
 
+/** The SDK key is `ip|path`. Lookup must use the completion path or it gets a second budget. */
+function registrationBudgetKey(key: string): string {
+  const sep = key.indexOf('|');
+  if (sep < 0) return key;
+  const path = key.slice(sep + 1);
+  if (path === '/registration/lookup') return `${key.slice(0, sep)}|/registration/complete`;
+  return key;
+}
+
 function routePoolForKey(key: string): RoutePoolName {
   const sep = key.indexOf('|');
   const path = sep >= 0 ? key.slice(sep + 1) : '';
   if (path === '/get-session') return 'get-session';
   if (path === '/change-password') return 'change-password';
-  if (path === '/registration/complete') return 'registration-complete';
+  if (path === '/registration/complete' || path === '/registration/lookup')
+    return 'registration-complete';
   if (path === '/sign-in' || path.startsWith('/sign-in/')) return 'sign-in';
   if (path === '/sign-up' || path.startsWith('/sign-up/')) return 'sign-up';
   return 'other';
@@ -114,11 +124,12 @@ export function createSignInLimiter(
   const routeStorage: AuthRouteRateLimitStorage = {
     /** Fixed-window counter per route pool; never refuses a fresh source when full and keeps over-limit sources blocked across floods. */
     async consume(key, rule) {
+      const storageKey = registrationBudgetKey(key);
       const now = Date.now();
       const windowSeconds = Math.max(1, Math.ceil(rule.window));
       const windowMs = windowSeconds * 1000;
-      const pool = routePools[routePoolForKey(key)];
-      const current = pool.get(key);
+      const pool = routePools[routePoolForKey(storageKey)];
+      const current = pool.get(storageKey);
       if (current && now >= current.startedAt && now - current.startedAt < windowMs) {
         if (current.count >= rule.max) {
           return {
@@ -131,7 +142,7 @@ export function createSignInLimiter(
         current.expiresAt = Math.max(current.expiresAt, current.startedAt + windowMs);
         return { allowed: true, retryAfter: null };
       }
-      if (current) pool.delete(key);
+      if (current) pool.delete(storageKey);
       if (rule.max <= 0) {
         return { allowed: false, retryAfter: windowSeconds };
       }
@@ -153,7 +164,7 @@ export function createSignInLimiter(
           pool.delete(firstLive);
         }
       }
-      pool.set(key, { startedAt: now, expiresAt: now + windowMs, count: 1, max: rule.max });
+      pool.set(storageKey, { startedAt: now, expiresAt: now + windowMs, count: 1, max: rule.max });
       return { allowed: true, retryAfter: null };
     },
   };

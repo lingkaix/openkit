@@ -1530,7 +1530,9 @@ describe('OutsideSystemsScreen', () => {
     // Select WORKSPACE_B (Finance) in the Test one read Action picker while WORKSPACE_A is default.
     const workspacePicker = await screen.findByLabelText('Workspace');
     await userEvent.click(workspacePicker);
-    await userEvent.click(await screen.findByRole('option', { name: WORKSPACE_B.name }));
+    await userEvent.click(
+      await screen.findByRole('option', { name: `Finance (${WORKSPACE_B.id})` })
+    );
     await userEvent.click(screen.getByRole('button', { name: 'Find read Actions' }));
     await screen.findByRole('button', { name: 'Run read' });
     await userEvent.click(screen.getByRole('button', { name: 'Run read' }));

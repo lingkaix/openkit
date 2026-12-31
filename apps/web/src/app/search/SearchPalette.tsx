@@ -22,6 +22,7 @@ import {
 } from 'react-aria-components';
 import { useNavigate } from 'react-router-dom';
 import { Icon, InlineAlert } from '../../primitives';
+import { workspaceOfferText } from '../../screens/account/workspace-offer-label';
 import {
   threadPath,
   threadRouteState,
@@ -158,7 +159,7 @@ export function SearchPalette({ onClose }: { onClose: () => void }) {
       .map((workspace) => ({
         key: `workspace:${workspace.id}`,
         group: 'workspace',
-        title: workspace.name,
+        title: workspaceOfferText(workspace.name, workspace.id),
         path: '/',
         workspaceId: workspace.id,
       }));

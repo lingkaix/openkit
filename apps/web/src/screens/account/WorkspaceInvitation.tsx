@@ -16,6 +16,7 @@ import {
   useAccountIdentity,
   useAccountMutation,
 } from './session';
+import { workspaceOfferText } from './workspace-offer-label';
 
 const unavailable = new Error(
   'This link may already be used, expired or revoked. It may also be for another account. Check who you’re signed in as or ask for a new invitation.'
@@ -228,7 +229,9 @@ function Invitation({
         <>
           <div aria-live="polite">
             <h2 className="text-lg font-heading text-fg-strong">
-              {offer.workspaceName ?? 'Shared Workspace'}
+              {offer.workspaceId
+                ? workspaceOfferText(offer.workspaceName, offer.workspaceId)
+                : (offer.workspaceName ?? offer.workspaceId)}
             </h2>
             <p className="mt-1 text-sm text-fg-muted">
               {offer.inviterName ? `Invited by ${offer.inviterName}` : 'Inviter name unavailable'}

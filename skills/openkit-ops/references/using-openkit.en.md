@@ -26,7 +26,7 @@ After connecting, the desktop agent calls `openkit_guide` to orient in your Work
 
 ## Join A Team Workspace By Link
 
-If an administrator gave you a one-time setup code and ordinary sign-up is disabled, open **Set up your account** (`/?register=1`) from the sign-in screen, enter your setup code, name, and password, and then sign in. Open the Workspace invitation link your teammate shared and select **Accept** to join as a full member. Once you have joined, you can open the Workspace in Web or connect a desktop agent to `<server-url>/mcp` and approve access to that Workspace.
+If an administrator gave you a one-time invitation code and ordinary sign-up is disabled, open the invitation link. **Set up your account** fills in the invitation code. Enter your display name and password, and then sign in. You can still type the invitation code. The page is also at `/?register=1`. Open the Workspace invitation link your teammate shared and select **Accept** to join as a full member. Once you have joined, you can open the Workspace in Web or connect a desktop agent to `<server-url>/mcp` and approve access to that Workspace.
 
 ## Loop Guidance
 

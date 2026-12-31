@@ -651,7 +651,7 @@ test('non-responsible Workspace member proposes a card and posts a note; respons
       timeout: 20_000,
     });
     await memberPage.getByRole('button', { name: 'Sign up' }).click();
-    await memberPage.getByRole('textbox', { name: 'Name' }).fill(MEMBER.name);
+    await memberPage.getByRole('textbox', { name: 'Display name' }).fill(MEMBER.name);
     await memberPage.getByRole('textbox', { name: 'Email' }).fill(MEMBER.email);
     await memberPage.getByLabel('Password').fill(PASSWORD);
     await memberPage.getByRole('button', { name: 'Sign up' }).last().click();

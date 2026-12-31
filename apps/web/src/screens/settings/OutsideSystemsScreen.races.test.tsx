@@ -15,6 +15,7 @@ import {
   turnedOn,
   WORKERS_GRANT_ID,
   WORKSPACE_A,
+  WORKSPACE_B,
 } from './outside-systems-test-support';
 
 const button = (name: string) => screen.getByRole('button', { name });
@@ -389,8 +390,8 @@ it('discards a read from the earlier Workspace when selection finishes', async (
     'action.read': vi.fn().mockReturnValue(delayed.promise),
   });
   await review();
-  await userEvent.click(screen.getByRole('switch', { name: 'Finance' }));
-  await userEvent.click(screen.getByRole('switch', { name: 'Operations' }));
+  await userEvent.click(screen.getByRole('switch', { name: `Finance (${WORKSPACE_B.id})` }));
+  await userEvent.click(screen.getByRole('switch', { name: `Operations (${WORKSPACE_A.id})` }));
   await userEvent.click(button('Find read Actions'));
   await userEvent.click(button('Run read'));
   await userEvent.click(button('Turn on outside system'));

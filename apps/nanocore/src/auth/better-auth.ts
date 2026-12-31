@@ -1,5 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { CompleteRegistrationRequestSchema } from '@openkit/app-api-schemas';
+import {
+  CompleteRegistrationRequestSchema,
+  RegistrationLookupRequestSchema,
+} from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import {
   HumanCreationPasswordInputLimitSchema,
@@ -20,6 +23,7 @@ import {
 import {
   isCanonicalUserActiveOffMain,
   isServerBootstrapCompleteOffMain,
+  readBetterAuthOffMain,
 } from './identity-storage.js';
 import type { BetterAuthServer } from './middleware.js';
 import {
@@ -50,6 +54,22 @@ async function isInvalidPasswordResponse(response: Response): Promise<boolean> {
 /** Today's refusal while server bootstrap has not been consumed. */
 function refuseIncompleteServerBootstrap(): never {
   throw new APIError('FORBIDDEN', { message: 'Server bootstrap is incomplete.' });
+}
+
+function registrationInvalid(): never {
+  throw new APIError('BAD_REQUEST', {
+    message: 'Registration invitation is invalid or expired.',
+    code: 'REGISTRATION_INVALID',
+  });
+}
+
+function instant(value: unknown): number | null {
+  if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.getTime() : null;
+  if (typeof value === 'number' || typeof value === 'string') {
+    const parsed = new Date(value).getTime();
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
 }
 
 /** Refuses oversized public fields before SDK native writes without changing its scalar/type policy. */
@@ -252,6 +272,9 @@ function createSdk(
         '/change-password': { window: 900, max: 50 },
         '/sign-up/*': { window: 900, max: 50 },
         '/registration/complete': { window: 900, max: 50 },
+        '/registration/lookup': { window: 900, max: 50 },
+        // The open flag is not an attempt. false skips consume so it cannot share that budget.
+        '/registration/open': false,
         // Read-only session checks stay clear for a 50-person team behind one unconfigured proxy.
         '/get-session': { window: 10, max: 300 },
       },
@@ -315,7 +338,19 @@ function createSdk(
         update: {
           before: async (user) => {
             // Keep SDK session admission first and do not revalidate retained email on a profile edit.
-            enforceHumanInputLimits({ name: user.name });
+            if (typeof user.name !== 'string') {
+              enforceHumanInputLimits({ name: user.name });
+              return;
+            }
+            const name = user.name.trim();
+            const result = HumanDisplayNameInputLimitSchema.min(1).safeParse(name);
+            if (!result.success) {
+              throw new APIError('BAD_REQUEST', {
+                message:
+                  result.error.issues[0]?.message ?? 'Human input exceeds its declared limit.',
+              });
+            }
+            if (name !== user.name) return { data: { name } };
           },
         },
       },
@@ -358,6 +393,52 @@ function createSdk(
               });
               return { success: true as const };
             }
+          ),
+          lookupRegistration: createAuthEndpoint(
+            '/registration/lookup',
+            {
+              method: 'POST',
+              body: RegistrationLookupRequestSchema,
+            },
+            async ({ body }) => {
+              if (mode !== 'server') throw new APIError('FORBIDDEN');
+              if (!(await isServerBootstrapCompleteOffMain(coreDb.dataRoot))) registrationInvalid();
+              const found = await readBetterAuthOffMain(coreDb.dataRoot, {
+                action: 'findOne',
+                model: 'verification',
+                where: [
+                  {
+                    field: 'identifier',
+                    value: `registration:${registrationDigest(body.code)}`,
+                  },
+                ],
+              });
+              if (found.kind !== 'one') {
+                throw new Error('Registration lookup read was not one record.');
+              }
+              const row = found.record;
+              const email =
+                row && typeof row.value === 'string' ? row.value.trim().toLowerCase() : '';
+              const expiresMs = instant(row?.expiresAt);
+              if (!email || expiresMs === null || expiresMs <= Date.now()) registrationInvalid();
+              const account = await readBetterAuthOffMain(coreDb.dataRoot, {
+                action: 'findOne',
+                model: 'user',
+                where: [{ field: 'email', value: email, mode: 'insensitive' }],
+              });
+              if (account.kind !== 'one') {
+                throw new Error('Registration lookup read was not one record.');
+              }
+              if (account.record) registrationInvalid();
+              return { email, expiresAt: new Date(expiresMs).toISOString() };
+            }
+          ),
+          registrationOpen: createAuthEndpoint(
+            '/registration/open',
+            { method: 'GET' },
+            async () => ({
+              open: current().signup,
+            })
           ),
         },
         hooks: {

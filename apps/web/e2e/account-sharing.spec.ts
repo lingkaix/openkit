@@ -191,7 +191,7 @@ async function expectUiOnlyBrowserStorage(
 async function signUp(page: Page, account: { email: string; name: string }): Promise<string> {
   await expect(page.getByRole('heading', { name: 'Account access' })).toBeVisible();
   await page.getByRole('button', { name: 'Sign up' }).click();
-  await page.getByRole('textbox', { name: 'Name' }).fill(account.name);
+  await page.getByRole('textbox', { name: 'Display name' }).fill(account.name);
   await page.getByRole('textbox', { name: 'Email' }).fill(account.email);
   await page.getByLabel('Password').fill(password);
   const response = page.waitForResponse(
@@ -337,6 +337,8 @@ test('proves server accounts, cross-actor isolation, sharing boundaries, and saf
 
   // Bootstrap creates only the deployment administrator. The sharing owner signs up afterwards.
   await completeServerBootstrap(stack, { ...bootstrapAdministrator, password });
+  // The first registration read ran before setup opened sign-up. One reload reads that state again.
+  await page.reload();
   const ownerId = await signUp(page, owner);
   const workspaceId = await createWorkspace(page, stack.webUrl);
   await signOut(page);

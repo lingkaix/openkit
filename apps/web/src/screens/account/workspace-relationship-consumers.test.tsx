@@ -33,6 +33,9 @@ function workspace(id: string, name: string, kind: WorkspaceRecord['kind'] = 'ge
   };
 }
 
+/** How a person sees a Workspace that they can choose. */
+const nameWithId = ({ name, id }: WorkspaceRecord) => `${name} (${id})`;
+
 const FOREIGN_QUICK_CHAT = workspace(
   'ws_00000000-0000-7f53-b5e9-3e693166a2dc',
   'Foreign Personal Workspace',
@@ -214,7 +217,7 @@ describe('Workspace relationship consumers', () => {
       within(menu)
         .getAllByRole('menuitem')
         .map((item) => item.textContent)
-    ).toEqual([OWN_QUICK_CHAT.name, OWN_PROJECT.name, SHARED_EDITOR.name, SHARED_VIEWER.name]);
+    ).toEqual([OWN_QUICK_CHAT, OWN_PROJECT, SHARED_EDITOR, SHARED_VIEWER].map(nameWithId));
   });
 
   it('offers all active memberships and excludes null and removed administrator-only relationships', async () => {
@@ -232,7 +235,7 @@ describe('Workspace relationship consumers', () => {
       within(menu)
         .getAllByRole('menuitem')
         .map((item) => item.textContent)
-    ).toEqual([OWN_QUICK_CHAT.name, OWN_PROJECT.name, SHARED_EDITOR.name, SHARED_VIEWER.name]);
+    ).toEqual([OWN_QUICK_CHAT, OWN_PROJECT, SHARED_EDITOR, SHARED_VIEWER].map(nameWithId));
   });
 
   it.each([FOREIGN_PROJECT, REMOVED_PROJECT])(
@@ -247,13 +250,13 @@ describe('Workspace relationship consumers', () => {
           .getAllByRole('button')
           .map((button) => button.getAttribute('aria-label'))
       ).toEqual([
-        `Open ${FOREIGN_QUICK_CHAT.name} owned by usr_00000000-0000-73d4-904a-d4c4b905df7c`,
-        `Open ${FOREIGN_PROJECT.name} owned by usr_00000000-0000-73d4-904a-d4c4b905df7c`,
-        `Open ${REMOVED_PROJECT.name} owned by usr_00000000-0000-73d4-904a-d4c4b905df7c`,
+        `Open ${nameWithId(FOREIGN_QUICK_CHAT)} owned by usr_00000000-0000-73d4-904a-d4c4b905df7c`,
+        `Open ${nameWithId(FOREIGN_PROJECT)} owned by usr_00000000-0000-73d4-904a-d4c4b905df7c`,
+        `Open ${nameWithId(REMOVED_PROJECT)} owned by usr_00000000-0000-73d4-904a-d4c4b905df7c`,
       ]);
       await user.click(
         within(others).getByRole('button', {
-          name: `Open ${target.name} owned by usr_00000000-0000-73d4-904a-d4c4b905df7c`,
+          name: `Open ${nameWithId(target)} owned by usr_00000000-0000-73d4-904a-d4c4b905df7c`,
         })
       );
       expect(screen.getByLabelText('Selected workspace')).toHaveTextContent(target.id);
@@ -281,7 +284,7 @@ describe('Workspace relationship consumers', () => {
       .find((button) => button.hasAttribute('aria-haspopup'));
     expect(switcher).toBeDefined();
     await user.click(switcher as HTMLElement);
-    await user.click(await screen.findByRole('menuitem', { name: SHARED_EDITOR.name }));
+    await user.click(await screen.findByRole('menuitem', { name: nameWithId(SHARED_EDITOR) }));
     expect(persistedSelection()).toMatchObject({
       currentWorkspaceId: SHARED_EDITOR.id,
       selectionUserKey: OWN_QUICK_CHAT.id,

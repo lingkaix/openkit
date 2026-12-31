@@ -19,6 +19,16 @@ import {
   CompleteRegistrationRequestSchema,
   type CompleteRegistrationResponse,
   CompleteRegistrationResponseSchema,
+  type RegistrationLookupRequest,
+  RegistrationLookupRequestSchema,
+  type RegistrationLookupResponse,
+  RegistrationLookupResponseSchema,
+  type RegistrationOpenResponse,
+  RegistrationOpenResponseSchema,
+  type UpdateDisplayNameRequest,
+  UpdateDisplayNameRequestSchema,
+  type UpdateDisplayNameResponse,
+  UpdateDisplayNameResponseSchema,
 } from '@openkit/app-api-schemas';
 import type { ClientTransport } from './transport.js';
 
@@ -26,6 +36,12 @@ import type { ClientTransport } from './transport.js';
 export interface EmailAuthClient {
   /** Redeems a registration invitation once. Sign-in remains a separate action. */
   completeRegistration(input: CompleteRegistrationRequest): Promise<CompleteRegistrationResponse>;
+  /** Reads the invited email and expiry. The code stays unused. */
+  lookupRegistration(input: RegistrationLookupRequest): Promise<RegistrationLookupResponse>;
+  /** Reads whether open sign-up is enabled. Grants nothing. */
+  registrationOpen(): Promise<RegistrationOpenResponse>;
+  /** Changes only the signed-in person's display name. */
+  updateDisplayName(input: UpdateDisplayNameRequest): Promise<UpdateDisplayNameResponse>;
   /** Creates a Better Auth email/password user and session. */
   signUp(input: AuthSignUpEmailRequest): Promise<AuthSignUpEmailResponse>;
   /** Creates a Better Auth email/password session. */
@@ -46,6 +62,20 @@ export function createEmailAuthClient(transport: ClientTransport): EmailAuthClie
         '/api/auth/registration/complete',
         CompleteRegistrationRequestSchema.parse(input),
         CompleteRegistrationResponseSchema
+      ),
+    lookupRegistration: (input) =>
+      transport.postJson(
+        '/api/auth/registration/lookup',
+        RegistrationLookupRequestSchema.parse(input),
+        RegistrationLookupResponseSchema
+      ),
+    registrationOpen: () =>
+      transport.getJson('/api/auth/registration/open', RegistrationOpenResponseSchema),
+    updateDisplayName: (input) =>
+      transport.postJson(
+        '/api/auth/update-user',
+        UpdateDisplayNameRequestSchema.parse(input),
+        UpdateDisplayNameResponseSchema
       ),
     signUp: (input) =>
       transport.postJson(

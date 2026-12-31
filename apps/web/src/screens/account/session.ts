@@ -1,7 +1,7 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { type QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { toastQueue } from '../../primitives/Toast';
 import { retainShellCacheOnLogout } from '../../pwa/shell-cache';
@@ -10,6 +10,39 @@ import { resetToastPolicy } from '../chat/timeline/toast-policy';
 import { useWorkspaceStore } from '../workspace-store';
 import { advanceAccountGeneration } from './generation';
 import { admitWorkspaceReads, resetDepartedWorkspaces } from './leave-scope';
+
+/** No answer must lead to recovery even when the connection stays open. */
+export async function waitForSetupAnswer<T>(request: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('No answer in time.')), 30_000);
+  });
+  try {
+    return await Promise.race([request, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Only a current affirmative policy read opens public sign-up. */
+export function useRegistrationOpen() {
+  const client = useCoreClient();
+  const policy = useQuery({
+    queryKey: ['auth', 'registration-open'],
+    queryFn: () => waitForSetupAnswer(client.auth.email.registrationOpen()),
+    retry: false,
+    staleTime: 0,
+    gcTime: 0,
+    refetchInterval: 15_000,
+  });
+  const { refetch } = policy;
+  useEffect(() => {
+    const refresh = () => void refetch({ cancelRefetch: false });
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [refetch]);
+  return policy;
+}
 
 /** The single TanStack owner for protected account admission reads. */
 export const accountAdmissionKey = ['account', 'authorized-workspaces'] as const;
@@ -184,7 +217,10 @@ export function isUnauthenticated(error: unknown): boolean {
  *
  * @param options.enabled When false, observes the existing admission cache without fetching.
  */
-export function useAccountAdmission(options?: { readonly enabled?: boolean }) {
+export function useAccountAdmission(options?: {
+  readonly enabled?: boolean;
+  readonly registration?: boolean;
+}) {
   const client = useCoreClient();
   const admission = useQuery({
     queryKey: accountAdmissionKey,
@@ -199,6 +235,7 @@ export function useAccountAdmission(options?: { readonly enabled?: boolean }) {
     retry: false,
     structuralSharing: false,
     enabled: options?.enabled ?? true,
+    refetchOnWindowFocus: options?.registration ? 'always' : true,
   });
   const retainedError = useRef<unknown>(null);
   if (admission.isSuccess) {
@@ -271,20 +308,32 @@ export function useAccountCredentials(enabled: boolean) {
   return { current, inventory };
 }
 
+/** A refusal of the browser address says nothing about the invitation or password. */
+export function accountOriginFailure(error: unknown) {
+  return error instanceof ApiCallError && error.code === 'cors_origin_forbidden'
+    ? 'Open OpenKit at its own address, or ask the administrator to check that address.'
+    : undefined;
+}
+
 /** The only errors returned to the form are local messages, not server diagnostics. */
 function authFailure(operation: AccountMutationRequest['operation'], error: unknown) {
+  const origin = accountOriginFailure(error);
+  if (origin) return new Error(origin);
   if (error instanceof ApiCallError && error.status === 429) {
     return new Error('Too many attempts. Wait a little, then try again.');
   }
   if (error instanceof TypeError) {
     return new Error(`Couldn't confirm the result. Check your connection and try again.`);
   }
-  if (
-    operation === 'signIn' &&
-    error instanceof ApiCallError &&
-    [400, 401, 403, 422].includes(error.status)
-  ) {
-    return new Error("Couldn't sign in. Check your email and password and try again.");
+  if (operation === 'signIn' && error instanceof ApiCallError) {
+    if (error.message === 'User is disabled.') {
+      return new Error('This account is switched off. Ask the person who invited you.');
+    }
+    if ([400, 401, 403, 422].includes(error.status)) {
+      return new Error(
+        "We couldn't sign you in. Use the email address your invitation was sent to, and check the password. If you are not sure which address that is, ask the person who invited you."
+      );
+    }
   }
   return new Error('The account operation failed. Try again.');
 }

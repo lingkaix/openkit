@@ -217,7 +217,7 @@ function secretDeliveryProjection(id, definition) {
         'Human administrator in Web or administrator CLI with delegated invitation authority.',
       outputSensitivity: 'New private file path and nonsecret setup link only.',
       inputSchema: flatRequest(definition.inputSchema, {
-        destination: z.string().min(1).describe('Path for a new private setup code file.'),
+        destination: z.string().min(1).describe('Path for a new private invitation code file.'),
       }),
       handler: async ({ endpoint, client, requestId }, input) => {
         const { destination: destinationPath, ...request } = input;
@@ -255,7 +255,9 @@ function secretDeliveryProjection(id, definition) {
             ? client.operations[id](request, { requestId })
             : client.operations[id](request));
           checkFile();
-          writeFileSync(fd, delivered.code, 'utf8');
+          const fragmentLink = new URL('/?register=1', new URL(endpoint).origin);
+          fragmentLink.hash = delivered.code;
+          writeFileSync(fd, `${delivered.code}\n${fragmentLink.href}\n`, 'utf8');
           checkFile();
           return { destinationPath, setupLink };
         } catch (cause) {

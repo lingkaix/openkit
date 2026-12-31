@@ -118,6 +118,7 @@ export const ListWorkspaceInvitationsResponseSchema = z
 
 /** Only the addressee gets the reference for the existing decline operation. */
 export const WorkspaceInvitationPreviewResponseSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
   workspaceName: z.string().min(1).nullable(),
   inviterName: z.string().min(1).nullable(),
   membershipStatus: WorkspaceMembershipStatusSchema.nullable(),

@@ -10,6 +10,7 @@ import {
 } from '../../app/search/search-model';
 import { useDebouncedValue } from '../../app/search/use-debounced-value';
 import { EmptyState, InlineAlert, Page, PageHeader, Picker, Skeleton } from '../../primitives';
+import { workspaceOfferText } from '../account/workspace-offer-label';
 import { useConversationNavigation, useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import { pathForSearchHit, useAppSearch } from '../operations/data';
 import { useWorkspaceStore } from '../workspace-store';
@@ -161,7 +162,7 @@ export function SearchScreen() {
             { id: ALL, label: 'All my Workspaces' },
             ...(workspaces.data ?? []).map((workspace) => ({
               id: workspace.id,
-              label: workspace.name,
+              label: workspaceOfferText(workspace.name, workspace.id),
             })),
           ]}
           selectedKey={workspaceNames.has(workspaceFilter) ? workspaceFilter : ALL}

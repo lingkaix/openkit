@@ -18,6 +18,7 @@ import {
   TextField,
 } from '../../primitives';
 import { accountAdmissionKey, useAccountAdmission } from '../account/session';
+import { workspaceOfferText } from '../account/workspace-offer-label';
 import { chatKeys } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
 
@@ -59,12 +60,9 @@ function RecoveryForm() {
   const admitted = adminAccess.isFetchedAfterMount && adminAccess.isSuccess;
   const workspaces = useAccountAdmission({ enabled: admitted });
   const teams = workspaces.data?.items.filter((item) => item.workspace.kind !== 'personal') ?? [];
-  const names = teams.map((item) => item.workspace.name.trim());
-  const choices = teams.flatMap(({ workspace }, index) => {
-    const label = names[index];
-    return label && names.indexOf(label) === names.lastIndexOf(label)
-      ? [{ id: workspace.id, label }]
-      : [];
+  const choices = teams.flatMap(({ workspace }) => {
+    const name = workspace.name.trim();
+    return name ? [{ id: workspace.id, label: workspaceOfferText(name, workspace.id) }] : [];
   });
   const target = choices.find((item) => item.id === workspaceId);
   const recovery = useMutation({
@@ -167,7 +165,7 @@ function RecoveryForm() {
         title="No Workspace available"
         hint={
           teams.length
-            ? 'Choose a Workspace after its name is unique.'
+            ? 'Each Workspace needs a name.'
             : 'Only shared Workspaces support access recovery.'
         }
       />
@@ -185,9 +183,7 @@ function RecoveryForm() {
           onChange={(value) => selectWorkspace(String(value ?? ''))}
           isDisabled={busy}
           description={
-            choices.length < teams.length
-              ? 'Only Workspaces with unique names are shown.'
-              : undefined
+            choices.length < teams.length ? 'A Workspace without a name stays hidden.' : undefined
           }
         />
         {target ? <p className="wrap-anywhere">{target.label}</p> : null}
@@ -260,7 +256,7 @@ function RecoveryForm() {
         </Modal>
         <TextField
           label="Confirm Workspace name"
-          description="Transferring ownership replaces the current owner with you. Type the exact Workspace name to confirm."
+          description="Transferring ownership replaces the current owner with you. Type the Workspace name and ID exactly as shown."
           value={confirmation}
           onChange={setConfirmation}
           isDisabled={!canRecover}

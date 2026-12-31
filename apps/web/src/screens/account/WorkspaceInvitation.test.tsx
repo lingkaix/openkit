@@ -8,7 +8,12 @@ import { AppProviders } from '../../app/providers';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
 
-const offer = { workspaceName: 'Field studies', inviterName: 'Sam', membershipStatus: null };
+const offer = {
+  workspaceId: 'ws_field',
+  workspaceName: 'Field studies',
+  inviterName: 'Sam',
+  membershipStatus: null,
+};
 const unavailable = new ApiCallError(403, 'Internal diagnostic', {
   code: 'workspace_access_denied',
 });
@@ -125,7 +130,7 @@ it('clears the previous join when a new invitation opens in the same tab', async
     window.history.pushState(null, '', `${route}?code=${crypto.randomUUID()}`);
     window.dispatchEvent(new PopStateEvent('popstate'));
   });
-  expect(await screen.findByText('Second project')).toBeVisible();
+  expect(await screen.findByText('Second project (ws_field)')).toBeVisible();
   expect(screen.queryByText(/You joined/)).toBeNull();
   expect(operations['workspace.invitation-redeem']).toHaveBeenCalledTimes(1);
 });
@@ -244,9 +249,9 @@ it('ignores a late preview after opening another link in the same tab', async ()
     window.history.pushState(null, '', `${route}?code=${next}`);
     window.dispatchEvent(new PopStateEvent('popstate'));
   });
-  expect(await screen.findByText('Second project')).toBeVisible();
+  expect(await screen.findByText('Second project (ws_field)')).toBeVisible();
   await act(async () => pending.resolve(offer));
-  expect(screen.queryByText(offer.workspaceName)).toBeNull();
+  expect(screen.queryByText(/Field studies/)).toBeNull();
   await user.click(screen.getByRole('button', { name: 'Accept' }));
   expect(operations['workspace.invitation-redeem'].mock.calls[0]?.[0].code === next).toBe(true);
 });

@@ -19,6 +19,7 @@ import {
   TextField,
 } from '../../primitives';
 import { accountAdmissionKey, useAccountAdmission } from '../account/session';
+import { workspaceOfferText } from '../account/workspace-offer-label';
 import { chatKeys } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
 
@@ -93,7 +94,7 @@ function RestoreForm() {
   const workspaceItems = workspaces.data?.items ?? [];
   const choices = workspaceItems.map(({ workspace }) => ({
     id: workspace.id,
-    label: workspace.name.trim() || workspace.id,
+    label: workspaceOfferText(workspace.name, workspace.id),
   }));
   const target = choices.find((item) => item.id === workspaceId);
   const missingSelection = Boolean(workspaceId && !target && workspaceId !== enteredId.trim());

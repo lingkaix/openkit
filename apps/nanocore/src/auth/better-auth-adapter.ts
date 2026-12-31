@@ -227,7 +227,10 @@ export function nativeBetterAuthAdapter(
         let input: unknown;
         if (model === 'session' && exact(['expiresAt', 'updatedAt'])) {
           input = { kind: 'session-refresh', token: predicate(where, 'token'), ...update };
-        } else if (model === 'users' && exact(['displayName', 'image', 'updatedAt'])) {
+        } else if (
+          model === 'users' &&
+          (exact(['displayName', 'updatedAt']) || exact(['displayName', 'image', 'updatedAt']))
+        ) {
           input = { kind: 'profile-update', userId: predicate(where, 'id'), ...update };
         } else if (model === 'users' && exact(['email', 'emailVerified', 'updatedAt'])) {
           input =

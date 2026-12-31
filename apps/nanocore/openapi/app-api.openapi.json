@@ -73277,6 +73277,10 @@
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "type": "object",
         "properties": {
+          "workspaceId": {
+            "type": "string",
+            "pattern": "^ws_[0-9a-f]{8}-[0-9a-f]{4}-[57][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\\s\\S])"
+          },
           "workspaceName": {
             "anyOf": [
               {
@@ -73334,6 +73338,7 @@
           }
         },
         "required": [
+          "workspaceId",
           "workspaceName",
           "inviterName",
           "membershipStatus"
@@ -74458,7 +74463,6 @@
                   "displayName": {
                     "type": "string",
                     "minLength": 1,
-                    "maxLength": 256,
                     "description": "Human display name: at most 256 Unicode code points."
                   }
                 },
@@ -293303,7 +293307,6 @@
           "displayName": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 256,
             "description": "Human display name: at most 256 Unicode code points."
           },
           "email": {
@@ -297518,5 +297521,5 @@
       }
     }
   },
-  "x-openkit-source-digest": "sha256:b63ecb03a7e6a975b703c453d2b4f055d1b79f5086b707c085f8401486962c7d"
+  "x-openkit-source-digest": "sha256:61752a15ebad87b2032a5b611e2841f763b6bac3326b24762dd292ee340b7cba"
 }

@@ -81,6 +81,9 @@ async function parseResponseBody(response: Response): Promise<unknown> {
 /** Today's incomplete server sign-up refusal. Better Auth sends it without a protocol envelope. */
 const SERVER_BOOTSTRAP_INCOMPLETE_MESSAGE = 'Server bootstrap is incomplete.';
 
+/** The one disabled-account sentence Core already returns after a right password. */
+const USER_DISABLED_MESSAGE = 'User is disabled.';
+
 /**
  * Builds a useful generic HTTP error message.
  *
@@ -98,6 +101,10 @@ function fallbackHttpErrorMessage(response: Response, body: unknown): string {
 
   if (jsonMessage(body) === SERVER_BOOTSTRAP_INCOMPLETE_MESSAGE) {
     return SERVER_BOOTSTRAP_INCOMPLETE_MESSAGE;
+  }
+
+  if (jsonMessage(body) === USER_DISABLED_MESSAGE) {
+    return USER_DISABLED_MESSAGE;
   }
 
   return `HTTP ${response.status}`;

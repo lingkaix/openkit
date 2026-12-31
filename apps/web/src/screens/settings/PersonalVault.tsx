@@ -14,6 +14,7 @@ import {
   Switch,
   TextField,
 } from '../../primitives';
+import { workspaceOfferText } from '../account/workspace-offer-label';
 import { workspaceBelongsToCaller } from '../chat/data';
 import { useWorkspaceSummaries } from './data';
 import {
@@ -276,7 +277,10 @@ function PersonalDialog({
   const options =
     useWorkspaceSummaries()
       .data?.filter(workspaceBelongsToCaller)
-      .map(({ workspace }) => ({ id: workspace.id, label: workspace.name })) ?? [];
+      .map(({ workspace }) => ({
+        id: workspace.id,
+        label: workspaceOfferText(workspace.name, workspace.id),
+      })) ?? [];
   const item = 'item' in action ? action.item : undefined;
   const referenceId = item?.referenceId ?? '';
   const { kind } = action;

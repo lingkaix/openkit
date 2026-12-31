@@ -891,6 +891,35 @@ describe('My channels', () => {
       );
     });
 
+    it('marks selected Workspaces that are no longer visible without showing their IDs', async () => {
+      const inside: Channel['inside'] = { kind: 'inbox', workspaces: [LOST_1!, LOST_2!] };
+      const page = setup(listOf({ channels: [{ ...open, inside }] }));
+      page.show();
+      await choose(page, ON_BRIDGE, 'Choose Workspaces');
+
+      const first = dialog().getByRole('switch', {
+        name: 'Workspace 1 of 2 that you can no longer see',
+      });
+      expect(first).toBeChecked();
+      expect(
+        dialog().getByRole('switch', { name: 'Workspace 2 of 2 that you can no longer see' })
+      ).toBeChecked();
+      expect(screen.getByRole('dialog')).not.toHaveTextContent(LOST_1!);
+      expect(screen.getByRole('dialog')).not.toHaveTextContent(LOST_2!);
+      await page.user.click(first);
+      expect(
+        dialog().getByRole('switch', { name: 'Workspace that you can no longer see' })
+      ).toBeChecked();
+      await send(page, 'Save Workspaces');
+      expect(page.core.update).toHaveBeenCalledWith(
+        {
+          id: open.id,
+          change: { kind: 'inside', inside: { kind: 'inbox', workspaces: [LOST_2] } },
+        },
+        expect.anything()
+      );
+    });
+
     it('shows the current Workspaces beside a changed choice', async () => {
       const inside = (id: string): Channel['inside'] => ({ kind: 'inbox', workspaces: [id] });
       const page = setup(listOf({ channels: [{ ...open, inside: inside(ALPHA!) }] }), [
@@ -899,7 +928,7 @@ describe('My channels', () => {
       ]);
       page.show();
       await choose(page, ON_BRIDGE, 'Choose Workspaces');
-      await page.user.click(dialog().getByRole('switch', { name: 'Workspace named Beta' }));
+      await page.user.click(dialog().getByRole('switch', { name: `Beta (${BETA})` }));
       await page.become({ channels: [{ ...open, inside: { kind: 'inbox', workspaces: null } }] });
       expect(dialog().getByText('Inbox · All your Workspaces')).toBeVisible();
       await send(page, 'Review again');
@@ -1106,12 +1135,8 @@ describe('My channels', () => {
         'connection named Bridge (1 of 2 with this name)',
       ]);
       await page.user.click(dialog().getByRole('radio', { name: 'Selected Workspaces only' }));
-      for (const number of ['1 of 2', '2 of 2'])
-        expect(
-          dialog().getByRole('switch', {
-            name: new RegExp(`^Workspace ${number} named team$`, 'i'),
-          })
-        ).toBeVisible();
+      expect(dialog().getByRole('switch', { name: `Team (${ALPHA})` })).toBeVisible();
+      expect(dialog().getByRole('switch', { name: `team (${BETA})` })).toBeVisible();
     });
 
     it('is not offered as the owner of a connection before its name is known', async () => {
@@ -1128,11 +1153,13 @@ describe('My channels', () => {
       await press(page, 'Add connection');
       const offered = within(
         dialog().getByRole('radiogroup', { name: 'Who manages this connection' })
-      ).getAllByRole('radio');
-      expect(offered.map((radio) => radio.getAttribute('aria-label'))).toEqual([
-        'Workspace 1 of 2 named Team',
-        'Workspace 2 of 2 named team',
-      ]);
+      );
+      expect(offered.getByRole('radio', { name: `Team (${ALPHA})` })).toBeVisible();
+      expect(offered.getByRole('radio', { name: `team (${BETA})` })).toBeVisible();
+      // The two owners without a known name are not there, and the dialog does not tell their ids.
+      expect(offered.getAllByRole('radio')).toHaveLength(2);
+      for (const id of [LOST_1!, LOST_2!])
+        expect(screen.getByRole('dialog')).not.toHaveTextContent(id);
       expect(dialog().getByText(/A new Workspace is not shown yet/)).toBeVisible();
       await send(page, 'Cancel');
       await page.become({ connectionOwners: owners.slice(2) });

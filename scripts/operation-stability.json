@@ -285,7 +285,7 @@
     "bootstrap.consume": {
       "stability": "settled",
       "state": "active",
-      "digest": "sha256:8515946bcb21b7cb9d12aa17241ec570c640d4d1bdfeba82c41ff430e27cc781"
+      "digest": "sha256:8bb97efd03eb55d5bebf64875ce95ce67810907135262973ad7d16c1d502c67c"
     },
     "caller.read": {
       "stability": "settled",

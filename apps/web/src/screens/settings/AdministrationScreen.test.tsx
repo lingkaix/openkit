@@ -426,16 +426,20 @@ describe('Administration', () => {
     renderScreen(client);
 
     const others = await screen.findByRole('region', { name: 'Other workspaces' });
-    expect(within(others).getByText(foreignQuickChat.name)).toBeInTheDocument();
-    expect(within(others).queryByText(PROJECT.name)).not.toBeInTheDocument();
-    expect(within(others).queryByText(QUICK_CHAT.name, { exact: true })).not.toBeInTheDocument();
+    expect(others).toHaveTextContent(foreignQuickChat.name);
+    // Only the Workspace of another person is there.
+    expect(within(others).getAllByRole('button')).toHaveLength(1);
     await waitFor(() =>
       expect(client.operations['thread.list']).toHaveBeenCalledWith({ workspaceId: QUICK_CHAT.id })
     );
     expect(client.operations['thread.list']).not.toHaveBeenCalledWith({
       workspaceId: foreignQuickChat.id,
     });
-    await user.click(within(others).getByRole('button', { name: /Open Other Quick Chat/ }));
+    await user.click(
+      within(others).getByRole('button', {
+        name: `Open ${foreignQuickChat.name} (${foreignQuickChat.id}) owned by usr_00000000-0000-73d4-904a-d4c4b905df7c`,
+      })
+    );
     expect(useWorkspaceStore.getState().currentWorkspaceId).toBe(foreignQuickChat.id);
     expect(screen.getByLabelText('Current path')).toHaveTextContent('/new');
   });
