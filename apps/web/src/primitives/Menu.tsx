@@ -1,4 +1,4 @@
-import type { Key, ReactNode } from 'react';
+import type { Key, ReactNode, Ref } from 'react';
 import {
   Menu as AriaMenu,
   MenuItem as AriaMenuItem,
@@ -46,6 +46,8 @@ export interface MenuSection {
 
 /** Properties for the OpenKit action menu. */
 export interface MenuProps {
+  /** Return focus after a command opens an inline editor. */
+  triggerRef?: Ref<HTMLButtonElement>;
   /** Accessible label shown on the menu trigger. */
   label: string;
   /** Ordered actions displayed in the menu. Use `sections` for grouped actions. */
@@ -129,6 +131,7 @@ export function Menu({
   onAction,
   selectedKey,
   trigger,
+  triggerRef,
 }: MenuProps) {
   const groups: MenuSection[] = [
     ...(items.length ? [{ id: 'items', items }] : []),
@@ -143,6 +146,7 @@ export function Menu({
         </ActionButton>
       ) : icon ? (
         <ActionButton
+          ref={triggerRef}
           isQuiet
           aria-label={label}
           title={label}

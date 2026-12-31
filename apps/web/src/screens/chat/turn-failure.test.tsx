@@ -11,6 +11,7 @@ import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { runStartsKey } from '../run/data';
 import { useWorkspaceStore } from '../workspace-store';
+import { timelineCopy } from './timeline/copy';
 
 const FAILURE_MESSAGE =
   'Worker reported terminal status: failed. Last worker inference stream failed before completion.';
@@ -242,6 +243,13 @@ beforeEach(() => {
   useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' });
 });
 
+const headerOfThread = () =>
+  screen.getByRole('heading', { level: 1, name: THREAD.name }).closest('header')!;
+
+/** What the page says outside the Timeline. */
+const besideTheTimeline = (text: RegExp | string) =>
+  screen.queryAllByText(text).filter((node) => !node.closest('[data-timeline-scroll]'));
+
 describe('task runtime activity', () => {
   beforeEach(() => {
     localStorage.setItem('openkit.timeline.lens', 'full');
@@ -415,13 +423,53 @@ describe('inspected Turn Skill supply', () => {
   });
 });
 
+describe('the header of a Thread', () => {
+  it('keeps its commands and the details of the run in one menu', async () => {
+    const user = userEvent.setup();
+    renderTask(makeClient());
+    const more = await screen.findByRole('button', { name: 'More' });
+    expect(headerOfThread()).toContainElement(more);
+    await user.click(more);
+    const items = await screen.findAllByRole('menuitem');
+    const names = ['Rename thread', 'Archive thread', 'Details of the run', 'Keyboard help'];
+    expect(items).toHaveLength(names.length);
+    names.forEach((name, index) => {
+      expect(items[index]).toHaveAccessibleName(name);
+    });
+    await user.click(items[2]!);
+    expect(await screen.findByRole('complementary', { name: 'Inspector' })).toBeVisible();
+
+    await user.click(more);
+    await user.click(await screen.findByRole('menuitem', { name: 'Keyboard help' }));
+    expect(
+      await screen.findByRole('dialog', { name: timelineCopy.shortcutHelpTitle })
+    ).toBeVisible();
+  });
+
+  it('says nothing about a run that ended well', async () => {
+    renderTask(
+      makeClient(
+        {},
+        {
+          'thread.dashboard': vi
+            .fn()
+            .mockResolvedValue({ thread: THREAD, turns: [COMPLETED_DASHBOARD_TURN] }),
+        }
+      )
+    );
+    await screen.findByText('Run accepted');
+    expect(besideTheTimeline(/Finished|Idle|^Failed$/)).toEqual([]);
+  });
+});
+
 describe('task turn failure (dashboard reload)', () => {
-  it('shows the dashboard failed Turn error on a fresh Task route without retrying', async () => {
+  it('says once, at the run that failed, what went wrong, and does not retry', async () => {
     const { client } = renderTask(makeClient());
 
     expect(await screen.findByText(FAILURE_MESSAGE)).toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent(FAILURE_MESSAGE);
-    expect(screen.getByText('Failed')).toBeInTheDocument();
+    expect(besideTheTimeline(FAILURE_MESSAGE)).toEqual([]);
+    expect(within(headerOfThread()).getByText('Failed')).toBeInTheDocument();
     expect(screen.getByText('Run accepted')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
     await waitFor(() => expect(client.operations['turn.start']).not.toHaveBeenCalled());
@@ -462,15 +510,12 @@ describe('task turn failure (dashboard reload)', () => {
       )
     );
 
-    const links = await screen.findAllByRole('link', { name: 'Inspect this run' });
-    expect(links).toHaveLength(2);
-    for (const link of links) {
-      expect(link).toHaveAttribute(
-        'href',
-        expect.stringContaining(`turn=${FAILED_DASHBOARD_TURN.id}`)
-      );
-    }
-    expect(screen.getAllByText(summary).length).toBeGreaterThan(0);
+    expect(await screen.findByRole('link', { name: 'Inspect this run' })).toHaveAttribute(
+      'href',
+      expect.stringContaining(`turn=${FAILED_DASHBOARD_TURN.id}`)
+    );
+    expect(screen.getAllByText(summary)).toHaveLength(1);
+    expect(besideTheTimeline(summary)).toEqual([]);
     expect(screen.queryByText(FAILURE_MESSAGE)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
 
@@ -614,7 +659,8 @@ describe('task turn failure (dashboard reload)', () => {
 
     expect(await screen.findByText(FAILURE_MESSAGE)).toBeInTheDocument();
     expect(screen.getByRole('alert')).toHaveTextContent(FAILURE_MESSAGE);
-    expect(screen.getByText('Failed')).toBeInTheDocument();
+    expect(besideTheTimeline(FAILURE_MESSAGE)).toEqual([]);
+    expect(within(headerOfThread()).getByText('Failed')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
     expect(screen.queryByText('Done')).not.toBeInTheDocument();
   });

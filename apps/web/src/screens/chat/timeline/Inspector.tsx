@@ -85,8 +85,8 @@ export function Inspector({
       }}
       className={
         sheet
-          ? `fixed inset-x-0 bottom-0 z-40 flex flex-col overflow-y-auto rounded-t-ok-xl border border-separator bg-layer-1 p-3 shadow-ok-modal outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus ${expanded ? 'top-0 h-full' : 'h-[60vh]'}`
-          : 'absolute inset-y-0 right-0 z-10 flex w-full shrink-0 flex-col overflow-y-auto border-l border-separator bg-layer-1 p-3 shadow-ok-menu outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus @min-[47rem]/thread:static @min-[47rem]/thread:w-60 @min-[47rem]/thread:shadow-none'
+          ? `fixed inset-x-0 bottom-0 z-40 flex flex-col overflow-y-auto rounded-t-ok-xl border border-separator bg-layer-1 p-3 shadow-ok-modal outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus ${expanded ? 'top-0 h-full' : 'h-[60vh]'}`
+          : 'absolute inset-y-0 right-0 z-10 flex w-full shrink-0 flex-col overflow-y-auto border-l border-separator bg-layer-1 p-3 shadow-ok-menu outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus @min-[47rem]/thread:static @min-[47rem]/thread:w-60 @min-[47rem]/thread:shadow-none'
       }
     >
       {sheet ? (

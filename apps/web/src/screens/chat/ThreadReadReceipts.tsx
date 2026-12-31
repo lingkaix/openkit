@@ -12,6 +12,8 @@ import {
 import { useCoreClient } from '../../app/core-client';
 import { ActionButton, InlineAlert } from '../../primitives';
 import { chatKeys, type ThreadItem, useConversationNavigation } from './data';
+import { timelineCopy } from './timeline/copy';
+import { ShortcutActionButton } from './timeline/shortcut-controls';
 
 /** Server window for one thread.read-state call. Larger loaded sets are chunked. */
 export const READ_STATE_CHUNK = 200;
@@ -125,6 +127,8 @@ export function ThreadReadReceipts({
   viewerUserId,
   items,
   disabled,
+  jump,
+  jumpEarlier,
   children,
 }: {
   workspaceId: string | null;
@@ -132,6 +136,8 @@ export function ThreadReadReceipts({
   viewerUserId: string | null | undefined;
   items: readonly ThreadItem[];
   disabled: boolean;
+  jump?: () => void;
+  jumpEarlier?: () => void;
   children: ReactNode;
 }) {
   const client = useCoreClient();
@@ -147,6 +153,12 @@ export function ThreadReadReceipts({
     ? navigation.data?.find((row) => row.thread.id === threadId)?.unreadCount
     : undefined;
   const exactUnread = typeof threadUnreadCount === 'number' ? threadUnreadCount : null;
+  const countLabel =
+    exactUnread && exactUnread > 0
+      ? exactUnread === 1
+        ? '1 new reply'
+        : `${exactUnread} new replies`
+      : null;
   const pending = useRef(new Set<string>());
   const running = useRef(false);
   const failed = useRef(false);
@@ -202,59 +214,72 @@ export function ThreadReadReceipts({
   return (
     <ReadReceiptContext.Provider value={context}>
       {viewerUserId && !disabled ? (
-        <div className="flex min-h-control-md flex-wrap items-center gap-2">
-          {state.isError ? (
-            <InlineAlert
-              message="Read state is unavailable."
-              onRetry={() => void state.refetch()}
-            />
-          ) : null}
-          {mark.isError ? (
-            <InlineAlert
-              message="Read state was not saved."
-              onRetry={() => {
-                failed.current = false;
-                if (pending.current.size > 0) void flush();
-                else if (mark.variables) mark.mutate(mark.variables);
-              }}
-            />
-          ) : null}
-          {unreadIds.size > 0 || exactUnread == null || exactUnread > 0 ? (
-            <div data-read-dock="bar" className="flex justify-start">
-              <ActionButton
+        <div className="sticky top-2 z-10 flex h-0">
+          <div className="flex max-w-full flex-wrap items-center gap-2 self-start rounded-ok bg-layer-1 px-2 py-1 shadow-ok-menu empty:hidden">
+            {state.isError ? (
+              <InlineAlert
+                message="Read state is unavailable."
+                onRetry={() => void state.refetch()}
+              />
+            ) : null}
+            {mark.isError ? (
+              <InlineAlert
+                message="Read state was not saved."
+                onRetry={() => {
+                  failed.current = false;
+                  if (pending.current.size > 0) void flush();
+                  else if (mark.variables) mark.mutate(mark.variables);
+                }}
+              />
+            ) : null}
+            {unreadIds.size > 0 || exactUnread == null || exactUnread > 0 ? (
+              <div data-read-dock="bar" className="flex justify-start">
+                <ActionButton
+                  isQuiet
+                  size="sm"
+                  className="self-start"
+                  isDisabled={mark.isPending}
+                  onPress={() =>
+                    mark.mutate(
+                      {},
+                      {
+                        onSuccess: () => {
+                          pending.current.clear();
+                          failed.current = false;
+                        },
+                      }
+                    )
+                  }
+                >
+                  Mark read
+                </ActionButton>
+              </div>
+            ) : null}
+            {countLabel && jumpEarlier ? (
+              <ActionButton isQuiet size="sm" onPress={jumpEarlier}>
+                {countLabel}
+              </ActionButton>
+            ) : jump && unreadIds.size > 0 ? (
+              <ShortcutActionButton
                 isQuiet
                 size="sm"
-                className="self-start"
-                isDisabled={mark.isPending}
-                onPress={() =>
-                  mark.mutate(
-                    {},
-                    {
-                      onSuccess: () => {
-                        pending.current.clear();
-                        failed.current = false;
-                      },
-                    }
-                  )
-                }
+                aria-label={timelineCopy.newSinceHere}
+                aria-keyshortcuts="Control+Shift+3"
+                onPress={jump}
               >
-                Mark read
-              </ActionButton>
-            </div>
-          ) : null}
-          {exactUnread != null && exactUnread > 0 ? (
-            <p className="text-xs text-fg-muted">
-              {exactUnread === 1 ? '1 unread reply' : `${exactUnread} unread replies`}
-            </p>
-          ) : null}
-          {exactUnread === 0 ? <p className="text-xs text-fg-muted">All replies read</p> : null}
-          {navigation.isSuccess && exactUnread == null ? (
-            <span
-              aria-hidden
-              data-unread="unknown"
-              className="inline-block size-1.5 rounded-full bg-fg-muted"
-            />
-          ) : null}
+                {countLabel ?? timelineCopy.newSinceHere}
+              </ShortcutActionButton>
+            ) : countLabel ? (
+              <p className="text-xs text-fg-muted">{countLabel}</p>
+            ) : null}
+            {navigation.isSuccess && exactUnread == null ? (
+              <span
+                aria-hidden
+                data-unread="unknown"
+                className="inline-block size-1.5 rounded-full bg-fg-muted"
+              />
+            ) : null}
+          </div>
         </div>
       ) : null}
       {children}

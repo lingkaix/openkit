@@ -169,33 +169,44 @@ function rowOf(link: HTMLElement) {
 beforeEach(() => useWorkspaceStore.setState({ currentWorkspaceId: WS }));
 
 describe('B2 sidebar structure (DESIGN.md §3.1)', () => {
-  it('lists New, Search, Needs you, Personal Assistant, Artifacts, Knowledge, Automations in order', async () => {
+  it('has the way home, Search and New in one row, and then the places in order', async () => {
+    const user = userEvent.setup();
     renderSidebar();
     const nav = await primaryNavigation();
     await within(nav).findByRole('region', { name: 'Market research' });
-    const names = within(nav)
-      .getAllByRole('button')
-      .map((button) => button.textContent?.replace(/[⌃⌘][A-Z]$/, '').trim())
-      .filter((name) =>
-        [
-          'New',
-          'Search',
-          'Needs you',
-          'Personal Assistant',
-          'Artifacts',
-          'Knowledge',
-          'Automations',
-        ].includes(name ?? '')
-      );
-    expect(names).toEqual([
-      'New',
+    const home = within(nav).getByRole('link', { name: 'OpenKit' });
+    expect(home).toHaveAttribute('href', '/');
+    expect(within(home).getByRole('img', { name: 'OpenKit' })).toHaveAttribute(
+      'src',
+      expect.stringContaining('openkit-wordmark')
+    );
+    act(() => home.focus());
+    for (const [name, hint] of [
+      ['Search', /[⌃⌘]K/],
+      ['New', /[⌃⌘]N/],
+    ] as const) {
+      const button = within(nav).getByRole('button', { name });
+      await user.tab();
+      expect(button).toHaveFocus();
+      expect(await screen.findByRole('tooltip', { name: hint })).toBeVisible();
+      // An icon, not a row with a label.
+      expect(button).not.toHaveTextContent(name);
+    }
+    const places = [
       'Search',
+      'New',
       'Needs you',
       'Personal Assistant',
       'Artifacts',
       'Knowledge',
       'Automations',
-    ]);
+    ];
+    const buttons = places.map((name) => within(nav).getByRole('button', { name }));
+    expect(
+      within(nav)
+        .getAllByRole('button')
+        .filter((button) => buttons.includes(button))
+    ).toEqual(buttons);
   });
 
   it('has exactly one creation control and no section partitioned by type', async () => {
@@ -204,11 +215,9 @@ describe('B2 sidebar structure (DESIGN.md §3.1)', () => {
     });
     const nav = await primaryNavigation();
     await threadLink('Plan');
-    const creation = within(nav)
-      .queryAllByRole('button')
-      .filter((button) => /^New\b/.test(button.textContent ?? ''))
-      .map((button) => button.textContent);
-    expect(creation).toEqual([expect.stringMatching(/^New[⌃⌘]N$/), 'New workspace']);
+    expect(within(nav).getAllByRole('button', { name: /^New\b/ })).toEqual([
+      within(nav).getByRole('button', { name: 'New' }),
+    ]);
     for (const name of ['New Task', 'New Goal', 'New conversation']) {
       expect(within(nav).queryByRole('button', { name })).not.toBeInTheDocument();
     }
@@ -216,10 +225,6 @@ describe('B2 sidebar structure (DESIGN.md §3.1)', () => {
       expect(within(nav).queryByText(label, { exact: true })).not.toBeInTheDocument();
     }
     expect(within(nav).queryByRole('group', { name: 'Sidebar shortcuts' })).not.toBeInTheDocument();
-    expect(within(nav).getByRole('img', { name: 'OpenKit' })).toHaveAttribute(
-      'src',
-      expect.stringContaining('openkit-mark-small.svg')
-    );
   });
 
   it('orders the selected Workspace first and open, the others closed and alphabetical', async () => {
@@ -651,7 +656,7 @@ describe('B2 top block, account and settings', () => {
     expect(client.operations['turn.start']).not.toHaveBeenCalled();
   });
 
-  it('opens New from its row and from ⌃N', async () => {
+  it('opens New from its button and from ⌃N', async () => {
     renderSidebar({ path: '/knowledge' });
     const user = userEvent.setup();
     await user.click(await within(await primaryNavigation()).findByRole('button', { name: 'New' }));
@@ -692,7 +697,7 @@ describe('B2 top block, account and settings', () => {
     expect(await primaryNavigation()).toBeInTheDocument();
   });
 
-  it('opens the Search palette from its row and returns focus to the row on Escape', async () => {
+  it('opens the Search palette from its button and returns focus to it on Escape', async () => {
     const user = userEvent.setup();
     renderSidebar({ palette: true });
     const trigger = await screen.findByRole('button', { name: 'Search' });
@@ -706,7 +711,7 @@ describe('B2 top block, account and settings', () => {
     await waitFor(() => expect(trigger).toHaveFocus());
   });
 
-  it('opens the Search page from its row when no palette is mounted', async () => {
+  it('opens the Search page from its button when no palette is mounted', async () => {
     const user = userEvent.setup();
     renderSidebar();
     await user.click(await screen.findByRole('button', { name: 'Search' }));

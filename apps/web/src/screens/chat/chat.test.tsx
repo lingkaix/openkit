@@ -412,6 +412,12 @@ const STREAMING_ITEM = {
  * @param initialState Optional explicit router handoff for this entry.
  * @returns The isolated TanStack Query client used by the render.
  */
+/** Chooses a command of the open Thread in its More menu. */
+async function chooseFromMore(user: ReturnType<typeof userEvent.setup>, name: string) {
+  await user.click(await screen.findByRole('button', { name: 'More' }));
+  await user.click(await screen.findByRole('menuitem', { name }));
+}
+
 function renderApp(
   path: string,
   client: CoreClient,
@@ -2897,7 +2903,7 @@ describe('thread lifecycle and attribution (S7)', () => {
       client
     );
 
-    await user.click(await screen.findByRole('button', { name: 'Rename thread' }));
+    await chooseFromMore(user, 'Rename thread');
     const name = screen.getByRole('textbox', { name: 'Thread name' });
     await user.clear(name);
     await user.type(name, 'Market map');
@@ -2921,16 +2927,15 @@ describe('thread lifecycle and attribution (S7)', () => {
     expect(updateThread).toHaveBeenCalledTimes(2);
   });
 
-  it('returns focus to Rename thread when the rename bar is cancelled', async () => {
+  it('returns focus to More when the rename bar is cancelled', async () => {
     const user = userEvent.setup();
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient()
     );
-    const rename = await screen.findByRole('button', { name: 'Rename thread' });
-    await user.click(rename);
+    await chooseFromMore(user, 'Rename thread');
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(rename).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'More' })).toHaveFocus());
   });
 
   it('does not project an archive until Core returns the archived thread', async () => {
@@ -2944,7 +2949,7 @@ describe('thread lifecycle and attribution (S7)', () => {
       client
     );
 
-    await user.click(await screen.findByRole('button', { name: 'Archive thread' }));
+    await chooseFromMore(user, 'Archive thread');
     expect(archiveThread).toHaveBeenCalledWith({
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
@@ -3093,17 +3098,15 @@ describe('thread lifecycle and attribution (S7)', () => {
       );
 
       if (command === 'rename') {
-        await user.click(await screen.findByRole('button', { name: 'Rename thread' }));
+        await chooseFromMore(user, 'Rename thread');
         const name = screen.getByRole('textbox', { name: 'Thread name' });
         await user.clear(name);
         await user.type(name, 'Workspace A renamed');
         await user.click(screen.getByRole('button', { name: 'Save' }));
+      } else if (command === 'archive') {
+        await chooseFromMore(user, 'Archive thread');
       } else {
-        await user.click(
-          await screen.findByRole('button', {
-            name: command === 'archive' ? 'Archive thread' : 'Stop run',
-          })
-        );
+        await user.click(await screen.findByRole('button', { name: 'Stop run' }));
       }
 
       const expectedArgs =
@@ -3284,17 +3287,15 @@ describe('thread lifecycle and attribution (S7)', () => {
       );
 
       if (command === 'rename') {
-        await user.click(await screen.findByRole('button', { name: 'Rename thread' }));
+        await chooseFromMore(user, 'Rename thread');
         const name = screen.getByRole('textbox', { name: 'Thread name' });
         await user.clear(name);
         await user.type(name, 'Workspace A renamed');
         await user.click(screen.getByRole('button', { name: 'Save' }));
+      } else if (command === 'archive') {
+        await chooseFromMore(user, 'Archive thread');
       } else {
-        await user.click(
-          await screen.findByRole('button', {
-            name: command === 'archive' ? 'Archive thread' : 'Stop run',
-          })
-        );
+        await user.click(await screen.findByRole('button', { name: 'Stop run' }));
       }
 
       const workspaceAArgs =
@@ -3322,17 +3323,15 @@ describe('thread lifecycle and attribution (S7)', () => {
       ).toBeInTheDocument();
 
       if (command === 'rename') {
-        await user.click(screen.getByRole('button', { name: 'Rename thread' }));
+        await chooseFromMore(user, 'Rename thread');
         const name = screen.getByRole('textbox', { name: 'Thread name' });
         await user.clear(name);
         await user.type(name, 'Workspace B renamed');
         await user.click(screen.getByRole('button', { name: 'Save' }));
+      } else if (command === 'archive') {
+        await chooseFromMore(user, 'Archive thread');
       } else {
-        await user.click(
-          screen.getByRole('button', {
-            name: command === 'archive' ? 'Archive thread' : 'Stop run',
-          })
-        );
+        await user.click(await screen.findByRole('button', { name: 'Stop run' }));
       }
 
       const workspaceBArgs =
@@ -3402,12 +3401,13 @@ describe('thread lifecycle and attribution (S7)', () => {
       if (workspaceBSettlement === 'after') {
         await switchToThread(user, 'Market research', 'Second workspace', 'Workspace B teardown');
         expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-        if (command !== 'rename') {
-          expect(
-            await screen.findByRole('button', {
-              name: command === 'archive' ? 'Archive thread' : 'Stop run',
-            })
-          ).toBeDisabled();
+        if (command === 'archive') {
+          await user.click(await screen.findByRole('button', { name: 'More' }));
+          const archive = await screen.findByRole('menuitem', { name: 'Archive thread' });
+          expect(archive).toHaveAttribute('aria-disabled', 'true');
+          await user.keyboard('{Escape}');
+        } else if (command === 'interrupt') {
+          expect(await screen.findByRole('button', { name: 'Stop run' })).toBeDisabled();
         }
 
         await act(async () => {
@@ -3524,7 +3524,7 @@ describe('thread lifecycle and attribution (S7)', () => {
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       client
     );
-    await user.click(await screen.findByRole('button', { name: 'Rename thread' }));
+    await chooseFromMore(user, 'Rename thread');
     const name = screen.getByRole('textbox', { name: 'Thread name' });
     await user.clear(name);
     await user.type(name, 'Workspace A draft');
@@ -3556,7 +3556,7 @@ describe('thread lifecycle and attribution (S7)', () => {
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       client
     );
-    await user.click(await screen.findByRole('button', { name: 'Archive thread' }));
+    await chooseFromMore(user, 'Archive thread');
 
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent("Couldn't archive this thread.");
@@ -3723,46 +3723,6 @@ describe('thread lifecycle and attribution (S7)', () => {
     expect(screen.getByText(/usr_00000000-0000-7580-8c3b-db9da7a361ae/)).toBeInTheDocument();
   });
 
-  it('renders the exact active-turn trigger actor from the typed dashboard projection', async () => {
-    const setupDiagnosticsOperation = vi.fn().mockRejectedValue(new Error('must not be called'));
-    const subscribeTurnEvents = vi.fn().mockReturnValue({
-      [Symbol.asyncIterator]() {
-        return { next: vi.fn().mockResolvedValue({ value: undefined, done: true }) };
-      },
-    });
-    const client = makeClient(
-      {
-        'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
-        subscribeTurnEvents,
-      },
-      {
-        'thread.dashboard': vi.fn().mockResolvedValue({
-          turns: [
-            TurnSchema.parse({
-              ...ACTIVE_TURN,
-              triggerActor: {
-                kind: 'automation',
-                id: 'auto_00000000-0000-77df-8c37-4f4fdb2227b8',
-                responsibleUserId: 'usr_00000000-0000-7968-a053-ad9e71464afe',
-              },
-            }),
-          ],
-        }),
-        'diagnostics.setup': setupDiagnosticsOperation,
-      }
-    );
-
-    renderApp(
-      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
-    );
-
-    expect(
-      await screen.findByText(/auto_00000000-0000-77df-8c37-4f4fdb2227b8/)
-    ).toBeInTheDocument();
-    expect(setupDiagnosticsOperation).not.toHaveBeenCalled();
-  });
-
   it.each([
     {
       label: 'matching viewer',
@@ -3777,8 +3737,18 @@ describe('thread lifecycle and attribution (S7)', () => {
         id: 'auto_00000000-0000-768a-8658-44c33d82c1f5',
         responsibleUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
       },
-      expected: 'Triggered by auto_00000000-0000-768a-8658-44c33d82c1f5',
-      unexpected: ['Administrator', '(You)'],
+      expected: 'Triggered by Automation',
+      unexpected: ['auto_00000000-0000-768a-8658-44c33d82c1f5', 'Administrator', '\\(You\\)'],
+    },
+    {
+      label: 'automation with a name',
+      triggerActor: {
+        kind: 'automation' as const,
+        id: 'auto_00000000-0000-77df-8c37-4f4fdb2227b8',
+        responsibleUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
+      },
+      expected: 'Triggered by Nightly check',
+      unexpected: ['auto_00000000-0000-77df-8c37-4f4fdb2227b8', '\\(You\\)'],
     },
     {
       label: 'Goal Coordinator handing off a Goal Task',
@@ -3788,10 +3758,10 @@ describe('thread lifecycle and attribution (S7)', () => {
         responsibleUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
       },
       expected: 'Triggered by Coordinator',
-      unexpected: ['goal-coordinator', '(You)'],
+      unexpected: ['goal-coordinator', '\\(You\\)'],
     },
   ])(
-    'resolves the running Task trigger for a $label without borrowing another kind',
+    'tells in the details of the run who triggered it ($label), without borrowing another kind',
     async ({ triggerActor, expected, unexpected }) => {
       const subscribeTurnEvents = vi.fn().mockReturnValue({
         [Symbol.asyncIterator]() {
@@ -3826,6 +3796,11 @@ describe('thread lifecycle and attribution (S7)', () => {
                 id: 'goal-coordinator',
                 displayName: 'Coordinator',
               },
+              {
+                kind: 'automation',
+                id: 'auto_00000000-0000-77df-8c37-4f4fdb2227b8',
+                displayName: 'Nightly check',
+              },
             ],
             turns: [TurnSchema.parse({ ...ACTIVE_TURN, triggerActor })],
           }),
@@ -3839,7 +3814,11 @@ describe('thread lifecycle and attribution (S7)', () => {
         threadRouteState('task')
       );
 
-      expect(await screen.findByText(expected)).toBeInTheDocument();
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole('button', { name: 'More' }));
+      expect(
+        await screen.findByRole('menuitem', { name: 'Details of the run' })
+      ).toHaveAccessibleDescription(expected);
       for (const value of unexpected) {
         expect(screen.queryByText(new RegExp(value))).not.toBeInTheDocument();
       }

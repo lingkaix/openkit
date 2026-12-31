@@ -62,7 +62,6 @@ it('TW9VERIFY puts the divider after B when only the addressed Item window conta
     </Harness>
   );
   await screen.findByText('Boundary note B');
-  await screen.findByText('All replies read');
   const boundary = screen.getByText('Boundary note B');
   const divider = screen.getByRole('group', { name: 'New since you were here' });
   expect(

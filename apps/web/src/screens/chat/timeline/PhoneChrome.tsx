@@ -24,7 +24,12 @@ export interface TimelineSheets {
   inspectTurnId: string | null;
   /** The sheet underneath the URL sheet. Present only while two sheets are open. */
   under: SheetLayer | null;
-  open: (kind: SheetKind, id: string, mode?: 'push' | 'replace') => void;
+  open: (
+    kind: SheetKind,
+    id: string,
+    mode?: 'push' | 'replace',
+    opener?: HTMLElement | null
+  ) => void;
   close: () => void;
 }
 
@@ -50,7 +55,7 @@ export function useTimelineSheets(): TimelineSheets {
   const stack =
     recorded.length > 0 ? recorded : urlTop && sheetDepthOf(location.state) > 0 ? [urlTop] : [];
   const under = stack.length === 2 && urlTop && stack[1]?.kind === urlTop.kind ? stack[0]! : null;
-  const open = (kind: SheetKind, id: string, mode: 'push' | 'replace' = 'push') => {
+  const open: TimelineSheets['open'] = (kind, id, mode = 'push', opener) => {
     const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const fromHistory = sheetStackOf(history.state);
     const base = fromHistory.length > 0 ? fromHistory : stack;
@@ -59,7 +64,7 @@ export function useTimelineSheets(): TimelineSheets {
         ? { mode: 'replace' as const, stack: [...base.slice(0, -1), { kind, id }] }
         : nextSheetStack(base, kind, id);
     const index = next.stack.length - 1;
-    openers.current[index] = active;
+    openers.current[index] = opener ?? active;
     openers.current.length = index + 1;
     const search = openSheetSearch(searchParams.toString(), kind, id);
     navigate(
@@ -149,13 +154,11 @@ export function PhoneBar({
   const label = phoneBarLabel(nowText, needsCount);
   const notice = <RequestUnavailableNotice unavailable={unavailable} />;
   const className = 'ok-meta flex min-h-control-md w-full items-center gap-2 text-left';
-  // Keep the row's height while Now is quiet so a later label does not push the timeline.
   if (!label) {
     return (
-      <>
+      <div data-phone-bar="quiet" className="empty:hidden">
         {notice}
-        <div data-phone-bar="reserved" className={className} aria-hidden="true" />
-      </>
+      </div>
     );
   }
   const live = !reducedMotion && (now.kind === 'step' || now.kind === 'thinking') && now.live;

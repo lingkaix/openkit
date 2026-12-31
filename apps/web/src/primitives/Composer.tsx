@@ -7,6 +7,7 @@ import {
 import {
   type FormEvent,
   type KeyboardEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useId,
@@ -187,6 +188,8 @@ export interface ComposerProps {
    * unresolved. The Assistant variant also blocks when no Assistant target is available.
    */
   holdSubmit?: string;
+  /** Private conversations reserve the Assistant state above the draft across catalog refreshes. */
+  assistantNotice?: ReactNode;
   onSubmit?: (draft: ComposerDraft) => unknown;
   /** Dictation. The mic is mounted only when transcribe is set and capture exists. */
   voice?: {
@@ -215,6 +218,10 @@ export interface ComposerProps {
   };
 }
 
+const selectionRow = 'mt-2 flex min-w-0 gap-1.5 overflow-x-auto overflow-y-hidden border-0 p-0';
+const removeSelection =
+  'flex max-w-full shrink-0 items-center gap-1 rounded-full bg-overlay px-2 py-1 text-xs text-fg outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus pointer-coarse:min-h-11';
+
 /** Shared target-aware Composer used by starter and active Thread surfaces. */
 export function Composer({
   draftKey = '',
@@ -232,6 +239,7 @@ export function Composer({
   workerEnvironments,
   variant,
   holdSubmit,
+  assistantNotice,
   onSubmit,
   voice,
   phoneRun,
@@ -374,7 +382,8 @@ export function Composer({
     );
   const submitHold = disabledReason
     ? undefined
-    : (holdSubmit ?? (assistantMissing ? 'The Assistant is not available.' : undefined));
+    : (holdSubmit ??
+      (assistantMissing && !assistantNotice ? 'The Assistant is not available.' : undefined));
   const assistantAdmitted = variant !== 'assistant' || selectedTarget?.kind === 'assistant';
   const canSubmit =
     !disabled &&
@@ -529,14 +538,6 @@ export function Composer({
     setTargetRef(initial.targetRef);
     setLogicalModelId(initial.defaultLogicalModelId ?? '');
   }, [targetCatalog, targetRef, variant]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: textarea scroll height changes after value renders.
-  useLayoutEffect(() => {
-    const textarea = textareaRef.current;
-    if (!textarea) return;
-    textarea.style.height = '0px';
-    textarea.style.height = `${Math.min(textarea.scrollHeight, Math.min(240, window.innerHeight * 0.4))}px`;
-  }, [value]);
 
   function selectTarget(nextTargetRef: string) {
     if (frozenRequest) return;
@@ -707,9 +708,17 @@ export function Composer({
   return (
     <form
       onSubmit={(event) => void submit(event)}
+      // Restoring the phone section bar before pointerup moves the pressed button away.
+      onMouseDownCapture={(event) => {
+        if (document.activeElement !== textareaRef.current || !(event.target instanceof Element))
+          return;
+        const button = event.target.closest('button');
+        if (button && event.currentTarget.contains(button)) event.preventDefault();
+      }}
       aria-disabled={disabled}
-      className="@container/composer relative flex min-w-0 flex-col rounded-ok-xl border border-border bg-card p-2 sm:p-3 has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-solid has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-focus"
+      className="@container/composer relative flex min-w-0 flex-col rounded-ok-xl border border-border bg-card p-2 has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-solid has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-focus"
     >
+      {assistantNotice}
       <textarea
         ref={textareaRef}
         value={value}
@@ -724,23 +733,9 @@ export function Composer({
         onKeyDown={handleKeyDown}
         placeholder={disabledReason ?? placeholder}
         aria-label="Message"
-        rows={2}
-        className="min-h-11 max-h-[min(15rem,40vh)] w-full resize-none overflow-y-auto bg-transparent px-1 text-base text-fg outline-none placeholder:text-fg-muted disabled:cursor-not-allowed"
+        rows={1}
+        className="field-sizing-content max-h-[min(15rem,35dvh)] min-h-control-md w-full resize-none overflow-y-auto bg-transparent px-1 text-base text-fg outline-none placeholder:text-fg-muted disabled:cursor-not-allowed"
       />
-      {!isSubmitting &&
-      !pending &&
-      !steerPending &&
-      !frozenRequest &&
-      fileHandoff === null &&
-      (value.trim().length > 0 || files.length > 0 || selectedArtifacts.length > 0) ? (
-        <button
-          type="button"
-          className="min-h-11 self-start underline"
-          onClick={discardCurrentDraft}
-        >
-          Discard draft
-        </button>
-      ) : null}
       {draftUndo ? (
         <p className="flex flex-wrap items-center gap-2 text-base leading-normal">
           <span id={undoDescriptionId}>Draft discarded. Undo within 10 s.</span>
@@ -755,10 +750,7 @@ export function Composer({
         </p>
       ) : null}
       {selectedArtifacts.length ? (
-        <fieldset
-          className="mt-2 flex flex-wrap gap-1.5 border-0 p-0"
-          aria-label="Selected artifacts"
-        >
+        <fieldset className={selectionRow} aria-label="Selected artifacts">
           {selectedArtifacts.map((artifact) => (
             <button
               key={`${artifact.id}:${artifact.version}`}
@@ -770,16 +762,16 @@ export function Composer({
                   current.filter((candidate) => candidate.id !== artifact.id)
                 );
               }}
-              className="rounded-full bg-overlay px-2 py-1 text-xs text-fg outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+              className={removeSelection}
               aria-label={`Remove ${artifact.label}`}
             >
-              {artifact.label} ×
+              <span className="truncate">{artifact.label}</span> ×
             </button>
           ))}
         </fieldset>
       ) : null}
       {files.length ? (
-        <fieldset className="mt-2 flex flex-wrap gap-1.5 border-0 p-0" aria-label="Selected files">
+        <fieldset className={selectionRow} aria-label="Selected files">
           {files.map((file, ordinal) => (
             <AriaButton
               // biome-ignore lint/suspicious/noArrayIndexKey: duplicate files retain distinct positions in the ordered draft.
@@ -790,21 +782,21 @@ export function Composer({
                 noteReplacementDraft();
                 setFiles((current) => current.filter((_, index) => index !== ordinal));
               }}
-              className="rounded-full bg-overlay px-2 py-1 text-xs text-fg outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+              className={removeSelection}
               aria-label={`Remove file ${file.name}`}
             >
-              {file.name} ×
+              <span className="truncate">{file.name}</span> ×
             </AriaButton>
           ))}
         </fieldset>
       ) : null}
-      <div className="mt-2 flex items-center gap-0.5 @xs/composer:gap-2" data-composer-chips>
+      <div className="mt-1 flex items-center gap-1" data-composer-chips>
         <DialogTrigger isOpen={attachmentsOpen} onOpenChange={setAttachmentsOpen}>
           <AriaButton
             type="button"
             aria-label="Add artifact or upload attachment"
+            className="flex size-control-md shrink-0 items-center justify-center rounded-full text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:text-disabled-fg"
             isDisabled={disabled || frozenRequest}
-            className="flex size-11 min-h-11 min-w-11 items-center justify-center rounded-full text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:text-disabled-fg"
           >
             <Icon name="add" />
           </AriaButton>
@@ -876,7 +868,7 @@ export function Composer({
             </Dialog>
           </Popover>
         </DialogTrigger>
-        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto @xs/composer:gap-2">
+        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto overflow-y-hidden pointer-coarse:min-h-11 @xs/composer:gap-2">
           {variant === 'assistant' ? null : (
             <InlineSelect
               icon="agents"
@@ -924,6 +916,22 @@ export function Composer({
             />
           ) : null}
         </div>
+        {!isSubmitting &&
+        !pending &&
+        !steerPending &&
+        !frozenRequest &&
+        fileHandoff === null &&
+        (value.trim() || files.length || selectedArtifacts.length) ? (
+          <button
+            type="button"
+            aria-label="Discard draft"
+            title="Discard draft"
+            onClick={discardCurrentDraft}
+            className="flex size-control-md shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-overlay focus-visible:outline-2 focus-visible:outline-focus"
+          >
+            <Icon name="close" size="sm" />
+          </button>
+        ) : null}
         {voice && !frozenRequest && !isSubmitting && !pending && !steerPending ? (
           <VoiceInputControl
             transcribe={voice.transcribe}
@@ -940,14 +948,9 @@ export function Composer({
             type="submit"
             isDisabled={!canSubmit}
             aria-label="Send message"
-            // Keep Message focused through the press. On a phone, blurring it
-            // brings the sections bar back and moves this control before pointerup.
-            onMouseDown={(event) => {
-              event.preventDefault();
-            }}
-            className="flex size-11 min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent outline-none transition-colors hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+            className="flex size-control-md shrink-0 items-center justify-center rounded-full bg-accent text-on-accent outline-none transition-colors hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
           >
-            <Icon name={pending || isSubmitting ? 'spinner' : 'send'} />
+            <Icon size="sm" name={pending || isSubmitting ? 'spinner' : 'send'} />
           </AriaButton>
         )}
       </div>
@@ -993,11 +996,6 @@ export function Composer({
                 className="min-h-11 rounded-full bg-accent px-3 text-sm font-bold text-on-accent disabled:bg-disabled-bg disabled:text-disabled-fg"
                 disabled={!canSteer}
                 aria-describedby={steerExtras ? 'steer-inapplicable' : 'steer-consequence'}
-                // Keep Message focused through the press. On a phone, blurring it
-                // brings the sections bar back and moves this control before pointerup.
-                onMouseDown={(event) => {
-                  event.preventDefault();
-                }}
               >
                 {live.actionLabel}
               </button>
@@ -1257,9 +1255,9 @@ function InlineSelect({
       className="min-w-11 max-w-full"
       data-composer-chip={ariaLabel}
     >
-      <AriaButton className="flex h-11 min-w-11 max-w-full items-center justify-center gap-1 rounded-ok text-sm text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus @md/composer:px-2">
+      <AriaButton className="flex h-control-md min-w-11 max-w-full items-center justify-center gap-1 rounded-ok text-sm text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus @md/composer:px-2">
         <span
-          className="flex size-11 shrink-0 items-center justify-center @md/composer:hidden"
+          className="flex size-control-md shrink-0 items-center justify-center @md/composer:hidden"
           title={`${ariaLabel}: ${items.find((item) => item.targetRef === selectedKey)?.label ?? placeholder}`}
         >
           <Icon name={icon} />

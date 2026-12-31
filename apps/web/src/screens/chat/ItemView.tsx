@@ -339,7 +339,7 @@ export function ItemView({
       return item.actor.kind === 'user' ? (
         <>
           <UserMessage
-            author={authorName ?? item.actor.id}
+            author={authorName ?? timelineCopy.someone}
             isSelf={item.actor.id === viewerUserId}
             time={<TimelineTime iso={item.createdAt} />}
             bodyRef={receiptRef}
@@ -352,7 +352,7 @@ export function ItemView({
         <AssistantMessage
           hue="scout"
           initials="AI"
-          author={authorName ?? item.actor.id}
+          author={authorName ?? 'Agent'}
           time={<TimelineTime iso={item.createdAt} />}
           bodyRef={receiptRef}
         >

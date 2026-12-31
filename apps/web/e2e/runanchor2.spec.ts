@@ -234,7 +234,10 @@ async function runJourney(page: Page, kind: Journey) {
       ).toBe(false);
       if (kind === 'modal') {
         await page.setViewportSize({ width: 360, height: 740 });
-        await page.getByRole('button', { name: 'More', exact: true }).click();
+        await page
+          .getByRole('navigation', { name: 'Sections' })
+          .getByRole('button', { name: 'More', exact: true })
+          .click();
         const dialog = page.getByRole('dialog', { name: 'More', exact: true });
         await expect(dialog).toBeVisible();
         await expect

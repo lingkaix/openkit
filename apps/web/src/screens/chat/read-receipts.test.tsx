@@ -246,7 +246,7 @@ describe('displayed conversation receipts', () => {
     await waitFor(() =>
       expect(mark).toHaveBeenCalledWith({ workspaceId: 'workspace', threadId: 'thread' })
     );
-    await screen.findByText('All replies read');
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull());
     queryClient.clear();
   });
 

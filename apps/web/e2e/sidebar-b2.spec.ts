@@ -170,6 +170,23 @@ function startStateSampler(
   };
 }
 
+async function boxOf(target: Locator) {
+  await expect(target).toBeVisible();
+  return (await target.boundingBox())!;
+}
+
+/** The wordmark leads home on the left; Search and New are beside it on the right. */
+async function expectOneTopRow(nav: Locator) {
+  const home = await boxOf(nav.getByRole('link', { name: 'OpenKit', exact: true }));
+  const search = await boxOf(nav.getByRole('button', { name: 'Search', exact: true }));
+  const create = await boxOf(nav.getByRole('button', { name: 'New', exact: true }));
+  const middle = (box: typeof home) => box.y + box.height / 2;
+  expect(Math.abs(middle(search) - middle(home))).toBeLessThanOrEqual(4);
+  expect(Math.abs(middle(create) - middle(home))).toBeLessThanOrEqual(4);
+  expect(search.x).toBeGreaterThanOrEqual(home.x + home.width);
+  expect(create.x).toBeGreaterThanOrEqual(search.x + search.width);
+}
+
 test('desktop: one creation control, one Thread list, a nested Task, no goal.read', async ({
   page,
 }) => {
@@ -183,24 +200,17 @@ test('desktop: one creation control, one Thread list, a nested Task, no goal.rea
   await expect(nav).toBeVisible();
   expect((await nav.boundingBox())?.width).toBe(240);
 
-  // Top block order (DESIGN.md §3.1).
-  const top = nav.getByRole('button', {
-    name: /^(New|Search|Needs you|Personal Assistant|Artifacts|Knowledge|Automations)\b/,
-  });
-  const names = (await top.allInnerTexts()).map((text) => text.split('\n')[0]?.trim());
-  expect(names.slice(0, 7)).toEqual([
-    'New',
-    'Search',
-    'Needs you',
-    'Personal Assistant',
-    'Artifacts',
-    'Knowledge',
-    'Automations',
-  ]);
+  // The way home, Search and New share one row, above the places (DESIGN.md §3.1).
+  await expectOneTopRow(nav);
+  const places = ['Needs you', 'Personal Assistant', 'Artifacts', 'Knowledge', 'Automations'];
+  const top = await Promise.all(
+    ['New', ...places].map((name) => boxOf(nav.getByRole('button', { name, exact: true })))
+  );
+  for (const [index, box] of top.slice(1).entries())
+    expect(box.y).toBeGreaterThanOrEqual(top[index]!.y + top[index]!.height);
 
-  // Exactly one work creation control in persistent chrome; New workspace makes a Workspace.
-  const creation = await nav.getByRole('button', { name: /^New\b/ }).allInnerTexts();
-  expect(creation.map((text) => text.split('\n')[0]?.trim())).toEqual(['New', 'New workspace']);
+  // One creation control stays on screen. A new Workspace begins in Settings.
+  await expect(nav.getByRole('button', { name: /^New\b/ })).toHaveCount(1);
   for (const name of ['New Task', 'New Goal', 'New Chat']) {
     await expect(nav.getByRole('button', { name, exact: true })).toHaveCount(0);
   }
@@ -287,6 +297,7 @@ test('phone: the drawer shows the same sidebar content', async ({ page }, testIn
   for (const name of ['New', 'Search', 'Personal Assistant', 'Artifacts', 'Knowledge']) {
     await expect(drawer.getByRole('button', { name, exact: true })).toBeVisible();
   }
+  await expectOneTopRow(drawer);
   const group = drawer.getByRole('region', { name: workspaceName, exact: true });
   const header = group.getByRole('button', { name: workspaceName, exact: true });
   const goalLink = group.getByRole('link', { name: GOAL, exact: true });

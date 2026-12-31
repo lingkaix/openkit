@@ -24,7 +24,9 @@ export function isStepItem(item: { type: string }): boolean {
 
 /** True when the visible string would fail the U11 lint. */
 export function looksLikeIdentifier(text: string): boolean {
-  return /^(?:agent|usr|auto|tu|th|it|itm|ws|art)_/i.test(text) || lintCopyText(text).length > 0;
+  return (
+    /^(?:agent|usr|tok|auto|tu|th|it|itm|ws|art)_/i.test(text) || lintCopyText(text).length > 0
+  );
 }
 
 export interface RunClock {

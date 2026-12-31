@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { RouterProvider } from 'react-aria-components';
-import { type NavigateOptions, useHref, useLocation, useNavigate } from 'react-router-dom';
+import { Link, type NavigateOptions, useHref, useLocation, useNavigate } from 'react-router-dom';
 import {
   ActionButton,
   Avatar,
@@ -31,12 +31,11 @@ declare module 'react-aria-components' {
   }
 }
 
-/** The 20px mark for the brand row. */
 function BrandMark() {
   return (
     <img
-      className="size-5"
-      src={`${import.meta.env.BASE_URL}brand/openkit-mark-small.svg`}
+      className="h-8 w-auto max-w-full object-contain"
+      src={`${import.meta.env.BASE_URL}brand/openkit-wordmark.svg`}
       alt="OpenKit"
     />
   );
@@ -59,7 +58,9 @@ function NavSection({
   pathname: string;
   go: (path: string) => void;
 }) {
-  const items = surfacesInGroup(group).filter((surface) => !surface.accountSection);
+  const items = surfacesInGroup(group).filter(
+    (surface) => !surface.accountSection && surface.id !== 'new-workspace'
+  );
   if (items.length === 0) return null;
   return (
     <div className="flex flex-col gap-0.5">
@@ -105,27 +106,9 @@ export function ConversationLoadMore({
   );
 }
 
-/** The New row's shortcut label: ⌘N on Apple platforms, ⌃N elsewhere. */
+/** The New action's shortcut label: ⌘N on Apple platforms, ⌃N elsewhere. */
 export function newShortcutLabel(): string {
   return usesCommandKey() ? '⌘N' : '⌃N';
-}
-
-/** The Search row (DESIGN.md §3.1). On desktop it opens the palette; on a phone it opens the `/search` page. */
-function SearchRow({ active }: { active: boolean }) {
-  const palette = useSearchPalette();
-  return (
-    <NavRow
-      icon="search"
-      label="Search"
-      active={active}
-      trailing={
-        <kbd aria-hidden className="font-sans text-xs text-fg-muted">
-          {searchShortcutLabel()}
-        </kbd>
-      }
-      onPress={palette.open}
-    />
-  );
 }
 
 /** A dialog opened from a group ⋯ menu, bound to that group's Workspace. */
@@ -338,9 +321,8 @@ export interface SidebarProps {
 /**
  * Left sidebar (DESIGN.md §3.1), 240px. The phone drawer holds the same content.
  *
- * Top: New (the only creation entry), Search, Needs you, Personal Assistant, Artifacts,
- * Knowledge and Automations. Then one group per Workspace, each with one Thread list, and
- * "New workspace". The account row and the Settings gear sit at the bottom.
+ * Top: Home, Search and New above Needs you, Personal Assistant, Artifacts,
+ * Knowledge and Automations. The list scrolls above the account and Settings.
  * Settings pages swap the list for the settings sections.
  */
 export function Sidebar({ onClose }: SidebarProps = {}) {
@@ -369,6 +351,7 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
   if (start && start.workspaceId !== workspaceId) setStart(null);
   const go = (path: string) => navigate(path);
   const persistent = !onClose;
+  const search = useSearchPalette();
 
   // ⌃N / ⌘N opens New on the desktop shell. Browsers keep the key for a new window in a
   // normal tab, so it works where the page receives it (an installed app window).
@@ -384,6 +367,14 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [navigate, persistent]);
 
+  const createWorkspace = (
+    <NavRow
+      icon="add"
+      label="New workspace"
+      active={pathname === '/settings/workspaces/new'}
+      onPress={() => go('/settings/workspaces/new')}
+    />
+  );
   const top = ['artifacts', 'knowledge', 'automations']
     .map((id) => surfacesInGroup('primary').find((surface) => surface.id === id))
     .filter((surface): surface is Surface => Boolean(surface));
@@ -391,11 +382,37 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
   return (
     <RouterProvider navigate={(path, options) => navigate(path, options)} useHref={useHref}>
       <nav
+        className="flex h-full w-[240px] shrink-0 flex-col gap-0.5 border-r border-separator bg-sunken p-3"
         aria-label={inSettings ? 'Settings sections' : 'Primary workspace navigation'}
-        className="flex h-full w-[240px] shrink-0 flex-col gap-0.5 overflow-y-auto border-r border-separator bg-sunken p-3"
       >
-        <div className="mb-2 flex min-w-0 items-center justify-between gap-2 px-1">
-          <BrandMark />
+        <div className="mb-2 flex min-w-0 shrink-0 items-center gap-1">
+          <Link
+            to="/"
+            title="OpenKit home"
+            className="mr-auto flex min-h-control-md min-w-0 items-center rounded-ok focus-visible:outline-2 focus-visible:outline-focus"
+          >
+            <BrandMark />
+          </Link>
+          {!inSettings ? (
+            <>
+              <ActionButton
+                isQuiet
+                aria-label="Search"
+                title={`Search (${searchShortcutLabel()})`}
+                onPress={search.open}
+              >
+                <Icon name="search" />
+              </ActionButton>
+              <ActionButton
+                isQuiet
+                aria-label="New"
+                title={`New (${newShortcutLabel()})`}
+                onPress={() => go('/new')}
+              >
+                <Icon name="add" />
+              </ActionButton>
+            </>
+          ) : null}
           {onClose ? (
             <ActionButton
               isQuiet
@@ -409,7 +426,7 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
           ) : null}
         </div>
         {inSettings ? (
-          <>
+          <div className="flex min-h-0 flex-col gap-0.5 overflow-y-auto">
             <NavRow icon="chevron-right" label="Back to app" onPress={() => go('/')} />
             <div className="my-2">
               <Menu
@@ -434,6 +451,7 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
                 onAction={(key) => setWorkspaceId(String(key))}
               />
             </div>
+            {createWorkspace}
             {workspace ? (
               <NavSection
                 group="settings-workspace"
@@ -454,23 +472,9 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
                 />
               </>
             ) : null}
-          </>
+          </div>
         ) : (
           <>
-            <NavRow
-              icon="add"
-              label="New"
-              active={pathname === '/new'}
-              trailing={
-                persistent ? (
-                  <kbd aria-hidden className="font-sans text-xs text-fg-muted">
-                    {newShortcutLabel()}
-                  </kbd>
-                ) : undefined
-              }
-              onPress={() => go('/new')}
-            />
-            <SearchRow active={pathname === '/search'} />
             <NavRow
               icon="home"
               label="Needs you"
@@ -499,18 +503,18 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
                 onPress={() => go(surface.path)}
               />
             ))}
-            <WorkspaceGroups onStart={setStart} />
-            <NavRow
-              icon="add"
-              label="New workspace"
-              active={pathname === '/settings/workspaces/new'}
-              onPress={() => go('/settings/workspaces/new')}
-            />
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {memberWorkspaces?.length === 0 ? (
+                createWorkspace
+              ) : (
+                <WorkspaceGroups onStart={setStart} />
+              )}
+            </div>
           </>
         )}
         {/* Settings lists Account and Appearance itself, so its sidebar has no account row. */}
         {inSettings ? null : (
-          <div className="mt-auto pt-2">
+          <div className="shrink-0 pt-2">
             <AccountRow go={go} name={caller?.name || 'Account'} />
           </div>
         )}

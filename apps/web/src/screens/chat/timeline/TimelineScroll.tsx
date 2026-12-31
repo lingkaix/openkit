@@ -340,12 +340,15 @@ export function TimelineScroll({
     onFollowChange(next);
   }
 
+  const offerJump = updatesHost
+    ? canLater || (!following && (showJump || newCount === 0))
+    : showJump;
   useLayoutEffect(() => {
-    if (!reserveStickyScroll || !showJump) return;
+    if (!reserveStickyScroll || !offerJump) return;
     const node = jumpRef.current;
     if (!node) return;
     return bindScrollPadding(node, 'bottom');
-  }, [reserveStickyScroll, showJump]);
+  }, [reserveStickyScroll, offerJump]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the scroll listener stays on the scroller and reads the latest follow callback through setFollow.
   useLayoutEffect(() => {
@@ -742,12 +745,12 @@ export function TimelineScroll({
         </ActionButton>
       ) : null}
       <div ref={bottomSentinel} aria-hidden="true" />
-      {showJump ? (
+      {offerJump ? (
         <ShortcutActionButton
           ref={jumpRef}
           isQuiet
           size="sm"
-          className="sticky bottom-3 z-10 self-center"
+          className="sticky bottom-3 z-10 self-center bg-layer-1 shadow-ok-menu"
           onPress={onJump}
           aria-keyshortcuts="Control+Shift+2"
         >

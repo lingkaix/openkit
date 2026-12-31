@@ -409,6 +409,10 @@ export interface ThreadStreamProps {
    * A sticky bar inside that scroller covers the steps control once the bar grows.
    */
   chromeHost?: HTMLElement | null;
+  renderMenu?: (
+    inspect: (turnId: string, opener: HTMLButtonElement | null) => void,
+    help: () => void
+  ) => ReactNode;
   /**
    * A stale dashboard is already cached. Hide runs until this mount's read succeeds.
    * A pending read with no cache still shows its own checking state.
@@ -423,8 +427,7 @@ export interface ThreadStreamProps {
  *
  * Renders every applicable §9.13 state: a skeleton while the read model is in
  * flight, an inline error with retry, a calm empty block, or the populated stream
- * grouped by Turn (Thread → Turn → Item). Each durable failed Turn that is not the
- * latest keeps its recorded dashboard error beside that Turn, including Turns with no
+ * grouped by Turn (Thread → Turn → Item). Each durable failed Turn keeps its recorded dashboard error beside that Turn, including Turns with no
  * Items. A failed dashboard refresh is said on the page, with retry owned by the existing dashboard query. Unresolved approvals and non-secret input requests are
  * actionable inline unless read-only. Baseline readiness stays sticky only for the current
  * Workspace and Thread so later command refetches cannot tear down its live subscription.
@@ -448,6 +451,7 @@ export function ThreadStream({
   pending,
   onJumpToLatest,
   onJumpToCatchUp,
+  onJumpToItem,
   measureOpening,
   onOpeningSettle,
   onOpen,
@@ -456,6 +460,7 @@ export function ThreadStream({
   sheets,
   updatesHost,
   chromeHost,
+  renderMenu,
   holdContent = false,
   mentionDeliveries,
 }: ThreadStreamProps) {
@@ -551,6 +556,7 @@ export function ThreadStream({
   const inspectedSkillSupply =
     inspectedStarts.kind === 'observed' ? inspectedStarts.data.at(-1)?.skills : undefined;
   const inspectButtonRef = useRef<HTMLButtonElement>(null);
+  const inspectMenuRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLElement>(null);
   const [portalNode, setPortalNode] = useState<HTMLElement | null>(null);
   const connection = useConnection();
@@ -698,7 +704,7 @@ export function ThreadStream({
     if (!measureOpeningActive || openingMeasured.current) return;
     if (!timelineWindow.isSuccess || !timelineWindow.data) return;
     const catchUp = timelineWindow.data.catchUpAnchor;
-    if (!catchUp) {
+    if (!catchUp || catchUpAtEnd) {
       openingMeasured.current = true;
       settleOpening({ kind: 'latest' });
       return;
@@ -1102,6 +1108,14 @@ export function ThreadStream({
   }, []);
   const catchUpRefs = catchUpItemRefs(windowRuns ?? [], timelineWindow.data?.itemWindow ?? null);
   const catchUp = timelineOn ? (timelineWindow.data?.catchUpAnchor ?? null) : null;
+  const catchUpAtEnd = Boolean(
+    parentOpening &&
+      catchUp?.itemId &&
+      catchUp.turnId === windowRuns?.at(-1)?.id &&
+      catchUp.itemId === catchUpRefs.at(-1)?.id &&
+      !timelineWindow.data?.afterCursor &&
+      !timelineWindow.data?.itemWindow?.afterCursor
+  );
   const hasUnreadAnswer = catchUpRefs.some(
     (item) => item.type === 'assistant-message' && stableUnread.has(item.id)
   );
@@ -1578,7 +1592,7 @@ export function ThreadStream({
       status: turn.status,
       startedAt: turn.startedAt,
       completedAt: turn.completedAt,
-      // The failed Turn's banner already owns its exact error.
+      // The run already shows its recorded error.
       errorMessage: turn.status === 'failed' ? undefined : turn.error?.message,
       reasoningEffort: turn.reasoningEffort,
     })),
@@ -1619,15 +1633,24 @@ export function ThreadStream({
   function openSheet(
     kind: 'decision' | 'steps' | 'inspect',
     id: string,
-    mode?: 'push' | 'replace'
+    mode?: 'push' | 'replace',
+    opener?: HTMLButtonElement | null
   ) {
     if (sheets) {
-      sheets.open(kind, id, mode);
+      sheets.open(kind, id, mode, opener);
       return;
     }
     setLocalDecision(kind === 'decision' ? id : null);
     setLocalSteps(kind === 'steps' ? id : null);
     setLocalInspect(kind === 'inspect' ? id : null);
+  }
+  function inspectRun(turnId: string, opener: HTMLButtonElement | null = null) {
+    if (phone) {
+      openSheet('inspect', turnId, 'push', opener);
+    } else {
+      inspectMenuRef.current = opener;
+      setInspectedTurnId((current) => (current === turnId ? null : turnId));
+    }
   }
   function closeSheet() {
     setSheetExpanded(false);
@@ -1738,7 +1761,7 @@ export function ThreadStream({
   }
 
   function catchUpDividerAvailable() {
-    return showCatchUpDivider({ profile: profileId, catchUp, hasUnreadAnswer });
+    return !catchUpAtEnd && showCatchUpDivider({ profile: profileId, catchUp, hasUnreadAnswer });
   }
 
   function jumpToCatchUpDivider() {
@@ -1781,7 +1804,19 @@ export function ThreadStream({
     help: openShortcutHelp,
   };
 
-  const shortcutHelp = (
+  const liveStatus =
+    nowModel.kind !== 'hidden' && nowModel.kind !== 'ended' && !(phone && decisionWalk.length);
+  const shortcutHelp = renderMenu ? (
+    <>
+      {liveStatus ? (
+        <div className="max-w-[30%] [&_span:last-child]:truncate" title={nowModel.text}>
+          <NowLine model={nowModel} emphasize={emphasis.now} reducedMotion={reducedMotion} />
+        </div>
+      ) : null}
+      {renderMenu(inspectRun, openShortcutHelp)}
+      <TimelineShortcutHelp isOpen={shortcutHelpOpen} onOpenChange={changeShortcutHelp} />
+    </>
+  ) : (
     <>
       {latestEntryAvailable() ? (
         <ShortcutActionButton
@@ -1841,9 +1876,7 @@ export function ThreadStream({
   ) : (
     <div
       ref={chromeRef}
-      className={`ok-timeline-chrome flex min-w-0 flex-col gap-2 bg-layer-1 py-2${
-        chromeOutside ? '' : ' sticky top-0 z-10'
-      }`}
+      className={`ok-timeline-chrome flex min-w-0 flex-col gap-2 empty:hidden ${chromeOutside ? 'order-last w-full' : 'sticky top-0 z-10 bg-layer-1'}`}
     >
       {phone ? (
         <>
@@ -1851,37 +1884,40 @@ export function ThreadStream({
           {alignment?.progress ? (
             <p className="ok-meta truncate">{shortenProgress(alignment.progress)}</p>
           ) : null}
-          <PhoneBar
-            now={latestIsMessage && nowModel.kind === 'hidden' ? { kind: 'hidden' } : nowModel}
-            needsCount={decisionWalk.length}
-            reducedMotion={reducedMotion}
-            unavailable={timelineWindow.data?.requestUnavailable === true}
-            onOpen={
-              barTarget
-                ? () => {
-                    openSheet('decision', barTarget);
-                  }
-                : undefined
-            }
-          />
+          {!chromeOutside || decisionWalk.length || timelineWindow.data?.requestUnavailable ? (
+            <PhoneBar
+              now={latestIsMessage && nowModel.kind === 'hidden' ? { kind: 'hidden' } : nowModel}
+              needsCount={decisionWalk.length}
+              reducedMotion={reducedMotion}
+              unavailable={timelineWindow.data?.requestUnavailable === true}
+              onOpen={
+                barTarget
+                  ? () => {
+                      openSheet('decision', barTarget);
+                    }
+                  : undefined
+              }
+            />
+          ) : null}
         </>
       ) : (
         <>
-          <AlignmentHeader model={alignment} showStatus={nowModel.kind === 'hidden'} />
-          <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 empty:hidden">
-            {nowModel.kind !== 'ended' || latestTurn?.status !== 'failed' ? (
-              <NowLine model={nowModel} emphasize={emphasis.now} reducedMotion={reducedMotion} />
-            ) : null}
-            <NeedsYouBar
-              rows={scoped}
-              threadId={threadId}
-              emphasize={emphasis.bar}
-              reducedMotion={reducedMotion}
-              now={clock}
-              onOpen={onOpen}
-              unavailable={timelineWindow.data?.requestUnavailable === true}
-            />
-          </div>
+          <AlignmentHeader
+            model={alignment}
+            showStatus={!chromeOutside && nowModel.kind === 'hidden'}
+          />
+          {!chromeOutside && (nowModel.kind !== 'ended' || latestTurn?.status !== 'failed') ? (
+            <NowLine model={nowModel} emphasize={emphasis.now} reducedMotion={reducedMotion} />
+          ) : null}
+          <NeedsYouBar
+            rows={scoped}
+            threadId={threadId}
+            emphasize={emphasis.bar}
+            reducedMotion={reducedMotion}
+            now={clock}
+            onOpen={onOpen}
+            unavailable={timelineWindow.data?.requestUnavailable === true}
+          />
         </>
       )}
       {earlierLink}
@@ -1890,7 +1926,9 @@ export function ThreadStream({
   const placedChrome =
     chromeOutside && chromeHost && chrome ? createPortal(chrome, chromeHost) : chrome;
 
-  const lensToolbar = (
+  const lensToolbar = chromeHost ? (
+    createPortal(shortcutHelp, chromeHost)
+  ) : (
     <div className="flex flex-wrap items-center gap-2">
       {lensProp === undefined ? (
         <ActionGroup aria-label={timelineCopy.lensName} size="sm">
@@ -1953,6 +1991,13 @@ export function ThreadStream({
           data-timeline-lens={lens}
         >
           {lensToolbar}
+          {chromeOutside && latestTurn?.status === 'failed' ? (
+            latestTurn.error?.presentation ? (
+              <OwnerRunError presentation={latestTurn.error.presentation} />
+            ) : (
+              <InlineAlert message={latestTurn.error?.message ?? timelineCopy.runFailed} />
+            )
+          ) : null}
           {behindRead === 'timeline' ? (
             <InlineAlert
               message="Couldn't load this thread."
@@ -1962,6 +2007,8 @@ export function ThreadStream({
                   : undefined
               }
             />
+          ) : !narrativeOnly && emptyTitle ? (
+            <EmptyState title={emptyTitle} />
           ) : (
             <EmptyState
               icon="chat"
@@ -1970,9 +2017,7 @@ export function ThreadStream({
                   ? (emptyTitle ?? timelineCopy.emptyGoalTitle)
                   : mode === 'task'
                     ? timelineCopy.emptyTaskTitle
-                    : mode === 'chat'
-                      ? timelineCopy.emptyChatTitle
-                      : (emptyTitle ?? timelineCopy.emptyChatTitle)
+                    : timelineCopy.emptyChatTitle
               }
               hint={
                 narrativeOnly
@@ -2229,12 +2274,13 @@ export function ThreadStream({
       return;
     }
     setInspectedTurnId(null);
-    inspectButtonRef.current?.focus();
+    (inspectMenuRef.current ?? inspectButtonRef.current)?.focus();
   }
 
   const inspectedItems = feedItems.filter((item) => item.turnId === activeInspectId);
   const inspectedTurn = dashboard?.turns.find((turn) => turn.id === activeInspectId);
   const inspectedRun = windowRuns?.find((run) => run.id === activeInspectId);
+  const inspectorHost = phone ? document.body : portalNode;
   const inspector = activeInspectId ? (
     <Inspector
       turnId={activeInspectId}
@@ -2328,6 +2374,12 @@ export function ThreadStream({
         viewerUserId={dashboard?.viewerUserId}
         items={feedItems}
         disabled={controlsReadOnly || live.isError}
+        jump={chromeHost && catchUpDividerAvailable() ? jumpToCatchUpDivider : undefined}
+        jumpEarlier={
+          earlierOutside && earlier.count > 0 && oldest && onJumpToItem
+            ? () => onJumpToItem(oldest)
+            : undefined
+        }
       >
         <div
           ref={timelineRoot}
@@ -2407,9 +2459,12 @@ export function ThreadStream({
               const isLastGroup =
                 groups.findLastIndex((candidate) => candidate.turnId === group.turnId) === index;
               const projected = entryByTurn.get(group.turnId);
-              const historicalFailure =
-                groupTurn?.status === 'failed' && groupTurn.id !== latestTurnId && isLastGroup
-                  ? (projected?.outcome?.text ?? timelineCopy.runFailed)
+              // Embedded streams leave the latest error to their host screen.
+              const failedRun =
+                groupTurn?.status === 'failed' &&
+                isLastGroup &&
+                (chromeOutside || groupTurn.id !== latestTurnId)
+                  ? groupTurn
                   : null;
               const runningStep =
                 groupTurn?.status === 'running' ? latestRunningStep(group.items) : undefined;
@@ -2561,15 +2616,7 @@ export function ThreadStream({
                     }}
                     inspectRef={activeInspectId === group.turnId ? inspectButtonRef : undefined}
                     inspected={activeInspectId === group.turnId}
-                    onInspect={() => {
-                      if (phone) {
-                        openSheet('inspect', group.turnId);
-                        return;
-                      }
-                      setInspectedTurnId((current) =>
-                        current === group.turnId ? null : group.turnId
-                      );
-                    }}
+                    onInspect={() => inspectRun(group.turnId)}
                     runningStatus={
                       runningStep && groupTurn ? (
                         <div role="status" className="ok-meta text-fg">
@@ -2605,12 +2652,16 @@ export function ThreadStream({
                     ).map(withFullText)}
                     onShowFullText={(preview) => showFullText(group.turnId, preview)}
                   />
-                  {groupTurn?.status === 'failed' &&
-                  isLastGroup &&
-                  groupTurn.error?.presentation ? (
-                    <OwnerRunError presentation={groupTurn.error.presentation} />
-                  ) : historicalFailure ? (
-                    <InlineAlert message={historicalFailure} />
+                  {failedRun?.error?.presentation ? (
+                    <OwnerRunError presentation={failedRun.error.presentation} />
+                  ) : failedRun ? (
+                    <InlineAlert
+                      message={
+                        failedRun.error?.message ??
+                        projected?.outcome?.text ??
+                        timelineCopy.runFailed
+                      }
+                    />
                   ) : null}
                   {windowRuns?.find((run) => run.id === group.turnId)?.restrictedReferences ||
                   windowRuns?.find((run) => run.id === group.turnId)?.interruptedBy.visibility ===
@@ -2649,7 +2700,6 @@ export function ThreadStream({
           </TimelineFrame>
         </div>
       </ThreadReadReceipts>
-      {inspector && !phone ? (portalNode ? createPortal(inspector, portalNode) : inspector) : null}
       {renderDecisionSheet()}
       {stepsSheetId ? (
         <PhoneSheetFrame
@@ -2718,7 +2768,7 @@ export function ThreadStream({
           </ul>
         </PhoneSheetFrame>
       ) : null}
-      {phone && inspector}
+      {inspector && inspectorHost ? createPortal(inspector, inspectorHost) : inspector}
     </TimelineNowProvider>
   );
 }

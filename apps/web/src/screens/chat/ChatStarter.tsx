@@ -364,21 +364,14 @@ export function ChatStarter() {
 }
 
 /** Explain why the Assistant cannot reply and offer setup to current server administrators. */
-export function AssistantGuidance({ catalog }: { catalog?: ConversationTargetCatalog }) {
+function AssistantGuidance({ catalog }: { catalog?: ConversationTargetCatalog }) {
   const { failed: disconnected } = useConnection();
   const assistantTarget = catalog?.targets.find((target) => target.kind === 'assistant');
   const assistantUnavailable =
     !disconnected &&
     assistantTarget?.availability === 'unavailable' &&
     Boolean(assistantTarget.unavailableReason);
-  const identity = useAccountIdentity();
-  const caller = identity.isSuccess && identity.fetchStatus === 'idle' ? identity.data : undefined;
-  const { current: credentials } = useAccountCredentials(
-    assistantUnavailable && !!caller && caller.kind !== 'local'
-  );
-  // Only a caller with current server-admin authority can open /settings/gateway.
-  const canManageServerModels =
-    caller?.kind === 'local' || credentials?.canManageServerCredentials === true;
+  const canManageServerModels = useCanManageServerModels(assistantUnavailable);
 
   return assistantUnavailable && assistantTarget?.unavailableReason ? (
     <InlineAlert
@@ -396,4 +389,34 @@ export function AssistantGuidance({ catalog }: { catalog?: ConversationTargetCat
       }
     />
   ) : null;
+}
+
+function useCanManageServerModels(unavailable: boolean) {
+  const identity = useAccountIdentity();
+  const caller = identity.isSuccess && identity.fetchStatus === 'idle' ? identity.data : undefined;
+  const { current } = useAccountCredentials(unavailable && !!caller && caller.kind !== 'local');
+  return caller?.kind === 'local' || current?.canManageServerCredentials === true;
+}
+
+/** Both actions fit the same line while account permissions refresh. */
+export function MissingModel({ unavailable }: { unavailable: boolean }) {
+  const canManage = useCanManageServerModels(unavailable);
+  return (
+    <span
+      role="status"
+      className={`flex flex-wrap items-baseline gap-x-2 text-xs text-fg-muted ${unavailable ? '' : 'invisible'}`}
+    >
+      <span>No model is available, so messages can't be sent.</span>
+      {canManage ? (
+        <Link
+          to="/settings/gateway"
+          className="min-w-36 font-bold text-accent-content hover:underline focus-visible:outline-2 focus-visible:outline-focus"
+        >
+          Models and providers
+        </Link>
+      ) : (
+        <span className="min-w-36">Ask an administrator.</span>
+      )}
+    </span>
+  );
 }

@@ -151,7 +151,7 @@ function PhoneNav({ drawerOpen, onMore }: { drawerOpen: boolean; onMore: () => v
  * content as the desktop sidebar (DESIGN.md §3.1). The bar
  * hides while a composer field is focused.
  * The global disconnected banner sits above the work area (§9.12). Search is the
- * sidebar Search row and ⌃K / ⌘K anywhere (DESIGN.md §3.1), never a pinned main-view strip.
+ * Search button beside the wordmark and ⌃K / ⌘K anywhere (DESIGN.md §3.1), never a pinned main-view strip.
  */
 export function AppShell() {
   const persistentNav = usePersistentNavigation();
@@ -181,11 +181,28 @@ export function AppShell() {
     };
   }, []);
 
+  const shell = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    const frame = shell.current;
+    if (!frame || !viewport || !composerFocused || persistentNav) return;
+    // Some phone keyboards resize only the visual viewport.
+    const resizeShell = () => {
+      frame.style.height = viewport.scale === 1 ? `${viewport.height}px` : '';
+    };
+    resizeShell();
+    viewport.addEventListener('resize', resizeShell);
+    return () => {
+      viewport.removeEventListener('resize', resizeShell);
+      frame.style.height = '';
+    };
+  }, [composerFocused, persistentNav]);
+
   const sidebar = persistentNav ? <Sidebar /> : <Sidebar onClose={() => setDrawerOpen(false)} />;
 
   return (
     <SearchPaletteProvider>
-      <div className="ok-safe-shell flex h-full min-h-0 min-w-0 bg-canvas text-fg">
+      <div ref={shell} className="ok-safe-shell flex h-dvh min-h-0 min-w-0 bg-canvas text-fg">
         {persistentNav ? sidebar : null}
         {!persistentNav ? (
           <ModalOverlay
@@ -205,7 +222,10 @@ export function AppShell() {
           <AppUpdatePrompt />
           <DisconnectedBanner />
           <ArchivedWorkspaceBanner />
-          <main aria-label="Workspace" className="min-h-0 flex-1 overflow-y-auto">
+          <main
+            aria-label="Workspace"
+            className="min-h-0 flex-1 overflow-y-auto has-[[data-thread-view]]:overflow-clip"
+          >
             <Outlet />
           </main>
           {!persistentNav && !composerFocused ? (

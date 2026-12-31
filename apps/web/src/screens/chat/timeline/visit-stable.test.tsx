@@ -180,7 +180,7 @@ it('keeps the catch-up divider and the Unread mark after a later read clears unr
   await act(async () => {
     await cache.invalidateQueries({ queryKey: ['thread-read-state'] });
   });
-  await screen.findByText('All replies read');
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull());
   expect(screen.getByRole('group', { name: dividerName })).toBeInTheDocument();
   expect(screen.getByText('Unread')).not.toHaveAttribute('aria-hidden', 'true');
   expect(screen.getByText('Unread')).toBeVisible();
@@ -210,7 +210,7 @@ it('hides Unread marks in place when Mark read is used and keeps the catch-up di
   expect(mark).toHaveAttribute('aria-hidden', 'true');
   expect(mark).toHaveStyle({ visibility: 'hidden' });
   expect(screen.getByRole('group', { name: dividerName })).toBeInTheDocument();
-  await screen.findByText('All replies read');
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull());
   expect(screen.getByText('Unread')).toHaveStyle({ visibility: 'hidden' });
 });
 
@@ -279,7 +279,7 @@ it('focuses a retained catch-up divider after Mark read', async () => {
   expect(divider).toHaveFocus();
 
   await user.click(await screen.findByRole('button', { name: 'Mark read' }));
-  await screen.findByText('All replies read');
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull());
   expect(link).toBeVisible();
   expect(link).toHaveAttribute('aria-keyshortcuts', 'Control+Shift+3');
   expect(screen.queryByRole('button', { name: dividerName })).not.toBeInTheDocument();
@@ -304,7 +304,7 @@ it('does not add a catch-up divider after the thread opened without one', async 
     cache
   );
   await screen.findByText('Boundary note B');
-  await screen.findByText('All replies read');
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull());
   expect(screen.queryByRole('group', { name: dividerName })).not.toBeInTheDocument();
   unread = [B];
   await act(async () => {
@@ -347,7 +347,9 @@ it('paints a timeline run after the dashboard answers with no turns', async () =
     },
     cache
   );
-  await screen.findByText('All replies read');
+  await screen.findByText('Boundary note B');
+  await waitFor(() => expect(cache.isFetching()).toBe(0));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull());
   expect(screen.getByText('Boundary note B')).toBeVisible();
   expect(document.querySelector('[aria-busy="true"]')).toBeNull();
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();

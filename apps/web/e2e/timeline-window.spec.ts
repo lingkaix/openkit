@@ -454,6 +454,47 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
       });
 
       const scroller = page.locator('[data-timeline-scroll]');
+      await test.step('Only the timeline scrolls and the composer shrinks at the bottom', async () => {
+        const message = page.getByRole('textbox', { name: 'Message', exact: true });
+        const height = () => message.evaluate((node) => node.getBoundingClientRect().height);
+        await message.fill('One');
+        const single = await height();
+        await message.fill('One\nTwo\nThree\nFour');
+        expect(await height()).toBeGreaterThan(single);
+        await message.fill('One');
+        expect(await height()).toBe(single);
+        await message.fill('');
+        await message.blur();
+        await settleFontsAndFrames(page);
+        const sections = page.getByRole('navigation', { name: 'Sections' });
+        const bottom =
+          viewport.name === 'phone'
+            ? await sections.evaluate((nav) => nav.getBoundingClientRect().top)
+            : viewport.height;
+        const dock = page.locator('[data-composer-dock]');
+        expect(await dock.evaluate((node) => node.getBoundingClientRect().bottom)).toBe(bottom);
+        // Neither boundary may start scrolling when a longer draft or a notice arrives.
+        for (const boundary of [page.getByRole('main'), dock]) {
+          expect(await boundary.evaluate((node) => getComputedStyle(node).overflowY)).not.toMatch(
+            /auto|scroll/
+          );
+        }
+        expect(
+          await page
+            .getByRole('main')
+            .evaluate((main) =>
+              [document.documentElement, main, ...main.querySelectorAll('*')]
+                .filter(
+                  (node) =>
+                    node.clientHeight > 0 &&
+                    node.scrollHeight > node.clientHeight + 1 &&
+                    (node === document.documentElement ||
+                      /auto|scroll/.test(getComputedStyle(node).overflowY))
+                )
+                .map((node) => node.hasAttribute('data-timeline-scroll'))
+            )
+        ).toEqual([true]);
+      });
       const earlier = page.getByRole('button', { name: 'Load earlier' });
       await expect(earlier).toBeVisible();
       await settleFontsAndFrames(page);
