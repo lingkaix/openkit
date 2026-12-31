@@ -36,7 +36,7 @@ type TurnFamily = Pick<
   FamilyImplementations<
     typeof TURN_OPERATION_DEFINITIONS & typeof GOVERNANCE_OPERATION_DEFINITIONS
   >,
-  'turn.read' | 'turn.feedback' | 'evidence.bundle-list' | 'evidence.runtime-list'
+  'turn.read' | 'evidence.bundle-list' | 'evidence.runtime-list'
 >;
 
 /** Reports a missing record and one that this caller may not see in the same way. */
@@ -50,7 +50,7 @@ export async function foundRecord<T>(read: Promise<T>): Promise<T> {
   }
 }
 
-/** Reads and feedback of one Turn, and the evidence that Turns left behind. */
+/** Reads one Turn and the evidence that Turns left behind. */
 export function createTurnOperations(
   dataRoot: string,
   readExecutionFacts: ReadTurnExecutionFacts = async () => ({ contextPackageDigest: null })

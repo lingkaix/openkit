@@ -869,13 +869,13 @@
   "turnFeedback": [
     {
       "family": "Turn feedback submissions and clears",
-      "predecessorLocation": "Workspace SQLite: `turn_feedback`",
+      "predecessorLocation": "Workspace SQLite (retired)",
       "predecessorOwner": "docs/core/storage.md",
       "class": "retained feedback history",
-      "versionMarkerOrIdentity": "J(workspace) 0013. Row schema_version 1. Turn ID and ordinal order submissions. A non-null request ID is unique within its Turn.",
-      "readerBoundary": "C/history/feedback.ts checks the row version, reads feedback in ordinal order, matches retries by request and checks overlapping ordinals during restore.",
-      "fixtureSources": "C/storage/turn-feedback.contract.test.ts",
-      "gapOrLimit": "An entry without a request ID preserves history but cannot prove a retry."
+      "versionMarkerOrIdentity": "Historical Workspace SQLite table `turn_feedback` (row schema_version 1, ordered by Turn ID and ordinal with unique non-null request ID per Turn and indexes `idx_turn_feedback_turn_request` and `idx_turn_feedback_turn_ordinal`) created in J(workspace) 0013_s3_storage_formats_and_lifetime and dropped one-way in J(workspace) 0019_drop_turn_feedback.",
+      "readerBoundary": "apps/nanocore/drizzle/workspace/0019_drop_turn_feedback.sql is the one-way retirement boundary: it drops both `turn_feedback` indexes and the table without retaining a live reader, restore merge, or portable feedback export path; `scripts/operation-stability.json` keeps `turn.feedback` retired so requests fail closed with `unsupported_operation`.",
+      "fixtureSources": "C/storage/boot-archived-workspace-migration.test.ts; C/operation-json-routes.contract.test.ts",
+      "gapOrLimit": "Approved Turn rating retirement under docs/decisions/20261230-turn_ratings.md discards historical `turn_feedback` rows and ordinals on upgrade and restore while preserving Artifact Review, unrelated receipts, Audit, and Thread privacy."
     }
   ],
   "configurationRevisions": [
