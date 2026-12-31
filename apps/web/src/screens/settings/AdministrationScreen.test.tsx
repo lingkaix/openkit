@@ -9,7 +9,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
-import { chatKeys } from '../chat/data';
+import { chatKeys, useComposerWorkerEnvironments } from '../chat/data';
 import { timelineFixture } from '../chat/timeline/tw4fix2-fixture';
 import { useWorkspaceStore } from '../workspace-store';
 import { AdministrationScreen } from './AdministrationScreen';
@@ -347,6 +347,21 @@ function makeClient(
 /** Observes the destination of the Administration Open action. */
 function LocationProbe() {
   return <output aria-label="Current path">{useLocation().pathname}</output>;
+}
+
+/** What the composer of a conversation offers under Sandbox. */
+function SandboxesOfTheComposer() {
+  const { items, onBrowse, status } = useComposerWorkerEnvironments(PROJECT.id, null);
+  return (
+    <>
+      <button type="button" onClick={onBrowse}>
+        Sandboxes
+      </button>
+      {status === 'ready' ? (
+        <p>Offered: {items.map(({ storageRef }) => storageRef).join(', ') || 'none'}</p>
+      ) : null}
+    </>
+  );
 }
 
 function renderScreen(
@@ -911,6 +926,51 @@ describe('Administration', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled());
     expect(getWorkerEnvironmentStatus).toHaveBeenCalledTimes(1);
     expect(purgeWorkerEnvironment).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not offer a deleted Sandbox to the next message', async () => {
+    const user = userEvent.setup();
+    let items: (typeof ENVIRONMENT)[] = [ENVIRONMENT];
+    const client = makeClient({
+      'worker-environment.list': vi.fn(async () => ({ items, nextCursor: null })),
+      'worker-environment.purge': vi.fn(async () => {
+        items = [];
+        return {
+          ...{ environment: null, outcome: 'purged' as const },
+          ...{ requestId: 'req_purge', storageRef: STORAGE_REF },
+        };
+      }),
+    });
+    // As in the app: what was read a moment ago is shown again without a new read.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { staleTime: 5_000, retry: false } },
+    });
+    const composer = render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <SandboxesOfTheComposer />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    await user.click(screen.getByRole('button', { name: 'Sandboxes' }));
+    expect(await screen.findByText(`Offered: ${STORAGE_REF}`)).toBeInTheDocument();
+    composer.unmount();
+
+    const administration = renderScreen(client, queryClient);
+    await user.click(await screen.findByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete environment' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull());
+    administration.unmount();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <SandboxesOfTheComposer />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    await user.click(screen.getByRole('button', { name: 'Sandboxes' }));
+    expect(await screen.findByText('Offered: none')).toBeInTheDocument();
   });
 
   it.each([
