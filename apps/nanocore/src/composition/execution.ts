@@ -7,6 +7,7 @@ import { computeReadiness, isAgentLaunchable } from '../agents/readiness.js';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
+import { DeploymentAdminRequiredError } from '../auth/access-token-store.js';
 import { auditAuthenticationFromActor, resolveDelegatedBy } from '../auth/audit-attribution.js';
 import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
@@ -33,6 +34,7 @@ import { OperationError } from '../operation-error.js';
 import {
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
+  isUsablePresentedCredential,
   isWorkspaceOperationAuthorized,
   requireAdministratorOperation,
 } from '../policy/operation-authorizer.js';
@@ -91,6 +93,7 @@ import {
 } from '../runtime/worker-storage-binding-storage-ops.js';
 import { createWorkerTools, type WorkerToolPorts } from '../runtime/worker-tools.js';
 import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
+import { storageGaveNoAnswer } from '../storage/control-store-errors.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { cancelMonotonicTimer, scheduleMonotonicTimer } from '../storage/core-write-time.js';
@@ -220,102 +223,62 @@ export function createExecutionModule(
     );
   };
 
+  /**
+   * Null when the credential that started the preparation does not count any more. A person whose
+   * credential still counts, but who may no longer prepare, is refused.
+   */
   const resumePreparationActor = async (
     workspaceId: string,
     userId: string,
     originalAuth: PreparationCredentialRef
   ): Promise<WorkerEnvironmentPreparationContext | null> => {
     try {
-      if (originalAuth.kind === 'local') {
-        if (mode !== 'local') return null;
-        const authority = await readCoreAuthorityOffMain(dataRoot, {
-          dataRoot,
-          mode: 'none',
-          extraUserIds: [userId],
-        });
-        const user = authority.authority.users[userId];
-        if (!user?.active || user.kind !== 'local' || user.personalWorkspaceId !== workspaceId) {
-          return null;
-        }
-        const actor: Actor = { kind: 'local', userId };
-        await requireCurrentAdministrator(actor);
-        const closed = await loadAdminClosed(actor, [workspaceId]);
-        return {
-          actor,
-          caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed },
-          signal: shutdown,
-        };
-      }
-      if (originalAuth.kind === 'session') {
-        const authority = await readCoreAuthorityOffMain(dataRoot, {
-          dataRoot,
-          mode: 'none',
-          actor: { kind: 'session', userId, sessionId: originalAuth.id },
-          includeAdminTokensForUserIds: [userId],
-        });
-        const user = authority.authority.users[userId];
-        const session = authority.authority.presentedSession;
-        const now = new Date();
-        if (
-          !user?.active ||
-          user.personalWorkspaceId !== workspaceId ||
-          !session ||
-          session.userId !== userId ||
-          session.expiresAt <= now.getTime()
-        ) {
-          return null;
-        }
-        const usableTokens = (user.ownedServerAdminTokens ?? []).filter(
-          (token) => evaluateOpenKitAccessTokenUsability(token, now).usable
-        );
-        const adminTokenId =
-          user.defaultServerAdminTokenId &&
-          usableTokens.some((token) => token.tokenId === user.defaultServerAdminTokenId)
-            ? user.defaultServerAdminTokenId
-            : usableTokens[0]?.tokenId;
-        if (mode === 'server' && !adminTokenId) return null;
-        const actor: Actor = {
-          kind: 'session',
-          userId,
-          sessionId: originalAuth.id,
-          ...(adminTokenId ? { adminTokenId } : {}),
-        };
-        await requireCurrentAdministrator(actor);
-        const closed = await loadAdminClosed(actor, [workspaceId]);
-        return {
-          actor,
-          caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed },
-          signal: shutdown,
-        };
-      }
-      const authority = await readCoreAuthorityOffMain(dataRoot, {
+      if (originalAuth.kind === 'local' && mode !== 'local') return null;
+      const credential: Actor =
+        originalAuth.kind === 'local'
+          ? { kind: 'local', userId }
+          : originalAuth.kind === 'session'
+            ? { kind: 'session', userId, sessionId: originalAuth.id }
+            : { kind: 'token', userId, tokenId: originalAuth.id, tokenScope: 'server-admin' };
+      const { authority } = await readCoreAuthorityOffMain(dataRoot, {
         dataRoot,
         mode: 'none',
-        actor: {
-          kind: 'token',
-          userId,
-          tokenId: originalAuth.id,
-          tokenScope: 'server-admin',
-        },
+        actor: credential,
+        includeAdminTokensForUserIds: [userId],
       });
-      const user = authority.authority.users[userId];
-      if (!user?.active || user.personalWorkspaceId !== workspaceId) {
-        return null;
-      }
-      const actor: Actor = {
-        kind: 'token',
-        userId,
-        tokenId: originalAuth.id,
-        tokenScope: 'server-admin',
-      };
-      await requireCurrentAdministrator(actor);
+      const user = authority.users[userId];
+      if (!user?.active || (credential.kind === 'local' && user.kind !== 'local')) return null;
+      const now = new Date();
+      const usableTokens = (user.ownedServerAdminTokens ?? []).filter(
+        (token) => evaluateOpenKitAccessTokenUsability(token, now).usable
+      );
+      const { tokenId: adminTokenId } =
+        usableTokens.find(({ tokenId }) => tokenId === user.defaultServerAdminTokenId) ??
+        usableTokens[0] ??
+        {};
+      const actor: Actor =
+        credential.kind === 'session' && adminTokenId
+          ? { ...credential, adminTokenId }
+          : credential;
+      const isUsable = await withWorkerWorkspaceMembership(
+        admission,
+        { ...workspaceAuthority(admission, actor), mode: 'all' },
+        () => {
+          if (!isUsablePresentedCredential(admission, actor)) return false;
+          if (user.personalWorkspaceId !== workspaceId) throw new DeploymentAdminRequiredError();
+          requireAdministratorOperation(admission, actor, 'workspace.configure');
+          return true;
+        }
+      );
+      if (!isUsable) return null;
       const closed = await loadAdminClosed(actor, [workspaceId]);
       return {
         actor,
         caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed },
         signal: shutdown,
       };
-    } catch {
+    } catch (error) {
+      if (storageGaveNoAnswer(error) || error instanceof DeploymentAdminRequiredError) throw error;
       return null;
     }
   };
@@ -495,6 +458,8 @@ export function createExecutionModule(
           signal: shutdown,
         });
       },
+      withdraw: ({ objectId, targetId }) =>
+        hosts.objectExchange.withdrawImageObject(objectId, targetId),
     },
     requireCurrentAdministrator,
     resumeActor: resumePreparationActor,
@@ -1403,7 +1368,11 @@ export function createExecutionModule(
           },
           input
         )
-        .catch(() => undefined),
+        .catch((error: unknown) => {
+          // Without an answer of storage nobody can tell whether this Turn is a preparation.
+          if (storageGaveNoAnswer(error)) throw error;
+          return undefined;
+        }),
     ]);
     const startWait = turnRunner.turnExecution.startWait(input.turnId);
     const endedAt = turnRunner.turnExecution.endedAt(input.turnId);

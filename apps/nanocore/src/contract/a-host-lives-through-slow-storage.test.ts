@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { existsSync } from 'node:fs';
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -36,7 +37,7 @@ import {
 /**
  * A module for each thread of Core: the storage thread does nothing while this file exists. It first
  * finishes the work in its hand, and tells it late. When the file has a text, the thread stops only
- * after an answer with this text went out.
+ * after an answer with this text went out, or before a request with it when a "?" stands first.
  */
 function stalledStorage(file: string): string {
   const module = `import { readFileSync, writeFileSync } from 'node:fs';
@@ -47,7 +48,14 @@ if (parentPort && workerData?.dataRoot) {
   const wish = () => {
     try { return readFileSync(${JSON.stringify(file)}, 'utf8'); } catch { return undefined; }
   };
-  const stall = () => { while (wish() !== undefined) Atomics.wait(sleeper, 0, 0, 50); };
+  const stall = () => {
+    if (wish() !== undefined) writeFileSync(${JSON.stringify(`${file}-stands`)}, '');
+    while (wish() !== undefined) Atomics.wait(sleeper, 0, 0, 50);
+  };
+  parentPort.on('message', (request) => {
+    const text = wish();
+    if (text?.startsWith('?') && JSON.stringify(request).includes(text.slice(1))) stall();
+  });
   parentPort.postMessage = (...message) => {
     const text = wish();
     if (text === '') stall();
@@ -98,6 +106,7 @@ async function workOnASlowDisk(clock?: typeof MOVABLE_CLOCK) {
   return {
     ...{ core, host, task, worker, waiting },
     stall: (after = '') => writeFile(disk, after),
+    stands: () => existsSync(`${disk}-stands`),
     goOn: () => rm(disk),
   };
 }
@@ -188,6 +197,38 @@ describe('a Host whose reports Core cannot store', () => {
     expect(state).toBe('resolved');
     ok(await activateImage(core, administrator, result));
   }, 120_000);
+
+  it.each([
+    ['asks for what the Host keeps', '?"kind":"upsert"'],
+    ['asks for the inspection of it', '?"operation":"inspect"'],
+    ['stores the result', '?complete-prepare'],
+  ])(
+    'keeps its image when the disk stands still before Core %s',
+    async (_step, request) => {
+      // A-FLT-39, A-FLT-57, A-FLT-95
+      const { administrator } = seed.team;
+      const { core, host, stall, stands, goOn } = await workOnASlowDisk();
+      const ended = await fetchingTheImage(core, host);
+      const fetched = host.fetchedImages;
+      const inspected = host.inspectedImages.length;
+
+      // Core stores what the Host did up to here. It cannot store what comes next.
+      await stall(request);
+      host.answersImages = true;
+      await expect.poll(stands, { timeout: 20_000 }).toBe(true);
+      // A request of Core waits 15 seconds for the disk.
+      await pause(20_000);
+      await goOn();
+
+      const { state, result } = await ended();
+      expect(state).toBe('resolved');
+      // The Host fetches the image, looks it up under its digest and inspects it: each once.
+      expect(host.fetchedImages).toBe(fetched + 2);
+      expect(host.inspectedImages).toHaveLength(inspected + 1);
+      ok(await activateImage(core, administrator, result));
+    },
+    120_000
+  );
 
   it('is lost after the time for a silent Host, also when it repeats its last report and the disk stands still', async () => {
     // A-FLT-39, A-FLT-41, A-FLT-54

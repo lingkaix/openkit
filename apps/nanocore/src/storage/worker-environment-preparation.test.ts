@@ -5,6 +5,7 @@ import {
   type PrepareWorkerEnvironmentRequest,
   type WorkerEnvironmentAuthoredCandidateArtifact,
   WorkerEnvironmentAuthoredCandidateArtifactSchema,
+  type WorkerEnvironmentCandidateRef,
   workerEnvironmentActivationConfirmation,
 } from '@openkit/app-api-schemas';
 import { type AgentConfigV2, AgentConfigV2Schema } from '@openkit/config-schema';
@@ -57,6 +58,7 @@ import { configStorageOperations } from '../storage-operations/config.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createTurnAdmission } from '../turns/turn-admission.js';
 import { admitStartedTurn, recordTurnInterruption } from '../turns/turn-commands.js';
+import { imagePreparationInterrupted } from '../turns/turn-error-presentation.js';
 import {
   createWorkerEnvironmentActivation,
   planWorkerImageSelection,
@@ -359,6 +361,7 @@ describe('The preparation of a Worker environment', () => {
     } | null = null;
     const imageObjects = {
       waitForReady: vi.fn(async () => {}),
+      ...{ withdraw: async () => {} },
       describe: vi.fn((_op: 'image.acquire' | 'image.build') => ({
         spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:latest' },
       })),
@@ -2282,6 +2285,7 @@ describe('The preparation of a Worker environment', () => {
       'Dockerfile input is 300000 UTF-8 bytes, exceeding the 262144-byte limit.';
     const imageObjects = {
       waitForReady: vi.fn(async () => {}),
+      ...{ withdraw: async () => {} },
       describe: vi.fn((_op: 'image.acquire' | 'image.build') => ({
         spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:latest' },
       })),
@@ -2445,6 +2449,7 @@ describe('The preparation of a Worker environment', () => {
       shutdown: shutdown.signal,
       imageObjects: {
         waitForReady: vi.fn(async () => {}),
+        ...{ withdraw: async () => {} },
         describe: vi.fn((_op: 'image.acquire' | 'image.build', image) => {
           if (image.kind !== 'build') throw new Error('expected build');
           const body = Buffer.from(image.input.content, 'utf8');
@@ -2518,132 +2523,315 @@ describe('The preparation of a Worker environment', () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
   });
 
-  it('keeps a preparation pending when Host store stays busy until deadline (nanohost_object_write_cancelled) and resolves on next resume', async () => {
-    const env = await setupAdminFixture();
-    const { fixture, actor, caller, adminThreadId } = env;
-    const expectedRevision = `sha256:${'4'.repeat(64)}`;
-    const readSelectedAgentConfig = vi.fn(async (agentId: string) =>
-      agentId === 'agent_codex_host' ? makeSelectedAgentSnapshot(expectedRevision) : null
-    );
+  describe('when a step of it fails', () => {
+    const steps = [
+      'looks for an earlier request',
+      'checks the person who asked while it asks for the image',
+      'asks for the image',
+      'reads what it asked for',
+      'waits for the image',
+      'reads the image that the Host has',
+      'checks the person who asked before it inspects the image',
+      'asks the Host for the image that it keeps',
+      'reads until the end of the time whether the Host has the image',
+    ] as const;
+    type Step = (typeof steps)[number] | 'checks the person who asked at the start';
 
-    let storeBusy = true;
-    let admittedRecord: Awaited<
-      ReturnType<CreateWorkerEnvironmentPreparationInput['imageObjects']['read']>
-    > = null;
-    const imageObjects: CreateWorkerEnvironmentPreparationInput['imageObjects'] = {
-      waitForReady: vi.fn(async () => {}),
-      describe: vi.fn((_op: 'image.acquire' | 'image.build') => ({
-        spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:latest' },
-      })),
-      read: vi.fn(async () => admittedRecord),
-      admit: vi.fn(async (binding) => {
-        if (storeBusy) {
-          throw new NanoHostObjectExchangeError(
-            409,
-            'nanohost_object_write_cancelled',
-            'NanoHost desired-object write timed out before commit because storage remained busy.'
-          );
-        }
-        admittedRecord = {
-          objectId: binding.objectId,
-          targetId: 'nh_target_1',
-          kind: 'image',
-          spec: binding.spec,
-          settlementMeta: binding.settlementMeta,
-          settledAt: '2026-12-25T18:25:00.000Z',
-          lastStatus: {
-            id: binding.objectId,
-            kind: 'image',
-            phase: 'succeeded',
-            attempt: 1,
-            result: { digest: IMAGE_DIGEST },
+    /** Prepares an image that the Host has at once. `before` may throw in a step, or take the permission away. */
+    async function preparing(
+      before: (step: Step, dataRoot: string) => unknown,
+      /** The Host was asked to check the image so long ago, and gives no answer. */
+      silentForMs?: number
+    ) {
+      const env = await setupAdminFixture();
+      const { fixture, actor, caller, adminThreadId } = env;
+      const expectedRevision = `sha256:${'4'.repeat(64)}`;
+      let asked: Awaited<
+        ReturnType<CreateWorkerEnvironmentPreparationInput['imageObjects']['read']>
+      > = null;
+      const tell = (step: Step) => before(step, fixture.dataRoot);
+      // The Host was asked to check the image as soon as it had it.
+      const since = new Date(Date.now() - (silentForMs ?? 0)).toISOString();
+      let waited = false;
+      let checks: Step | null = 'checks the person who asked at the start';
+      const permission = () => checks !== null && tell(checks) === 'refused';
+      const admissions = vi.fn();
+      /** For each check of the image, whether its time was already over when it began. */
+      const deadlines: boolean[] = [];
+      const shutdown = new AbortController();
+      const preparation = createWorkerEnvironmentPreparation({
+        dataRoot: fixture.dataRoot,
+        imageObjects: {
+          waitForReady: async () => {},
+          ...{ withdraw: async () => {} },
+          describe: () => ({
+            spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:latest' },
+          }),
+          read: async (objectId) => {
+            checks = null;
+            tell(
+              !asked
+                ? 'looks for an earlier request'
+                : waited
+                  ? 'reads the image that the Host has'
+                  : 'reads what it asked for'
+            );
+            if (!asked || objectId === asked.objectId) return asked;
+            if (silentForMs === undefined) return null;
+            return { ...asked, objectId, createdAt: since, settledAt: null, lastStatus: null };
           },
-        };
-      }),
-      result: vi.fn(async () => ({ digest: IMAGE_DIGEST })),
-    };
-
-    const shutdown = new AbortController();
-    const preparation = createWorkerEnvironmentPreparation({
-      dataRoot: fixture.dataRoot,
-      imageObjects,
-      shutdown: shutdown.signal,
-      requireCurrentAdministrator: async () => {},
-      resumeActor: async (_ws, _uid, originalAuth) =>
-        originalAuth.kind === 'session' && originalAuth.id === env.sessionId
-          ? { actor, caller }
-          : null,
-      resolvePersonalWorkspaceId: async () => fixture.workspaceId,
-      deriveAffectedStorage: async () => [],
-      readSelectedAgentConfig,
-      runtimeEffects: {
-        prepareImage: vi.fn(),
-        inspectImage: vi.fn(
-          async (): Promise<PreparedWorkerEnvironmentImage> => ({
-            imageDigest: IMAGE_DIGEST,
-            layout: SAMPLE_LAYOUT,
-            layoutDigest: `sha256:${'c'.repeat(64)}`,
-            environmentDefaults: {
-              defaultsDigest: DEFAULTS_DIGEST,
-              values: { NODE_ENV: 'test' },
-            },
-          })
-        ),
-        recoverImageEffect: vi.fn(),
-        inspectStorage: vi.fn(),
-        purgeStorage: vi.fn(),
-      },
-    });
-
-    const accepted = await preparation.accept(
-      { actor, caller },
-      {
-        mode: 'prepare',
-        administrationThreadId: adminThreadId,
-        configuration: makeSelectedAgentSnapshot(expectedRevision).readSet,
-        declaration: {
-          kind: 'reference',
-          pullPolicy: 'if-not-present',
-          ref: 'openkit/codex:latest',
+          admit: async (binding) => {
+            checks = 'checks the person who asked while it asks for the image';
+            const allowed = await binding.authorize();
+            checks = null;
+            if (!allowed) throw new Error('Worker image authorization changed.');
+            tell('asks for the image');
+            admissions();
+            asked = {
+              objectId: binding.objectId,
+              targetId: 'nh_target_1',
+              kind: 'image',
+              spec: binding.spec,
+              settlementMeta: binding.settlementMeta,
+              settledAt: since,
+              lastStatus: {
+                id: binding.objectId,
+                kind: 'image',
+                phase: 'succeeded',
+                attempt: 1,
+                result: { digest: IMAGE_DIGEST },
+              },
+            };
+          },
+          result: async () => {
+            tell('waits for the image');
+            waited = true;
+            return { digest: IMAGE_DIGEST };
+          },
         },
-        replaceNow: null,
-        requestId: randomUUID(),
-        target: { kind: 'agent', agentId: 'agent_codex_host' },
-      }
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    const whileBusy = await preparation.observe(
-      { actor, caller },
-      {
-        workspaceId: accepted.workspaceId,
-        threadId: adminThreadId,
-        turnId: accepted.turnId,
-      }
-    );
-    expect(whileBusy?.preparation).toEqual({ state: 'pending' });
-    expect(whileBusy?.turn.status).toBe('running');
-
-    // Once storage is no longer busy, the next resume completes and resolves the preparation.
-    storeBusy = false;
-    await preparation.resumePendingInWorkspaces([fixture.workspaceId]);
-
-    let resolved: Awaited<ReturnType<typeof preparation.observe>>;
-    for (let attempt = 0; attempt < 40; attempt += 1) {
-      resolved = await preparation.observe(
+        shutdown: shutdown.signal,
+        requireCurrentAdministrator: async () => {
+          // The start of an attempt asks for the person first, and a `recover` has no other question.
+          if (checks !== 'checks the person who asked at the start' && permission())
+            throw new Error('The administrator is gone.');
+        },
+        resumeActor: async () => (permission() ? null : { actor, caller }),
+        resolvePersonalWorkspaceId: async () => fixture.workspaceId,
+        deriveAffectedStorage: async () => [],
+        readSelectedAgentConfig: async (agentId) =>
+          agentId === 'agent_codex_host' ? makeSelectedAgentSnapshot(expectedRevision) : null,
+        runtimeEffects: {
+          prepareImage: vi.fn(),
+          inspectImage: async ({ authorize, answerDeadline }) => {
+            checks = 'checks the person who asked before it inspects the image';
+            const allowed = await Promise.resolve(authorize()).finally(() => {
+              checks = null;
+            });
+            if (!allowed) throw new Error('Worker environment operation is not authorized.');
+            tell('asks the Host for the image that it keeps');
+            tell('reads until the end of the time whether the Host has the image');
+            if (silentForMs !== undefined) {
+              const late = answerDeadline ?? new AbortController().signal;
+              deadlines.push(late.aborted);
+              await new Promise((resolve) => late.addEventListener('abort', resolve));
+              throw new Error('The Host is late.', { cause: late.reason });
+            }
+            return {
+              imageDigest: IMAGE_DIGEST,
+              layout: SAMPLE_LAYOUT,
+              layoutDigest: `sha256:${'c'.repeat(64)}`,
+              environmentDefaults: {
+                defaultsDigest: DEFAULTS_DIGEST,
+                values: { NODE_ENV: 'test' },
+              },
+            };
+          },
+          recoverImageEffect: vi.fn(),
+          inspectStorage: vi.fn(),
+          purgeStorage: vi.fn(),
+        },
+      });
+      const { workspaceId, turnId } = await preparation.accept(
         { actor, caller },
         {
-          workspaceId: accepted.workspaceId,
-          threadId: adminThreadId,
-          turnId: accepted.turnId,
+          mode: 'prepare',
+          administrationThreadId: adminThreadId,
+          configuration: makeSelectedAgentSnapshot(expectedRevision).readSet,
+          declaration: {
+            kind: 'reference',
+            pullPolicy: 'if-not-present',
+            ref: 'openkit/codex:latest',
+          },
+          replaceNow: null,
+          requestId: randomUUID(),
+          target: { kind: 'agent', agentId: 'agent_codex_host' },
         }
       );
-      if (resolved && resolved.preparation.state !== 'pending') break;
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      const read = async () =>
+        (await preparation.observe(
+          { actor, caller },
+          { workspaceId, threadId: adminThreadId, turnId }
+        ))!;
+      return {
+        ...{ admissions, deadlines, read },
+        /** The person asks for the same image again, after the preparation ended without a result. */
+        recover: (requestId: string, recoverFrom: WorkerEnvironmentCandidateRef) =>
+          preparation.recover(
+            { actor, caller },
+            { mode: 'recover', administrationThreadId: adminThreadId, recoverFrom, requestId }
+          ),
+        ended: () =>
+          vi.waitFor(
+            async () => {
+              const { preparation: result } = await read();
+              expect(result.state).not.toBe('pending');
+              return result;
+            },
+            { timeout: 5_000 }
+          ),
+        close: async () => {
+          shutdown.abort();
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        },
+      };
     }
-    expect(resolved?.preparation.state).toBe('resolved');
-    shutdown.abort();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    /** What a step gets when storage gave no answer in its time. */
+    function noTime(step: Step): Error {
+      const busy = new ControlStoreWorkerError('busy', 'not-committed');
+      if (step.startsWith('checks the person')) return busy;
+      if (step === 'asks for the image')
+        return new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_write_cancelled',
+          'NanoHost desired-object write timed out before commit because storage remained busy.'
+        );
+      const unavailable = new NanoHostObjectExchangeError(
+        503,
+        'nanohost_object_storage_unavailable',
+        'Core durable desired-object storage is unavailable.',
+        {
+          // Nobody knows whether this write is stored. The next one has the same identity.
+          cause:
+            step === 'asks the Host for the image that it keeps'
+              ? new ControlStoreWorkerError('unavailable', 'unknown')
+              : busy,
+        }
+      );
+      return step === 'reads until the end of the time whether the Host has the image'
+        ? new Error('The Host did not make the Worker image ready in time.', { cause: unavailable })
+        : unavailable;
+    }
+
+    it.each(steps)(
+      'stays open while storage has no time when it %s, and then resolves',
+      async (slow) => {
+        // A-FLT-39, A-FLT-57. Slow storage says nothing about the image or about the person who asked.
+        let isSlow = true;
+        let failures = 0;
+        const { admissions, read, ended, close } = await preparing((step) => {
+          if (!isSlow || step !== slow) return;
+          failures += 1;
+          throw noTime(step);
+        });
+        await vi.waitFor(() => expect(failures).toBeGreaterThan(0), { timeout: 5_000 });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const { preparation, turn } = await read();
+        expect(preparation).toEqual({ state: 'pending' });
+        expect(turn.status).toBe('running');
+
+        isSlow = false;
+        expect((await ended()).state).toBe('resolved');
+        // The Host fetches the image once.
+        expect(admissions).toHaveBeenCalledTimes(1);
+        await close();
+      }
+    );
+
+    it.each([
+      ['at the start', 'asks for the image'],
+      ['while it asks for the image', 'asks for the image'],
+      ['before it inspects the image', 'asks the Host for the image that it keeps'],
+    ] as const)(
+      'ends without a result when the person who asked lost the permission %s',
+      async (moment, never) => {
+        // A-PRT-116. What Core still reads of the image afterwards changes nothing about the permission.
+        for (const storageHasTime of [true, false]) {
+          const seen: Step[] = [];
+          let refused = false;
+          const { ended, close } = await preparing((step) => {
+            seen.push(step);
+            if (step === `checks the person who asked ${moment}`) {
+              refused = true;
+              return 'refused';
+            }
+            if (refused && !storageHasTime) throw noTime(step);
+          });
+          expect((await ended()).state).toBe('recovery-required');
+          expect(seen).not.toContain(never);
+          await close();
+        }
+      }
+    );
+
+    it.each([
+      'checks the person who asked before it inspects the image',
+      'asks the Host for the image that it keeps',
+    ] as const)(
+      'gives the result to the same second request when storage had no time as it %s',
+      async (slow) => {
+        // A-PRT-115
+        let is: 'refused' | 'slow' | 'well' = 'refused';
+        const { admissions, ended, recover, close } = await preparing((step) => {
+          if (is === 'slow' && step === slow) throw noTime(step);
+          return is === 'refused' && step.endsWith('before it inspects the image') ? is : undefined;
+        });
+        const lost = await ended();
+        if (lost.state !== 'recovery-required') throw new Error(`Unexpected ${lost.state}.`);
+
+        is = 'slow';
+        const requestId = randomUUID();
+        let error: unknown = await recover(requestId, lost.authoredCandidate).catch((e) => e);
+        const causes: unknown[] = [];
+        for (; error instanceof Error; error = error.cause) causes.push(error);
+        expect(causes.some((cause) => cause instanceof ControlStoreWorkerError)).toBe(true);
+
+        is = 'well';
+        await expect(recover(requestId, lost.authoredCandidate)).resolves.toMatchObject({
+          requestId,
+        });
+        expect(admissions).toHaveBeenCalledTimes(1);
+        await close();
+      }
+    );
+
+    it('ends as interrupted when the time that its first check of the image began is over', async () => {
+      // A-FLT-57. A later attempt has only what is left of the 300 seconds.
+      const { deadlines, ended, read, close } = await preparing(() => {}, 299_000);
+      expect((await ended()).state).toBe('recovery-required');
+      expect((await read()).turn.error).toMatchObject(imagePreparationInterrupted);
+      expect(deadlines).toEqual([false]);
+      await close();
+    });
+
+    it('keeps its stored result when only the answer of storage is lost', async () => {
+      // A-PRT-115
+      let lost = 0;
+      const { admissions, ended, close } = await preparing((step, dataRoot) => {
+        if (step !== 'asks the Host for the image that it keeps') return;
+        const client = getCoreStorageClient(dataRoot);
+        const write = client.write.bind(client);
+        vi.spyOn(client, 'write').mockImplementationOnce(async (...input) => {
+          await write(...input);
+          lost += 1;
+          throw new ControlStoreWorkerError('unavailable', 'unknown');
+        });
+      });
+      expect((await ended()).state).toBe('resolved');
+      expect(lost).toBe(1);
+      expect(admissions).toHaveBeenCalledTimes(1);
+      await close();
+    });
   });
 
   it('refuses stale equal-content A->B->A revisions, wrong Agent and fileId candidates and persists committed activation across restart', async () => {
@@ -2688,6 +2876,7 @@ describe('The preparation of a Worker environment', () => {
       shutdown: shutdown.signal,
       imageObjects: {
         waitForReady: async () => {},
+        ...{ withdraw: async () => {} },
         describe: () => ({
           spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:v3' },
         }),

@@ -107,6 +107,26 @@ export function isTemporaryStorageRefusal(error: unknown): boolean {
   );
 }
 
+/**
+ * True when storage did not do its work in time, or nobody knows whether it did: it was busy, gave no
+ * answer or had no space. The callers of storage wrap such an error, so the whole chain of causes
+ * counts. It says nothing about the thing that the caller asked for.
+ */
+export function storageGaveNoAnswer(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  for (let cause = error; cause instanceof Error && !seen.has(cause); cause = cause.cause) {
+    if (
+      isControlStoreUnavailableError(cause) ||
+      isSqliteLockError(cause) ||
+      cause instanceof ControlStoreNoSpaceError ||
+      (cause instanceof ControlStoreWorkerError && cause.code === 'no-space')
+    )
+      return true;
+    seen.add(cause);
+  }
+  return false;
+}
+
 registerOperatorCauseProjector(ControlStoreBusyError, (error) => {
   const diagnostic =
     error instanceof ControlStoreBusyError ? error.diagnostic : DEFAULT_BUSY_DIAGNOSTIC;

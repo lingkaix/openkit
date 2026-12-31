@@ -45,3 +45,24 @@ it.each(['image.acquire', 'image.inspect', 'image.presence'])(
     await expect(wait(AbortSignal.abort(new Error('stopped')))).rejects.toThrow('stopped');
   }
 );
+
+it('asks the Host for nothing more when the permission is gone after the first answer', async () => {
+  // A-PRT-116
+  const asked: string[] = [];
+  const runImageObject: NanoHostObjectExchange['runImageObject'] = async ({ operation }) => {
+    asked.push(operation);
+    return { digest: DIGEST };
+  };
+  const { inspectImage } = createWorkerEnvironmentRuntimeEffects({
+    objectExchange: { runImageObject } as NanoHostObjectExchange,
+  });
+  await expect(
+    inspectImage({
+      authorize: async () => asked.length === 0,
+      imageDigest: DIGEST,
+      requestId: 'req',
+      signal: undefined,
+    })
+  ).rejects.toThrow('not authorized');
+  expect(asked).toEqual(['image.acquire']);
+});

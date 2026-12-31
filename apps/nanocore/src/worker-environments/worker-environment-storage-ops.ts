@@ -544,6 +544,15 @@ function readAllTurnItems(
   return result;
 }
 
+/** The Host object of the image of one direct preparation. */
+export function preparationImageObjectId(workspaceId: string, requestId: string): string {
+  return commandInputHash({
+    command: 'worker_environment.prepare',
+    workspaceId,
+    requestId,
+  }).slice('sha256:'.length);
+}
+
 function findDirectPreparationSource(
   tx: StorageReadTx,
   request: {
@@ -1040,6 +1049,8 @@ const ListPendingPreparationsInputSchema = z.strictObject({
   workspaceRoot: directorySchema,
   contentRoot: directorySchema,
 });
+
+const PreparationReceiptScopeSchema = z.object({ actorId: z.string(), threadId: z.string() });
 
 const ReadCandidatePairInputSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
@@ -2273,6 +2284,42 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         });
       }
       return result;
+    },
+  },
+
+  listEndedPreparations: {
+    kind: 'read',
+    op: 'history.worker-env.list-ended-preparations',
+    families: ['workspace'],
+    validateInput: (payload: unknown) =>
+      parseInput(ListPendingPreparationsInputSchema, payload, 'list-ended-input'),
+    bindSubject: (input: z.output<typeof ListPendingPreparationsInputSchema>) =>
+      `workspace:${input.workspaceId}`,
+    authorize: (
+      _ctx,
+      input: z.output<typeof ListPendingPreparationsInputSchema>
+    ): StorageAuthorityDecision<StorageCaller> =>
+      input.caller.kind === 'core'
+        ? { allowed: true, grant: CORE_CALLER }
+        : { allowed: false, refusal: 'forbidden' },
+    validateOutput: (value: unknown) => z.array(z.string()).parse(value),
+    handler: (ctx, input: z.output<typeof ListPendingPreparationsInputSchema>): string[] => {
+      const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+      const ended = new Set<string>();
+      const open = new Set<string>();
+      for (const { requestId, scopeJson } of ctx.tx.all<{ requestId: string; scopeJson: string }>(
+        `SELECT request_id AS requestId, scope_json AS scopeJson FROM idempotency_requests
+         WHERE command_name = 'worker_environment.prepare'`
+      )) {
+        const { actorId, threadId } = PreparationReceiptScopeSchema.parse(JSON.parse(scopeJson));
+        const turnId = workerEnvPreparationTurnId(actorId, threadId, requestId);
+        const turn = readTurnRow(ctx.tx, owner, turnId);
+        // The ID of the image does not name the Thread, so an open preparation can share it.
+        (turn && isEndedTurn(turn.state) ? ended : open).add(
+          preparationImageObjectId(input.workspaceId, requestId)
+        );
+      }
+      return [...ended].filter((id) => !open.has(id));
     },
   },
 
@@ -3528,6 +3575,22 @@ export async function listPendingWorkerEnvironmentPreparationsOffMain(
   return getCoreStorageClient(dataRoot).read(
     target,
     ops.listPendingPreparations,
+    { workspaceId, caller: CORE_CALLER, ...paths },
+    { signal }
+  );
+}
+
+/** The images of the direct preparations that have ended. */
+export async function listEndedPreparationImagesOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  signal?: AbortSignal
+): Promise<string[]> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
+  const paths = workspacePaths(dataRoot, workspaceId);
+  return getCoreStorageClient(dataRoot).read(
+    target,
+    ops.listEndedPreparations,
     { workspaceId, caller: CORE_CALLER, ...paths },
     { signal }
   );
