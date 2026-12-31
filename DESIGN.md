@@ -138,7 +138,7 @@ The body changes to Back to app, a Workspace picker, and the groups Workspace, U
 
 Daily UI shows no identifiers, hashes, file paths or internal words. `apps/web/src/app/ui-copy.test.ts` and the check in the timeline copy module hold the lists. The inspector and Diagnostics may show records as they are.
 
-**Addresses.** One address for each destination; an old address redirects and keeps its search and hash.
+**Addresses.** One address for each destination; supported moves redirect and keep their search and hash, while retired addresses show Not found.
 
 - `/needs-you` is the start page.
 - `/assistant` opens the private Assistant Thread of the caller.

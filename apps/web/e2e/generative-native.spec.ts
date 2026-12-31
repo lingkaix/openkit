@@ -291,7 +291,7 @@ test('edits and refreshes native Kernel data, reopens after restart and groups a
   };
   await waitForBothPresentations();
   await signInStandInOwner(stack, page);
-  await page.goto(`${stack.webUrl}/chat/${workspaceId}/${threadId}`);
+  await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${threadId}`);
   const note = page.getByRole('textbox', { name: 'Local note', exact: true });
   const noteCard = page.locator('.ok-card').filter({ has: note }).last();
   await expect(note).toHaveValue('Original local note');

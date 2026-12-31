@@ -379,7 +379,7 @@ async function startTaskTurn(page: Page, threadId: string, input: string): Promi
   expect(response.status(), `Task Turn start response: ${responseBody}`).toBe(202);
   const submission = StartTaskModeResponseSchema.parse(JSON.parse(responseBody));
   expect(submission.turn).toMatchObject({ owner: { kind: 'workspace', workspaceId }, threadId });
-  await page.goto(`${stack.webUrl}/tasks/${workspaceId}/${threadId}`);
+  await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${threadId}`);
   // 202 admits the Turn. The simulator question is published with the Context Package snapshot.
   await expect(async () => {
     const snapshot = await getJson<{ status: string; contextPackageDigest: string | null }>(
@@ -907,7 +907,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
       .locator('dd')
   ).toHaveText('Unknown / none / not available');
 
-  await page.goto(`${stack.webUrl}/tasks/${demoWorkspaceId()}/${threadId}`);
+  await page.goto(`${stack.webUrl}/w/${demoWorkspaceId()}/t/${threadId}`);
   await page.getByRole('textbox', { name: 'Tone' }).fill('Concise');
   // The Turn that receives the answer may get the queued revision. It proposes that revision and asks nothing more.
   host.worker = finishReceived;
@@ -989,7 +989,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
   expect(proposals).toHaveLength(2);
   const proposalTexts = await Promise.all(proposals.map(proposalOriginal));
   await page.goto(
-    `${stack.webUrl}/goals/${demoWorkspaceId()}/${threadId}/artifacts/${proposals[0]!.id}`
+    `${stack.webUrl}/w/${demoWorkspaceId()}/t/${threadId}/artifacts/${proposals[0]!.id}`
   );
   await expect(page.getByRole('region', { name: /reviewed artifact proposal/i })).toBeVisible();
   await expect(page.getByRole('region', { name: /recorded base revision/i })).toContainText(
@@ -1115,7 +1115,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
     .sort();
 
   await page.goto(
-    `${stack.webUrl}/goals/${demoWorkspaceId()}/${threadId}/artifacts/${proposals[1]!.id}`
+    `${stack.webUrl}/w/${demoWorkspaceId()}/t/${threadId}/artifacts/${proposals[1]!.id}`
   );
   const reviewedProposal = page.getByRole('region', { name: /reviewed artifact proposal/i });
   const recordedBase = page.getByRole('region', { name: /recorded base revision/i });
@@ -1224,7 +1224,7 @@ test('completes the fixed visible Material handoff and proposal-conflict sequenc
       .locator('dd')
   ).toHaveText('Unknown / none / not available');
   await page.goto(
-    `${stack.webUrl}/goals/${demoWorkspaceId()}/${threadId}/artifacts/${proposals[0]!.id}`
+    `${stack.webUrl}/w/${demoWorkspaceId()}/t/${threadId}/artifacts/${proposals[0]!.id}`
   );
   await expect(page.getByRole('region', { name: 'Recorded feedback range' })).toContainText(
     chosenRange.originalText

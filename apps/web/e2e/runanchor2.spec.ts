@@ -179,7 +179,7 @@ async function runJourney(page: Page, kind: Journey) {
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await signInStandInOwner(stack, page);
-  await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
+  await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
   await expect(page.getByRole('heading', { name: threadName, exact: true })).toBeVisible({
     timeout: 30_000,
   });

@@ -430,7 +430,7 @@ async function fixture(
   return {
     range: { firstItemId: human.id, lastItemId: claim.id, itemCount: 2 },
     humanText,
-    url: `${stack.webUrl}/tasks/${ws}/${thread.id}?turn=${turn.id}`,
+    url: `${stack.webUrl}/w/${ws}/t/${thread.id}?turn=${turn.id}`,
     turnId: turn.id,
     questionId: question?.id,
     calls,

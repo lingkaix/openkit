@@ -109,7 +109,7 @@ test.describe('Phone read receipts', () => {
         await page.setViewportSize({ width: 360, height: 800 });
         await signInStandInOwner(stack, page);
         await armLayoutShift(page);
-        await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
+        await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
         await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toBeVisible();
         await page.route('**/api/app/operations/thread.read-state', async (route) => {
           await read.promise;
@@ -253,7 +253,7 @@ test('every answer stays in place when two earlier replies are marked unread', a
         });
       });
       try {
-        await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
+        await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
         for (const text of answers)
           await expect(page.getByText(text, { exact: true })).toBeVisible();
         const marks = page.getByText('Unread', { exact: true });

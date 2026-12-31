@@ -154,7 +154,7 @@ test('W6 a delayed null-to-count earlierUnread does not move the next run at 360
     });
     await page.setViewportSize({ width: 360, height: 740 });
     await signInStandInOwner(stack, page);
-    await page.goto(`${stack.webUrl}/tasks/${workspaceId}/${thread.id}?catchUp=1`);
+    await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}?catchUp=1`);
     const divider = page.getByRole('group', { name: 'New since you were here' });
     const followingRun = page.getByText('Next run after the divider', { exact: true });
     await expect(divider).toBeVisible({ timeout: 30_000 });

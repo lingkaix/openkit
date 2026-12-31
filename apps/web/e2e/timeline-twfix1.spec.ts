@@ -387,7 +387,7 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
     });
 
     await mkdir(shotsDir, { recursive: true });
-    const prefix = `${stack.webUrl}/chat/${workspaceId}/${threadId}`;
+    const prefix = `${stack.webUrl}/w/${workspaceId}/t/${threadId}`;
 
     await signInStandInOwner(stack, page);
     for (const viewport of [

@@ -347,7 +347,7 @@ test('opens in one more tab while more tabs are open than a browser has connecti
   for (let tab = 1; tab <= 8; tab += 1) {
     const page = await context.newPage();
     const stream = page.waitForRequest((request) => request.url().includes('/turn-outcomes'));
-    await openLoadedView(page, `${stack.webUrl}/attention`);
+    await openLoadedView(page, `${stack.webUrl}/needs-you`);
     await stream;
     // The browser of this test shows every tab, so the test says that this one is left.
     await page.evaluate(() => {
