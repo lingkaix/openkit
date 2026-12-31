@@ -285,6 +285,58 @@ export function createWorkerProof() {
     });
   }
 
+  /** What Core accepted of the files of one Turn: these lines at the end of one file, nothing else. */
+  async function collected({ asOwner, workspaceId, threadId, turnId }, lines) {
+    const accepted = [];
+    let cursor;
+    do {
+      const page = await asOwner('audit.workspace-list', {
+        workspaceId,
+        turnId,
+        limit: 100,
+        ...(cursor ? { cursor } : {}),
+      });
+      // `collectionAudit` writes this summary with each collection. Only a candidate carries files.
+      accepted.push(
+        ...page.auditEvents.filter(
+          ({ action, outcome, summary }) =>
+            action === 'files.capture.published' &&
+            outcome === 'succeeded' &&
+            summary.startsWith('Published the files of a Worker (candidate, ')
+        )
+      );
+      cursor = page.nextCursor;
+    } while (cursor);
+    assert.equal(accepted.length, 1, 'Core must have accepted the files of the Turn once');
+
+    const { collectionId, patchPayload } = await asOwner('sync.turn-changes', {
+      workspaceId,
+      threadId,
+      turnId,
+    });
+    assert.equal(
+      collectionId,
+      accepted[0].resource,
+      'The files that Core shows for the Turn must be the files that it accepted'
+    );
+    assert.ok(patchPayload, 'Core must show the change of the Turn');
+    const change = patchPayload.text;
+    checkChange(change, lines);
+
+    const { items } = await asOwner('sync.change-set-list', { workspaceId });
+    const recorded = items.filter(({ evidenceRefs }) =>
+      evidenceRefs.some(({ kind, ref }) => kind === 'workspace-collection' && ref === collectionId)
+    );
+    assert.equal(recorded.length, 1, 'The accepted files must have one change set');
+    const digest = sha256(change);
+    assert.equal(
+      recorded[0].bundle?.digest,
+      `sha256:${digest}`,
+      'The change that Core shows must be all that it accepted'
+    );
+    return { file: REPOSITORY_FILE, lines, digest };
+  }
+
   /** No file below a directory holds the value of the secret. */
   async function assertNoSecretBelow(directory) {
     const value = Buffer.from(secret);
@@ -313,10 +365,28 @@ export function createWorkerProof() {
     answer,
     setUp,
     /** Proves both Turns from what Core keeps and from the logs of the two processes. */
-    async prove({ data, logs }) {
+    async prove({
+      data,
+      workspaceId,
+      threadId,
+      turnIds: [first, second],
+      logs,
+      operation,
+      ownerCredentials,
+    }) {
+      const turnOf = (turnId) => ({
+        asOwner: (id, input) => operation(id, input, true, ownerCredentials),
+        workspaceId,
+        threadId,
+        turnId,
+      });
+      const changes = [
+        await collected(turnOf(first), [FIRST_CHANGE]),
+        await collected(turnOf(second), [FIRST_CHANGE, SECOND_CHANGE]),
+      ];
       await assertNoSecretBelow(data);
       for (const text of logs) assert.ok(!text.includes(secret), 'A log holds the secret');
-      return { facts: Object.fromEntries(facts) };
+      return { facts: Object.fromEntries(facts), changes };
     },
   };
 }

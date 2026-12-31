@@ -1154,12 +1154,15 @@ async function workerSetup() {
   phase = 'worker-setup';
   await requireGrantedDestination(worker.granted);
   selector = await workspace('Golden path W3 with a whole setup');
-  const place = { data: path.join(root, 'data'), workspaceId: selector.workspaceId };
+  const place = {
+    data: path.join(root, 'data'),
+    workspaceId: selector.workspaceId,
+    operation,
+    ownerCredentials: { cookie: ownerCookie, origin: appOrigin },
+  };
   await worker.setUp({
     ...place,
     ownerUserId,
-    operation,
-    ownerCredentials: { cookie: ownerCookie, origin: appOrigin },
     hide: (value) => secrets.push(value),
   });
   const turnIds = [];
@@ -1181,7 +1184,7 @@ async function workerSetup() {
     assert.equal(exitCode, 0, 'The logs of both processes must be readable');
     logs.push(stdout, stderr);
   }
-  const proof = await worker.prove({ ...place, turnIds, logs });
+  const proof = await worker.prove({ ...place, threadId: selector.threadId, turnIds, logs });
   await save(path.join(evidence, 'worker-setup.json'), { status: 'passed', ...proof }, secrets);
 }
 
