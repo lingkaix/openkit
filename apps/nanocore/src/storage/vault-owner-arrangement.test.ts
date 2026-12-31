@@ -25,14 +25,11 @@ import { makeVaultHistoryInert } from '../vault/vault-portable.js';
 import {
   advanceVaultReferenceOffMain,
   changeVaultCredentialWriterOffMain,
-  createVaultGrantOffMain,
   createVaultReferenceOffMain,
   getVaultReferenceOffMain,
   inspectServerConnectorGrant,
   listVaultGrantsOffMain,
-  revokeVaultGrantOffMain,
   revokeVaultReferenceOffMain,
-  sealWorkspaceVaultOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
@@ -312,95 +309,6 @@ describe('Vault rows only the storage owner can arrange', () => {
     );
   });
 
-  it('revokes run-bound tokens by grant and by Workspace lineage when sealing the Vault (RG-B5)', async () => {
-    const { dataRoot, coreDb, workspaceId, ownerUserId } = await setupVaultFixture();
-    const referenceId = allocateEntityId('vault');
-    const grantId = allocateEntityId('grant');
-    const tokenId = allocateEntityId('tok');
-    const now = new Date().toISOString();
-
-    await createVaultReferenceOffMain(dataRoot, {
-      sealed: fixtureMaterial(
-        { ownerScope: 'workspace', workspaceId: workspaceId },
-        referenceId,
-        1
-      ),
-      actor: { kind: 'system', id: 'core', responsibleUserId: null },
-      referenceId,
-      ownerScope: 'workspace',
-      workspaceId,
-      displayName: 'Sealed key',
-      secretKind: 'api-key',
-    });
-    await createVaultGrantOffMain(dataRoot, {
-      grantId,
-      vaultReferenceId: referenceId,
-      ownerScope: 'workspace',
-      workspaceId,
-      allowedInjectionPaths: ['gateway-only'],
-      lifetime: 'workspace',
-    });
-    const runSubject = (grantId: string, workspaceId: string) => ({
-      kind: 'automation',
-      id: `auto_${randomUUID()}`,
-      responsibleUserId: ownerUserId,
-      grants: [],
-      lineage: {
-        workspaceId,
-        threadId: allocateEntityId('th'),
-        turnId: allocateEntityId('tu'),
-        launchId: allocateEntityId('launch'),
-        packageSnapshotId: `pkg_${randomUUID()}`,
-      },
-      attemptId: `att_${randomUUID()}`,
-      planId: randomUUID(),
-      grantId,
-      referenceId,
-      materialVersion: 1,
-      receiptId: randomUUID(),
-    });
-    const insert = coreDb.sqlite.prepare(
-      `INSERT INTO openkit_access_tokens (
-           token_id, token_hash, owner_user_id, scope, status,
-           issued_at, expires_at, run_subject_json
-         ) VALUES (?, ?, ?, 'workspace', 'active', ?, ?, ?)`
-    );
-    const insertBinding = coreDb.sqlite.prepare(
-      'INSERT INTO token_workspaces (token_id, workspace_id) VALUES (?, ?)'
-    );
-    const otherGrant = allocateEntityId('tok');
-    const otherWorkspace = allocateEntityId('tok');
-    for (const [id, subject, digit] of [
-      [tokenId, runSubject(grantId, workspaceId), '0'],
-      [otherGrant, runSubject(allocateEntityId('grant'), workspaceId), '1'],
-      [otherWorkspace, runSubject(allocateEntityId('grant'), allocateEntityId('ws')), '2'],
-    ] as const) {
-      insert.run(
-        id,
-        `sha256:${digit.repeat(64)}`,
-        ownerUserId,
-        now,
-        new Date(Date.now() + 3600_000).toISOString(),
-        JSON.stringify(subject)
-      );
-      insertBinding.run(id, subject.lineage.workspaceId);
-    }
-    const revokedAt = coreDb.sqlite
-      .prepare('SELECT revoked_at FROM openkit_access_tokens WHERE token_id = ?')
-      .pluck();
-    await revokeVaultGrantOffMain(dataRoot, {
-      actor: { kind: 'system', id: 'core', responsibleUserId: null },
-      grantId,
-      owner: { ownerScope: 'workspace', workspaceId },
-    });
-    expect(revokedAt.get(tokenId)).toEqual(expect.any(String));
-    expect(revokedAt.get(otherGrant)).toBeNull();
-    expect(revokedAt.get(otherWorkspace)).toBeNull();
-
-    await sealWorkspaceVaultOffMain(dataRoot, workspaceId);
-    expect(revokedAt.get(otherGrant)).toEqual(expect.any(String));
-    expect(revokedAt.get(otherWorkspace)).toBeNull();
-  });
   it('serves Vault and Server MCP operations with zero Main SQLite prepares and zero secret leakage', async () => {
     const { dataRoot, coreDb, workspaceDb, workspaceId, localActor, context, unlockState } =
       await setupVaultFixture();

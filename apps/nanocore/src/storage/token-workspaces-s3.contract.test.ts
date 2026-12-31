@@ -25,12 +25,20 @@ import {
   rotateOpenKitAccessTokenRecordInTx,
   verifyAndRecordOpenKitAccessTokenUseInTx,
 } from '../auth/identity-tx.js';
+import { fixtureMaterial } from '../test-support/vault-values.js';
+import { createVaultGrantOffMain, createVaultReferenceOffMain } from '../vault/vault-storage.js';
 import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { coreDbPath, ensureLayout } from './fs-layout.js';
-import { applyMigrations, applyNativeScopeMigrations } from './migrate.js';
+import {
+  applyMigrations,
+  applyNativeScopeMigrations,
+  listAppliedNativeMigrationIds,
+} from './migrate.js';
+import { rewindSqliteDatabaseToMigration } from './test-support/drizzle-rewind.js';
+import { createStorageFixture, seedFixtureUsers } from './test-support/storage-fixture.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const CORE_DRIZZLE_DIR = resolve(HERE, '..', '..', 'drizzle', 'core');
@@ -50,8 +58,8 @@ function createTempDir(prefix = 'openkit-token-workspaces-s3-'): string {
   return dir;
 }
 
-function createPre0014CoreDb(sqlitePath: string): Database.Database {
-  const preJournalDir = createTempDir('openkit-core-pre0014-');
+function coreJournalBefore(step: number): string {
+  const preJournalDir = createTempDir('openkit-core-prefix-');
   mkdirSync(join(preJournalDir, 'meta'), { recursive: true });
   const fullJournal = JSON.parse(
     readFileSync(join(CORE_DRIZZLE_DIR, 'meta', '_journal.json'), 'utf8')
@@ -66,7 +74,7 @@ function createPre0014CoreDb(sqlitePath: string): Database.Database {
       breakpoints: boolean;
     }>;
   };
-  const preEntries = fullJournal.entries.filter((entry) => entry.tag < '0014_');
+  const preEntries = fullJournal.entries.filter((entry) => entry.idx < step);
   writeFileSync(
     join(preJournalDir, 'meta', '_journal.json'),
     JSON.stringify({ ...fullJournal, entries: preEntries }, null, 2)
@@ -77,9 +85,13 @@ function createPre0014CoreDb(sqlitePath: string): Database.Database {
       join(preJournalDir, `${entry.tag}.sql`)
     );
   }
+  return preJournalDir;
+}
+
+function createPre0014CoreDb(sqlitePath: string): Database.Database {
   const db = new Database(sqlitePath);
   db.pragma('foreign_keys = ON');
-  applyNativeScopeMigrations(db, 'core', preJournalDir);
+  applyNativeScopeMigrations(db, 'core', coreJournalBefore(14));
   return db;
 }
 
@@ -101,6 +113,45 @@ const REVOKED_AT = '2026-12-28T05:30:00.000Z';
 const NOW = new Date('2026-12-28T08:00:00.000Z');
 const CHANNEL_ENDS = `sha256:${'a'.repeat(64)}`;
 
+function tokenIndexes(db: Database.Database) {
+  return db
+    .prepare(
+      "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'openkit_access_tokens' AND sql IS NOT NULL ORDER BY name"
+    )
+    .pluck()
+    .all();
+}
+
+function expectHistoricalIndexes(db: Database.Database) {
+  expect(tokenIndexes(db)).toEqual([
+    'openkit_access_tokens_hash_idx',
+    'openkit_access_tokens_live_run_idx',
+    'openkit_access_tokens_owner_idx',
+    'openkit_access_tokens_plan_idx',
+    'openkit_access_tokens_run_idx',
+  ]);
+}
+
+function expectCurrentTokens(db: Database.Database) {
+  expect(
+    db.prepare("SELECT name FROM pragma_table_info('openkit_access_tokens')").pluck().all()
+  ).not.toContain('run_subject_json');
+  expect(tokenIndexes(db)).toEqual([
+    'openkit_access_tokens_hash_idx',
+    'openkit_access_tokens_owner_idx',
+  ]);
+}
+
+function tokenMigrationState(db: Database.Database) {
+  return {
+    schema: db.prepare('SELECT type, name, sql FROM sqlite_schema ORDER BY type, name').all(),
+    journal: db.prepare('SELECT * FROM __drizzle_migrations ORDER BY id').all(),
+    tokens: db.prepare('SELECT * FROM openkit_access_tokens ORDER BY token_id').all(),
+    bindings: db.prepare('SELECT * FROM token_workspaces ORDER BY token_id, workspace_id').all(),
+    grants: db.prepare('SELECT * FROM vault_grants ORDER BY rowid').all(),
+  };
+}
+
 describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () => {
   it('migrates all four valid scopes, ended tokens, and Channel tokens once, drops workspace_ids_json, preserves indexes, and survives restart', async () => {
     const dataRoot = createTempDir();
@@ -121,6 +172,7 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
     const channelWorkspaceId = allocateEntityId('tok');
     const channelReadonlyId = allocateEntityId('tok');
 
+    let upgradedJournal: unknown[];
     const preDb = createPre0014CoreDb(dbPath);
     try {
       seedHumanUser(preDb, ownerId);
@@ -274,27 +326,17 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
         })
       );
 
-      applyNativeScopeMigrations(preDb, 'core', CORE_DRIZZLE_DIR);
+      applyNativeScopeMigrations(preDb, 'core', coreJournalBefore(15));
+      expect(listAppliedNativeMigrationIds(preDb, 'core').at(-1)).toBe(
+        'core_0014_s3_storage_formats_and_lifetime'
+      );
 
       const columns = (
         preDb.prepare("PRAGMA table_info('openkit_access_tokens')").all() as { name: string }[]
       ).map((col) => col.name);
       expect(columns).not.toContain('workspace_ids_json');
 
-      const indexNames = new Set(
-        (
-          preDb
-            .prepare(
-              "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'openkit_access_tokens'"
-            )
-            .all() as { name: string }[]
-        ).map((row) => row.name)
-      );
-      expect(indexNames.has('openkit_access_tokens_hash_idx')).toBe(true);
-      expect(indexNames.has('openkit_access_tokens_live_run_idx')).toBe(true);
-      expect(indexNames.has('openkit_access_tokens_run_idx')).toBe(true);
-      expect(indexNames.has('openkit_access_tokens_plan_idx')).toBe(true);
-      expect(indexNames.has('openkit_access_tokens_owner_idx')).toBe(true);
+      expectHistoricalIndexes(preDb);
 
       const pairs = preDb
         .prepare(
@@ -316,6 +358,30 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
             : left.token_id.localeCompare(right.token_id)
         )
       );
+
+      applyNativeScopeMigrations(preDb, 'core', coreJournalBefore(19));
+      const previousIds = listAppliedNativeMigrationIds(preDb, 'core');
+      expect(previousIds.at(-1)).toBe('core_0018_vault_session_fields');
+      expectHistoricalIndexes(preDb);
+      const before = tokenMigrationState(preDb);
+      expect(before.tokens).toHaveLength(10);
+      const retained = before.tokens.map((token) => {
+        const { run_subject_json, ...fields } = token as Record<string, unknown>;
+        expect(run_subject_json).toBeNull();
+        return fields;
+      });
+      expect(before.bindings).toEqual(pairs);
+      applyNativeScopeMigrations(preDb, 'core', CORE_DRIZZLE_DIR);
+      expectCurrentTokens(preDb);
+      const after = tokenMigrationState(preDb);
+      expect(after.tokens).toEqual(retained);
+      expect(after.bindings).toEqual(pairs);
+      expect(after.journal.slice(0, -1)).toEqual(before.journal);
+      expect(listAppliedNativeMigrationIds(preDb, 'core')).toEqual([
+        ...previousIds,
+        'core_0019_drop_unused_token_run_subject',
+      ]);
+      upgradedJournal = after.journal;
     } finally {
       preDb.close();
     }
@@ -323,6 +389,8 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
     // Reopen through the production Core DB opener (restart proof) and read all migrated tokens.
     const reopened = openCoreDb(dataRoot);
     try {
+      applyMigrations(reopened);
+      expect(tokenMigrationState(reopened.sqlite).journal).toEqual(upgradedJournal);
       const store = controlStoreFor(reopened.sqlite);
       const records = store.read((tx) => listOpenKitAccessTokenRecordsInTx(tx));
       const byId = new Map(records.map((record) => [record.tokenId, record]));
@@ -452,11 +520,140 @@ describe('S3 §4.2 token_workspaces Core 0014 migration and identity owner', () 
     }
   );
 
+  // A-STO-35, A-IDN-5. No stored restriction may turn into an ordinary token.
+  it.each(['active', 'encoded null', 'revoked', 'malformed'])(
+    'refuses Core upgrade on one %s historical subject without changing the predecessor',
+    async (kind) => {
+      const ownerUserId = allocateEntityId('usr');
+      const tokenId = allocateEntityId('tok');
+      const referenceId = allocateEntityId('vault');
+      const grantId = allocateEntityId('grant');
+      const path = join(createTempDir(), 'core.sqlite');
+      const fixture = createStorageFixture([ownerUserId]);
+      const { dataRoot, workspaceId } = fixture;
+      try {
+        seedFixtureUsers(fixture);
+        await createVaultReferenceOffMain(dataRoot, {
+          sealed: fixtureMaterial({ ownerScope: 'server' }, referenceId, 1),
+          actor: { kind: 'system', id: 'core', responsibleUserId: null },
+          ownerScope: 'server',
+          workspaceId: null,
+          referenceId,
+          secretKind: 'api-key',
+          displayName: 'Stored key',
+        });
+        await createVaultGrantOffMain(dataRoot, {
+          ownerScope: 'server',
+          workspaceId: null,
+          grantId,
+          vaultReferenceId: referenceId,
+          allowedInjectionPaths: ['tool-header'],
+          lifetime: 'workspace',
+        });
+        controlStoreFor(fixture.core).write((tx) => {
+          for (const id of [allocateEntityId('tok'), tokenId]) {
+            insertOpenKitAccessTokenRecordInTx(tx, {
+              tokenId: id,
+              tokenHash: tokenHashFor(id),
+              ownerUserId,
+              scope: 'workspace',
+              workspaceIds: [workspaceId],
+              issuedAt: ISSUED_AT,
+              expiresAt: EXPIRES_AT,
+            });
+          }
+          if (kind === 'revoked') revokeOpenKitAccessTokenRecordInTx(tx, tokenId, NOW);
+        });
+        await fixture.core.backup(path);
+      } finally {
+        await fixture.close();
+      }
+
+      rewindSqliteDatabaseToMigration(path, {
+        scope: 'core',
+        throughTag: '0018_vault_session_fields',
+      });
+      const subject =
+        kind === 'encoded null'
+          ? 'null'
+          : kind === 'malformed'
+            ? "{planId:'historical'}"
+            : JSON.stringify({
+                kind: 'automation',
+                id: `auto_${randomUUID()}`,
+                responsibleUserId: ownerUserId,
+                grants: [],
+                lineage: {
+                  workspaceId,
+                  threadId: allocateEntityId('th'),
+                  turnId: allocateEntityId('tu'),
+                  launchId: allocateEntityId('launch'),
+                  packageSnapshotId: `pkg_${randomUUID()}`,
+                },
+                attemptId: `att_${randomUUID()}`,
+                planId: randomUUID(),
+                grantId,
+                referenceId,
+                materialVersion: 1,
+                receiptId: randomUUID(),
+              });
+      const db = new Database(path, { fileMustExist: true });
+      let before: ReturnType<typeof tokenMigrationState>;
+      try {
+        expect(listAppliedNativeMigrationIds(db, 'core').at(-1)).toBe(
+          'core_0018_vault_session_fields'
+        );
+        expectHistoricalIndexes(db);
+        // SQLite's expression indexes accept JSON5 even though it is invalid JSON.
+        if (kind === 'malformed') expect(() => JSON.parse(subject)).toThrow(SyntaxError);
+        db.prepare('UPDATE openkit_access_tokens SET run_subject_json = ? WHERE token_id = ?').run(
+          subject,
+          tokenId
+        ); // write-time-exception: current Identity cannot issue a historical subject.
+        before = tokenMigrationState(db);
+        expect(before.grants).toHaveLength(1);
+        expect(before.bindings).toHaveLength(2);
+        expect(
+          db
+            .prepare(
+              'SELECT token_id, status, run_subject_json FROM openkit_access_tokens WHERE run_subject_json IS NOT NULL'
+            )
+            .all()
+        ).toEqual([
+          {
+            token_id: tokenId,
+            status: kind === 'revoked' ? 'revoked' : 'active',
+            run_subject_json: subject,
+          },
+        ]);
+        let failure: unknown;
+        try {
+          applyNativeScopeMigrations(db, 'core', CORE_DRIZZLE_DIR);
+        } catch (error) {
+          failure = error;
+        }
+        expect(failure).toBeInstanceOf(Error);
+        expect(String(failure)).toMatch(/migration=core_0019_drop_unused_token_run_subject;/);
+        expect(String(failure)).not.toContain(subject);
+        expect(tokenMigrationState(db)).toEqual(before);
+      } finally {
+        db.close();
+      }
+      const reopened = new Database(path, { fileMustExist: true, readonly: true });
+      try {
+        expect(tokenMigrationState(reopened)).toEqual(before);
+      } finally {
+        reopened.close();
+      }
+    }
+  );
+
   it('keeps creation, verification, rotation, revocation, and fail-closed contradiction checks atomic on token_workspaces', () => {
     const dataRoot = createTempDir();
     const coreDb = openCoreDb(dataRoot);
     try {
       applyMigrations(coreDb);
+      expectCurrentTokens(coreDb.sqlite);
       const store = controlStoreFor(coreDb.sqlite);
       const ownerId = allocateEntityId('usr');
       const wsA = 'ws_00000000-0000-7000-8000-000000000011';

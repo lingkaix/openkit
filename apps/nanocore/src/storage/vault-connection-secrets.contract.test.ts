@@ -18,12 +18,17 @@ import {
   getVaultUseRecordOffMain,
   listVaultUseRecordsOffMain,
   revokeVaultReferenceOffMain,
-  sealWorkspaceVaultOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+  seedFixtureSession,
+} from './test-support/storage-fixture.js';
 
 const ADMIN_ACTOR = {
   kind: 'user' as const,
@@ -488,15 +493,8 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
         destination: 'https://bot.example.com',
       })
     ).toMatchObject({ ok: true, value: 'ws-bot-1' });
-    await sealWorkspaceVaultOffMain(fixture.dataRoot, fixture.workspaceId);
-    expect(port.isSessionStopped('sess_ws_1')).toBe(true);
-    expect(notices.at(-1)).toMatchObject({
-      reason: 'workspace_closed',
-      owner: wsOwner,
-      sessionIds: ['sess_ws_1'],
-    });
 
-    // Vault lock stops active server session synchronously.
+    // Keep a Server session open across Workspace closure.
     await port.storeConnectionSecret({
       owner: serverOwner,
       connectionId: 'conn_lock_1',
@@ -520,6 +518,28 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
       })
     ).toMatchObject({ ok: true, value: 'lock-bot-1' });
 
+    initializeFixturePolicy(fixture);
+    const { dataRoot, workspaceId } = fixture;
+    const { caller } = seedFixtureSession(dataRoot, ADMIN_ACTOR.id, 'administrator');
+    // Release the fixture handles before the archive closes the Workspace database.
+    fixture.workspace.close();
+    fixture.core.close();
+    const archive = await archiveWorkspaceOffMain(dataRoot, {
+      workspaceId,
+      caller,
+      requestId: randomUUID(),
+      modelRole: null,
+    });
+    expect(archive.state).toBe('archived');
+    expect(port.isSessionStopped('sess_ws_1')).toBe(true);
+    expect(notices.at(-1)).toMatchObject({
+      reason: 'workspace_closed',
+      owner: wsOwner,
+      sessionIds: ['sess_ws_1'],
+    });
+
+    expect(port.isSessionStopped('sess_lock_1')).toBe(false);
+    // Vault lock stops active server session synchronously.
     unlock.lock();
     expect(port.isSessionStopped('sess_lock_1')).toBe(true);
     expect(notices.at(-1)).toMatchObject({

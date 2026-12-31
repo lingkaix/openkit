@@ -2,8 +2,16 @@
 import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, describe, expect, it } from 'vitest';
-import { listActiveNonRunOpenKitAccessTokenRecordsInTx } from '../auth/identity-tx.js';
+import {
+  createOpenKitAccessTokenSecret,
+  hashOpenKitAccessTokenSecret,
+} from '../auth/access-token.js';
+import {
+  applyAccessTokenLifecycleOffMain,
+  readAuthSecurityPostureOffMain,
+} from '../auth/identity-storage.js';
 import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { readDataRootLayoutMarker } from '../storage/fs-layout.js';
 import {
@@ -13,6 +21,7 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import {
   isBackupInspectionEnvironmentError,
   summarizeDataRootBackups,
@@ -24,7 +33,7 @@ afterAll(async () => {
   await shutdownAllCoreStorageClients();
 });
 
-describe('security posture backup environment classification and SQL filtering', () => {
+describe('security posture backup environment classification and token inventory', () => {
   it('propagates unwritable TMPDIR as an environment error instead of counting a valid backup as unreadable', async () => {
     const team = await seedTeam();
     const core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
@@ -65,22 +74,54 @@ describe('security posture backup environment classification and SQL filtering',
     }
   });
 
-  it('filters out historical run tokens in SQL while keeping active and grace-window rotated tokens', () => {
-    const queries: string[] = [];
-    const tx = {
-      all: <Row>(sql: string) => {
-        queries.push(sql);
-        return [] as Row[];
-      },
-      get: () => undefined,
-    } as unknown as Parameters<typeof listActiveNonRunOpenKitAccessTokenRecordsInTx>[0];
-
-    expect(listActiveNonRunOpenKitAccessTokenRecordsInTx(tx)).toEqual([]);
-    expect(queries).toHaveLength(1);
-    expect(queries[0]).toContain('run_subject_json IS NULL');
-    expect(queries[0]).toContain("status = 'active'");
-    expect(queries[0]).toContain("status = 'rotated'");
-    expect(queries[0]).toContain('revoked_at IS NULL');
+  // A-IDN-7. The administrator needs to see every usable token during rotation.
+  it('counts active tokens and predecessors in grace, excluding ended and revoked tokens', async () => {
+    const fixture = await createLocalWorkspaceFixture();
+    try {
+      const { dataRoot, memberIds } = fixture;
+      const actor = { kind: 'local', userId: memberIds[0]! } as const;
+      const token = () => ({
+        tokenId: allocateEntityId('tok'),
+        tokenHash: hashOpenKitAccessTokenSecret(createOpenKitAccessTokenSecret()),
+      });
+      const usable = async (now: Date) => {
+        const posture = await readAuthSecurityPostureOffMain(dataRoot, { serverMode: true, now });
+        return posture.accessTokens.usableCount;
+      };
+      const original = token();
+      const issued = await applyAccessTokenLifecycleOffMain(dataRoot, {
+        kind: 'issue',
+        actor,
+        token: original,
+        ownerUserId: actor.userId,
+        scope: 'user',
+        workspaceIds: [],
+        expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      });
+      expect(issued.kind).toBe('issue');
+      expect(await usable(new Date())).toBe(1);
+      const successor = token();
+      const rotated = await applyAccessTokenLifecycleOffMain(dataRoot, {
+        kind: 'rotate',
+        actor,
+        tokenId: original.tokenId,
+        graceSeconds: 60,
+        successor,
+      });
+      if (rotated.kind !== 'rotate' || !rotated.value) throw new Error('Expected a rotation.');
+      const started = Date.parse(rotated.value.record.issuedAt);
+      expect(await usable(new Date(started + 59_000))).toBe(2);
+      expect(await usable(new Date(started + 61_000))).toBe(1);
+      const revoked = await applyAccessTokenLifecycleOffMain(dataRoot, {
+        kind: 'revoke',
+        actor,
+        tokenId: successor.tokenId,
+      });
+      expect(revoked.kind).toBe('revoke');
+      expect(await usable(new Date(started + 62_000))).toBe(0);
+    } finally {
+      await fixture.close();
+    }
   });
 
   it('classifies extended SQLITE_IOERR_* and SQLITE_CANTOPEN* codes as environment errors while keeping corruption unreadable', () => {
