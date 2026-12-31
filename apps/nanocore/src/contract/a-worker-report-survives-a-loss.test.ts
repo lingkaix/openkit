@@ -1,6 +1,12 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  MOVABLE_CLOCK,
+  ok,
+  startCore,
+} from '../test-support/core-process.js';
 import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -47,7 +53,7 @@ const answering = async (turn: WorkerTurn) => {
 };
 
 const again = (core: Core) =>
-  startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+  startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true, ...MOVABLE_CLOCK });
 
 const answers = (turn: { items: { type: string; text?: string }[] }) =>
   turn.items.filter(({ type }) => type === 'assistant-message').map(({ text }) => text);
@@ -222,7 +228,7 @@ describe('a Worker that reported its end before Core died', () => {
       await host.disconnect();
 
       const next = await again(core);
-      await pause(45_000);
+      await next.passTime(61_000);
       const turn = await endOfTask(next, host, task, owner);
       expect(turn.status).toBe('failed');
       expect(turn.error.code).not.toBe('worker_outcome_unknown');

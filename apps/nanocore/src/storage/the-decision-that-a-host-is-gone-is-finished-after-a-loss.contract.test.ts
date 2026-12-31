@@ -7,10 +7,12 @@ import Database from 'better-sqlite3';
 import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
 import { createHostFenceOperations } from '../hosts/host-fence.js';
 import { settleHostFencesOffMain } from '../hosts/host-fence-storage.js';
+import { HOST_SILENCE_MS } from '../hosts/nanohost-calls.js';
 import {
   type Core,
   disposeCores,
   fixtureRoot,
+  MOVABLE_CLOCK,
   ok,
   type Person,
   type Reply,
@@ -45,8 +47,6 @@ import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
  */
 
 const HOST = 'stand-in-host';
-/** Ten minutes without a call of the Host become ten seconds. */
-const SHORT_SILENCE = { shorterWaits: { overMs: 5 * 60_000, by: 60 } };
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -72,7 +72,7 @@ afterAll(async () => {
 });
 
 const start = ({ dataRoot }: Core) =>
-  startCore({ dataRoot, mode: 'server', identified: true, ...SHORT_SILENCE });
+  startCore({ dataRoot, mode: 'server', identified: true, ...MOVABLE_CLOCK });
 
 /** Closes the test's storage client on a root whose Core was SIGKILLed and will recover on next start. */
 async function closeAfterCrash(dataRoot: string): Promise<void> {
@@ -100,7 +100,12 @@ async function decide(
   const { session } = seed.team.administrator;
   const read = async () => ok(await core.call('nanohost.fence-read', { hostId: HOST }, session));
   await expect
-    .poll(async () => (await read()).refusal, { timeout: 100_000, interval: 250 })
+    .poll(async () => {
+      const { refusal } = await read();
+      // Core can see the end of a connection only after a first jump, and it counts as a sign of the Host.
+      if (refusal !== null) await core.passTime(HOST_SILENCE_MS);
+      return refusal;
+    }, PATIENCE)
     .toBeNull();
   const view = await read();
   const { expectedRevision } = view;
@@ -280,7 +285,7 @@ it('carries out the same request when the store of the Host refused it, and clos
 it('stores the files that the Host sent before it was lost, also when their storage works only after the decision', async () => {
   // A-FLT-50
   const { workspaceId, owner } = seed.team;
-  const { core, host, task, begin } = await files.taskWithFiles(seed, undefined, SHORT_SILENCE);
+  const { core, host, task, begin } = await files.taskWithFiles(seed, undefined, MOVABLE_CLOCK);
   const workspace = workspaceGenerationPath(
     join(core.dataRoot, 'workspaces', workspaceId),
     workspaceId,

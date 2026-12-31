@@ -2,7 +2,13 @@
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { disposeCores, fixtureRoot, ok, startCore } from '../test-support/core-process.js';
+import {
+  disposeCores,
+  fixtureRoot,
+  MOVABLE_CLOCK,
+  ok,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   activateImage,
@@ -103,7 +109,7 @@ describe('a prepared Worker image', () => {
   it('is ready for Workers from the same Host process that comes back after Core gave up an earlier attempt', async () => {
     // A-FLT-57, A-FLT-58
     const { workspaceId, owner, administrator } = seed.team;
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await openWorkers(seed, undefined, MOVABLE_CLOCK);
     const { session } = administrator;
     host.answersImages = false;
     const input = await preparationOfTheImage(core, administrator);
@@ -115,10 +121,11 @@ describe('a prepared Worker image', () => {
     };
     await eventually('the attempt', async () => (host.openImages > 0 ? true : undefined), host);
     await host.disconnect();
+    await core.passTime(61_000);
     await expect
       .poll(async () => ok(await core.call('turn.read', lost, session)).preparation?.state, {
-        timeout: 90_000,
-        interval: 1000,
+        timeout: 45_000,
+        interval: 100,
       })
       .toBe('recovery-required');
 
