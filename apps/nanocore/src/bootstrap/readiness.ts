@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import type { BootReadinessSnapshot } from '@openkit/app-api-schemas';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { BootConfigError } from '../config/mode.js';
-import { OperationError } from '../operation-error-core.js';
+import { isSqliteLockError, OperationError } from '../operation-error-core.js';
 import type { WaitingResults } from '../runtime/turn-execution.js';
 import {
   ControlStoreNoSpaceError,
@@ -59,7 +59,7 @@ const SCOPE_CATEGORY_DISPOSITION: Record<ScopeFailureCategory, 'unavailable' | '
 
 /** Derives the closed ScopeFailureCategory from a typed storage or boot cause without loading a native SQLite driver. */
 export function deriveScopeFailureCategory(cause: unknown): ScopeFailureCategory | undefined {
-  if (isControlStoreUnavailableError(cause)) return 'unavailable';
+  if (isControlStoreUnavailableError(cause) || isSqliteLockError(cause)) return 'unavailable';
   if (cause instanceof ControlStoreNoSpaceError) return 'full';
   if (cause instanceof BootConfigError) {
     if (

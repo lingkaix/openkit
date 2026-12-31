@@ -43,3 +43,18 @@ export class WorkspaceCaptureAdmissionError extends OperationError {
     });
   }
 }
+
+/** True when `error` is a SQLite driver error (`SqliteError` with a `SQLITE_*` code), without importing a native driver on Main. */
+export function isSqliteError(error: unknown): error is Error & { readonly code: string } {
+  if (!(error instanceof Error) || error.name !== 'SqliteError') return false;
+  const code = (error as Error & { readonly code?: unknown }).code;
+  return typeof code === 'string' && code.startsWith('SQLITE_');
+}
+
+/**
+ * True when SQLite says that another connection holds the database. A retry can succeed, and the
+ * error says nothing about the condition of the file.
+ */
+export function isSqliteLockError(error: unknown): boolean {
+  return isSqliteError(error) && /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(error.code);
+}

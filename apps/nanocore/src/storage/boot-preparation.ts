@@ -22,12 +22,6 @@ import { preflightWorkspaceRestores } from '../workspace/workspace-provisioning.
 import { scanWorkspaceRestoreSlotsSync } from '../workspace/workspace-restore-files.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
 import { controlStoreFor } from './control-store.js';
-import { ControlStoreWorkerError } from './control-store-worker-error.js';
-import {
-  type AbsoluteMonotonicDeadline,
-  deadlineFromTimeoutMs,
-  remainingTimeMs,
-} from './core-write-time.js';
 import {
   assertSqliteIntegrity,
   type CoreDb,
@@ -153,8 +147,8 @@ export async function prepareDatabases(
       if (state === 'lost') refuseScope(dataRoot, { scope: 'user', id: userId, check: 'database' });
       if (state !== 'present') continue;
       recordUserDatabase(core.sqlite, userId);
-      prepareScope(dataRoot, 'user', userId, (timeoutMs) =>
-        openUserDb(dataRoot, userId, { timeoutMs })
+      prepareScope(dataRoot, 'user', userId, () =>
+        openUserDb(dataRoot, userId, { timeoutMs: BOOT_LOCK_WAIT_MS })
       );
     }
     for (const { workspaceId, lifecycleState } of registeredWorkspaces(core)) {
@@ -162,10 +156,10 @@ export async function prepareDatabases(
         dataRoot,
         'workspace',
         workspaceId,
-        (timeoutMs) =>
+        () =>
           openBootVerifiedWorkspaceDb(dataRoot, workspaceId, {
             allowNonActiveForBootMigration: lifecycleState !== 'active',
-            timeoutMs,
+            timeoutMs: BOOT_LOCK_WAIT_MS,
           }),
         { requireCleanAtRest: lifecycleState !== 'active' }
       );
@@ -254,21 +248,17 @@ function prepareServerOwnerDatabase(
     return;
   }
   const path = serverStoragePath(dataRoot, owner);
-  const ownerDeadline = deadlineFromTimeoutMs(BOOT_SCOPE_DEADLINE_MS);
   try {
-    assertSqliteIntegrity(path, {
-      dataRoot,
-      timeoutMs: remainingBootTimeoutMs(ownerDeadline),
-    });
+    assertSqliteIntegrity(path, { dataRoot, timeoutMs: BOOT_LOCK_WAIT_MS });
     const journalCurrent = withStoppedSqliteInspection(
       path,
       (inspect) => readServerOwnerJournal(inspect, owner, () => new Database(':memory:')).current,
-      { dataRoot, timeoutMs: remainingBootTimeoutMs(ownerDeadline) }
+      { dataRoot, timeoutMs: BOOT_LOCK_WAIT_MS }
     );
     if (!journalCurrent) {
       const sqlite = new Database(path, {
         fileMustExist: true,
-        timeout: remainingBootTimeoutMs(ownerDeadline),
+        timeout: BOOT_LOCK_WAIT_MS,
       });
       try {
         applyNativeScopeMigrations(sqlite, entry.migrationScope);
@@ -334,33 +324,25 @@ function hasContent(path: string): boolean {
   return existsSync(path) && statSync(path).size > 0;
 }
 
-/** Single bounded wait budget (ms) shared across integrity, inspection, and open per boot scope (Consensus Point 8). */
-const BOOT_SCOPE_DEADLINE_MS = 250;
-
-function remainingBootTimeoutMs(deadline: AbsoluteMonotonicDeadline): number {
-  const remaining = Math.floor(remainingTimeMs(deadline));
-  if (remaining <= 0) {
-    throw new ControlStoreWorkerError('busy', 'not-committed');
-  }
-  return Math.max(1, remaining);
-}
+/**
+ * How long each open of a database at boot waits for a lock that another process holds. It never
+ * limits the work itself: a check of a large database takes as long as it needs, and only damage or
+ * a held lock withholds the scope.
+ */
+const BOOT_LOCK_WAIT_MS = 250;
 
 /** Checks and migrates one User or Workspace database, and holds that scope when it fails. */
 function prepareScope(
   dataRoot: string,
   scope: 'user' | 'workspace',
   id: string,
-  open: (timeoutMs: number) => Parameters<typeof applyScopedMigrations>[0],
+  open: () => Parameters<typeof applyScopedMigrations>[0],
   options: { readonly requireCleanAtRest?: boolean | undefined } = {}
 ): void {
   if (!isScopeAdmitted(dataRoot, scope, id)) return;
-  const scopeDeadline = deadlineFromTimeoutMs(BOOT_SCOPE_DEADLINE_MS);
   try {
     const dbPath = scope === 'user' ? userDbPath(dataRoot, id) : workspaceDbPath(dataRoot, id);
-    assertSqliteIntegrity(dbPath, {
-      dataRoot,
-      timeoutMs: remainingBootTimeoutMs(scopeDeadline),
-    });
+    assertSqliteIntegrity(dbPath, { dataRoot, timeoutMs: BOOT_LOCK_WAIT_MS });
     if (scope === 'workspace' || options.requireCleanAtRest) {
       const { pending, workspacePolicyState, hasWalBytes } = withStoppedSqliteInspection(
         dbPath,
@@ -375,7 +357,7 @@ function prepareScope(
             hasWalBytes: info.hasWalBytes,
           };
         },
-        { dataRoot, timeoutMs: remainingBootTimeoutMs(scopeDeadline) }
+        { dataRoot, timeoutMs: BOOT_LOCK_WAIT_MS }
       );
       // A-FLT-64 / A-FLT-65 / A-FLT-68: an isolated Workspace missing an active Policy head on a
       // converted root holds ONLY that Workspace with zero byte changes (never mutating pre-Policy
@@ -402,7 +384,7 @@ function prepareScope(
         return;
       }
     }
-    const database = open(remainingBootTimeoutMs(scopeDeadline));
+    const database = open();
     try {
       applyScopedMigrations(database);
       if (
