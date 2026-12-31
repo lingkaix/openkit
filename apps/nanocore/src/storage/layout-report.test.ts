@@ -38,7 +38,7 @@ describe('storage layout report', () => {
       applyScopedMigrations(workspace);
       const tables = workspace.sqlite
         .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('control_executions', 'control_execution_steps') ORDER BY name"
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('control_executions', 'control_execution_steps', 'turn_feedback') ORDER BY name"
         )
         .all();
       expect(tables).toEqual([{ name: 'control_execution_steps' }, { name: 'control_executions' }]);
@@ -69,6 +69,7 @@ describe('storage layout report', () => {
         'workspace_0016_work_policy_grant_authority_occurrence',
         'workspace_0017_vault_session',
         'workspace_0018_vault_session_fields',
+        'workspace_0019_drop_turn_feedback',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
@@ -193,6 +194,7 @@ describe('storage layout report', () => {
               'workspace_0016_work_policy_grant_authority_occurrence',
               'workspace_0017_vault_session',
               'workspace_0018_vault_session_fields',
+              'workspace_0019_drop_turn_feedback',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),
