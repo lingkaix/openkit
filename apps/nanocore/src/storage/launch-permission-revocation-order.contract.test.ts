@@ -65,6 +65,12 @@ let queuedCardId: string;
 let adminUserId: string;
 let revocableAdminTokenId: string;
 
+/** The class and the code of a failure. Its message can hold a path or a private word. */
+function failureClass(error: unknown): string {
+  if (!(error instanceof Error)) return typeof error;
+  return `${error.name} ${'code' in error ? String(error.code) : 'without code'}`;
+}
+
 beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
@@ -272,10 +278,10 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
     );
 
     expect(revokedBetweenReads).toBe(true);
-    expect(permission.kind).toBe('refused');
-    if (permission.kind === 'refused') {
-      expect(permission.refusal.code).toBe('workspace_access_denied');
-    }
+    expect(permission).toMatchObject({
+      kind: 'refused',
+      refusal: { code: 'workspace_access_denied' },
+    });
   });
 
   it('returns workspace_access_denied when the initiating server-admin Token is revoked before Read 1', async () => {
@@ -288,10 +294,10 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
       waitingLaunch()
     );
 
-    expect(permission.kind).toBe('refused');
-    if (permission.kind === 'refused') {
-      expect(permission.refusal.code).toBe('workspace_access_denied');
-    }
+    expect(permission).toMatchObject({
+      kind: 'refused',
+      refusal: { code: 'workspace_access_denied' },
+    });
   });
 
   it('preserves goal_task_not_allowed when caller authority remains valid but the Goal delegation has expired', async () => {
@@ -312,10 +318,10 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
       waitingLaunch()
     );
 
-    expect(permission.kind).toBe('refused');
-    if (permission.kind === 'refused') {
-      expect(permission.refusal.code).toBe('goal_task_not_allowed');
-    }
+    expect(permission).toMatchObject({
+      kind: 'refused',
+      refusal: { code: 'goal_task_not_allowed' },
+    });
   });
 
   it('returns unavailable rather than masking an unavailable authority recheck after lost delegation', async () => {
@@ -382,10 +388,7 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
       waitingLaunch()
     );
 
-    expect(permission.kind).toBe('refused');
-    if (permission.kind === 'refused') {
-      expect(permission.refusal.code).toBe('card_cancelled');
-    }
+    expect(permission).toMatchObject({ kind: 'refused', refusal: { code: 'card_cancelled' } });
     // Initial evaluateTurnStartAuthority + workspaceUserCaller read membership; no lost-delegation recheck.
     expect(membershipSpy).toHaveBeenCalledTimes(2);
   });
@@ -481,20 +484,32 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
       throw new Error('No Host Turn should start after Token revocation.');
     });
 
-    let launchPermissionAllowed = false;
+    /** What each check of the permission decided, or how it failed. A failed case prints it. */
+    const decisions: string[] = [];
     let revokedBeforeReaderOf = false;
     const origCheck = launchPermissionModule.checkLaunchPermission;
     vi.spyOn(launchPermissionModule, 'checkLaunchPermission').mockImplementation(
       async (...args) => {
-        const result = await origCheck(...args);
-        if (result.kind === 'allowed') launchPermissionAllowed = true;
-        return result;
+        try {
+          const result = await origCheck(...args);
+          const reason =
+            result.kind === 'refused'
+              ? ` ${result.refusal.code}`
+              : result.kind === 'unavailable'
+                ? ` ${failureClass(result.cause)}`
+                : '';
+          decisions.push(`${result.kind}${reason}`);
+          return result;
+        } catch (error) {
+          decisions.push(`threw ${failureClass(error)}`);
+          throw error;
+        }
       }
     );
 
     const origReaderOf = workerContextModule.readerOf;
     vi.spyOn(workerContextModule, 'readerOf').mockImplementation(async (owner, run) => {
-      if (launchPermissionAllowed && !revokedBeforeReaderOf) {
+      if (decisions.includes('allowed') && !revokedBeforeReaderOf) {
         revokedBeforeReaderOf = true;
         await revokeAdminToken(dataRoot);
       }
@@ -538,11 +553,13 @@ describe('Launch permission authority ordering across Goal task scope reads (A-P
         }
       );
 
-      expect(launchPermissionAllowed).toBe(true);
-      expect(revokedBeforeReaderOf).toBe(true);
-      // Observe attempted Host starts BEFORE comparing the denial code so zero-Host proof stands even if code mismatches.
+      // No Host start, whatever the Turn ended with. Then one comparison, so that a failure shows all three.
       expect(startSandboxSpy).not.toHaveBeenCalled();
-      expect(ended.error?.code).toBe('workspace_access_denied');
+      expect({ decisions, revokedBeforeReaderOf, endedAs: ended.error?.code }).toEqual({
+        decisions: expect.arrayContaining(['allowed']),
+        revokedBeforeReaderOf: true,
+        endedAs: 'workspace_access_denied',
+      });
     } finally {
       shutdown.abort();
       await runner.stop();

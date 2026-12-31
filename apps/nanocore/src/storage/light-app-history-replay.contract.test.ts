@@ -3,12 +3,12 @@ import type { OperationInput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDefinitionOperations } from '../generative-kernel/light-app-commands.js';
-import type { AdmittedOperationContext } from '../operation-contract.js';
 import {
   createStorageFixture,
   initializeFixturePolicy,
   readFixtureSupplySet,
   type StorageFixture,
+  seedFixtureSession,
   seedFixtureUsers,
 } from './test-support/storage-fixture.js';
 
@@ -31,29 +31,12 @@ describe('Light App history import replay after later selection (A-PRT-105, A-GE
     initializeFixturePolicy(fixture);
     const { workspaceId, dataRoot, workspace } = fixture;
 
-    const adminTokenId = allocateEntityId('tok');
-    const adminCaller: AdmittedOperationContext = {
-      kind: 'public',
-      modelRole: null,
-      authentication: { credentialKind: 'token', credentialId: adminTokenId },
-      actor: {
-        kind: 'token',
-        userId: adminUserId,
-        tokenScope: 'server-admin',
-        tokenId: adminTokenId,
-      },
-      actorRef: { kind: 'user', id: adminUserId },
-      caller: { kind: 'user', userId: adminUserId, isDeploymentAdministrator: true },
-      scope: { kind: 'workspace', workspaceId },
-    };
-    const unauthorizedMember: AdmittedOperationContext = {
-      kind: 'public',
-      modelRole: null,
-      actor: { kind: 'session', userId: memberUserId },
-      actorRef: { kind: 'user', id: memberUserId },
-      caller: { kind: 'user', userId: memberUserId, isDeploymentAdministrator: false },
-      scope: { kind: 'workspace', workspaceId },
-    };
+    const signedIn = (userId: string, role: 'administrator' | 'member') => ({
+      ...seedFixtureSession(dataRoot, userId, role),
+      scope: { kind: 'workspace' as const, workspaceId },
+    });
+    const adminCaller = signedIn(adminUserId, 'administrator');
+    const unauthorizedMember = signedIn(memberUserId, 'member');
 
     const ops = createDefinitionOperations(dataRoot);
     const baseDefinition: OperationInput<'catalog.light-app-import'>['definition'] = {

@@ -285,7 +285,7 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
     { recordBootPolicySelfCheckDecisions },
     { prepareDatabases },
     { hydrateRuntimeConfigFromS2Storage },
-    { shutdownCoreStorageClient },
+    { configureCoreStorageMode, shutdownCoreStorageClient },
     { admitDataRootForBoot },
     { DEFAULT_FILE_RESERVE_BYTES },
     { shutdownFileWorker },
@@ -326,6 +326,7 @@ async function startInProcessCoreAndWeb(owner?: Administrator): Promise<InProces
     const bootId = createBootId();
     const stopping = new AbortController();
     const freshInitialization = await admitDataRootForBoot(dataRoot);
+    configureCoreStorageMode(dataRoot, mode);
     const bootReleaseIdentity = readBootReleaseIdentity();
     ensureLayout(dataRoot, { releaseWorkerImage: bootReleaseIdentity.workerImage });
     if (owner) {

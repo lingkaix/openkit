@@ -213,6 +213,23 @@ async function maskWorkspacePage(workspaceId: string, pageId: string) {
   );
 }
 
+/** Checks that a message ended as refused, and that nobody can read the text which Core held back. */
+async function expectRefused(
+  reply: Awaited<ReturnType<Core['call']>>,
+  thread: { readonly workspaceId: string; readonly threadId: string },
+  session: Parameters<Core['call']>[2],
+  { code, withheld }: { readonly code: unknown; readonly withheld: string }
+): Promise<void> {
+  expect(reply, reply.raw).toMatchObject({
+    status: 200,
+    body: { outcome: 'refused', turn: { status: 'failed', error: { code } } },
+  });
+  expect(reply.raw).not.toContain(withheld);
+  const items = ok(await core.call('thread.items', thread, session));
+  expect(items.items.some(({ turnId }: Any) => turnId === reply.body.turn.id)).toBe(true);
+  expect(JSON.stringify(items)).not.toContain(withheld);
+}
+
 it('builds overview from readable pages ordered by index.md links, drops raw index prose, hides masked and restricted pages, and omits uninitialized Memory', async () => {
   const workspaceId = ok(
     await core.call('workspace.create', { name: `ov-filter-${randomUUID()}` }, team.owner.session)
@@ -631,7 +648,7 @@ it('propagates external influence (A-PRT-46), ignores index.md edits on earlier 
   expect(toldChangesOf(turn2Request!)).toBeNull();
 
   // Turn 3: administrator masks partner-guide while the model is writing (model never called knowledge_ask).
-  // Publication MUST be refused at once with 502 knowledge_changed!
+  // Core MUST refuse to publish the answer.
   provider.answer = async () => {
     await maskWorkspacePage(workspaceId, 'partner-guide');
     return { text: 'Should never publish.' };
@@ -641,8 +658,10 @@ it('propagates external influence (A-PRT-46), ignores index.md edits on earlier 
     { workspaceId, threadId, targetRef: 'internal-role:assistant', input: 'Check again.' },
     team.owner.session
   );
-  expect(turn3.status).toBe(502);
-  expect(turn3.body).toMatchObject({ code: 'knowledge_changed' });
+  await expectRefused(turn3, { workspaceId, threadId }, team.owner.session, {
+    code: 'knowledge_changed',
+    withheld: 'Should never publish.',
+  });
 
   // Turn 3b: because Turn 1 and Turn 2 received partner-guide via the overview alone (never calling
   // knowledge_ask), masking partner-guide MUST notify the next Turn that it was withdrawn!
@@ -671,7 +690,7 @@ it('propagates external influence (A-PRT-46), ignores index.md edits on earlier 
     ]),
   });
 
-  // Turn 4: source Thread of an overview page is restricted away from member mid-Turn -> refused with 403!
+  // Turn 4: source Thread of an overview page is restricted away from member mid-Turn -> refused.
   const sourceThreadId = ok(
     await core.call(
       'thread.create',
@@ -721,14 +740,11 @@ it('propagates external influence (A-PRT-46), ignores index.md edits on earlier 
     team.member.session
   );
   expect(sawSourcedInOverview).toBe(true);
-  expect(turn4.status).toBe(403);
-  expect(turn4.body).toMatchObject({ code: 'context_permission_denied' });
-  const memberTimeline = ok(
-    await core.call('thread.items', { workspaceId, threadId: memberThreadId }, team.member.session)
-  );
-  expect(JSON.stringify(memberTimeline)).not.toContain(
-    'Should never publish after source restriction.'
-  );
+  await expectRefused(turn4, { workspaceId, threadId: memberThreadId }, team.member.session, {
+    code: 'context_permission_denied',
+    withheld: 'Should never publish after source restriction.',
+  });
+  expect(turn4.raw).not.toContain('Temporary open project');
 });
 
 it('records shown overview pages without a usable index.md, marks post-Turn masking while ignoring edits and ordinary removal, and truncates long titles', async () => {
@@ -929,9 +945,11 @@ it('records shown overview pages without a usable index.md, marks post-Turn mask
   } finally {
     if (existsSync(parkedRepoDir)) await rename(parkedRepoDir, repoDir);
   }
-  expect(turn4.status).not.toBe(403);
-  expect(turn4.status).toBeGreaterThanOrEqual(400);
-  expect(turn4.body?.code).not.toBe('context_permission_denied');
+  await expectRefused(turn4, { workspaceId, threadId }, team.owner.session, {
+    code: expect.any(String),
+    withheld: 'Should fail as unavailable, not 403.',
+  });
+  expect(turn4.body.turn.error.code).not.toBe('context_permission_denied');
 });
 
 it('stops before a second model call when an overview page is masked or hidden via a forgotten Memory Source (A-KNW-27)', async () => {
@@ -978,16 +996,12 @@ it('stops before a second model call when an overview page is masked or hidden v
     },
     team.owner.session
   );
-  expect(midMask.status).toBe(502);
-  expect(midMask.body).toMatchObject({ code: 'knowledge_changed' });
+  await expectRefused(midMask, { workspaceId, threadId: sharedThreadId }, team.owner.session, {
+    code: 'knowledge_changed',
+    withheld: 'Second call should never have executed.',
+  });
   expect(maskTurnRequests).toHaveLength(1);
   expect(overviewPrefixOf(maskTurnRequests[0]!)).toContain('mid-mask');
-  const sharedItems = ok(
-    await core.call('thread.items', { workspaceId, threadId: sharedThreadId }, team.owner.session)
-  ).items as Array<{ type: string; text?: string }>;
-  expect(
-    sharedItems.some((item) => item.text?.includes('Second call should never have executed.'))
-  ).toBe(false);
 
   // Point 2: Personal Memory forget of page A (outside 4 KiB overview budget) while shown page B
   // cites the exact same registered Source -> both mid-Turn Tool continuation AND later Turns treat
@@ -1159,8 +1173,12 @@ it('stops before a second model call when an overview page is masked or hidden v
     },
     team.member.session
   );
-  expect(midForget.status).toBe(502);
-  expect(midForget.body).toMatchObject({ code: 'knowledge_changed' });
+  await expectRefused(
+    midForget,
+    { workspaceId: memberWsId, threadId: memberThreadId },
+    team.member.session,
+    { code: 'knowledge_changed', withheld: 'Mid-forget second call must never run.' }
+  );
   expect(midForgetRequests).toHaveLength(1);
   expect(overviewPrefixOf(midForgetRequests[0]!)).toContain('b-shared-mid');
   expect(overviewPrefixOf(midForgetRequests[0]!)).not.toContain('z-forgotten-mid');

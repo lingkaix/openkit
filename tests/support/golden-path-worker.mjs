@@ -172,12 +172,14 @@ export function createWorkerProof() {
     await asOwner('token.set-delegation', { tokenId: issued.record.tokenId, enabled: true });
     const operator = { authorization: `Bearer ${issued.token}` };
 
+    const { repositorySupply } = await asOwner('workspace.read', { workspaceId });
+    assert.equal(repositorySupply?.state, 'empty', 'A new Workspace must have no repository.');
     await asOwner('workspace.repository-supply', {
       workspaceId,
       url: REPOSITORY,
-      expectedRevision: null,
+      expectedReadSet: repositorySupply.readSet,
     });
-    const { revision } = await operation('catalog.read', { workspaceId }, true, operator);
+    const catalog = await operation('catalog.read', { workspaceId }, true, operator);
     const skill = `---\nname: ${SKILL}\ndescription: The rules of this house. Read them first.\n---\n${SKILL_RULE}\n`;
     await operation(
       'catalog.skill-import',
@@ -194,7 +196,7 @@ export function createWorkerProof() {
             executable: false,
           },
         ],
-        expectedRevision: revision,
+        expectedReadSet: catalog.readSet,
       },
       true,
       operator
