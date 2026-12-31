@@ -17,7 +17,6 @@ export default defineConfig({
       'e2e/**',
       'node_modules/**',
       'dist/**',
-      'src/storage/l-ops-load.test.ts',
       // Only the partitioned gate has a separate required job for these measurements.
       ...(process.env.OPENKIT_NANOCORE_COVERAGE_PARTITIONS === '1' ? nanoCoreLatencyFiles : []),
     ],

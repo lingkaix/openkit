@@ -41,6 +41,7 @@ function params() {
         configuration: {
           expectedRevision: `sha256:${'d'.repeat(64)}`,
           targetGeneration: `sha256:${'e'.repeat(64)}`,
+          dependencies: [],
         },
         target: { kind: 'agent', agentId: 'worker' },
         replaceNow: null,

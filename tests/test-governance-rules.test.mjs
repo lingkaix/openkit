@@ -2,13 +2,14 @@
 // `validate-test-governance.mjs` skip authorization, platform, container, and storage-boundary rules.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 
+import { rootNodeInventory } from '../scripts/release-tests.mjs';
 import { repository } from './support/git-repository.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -1292,6 +1293,91 @@ write(file, '{}');
   assert.match(result.stderr, /boot.spec.tsx:\d+: W2.*config.apply/);
   assert.match(result.stderr, /upgrade-1225.test.mjs:1: W3.*filename/);
   assert.match(result.stderr, /upgrade-1225.test.mjs:2: W3.*title/);
+});
+
+test('the repository gate refuses a Node test file that no runner selects', (t) => {
+  const r = repository(t);
+  const put = (file, body = "import test from 'node:test';\ntest('works', () => {});\n") => {
+    mkdirSync(dirname(join(r.dir, file)), { recursive: true });
+    writeFileSync(join(r.dir, file), body);
+  };
+  const workflow = '.github/workflows/ci.yml';
+  put(workflow, readFileSync(join(repoRoot, workflow), 'utf8'));
+  const selected = [
+    'apps/nanocore/e2e/_lib/support.test.mjs',
+    'apps/nanocore/e2e/provider-subscription-real-lifecycle-runner.test.mjs',
+    'containers/workers/helper.test.mjs',
+    'scripts/tool/tool.test.mjs',
+    'tests/root.test.mjs',
+  ];
+  for (const file of selected) put(file);
+  // A CI job runs this one on the host, so the root suite must not run it again.
+  const onHost = 'scripts/docker/app-admin-recovery-smoke.test.mjs';
+  put(
+    onHost,
+    "// openkit-test-container-subject\nimport test from 'node:test';\ntest('works', () => {});\n"
+  );
+  const call = "('works', () => {});\n";
+  const strays = {
+    'apps/nanohost/tests/stray.test.mjs': `import test from 'node:test';\ntest${call}`,
+    'scripts/tool/required.test.cts': `const test = require('node:test');\ntest${call}`,
+    'scripts/tool/imported.test.mts': `const { test } = await import('node:test');\ntest${call}`,
+  };
+  for (const [file, body] of Object.entries(strays)) put(file, body);
+  // Vitest selects its own TypeScript tests, also when one names the Node runner in a text.
+  const ofVitest = 'packages/tool/src/tool.test.ts';
+  put(ofVitest, `import { test } from 'vitest';\ntest('reads node:test', () => 'node:test');\n`);
+  r.commit('tests with and without a runner');
+
+  const refused = changes(r);
+  assert.equal(refused.status, 1, refused.stderr);
+  for (const file of Object.keys(strays)) assert.ok(refused.stderr.includes(file), refused.stderr);
+  for (const file of [...selected, onHost, ofVitest])
+    assert.ok(!refused.stderr.includes(file), refused.stderr);
+
+  for (const file of Object.keys(strays)) rmSync(join(r.dir, file));
+  r.commit('no test without a runner');
+  const accepted = changes(r);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  const { files, host } = rootNodeInventory(r.dir);
+  assert.deepEqual(files, selected);
+  assert.deepEqual(
+    host.map(({ file }) => file),
+    [onHost]
+  );
+});
+
+test('a container test in tests/ runs only in its host job, and the repository gate refuses it without one', (t) => {
+  const r = repository(t);
+  const file = 'tests/container.test.mjs';
+  const workflow = join(r.dir, '.github/workflows/ci.yml');
+  const jobs = readFileSync(join(repoRoot, '.github/workflows/ci.yml'), 'utf8');
+  const job = jobs.match(/^ {2}app-image-admin-recovery:\n(?: {4}.*\n)*? {4}if: .*$/mu)[0];
+  const command = `bash scripts/test-env.sh host node --test ${file}`;
+  mkdirSync(dirname(workflow), { recursive: true });
+  mkdirSync(join(r.dir, 'tests'));
+  writeFileSync(
+    join(r.dir, file),
+    "// openkit-test-container-subject\nimport test from 'node:test';\ntest('works', () => {});\n"
+  );
+  writeFileSync(
+    join(r.dir, 'package.json'),
+    JSON.stringify({ name: 'fixture', scripts: { 'test:container': command } })
+  );
+  writeFileSync(workflow, `jobs:\n${job}\n    steps:\n      - run: true\n`);
+  r.commit('a container test without a job');
+  const refused = changes(r);
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.ok(refused.stderr.includes(file), refused.stderr);
+
+  writeFileSync(workflow, `jobs:\n${job}\n    steps:\n      - run: ${command}\n`);
+  r.commit('its job');
+  const accepted = changes(r);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.deepEqual(rootNodeInventory(r.dir), {
+    files: [],
+    host: [{ file, job: 'app-image-admin-recovery' }],
+  });
 });
 
 test('only edits to setup or titles count and a reason covers only its damage write', (t) => {

@@ -671,6 +671,7 @@ test('the actual Worker stage accepts this separate restored replacement evidenc
           configuration: {
             expectedRevision: imageDigest,
             targetGeneration: `sha256:${'a'.repeat(64)}`,
+            dependencies: [],
           },
           target: { kind: 'agent', agentId: 'worker' },
           replaceNow: null,

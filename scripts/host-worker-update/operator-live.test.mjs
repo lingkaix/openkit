@@ -195,6 +195,7 @@ async function fixture(t) {
         configuration: {
           expectedRevision: index,
           targetGeneration: `sha256:${'7'.repeat(64)}`,
+          dependencies: [],
         },
         target: { kind: 'agent', agentId: 'worker' },
         replaceNow: null,
