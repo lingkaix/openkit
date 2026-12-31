@@ -85,7 +85,7 @@ async function talk({ session }: Person) {
   const call = (operation: string, input: object) =>
     core.call(operation, { workspaceId: team.workspaceId, ...input }, session);
   const { id: threadId } = ok(await call('thread.create', { name: 'Talk', visibility: 'private' }));
-  const items = async (): Promise<{ type: string; title?: string }[]> =>
+  const items = async (): Promise<{ type: string; turnId: string; title?: string }[]> =>
     ok(await call('thread.items', { threadId })).items;
   return {
     call,
@@ -156,7 +156,20 @@ it('publishes no answer when a Thread that it read was closed to the person befo
   const reply = await talking.submit('Which door is painted?');
   expect(found).toHaveLength(2);
   for (const result of found) expect(JSON.stringify(result)).toContain(text);
-  expect(reply.status).toBeGreaterThanOrEqual(400);
-  const answers = (await talking.items()).filter(({ type }) => type === 'assistant-message');
+  expect(reply, reply.raw).toMatchObject({
+    status: 200,
+    body: {
+      outcome: 'refused',
+      turn: { status: 'failed', error: { code: 'context_permission_denied' } },
+    },
+  });
+  const items = await talking.items();
+  const ofTurn = items.filter(({ turnId }) => turnId === reply.body.turn.id);
+  expect(ofTurn.map(({ type }) => type)).toContain('status');
+  for (const shown of [reply.raw, JSON.stringify(ofTurn)]) {
+    expect(shown).not.toContain('It is painted.');
+    expect(shown).not.toContain(text);
+  }
+  const answers = items.filter(({ type }) => type === 'assistant-message');
   expect(answers).toHaveLength(answersBefore.length + 1);
 });

@@ -389,7 +389,7 @@ it('still learns human messages from failed Turns and defers running Turns until
   const threadRunning = await createSharedConversation('Running turn thread');
   const threadEnded = await createSharedConversation('Ended turn thread');
 
-  // 1. Submit a human message whose Turn fails with a provider error (HTTP 502 while storing the Failed Turn).
+  // 1. Submit a human message whose Turn fails with a provider error (Core answers that it was refused, and stores the failed Turn).
   provider.answer = () => ({ status: 500, message: 'Temporary outage' });
   const failedReply = await core.call(
     'conversation.submit',
@@ -401,7 +401,10 @@ it('still learns human messages from failed Turns and defers running Turns until
     },
     team.owner.session
   );
-  expect(failedReply.status).toBe(502);
+  expect(failedReply, failedReply.raw).toMatchObject({
+    status: 200,
+    body: { outcome: 'refused', turn: { status: 'failed', error: { code: expect.any(String) } } },
+  });
   const failedItems = ok(
     await core.call(
       'thread.items',
