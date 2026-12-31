@@ -20,6 +20,7 @@ export const PROPOSAL_DIGEST = `sha256:${'a'.repeat(64)}`;
 export const DECLARATION_DIGEST = `sha256:${'b'.repeat(64)}`;
 export const SECRET_REF_ID = 'vref_00000000-0000-7000-8000-000000000011';
 export const SECRET_REF_2 = 'vref_00000000-0000-7000-8000-000000000012';
+export const WORKERS_GRANT_ID = 'grant_00000000-0000-7000-8000-000000000088';
 export const GRANT_ID = 'grant_00000000-0000-7000-8000-000000000022';
 
 export function sampleProposal(
@@ -280,6 +281,170 @@ export function samplePreview(overrides: Record<string, unknown> = {}) {
     ],
     ...overrides,
   };
+}
+
+/** The Server has one outside system turned on. Its list and its inspection tell the same. */
+export function turnedOn(version = DECLARATION_DIGEST, bindingRevision = 1) {
+  const entry = {
+    id: 'issue-tracker',
+    currentDigest: version,
+    removed: false,
+    binding: {
+      enabled: true,
+      revision: bindingRevision,
+      connection: {
+        kind: 'http-openapi',
+        endpoint: 'https://api.example.test',
+        accountId: 'team',
+        workspaceIds: [WORKSPACE_A.id, WORKSPACE_B.id],
+        audiences: { people: true, workers: false },
+        connectionId: 'issue-tracker-main',
+        connectionValues: {},
+        grants: {},
+      },
+    },
+  };
+  const catalog = { revision: 2, readSet: supplyReview(2) };
+  const { declaration } = sampleProposal('none');
+  const versions = [
+    { entryId: entry.id, digest: version, createdAt: '2026-12-27T13:00:00Z', declaration },
+  ];
+  return {
+    'administration.connector-list': vi.fn().mockResolvedValue({ ...catalog, entries: [entry] }),
+    'administration.connector-inspect': vi.fn(async ({ entryId }: { readonly entryId: string }) => {
+      if (entryId !== entry.id) throw new ApiCallError(404, 'Connector not found.');
+      return { ...catalog, entry, versions };
+    }),
+  };
+}
+
+/**
+ * A Server whose check, list, inspection and commands tell the same, before and after each command.
+ * A case changes `server` to act as another administrator.
+ */
+export function liveServer(authentication: 'none' | 'header') {
+  const server = {
+    catalog: 2,
+    policy: 5,
+    /** The saved systems. A connection means that the system is on. */
+    entries: {} as Record<string, { readonly connection: Record<string, unknown> | null }>,
+    grants: {} as Record<string, { readonly referenceId: string; readonly secretVersion: number }>,
+  };
+  const readSet = () => supplyReview(server.catalog, server.policy);
+  const { declaration } = sampleProposal(authentication);
+  const entry = (id: string) => {
+    const connection = server.entries[id]?.connection ?? null;
+    return {
+      id,
+      removed: false,
+      currentDigest: connection ? DECLARATION_DIGEST : null,
+      binding: connection ? { revision: 1, enabled: true, connection } : null,
+    };
+  };
+  const operations = {
+    'action.connector-check': vi.fn(
+      async ({
+        entryId,
+        endpoint,
+        connection,
+      }: {
+        readonly entryId: string;
+        readonly endpoint: string;
+        readonly connection?: {
+          readonly grants: Readonly<Record<string, { readonly secret: string }>>;
+        };
+      }) =>
+        samplePreview({
+          entryId,
+          endpoint,
+          ...(authentication === 'none'
+            ? { authentication: { kind: 'none' }, versionHeadersToConfirm: [] }
+            : {}),
+          catalogRevision: server.catalog,
+          readSet: readSet(),
+          activationSteps: [
+            { step: 'stage', status: server.entries[entryId] ? 'committed' : 'pending' },
+            {
+              step: 'select',
+              status: server.entries[entryId]?.connection ? 'committed' : 'pending',
+            },
+          ],
+          usableGrants: Object.entries(connection?.grants ?? {}).map(([audience, { secret }]) => ({
+            audience,
+            usable: secret in server.grants,
+            reason: secret in server.grants ? 'usable' : 'grant-missing',
+            field: 'secret',
+            grantId: secret,
+            ...server.grants[secret],
+          })),
+        })
+    ),
+    'administration.connector-list': vi.fn(async () => ({
+      revision: server.catalog,
+      readSet: readSet(),
+      entries: Object.keys(server.entries).map(entry),
+    })),
+    'administration.connector-inspect': vi.fn(async ({ entryId }: { readonly entryId: string }) => {
+      if (!server.entries[entryId]) throw new ApiCallError(404, 'Connector not found.');
+      return {
+        revision: server.catalog,
+        readSet: readSet(),
+        entry: entry(entryId),
+        versions: [
+          {
+            entryId,
+            digest: DECLARATION_DIGEST,
+            createdAt: '2026-12-27T13:00:00Z',
+            declaration,
+          },
+        ],
+      };
+    }),
+    'administration.connector-stage': vi.fn(async ({ entryId }: { readonly entryId: string }) => {
+      server.entries[entryId] ??= { connection: null };
+      server.catalog += 1;
+      return {
+        revision: server.catalog,
+        readSet: readSet(),
+        versionDigest: DECLARATION_DIGEST,
+      };
+    }),
+    'vault.server-mcp-grant-create': vi.fn(
+      async ({
+        referenceId,
+        connectorTarget: { audience, expectedVersion },
+      }: {
+        readonly requestId: string;
+        readonly referenceId: string;
+        readonly connectorTarget: { readonly audience: string; readonly expectedVersion: number };
+      }) => {
+        const grantId = audience === 'workers' ? WORKERS_GRANT_ID : GRANT_ID;
+        server.grants[grantId] = { referenceId, secretVersion: expectedVersion };
+        return {
+          grantId,
+          vaultReferenceId: referenceId,
+          ownerScope: 'server',
+          workspaceId: null,
+          lifetime: 'server',
+          status: 'active',
+        };
+      }
+    ),
+    'administration.connector-select': vi.fn(
+      async ({
+        entryId,
+        connection,
+      }: {
+        readonly entryId: string;
+        readonly connection: Record<string, unknown>;
+      }) => {
+        server.entries[entryId] = { connection };
+        server.catalog += 1;
+        return { revision: server.catalog };
+      }
+    ),
+  };
+  return { server, operations };
 }
 
 export function setup(

@@ -1,6 +1,7 @@
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
 import { type ConfigReadSet, sameConfigReadSet } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
+import { canonicalJsonText } from '@openkit/protocol';
 import { redactSecretShapedText } from './secret-safe';
 
 export type ConnectorCheckInput = OperationInput<'action.connector-check'>;
@@ -186,6 +187,39 @@ export interface ActivationStepRecord {
   readonly detail: string | null;
 }
 
+/** Connection bytes Core compares when a selection changes the binding revision. */
+export interface ReviewedConnectorConnection {
+  readonly kind: 'http-openapi';
+  readonly connectionId: string;
+  readonly endpoint: string;
+  readonly accountId: string;
+  readonly connectionValues: Readonly<Record<string, string>>;
+  readonly workspaceIds: readonly string[];
+  readonly audiences: { readonly people: boolean; readonly workers: boolean };
+  readonly grants: {
+    readonly people?: { readonly secret: string } | undefined;
+    readonly workers?: { readonly secret: string } | undefined;
+  };
+}
+
+/**
+ * The entry the review showed, including a coherent absence.
+ * A failed read is not an entry and is not stored here.
+ */
+export type ReviewedConnectorEntry =
+  | { readonly found: false }
+  | {
+      readonly found: true;
+      readonly removed: boolean;
+      readonly currentDigest: string | null;
+      readonly binding: {
+        readonly revision: number;
+        readonly enabled: boolean;
+        readonly connection: ReviewedConnectorConnection;
+      } | null;
+      readonly versionDigests: readonly string[];
+    };
+
 /** Complete step-by-step activation state for one checked proposal. */
 export interface ActivationRunState {
   readonly proposalDigest: string;
@@ -202,8 +236,58 @@ export interface ActivationRunState {
     readonly selectionMatches: boolean;
     readonly staged: boolean;
   } | null;
+  /** Whole entry from the inspection at review time. Advanced only by an answer. */
+  readonly reviewedEntry: ReviewedConnectorEntry;
+  /** Selection in the select request that was sent. Later form values are not this. */
+  readonly pendingSelection: {
+    readonly versionDigest: string;
+    readonly connection: ReviewedConnectorConnection;
+  } | null;
+  /**
+   * The unanswered write that may be sent once more, exactly as it was.
+   * Null when there is none, when it was already repeated, and always for a secret.
+   */
+  readonly sentRequest: StoredActivationRequest | null;
   readonly steps: Readonly<Record<ActivationStepKey, ActivationStepRecord>>;
 }
+
+/** A write that may be repeated, held with its request ID. A secret request is not one of them. */
+export type StoredActivationRequest =
+  | {
+      readonly step: 'stage';
+      readonly body: OperationInput<'administration.connector-stage'>;
+    }
+  | {
+      readonly step: 'grant' | 'grant-workers';
+      readonly body: OperationInput<'vault.server-mcp-grant-create'>;
+    }
+  | {
+      readonly step: 'select';
+      readonly body: OperationInput<'administration.connector-select'>;
+    };
+
+/** One write of a review. The secret value is never part of it. */
+export type ActivationRequest =
+  | StoredActivationRequest
+  | {
+      readonly step: 'secret';
+      readonly body: Omit<OperationInput<'vault.server-mcp-secret-create'>, 'material'>;
+    };
+
+/** The answer to one write, together with the request it answers. */
+export type ActivationAnswer =
+  | (Extract<StoredActivationRequest, { readonly step: 'stage' }> & {
+      readonly output: OperationOutput<'administration.connector-stage'>;
+    })
+  | (Extract<ActivationRequest, { readonly step: 'secret' }> & {
+      readonly output: OperationOutput<'vault.server-mcp-secret-create'>;
+    })
+  | (Extract<StoredActivationRequest, { readonly step: 'grant' | 'grant-workers' }> & {
+      readonly output: OperationOutput<'vault.server-mcp-grant-create'>;
+    })
+  | (Extract<StoredActivationRequest, { readonly step: 'select' }> & {
+      readonly output: OperationOutput<'administration.connector-select'>;
+    });
 
 /** Classified outcome when `action.read` does not return a direct result. */
 export type ReadActionErrorState =
@@ -248,6 +332,14 @@ const STEP_ORDER: readonly ActivationStepKey[] = [
 ];
 
 export { STEP_ORDER };
+
+export const STEP_LABELS: Readonly<Record<ActivationStepKey, string>> = {
+  stage: '1. Save this definition',
+  secret: '2. Save secret in Server Vault',
+  grant: '3. Permission for people and their agents',
+  'grant-workers': '3b. Permission for Workers',
+  select: '4. Turn on for chosen Workspaces',
+};
 
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
@@ -721,6 +813,31 @@ export function currentSelectionFromInspect(
   };
 }
 
+/** The permission steps before a request: one for each chosen audience of a system with a secret. */
+export function pendingGrantSteps(
+  needsSecret: boolean,
+  audiences: SelectedAudiences
+): Pick<ActivationRunState['steps'], 'grant' | 'grant-workers'> {
+  const pending = (
+    step: 'grant' | 'grant-workers',
+    chosen: boolean,
+    who: string
+  ): ActivationStepRecord => ({
+    step,
+    status: needsSecret && chosen ? 'pending' : 'not-needed',
+    requestId: null,
+    detail: !needsSecret
+      ? 'No secret limit is needed when no secret is used.'
+      : chosen
+        ? `Makes sure the secret can be used only for ${who} at this address and these Workspaces.`
+        : `${who.charAt(0).toUpperCase()}${who.slice(1)} are not selected.`,
+  });
+  return {
+    grant: pending('grant', audiences.people, 'people and their agents'),
+    'grant-workers': pending('grant-workers', audiences.workers, 'Workers'),
+  };
+}
+
 /** Builds the initial step-by-step activation state from Core's checked preview and live inspect data. */
 export function createInitialActivationState(
   preview: ProjectedConnectorPreview,
@@ -803,57 +920,22 @@ export function createInitialActivationState(
             detail: 'Saves the secret you enter in Server Vault.',
           };
 
-  const grantStep: ActivationStepRecord =
-    !needsSecret || !audiences.people
-      ? {
-          step: 'grant',
-          status: 'not-needed',
-          requestId: null,
-          detail: !needsSecret
-            ? 'No secret limit is needed when no secret is used.'
-            : 'People and their agents are not selected.',
-        }
-      : existingPeopleGrant?.grantId
-        ? {
-            step: 'grant',
-            status: 'saved',
-            requestId: null,
-            detail:
-              'The secret is already limited to people and their agents at this address and these Workspaces.',
-          }
-        : {
-            step: 'grant',
-            status: 'pending',
-            requestId: null,
-            detail:
-              'Makes sure the secret can be used only for people and their agents at this address and these Workspaces.',
-          };
-
-  const workersGrantStep: ActivationStepRecord =
-    !needsSecret || !audiences.workers
-      ? {
-          step: 'grant-workers',
-          status: 'not-needed',
-          requestId: null,
-          detail: !needsSecret
-            ? 'No secret limit is needed when no secret is used.'
-            : 'Workers are not selected.',
-        }
-      : existingWorkersGrant?.grantId
-        ? {
-            step: 'grant-workers',
-            status: 'saved',
-            requestId: null,
-            detail:
-              'The secret is already limited to Workers at this address and these Workspaces.',
-          }
-        : {
-            step: 'grant-workers',
-            status: 'pending',
-            requestId: null,
-            detail:
-              'Makes sure the secret can be used only for Workers at this address and these Workspaces.',
-          };
+  const grantSteps = pendingGrantSteps(needsSecret, audiences);
+  const grantStep: ActivationStepRecord = existingPeopleGrant
+    ? {
+        ...grantSteps.grant,
+        status: 'saved',
+        detail:
+          'The secret is already limited to people and their agents at this address and these Workspaces.',
+      }
+    : grantSteps.grant;
+  const workersGrantStep: ActivationStepRecord = existingWorkersGrant
+    ? {
+        ...grantSteps['grant-workers'],
+        status: 'saved',
+        detail: 'The secret is already limited to Workers at this address and these Workspaces.',
+      }
+    : grantSteps['grant-workers'];
 
   const allChosenGrantsPresent =
     !needsSecret ||
@@ -893,6 +975,9 @@ export function createInitialActivationState(
     staleReason: inspectRevisionMismatch
       ? 'Another Server catalog change finished while you were reviewing. Run Check proposal again before continuing.'
       : null,
+    reviewedEntry: options.inspect ? reviewedEntryFromInspect(options.inspect) : { found: false },
+    pendingSelection: null,
+    sentRequest: null,
     steps: {
       stage: stageStep,
       secret: secretStep,
@@ -1025,37 +1110,253 @@ export function classifyReadActionError(
   return { kind: 'unknown', workspaceId: expectedWorkspaceId, requestId };
 }
 
-/** Inspection describes the current Server. Only the original command can settle a step or advance the reviewed revision. */
+const CATALOG_CHANGED = 'The Server catalog or Policy changed. Check the proposal again.';
+
+/** The entry an inspection returned, including every retained version digest. */
+export function reviewedEntryFromInspect(inspect: ConnectorInspectOutput): ReviewedConnectorEntry {
+  const binding = inspect.entry.binding;
+  return {
+    found: true,
+    removed: inspect.entry.removed,
+    currentDigest: inspect.entry.currentDigest,
+    binding: binding
+      ? {
+          revision: binding.revision,
+          enabled: binding.enabled,
+          connection: plainConnection(binding.connection),
+        }
+      : null,
+    versionDigests: inspect.versions.map((version) => version.digest),
+  };
+}
+
+function plainConnection(connection: ReviewedConnectorConnection): ReviewedConnectorConnection {
+  return {
+    kind: 'http-openapi',
+    connectionId: connection.connectionId,
+    endpoint: connection.endpoint,
+    accountId: connection.accountId,
+    connectionValues: { ...connection.connectionValues },
+    workspaceIds: [...connection.workspaceIds],
+    audiences: { people: connection.audiences.people, workers: connection.audiences.workers },
+    grants: {
+      ...(connection.grants.people ? { people: { secret: connection.grants.people.secret } } : {}),
+      ...(connection.grants.workers
+        ? { workers: { secret: connection.grants.workers.secret } }
+        : {}),
+    },
+  };
+}
+
+function sameDigestList(left: readonly string[], right: readonly string[]): boolean {
+  if (left.length !== right.length) return false;
+  const sortedLeft = [...left].sort();
+  const sortedRight = [...right].sort();
+  return sortedLeft.every((digest, index) => digest === sortedRight[index]);
+}
+
+function sameReviewedEntry(left: ReviewedConnectorEntry, right: ReviewedConnectorEntry): boolean {
+  if (!left.found || !right.found) return left.found === right.found;
+  if (
+    left.removed !== right.removed ||
+    left.currentDigest !== right.currentDigest ||
+    !sameDigestList(left.versionDigests, right.versionDigests)
+  ) {
+    return false;
+  }
+  if (left.binding === right.binding) return true;
+  if (!left.binding || !right.binding) return false;
+  return (
+    left.binding.revision === right.binding.revision &&
+    left.binding.enabled === right.binding.enabled &&
+    canonicalJsonText(plainConnection(left.binding.connection)) ===
+      canonicalJsonText(plainConnection(right.binding.connection))
+  );
+}
+
+function withVersion(entry: ReviewedConnectorEntry, versionDigest: string): ReviewedConnectorEntry {
+  if (!entry.found || entry.versionDigests.includes(versionDigest)) return entry;
+  return { ...entry, versionDigests: [...entry.versionDigests, versionDigest] };
+}
+
+/** Entry a stage of this version can leave. A removed entry has no such entry. */
+function stageEffect(
+  base: ReviewedConnectorEntry,
+  versionDigest: string
+): ReviewedConnectorEntry | null {
+  if (base.found && base.removed) return null;
+  if (!base.found) {
+    return {
+      found: true,
+      removed: false,
+      currentDigest: null,
+      binding: null,
+      versionDigests: [versionDigest],
+    };
+  }
+  return withVersion(base, versionDigest);
+}
+
+/**
+ * Entry a select of this version and connection can leave.
+ * Binding revision follows Core: it increases when the digest, the enabled flag,
+ * or the canonical connection changes, and it stays when all three are already the same.
+ */
+function selectEffect(
+  base: ReviewedConnectorEntry,
+  versionDigest: string,
+  connection: ReviewedConnectorConnection
+): ReviewedConnectorEntry | null {
+  if (!base.found || base.removed || !base.versionDigests.includes(versionDigest)) return null;
+  const previous = base.binding;
+  const sent = plainConnection(connection);
+  const already =
+    previous?.enabled === true &&
+    base.currentDigest === versionDigest &&
+    canonicalJsonText(plainConnection(previous.connection)) === canonicalJsonText(sent);
+  return {
+    found: true,
+    removed: false,
+    currentDigest: versionDigest,
+    versionDigests: base.versionDigests,
+    binding: already
+      ? previous
+      : { enabled: true, revision: (previous?.revision ?? 0) + 1, connection: sent },
+  };
+}
+
+/** Baseline after a stage answer. The answered effect replaces the entry the review showed. */
+export function reviewedEntryAfterStage(
+  base: ReviewedConnectorEntry,
+  versionDigest: string
+): ReviewedConnectorEntry {
+  return stageEffect(base, versionDigest) ?? base;
+}
+
+/** Baseline after a select answer. The read set is not part of this answer. */
+export function reviewedEntryAfterSelect(
+  base: ReviewedConnectorEntry,
+  versionDigest: string,
+  connection: ReviewedConnectorConnection
+): ReviewedConnectorEntry {
+  return selectEffect(base, versionDigest, connection) ?? base;
+}
+
+function sameReadSetAsideFromRevision(left: ConfigReadSet, right: ConfigReadSet): boolean {
+  return sameConfigReadSet({ ...left, expectedRevision: right.expectedRevision }, right);
+}
+
+/** The connection a person chose for one checked proposal. */
+export interface ChosenConnection {
+  readonly preview: ProjectedConnectorPreview;
+  readonly expectedWorkspaceIds: readonly string[];
+  readonly expectedAccountId: string;
+  readonly expectedConnectionId: string;
+  readonly expectedConnectionValues: Readonly<Record<string, string>>;
+  readonly expectedAudiences?: SelectedAudiences | undefined;
+}
+
+function connectionFromCheck(
+  state: ActivationRunState,
+  input: ChosenConnection
+): ReviewedConnectorConnection {
+  const audiences = input.expectedAudiences ?? DEFAULT_AUDIENCES;
+  const grants: ReviewedConnectorConnection['grants'] =
+    input.preview.authentication.kind === 'none'
+      ? {}
+      : {
+          ...(audiences.people && state.peopleGrantId
+            ? { people: { secret: state.peopleGrantId } }
+            : {}),
+          ...(audiences.workers && state.workersGrantId
+            ? { workers: { secret: state.workersGrantId } }
+            : {}),
+        };
+  return plainConnection({
+    kind: 'http-openapi',
+    connectionId: input.expectedConnectionId,
+    endpoint: input.preview.endpoint,
+    accountId: input.expectedAccountId,
+    connectionValues: input.expectedConnectionValues,
+    workspaceIds: input.expectedWorkspaceIds,
+    audiences,
+    grants,
+  });
+}
+
+function catalogReason(
+  state: ActivationRunState,
+  live: ReviewedConnectorEntry,
+  reviewed: ConfigReadSet,
+  current: ConfigReadSet,
+  sentConnection: ReviewedConnectorConnection
+): string | null {
+  const revisionChanged = reviewed.expectedRevision !== current.expectedRevision;
+  const liveIsBase = sameReviewedEntry(live, state.reviewedEntry);
+  const selectAnswered =
+    state.steps.select.status === 'saved' && state.steps.select.requestId !== null;
+  if (selectAnswered) return liveIsBase ? null : CATALOG_CHANGED;
+
+  const stageUnknown = state.steps.stage.status === 'unknown';
+  const selectUnknown = state.steps.select.status === 'unknown';
+  if (stageUnknown || selectUnknown) {
+    const effect = stageUnknown
+      ? stageEffect(state.reviewedEntry, state.declarationDigest)
+      : selectEffect(
+          state.reviewedEntry,
+          state.pendingSelection?.versionDigest ??
+            state.stagedVersionDigest ??
+            state.declarationDigest,
+          sentConnection
+        );
+    const liveIsEffect = effect !== null && sameReviewedEntry(live, effect);
+    if (!revisionChanged && liveIsBase) return null;
+    if (revisionChanged && liveIsEffect) return null;
+    return CATALOG_CHANGED;
+  }
+
+  const secretOrGrantUnknown =
+    state.steps.secret.status === 'unknown' ||
+    state.steps.grant.status === 'unknown' ||
+    state.steps['grant-workers'].status === 'unknown';
+  if ((secretOrGrantUnknown && revisionChanged) || revisionChanged || !liveIsBase) {
+    return CATALOG_CHANGED;
+  }
+  return null;
+}
+
+/** Inspection describes the current Server. Only the original command can settle a step or advance the reviewed entry. */
 export function reconcileActivationFromLiveState(
   state: ActivationRunState,
-  input: {
-    readonly preview: ProjectedConnectorPreview;
+  input: ChosenConnection & {
     readonly inspect: ConnectorInspectOutput | null;
     readonly inspectStatus: ServerInspectStatus;
     readonly serverReadSet: ConfigReadSet | null;
-    readonly expectedWorkspaceIds: readonly string[];
-    readonly expectedAccountId: string;
-    readonly expectedConnectionId: string;
-    readonly expectedConnectionValues: Readonly<Record<string, string>>;
-    readonly expectedAudiences?: SelectedAudiences | undefined;
     readonly connectionCheckedByCore: boolean;
+    /** Inspect said the entry was missing, but the following list still contained it. */
+    readonly listedDespiteMiss?: boolean | undefined;
   }
 ): ActivationRunState {
   const { preview, inspect, inspectStatus, serverReadSet } = input;
   const expectedAudiences = input.expectedAudiences ?? DEFAULT_AUDIENCES;
-  const current = inspect?.readSet ?? serverReadSet;
-  const coherent =
+  const current = inspectStatus === 'found' ? (inspect?.readSet ?? null) : serverReadSet;
+  const agreed =
     inspectStatus !== 'failed' &&
+    input.listedDespiteMiss !== true &&
     current !== null &&
     preview.readSet !== null &&
     sameConfigReadSet(current, preview.readSet);
+  if (!agreed) {
+    return { ...state, inspection: null };
+  }
 
   const alreadyStaged =
     (inspectStatus === 'found' &&
       (inspect?.versions.some((version) => version.digest === state.declarationDigest) ?? false)) ||
-    preview.coreActivationSteps.some((s) => s.step === 'stage' && s.status === 'committed');
+    preview.coreActivationSteps.some(
+      (step) => step.step === 'stage' && step.status === 'committed'
+    );
 
-  // Require the full inspected binding (not a partial preview summary) to prove exact selection.
   const inspectedSelection =
     inspectStatus === 'found' ? currentSelectionFromInspect(inspect) : null;
   const peopleGrantMatches =
@@ -1082,16 +1383,11 @@ export function reconcileActivationFromLiveState(
     peopleGrantMatches &&
     workersGrantMatches;
 
-  const reviewed = state.observedReadSet;
-  const unchangedContext =
-    reviewed !== null &&
-    current !== null &&
-    sameConfigReadSet({ ...reviewed, expectedRevision: current.expectedRevision }, current);
-  // An inspected result never settles an unanswered request or supplies its next base.
-  const awaitingAnswer =
-    (state.steps.stage.status === 'unknown' && alreadyStaged) ||
-    ((state.steps.select.status === 'unknown' || state.steps.select.status === 'saved') &&
-      selectionMatches);
+  const live =
+    inspectStatus === 'found' && inspect
+      ? reviewedEntryFromInspect(inspect)
+      : { found: false as const };
+  const sentConnection = state.pendingSelection?.connection ?? connectionFromCheck(state, input);
   let computedStaleReason: string | null = null;
   if (
     preview.proposalDigest !== state.proposalDigest ||
@@ -1099,16 +1395,23 @@ export function reconcileActivationFromLiveState(
   ) {
     computedStaleReason = 'The checked definition changed. Check the proposal again.';
   } else if (
-    !coherent ||
-    !unchangedContext ||
-    (!awaitingAnswer && reviewed?.expectedRevision !== current?.expectedRevision)
+    state.observedReadSet === null ||
+    !sameReadSetAsideFromRevision(state.observedReadSet, current)
   ) {
-    computedStaleReason = 'The Server catalog or Policy changed. Check the proposal again.';
-  } else if (preview.selectionHeld) {
+    computedStaleReason = CATALOG_CHANGED;
+  } else {
+    computedStaleReason = catalogReason(
+      state,
+      live,
+      state.observedReadSet,
+      current,
+      sentConnection
+    );
+  }
+  if (!computedStaleReason && preview.selectionHeld) {
     computedStaleReason =
       'Policy restrictions now hold this change. Review the holding rules before trying again.';
   }
-
   if (
     !computedStaleReason &&
     expectedAudiences.people &&
@@ -1137,11 +1440,263 @@ export function reconcileActivationFromLiveState(
   }
   return {
     ...state,
-    inspection: coherent
-      ? { selection: inspectedSelection, selectionMatches, staged: alreadyStaged }
-      : null,
+    inspection: { selection: inspectedSelection, selectionMatches, staged: alreadyStaged },
     staleReason: state.staleReason ?? computedStaleReason,
   };
+}
+
+/** Shown when a check cannot prove one baseline. Writes stay closed until a later coherent check. */
+export const PROPOSAL_CHECK_UNVERIFIED =
+  'OpenKit could not verify the current Server settings. Check the proposal again.';
+
+/** Shown when the compiled proposal may be read and nothing may be sent. */
+export const PROPOSAL_READ_ONLY_NOTICE =
+  'This check can show the proposal only. It cannot turn the system on.';
+
+/** What the Server holds for one entry, as inspection and the installed list tell it. */
+export interface LiveServerEntry {
+  readonly inspectStatus: ServerInspectStatus;
+  readonly inspect: ConnectorInspectOutput | null;
+  readonly serverReadSet: ConfigReadSet | null;
+  readonly listedDespiteMiss: boolean;
+}
+
+/**
+ * What an answered proposal check may show. Only `activation` allows a write.
+ * `earlier` means that the answer proves no single Server state, so the earlier proposal stays.
+ */
+export function proposalCheckResult(
+  proposalReadSet: ConfigReadSet | null,
+  live: LiveServerEntry | 'refused'
+): 'activation' | 'read-only' | 'earlier' {
+  if (live === 'refused') return 'read-only';
+  if (live.inspectStatus === 'failed' || live.listedDespiteMiss || live.serverReadSet === null)
+    return 'earlier';
+  if (proposalReadSet === null) return 'read-only';
+  return sameConfigReadSet(live.serverReadSet, proposalReadSet) ? 'activation' : 'earlier';
+}
+
+const SENDING: Readonly<Record<ActivationStepKey, string>> = {
+  stage: 'Saving checked definition version…',
+  secret: 'Storing secret in the Server Vault…',
+  grant: 'Creating Server Vault permission for people and their agents in the chosen Workspaces…',
+  'grant-workers': 'Creating Server Vault permission for Workers in the chosen Workspaces…',
+  select: 'Turning on reviewed outside system…',
+};
+
+const REFUSED: Readonly<Record<ActivationStepKey, string>> = {
+  stage: 'Could not save the definition version.',
+  secret: 'Could not store the secret in the Server Vault.',
+  grant:
+    "OpenKit hasn't confirmed permission for people and their agents. Check this request before turning the system on.",
+  'grant-workers':
+    "OpenKit hasn't confirmed permission for Workers. Check this request before turning the system on.",
+  select: 'Could not turn on this outside system.',
+};
+
+function withStep(
+  state: ActivationRunState,
+  step: ActivationStepKey,
+  record: Partial<ActivationStepRecord>,
+  patch: Partial<ActivationRunState> = {}
+): ActivationRunState {
+  return {
+    ...state,
+    inspection: null,
+    ...patch,
+    steps: { ...state.steps, [step]: { ...state.steps[step], ...record } },
+  };
+}
+
+/** The next write of this review, or null when no step can be sent. */
+export function nextActivationRequest(
+  state: ActivationRunState,
+  chosen: ChosenConnection & { readonly declaration: ConnectorDeclaration },
+  requestId: string
+): ActivationRequest | null {
+  const { preview, declaration } = chosen;
+  const step = STEP_ORDER.find((key) => state.steps[key].status === 'pending');
+  if (!step || state.observedReadSet === null) return null;
+  const connection = connectionFromCheck(state, chosen);
+  const versionDigest = state.stagedVersionDigest ?? preview.declarationDigest;
+  const entry = {
+    catalogScope: { kind: 'server' as const },
+    entryId: preview.entryId,
+    expectedReadSet: state.observedReadSet,
+    expectedProposalDigest: preview.proposalDigest,
+    requestId,
+  };
+  switch (step) {
+    case 'stage':
+      return { step, body: { ...entry, proposedEndpoint: preview.endpoint, declaration } };
+    case 'secret':
+      return { step, body: { requestId, destinations: [new URL(preview.endpoint).origin] } };
+    case 'grant':
+    case 'grant-workers': {
+      if (
+        !state.secretReferenceId ||
+        !state.secretVersion ||
+        preview.authentication.kind === 'none'
+      )
+        return null;
+      const { audiences: _audiences, grants: _grants, ...target } = connection;
+      return {
+        step,
+        body: {
+          requestId,
+          referenceId: state.secretReferenceId,
+          connectorTarget: {
+            entryId: preview.entryId,
+            versionDigest,
+            expectedVersion: state.secretVersion,
+            slot: 'secret',
+            audience: step === 'grant' ? 'people' : 'workers',
+            authentication: preview.authentication,
+            connection: { ...target, workspaceIds: [...target.workspaceIds] },
+          },
+        },
+      };
+    }
+    case 'select': {
+      // Never select an audience whose required permission is not confirmed.
+      const { audiences, grants } = connection;
+      if (
+        preview.authentication.kind !== 'none' &&
+        ((audiences.people && !grants.people) || (audiences.workers && !grants.workers))
+      )
+        return null;
+      return {
+        step,
+        body: {
+          ...entry,
+          confirmedVersionHeaders: uniqueConfirmedVersionHeaders(preview),
+          versionDigest,
+          connection: { ...connection, workspaceIds: [...connection.workspaceIds] },
+        },
+      };
+    }
+  }
+}
+
+/** State while one write waits for its answer. A repeat, and every secret, can be sent only once. */
+export function activationWhileSending(
+  state: ActivationRunState,
+  request: ActivationRequest,
+  repeat: boolean
+): ActivationRunState {
+  return withStep(
+    state,
+    request.step,
+    { status: 'running', requestId: request.body.requestId, detail: SENDING[request.step] },
+    {
+      sentRequest: repeat || request.step === 'secret' ? null : request,
+      ...(request.step === 'select' ? { pendingSelection: request.body } : {}),
+    }
+  );
+}
+
+/** State after the Server confirmed one write. Only this advances what the review holds. */
+export function activationAfterAnswer(
+  state: ActivationRunState,
+  answer: ActivationAnswer
+): ActivationRunState {
+  const saved = (detail: string, patch: Partial<ActivationRunState>) =>
+    withStep(state, answer.step, { status: 'saved', detail }, { sentRequest: null, ...patch });
+  switch (answer.step) {
+    case 'stage': {
+      const { body, output } = answer;
+      if (
+        !body.expectedReadSet ||
+        output.versionDigest !== state.declarationDigest ||
+        !output.readSet.expectedRevision ||
+        output.readSet.expectedRevision === body.expectedReadSet.expectedRevision ||
+        !sameReadSetAsideFromRevision(body.expectedReadSet, output.readSet)
+      )
+        return withStep(
+          state,
+          'stage',
+          {
+            status: 'unknown',
+            detail: 'The Server result does not match the reviewed definition.',
+          },
+          { sentRequest: null }
+        );
+      return saved(
+        `Saved version ${shortDigest(output.versionDigest)} at catalog revision ${output.revision}.`,
+        {
+          stagedVersionDigest: output.versionDigest,
+          observedReadSet: output.readSet,
+          reviewedEntry: reviewedEntryAfterStage(state.reviewedEntry, output.versionDigest),
+        }
+      );
+    }
+    case 'secret':
+      return saved('Secret stored in Server Vault.', {
+        secretReferenceId: answer.output.referenceId,
+        secretVersion: answer.output.currentVersion,
+      });
+    case 'grant':
+      return saved(
+        `Permission ${answer.output.grantId} was saved for people and their agents at this version and address.`,
+        { peopleGrantId: answer.output.grantId }
+      );
+    case 'grant-workers':
+      return saved(
+        `Permission ${answer.output.grantId} was saved for Workers at this version and address.`,
+        { workersGrantId: answer.output.grantId }
+      );
+    case 'select':
+      return saved(
+        `Turned on at catalog revision ${answer.output.revision}. Policy still decides each call.`,
+        {
+          reviewedEntry: reviewedEntryAfterSelect(
+            state.reviewedEntry,
+            answer.body.versionDigest,
+            answer.body.connection
+          ),
+        }
+      );
+  }
+}
+
+/**
+ * State after a write failed. A refusal of a repeat proves nothing about the first delivery,
+ * so only the refusal of a first delivery settles the step, and then the review is out of date.
+ */
+export function activationAfterFailure(
+  state: ActivationRunState,
+  step: ActivationStepKey,
+  error: unknown,
+  repeat: boolean
+): ActivationRunState {
+  const kind = classifyActivationError(error);
+  const secretVersion = refusedSecretVersion(error);
+  if (repeat || (kind === 'unknown' && secretVersion === null)) {
+    // These two codes answer the delivery, so the same request cannot settle anything more.
+    const answered =
+      error instanceof ApiCallError &&
+      ['recovery_required', 'idempotency_key_conflict'].includes(error.code ?? '');
+    return withStep(
+      state,
+      step,
+      { status: 'unknown', detail: 'OpenKit cannot confirm whether this step finished.' },
+      answered ? { sentRequest: null } : {}
+    );
+  }
+  const message =
+    secretVersion !== null
+      ? `Someone else replaced this secret. The Server reported version ${secretVersion}. No permission was created by this request. Check the proposal again and review the secret.`
+      : kind === 'denied'
+        ? 'OpenKit refused this change. Ask a Server administrator to check your access and Policy restrictions.'
+        : kind === 'stale'
+          ? CATALOG_CHANGED
+          : `${REFUSED[step]} Check the proposal again.`;
+  return withStep(
+    state,
+    step,
+    { status: 'failed', detail: message },
+    { staleReason: message, sentRequest: null }
+  );
 }
 
 /** Human-readable blocker preventing activation, or `null` when ready to run the next step. */
