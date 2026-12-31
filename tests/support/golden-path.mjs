@@ -25,7 +25,11 @@ import {
 } from './golden-path-restore.mjs';
 import { checkWorkerProof, createWorkerProof, VAULT_KEY_PATH } from './golden-path-worker.mjs';
 
-const root = path.join(process.env.RUNNER_TEMP ?? '/tmp', 'golden-path');
+const mode = process.argv[2];
+const temporary = process.env.RUNNER_TEMP ?? '/tmp';
+/** Each self-check has its own directory, because evidence is never overwritten. It stays after a failure. */
+const selfCheckRoot = mode === 'self-check' ? await newSelfCheckRoot() : null;
+const root = path.join(selfCheckRoot ?? temporary, 'golden-path');
 const evidence = `${root}-evidence`;
 const appPort = 18080;
 const appServer = loopbackAppServer(appPort);
@@ -45,6 +49,12 @@ let calls = 0;
 let waitingRequests = 0;
 const observedThreads = [];
 const observedTurns = [];
+
+/** Creates the directory of one self-check. */
+async function newSelfCheckRoot() {
+  await fs.mkdir(temporary, { recursive: true });
+  return fs.mkdtemp(path.join(temporary, 'golden-path-self-check-'));
+}
 
 /** Fail before any host effect outside a disposable GitHub-hosted runner. */
 function validate() {
@@ -2003,7 +2013,6 @@ async function selfCheck() {
   }
 }
 
-const mode = process.argv[2];
 if (mode === 'self-check') {
   await checkPreparationObservation();
   await checkTurnCaptureRetry();
@@ -2038,6 +2047,7 @@ if (mode === 'self-check') {
     },
   });
   await selfCheck();
+  await fs.rm(selfCheckRoot, { recursive: true });
 } else {
   validate();
   if (mode === 'package') await bundle();
