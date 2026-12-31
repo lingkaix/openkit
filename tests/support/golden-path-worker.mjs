@@ -11,7 +11,6 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { selectReviewedWriteReadSet } from '../../packages/app-api-schemas/src/config-read-set.ts';
 
 const AGENT = 'agent_pi';
@@ -287,25 +286,55 @@ export function createWorkerProof() {
   }
 
   /** What Core accepted of the files of one Turn: these lines at the end of one file, nothing else. */
-  function collected({ data, workspaceId, turnId }, lines) {
-    const file = path.join(data, 'workspaces', workspaceId, 'db', `ws_${workspaceId}.gen_1.sqlite`);
-    const db = new DatabaseSync(file, { readOnly: true });
-    let accepted;
-    try {
-      accepted = db
-        .prepare(
-          `SELECT candidate FROM workspace_snapshot_collections
-           WHERE workspace_id = ? AND json_extract(identity_json, '$.turnId') = ?
-             AND candidate IS NOT NULL`
+  async function collected({ asOwner, workspaceId, threadId, turnId }, lines) {
+    const accepted = [];
+    let cursor;
+    do {
+      const page = await asOwner('audit.workspace-list', {
+        workspaceId,
+        turnId,
+        limit: 100,
+        ...(cursor ? { cursor } : {}),
+      });
+      // `collectionAudit` writes this summary with each collection. Only a candidate carries files.
+      accepted.push(
+        ...page.auditEvents.filter(
+          ({ action, outcome, summary }) =>
+            action === 'files.capture.published' &&
+            outcome === 'succeeded' &&
+            summary.startsWith('Published the files of a Worker (candidate, ')
         )
-        .all(workspaceId, turnId);
-    } finally {
-      db.close();
-    }
+      );
+      cursor = page.nextCursor;
+    } while (cursor);
     assert.equal(accepted.length, 1, 'Core must have accepted the files of the Turn once');
-    const change = Buffer.from(accepted[0].candidate).toString('utf8');
+
+    const { collectionId, patchPayload } = await asOwner('sync.turn-changes', {
+      workspaceId,
+      threadId,
+      turnId,
+    });
+    assert.equal(
+      collectionId,
+      accepted[0].resource,
+      'The files that Core shows for the Turn must be the files that it accepted'
+    );
+    assert.ok(patchPayload, 'Core must show the change of the Turn');
+    const change = patchPayload.text;
     checkChange(change, lines);
-    return { file: REPOSITORY_FILE, lines, digest: sha256(change) };
+
+    const { items } = await asOwner('sync.change-set-list', { workspaceId });
+    const recorded = items.filter(({ evidenceRefs }) =>
+      evidenceRefs.some(({ kind, ref }) => kind === 'workspace-collection' && ref === collectionId)
+    );
+    assert.equal(recorded.length, 1, 'The accepted files must have one change set');
+    const digest = sha256(change);
+    assert.equal(
+      recorded[0].bundle?.digest,
+      `sha256:${digest}`,
+      'The change that Core shows must be all that it accepted'
+    );
+    return { file: REPOSITORY_FILE, lines, digest };
   }
 
   /** No file below a directory holds the value of the secret. */
@@ -336,10 +365,24 @@ export function createWorkerProof() {
     answer,
     setUp,
     /** Proves both Turns from what Core keeps and from the logs of the two processes. */
-    async prove({ data, workspaceId, turnIds: [first, second], logs }) {
+    async prove({
+      data,
+      workspaceId,
+      threadId,
+      turnIds: [first, second],
+      logs,
+      operation,
+      ownerCredentials,
+    }) {
+      const turnOf = (turnId) => ({
+        asOwner: (id, input) => operation(id, input, true, ownerCredentials),
+        workspaceId,
+        threadId,
+        turnId,
+      });
       const changes = [
-        collected({ data, workspaceId, turnId: first }, [FIRST_CHANGE]),
-        collected({ data, workspaceId, turnId: second }, [FIRST_CHANGE, SECOND_CHANGE]),
+        await collected(turnOf(first), [FIRST_CHANGE]),
+        await collected(turnOf(second), [FIRST_CHANGE, SECOND_CHANGE]),
       ];
       await assertNoSecretBelow(data);
       for (const text of logs) assert.ok(!text.includes(secret), 'A log holds the secret');
@@ -373,6 +416,96 @@ async function runFirstCommand(ends) {
     return said;
   } finally {
     await fs.rm(place, { recursive: true, force: true });
+  }
+}
+
+/** Shows that the proof takes the files that Core accepted once and shows in full, and nothing else. */
+async function checkAcceptedFiles(proof, texts) {
+  const owner = { cookie: 'session=golden-self-check' };
+  const place = { workspaceId: 'golden-workspace', threadId: 'golden-thread' };
+  const published = (collectionId, outcome = 'candidate') => ({
+    action: 'files.capture.published',
+    outcome: 'succeeded',
+    resource: collectionId,
+    summary: `Published the files of a Worker (${outcome}, sha256:${sha256(collectionId)}).`,
+  });
+  /** What Core holds of both Turns. A collection without files is in the Audit too, and does not count. */
+  const kept = () =>
+    Object.fromEntries(
+      Object.entries(texts).map(([turnId, text]) => [
+        turnId,
+        {
+          auditPages: [
+            [published(`${turnId}-files`)],
+            [published(`${turnId}-nothing-new`, 'no_new_head')],
+          ],
+          shown: { collectionId: `${turnId}-files`, patchPayload: { text } },
+          changeSets: [
+            {
+              evidenceRefs: [{ kind: 'workspace-collection', ref: `${turnId}-files` }],
+              bundle: { digest: `sha256:${sha256(text)}` },
+            },
+          ],
+        },
+      ])
+    );
+  const data = await fs.mkdtemp(path.join(tmpdir(), 'golden-worker-data-'));
+  const prove = (turns) =>
+    proof.prove({
+      ...place,
+      data,
+      turnIds: Object.keys(turns),
+      logs: [],
+      ownerCredentials: owner,
+      operation: async (id, input, _retain, credentials) => {
+        assert.equal(credentials, owner, 'Only the owner reads the files');
+        assert.equal(input.workspaceId, place.workspaceId);
+        if (id === 'sync.change-set-list')
+          return { items: Object.values(turns).flatMap(({ changeSets }) => changeSets) };
+        const turn = turns[input.turnId];
+        if (id === 'sync.turn-changes') return turn.shown;
+        assert.equal(id, 'audit.workspace-list');
+        const page = Number(input.cursor ?? 0);
+        return {
+          auditEvents: turn.auditPages[page],
+          nextCursor: page + 1 < turn.auditPages.length ? String(page + 1) : null,
+        };
+      },
+    });
+  try {
+    const { changes } = await prove(kept());
+    assert.deepEqual(
+      changes.map(({ digest }) => digest),
+      Object.values(texts).map(sha256)
+    );
+    const once = /accepted the files of the Turn once/;
+    for (const [name, spoil, reason] of [
+      ['two accepted, one change set', (t) => t.auditPages[0].push(published('again')), once],
+      ['a second one on a later page', (t) => t.auditPages[1].push(published('again')), once],
+      ['nothing accepted', (t) => t.auditPages[0].pop(), once],
+      [
+        'other files shown',
+        (t) => {
+          t.shown.collectionId = 'other-files';
+          t.changeSets[0].evidenceRefs[0].ref = 'other-files';
+        },
+        /must be the files that it accepted/,
+      ],
+      [
+        'another digest',
+        (t) => {
+          t.changeSets[0].bundle.digest = `sha256:${sha256('other')}`;
+        },
+        /must be all that it accepted/,
+      ],
+    ])
+      for (const turnId of Object.keys(texts)) {
+        const turns = kept();
+        spoil(turns[turnId]);
+        await assert.rejects(prove(turns), reason, `${name} in the ${turnId} Turn must stop`);
+      }
+  } finally {
+    await fs.rm(data, { recursive: true, force: true });
   }
 }
 
@@ -466,6 +599,11 @@ export async function checkWorkerProof() {
   ])
     assert.throws(() => checkChange(wrong, [FIRST_CHANGE]), assert.AssertionError);
 
+  await checkAcceptedFiles(proof, {
+    first: change(kept, `+${FIRST_CHANGE}`),
+    second: change(kept, `+${FIRST_CHANGE}`, `+${SECOND_CHANGE}`),
+  });
+
   assert.throws(() => proof.answer('worker-first', 0, { messages: [] }), /name the Skill/);
   assert.throws(() => proof.answer('worker-first', 1, told('no rule')), /Skill must be readable/);
   assert.throws(() => proof.answer('worker-first', 1, told(proof.secret)), /never see the secret/);
@@ -480,6 +618,6 @@ export async function checkWorkerProof() {
     /works on the changed file/
   );
   console.log(
-    'Golden path Worker self-check PASS: Skill, repository, secret, network, change, second message, leaks'
+    'Golden path Worker self-check PASS: Skill, repository, secret, network, change, accepted files, second message, leaks'
   );
 }
