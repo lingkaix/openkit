@@ -5,6 +5,10 @@ import { pipeline } from 'node:stream/promises';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { measureCanonicalFile } from '@openkit/storage';
 import { type Header, type Pack, pack } from 'tar-stream';
+import {
+  ControlStoreBusyError,
+  isTemporaryStorageRefusal,
+} from '../storage/control-store-errors.js';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
 import {
   readDataRootLayoutMarker,
@@ -314,6 +318,7 @@ export async function verifyKeptWorkspace(input: {
     )
       throw new Error('The archive of the damaged state is not the one that Core kept.');
   } catch (cause) {
+    if (isTemporaryStorageRefusal(cause)) throw new ControlStoreBusyError({ cause });
     throw new WorkerTaskError(
       'recovery_required',
       'The copy that Core kept of the replaced Workspace cannot be verified, so the replaced Workspace stays.',

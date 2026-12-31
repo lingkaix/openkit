@@ -8,6 +8,7 @@ import type { WaitingResults } from '../runtime/turn-execution.js';
 import {
   ControlStoreNoSpaceError,
   isControlStoreUnavailableError,
+  isTemporaryStorageRefusal,
 } from '../storage/control-store-errors.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 
@@ -182,18 +183,13 @@ export function refuseScope(dataRoot: string, failure: ScopeAdmissionFailure): v
   }
   const key = `${failure.scope}:${failure.id}:${failure.check === 'index' ? 'index' : 'authority'}`;
   if (failure.check === 'retired' || !failures.has(key)) {
-    const derivedCategory =
-      failure.reasonCategory === undefined &&
-      failure.check !== 'index' &&
-      failure.check !== 'retired'
-        ? deriveScopeFailureCategory(failure.cause)
-        : failure.reasonCategory;
-    failures.set(
-      key,
-      derivedCategory !== undefined && failure.reasonCategory === undefined
-        ? { ...failure, reasonCategory: derivedCategory }
-        : failure
-    );
+    let reasonCategory = failure.reasonCategory;
+    if (failure.check !== 'index' && failure.check !== 'retired') {
+      // A database in use says nothing about the data, whatever the failed step would conclude.
+      if (isTemporaryStorageRefusal(failure.cause)) reasonCategory = 'unavailable';
+      else reasonCategory ??= deriveScopeFailureCategory(failure.cause);
+    }
+    failures.set(key, reasonCategory === undefined ? failure : { ...failure, reasonCategory });
   }
 }
 
@@ -347,7 +343,9 @@ export function withScopeAdmissionReadiness(
           failure.detail === 'unpublished-candidate-kept'
             ? failure.reasonCategory === 'unsupported'
               ? ' A Workspace that was being created could not be checked because it uses a newer storage format; its files are kept.'
-              : ' A Workspace that was being created could not be checked because its files could not be read; its files are kept. Make the files readable, then start Core again.'
+              : failure.reasonCategory === 'unavailable'
+                ? ' A Workspace that was being created could not be checked because its database is in use by another process; its files are kept. End that use, then start Core again.'
+                : ' A Workspace that was being created could not be checked because its files could not be read; its files are kept. Make the files readable, then start Core again.'
             : '';
         return {
           code:
