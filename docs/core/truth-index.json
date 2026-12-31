@@ -5191,43 +5191,43 @@
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/hosts-storage-contract.test.ts",
       "to": "C-H1",
-      "source": "apps/nanocore/src/storage/hosts-storage-contract.test.ts:471"
+      "source": "apps/nanocore/src/storage/hosts-storage-contract.test.ts:467"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/hosts-storage-contract.test.ts",
       "to": "C-H2",
-      "source": "apps/nanocore/src/storage/hosts-storage-contract.test.ts:369"
+      "source": "apps/nanocore/src/storage/hosts-storage-contract.test.ts:365"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/hosts-storage-contract.test.ts",
       "to": "C-H4",
-      "source": "apps/nanocore/src/storage/hosts-storage-contract.test.ts:481"
+      "source": "apps/nanocore/src/storage/hosts-storage-contract.test.ts:477"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts",
       "to": "C-J1",
-      "source": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts:1750"
+      "source": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts:1555"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts",
       "to": "C-J2",
-      "source": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts:1769"
+      "source": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts:1574"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts",
       "to": "C-S12",
-      "source": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts:1132"
+      "source": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts:937"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts",
       "to": "C-S7",
-      "source": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts:3468"
+      "source": "apps/nanocore/src/storage/shared-sandbox-lifecycle.contract.test.ts:3266"
     },
     {
       "kind": "test-tag",
