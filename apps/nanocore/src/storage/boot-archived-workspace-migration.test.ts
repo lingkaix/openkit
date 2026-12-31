@@ -43,6 +43,12 @@ import {
 } from '../test-support/core-process.js';
 import { contentDigest, importFile } from '../test-support/workspace-content.js';
 import {
+  copyWorkspaceTree,
+  publishWorkspaceBackup,
+  verifyReadableBackup,
+  walkWorkspaceSourceForBackupSync,
+} from '../workspace/workspace-backup-files.js';
+import {
   admittedServerPolicyWithHead,
   readRestoreServerAuthority,
 } from '../workspace/workspace-restore-steps.js';
@@ -50,13 +56,13 @@ import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-s
 import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import {
-  fileWorkerCaptureWorkspaceBackup,
   fileWorkerStageWorkspaceRestoreTree,
   fileWorkerVerifyWorkspaceBackup,
   shutdownFileWorker,
 } from './file-worker-client.js';
 import {
   coreDbPath,
+  readDataRootLayoutMarker,
   workspaceGenerationPath,
   workspaceRestorePredecessorDir,
 } from './fs-layout.js';
@@ -542,16 +548,39 @@ it.each(['startup', 'confirmed restore'] as const)(
       const identity = { dataRoot, workspaceId, backupId };
       try {
         const client = getCoreStorageClient(dataRoot);
-        const sealed = await client.withWorkspaceFreeze(workspaceId, () =>
-          fileWorkerCaptureWorkspaceBackup({
-            ...identity,
-            sourceGeneration: source.generation,
-            capturedRevision: source.revision,
-            purpose: 'backup',
-            request: null,
-            createdAt: new Date().toISOString(),
-          })
-        );
+        // write-time-exception: historical 0018 backup made through the backup owners, as the 0018 build would produce it
+        const sealed = await client.withWorkspaceFreeze(workspaceId, async () => {
+          const selection = { ...identity, sourceGeneration: source.generation };
+          const walked = walkWorkspaceSourceForBackupSync(selection);
+          await publishWorkspaceBackup(
+            {
+              ...selection,
+              capturedRevision: source.revision,
+              purpose: 'backup',
+              request: null,
+              createdAt: new Date().toISOString(),
+            },
+            async (dir) => {
+              const { files } = await copyWorkspaceTree(walked, dir, undefined, 'backup');
+              return {
+                inventory: [...files],
+                directories: [...walked.directories],
+                omissions: [...walked.omissions],
+              };
+            },
+            (bundleDir) =>
+              verifyReadableBackup({
+                bundleDir,
+                expectedWorkspaceId: workspaceId,
+                expectedBackupId: backupId,
+                expectedDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+                expectedPurposes: ['backup'],
+                expectedSourceGeneration: source.generation,
+                expectedRequest: null,
+              })
+          );
+          return fileWorkerVerifyWorkspaceBackup(identity);
+        });
         await shutdownAllCoreStorageClients();
         const snapshot = join(sealed.bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH);
         expect(ratingEvidence(snapshot, turnId, requestId)).toEqual(before);
