@@ -266,19 +266,6 @@ export function isReservedPersonalWorkspaceInTx(
   return boundUser !== undefined;
 }
 
-function isWorkspaceVaultSealedInTx(tx: StorageReadTx, workspaceId: string): boolean {
-  const activeToken = tx.get<{ readonly ok: number }>(
-    `SELECT 1 AS ok
-     FROM openkit_access_tokens t
-     WHERE t.run_subject_json IS NOT NULL
-       AND t.revoked_at IS NULL
-       AND json_extract(t.run_subject_json, '$.lineage.workspaceId') = ?
-     LIMIT 1`,
-    workspaceId
-  );
-  return activeToken === undefined;
-}
-
 /** Refuses what was established about another Workspace, or before the last change of this one. */
 const examined =
   (guard: EdgeGuard<'Workspace'>): EdgeGuard<'Workspace'> =>
@@ -445,9 +432,6 @@ const canCommitPermanentDelete: EdgeGuard<'Workspace'> = ({ tx, current, evidenc
     evidence.closureVerified !== true
   ) {
     return 'verified absence of legal holds, a sealed backup, and a verified retention closure';
-  }
-  if (!isWorkspaceVaultSealedInTx(tx, current.workspace_id)) {
-    return 'an atomic Vault seal (RG-B5) committed in the same transaction';
   }
   return null;
 };

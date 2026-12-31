@@ -37,7 +37,6 @@ function token(id: string, route: Channel = channel): OpenKitAccessTokenRecord {
     ownerUserId: route.owner,
     issuerRef: { kind: 'user', id: route.owner },
     principalRef: { kind: 'integration', id, channel: channelBinding(route, connection) },
-    runSubject: null,
     scope: 'user',
     workspaceIds: [],
     status: 'active',

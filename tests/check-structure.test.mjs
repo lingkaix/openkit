@@ -659,6 +659,63 @@ test('observation intake rejects sizing a retired final record', () => {
   );
 });
 
+// Core 0019 retires openkit_access_tokens.run_subject_json; historical SQL and migration tests stay outside.
+test('NanoCore production and token fixture helper reject retired run-subject identifiers and seal barrel', () => {
+  const fixtureHelper = 'apps/nanocore/src/storage/test-support/worker-environment-fixture.ts';
+  const tokenRefusalJson = readFileSync(
+    new URL('../scripts/structure-refusals/token-run-subject.json', import.meta.url),
+    'utf8'
+  );
+  withTree(
+    {
+      'rules/token-run-subject.json': tokenRefusalJson,
+      'apps/nanocore/drizzle/core/0019_drop_unused_token_run_subject.sql':
+        'ALTER TABLE `openkit_access_tokens` DROP COLUMN `run_subject_json`;\n',
+      'apps/nanocore/src/storage/database-upgrade-admission.contract.test.ts':
+        "export const sql = 'SELECT run_subject_json FROM openkit_access_tokens';\n",
+      'apps/nanocore/src/auth/access-token.ts': 'export const prefix = "okt_";\n',
+      [fixtureHelper]: 'export const ok = 1;\n',
+    },
+    (root) => {
+      assert.doesNotThrow(() => analyzeStructure(root));
+      assert.doesNotThrow(() => loadStructureRefusals(join(root, 'rules')).checkNamed(root));
+    }
+  );
+
+  for (const identifier of [
+    'run_subject_json',
+    'runSubject',
+    'runSubjectJson',
+    'ControlAccessTokenRunSubjectSchema',
+  ]) {
+    withTree(
+      { 'apps/nanocore/src/auth/access-token.ts': `export const retired = '${identifier}';\n` },
+      (root) => {
+        assert.throws(() => analyzeStructure(root), new RegExp(`retired ${identifier}`));
+      }
+    );
+    withTree(
+      {
+        'rules/token-run-subject.json': tokenRefusalJson,
+        [fixtureHelper]: `export const retired = '${identifier}';\n`,
+      },
+      (root) => {
+        assert.throws(
+          () => loadStructureRefusals(join(root, 'rules')).checkNamed(root),
+          new RegExp(`retired ${identifier}`)
+        );
+      }
+    );
+  }
+
+  withTree({ 'apps/nanocore/src/vault/vault-derived-native.ts': 'export {};\n' }, (root) => {
+    assert.throws(
+      () => analyzeStructure(root),
+      /retired apps\/nanocore\/src\/vault\/vault-derived-native\.ts/
+    );
+  });
+});
+
 test('missing docs/core/module-map.json fails closed and names the file and owner', () => {
   withTree(
     {

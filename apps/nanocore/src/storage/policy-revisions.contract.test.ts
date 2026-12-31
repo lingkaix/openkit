@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { hashOpenKitAccessTokenSecret } from '../auth/access-token.js';
 import type { Actor } from '../auth/identity.js';
+import { insertOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { acquireDataRootLock } from '../bootstrap/lock.js';
 import {
   createConfigurationRevisionRegistry,
@@ -195,20 +196,22 @@ function createHarness(options?: {
       .run(sessionId, expiresAt, `tok_${sessionId}`, Date.parse(PAST), Date.parse(PAST), userId);
   }
 
-  for (const [tokenId, ownerUserId, expiresAt] of [
-    [adminTokenId, adminUserId, tokenExpiresAtIso],
-    [secondAdminTokenId, secondAdminUserId, FAR_FUTURE],
-  ] as const) {
-    fixture.core
-      .prepare(
-        `INSERT INTO openkit_access_tokens (
-           token_id, token_hash, owner_user_id, scope, schema_version,
-           status, issued_at, expires_at, predecessor_token_id, issuer_ref_json,
-           principal_ref_json, run_subject_json
-         ) VALUES (?, ?, ?, 'server-admin', 1, 'active', ?, ?, NULL, NULL, NULL, NULL)`
-      )
-      .run(tokenId, hashOpenKitAccessTokenSecret(`okt_${tokenId}`), ownerUserId, PAST, expiresAt);
-  }
+  controlStoreFor(fixture.core).write((tx) => {
+    for (const [tokenId, ownerUserId, expiresAt] of [
+      [adminTokenId, adminUserId, tokenExpiresAtIso],
+      [secondAdminTokenId, secondAdminUserId, FAR_FUTURE],
+    ] as const) {
+      insertOpenKitAccessTokenRecordInTx(tx, {
+        tokenId,
+        tokenHash: hashOpenKitAccessTokenSecret(`okt_${tokenId}`),
+        ownerUserId,
+        scope: 'server-admin',
+        workspaceIds: [],
+        issuedAt: PAST,
+        expiresAt,
+      });
+    }
+  });
 
   // Initialize Server Policy head in Core SQLite unless simulating pre-upgrade a1 root.
   if (!skipInitialPolicy) {

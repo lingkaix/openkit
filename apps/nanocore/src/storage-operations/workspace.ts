@@ -208,7 +208,6 @@ import { readWorkspaceIdentityInTx } from '../storage/workspace-identity-read.js
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
 import { coreTarget, workspaceTargetOperations } from '../storage/workspace-target.js';
 import { recordConfirmation, recordRestore } from '../vault/restore-history.js';
-import { sealWorkspaceVaultInTx } from '../vault/vault-derived-native.js';
 import { workspaceVaultRestoreId } from '../vault/vault-restore-merge.js';
 import {
   channelsRequested,
@@ -3996,9 +3995,6 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
           { cause: error }
         );
       }
-      // RG-B5: seal origin-scoped Vault tokens, plans, and active receipts in this SAME transaction
-      // BEFORE W8 so the mandatory W8 binding guard verifies the live Vault seal rows in Core DB.
-      sealWorkspaceVaultInTx(ctx.tx, del.workspaceId, new Date(ctx.now));
       runLifecycleTransition(ctx.tx, {
         object: 'Workspace',
         ownerModule: 'Workspace',

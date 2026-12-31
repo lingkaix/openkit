@@ -336,7 +336,7 @@ function deriveTurnSharingSubject(
 
   if (decisionSubject.credential.kind === 'token') {
     const token = readTokenFromAuthoritySnapshot(owner, decisionSubject.credential.tokenId);
-    if (!token || token.runSubject !== null) {
+    if (!token) {
       return { ok: false, missingFact: false };
     }
     const sharingGroupKey = `sharing-v1:token:${sha256CanonicalJson({

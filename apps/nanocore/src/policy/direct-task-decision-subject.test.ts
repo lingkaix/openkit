@@ -63,7 +63,6 @@ function makeToken(
     rotatedGraceExpiresAt: null,
     issuerRef: { kind: 'user', id: userId },
     principalRef: null,
-    runSubject: null,
     lastUsedAt: null,
     lastUsedEntry: null,
     lastUsedSource: null,

@@ -90,6 +90,7 @@ describe('storage layout report', () => {
         'core_0016_policy_restore_narrowing',
         'core_0017_vault_session',
         'core_0018_vault_session_fields',
+        'core_0019_drop_unused_token_run_subject',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(report.serverDb.appliedMigrations).not.toContain(
@@ -139,6 +140,7 @@ describe('storage layout report', () => {
         'core_0016_policy_restore_narrowing',
         'core_0017_vault_session',
         'core_0018_vault_session_fields',
+        'core_0019_drop_unused_token_run_subject',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([

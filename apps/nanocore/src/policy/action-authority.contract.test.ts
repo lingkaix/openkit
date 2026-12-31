@@ -160,7 +160,6 @@ function makeToken(overrides: Partial<OpenKitAccessTokenRecord>): OpenKitAccessT
     ownerUserId: aliceId,
     issuerRef: { kind: 'user', id: aliceId },
     principalRef: null,
-    runSubject: null,
     scope: 'workspace',
     workspaceIds: [workspaceA],
     status: 'active',
