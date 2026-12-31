@@ -15,6 +15,10 @@ import {
 import { copyTeam } from '../test-support/stopped-team.js';
 import { contentDigest } from '../test-support/workspace-content.js';
 
+import { controlStoreFor } from './control-store.js';
+import { executeRunnerIdempotencyReceiptDelete } from './core-write-operation-table.js';
+import { pruneExpiredReceiptsInTx } from './receipt-pruning.js';
+
 afterAll(disposeCores);
 
 const FIRST = 'The first words about the osprey';
@@ -165,6 +169,50 @@ it('Core keeps the only original of an accepted version when the row of that ver
   await deployment.start();
   expect(ok(await commitSecond(EDITED, accepted)).artifact.version).toBe(2);
   expect(ok(await capture()).disposition).toBe('sealed');
+}, 120_000);
+
+it('Core keeps the original file after its receipt expires and the version row is lost', async () => {
+  const original = Buffer.from(FIRST);
+  const { dataRoot, workspaceId, edited, stop, start } = await editors();
+  await stop();
+  const workspace = join(dataRoot, 'workspaces', workspaceId);
+  const hasOriginal = async () => {
+    for (const entry of await walkLiveTree(workspace)) {
+      if (entry.kind === 'file' && (await readLiveFile(entry.path))?.equals(original)) return true;
+    }
+    return false;
+  };
+  expect(await hasOriginal()).toBe(true);
+
+  const database = await workspaceDatabase(workspace);
+  try {
+    const receipt = database.prepare(
+      "SELECT expires_at AS expiry FROM idempotency_requests WHERE command_name = 'artifact.import' AND response_id = ?"
+    );
+    const accepted = receipt.get(edited) as { expiry: string } | undefined;
+    if (!accepted?.expiry) throw new Error('The imported file needs a receipt with an expiry.');
+    controlStoreFor(database).write((tx) =>
+      pruneExpiredReceiptsInTx(tx, {
+        scope: 'workspace',
+        nowIso: new Date(Date.parse(accepted.expiry) + 1).toISOString(),
+        executePrivateDelete: (now, keys) =>
+          executeRunnerIdempotencyReceiptDelete(tx, now, keys).changes,
+      })
+    );
+    expect(receipt.get(edited)).toBeUndefined();
+
+    database
+      .prepare(
+        'DELETE FROM artifact_version_heads WHERE artifact_id = ? AND accepted_version_id = 1'
+      )
+      .run(edited); // write-time-exception: Only damage can remove the row of an accepted version.
+    expect(database.prepare('SELECT changes() AS removed').get()).toEqual({ removed: 1 });
+  } finally {
+    database.close();
+  }
+
+  await start();
+  expect(await hasOriginal()).toBe(true);
 }, 120_000);
 
 it('a version whose write failed gives its place to the next one', async () => {

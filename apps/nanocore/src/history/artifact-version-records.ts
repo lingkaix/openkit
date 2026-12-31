@@ -21,14 +21,15 @@ import {
   removePrivateTreeSync,
 } from '@openkit/storage';
 import { z } from 'zod';
-import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
-import { artifactFilePayloadPath } from '../files/file-records.js';
+import { appendAuditEvent, auditEventFromRow, prepareAuditEvent } from '../audit-events.js';
+import { artifactFilePayloadPath, verifyArtifactFileDigest } from '../files/file-records.js';
 import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import {
   StorageOperationRefusalError,
   type StorageReadTx,
   type StorageWriteTx,
 } from '../storage/core-write-operation-table.js';
+import { artifactReferenceItemId } from './artifact-reference-id.js';
 import { StoredArtifactSnapshotV1Schema } from './retained-work-events-v1.js';
 
 /**
@@ -36,9 +37,8 @@ import { StoredArtifactSnapshotV1Schema } from './retained-work-events-v1.js';
  *
  * A row in `artifact_version_heads` accepts one version. The directory of that version holds its
  * content and its complete record. The directory is durable before the row commits, so a version
- * that a reader can name can always be read. A directory without a row belongs to a write that did
- * not commit; no reader looks at it, the next write of that version replaces it, and
- * `removeUnacceptedVersions` removes it.
+ * that a reader can name can always be read. A missing row can mean rollback or damage. Only
+ * a directory left by a failed write can be removed or replaced.
  */
 export interface ArtifactStore<T extends StorageReadTx = StorageReadTx> {
   readonly tx: T;
@@ -217,12 +217,20 @@ export function readArtifactVersionRecord(
   artifactId: string,
   version: number
 ): ArtifactVersionRecord {
+  return readVersionDirectory(workspaceRoot, artifactId, version).record;
+}
+
+function readVersionDirectory(workspaceRoot: string, artifactId: string, version: number) {
   const path = artifactVersionRecordPath(workspaceRoot, artifactId, version);
   for (let parent = dirname(path), level = 0; level < 5; parent = dirname(parent), level += 1)
     assertCanonicalDirectory(parent);
-  const { artifact: stored, version: producer } = readRetainedV1(
+  const {
+    artifact: stored,
+    version: producer,
+    reference,
+  } = readRetainedV1(
     JSON.parse(readCanonicalTextFile(path)),
-    (value) => value as { artifact: Record<string, unknown>; version: unknown }
+    (value) => value as { artifact: Record<string, unknown>; version: unknown; reference: unknown }
   );
   const payload = join(dirname(path), 'payload');
   const content = { ...(stored.content as { format?: unknown; byteLength?: unknown }) };
@@ -244,12 +252,16 @@ export function readArtifactVersionRecord(
   });
   if (record.artifact.id !== artifactId || record.artifact.version !== version)
     throw new Error('The stored version has another identity.');
-  return record;
+  return { record, reference };
 }
 
 /** The digest that identifies exact content. */
 export function contentDigestOf(content: string | Uint8Array): string {
   return `sha256:${createHash('sha256').update(content).digest('hex')}`;
+}
+
+function publicationAuditId(workspaceId: string, artifactId: string, version: number) {
+  return deriveEntityId('aud', ['artifact.publish', workspaceId, artifactId, String(version)]);
 }
 
 /**
@@ -277,7 +289,7 @@ export function acceptArtifactVersion(
   // here was there before.
   if (
     existsSync(destination) &&
-    originOf(store.tx, store.workspaceRoot, destination) !== 'unaccepted'
+    originOf(store.tx, store.workspaceRoot, artifact.id, artifact.version) !== 'unaccepted'
   )
     throw lostVersionRow();
   store.tx.run(
@@ -298,12 +310,7 @@ export function acceptArtifactVersion(
   appendAuditEvent(
     store.tx,
     prepareAuditEvent({
-      auditEventId: deriveEntityId('aud', [
-        'artifact.publish',
-        store.workspaceId,
-        artifact.id,
-        String(artifact.version),
-      ]),
+      auditEventId: publicationAuditId(store.workspaceId, artifact.id, artifact.version),
       workspaceId: store.workspaceId,
       threadId: producer.threadId,
       turnId: producer.turnId,
@@ -383,9 +390,9 @@ export function removeUnacceptedVersions(tx: StorageReadTx, workspaceRoot: strin
     if (origin === 'unaccepted') removePrivateTreeSync(directory);
 }
 
-/** Refuses records that lost the row of an accepted version whose content is still there. */
+/** Refuses a copy when a directory can be the only original of a lost version. */
 export function requireAcceptedVersions(tx: StorageReadTx, workspaceRoot: string): void {
-  if (versionsWithoutRow(tx, workspaceRoot).some(({ origin }) => origin === 'accepted'))
+  if (versionsWithoutRow(tx, workspaceRoot).some(({ origin }) => origin !== 'unaccepted'))
     throw lostVersionRow();
 }
 
@@ -415,61 +422,126 @@ function versionsWithoutRow(tx: StorageReadTx, workspaceRoot: string) {
           'SELECT accepted_version_id AS version FROM artifact_version_heads WHERE artifact_id = ?',
           artifactId
         )
-        .map(({ version }) => version)
+        .map(({ version }) => String(version))
     );
     return directoriesIn(versions)
-      .filter((version) => !accepted.has(Number(version)))
-      .map((version) => {
-        const directory = join(versions, version);
-        // Versions are accepted one after the other, so an accepted later one proves this one too.
-        const origin =
-          Number(version) < current ? 'accepted' : originOf(tx, workspaceRoot, directory);
-        return { directory, origin };
+      .filter((name) => !accepted.has(name))
+      .map((name) => {
+        const directory = join(versions, name);
+        const version = Number(name);
+        if (String(version) !== name || !Number.isSafeInteger(version) || version < 1)
+          return { directory, origin: 'unknown' };
+        // Versions are accepted in order. Only the next one could have rolled back.
+        if (version < current) return { directory, origin: 'accepted' };
+        if (version !== current + 1) return { directory, origin: 'unknown' };
+        return { directory, origin: originOf(tx, workspaceRoot, artifactId, version) };
       });
   });
 }
 
-/** What the record in a directory says about its write, compared with the records of the Workspace. */
-const DirectoryRecordSchema = z.object({
-  artifact: z.object({
-    id: z.string(),
-    version: z.number(),
-    contentDigest: z.string(),
-    lastMutationRequestId: z.string(),
-    updatedAt: z.string(),
-  }),
-  reference: z.object({ id: z.string().optional() }),
+const DirectoryReferenceSchema = z.object({
+  artifactId: z.string(),
+  version: z.number(),
+  id: z.string().optional(),
+  turnId: z.string().optional(),
 });
 
+/** Decides whether the next directory belongs to a write that rolled back. */
 function originOf(
   tx: StorageReadTx,
   workspaceRoot: string,
-  directory: string
+  artifactId: string,
+  version: number
 ): 'accepted' | 'unaccepted' | 'unknown' {
-  let record: z.output<typeof DirectoryRecordSchema>;
+  let directory: ReturnType<typeof readVersionDirectory>;
   try {
-    record = DirectoryRecordSchema.parse(
-      JSON.parse(readCanonicalTextFile(join(directory, 'version-record.json')))
-    );
+    directory = readVersionDirectory(workspaceRoot, artifactId, version);
   } catch {
     return 'unknown';
   }
-  const { artifact, reference } = record;
-  // The write that accepts a version also stores the Item that presents it. A version that no Item
-  // presents came with a request of its own, and the same write stores the receipt of that request.
-  const evidence = reference.id
-    ? tx.get('SELECT 1 FROM control_product_entries WHERE id = ? LIMIT 1', reference.id)
-    : tx.get(
-        'SELECT 1 FROM idempotency_requests WHERE response_id = ? OR request_id = ? LIMIT 1',
-        artifact.id,
-        artifact.lastMutationRequestId
-      );
-  const isReviewed = tx.get(
-    'SELECT 1 FROM artifact_reviews WHERE artifact_id = ? AND artifact_version = ? LIMIT 1',
-    artifact.id,
-    artifact.version
+  const { artifact, version: producer } = directory.record;
+  const { workspaceId, lastMutationRequestId, content } = artifact;
+  const reference = DirectoryReferenceSchema.safeParse(directory.reference);
+  const itemId = producer.turnId ? artifactReferenceItemId(artifactId, producer.turnId) : null;
+  if (
+    !reference.success ||
+    reference.data.artifactId !== artifactId ||
+    reference.data.version !== version ||
+    (reference.data.id ?? null) !== itemId ||
+    (reference.data.turnId ?? null) !== producer.turnId ||
+    !tx.get('SELECT 1 FROM control_workspaces WHERE id = ?', workspaceId)
+  )
+    return 'unknown';
+
+  // The same transaction commits the row and its publication. Workspace Audit outlives receipts.
+  const auditId = publicationAuditId(workspaceId, artifactId, version);
+  // A publication under another identity also rules out a clean rollback.
+  const resource = `artifact:${artifactId}`;
+  const row = tx.get(
+    `SELECT * FROM audit_events WHERE audit_event_id = ?
+       OR (workspace_id = ? AND category = 'artifact' AND action = 'artifact.publish'
+           AND resource = ? AND resource_revision = ?)`,
+    auditId,
+    workspaceId,
+    resource,
+    version
   );
-  if (evidence || isReviewed) return 'accepted';
+  if (row) {
+    try {
+      const event = auditEventFromRow(row);
+      return event.id === auditId &&
+        event.workspaceId === workspaceId &&
+        event.action === 'artifact.publish' &&
+        event.category === 'artifact' &&
+        event.resource === resource &&
+        event.resourceRevision === version &&
+        event.requestId === lastMutationRequestId &&
+        event.itemId === itemId &&
+        event.turnId === producer.turnId &&
+        event.threadId === producer.threadId &&
+        event.outcome === 'succeeded'
+        ? 'accepted'
+        : 'unknown';
+    } catch {
+      return 'unknown';
+    }
+  }
+
+  if (itemId) {
+    if (tx.get('SELECT 1 FROM control_product_entries WHERE id = ?', itemId)) return 'accepted';
+  } else {
+    // A request id can be reused for a different result.
+    const receipt = tx.get<{ response_kind: string; request_id: string }>(
+      'SELECT response_kind, request_id FROM idempotency_requests WHERE response_id = ?',
+      artifactId
+    );
+    if (receipt)
+      return receipt.response_kind === 'artifact' && receipt.request_id === lastMutationRequestId
+        ? 'accepted'
+        : 'unknown';
+  }
+  if (
+    tx.get(
+      'SELECT 1 FROM artifact_reviews WHERE artifact_id = ? AND artifact_version = ? LIMIT 1',
+      artifactId,
+      version
+    )
+  )
+    return 'accepted';
+
+  if (content.format === 'file') {
+    try {
+      verifyArtifactFileDigest({
+        workspaceRoot,
+        artifactId,
+        version,
+        byteLength: content.byteLength,
+        contentDigest: artifact.contentDigest,
+      });
+    } catch {
+      return 'unknown';
+    }
+  }
   // A row that names no directory can be the row of this one.
   return tx
     .all<VersionRow>(
