@@ -6,6 +6,7 @@ import { generatePath, MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from './app/core-client';
 import { isSurfaceLive } from './app/flags';
+import { AppProviders } from './app/providers';
 import { AppRoutes } from './app/routes';
 import { SURFACES } from './app/surfaces';
 import { useThemeStore } from './app/theme-store';
@@ -294,6 +295,31 @@ describe('app shell — published destinations (DESIGN.md §§3.1, 11)', () => {
   it('renders a not-found page for an unknown route', async () => {
     await renderAt('/nope');
     expect(screen.getByText(/doesn't exist/i)).toBeInTheDocument();
+  });
+
+  it.each([
+    '/attention',
+    '/chat',
+    '/chat/w-1/t-1',
+    '/tasks/w-1/t-1',
+    '/goals/w-1/t-1',
+    '/goals/w-1/t-1/artifacts/a-1',
+  ])('shows Not found at the retired address %s without redirecting', async (path) => {
+    // Use the browser router so the route and the address bar agree on entry.
+    const previous = { url: window.location.href, state: window.history.state };
+    window.history.replaceState(null, '', path);
+    try {
+      render(
+        <AppProviders client={destinationClient(path)}>
+          <AppRoutes />
+        </AppProviders>
+      );
+      const main = within(await screen.findByRole('main', { name: 'Workspace' }));
+      expect(window.location.href).toBe(new URL(path, previous.url).href);
+      expect(main.getByRole('heading', { name: 'Not found' })).toBeVisible();
+    } finally {
+      window.history.replaceState(previous.state, '', previous.url);
+    }
   });
 });
 
