@@ -137,6 +137,8 @@ COPY --from=builder /build/apps/web/dist/ /srv/web/
 COPY Caddyfile /etc/caddy/Caddyfile
 COPY containers/app/entrypoint.sh /usr/local/bin/openkit-app-entrypoint
 COPY containers/app/smoke.sh /usr/local/bin/openkit-app-smoke
+# COPY gives a directory that it must make the mode of the file, and then only root can enter it.
+RUN install -d -m 0755 /usr/local/lib/openkit
 COPY --chmod=0644 scripts/docker/check-installed-packages.mjs /usr/local/lib/openkit/check-installed-packages.mjs
 
 RUN chmod +x /app/nanocore/dist/openkit-operator.js \
