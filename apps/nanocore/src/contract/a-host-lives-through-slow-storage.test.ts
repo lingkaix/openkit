@@ -132,6 +132,20 @@ async function fetchingTheImage(core: Core, host: OutsideHost) {
     );
 }
 
+/** Stops the reports of the Host. It asks for this only between two reports, so the last one has its answer then. */
+async function stopReports(host: OutsideHost) {
+  await new Promise<void>((resolve) => {
+    Object.defineProperty(host, 'reports', {
+      configurable: true,
+      get: () => {
+        resolve();
+        return false;
+      },
+    });
+  });
+  Object.defineProperty(host, 'reports', { configurable: true, writable: true, value: false });
+}
+
 const isGivenUp = async (core: Core) =>
   ok(await core.call('nanohost.runtime-target', {}, seed.team.administrator.session))
     .physicalEpoch === null;
@@ -234,8 +248,8 @@ describe('a Host whose reports Core cannot store', () => {
     // A-FLT-39, A-FLT-41, A-FLT-54
     const { workspaceId, owner } = seed.team;
     const { core, host, task, worker, waiting, stall, goOn } = await workOnASlowDisk(MOVABLE_CLOCK);
+    await stopReports(host);
     await stall();
-    host.reports = false;
     // If a repeated report counted as a sign of the Host, it would be silent for less than half a minute.
     for (const seconds of [20, 20, 22]) {
       void host.reportAgain().catch(() => {});
