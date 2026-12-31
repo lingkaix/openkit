@@ -8,7 +8,6 @@ import {
   type DeclarativeLifecycleBinding,
   type EdgeGuard,
   requireNonEmptyId,
-  ruleNotWritten,
 } from './lifecycle-binding.js';
 import { isAdmittedPhysicalEpoch } from './lifecycle-bindings-hosts.js';
 
@@ -124,6 +123,14 @@ export type HostReport =
       readonly kind: 'sandbox-stop-ambiguous';
       readonly sandboxRuntimeId: string;
       readonly physicalEpoch: string;
+    }
+  | {
+      readonly kind: 'sandbox-present';
+      readonly sandboxRuntimeId: string;
+      readonly physicalEpoch: string;
+      readonly receiptStoreId: string;
+      /** Core has no record of ever sending an order to end this Sandbox. */
+      readonly firstStopUnused: true;
     }
   | {
       readonly kind: 'sandbox-stopped';
@@ -592,6 +599,75 @@ export function readReservedSandboxIdsForBudget(
       runtimeTargetId
     )
     .map((row) => row.sandboxRuntimeId);
+}
+
+/** How often Core sends the order to end a Sandbox again (`delete_repeat`), and how long it waits. */
+const STOP_REPEAT_LIMIT = 8;
+const STOP_REPEAT_FIRST_PAUSE_MS = 30_000;
+const STOP_REPEAT_LONGEST_PAUSE_MS = 600_000;
+
+/** The repeat that Core may record at `at` for a Sandbox, or null while it waits or has none left. */
+export function nextStopRepeat(
+  sandbox: { readonly deleteRepeatCount: number; readonly deleteNextRepeatAt: string | null },
+  at: string
+): { readonly deleteRepeatCount: number; readonly deleteNextRepeatAt: string } | null {
+  const { deleteRepeatCount, deleteNextRepeatAt } = sandbox;
+  if (deleteRepeatCount >= STOP_REPEAT_LIMIT) return null;
+  if (deleteNextRepeatAt !== null && Date.parse(at) < Date.parse(deleteNextRepeatAt)) return null;
+  const pauseMs = Math.min(
+    STOP_REPEAT_FIRST_PAUSE_MS * 2 ** deleteRepeatCount,
+    STOP_REPEAT_LONGEST_PAUSE_MS
+  );
+  return {
+    deleteRepeatCount: deleteRepeatCount + 1,
+    deleteNextRepeatAt: new Date(Date.parse(at) + pauseMs).toISOString(),
+  };
+}
+
+/** What the record of a Sandbox says about its end and the orders to end it. */
+export interface SandboxStopRecord {
+  readonly lifecycleState: string;
+  readonly stopDeadlineAt: string | null;
+  readonly firstSendState: 'unsent' | 'sent' | null;
+  readonly deleteRepeatCount: number;
+  readonly deleteNextRepeatAt: string | null;
+}
+
+/**
+ * Whether the one first order to end a Sandbox is still unused. Its mark in the desired object
+ * commits before the order leaves Core. A record that says "sent" without this mark contradicts it,
+ * and then Core sends nothing.
+ */
+export function stopCarriage(
+  isMarkedSent: boolean,
+  record: Pick<SandboxStopRecord, 'firstSendState' | 'deleteRepeatCount'> | undefined
+): 'unused' | 'carried' | 'contradictory' {
+  if (isMarkedSent) return 'carried';
+  return record !== undefined && (record.firstSendState === 'sent' || record.deleteRepeatCount > 0)
+    ? 'contradictory'
+    : 'unused';
+}
+
+/** Reads the stop records of the named Sandboxes. */
+export function readSandboxStopRecords(
+  tx: StorageReadTx,
+  sandboxRuntimeIds: readonly string[]
+): ReadonlyMap<string, SandboxStopRecord> {
+  const records = new Map<string, SandboxStopRecord>();
+  for (const id of sandboxRuntimeIds) {
+    const record = tx.get<SandboxStopRecord>(
+      `SELECT lifecycle_state AS lifecycleState,
+              stop_deadline_at AS stopDeadlineAt,
+              first_send_state AS firstSendState,
+              delete_repeat_count AS deleteRepeatCount,
+              delete_next_repeat_at AS deleteNextRepeatAt
+       FROM sandbox_runtime_records
+       WHERE sandbox_runtime_id = ?`,
+      id
+    );
+    if (record !== undefined) records.set(id, record);
+  }
+  return records;
 }
 
 /** Reads the current effective slot count recorded for `runtimeTargetId`, or 1 when absent. */
@@ -1582,7 +1658,32 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
       }
       return 'Host loss, elapsed stop deadline, or ambiguous stop evidence on this Sandbox';
     },
-    S11: ruleNotWritten,
+    S11: ({ tx, current, patch, evidence }) => {
+      const host = sandboxHostIsOnlineOnOrigin(tx, current);
+      if (host === null) return 'its own online Host Epoch';
+      if (
+        evidence?.kind !== 'sandbox-present' ||
+        evidence.sandboxRuntimeId !== current.sandbox_runtime_id ||
+        evidence.physicalEpoch !== current.origin_physical_epoch ||
+        evidence.receiptStoreId !== host.receiptStoreId
+      ) {
+        return 'a report from its own Host store and Epoch that this Sandbox is still there';
+      }
+      if (
+        evidence.firstStopUnused !== true ||
+        current.first_send_state === 'sent' ||
+        current.delete_repeat_count !== 0
+      ) {
+        return 'an order to end it that Core never sent';
+      }
+      const { stopRequestId, stopDeadlineAt } = patch;
+      return stopRequestId &&
+        stopDeadlineAt &&
+        (current.stop_request_id ?? stopRequestId) === stopRequestId &&
+        (current.stop_deadline_at ?? stopDeadlineAt) === stopDeadlineAt
+        ? null
+        : 'its original stop request and deadline';
+    },
     S12: sandboxStoppedGuard,
     S13: sandboxLostToStoppedGuard,
   },
@@ -1670,6 +1771,11 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
       (nextSqlState === 'closing' || nextSqlState === 'lost' || nextSqlState === 'stopped'
         ? 'draining'
         : current.drain_state);
+    // The order to end it can go out from now on, so the pause before its first repeat starts here.
+    const nextRepeatAt =
+      (nextSqlState === 'closing' || nextSqlState === 'lost') && current.delete_repeat_count === 0
+        ? new Date(Date.parse(patch.updatedAt) + STOP_REPEAT_FIRST_PAUSE_MS).toISOString()
+        : current.delete_next_repeat_at;
     return {
       permits: [{ table: 'sandbox_runtime_records', action: 'UPDATE' }],
       sql: `UPDATE OR ABORT sandbox_runtime_records
@@ -1699,9 +1805,7 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
         patch.firstSendState !== undefined ? patch.firstSendState : current.first_send_state,
         patch.wholeRetirementPinned ?? current.whole_retirement_pinned,
         patch.deleteRepeatCount ?? current.delete_repeat_count,
-        patch.deleteNextRepeatAt !== undefined
-          ? patch.deleteNextRepeatAt
-          : current.delete_next_repeat_at,
+        patch.deleteNextRepeatAt !== undefined ? patch.deleteNextRepeatAt : nextRepeatAt,
         patch.idleExpiresAt !== undefined ? patch.idleExpiresAt : current.idle_expires_at,
         patch.updatedAt,
         key.sandboxRuntimeId,

@@ -55,6 +55,7 @@ import {
 } from '../hosts/nanohost-transport-session.js';
 import { prepareNanoHostTransportWriter } from '../hosts/nanohost-transport-token-store.js';
 import { OperationError } from '../operation-error.js';
+import { mutateExecutionSandboxLifecycleOffMain } from '../runtime/execution-turn-storage-ops.js';
 import { readWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { remainingTimeMs } from '../storage/core-write-time.js';
@@ -301,6 +302,7 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     ...(live.connectionId !== undefined ? { connectionId: live.connectionId } : {}),
     physicalEpoch: live.physicalEpoch,
     receiptStoreId: live.receiptStoreId,
+    deleteRepeatSupported: live.deleteRepeatSupported,
     ...(nativeStorage.state === 'ready' ? { nativeStorage: nativeStorage.value } : {}),
   });
 
@@ -338,6 +340,19 @@ export function createHostsModule(services: CoreServices): HostsCoreModule {
     readCoreDb: () => ({ dataRoot }),
     onReport: (physicalConnection, report) => {
       readinessController?.reportArrived(physicalConnection, report);
+    },
+    recordStop: async ({ order, signal, ...sandbox }) => {
+      await mutateExecutionSandboxLifecycleOffMain(
+        dataRoot,
+        order === 'elapsed'
+          ? {
+              kind: 'mark-lost',
+              sandboxRuntimeId: sandbox.sandboxRuntimeId,
+              reason: 'stop-expired',
+            }
+          : { kind: order === 'first' ? 'resume-stop' : 'repeat-stop', ...sandbox },
+        signal
+      );
     },
     validatePreparedImage: validatePreparedImageAdmission,
     readSettledPreparedImage: async (requestId, meta) => {

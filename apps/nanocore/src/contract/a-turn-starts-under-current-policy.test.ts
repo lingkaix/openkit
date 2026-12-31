@@ -445,9 +445,7 @@ describe('a Turn starts under the current Policy', () => {
     expect(
       host.desiredObjects.filter(({ kind, want }) => kind === 'sandbox' && want === 'run')
     ).toHaveLength(0);
-    expect(
-      host.desiredObjects.some(({ kind, want }) => kind === 'sandbox' && want === 'absent')
-    ).toBe(true);
+    expect(host.stopOrders).not.toEqual([]);
     expect(host.failure).toBeUndefined();
 
     await restrictThread(core, workspaceId, owner, {

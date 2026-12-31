@@ -519,6 +519,10 @@ export class OutsideHost {
   room: 'free' | 'full' | 'full for too long' = 'free';
   /** Whether the Host proves the end of a Sandbox that Core no longer wants. */
   stops = true;
+  /** Whether the Host says at its next connection that it takes the same order to end a Sandbox again. */
+  takesRepeatedStops = true;
+  /** What happens at the moment when an order to end a Sandbox arrives. */
+  onStopOrder: (sandboxId: string) => void = () => {};
   /** Whether the Host reads the files of a Worker when Core asks for them. Otherwise it gives no answer. */
   reads = true;
   /** Whether the Host answers after it wrote a secret file. Otherwise it writes only a part, and says nothing. */
@@ -556,6 +560,14 @@ export class OutsideHost {
   readonly #answered = new Set<string>();
   /** The Sandboxes that this process of the Host never began to make. */
   readonly #waiting = new Set<string>();
+  /** The Sandboxes that Core named to this process as its own. */
+  readonly #ofThisProcess = new Set<string>();
+  /** Waiting Sandboxes that Core left out once. The Host never makes them, also when Core names them again. */
+  readonly #revoked = new Set<string>();
+  /** Orders to end a Sandbox that this process still has to carry out, also when Core does not repeat them. */
+  readonly #openStops = new Map<string, HostDesiredObject>();
+  /** Every order to end a Sandbox that Core sent, in each answer that carried it. */
+  readonly stopOrders: { readonly id: string; readonly deleteRequestId: string }[] = [];
   /** Every file that Core gave to any Sandbox, also one whose Turn never started. */
   readonly given: { readonly path: string; readonly bytes: Buffer }[] = [];
   readonly #unanswered = new Set<string>();
@@ -682,6 +694,7 @@ export class OutsideHost {
       hostSequence: this.#readiness,
       liveSandboxes: live,
       liveMounts: [],
+      deleteRepeat: this.takesRepeatedStops,
     });
     if (ready.status !== 204) {
       await this.disconnect();
@@ -783,6 +796,9 @@ export class OutsideHost {
     this.#inventory.clear();
     this.#answered.clear();
     this.#waiting.clear();
+    this.#ofThisProcess.clear();
+    this.#revoked.clear();
+    this.#openStops.clear();
   }
 
   /** Every desired object that Core named in its latest exchange with this Host. */
@@ -808,7 +824,10 @@ export class OutsideHost {
         await new Promise((resolve) => setTimeout(resolve, 20));
         continue;
       }
-      for (const object of await this.#exchange()) {
+      const named = await this.#exchange();
+      const isNamed = (id: string) => this.#named.some((object) => object.id === id);
+      const earlier = [...this.#openStops.values()].filter(({ id }) => !isNamed(id));
+      for (const object of [...named, ...earlier]) {
         const { kind, spec } = object;
         const isCapture =
           kind === 'transfer' && spec.operation === 'collect' && spec.mode === 'capture';
@@ -844,6 +863,7 @@ export class OutsideHost {
         const key = `${object.id}\u0000${object.want}\u0000${this.#sandboxes.has(object.id)}`;
         if (this.#answered.has(key) || (object.want === 'absent' && !this.stops)) continue;
         this.#answered.add(key);
+        if (kind === 'sandbox') this.#openStops.delete(object.id);
         await this.#answer(object);
       }
       if (this.harnessAsks)
@@ -930,9 +950,26 @@ export class OutsideHost {
     const named = new Set(
       wanted.objects.filter(({ want }) => want !== 'forget').map(({ id }) => id)
     );
-    for (const id of [...this.#inventory.keys()]) if (!named.has(id)) this.#inventory.delete(id);
+    const forgotten = new Set(
+      wanted.objects.filter(({ want }) => want === 'forget').map(({ id }) => id)
+    );
+    for (const [id, { kind }] of [...this.#inventory]) {
+      if (named.has(id)) continue;
+      // To leave a Sandbox out ends nothing that runs. It only takes away the start of one that waits.
+      const isKept = kind === 'sandbox' && !forgotten.has(id) && this.#ofThisProcess.has(id);
+      if (!isKept) this.#inventory.delete(id);
+      else if (!this.#sandboxes.has(id)) this.#revoked.add(id);
+    }
     for (const object of wanted.objects) {
       const { id, kind, want, spec } = object;
+      if (kind === 'sandbox' && spec.originPhysicalEpoch === this.#epoch) {
+        this.#ofThisProcess.add(id);
+        if (want === 'absent') {
+          this.stopOrders.push({ id, deleteRequestId: spec.deleteRequestId });
+          this.onStopOrder(id);
+          if (this.#sandboxes.has(id)) this.#openStops.set(id, object);
+        }
+      }
       if (
         kind === 'sandbox' &&
         spec.originPhysicalEpoch !== this.#epoch &&
@@ -1076,7 +1113,7 @@ export class OutsideHost {
     if (
       want === 'run' &&
       !this.#sandboxes.has(id) &&
-      (this.room !== 'free' || blockedByPriorEpoch)
+      (this.room !== 'free' || blockedByPriorEpoch || this.#revoked.has(id))
     ) {
       this.#waiting.add(id);
       if (this.room === 'full for too long' && this.#inventory.get(id)?.phase !== 'failed')

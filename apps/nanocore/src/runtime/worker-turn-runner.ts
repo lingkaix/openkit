@@ -159,6 +159,7 @@ import {
   readEffectiveLaunchOffMain,
   readSandboxTokenFenceOffMain,
   readWorkerHolderEndProofsOffMain,
+  STOP_DEADLINE_MS,
   updateWorkerAttemptOffMain,
   type WorkerHolderEndProofQuery,
   type WorkerTurnClaim,
@@ -322,7 +323,6 @@ const ALLOCATING_JOIN_WAIT_MS = 5_000;
 const HARNESS_END_MAX_MS = 5_000;
 /** The Host accepts exactly this limit for a file of an ended Turn (`FILE_EFFECT_MAX_BYTES`). */
 const ALLOC_DEADLINE_MS = 300_000;
-const STOP_DEADLINE_MS = 120_000;
 const STARTUP_BUDGET_MS = 1_500_000;
 const INTERRUPT_GRACE_MS = 30_000;
 /** The production execution and collection budget, fixed once at native submission. */
@@ -3214,6 +3214,7 @@ export function createWorkerTurnRunner(deps: {
             kind: 'mark-lost',
             sandboxRuntimeId: sandbox.sandboxRuntimeId,
             reason: 'stop-expired',
+            isHostHere: isHostReady(),
           },
           signal
         );

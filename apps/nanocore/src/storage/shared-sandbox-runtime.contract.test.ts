@@ -2054,15 +2054,16 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         .toEqual({ lifecycleState: 'stopped', stopRequestId: original.deleteRequestId });
       await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
 
-      // Core asked for one withdrawal: the original Sandbox incarnation with its original delete
-      // request and Epoch, and no other Sandbox.
+      // Only its own Epoch is asked to end the Sandbox: the original incarnation with its original
+      // delete request. A successor Epoch gets no order for this or any other Sandbox.
       const originalIdentity = [
         original.id,
         original.incarnationId,
         original.deleteRequestId,
         original.epoch,
       ];
-      expect(wishes.length).toBeGreaterThan(0);
+      if (returns === 'own') expect(wishes.length).toBeGreaterThan(0);
+      else expect(wishes).toEqual([]);
       for (const wish of wishes)
         expect(wish).toEqual({ id: original.id, want: 'absent', identity: originalIdentity });
       // On its own Epoch the Host proves that exact stop; a successor Epoch has no proof for it, and

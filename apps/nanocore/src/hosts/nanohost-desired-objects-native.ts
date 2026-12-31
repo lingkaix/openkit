@@ -13,6 +13,7 @@ import type {
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
+import type { SandboxStopRecord } from '../storage/lifecycle-bindings-execution.js';
 import {
   computeDesiredObjectBudget,
   type DesiredAuthoritativeReadyContext,
@@ -202,6 +203,9 @@ export interface HostDesiredSyncObserver {
 export interface HostDesiredSyncObligationHooks {
   readAuthoritativeReadyFacts(targetId: string): DesiredAuthoritativeReadyContext | null;
   readReservedSandboxIds?: ((targetId: string) => readonly string[]) | undefined;
+  readSandboxStops?:
+    | ((sandboxRuntimeIds: readonly string[]) => ReadonlyMap<string, SandboxStopRecord>)
+    | undefined;
   verifyPhysicalEpochReplacementFence(
     input: {
       readonly deploymentId: string;
@@ -1624,7 +1628,8 @@ export function applyNanoHostDesiredObjectsMutation(
   obligationHooks: HostDesiredSyncObligationHooks,
   rawPinnedReady: DesiredAuthoritativeReadyContext | null,
   rawObservedAt: string,
-  closingAttemptId: string | null = null
+  closingAttemptId: string | null = null,
+  writtenAt: string = rawObservedAt
 ): ControlNanoHostDesiredObjectsResult {
   const input = parseRawDesiredObjectsCommand(rawInput);
   const pinnedReady = parseAuthoritativeReadyPin(rawPinnedReady);
@@ -1859,6 +1864,14 @@ export function applyNanoHostDesiredObjectsMutation(
         }
       : null;
 
+  const inventoryDigest = sha256CanonicalJson(inventory);
+  const { lastSync } = state.targetRevision;
+  const isExactRepeat =
+    lastSync !== null &&
+    lastSync.epoch === inventory.session.physicalEpoch &&
+    lastSync.generation === inventory.session.connectionGeneration &&
+    lastSync.seq === inventory.seq &&
+    lastSync.digest === inventoryDigest;
   const activeById = new Map(state.activeObjects.map((row) => [row.objectId, row]));
   const reportFactsByObjectId: Record<
     string,
@@ -1873,7 +1886,7 @@ export function applyNanoHostDesiredObjectsMutation(
     }
   > = {};
 
-  for (const status of inventory.objects) {
+  for (const status of isExactRepeat ? [] : inventory.objects) {
     const row = activeById.get(status.id);
     const facts = prep.facts.get(status.id);
     if (row === undefined || facts === undefined) continue;
@@ -1980,7 +1993,7 @@ export function applyNanoHostDesiredObjectsMutation(
   // The Host cannot prove an older Epoch stopped. Include retained Native proof
   // even on the first inventory of a successor, before it sees the old Run.
   const priorEpochStops = new Set<string>();
-  if (authoritativeReady) {
+  if (authoritativeReady && !isExactRepeat) {
     for (const row of state.activeObjects) {
       if (
         row.kind === 'sandbox' &&
@@ -2001,6 +2014,9 @@ export function applyNanoHostDesiredObjectsMutation(
     }
   }
 
+  const sandboxIds = state.activeObjects
+    .filter((row) => row.kind === 'sandbox')
+    .map((row) => row.objectId);
   const reply = runDesiredTransaction(
     tx,
     state,
@@ -2009,10 +2025,18 @@ export function applyNanoHostDesiredObjectsMutation(
       priorEpochStops,
       pinnedReady,
       inventory,
-      inventoryDigest: sha256CanonicalJson(inventory),
+      inventoryDigest,
+      isExactRepeat,
+      sandboxStops:
+        sandboxIds.length > 0
+          ? (obligationHooks.readSandboxStops?.(sandboxIds) ?? new Map())
+          : new Map(),
+      hostRepeatsStops: input.hostRepeatsStops,
+      repeatedStopIds: new Set(input.repeatedStopIds),
       observer,
       reportFactsByObjectId,
       observedAt,
+      writtenAt,
     },
     obligationHooks,
     prep
