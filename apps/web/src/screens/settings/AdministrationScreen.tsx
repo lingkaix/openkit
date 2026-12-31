@@ -43,6 +43,7 @@ import {
   TextAreaField,
   useObservedQuery,
 } from '../../primitives';
+import { InvitePerson } from '../account/InvitePerson';
 import { workspaceOfferText } from '../account/workspace-offer-label';
 import {
   callerQuickChatWorkspace,
@@ -348,7 +349,15 @@ export function AdministrationScreen() {
       <PageHeader
         eyebrow="Administration"
         title="Administration"
-        subtitle="Use a private administrator conversation to prepare technical changes, then inspect the retained Sandboxes for the selected Workspace."
+        subtitle="Invite people, prepare changes in a private conversation, or inspect Sandboxes."
+        actions={
+          access.isFetchedAfterMount && access.data && !denied ? (
+            <InvitePerson
+              workspaces={summaries.data ?? []}
+              checkAccess={currentAccess ? undefined : () => void access.refetch()}
+            />
+          ) : null
+        }
       />
       {!access.isFetchedAfterMount || access.isPending ? (
         <Skeleton lines={7} />

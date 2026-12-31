@@ -17,6 +17,7 @@ In Vault, My secrets manages personal items, Workspace shares, and withdrawal. A
 - Administration and the composer share [one Sandbox list per Workspace](src/screens/chat/data.ts). The composer adds names from the Threads the person can see.
 - Secret input stays in component state until it is sent. It never enters a query cache, a mutation cache, browser storage or a URL.
 - Web uses `createRequestId()` from `@openkit/core-client` for fresh request IDs, including when the browser lacks `crypto.randomUUID`.
+- Use [CopyText](src/app/CopyText.tsx) for clipboard actions. If copying fails or is unavailable, it explains how to copy manually and keeps hidden values behind their reveal controls. Use [content-digest](src/app/content-digest.ts) for hashing in browsers without Web Crypto.
 - An unknown result of a command is shown as unknown. A retry repeats the same request identity; the app never repeats a command on its own to refresh a view.
 
 The Thread feed shows who a Goal entry addresses, using “To you” for the current viewer. This label makes no claim about delivery or reading.
@@ -56,7 +57,8 @@ focused-growth/       one Playwright check of timeline scrolling, with its own c
 
 ## Add or change something
 
-- Only the account setup address (`/?register=1`) consumes the invitation fragment. The page removes it before account checks and keeps the code and matching account for this visit only. Completing setup creates the account. The person then signs in.
+- Administration and Members use [the same invitation dialog](src/screens/account/InvitePerson.tsx). Administration creates a setup code and optional Workspace links. Members can create a single link. The dialog holds the one-time text until close or expiry. It uses [the shared failure projection](src/app/operation-failure.ts) to distinguish a refusal from an unconfirmed request.
+- Only the account setup address (`/?register=1`) consumes the invitation fragment. The page removes it before account checks and keeps the code and matching account for this visit only. A timely confirmation signs the person in and returns them to the open Workspace invitation or the start page. After a timeout or failed sign-in, the person signs in manually. Joining a Workspace always requires acceptance.
 - The standalone `/oauth/authorize` page in `src/screens/account/McpAuthorization.tsx` keeps the request across sign-in. The signed approval and return code stay outside the query cache.
 - A screen: add it to `src/app/surfaces.ts`, which drives the routes and the sidebar. Only tier `A` surfaces are published.
 - Failed writes use `src/app/operation-failure.ts` to pass validated Core answers to `projectOperationFailure`. Show the public reason or the page's own guidance. A failed check leaves the original message and request ID frozen until the stored result arrives. After a sharing conflict, reload the affected list.

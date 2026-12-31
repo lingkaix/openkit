@@ -16,6 +16,7 @@ import {
   useSelfLeave,
   useWorkspaceMemberManagement,
 } from './data';
+import { InvitePerson } from './InvitePerson';
 
 function personWithId(displayName: string | null | undefined, userId: string): string {
   const trimmed = displayName?.trim();
@@ -324,8 +325,17 @@ function WorkspaceMembers({
           <section aria-label="Workspace invitations">
             <Card className="flex flex-col gap-3">
               <h2 className="text-lg font-heading text-fg-strong">Workspace invitations</h2>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h3 className="text-sm font-bold">Invite by email</h3>
+                <InvitePerson
+                  workspace={workspace.workspace}
+                  disabled={
+                    paused || !management.invitations.isSuccess || management.invitations.isFetching
+                  }
+                />
+              </div>
               <form
-                className="mt-3 flex flex-wrap items-end gap-2"
+                className="flex flex-wrap items-end gap-2"
                 aria-label="Create Workspace invitation"
                 onSubmit={(event) => {
                   event.preventDefault();

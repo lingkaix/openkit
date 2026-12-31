@@ -57,6 +57,7 @@ function InvitationVisit({ code }: { code: string | undefined }) {
   const decision = useInvitationDecision(code);
   return (
     <AccountBoundary
+      inlineSetup={!!code}
       readFailureMessage={
         decision.data?.workspaceId
           ? 'Invitation accepted. We couldn’t refresh your Workspace access.'

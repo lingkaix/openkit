@@ -20,6 +20,7 @@ import {
   myInvitationDecisionMutationKey,
   myInvitationsKey,
   useAccountAdmission,
+  waitForSetupAnswer,
 } from './session';
 
 /** One authorized Workspace summary returned by the protected account read. */
@@ -241,6 +242,23 @@ function useSelectedAccountWorkspace() {
   };
 }
 
+export function invitationList(client: CoreClient, workspaceId: string) {
+  return {
+    queryKey: memberManagementKeys.invitations(workspaceId),
+    queryFn: () =>
+      waitForSetupAnswer(client.operations['workspace.invitation-list']({ workspaceId })),
+    retry: false,
+    structuralSharing: false,
+  };
+}
+
+export function shareableWorkspace(row: AccountWorkspaceSummary) {
+  return (
+    (row.membershipStatus === 'active' || row.accessCause === 'administrator') &&
+    row.workspace.kind !== 'personal'
+  );
+}
+
 /** Owns the selected-Workspace member reads and four exact member mutations. */
 export function useWorkspaceMemberManagement() {
   const client = useCoreClient();
@@ -249,10 +267,7 @@ export function useWorkspaceMemberManagement() {
 
   const connection = useConnection();
   const effectiveWorkspace = selectedWorkspace;
-  const canManage =
-    (effectiveWorkspace?.membershipStatus === 'active' ||
-      effectiveWorkspace?.accessCause === 'administrator') &&
-    effectiveWorkspace.workspace.kind !== 'personal';
+  const canManage = !!effectiveWorkspace && shareableWorkspace(effectiveWorkspace);
 
   // The invitations panel unmounts when this refusal removes the Workspace from the list.
   // Keep the message on the Account page until the person selects a Workspace or starts another sharing action.
@@ -472,14 +487,8 @@ export function useWorkspaceMemberManagement() {
     structuralSharing: false,
   });
   const invitations = useQuery({
-    queryKey: memberManagementKeys.invitations(selectedWorkspaceId ?? ''),
-    queryFn: () =>
-      client.operations['workspace.invitation-list']({
-        workspaceId: selectedWorkspaceId as string,
-      }),
+    ...invitationList(client, selectedWorkspaceId ?? ''),
     enabled: Boolean(selectedWorkspaceId) && canManage,
-    retry: false,
-    structuralSharing: false,
   });
 
   return {

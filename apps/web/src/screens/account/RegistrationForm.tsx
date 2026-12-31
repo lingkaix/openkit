@@ -11,6 +11,7 @@ import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useRef,
   useState,
 } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
@@ -41,7 +42,8 @@ const invalid =
 const uncertain =
   "We can't tell whether your account was created. Try to sign in with the email and the password you chose. If that does not work, open the invitation link again.";
 
-type Receipt = 'created' | { message: string };
+type Receipt = { message: string };
+type Exit = (email?: string) => void;
 type Admission = ReturnType<typeof useAccountAdmission>;
 type Lookup = { code: string } & (
   | { status: 'checking' }
@@ -114,36 +116,72 @@ function ExistingAccount({ name, blocked }: { name: string | undefined; blocked:
 }
 
 /** A new link replaces the receipt. Only its own late answer can change a receipt. */
-function SignedOut({ blocked }: { blocked: ReactNode }) {
+function SignedOut({ blocked, exit }: { blocked: ReactNode; exit: Exit }) {
   const [receipt, setReceipt] = useState<Receipt>();
-  const navigate = useNavigate();
+  const signIn = useAccountMutation();
   const { hash } = useLocation();
+  const active = useRef(true);
+  const latest = useRef<Receipt | undefined>(undefined);
+  useLayoutEffect(() => {
+    active.current = true;
+    return () => {
+      active.current = false;
+    };
+  }, []);
+  useLayoutEffect(() => {
+    if (hash) latest.current = undefined;
+  }, [hash]);
   if (receipt && hash) setReceipt(undefined);
-  if (!receipt)
+  if (signIn.isPending) return <p role="status">Signing in…</p>;
+  if (receipt)
     return (
-      <InvitationVisit
-        blocked={blocked}
-        close={(answer, previous) => {
-          setReceipt((current) => (current === previous ? answer : current));
-        }}
-      />
+      <>
+        <InlineAlert message={receipt.message} />
+        <Button onPress={() => exit()}>Go to sign in</Button>
+      </>
     );
   return (
-    <>
-      {receipt === 'created' ? (
-        <p role="status">Account created. Sign in to continue.</p>
-      ) : (
-        <InlineAlert message={receipt.message} />
-      )}
-      <Button onPress={() => navigate('/')}>
-        {receipt === 'created' ? 'Sign in' : 'Go to sign in'}
-      </Button>
-    </>
+    <InvitationVisit
+      blocked={blocked}
+      exit={exit}
+      created={async (email, password, previous) => {
+        if (!active.current || previous !== latest.current) return;
+        if (previous) {
+          exit(email);
+          return;
+        }
+        try {
+          await signIn.mutateAsync({ operation: 'signIn', email, password, name: '' });
+        } catch {
+          if (active.current) exit(email);
+          return;
+        }
+        exit();
+      }}
+      close={(answer, previous) => {
+        if (previous !== latest.current) return;
+        latest.current = answer;
+        setReceipt(answer);
+      }}
+    />
   );
 }
 
 /** Admission and the identity it authorizes share one wait, even when the first read is slow. */
-export function RegistrationPage({ admission }: { admission: Admission }) {
+export function RegistrationPage({
+  admission,
+  inline,
+  onExit,
+}: {
+  admission: Admission;
+  inline: boolean;
+  onExit: Exit;
+}) {
+  const navigate = useNavigate();
+  function exit(email?: string) {
+    onExit(email);
+    if (!inline) navigate('/', { replace: true });
+  }
   const client = useQueryClient();
   const identity = useAccountIdentity();
   const online = useBrowserOnline();
@@ -179,7 +217,7 @@ export function RegistrationPage({ admission }: { admission: Admission }) {
       {admission.isSuccess ? (
         <ExistingAccount name={identity.data?.name ?? identity.data?.userId} blocked={blocked} />
       ) : (
-        <SignedOut blocked={blocked} />
+        <SignedOut blocked={blocked} exit={exit} />
       )}
     </Card>
   );
@@ -203,13 +241,16 @@ function registrationRefusal(error: unknown, invalidMessage = invalid) {
 
 function InvitationVisit({
   blocked,
+  exit,
+  created,
   close,
 }: {
   blocked: ReactNode;
+  exit: Exit;
+  created: (email: string, password: string, previous?: Receipt) => Promise<void>;
   close: (answer: Receipt, previous?: Receipt) => void;
 }) {
   const client = useCoreClient();
-  const navigate = useNavigate();
   const online = useBrowserOnline();
   const [code, setCode] = useState('');
   const [lookup, setLookup] = useState<Lookup>();
@@ -261,18 +302,21 @@ function InvitationVisit({
 
   async function finish(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!canFinish || !validation.success) return;
+    if (!canFinish || !validation.success || !account) return;
     setLocked(true);
     setFailure('');
     const pending = { message: uncertain };
     let previous: Receipt | undefined;
     const timer = setTimeout(() => {
       previous = pending;
+      validation.data.password = '';
       close(pending);
     }, 30_000);
     try {
-      await client.auth.email.completeRegistration(validation.data);
-      close('created', previous);
+      await client.auth.email.completeRegistration({ ...validation.data });
+      clearTimeout(timer);
+      setPassword('');
+      void created(account.email, validation.data.password, previous);
     } catch (error) {
       const reason = registrationRefusal(
         error,
@@ -296,6 +340,7 @@ function InvitationVisit({
       }
       setFailure(reason.message);
     } finally {
+      validation.data.password = '';
       clearTimeout(timer);
     }
   }
@@ -375,7 +420,7 @@ function InvitationVisit({
         </p>
       )}
       <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-        <Button variant="secondary" isDisabled={locked} onPress={() => navigate('/')}>
+        <Button variant="secondary" isDisabled={locked} onPress={() => exit()}>
           Sign in
         </Button>
         {account && (

@@ -54,15 +54,8 @@ test('opens an invitation link, renames the account, and shows that name to anot
     await page.getByRole('textbox', { name: 'Display name' }).fill('First Name');
     await page.getByLabel('New password').fill(password);
     await page.getByRole('button', { name: 'Finish setup' }).click();
-    await expect(page.getByText('Account created. Sign in to continue.')).toBeVisible();
-    expect(await page.locator('body').textContent()).not.toContain(code);
-
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-    await expect(page.getByRole('heading', { name: 'Account access' })).toBeVisible();
-    await page.getByRole('textbox', { name: 'Email' }).fill(guestEmail);
-    await page.getByLabel('Password').fill(password);
-    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
     await expect(page.getByRole('main', { name: 'Workspace' })).toBeVisible({ timeout: 20_000 });
+    expect(await page.locator('body').textContent()).not.toContain(code);
     await page.goto(`${stack.webUrl}/settings/account`);
     await expect(page.getByRole('heading', { name: 'Account', exact: true })).toBeVisible({
       timeout: 20_000,

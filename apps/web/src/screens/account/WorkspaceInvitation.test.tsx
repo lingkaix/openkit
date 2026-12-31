@@ -1,6 +1,6 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient } from '@tanstack/react-query';
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
@@ -43,6 +43,10 @@ function openLink(
       .mockResolvedValue({ invitation: { effectiveStatus: 'declined' } }),
   };
   const email = {
+    lookupRegistration: vi
+      .fn()
+      .mockResolvedValue({ email: 'rae@example.test', expiresAt: '2099-01-01T00:00:00Z' }),
+    completeRegistration: vi.fn().mockResolvedValue({ success: true }),
     signIn: vi.fn(async () => {
       signedIn = true;
     }),
@@ -151,6 +155,47 @@ it('keeps the same link through sign-in and never redeems on arrival', async () 
   expect((args[0]?.[0] as { code: string } | undefined)?.code === code).toBe(true);
   expect(operations['workspace.invitation-redeem']).not.toHaveBeenCalled();
 });
+
+async function setupFromOffer(failure?: Error) {
+  const view = openLink({ signedIn: false });
+  const { email, user } = view;
+  if (failure) email.signIn.mockRejectedValueOnce(failure);
+  await user.click(await screen.findByRole('button', { name: 'Set up your account' }));
+  await user.type(screen.getByLabelText('Invitation code'), 'x'.repeat(43));
+  await user.type(await screen.findByLabelText('Display name'), 'Rae');
+  const password = crypto.randomUUID();
+  await user.type(screen.getByLabelText('New password'), password);
+  await user.click(screen.getByRole('button', { name: 'Finish setup' }));
+  await waitFor(() => expect(email.signIn).toHaveBeenCalledTimes(1));
+  expect(email.signIn).toHaveBeenCalledWith({ email: 'rae@example.test', password });
+  return view;
+}
+
+it('returns to the original offer signed in after setup and waits for acceptance', async () => {
+  const { operations, code } = await setupFromOffer();
+  expect(await screen.findByRole('button', { name: 'Accept' })).toBeVisible();
+  expect(operations['workspace.invitation-preview']).toHaveBeenCalledWith(
+    { code },
+    expect.anything()
+  );
+  expect(operations['workspace.invitation-redeem']).not.toHaveBeenCalled();
+  expect(window.location.search).toBe('');
+});
+
+it.each([signedOut, new TypeError('lost')])(
+  'keeps the offer and only the email if sign-in after setup fails (%#)',
+  async (failure) => {
+    const { user, operations } = await setupFromOffer(failure);
+    expect(await screen.findByText('Your account was created. Sign in to continue.')).toBeVisible();
+    expect(screen.getByLabelText('Email')).toHaveValue('rae@example.test');
+    const password = screen.getByLabelText('Password');
+    expect(password).toHaveValue('');
+    expect(operations['workspace.invitation-preview']).not.toHaveBeenCalled();
+    await user.type(password, crypto.randomUUID());
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(await screen.findByRole('button', { name: 'Accept' })).toBeVisible();
+  }
+);
 
 it('dismisses an open offer without using it', async () => {
   const { operations, user } = openLink();

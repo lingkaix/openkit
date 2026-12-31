@@ -1,14 +1,19 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { useEffect } from 'react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
 
-function Address() {
+function Address({ visits }: { visits: Set<QueryClient> }) {
+  const client = useQueryClient();
+  useEffect(() => {
+    visits.add(client);
+  }, [client, visits]);
   const { pathname, search, hash } = useLocation();
   return (
     <output aria-label="Address">
@@ -63,17 +68,18 @@ function open(
     core: { meta: async () => ({}) },
   } as unknown as CoreClient;
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const visits = new Set<QueryClient>();
   render(
     <QueryClientProvider client={cache}>
       <CoreClientProvider client={client}>
         <MemoryRouter initialEntries={[path]}>
           <AppRoutes />
-          <Address />
+          <Address visits={visits} />
         </MemoryRouter>
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  return { cache, email, list, result, user: userEvent.setup() };
+  return { cache, visits, email, list, result, user: userEvent.setup() };
 }
 
 /** Nothing of an account is there to fill in or to send while the code does not match one. */
@@ -116,7 +122,7 @@ async function submit() {
   return view;
 }
 
-// Core Identity and the protected Account gate. Completion does not authenticate the recipient.
+// Core Identity and the protected Account gate. Sign-in follows confirmed setup.
 describe('Invitation setup', () => {
   it('asks for the account only once a complete invitation code matches one, and for a valid display name', async () => {
     const { user, email } = open();
@@ -153,19 +159,47 @@ describe('Invitation setup', () => {
     expect(email.completeRegistration).not.toHaveBeenCalled();
   });
 
-  it('uses only the dedicated completion call before normal sign-in', async () => {
-    const { user, email, result, cache, list } = await submit();
-    expect(cache.getMutationCache().getAll()).toHaveLength(0);
-    expect(screen.getByLabelText('Address')).toHaveTextContent('/?register=1');
-    result.resolve({ success: true });
-    expect(await screen.findByText('Account created. Sign in to continue.')).toBeVisible();
-    expect(screen.queryByLabelText('Invitation code')).toBeNull();
-    await user.click(screen.getByRole('button', { name: 'Sign in' }));
-    expect(await screen.findByLabelText('Email')).toHaveValue('');
-    expect(screen.getByLabelText('Address')).toHaveTextContent(/^\/$/);
-    expect(list).toHaveBeenCalledTimes(1);
+  it('signs in once after confirmed setup and opens the start page', async () => {
+    const { email, result, visits, list } = await submit();
     expect(email.signIn).not.toHaveBeenCalled();
+    expect(screen.getByLabelText('Address')).toHaveTextContent('/?register=1');
+    const signedIn = deferred<{ user: { id: string } }>();
+    email.signIn.mockReturnValueOnce(signedIn.promise);
+    result.resolve({ success: true });
+    await waitFor(() => expect(email.signIn).toHaveBeenCalledTimes(1));
+    expect(email.signIn).toHaveBeenCalledWith({
+      email: 'robin@example.test',
+      password: 'example-password',
+    });
+
+    // Check the pending sign-in too. A new visit clears the old query client.
+    const expectSetupCleared = () => {
+      const stored = [...visits].flatMap((client) => [
+        ...client
+          .getQueryCache()
+          .getAll()
+          .map((query) => [query.queryKey, query.state]),
+        ...client
+          .getMutationCache()
+          .getAll()
+          .map((mutation) => [mutation.options.mutationKey, mutation.state]),
+      ]);
+      const fields = Array.from(document.querySelectorAll('input'), (input) => input.value);
+      const exposed = JSON.stringify([stored, document.body.innerHTML, fields]);
+      for (const value of [validCode, 'example-password'])
+        expect(exposed.includes(value)).toBe(false);
+    };
+    expectSetupCleared();
+    list.mockResolvedValue({ items: [] });
+    signedIn.resolve({ user: { id: 'reader' } });
+    expect(await screen.findByRole('main', { name: 'Workspace' })).toBeVisible();
+    expect(screen.getByLabelText('Address')).toHaveTextContent(/^\/$/);
+    expect(screen.queryByLabelText('Invitation code')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Sign in' })).toBeNull();
+    expect(email.completeRegistration).toHaveBeenCalledTimes(1);
+    expect(email.signIn).toHaveBeenCalledTimes(1);
     expect(email.signUp).not.toHaveBeenCalled();
+    expectSetupCleared();
   });
   it.each([400, 403, 410])(
     'does not disclose a reason for a refused invitation code (%s)',
@@ -443,14 +477,19 @@ describe('Invitation access and the final answer', () => {
         expect(screen.queryByRole('form')).toBeNull();
         if (outcome === 'created') {
           result.resolve({ success: true });
-          expect(await screen.findByText('Account created. Sign in to continue.')).toBeVisible();
+          expect(
+            await screen.findByText('Your account was created. Sign in to continue.')
+          ).toBeVisible();
+          expect(screen.getByLabelText('Email')).toHaveValue('robin@example.test');
+          expect(screen.getByLabelText('Password')).toHaveValue('');
+          expect(email.signIn).not.toHaveBeenCalled();
         } else {
           result.reject(new ApiCallError(400, 'Invalid'));
           expect(
             await screen.findByText(/not valid.*open the invitation link again/i)
           ).toBeVisible();
+          expect(screen.queryByRole('form')).toBeNull();
         }
-        expect(screen.queryByRole('form')).toBeNull();
         expect(email.completeRegistration).toHaveBeenCalledTimes(1);
       } finally {
         vi.useRealTimers();

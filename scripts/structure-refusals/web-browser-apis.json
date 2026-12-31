@@ -14,10 +14,7 @@
   {
     "scope": "apps/web/src/",
     "literal": ".clipboard",
-    "allowedModules": [
-      "apps/web/src/app/CopyText.tsx",
-      "apps/web/src/screens/account/SignInScreen.tsx"
-    ],
+    "allowedModules": ["apps/web/src/app/CopyText.tsx"],
     "message": "Use CopyText so manual copying remains available."
   }
 ]

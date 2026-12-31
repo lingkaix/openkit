@@ -2,6 +2,7 @@ import { ApiCallError } from '@openkit/core-client';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { type FormEvent, type ReactNode, useEffect, useState } from 'react';
 import { Link, useInRouterContext } from 'react-router-dom';
+import { CopyText } from '../../app/CopyText';
 import { useBrowserOnline, useConnection, useCoreClient } from '../../app/core-client';
 import type { Surface } from '../../app/surfaces';
 import {
@@ -119,18 +120,29 @@ export function AccountBoundary(props: Parameters<typeof Admission>[0]) {
 function Admission({
   children,
   registration = false,
+  inlineSetup = false,
   readFailureMessage,
 }: {
   children: ReactNode;
   registration?: boolean;
+  inlineSetup?: boolean;
   readFailureMessage?: string | undefined;
 }) {
   const queryClient = useQueryClient();
+  const [setup, setSetup] = useState(false);
+  const [createdEmail, setCreatedEmail] = useState('');
   const admission = useAccountAdmission({ registration });
-  if (registration)
+  if (registration || (inlineSetup && setup && isUnauthenticated(admission.error)))
     return (
       <AccountFrame>
-        <RegistrationPage admission={admission} />
+        <RegistrationPage
+          admission={admission}
+          inline={inlineSetup}
+          onExit={(email = '') => {
+            setSetup(false);
+            setCreatedEmail(email);
+          }}
+        />
       </AccountFrame>
     );
   if (admission.isPending) return <AccountChecking />;
@@ -139,7 +151,13 @@ function Admission({
     (admission.data && admission.error instanceof TypeError && !readFailureMessage)
   )
     return children;
-  if (isUnauthenticated(admission.error)) return <SignInScreen />;
+  if (isUnauthenticated(admission.error))
+    return (
+      <SignInScreen
+        createdEmail={createdEmail}
+        onSetup={inlineSetup ? () => setSetup(true) : undefined}
+      />
+    );
   return (
     <AccountReadFailure
       message={readFailureMessage}
@@ -153,7 +171,13 @@ function Admission({
 type EntryMode = 'signIn' | 'signUp' | 'owner';
 
 /** Closing registration unmounts the entire public sign-up draft, including its password. */
-export function SignInScreen() {
+export function SignInScreen({
+  createdEmail = '',
+  onSetup,
+}: {
+  createdEmail?: string;
+  onSetup?: (() => void) | undefined;
+} = {}) {
   const policy = useRegistrationOpen();
   const online = useBrowserOnline();
   const [mode, setMode] = useState<EntryMode>('signIn');
@@ -171,6 +195,8 @@ export function SignInScreen() {
   }
   return (
     <AccountEntry
+      createdEmail={createdEmail}
+      onSetup={onSetup}
       mode={mode}
       setMode={setMode}
       signupOpen={signupOpen}
@@ -181,12 +207,16 @@ export function SignInScreen() {
 }
 
 function AccountEntry({
+  createdEmail,
+  onSetup,
   mode,
   setMode,
   signupOpen,
   registrationClosed,
   refresh,
 }: {
+  createdEmail: string;
+  onSetup: (() => void) | undefined;
   mode: EntryMode;
   setMode: (mode: EntryMode) => void;
   signupOpen: boolean;
@@ -198,7 +228,7 @@ function AccountEntry({
   const signingUp = mode !== 'signIn';
   const bootstrapRequired = mode === 'owner';
   const [name, setName] = useState('');
-  const [email, setEmail] = useState('');
+  const [email, setEmail] = useState(createdEmail);
   const [password, setPassword] = useState('');
   const [bootstrapToken, setBootstrapToken] = useState('');
   const [adminToken, setAdminToken] = useState('');
@@ -295,7 +325,9 @@ function AccountEntry({
               ? 'Create the first owner of this server.'
               : signingUp
                 ? 'Set up your account.'
-                : 'Sign in to continue.'}
+                : createdEmail
+                  ? 'Your account was created. Sign in to continue.'
+                  : 'Sign in to continue.'}
           </p>
         </header>
         {showingToken ? (
@@ -315,14 +347,7 @@ function AccountEntry({
               autoComplete="off"
             />
             <div className="flex justify-end">
-              <Button
-                variant="secondary"
-                onPress={() => {
-                  void navigator.clipboard?.writeText(adminToken).catch(() => undefined);
-                }}
-              >
-                Copy
-              </Button>
+              <CopyText value={adminToken} revealed />
             </div>
             <TextField
               label="Password"
@@ -432,7 +457,11 @@ function AccountEntry({
                 {registrationClosed ? <p>Registration is by invitation.</p> : null}
                 <p>
                   Have an invitation code from an administrator?{' '}
-                  {inRouter ? (
+                  {onSetup ? (
+                    <ActionButton isQuiet isDisabled={formBusy} onPress={onSetup}>
+                      Set up your account
+                    </ActionButton>
+                  ) : inRouter ? (
                     <Link
                       to="/?register=1"
                       className="font-medium text-accent underline underline-offset-2 hover:text-accent-hover"
