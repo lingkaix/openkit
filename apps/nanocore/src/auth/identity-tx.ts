@@ -37,8 +37,6 @@ import {
   ControlAccessTokenIssuerRefSchema,
   type ControlAccessTokenPrincipalRef,
   ControlAccessTokenPrincipalRefSchema,
-  type ControlAccessTokenRunSubject,
-  ControlAccessTokenRunSubjectSchema,
   evaluateOpenKitAccessTokenUsability,
   normalizeOpenKitAccessTokenScope,
   type OpenKitAccessTokenScope,
@@ -85,7 +83,6 @@ export interface OpenKitAccessTokenRow {
   owner_user_id: string;
   issuer_ref_json: string | null;
   principal_ref_json: string | null;
-  run_subject_json: string | null;
   scope: OpenKitAccessTokenScope;
   status: OpenKitAccessTokenStatus;
   issued_at: string;
@@ -215,7 +212,6 @@ function checkChannelPrincipal(
     record.issuerRef?.kind !== 'user' ||
     record.issuerRef.id !== record.ownerUserId ||
     record.scope === 'server-admin' ||
-    ('runSubject' in record && record.runSubject) ||
     record.predecessorTokenId != null
   )
     fields.invalid(new Error('Invalid Channel Token principal.'));
@@ -283,10 +279,6 @@ function decodeAccessTokenRow(
       lastUsedSource: row.last_used_source,
       ownerUserId: row.owner_user_id,
       issuerRef: parseIssuerRef(row.issuer_ref_json),
-      runSubject:
-        row.run_subject_json == null
-          ? null
-          : fields.parse(ControlAccessTokenRunSubjectSchema, fields.json(row.run_subject_json)),
       principalRef,
       predecessorTokenId: row.predecessor_token_id,
       revokedAt: row.revoked_at,
@@ -892,10 +884,6 @@ export function verifyAndRecordOpenKitAccessTokenUseInTx(
     // A-IDN-13: only the Channel port authenticates this principal, never the bearer route.
     if (record.principalRef?.channel || !isCanonicalUserActiveInTx(tx, row.owner_user_id))
       return null;
-    if (record.runSubject) {
-      revokeOpenKitAccessTokenRecordInTx(tx, record.tokenId, now);
-      return null;
-    }
     if (!readTokenLineage(txAuthorityReader(tx), record, now)) return null;
     tx.run(
       `UPDATE openkit_access_tokens
@@ -934,7 +922,6 @@ export function eligibleDelegationTargetInTx(
   return (
     target.ownerUserId === actor.userId &&
     target.scope === 'server-admin' &&
-    !target.runSubject &&
     (!target.principalRef || target.principalRef.delegation === 'operations') &&
     (!enabled ||
       (target.status === 'active' && Boolean(readTokenLineage(txAuthorityReader(tx), target, now))))
@@ -1324,7 +1311,6 @@ export function readAccessTokenSnapshotForRestoreInTx(
     );
     // Channel state is excluded at whole-deployment restore (A-STO-123), so Channel Tokens never stay active.
     if (
-      !record.runSubject &&
       !record.principalRef?.channel &&
       evaluateOpenKitAccessTokenUsability(record, now).usable &&
       readTokenLineage(reader, record, now) !== null
@@ -1417,7 +1403,6 @@ export function reconcileAccessTokensOnRestoreInTx(
              rotated_grace_expires_at = ?,
              issuer_ref_json = ?,
              principal_ref_json = ?,
-             run_subject_json = ?,
              last_used_at = ?,
              last_used_entry = ?,
              last_used_source = ?
@@ -1429,7 +1414,6 @@ export function reconcileAccessTokensOnRestoreInTx(
         presentRow.rotated_grace_expires_at,
         presentRow.issuer_ref_json,
         presentRow.principal_ref_json,
-        presentRow.run_subject_json,
         presentRow.last_used_at,
         presentRow.last_used_entry,
         presentRow.last_used_source,
@@ -1472,7 +1456,6 @@ export function reconcileAccessTokensOnRestoreInTx(
     let newlyRevoked = 0;
     for (const record of remaining) {
       if (
-        record.runSubject ||
         record.principalRef?.channel ||
         !evaluateOpenKitAccessTokenUsability(record, now).usable ||
         readTokenLineage(reader, record, now) === null

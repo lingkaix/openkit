@@ -99,7 +99,6 @@ function makeToken(
     ownerUserId,
     issuerRef: { kind: 'user', id: ownerUserId },
     principalRef: null,
-    runSubject: null,
     scope: 'workspace',
     workspaceIds: [],
     status: 'active',

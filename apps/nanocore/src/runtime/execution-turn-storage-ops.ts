@@ -952,7 +952,6 @@ function assertCoreSharingAuthorityInTx(
       readonly status: string;
       readonly expiresAt: string;
       readonly revokedAt: string | null;
-      readonly runSubjectJson: string | null;
     }>(
       `SELECT owner_user_id AS ownerUserId,
               scope,
@@ -971,7 +970,6 @@ function assertCoreSharingAuthorityInTx(
       token.scope === 'server-admin' &&
       token.status === 'active' &&
       token.revokedAt === null &&
-      token.runSubjectJson === null &&
       Number.isFinite(expiresMs) &&
       expiresMs > nowMs
     );
@@ -1045,7 +1043,6 @@ function assertCoreSharingAuthorityInTx(
         readonly status: string;
         readonly expiresAt: string;
         readonly revokedAt: string | null;
-        readonly runSubjectJson: string | null;
       }>(
         `SELECT owner_user_id AS ownerUserId,
                 status,
@@ -1062,7 +1059,6 @@ function assertCoreSharingAuthorityInTx(
         token.ownerUserId !== responsibleUserId ||
         token.status !== 'active' ||
         token.revokedAt !== null ||
-        token.runSubjectJson !== null ||
         !Number.isFinite(expiresMs) ||
         expiresMs <= nowMs
       ) {

@@ -282,7 +282,6 @@ export function createDesktopPairOperations({
       !token ||
       token.ownerUserId !== end.user ||
       token.principalRef !== null ||
-      token.runSubject !== null ||
       token.scope === 'server-admin'
     ) {
       return {
