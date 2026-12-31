@@ -27,7 +27,6 @@ import {
   fileWorkerReadRestoreCopy,
   fileWorkerVerifyWorkspaceBackup,
 } from '../storage/file-worker-client.js';
-import type { FileWorkerWorkspaceLoss } from '../storage/file-worker-protocol.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import {
   type WorkspaceRestoreCanonicalChoice,
@@ -41,6 +40,7 @@ import {
   compareVaultReferenceMetadataSnapshots,
   type WorkspaceSavedSecrets,
 } from '../vault/vault-port.js';
+import type { FileWorkerWorkspaceLoss } from './file-operations.js';
 import { DATABASE_CHECK } from './workspace-backup-bundle.js';
 import {
   abandonWorkspaceRestoreAttemptCore,

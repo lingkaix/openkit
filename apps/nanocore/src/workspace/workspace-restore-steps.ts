@@ -25,10 +25,6 @@ import {
   fileWorkerSwapWorkspaceRestoreRoots,
   fileWorkerVerifyPlacedWorkspaceRestore,
 } from '../storage/file-worker-client.js';
-import type {
-  FileWorkerKeptWorkspace,
-  FileWorkerRestoredWorkspaceSqlConfigResult,
-} from '../storage/file-worker-protocol.js';
 import { workspaceRestoreSlotDir } from '../storage/fs-layout.js';
 import {
   CORE_CALLER,
@@ -43,6 +39,10 @@ import {
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import type {
+  FileWorkerKeptWorkspace,
+  FileWorkerRestoredWorkspaceSqlConfigResult,
+} from './file-operations.js';
 import type { RestoreServerAuthority } from './workspace-restore-inventory.js';
 
 /**

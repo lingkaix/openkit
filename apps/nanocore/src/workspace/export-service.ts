@@ -20,7 +20,6 @@ import {
   fileWorkerRemoveStagedWorkspaceExport,
   fileWorkerWriteWorkspaceExport,
 } from '../storage/file-worker-client.js';
-import type { FileWorkerWorkspaceExportVerifyResult } from '../storage/file-worker-protocol.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
@@ -28,6 +27,7 @@ import {
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import type { FileWorkerWorkspaceExportVerifyResult } from './file-operations.js';
 import {
   assertWorkspaceArchiveFilePath,
   WORKSPACE_EXPORT_ARCHIVE_MEDIA_TYPE,

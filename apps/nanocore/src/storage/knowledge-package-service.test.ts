@@ -13,6 +13,7 @@ import { workspaceSettingsKindDescriptor } from '../config/config-kind-descripto
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { createThread } from '../history/work-history-writes.js';
+import { installPackageFilesSync } from '../knowledge/file-handlers.js';
 import {
   createKnowledgePackageStaging,
   KNOWLEDGE_PACKAGE_MEDIA_TYPE,
@@ -40,7 +41,6 @@ import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
-import { installPackageFilesSync } from './file-worker-entry.js';
 import { workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import {
