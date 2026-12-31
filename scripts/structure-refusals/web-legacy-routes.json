@@ -5,7 +5,7 @@
     "allowedModules": []
   },
   {
-    "scope": "production",
+    "scope": "apps/web/src/",
     "symbol": "legacyTarget",
     "allowedModules": []
   }

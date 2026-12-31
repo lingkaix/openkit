@@ -763,8 +763,7 @@ test('production rejects retired Web legacy-routes module and legacyTarget helpe
   withTree(
     {
       'apps/web/src/app/routes.tsx': "export const threadRoute = '/w/:workspaceId/t/:threadId';\n",
-      'apps/nanocore/src/storage/restore-mechanism-boundaries.contract.test.ts':
-        "const legacyTarget = 'legacy-data'; export { legacyTarget };\n",
+      'apps/nanocore/src/storage/restore-target.ts': "export const legacyTarget = 'legacy-data';\n",
     },
     (root) => {
       assert.doesNotThrow(() => analyzeStructure(root));
