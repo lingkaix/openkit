@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { createPath, MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
@@ -892,11 +892,11 @@ function renderApp(path: string, client: CoreClient, content: ReactNode = <AppRo
 }
 
 function NavigationRoutes() {
-  const { pathname } = useLocation();
+  const address = createPath(useLocation());
   return (
     <>
       <AppRoutes />
-      <output aria-label="Address">{pathname}</output>
+      <output aria-label="Address">{address}</output>
     </>
   );
 }
@@ -2254,6 +2254,15 @@ describe('General settings (board 10)', () => {
 });
 
 describe('Published Settings navigation (DESIGN.md §§3.1, 11 and 13)', () => {
+  it.each([
+    ['/workspace', '/settings/general'],
+    ['/settings/ai-interface', '/settings/gateway'],
+  ])('keeps the query and fragment when replacing %s', async (from, to) => {
+    const suffix = '?view=a%2Fb&view=second#details';
+    renderApp(from + suffix, navigationClient(true), <NavigationRoutes />);
+    await waitFor(() => expect(screen.getByLabelText('Address').textContent).toBe(to + suffix));
+  });
+
   const administratorPages = [
     ['Models and providers', '/settings/gateway', 'Models and providers'],
     ['Portability', '/settings/portability', 'Portability'],

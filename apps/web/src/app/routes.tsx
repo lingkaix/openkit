@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { useLayoutEffect, useRef } from 'react';
 import {
+  type Location,
   Navigate,
   Route,
   Routes,
@@ -138,6 +139,11 @@ export const SURFACE_ELEMENTS: Record<string, ReactNode> = {
   generative: <GenerativeScreen />,
 };
 
+/** A retired address replaces only the path. */
+function movedAddress(pathname: string, { search, hash }: Location) {
+  return { pathname, search, hash };
+}
+
 /**
  * Host shared by a retired address and its catalog screen.
  *
@@ -146,14 +152,13 @@ export const SURFACE_ELEMENTS: Record<string, ReactNode> = {
  */
 function AliasedScreen({ to, children }: { to?: string; children: ReactNode }) {
   const navigate = useNavigate();
-  const { pathname } = useLocation();
+  const location = useLocation();
   useLayoutEffect(() => {
-    if (to && pathname !== to) navigate(to, { replace: true });
-  }, [navigate, pathname, to]);
+    if (to && location.pathname !== to) navigate(movedAddress(to, location), { replace: true });
+  }, [navigate, location, to]);
   return children;
 }
 
-/** A moved Settings address: replaced by its current one, keeping search and hash. */
 function AccountHome() {
   const { key, state } = useLocation();
   const section = SURFACES.find((surface) => surface.path === state?.movedFrom)?.accountSection;
@@ -170,8 +175,8 @@ function AccountHome() {
 }
 
 function MovedTo({ to, from }: { to: string; from: string }) {
-  const { search, hash } = useLocation();
-  return <Navigate to={{ pathname: to, search, hash }} replace state={{ movedFrom: from }} />;
+  const location = useLocation();
+  return <Navigate to={movedAddress(to, location)} replace state={{ movedFrom: from }} />;
 }
 
 /**
