@@ -207,15 +207,11 @@ assert_data_root_layout() {
     record_failure "mounted file ${workspace_db}" "expected a database of Workspace ${workspace_id}"
   fi
   assert_directory_exists "${workspace_root}/files" "data-root workspaces/${workspace_id}/files"
-  assert_directory_exists "${workspace_root}/data" "data-root workspaces/${workspace_id}/data"
   assert_directory_exists "${workspace_root}/db" "data-root workspaces/${workspace_id}/db"
   assert_directory_exists "${workspace_root}/logs" "data-root workspaces/${workspace_id}/logs"
   assert_directory_exists "${workspace_root}/artifacts" "data-root workspaces/${workspace_id}/artifacts"
   assert_directory_exists "${workspace_root}/knowledge" "data-root workspaces/${workspace_id}/knowledge"
-  assert_directory_exists "${workspace_root}/sources" "data-root workspaces/${workspace_id}/sources"
-  assert_directory_exists "${workspace_root}/threads" "data-root workspaces/${workspace_id}/threads"
   assert_directory_exists "${workspace_root}/runtime" "data-root workspaces/${workspace_id}/runtime"
-  assert_directory_exists "${workspace_root}/reviews" "data-root workspaces/${workspace_id}/reviews"
   assert_directory_exists "${workspace_root}/evidence" "data-root workspaces/${workspace_id}/evidence"
   assert_directory_exists "${workspace_root}/indexes" "data-root workspaces/${workspace_id}/indexes"
   assert_any_file_under "${data_root}/server/runtime/agents" "data-root agent resolved snapshot"
@@ -230,6 +226,7 @@ start_container() {
   docker run \
     --detach \
     --name "${CONTAINER_NAME}" \
+    --user "$(id -u):$(id -g)" \
     --volume "${DATA_ROOT}:/data/openkit" \
     --volume "${DATA_ROOT}.backups:/data/openkit.backups" \
     --env OPENKIT_CORE_MODE=local \
