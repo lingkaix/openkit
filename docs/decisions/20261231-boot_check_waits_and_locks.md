@@ -27,7 +27,7 @@ Engineering Doctrine D-P4, D-P8 and D-P15, with A-FLT-64 and A-FLT-68. Only evid
 
 ## Choice
 
-The last option. The time that a check needs is never a reason to withhold a database. Each open of a database at boot waits at most 250 ms for a lock. A lock that SQLite reports after that wait makes the scope unavailable (503) and never damaged, quarantined or open to retirement as quarantined.
+The last option, for the integrity check of a Workspace database, a User database and a split Server owner database (the Host store and the Server Knowledge store). The time that this check needs is never a reason to withhold the database. SQLite waits at most 250 ms for a lock before it reports one; this bounds one lock wait, not the check or the start. A lock that SQLite reports for this check makes that scope unavailable (503) and never damaged, quarantined or open to retirement as quarantined. The shared Core database is outside this choice: Core cannot start without it, so a lock on it still stops the start. This record promises nothing about a lock that a migration meets.
 
 ## Premises
 
@@ -35,7 +35,7 @@ A check reads the whole database, so its duration grows with the data and with t
 
 ## Effects
 
-`apps/nanocore/src/storage/boot-preparation.ts` bounds the lock wait and no longer measures elapsed work. `apps/nanocore/src/storage/db.ts` passes the lock error on instead of reporting a failed check. `apps/nanocore/src/bootstrap/readiness.ts` classifies it with the same test that public operations use. Proved damage still answers 409, and an unknown failure still withholds the scope as before. This replaces only the clause of the boot scope direction of December 30 that kept 409 for a lock at the first integrity check. A held scope still needs a new start of Core. The release notes name the changed public status.
+`apps/nanocore/src/storage/boot-preparation.ts` bounds the lock wait for these scoped databases and no longer measures elapsed work. `apps/nanocore/src/storage/db.ts` passes the lock error on instead of reporting a failed check. `apps/nanocore/src/bootstrap/readiness.ts` classifies it with the same test that public operations use. Proved damage still answers 409, and an unknown failure still withholds the scope as before. This replaces only the clause of the boot scope direction of December 30 that kept 409 for a lock at the first integrity check. A held scope still needs a new start of Core. The release notes name the changed public status.
 
 ## Reasoning
 
