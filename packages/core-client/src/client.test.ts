@@ -3982,16 +3982,6 @@ describe('createCoreClient', () => {
       'POST /api/app/operations/automation.update': {
         body: { ...automation(), status: 'active', revision: 2, nextScheduledAt: timestamp },
       },
-      'POST /api/app/operations/turn.feedback': {
-        body: {
-          turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-          agentId: 'agent_demo',
-          rating: 'good',
-          note: null,
-          createdAt: timestamp,
-          history: [],
-        },
-      },
     });
 
     await expect(
@@ -4090,12 +4080,6 @@ describe('createCoreClient', () => {
       revision: 2,
       nextScheduledAt: timestamp,
     });
-    await expect(
-      client.operations['turn.feedback']({
-        ...{ rating: 'good', note: null },
-        turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      })
-    ).resolves.toMatchObject({ turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64', rating: 'good' });
     expect(
       requests.find((request) =>
         request.path.endsWith('/api/app/operations/knowledge.proposal.decide')

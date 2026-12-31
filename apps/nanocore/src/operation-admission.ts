@@ -599,8 +599,6 @@ async function resolveWorkspace(
     }
     case 'opaque-child-workspace': {
       if (scope.childOwner === 'pending-request') return { workspaceId: text(input, scope.field) };
-      // A Turn id alone names no Workspace; it is looked for among the caller's own Workspaces.
-      if (scope.childOwner === 'turn') return {};
       const lineage = await requireReader(
         owner,
         scope.childOwner === 'automation' ? 'automation' : 'attempt'
@@ -720,8 +718,6 @@ function selectAuthority(
   };
   const everyWorkspace =
     (definition.scope.kind === 'authorized-workspace-set' && entry.kind !== 'coordinator') ||
-    (definition.scope.kind === 'opaque-child-workspace' &&
-      definition.scope.childOwner === 'turn') ||
     definition.target.kind === 'invitation' ||
     (!workspaceId && id?.startsWith('workspace.') === true);
   if (isDecidedByServer(id, definition)) return { mode: 'none', ...selection };
@@ -1505,13 +1501,6 @@ async function admitWorkspace(
   const admissionOp = admissionPolicyOperation(id, definition);
   let lineage = call.target.lineage;
   let workspaceId = call.target.workspaceId;
-  if (
-    definition.scope.kind === 'opaque-child-workspace' &&
-    definition.scope.childOwner === 'turn'
-  ) {
-    lineage = await findTurn(owner, definition, entry, text(input, definition.scope.childField));
-    workspaceId = lineage.workspaceId;
-  }
   if (!workspaceId) throw denied();
   if (entry.kind === 'worker' && workspaceId !== entry.lineage.workspaceId) throw denied();
 
@@ -1802,21 +1791,6 @@ async function mayAlsoCall(
     permission !== null &&
     (entry.kind === 'public' || entry.kind === 'worker' || !permission.approvalRequirement)
   );
-}
-
-/** Finds a Turn among the Workspaces that the caller may use for this operation. */
-async function findTurn(
-  owner: OperationAdmissionOwner,
-  definition: OperationDefinition,
-  entry: OwnedEntry,
-  turnId: string
-): Promise<OperationLineage> {
-  if (entry.kind !== 'public') throw denied();
-  for (const workspaceId of authorizedWorkspaceSet(owner, entry.actor, definition)) {
-    const lineage = await readTurnLineage(owner, workspaceId, turnId);
-    if (lineage) return lineage;
-  }
-  throw denied();
 }
 
 async function readTurnLineage(

@@ -1725,6 +1725,8 @@ export function withReadOnlyTxInWorker<T>(sqlitePath: string, fn: (tx: StorageRe
   return withReadOnlySqliteInWorker(sqlitePath, (sqlite) => fn(createStagingReadTx(sqlite)));
 }
 
+const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'utf8');
+
 /**
  * Reads the database of a closed Workspace copy.
  *
@@ -1742,7 +1744,18 @@ export async function readWorkspaceCopyDatabase<T>(
       let migrated: Database.Database | undefined;
       try {
         if (restoreNeedsMigration(sqlite, 'workspace')) {
-          migrated = new Database(sqlite.serialize());
+          const serialized = sqlite.serialize();
+          // sqlite3_deserialize rejects WAL (2/2) with SQLITE_CANTOPEN; set rollback (1/1) in memory.
+          if (
+            serialized.byteLength >= 100 &&
+            serialized.subarray(0, 16).equals(SQLITE_HEADER_MAGIC) &&
+            serialized[18] === 2 &&
+            serialized[19] === 2
+          ) {
+            serialized[18] = 1;
+            serialized[19] = 1;
+          }
+          migrated = new Database(serialized);
           applyNativeScopeMigrations(migrated, 'workspace');
           sqlite = migrated;
         }

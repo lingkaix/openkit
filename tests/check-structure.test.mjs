@@ -716,6 +716,49 @@ test('NanoCore production and token fixture helper reject retired run-subject id
   });
 });
 
+// Workspace 0019 retires turn_feedback and records/turn-feedback.jsonl; journal SQL and migration tests stay outside.
+test('production rejects retired Turn feedback table, export file, and feedback modules', () => {
+  withTree(
+    {
+      'apps/nanocore/drizzle/workspace/0019_drop_turn_feedback.sql':
+        'DROP TABLE `turn_feedback`;\n',
+      'apps/nanocore/src/storage/boot-archived-workspace-migration.test.ts':
+        "export const sql = 'SELECT * FROM turn_feedback'; export const path = 'records/turn-feedback.jsonl';\n",
+      'apps/nanocore/src/history/history-copy.ts': "export const name = 'conversations';\n",
+    },
+    (root) => {
+      assert.doesNotThrow(() => analyzeStructure(root));
+    }
+  );
+
+  for (const [label, source, pattern] of [
+    [
+      'turn_feedback table symbol',
+      "export const table = 'turn_feedback';\n",
+      /retired turn_feedback/,
+    ],
+    [
+      'records/turn-feedback.jsonl export path',
+      "export const path = 'records/turn-feedback.jsonl';\n",
+      /retired records\/turn-feedback\.jsonl/,
+    ],
+  ]) {
+    withTree({ 'apps/nanocore/src/history/history-copy.ts': source }, (root) => {
+      assert.throws(() => analyzeStructure(root), pattern, label);
+    });
+  }
+
+  for (const retiredFile of [
+    'apps/nanocore/src/history/feedback.ts',
+    'apps/nanocore/src/storage/schema/turn-feedback.ts',
+    'packages/app-api-schemas/src/feedback.ts',
+  ]) {
+    withTree({ [retiredFile]: 'export {};\n' }, (root) => {
+      assert.throws(() => analyzeStructure(root), new RegExp(`retired ${retiredFile}`));
+    });
+  }
+});
+
 test('missing docs/core/module-map.json fails closed and names the file and owner', () => {
   withTree(
     {

@@ -131,14 +131,12 @@ import {
   SubmitConversationResponseSchema,
   SubmitKnowledgeProposalDecisionRequestSchema,
   SubmitKnowledgeProposalDecisionResponseSchema,
-  SubmitTurnFeedbackRequestSchema,
   SubmitWorkspaceRecoveryDecisionRequestSchema,
   SubmitWorkspaceRecoveryDecisionResponseSchema,
   SubmitWorkspaceSyncReviewDecisionRequestSchema,
   SubmitWorkspaceSyncReviewDecisionResponseSchema,
   TaskModeAttemptStateSchema,
   TaskModeWorkerTargetSchema,
-  TurnFeedbackResponseSchema,
   VaultAdminBootstrapCodexAuthJsonRequestSchema,
   VaultAdminBootstrapCodexAuthJsonResponseSchema,
   VaultAdminListWorkspaceReferencesResponseSchema,
@@ -4257,19 +4255,6 @@ describe('app api schemas', () => {
         ],
       }).items[0]?.kind
     ).toBe('thread');
-    expect(
-      TurnFeedbackResponseSchema.parse({
-        turnId: 'tu_00000000-0000-7b5c-9add-c4bfc5a04575',
-        agentId: 'agent_1',
-        rating: 'good',
-        note: null,
-        createdAt: timestamp,
-        history: [],
-      }).rating
-    ).toBe('good');
-    expect(
-      SubmitTurnFeedbackRequestSchema.safeParse({ rating: 'good', note: null, extra: true }).success
-    ).toBe(false);
     expect(
       WorkspaceDashboardResponseSchema.parse({
         workspace: {

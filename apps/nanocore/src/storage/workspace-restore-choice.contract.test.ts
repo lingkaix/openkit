@@ -1,6 +1,8 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { chmod, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { chmod, cp, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
@@ -19,6 +21,7 @@ import {
   type Core,
   copyRoot,
   disposeCores,
+  fixtureRoot,
   joinWorkspace,
   ok,
   openSession,
@@ -30,7 +33,14 @@ import {
 } from '../test-support/core-process.js';
 import { openNotebook } from '../test-support/notebook.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { contentDigest } from '../test-support/workspace-content.js';
 import { removeWorkspaceBackup } from '../workspace/backup-removal.js';
+import {
+  WORKSPACE_BACKUP_MANIFEST_FILE,
+  WORKSPACE_BACKUP_SEAL_FILE,
+  workspaceBackupDir,
+} from '../workspace/workspace-backup-bundle.js';
+import { findWorkspaceDamage } from '../workspace/workspace-damage.js';
 import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
 import { createWorkspaceOperations } from '../workspace/workspace-operations.js';
 import * as recovery from '../workspace/workspace-recovery-service.js';
@@ -48,6 +58,7 @@ import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-s
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { coreDbPath, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
+import { PORTABLE_WORKSPACE_DB_RELATIVE_PATH } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget } from './workspace-target.js';
@@ -206,6 +217,84 @@ afterEach(restart);
 afterAll(disposeCores);
 
 describe('the administrator decides what one Workspace restore replaces', () => {
+  // A-STO-19, A-FLT-64. Preview must check an earlier generation without upgrading it in place.
+  it.each(['WAL', 'DELETE'] as const)(
+    'previews an earlier %s Workspace after adding the preview_thread index without changing either copy',
+    async (mode) => {
+      const root = await copyRoot(team.dataRoot);
+      const live = workspaceLiveDir(root, workspaceId);
+      const source = workspaceGenerationPath(live, workspaceId, 1);
+      const bundle = workspaceBackupDir(root, workspaceId, backupId);
+      const snapshot = join(bundle, PORTABLE_WORKSPACE_DB_RELATIVE_PATH);
+      if (mode === 'DELETE') {
+        const db = new Database(source, { fileMustExist: true });
+        try {
+          db.pragma('wal_checkpoint(TRUNCATE)');
+          db.pragma('journal_mode = DELETE'); // write-time-exception: pair the archived WAL with SQLite's portable rollback format.
+        } finally {
+          db.close();
+        }
+      }
+      expect([...(await readFile(source)).subarray(18, 20)]).toEqual(
+        mode === 'WAL' ? [2, 2] : [1, 1]
+      );
+
+      // Only this preview sees a newer journal. Both databases came from the shipped writer.
+      const next = await fixtureRoot();
+      await cp(new URL('../../drizzle/', import.meta.url), join(next, 'drizzle'), {
+        recursive: true,
+      });
+      const scope = join(next, 'drizzle', 'workspace');
+      const path = join(scope, 'meta', '_journal.json');
+      const journal = JSON.parse(await readFile(path, 'utf8'));
+      const idx = journal.entries.length;
+      const tag = `${String(idx).padStart(4, '0')}_preview_thread`;
+      const last = journal.entries.at(-1);
+      journal.entries.push({ ...last, idx, tag, when: last.when + 60_000 });
+      await writeFile(path, JSON.stringify(journal));
+      await writeFile(
+        join(scope, `${tag}.sql`),
+        'CREATE INDEX preview_thread ON control_threads (id);'
+      );
+
+      const evidence = async () => {
+        for (const file of [source, snapshot]) {
+          expect(existsSync(`${file}-wal`)).toBe(false);
+          expect(existsSync(`${file}-shm`)).toBe(false);
+        }
+        return {
+          source: contentDigest(await readFile(source)),
+          snapshot: contentDigest(await readFile(snapshot)),
+          manifest: contentDigest(await readFile(join(bundle, WORKSPACE_BACKUP_MANIFEST_FILE))),
+          seal: contentDigest(await readFile(join(bundle, WORKSPACE_BACKUP_SEAL_FILE))),
+          liveFiles: (await readdir(live, { recursive: true })).sort(),
+          savedFiles: (await readdir(bundle, { recursive: true })).sort(),
+        };
+      };
+      const before = await evidence();
+      const previous = process.cwd();
+      process.chdir(next);
+      try {
+        // Preview reports a failed inspection as a blocker. Check the cause at its owner first.
+        expect(
+          await findWorkspaceDamage({ dataRoot: root, workspaceId, sourceGeneration: 1 })
+        ).toBeNull();
+        const review = await read(root);
+        expect(review.live.inventory.readable).toBe(true);
+        expect(review.coverage.liveDamage.status).toBe('clean');
+        expect(review.canRestore).toBe(true);
+        const saved = review.backup.inventory.knowledge.pages;
+        const current = review.live.inventory.knowledge.pages;
+        expect(saved).toMatchObject([{ pageId: 'planting-guide' }]);
+        expect(current).toMatchObject([{ pageId: 'planting-guide' }]);
+        expect(current[0]!.contentDigest).not.toBe(saved[0]!.contentDigest);
+      } finally {
+        process.chdir(previous);
+      }
+      expect(await evidence()).toEqual(before);
+    }
+  );
+
   it('leaves the edited guide, membership, generation and backups alone on Cancel', async () => {
     const root = await copyRoot(team.dataRoot);
     const before = await candidates(root);

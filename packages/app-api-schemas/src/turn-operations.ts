@@ -1,7 +1,6 @@
 import {
   InterruptTurnRequestSchema,
   ProductTurnSchema,
-  RequestIdSchema,
   StrictTurnReadProjectionSchema,
   SubmitTurnInputRequestSchema,
   ThreadIdSchema,
@@ -10,7 +9,6 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import { SubmitTurnFeedbackRequestSchema, TurnFeedbackResponseSchema } from './feedback.js';
 import { defineApiOperations } from './operation-contract.js';
 
 import { WorkerEnvironmentPreparationViewSchema } from './worker-environment.js';
@@ -134,21 +132,6 @@ export const TURN_OPERATION_DEFINITIONS = defineApiOperations({
       turnField: 'turnId',
       missing: 'interrupt-failed',
     },
-  },
-  'turn.feedback': {
-    stability: 'release-coupled',
-    returnsOneTimeSecret: false,
-    successStatus: 200,
-    description:
-      'Update feedback for one opaque Turn under its current Workspace and Thread authority.',
-    inputSchema: SubmitTurnFeedbackRequestSchema.extend({
-      turnId: TurnIdSchema,
-      requestId: RequestIdSchema,
-    }).strict(),
-    outputSchema: TurnFeedbackResponseSchema,
-    invalidInputCode: 'invalid_feedback',
-    credentials: publicCredentials,
-    target: { kind: 'workspace' },
   },
   'turn.read': {
     remoteMcp: 'native',

@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { ApiErrorSchema } from '@openkit/protocol';
 import { afterAll, describe, expect, it } from 'vitest';
 import { disposeCores, fixtureRoot, ok, seedTeam, startCore } from './test-support/core-process.js';
@@ -46,7 +47,7 @@ describe('A-EVO-44 retired and unknown operation HTTP boundary', () => {
       paths: Record<string, unknown>;
       'x-openkit-operation-stability': Record<string, unknown>;
     };
-    const retired = ['administration.report-prepare', 'workspace.deleted-recover'];
+    const retired = ['administration.report-prepare', 'workspace.deleted-recover', 'turn.feedback'];
     for (const opId of retired) {
       expect(openApi.paths[`/api/app/operations/${opId}`]).toBeUndefined();
       expect(openApi['x-openkit-operation-stability'][opId]).toBeUndefined();
@@ -89,7 +90,7 @@ describe('A-EVO-44 retired and unknown operation HTTP boundary', () => {
   });
 
   it('requires authentication before the unmatched operation fallback in Server mode', async () => {
-    const { dataRoot, owner } = await seedTeam();
+    const { dataRoot, workspaceId, owner } = await seedTeam();
     const serverCore = await startCore({ dataRoot, mode: 'server', identified: true });
 
     // Unauthenticated call fails authentication before reaching the fallback.
@@ -114,5 +115,35 @@ describe('A-EVO-44 retired and unknown operation HTTP boundary', () => {
     expect(auth.headers.get('content-type')).toContain('application/json');
     const body = ApiErrorSchema.parse(await auth.json());
     expect(body.code).toBe('unsupported_operation');
+
+    // Send the former request for a Turn this caller can still read.
+    const { id: threadId } = ok(
+      await serverCore.call(
+        'thread.create',
+        { workspaceId, name: 'Notes', visibility: 'private' },
+        owner.session
+      )
+    );
+    const { turnId } = ok(
+      await serverCore.call(
+        'thread.message-append',
+        { workspaceId, threadId, text: 'Recorded' },
+        owner.session
+      )
+    );
+    expect(
+      ok(await serverCore.call('turn.read', { workspaceId, threadId, turnId }, owner.session)).id
+    ).toBe(turnId);
+    const path = '/api/app/operations/turn.feedback';
+    const stale = {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-openkit-request-id': randomUUID() },
+      body: JSON.stringify({ turnId, rating: 'good', note: null }),
+    };
+    expect((await serverCore.send(path, stale)).status).toBe(401);
+    const refused = await serverCore.send(path, stale, owner.session);
+    expect(refused.status).toBe(400);
+    expect(refused.headers.get('content-type')).toContain('application/json');
+    expect(ApiErrorSchema.parse(await refused.json()).code).toBe('unsupported_operation');
   });
 });
