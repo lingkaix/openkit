@@ -19,6 +19,7 @@ import {
   workspaceIdForOwner,
 } from '@openkit/protocol';
 import {
+  hashKey,
   type QueryClient,
   type QueryKey,
   skipToken,
@@ -62,11 +63,13 @@ import {
 } from './timeline/degraded';
 import {
   cursorInput,
+  type HeldTimeline,
   holdFromResponse,
   holdItems,
   IDLE_POLL_MS,
   level2Input,
   openingInput,
+  type TimelineAnchorRequest,
   timelineAnchorFromKey,
   timelineKey,
   windowPollMs,
@@ -1097,10 +1100,7 @@ async function replaceTimelineSnapshots(
 /**
  * Subscribes once to the authoritative running Turn, folds item events into the
  * item cache, and projects its matching updated or terminal Turn into the dashboard cache.
- * Every mounted Thread stream keeps its dashboard observer polling in the foreground,
- * including observation-only updates. Terminal Threads do not poll items; they
- * refetch items only when the dashboard signature changes. A running Turn keeps
- * the event stream, and a pending Turn keeps the 5s items poll.
+ * The open history follows the dashboard, whether a Turn ends through the stream or between polls.
  * Latest dashboard Turn id/status changes invalidate this Thread's conversation-target catalog.
  * Returns the dashboard query for message attribution and authoritative action readiness.
  *
@@ -1108,12 +1108,14 @@ async function replaceTimelineSnapshots(
  * @param threadId Current Thread identity.
  * @param enabled Whether an item cache value is available for dashboard discovery.
  * @param baselineReady Whether this mount has completed its first authoritative item fetch.
+ * @param windowAnchor The visible timeline anchor, omitted when the stream reads Items directly.
  */
 export function useLiveThreadItems(
   workspaceId: string | null,
   threadId: string,
   enabled: boolean,
-  baselineReady: boolean
+  baselineReady: boolean,
+  windowAnchor?: TimelineAnchorRequest
 ) {
   const client = useCoreClient();
   const queryClient = useQueryClient();
@@ -1124,17 +1126,13 @@ export function useLiveThreadItems(
   const latestTurn = dashboard.data?.turns.at(-1);
   const latestTurnId = latestTurn?.id;
   const latestTurnStatus = latestTurn?.status;
-  // thread.dashboard has no Item-count field. ProductTurn embeds Items, so the
-  // idle signature uses the newest Turn's id, status, and items.length.
-  const latestItemCount = latestTurn?.items?.length ?? 0;
-  const latestTurnItemKey = latestTurn?.items?.map((item) => item.id).join(',') ?? '';
-  const turnsIdle =
-    dashboard.data?.turns.every((turn) => isSealedTurnTerminal(turn.status)) ?? false;
+  const history = useRef<{
+    scope: string;
+    signature: string;
+    idle: boolean;
+    waiting: string[];
+  } | null>(null);
   const targetScope = useRef<{ workspaceId: string; threadId: string } | null>(null);
-  const idleItemsSignature = useRef<{ scope: string; signature: string; idle: boolean } | null>(
-    null
-  );
-  const reconciledItemsSignature = useRef<string | null>(null);
   const owner = useMemo(() => ({ threadId, turnId, workspaceId }), [threadId, turnId, workspaceId]);
   const lastSequence = useRef(0);
   const hiddenStream = useRef(
@@ -1190,50 +1188,63 @@ export function useLiveThreadItems(
   }, [dashboard.isSuccess, latestTurnId, latestTurnStatus, queryClient, threadId, workspaceId]);
 
   useEffect(() => {
-    // Re-checked on every dashboard poll: the items cache can settle after the signature.
-    if (!workspaceId || !dashboard.isSuccess || dashboard.dataUpdatedAt === 0) return;
-    const scope = `${workspaceId}:${threadId}`;
-    const signature = JSON.stringify([
-      latestTurnId ?? null,
-      latestTurnStatus ?? null,
-      latestItemCount,
-    ]);
-    const previous = idleItemsSignature.current;
-    idleItemsSignature.current = { scope, signature, idle: turnsIdle };
-    if (!turnsIdle) return;
-    // Only a change that stays inside a terminal Thread reads items. Opening a
-    // Turn (this tab's send, or a run that is still going) keeps today's stream.
-    const changedWhileIdle =
-      previous?.scope === scope && previous.idle && previous.signature !== signature;
-    // The dashboard can see a Turn end before the stream delivers its last Items, or
-    // load already newer than the items cache. Read once per signature when the
-    // newest Turn embeds an Item the cache lacks.
-    const cached = new Set(
-      (queryClient.getQueryData<ThreadItem[]>(chatKeys.items(workspaceId, threadId)) ?? []).map(
-        (item) => item.id
+    if (!workspaceId || !dashboard.isSuccess) return;
+    const key = windowAnchor
+      ? timelineKey(workspaceId, threadId, windowAnchor)
+      : chatKeys.items(workspaceId, threadId);
+    // Catch-up and latest can both be mounted. Each newly displayed window needs its own first comparison.
+    const scope = hashKey(key);
+    const previous = history.current?.scope === scope ? history.current : null;
+    const terminal = latestTurnStatus && isSealedTurnTerminal(latestTurnStatus);
+    // A parent may already have the final dashboard while the first real window is loading.
+    if (!previous && !enabled && terminal) return;
+    const embedded = windowAnchor ? undefined : latestTurn?.items;
+    const signature = JSON.stringify([latestTurnId, latestTurnStatus, embedded?.length]);
+    const waiting = (dashboard.data.pendingRequests ?? [])
+      .filter((request) => request.state === 'pending')
+      .map((request) => request.requestId);
+    history.current = { scope, signature, idle: !latestTurnStatus || terminal === true, waiting };
+
+    if (!windowAnchor) {
+      // The Items stream already folds completed Items. Only read a changed idle
+      // history or a final Item the stream missed.
+      if (!terminal || previous?.signature === signature) return;
+      if (!previous?.idle) {
+        const items = queryClient.getQueryData<ThreadItem[]>(key);
+        if (!items || !embedded?.some((item) => !items.some(({ id }) => id === item.id))) return;
+      }
+    } else if (previous) {
+      const changed = terminal
+        ? previous.signature !== signature
+        : waiting.some((id) => !previous.waiting.includes(id));
+      if (!changed) return;
+    } else {
+      if (!terminal) return;
+      const held = queryClient.getQueryData<HeldTimeline>(key);
+      const tail = held?.runs.at(-1);
+      if (
+        !held ||
+        held.afterCursor ||
+        held.requestUnavailable ||
+        (tail?.id === latestTurnId && tail?.status === latestTurnStatus)
       )
-    );
-    const reconcileKey = `${scope}:${signature}`;
-    const missingItems =
-      reconciledItemsSignature.current !== reconcileKey &&
-      queryClient.getQueryState(chatKeys.items(workspaceId, threadId))?.status === 'success' &&
-      latestTurnItemKey.split(',').some((id) => id !== '' && !cached.has(id));
-    if (!changedWhileIdle && !missingItems) return;
-    reconciledItemsSignature.current = reconcileKey;
-    void queryClient.invalidateQueries({
-      queryKey: chatKeys.items(workspaceId, threadId),
-      exact: true,
-    });
+        return;
+    }
+
+    // Without cached data a refetch would join the read that began before the Turn ended.
+    const open = { queryKey: key, exact: true, type: 'active' as const };
+    void queryClient.cancelQueries(open);
+    void queryClient.refetchQueries(open);
   }, [
-    dashboard.dataUpdatedAt,
+    dashboard.data,
     dashboard.isSuccess,
-    latestItemCount,
-    latestTurnItemKey,
+    enabled,
+    latestTurn,
     latestTurnId,
     latestTurnStatus,
     queryClient,
     threadId,
-    turnsIdle,
+    windowAnchor,
     workspaceId,
   ]);
 

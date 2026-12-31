@@ -76,16 +76,18 @@ async function admitCurrentThread(
   client: CoreClient,
   queryClient: QueryClient,
   workspaceId: string,
-  threadId: string
+  threadId: string,
+  signal: AbortSignal
 ): Promise<boolean> {
   try {
     await client.operations['thread.timeline'](
       openingInput(workspaceId, threadId, { kind: 'latest' })
     );
-    queryClient.setQueryData(admissionKey(workspaceId, threadId), { admitted: true });
+    if (!signal.aborted)
+      queryClient.setQueryData(admissionKey(workspaceId, threadId), { admitted: true });
     return true;
   } catch (error) {
-    if (refusesThread(error)) {
+    if (!signal.aborted && refusesThread(error)) {
       queryClient.setQueryData(admissionKey(workspaceId, threadId), null);
     }
     return false;
@@ -143,11 +145,12 @@ export function useTimelineWindow(options: {
   const query = useQuery({
     queryKey: key,
     enabled: enabled && Boolean(options.workspaceId),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       try {
         const fresh = await client.operations['thread.timeline'](
           openingInput(workspaceId, threadId, anchor)
         );
+        signal.throwIfAborted();
         const previous = queryClient.getQueryData<HeldTimeline>(key);
         const held = withDigest(
           previous?.requestUnavailable
@@ -158,9 +161,9 @@ export function useTimelineWindow(options: {
           fresh
         );
         queryClient.setQueryData(admissionKey(workspaceId, threadId), { admitted: true });
-        precedingRef.current = held;
         return held;
       } catch (error) {
+        signal.throwIfAborted();
         if (isThreadRead(anchor) && refusesThread(error)) {
           queryClient.setQueryData(admissionKey(workspaceId, threadId), null);
           precedingRef.current = null;
@@ -170,7 +173,14 @@ export function useTimelineWindow(options: {
           error.status === 404
         ) {
           const preceding = precedingRef.current;
-          const admitted = await admitCurrentThread(client, queryClient, workspaceId, threadId);
+          const admitted = await admitCurrentThread(
+            client,
+            queryClient,
+            workspaceId,
+            threadId,
+            signal
+          );
+          signal.throwIfAborted();
           if (admitted && preceding) {
             return { ...preceding, requestUnavailable: true };
           }

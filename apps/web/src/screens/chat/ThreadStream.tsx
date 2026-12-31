@@ -866,7 +866,13 @@ export function ThreadStream({
     : (items.data ?? []);
   const sourceGroups = useGenerativeSourceGroups(feedItems);
   const groupedSourceIds = new Set([...sourceGroups.values()].map((item) => item.id));
-  const live = useLiveThreadItems(workspaceId, threadId, historySuccess, baselineReady);
+  const live = useLiveThreadItems(
+    workspaceId,
+    threadId,
+    historySuccess && !timelineWindow.isPlaceholderData,
+    baselineReady,
+    timelineOn ? windowAnchor : undefined
+  );
   const dashboard = live.data;
   const attention = useTimelineAttention(workspaceId);
   const reducedMotion = useReducedMotion();
