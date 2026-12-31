@@ -418,7 +418,10 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
       await expect(page.getByText(questionText).first()).toBeVisible();
 
       const mark = page.getByRole('button', { name: 'Mark read', exact: true });
-      await mark.scrollIntoViewIfNeeded();
+      // The page keeps the place where the person left this Task until the person moves the timeline.
+      const scroller = page.locator('[data-timeline-scroll]');
+      await scroller.hover();
+      await page.mouse.wheel(0, -10_000);
       await expect(mark).toBeInViewport({ ratio: 1 });
       await expect(mark).toBeEnabled();
       await mark.click({ trial: true });
@@ -470,7 +473,6 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
         await expect(dialog).toHaveCount(0);
       }
 
-      const scroller = page.locator('[data-timeline-scroll]');
       await scroller.evaluate((node) => {
         node.scrollTop = 0;
       });
