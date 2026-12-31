@@ -25,7 +25,6 @@ import {
   type Core,
   copyRoot,
   disposeCores,
-  fixtureRoot,
   ok,
   type Reply,
   readStandingConfig,
@@ -34,6 +33,7 @@ import {
 } from '../test-support/core-process.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { holdDatabase } from './test-support/held-database.js';
 
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];
 const BACKUP = 'wsbak_01a29bf6-0000-7000-8000-000000000001';
@@ -785,46 +785,9 @@ describe('a Workspace that Core cannot trust', () => {
       1
     );
     const beforeBytes = await readFile(dbPath);
-    const preloadPath = join(await fixtureRoot(), 'retire-unavailable-stall-preload.mjs');
-    await writeFile(
-      preloadPath,
-      [
-        'import { createRequire } from "node:module";',
-        'import { join } from "node:path";',
-        'const require = createRequire(join(process.cwd(), "package.json"));',
-        'const Database = require("better-sqlite3");',
-        'const targetWs = process.env.OPENKIT_TEST_STALL_WS ?? "";',
-        'const stallMs = Number(process.env.OPENKIT_TEST_STALL_MS ?? "0");',
-        'const stallNs = BigInt(stallMs) * 1_000_000n;',
-        'const realHrtimeBigint = process.hrtime.bigint.bind(process.hrtime);',
-        'const realPerfNow = globalThis.performance.now.bind(globalThis.performance);',
-        'let fired = false;',
-        'let offsetMs = 0;',
-        'let offsetNs = 0n;',
-        'process.hrtime.bigint = () => realHrtimeBigint() + offsetNs;',
-        'globalThis.performance.now = () => realPerfNow() + offsetMs;',
-        'const realPrepare = Database.prototype.prepare;',
-        'Database.prototype.prepare = function (sql, ...rest) {',
-        '  if (!fired && targetWs && String(this?.name ?? "").includes(targetWs) && String(sql).includes("quick_check")) {',
-        '    fired = true;',
-        '    offsetMs += stallMs;',
-        '    offsetNs += stallNs;',
-        '  }',
-        '  return realPrepare.call(this, sql, ...rest);',
-        '};',
-      ].join('\n')
-    );
 
-    core = await startCore({
-      dataRoot: core.dataRoot,
-      mode: 'server',
-      identified: true,
-      env: {
-        NODE_OPTIONS: `--import=${preloadPath}`,
-        OPENKIT_TEST_STALL_WS: workspaceId,
-        OPENKIT_TEST_STALL_MS: '300',
-      },
-    });
+    const release = holdDatabase(dbPath);
+    core = await start(core.dataRoot);
     const diag = ok(await call(core, 'diagnostics.app', {}));
     expect(diag.boot.subsystems.storage.reasons).toEqual([
       {
@@ -854,6 +817,7 @@ describe('a Workspace that Core cannot trust', () => {
     expect(
       ok(await call(core, 'thread.list', { workspaceId: healthy }, owner.session)).items
     ).toEqual([]);
+    release();
     await core.stop();
     expect((await readFile(dbPath)).equals(beforeBytes)).toBe(true);
   });
