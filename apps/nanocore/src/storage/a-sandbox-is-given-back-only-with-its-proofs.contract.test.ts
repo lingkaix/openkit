@@ -1377,6 +1377,7 @@ describe('the end of a Sandbox', () => {
         stopDeadlineAt: expect.any(String),
       });
       await host.disconnect();
+      const sent = host.stopOrders.length;
       const lost = await giveUpAndReturn(core, host, sandboxId);
       expect(lost).toEqual({ ...stopping, lifecycleState: 'lost' });
 
@@ -1390,7 +1391,7 @@ describe('the end of a Sandbox', () => {
       expect(await heldSandboxes(core)).toMatchObject([
         { state: { lifecycleState: 'lost', physicalEpochRelation: 'same' } },
       ]);
-      expect(ordersFor(host, sandboxId)).toEqual([stopping.stopRequestId]);
+      await expectStopOrders(host, sandboxId, stopping.stopRequestId!, sent);
 
       host.stops = true;
       await released(core);
