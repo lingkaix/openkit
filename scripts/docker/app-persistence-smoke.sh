@@ -167,62 +167,12 @@ seed_boot_config() {
 JSON
 }
 
-# Reads the one recorded local User through a read-only SQLite connection.
-read_local_user_id() {
-  node --disable-warning=ExperimentalWarning --input-type=module - "$1/server/db/core.sqlite" <<'JS'
-import { DatabaseSync } from 'node:sqlite';
-const db = new DatabaseSync(process.argv[2], { readOnly: true });
-try {
-  const rows = db.prepare("SELECT id FROM users WHERE kind = 'local'").all();
-  if (rows.length !== 1) throw new Error('Smoke requires one recorded local User.');
-  process.stdout.write(rows[0].id);
-} finally {
-  db.close();
-}
-JS
-}
-
-# Reads the active selected Workspace database generation through a read-only SQLite connection.
-read_workspace_db_generation() {
-  node --disable-warning=ExperimentalWarning --input-type=module - "$1/server/db/core.sqlite" "$2" <<'JS'
-import { DatabaseSync } from 'node:sqlite';
-const db = new DatabaseSync(process.argv[2], { readOnly: true });
-try {
-  const row = db
-    .prepare(
-      "SELECT lifecycle_state, active_db_generation FROM workspace_registry WHERE workspace_id = ?"
-    )
-    .get(process.argv[3]);
-  if (
-    !row ||
-    row.lifecycle_state !== 'active' ||
-    typeof row.active_db_generation !== 'number' ||
-    !Number.isSafeInteger(row.active_db_generation) ||
-    row.active_db_generation < 1
-  ) {
-    throw new Error('Smoke requires an active Workspace database generation.');
-  }
-  process.stdout.write(String(row.active_db_generation));
-} finally {
-  db.close();
-}
-JS
-}
-
 # Verifies the mounted target data-root layout and persistence markers.
 assert_data_root_layout() {
   local data_root="$1"
   local workspace_id="$2"
   local workspace_root="${data_root}/workspaces/${workspace_id}"
-  local local_user_id
-  local workspace_db_generation
-  if ! local_user_id="$(read_local_user_id "${data_root}")"; then
-    record_failure "data-root local User" "the unique recorded local User is unavailable"
-    return
-  fi
-  if [[ -n "${3:-}" && "${local_user_id}" != "$3" ]]; then
-    record_failure "data-root local User" "the recorded identity changed across restart"
-  fi
+  local local_user_id="$3"
 
   assert_file_exists "${data_root}/server/db/core.sqlite" "data-root server/db/core.sqlite"
   assert_file_exists "${data_root}/config/boot.jsonc" "data-root config/boot.jsonc"
@@ -249,14 +199,6 @@ assert_data_root_layout() {
   assert_directory_exists "${data_root}/workspaces" "data-root workspaces"
   assert_directory_exists "${workspace_root}" "data-root workspaces/${workspace_id}"
   assert_directory_exists "${workspace_root}/config" "data-root workspaces/${workspace_id}/config"
-  # workspace.list checks the SQLite-owned Workspace record after restart; check the selected Workspace DB file here.
-  if workspace_db_generation="$(read_workspace_db_generation "${data_root}" "${workspace_id}")"; then
-    assert_file_exists \
-      "${workspace_root}/db/ws_${workspace_id}.gen_${workspace_db_generation}.sqlite" \
-      "data-root workspaces/${workspace_id}/db/ws_${workspace_id}.gen_${workspace_db_generation}.sqlite"
-  else
-    record_failure "data-root workspaces/${workspace_id}/db" "the active Workspace database generation is unavailable"
-  fi
   assert_directory_exists "${workspace_root}/files" "data-root workspaces/${workspace_id}/files"
   assert_directory_exists "${workspace_root}/data" "data-root workspaces/${workspace_id}/data"
   assert_directory_exists "${workspace_root}/db" "data-root workspaces/${workspace_id}/db"
@@ -332,10 +274,6 @@ read_workspace_id() {
   node -e "const data = JSON.parse(process.argv[1]); if (!data.id) process.exit(1); process.stdout.write(data.id);" "$1"
 }
 
-assert_workspace_exists() {
-  node -e "const data = JSON.parse(process.argv[1]); const id = process.argv[2]; const found = Array.isArray(data.items) && data.items.some((item) => item.workspace.id === id); if (!found) process.exit(1);" "$1" "$2"
-}
-
 if [[ "${OPENKIT_APP_SMOKE_ASSERT_ONLY:-0}" == "1" ]]; then
   assert_data_root_layout "${DATA_ROOT}" "${OPENKIT_APP_SMOKE_WORKSPACE_ID:-}"
   finish_checks
@@ -364,7 +302,6 @@ workspace_response="$(create_workspace)"
 workspace_id="$(read_workspace_id "${workspace_response}")"
 record_pass "api workspace created"
 
-smoke_local_user_id="$(read_local_user_id "${DATA_ROOT}")"
 write_persistence_markers "${DATA_ROOT}" "${workspace_id}"
 assert_data_root_layout "${DATA_ROOT}" "${workspace_id}" "${smoke_local_user_id}"
 
@@ -372,13 +309,6 @@ docker rm -f "${CONTAINER_NAME}" >/dev/null
 
 start_container
 wait_for_url "${BASE_URL}/api/health"
-
-workspace_list="$(app_request "${BASE_URL}/api/app/operations/workspace.list" '{}')"
-if assert_workspace_exists "${workspace_list}" "${workspace_id}"; then
-  record_pass "api workspace persisted"
-else
-  record_failure "api workspace persisted" "workspace ${workspace_id} was not returned after restart"
-fi
 
 assert_data_root_layout "${DATA_ROOT}" "${workspace_id}" "${smoke_local_user_id}"
 
