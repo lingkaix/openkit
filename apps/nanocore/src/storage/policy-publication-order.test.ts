@@ -15,6 +15,7 @@ import { auditStorageOperations, prepareAuditEvent } from '../audit-events.js';
 import { hashOpenKitAccessTokenSecret } from '../auth/access-token.js';
 import type { Actor } from '../auth/identity.js';
 import { applyAccessTokenLifecycleOffMain } from '../auth/identity-storage.js';
+import { insertOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { artifactStorageOperations } from '../history/artifact-storage-operations.js';
 import {
   artifactVersionRecordPath,
@@ -241,21 +242,17 @@ function createMultiWorkspaceHarness(options?: {
       Date.parse(PAST),
       adminUserId
     );
-  fixture.core
-    .prepare(
-      `INSERT INTO openkit_access_tokens (
-         token_id, token_hash, owner_user_id, scope, schema_version,
-         status, issued_at, expires_at, predecessor_token_id, issuer_ref_json,
-         principal_ref_json, run_subject_json
-       ) VALUES (?, ?, ?, 'server-admin', 1, 'active', ?, ?, NULL, NULL, NULL, NULL)`
-    )
-    .run(
-      adminTokenId,
-      hashOpenKitAccessTokenSecret(`okt_${adminTokenId}`),
-      adminUserId,
-      PAST,
-      tokenExpiresAtIso
-    );
+  controlStoreFor(fixture.core).write((tx) => {
+    insertOpenKitAccessTokenRecordInTx(tx, {
+      tokenId: adminTokenId,
+      tokenHash: hashOpenKitAccessTokenSecret(`okt_${adminTokenId}`),
+      ownerUserId: adminUserId,
+      scope: 'server-admin',
+      workspaceIds: [],
+      issuedAt: PAST,
+      expiresAt: tokenExpiresAtIso,
+    });
+  });
 
   const { threadId, idleThreadId, turnId } = seedThreadAndTurn(
     historyDbPath,

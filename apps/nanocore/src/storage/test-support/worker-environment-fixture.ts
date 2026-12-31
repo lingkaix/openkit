@@ -4,7 +4,9 @@ import { dirname } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { expect } from 'vitest';
+import { hashOpenKitAccessTokenSecret } from '../../auth/access-token.js';
 import type { Actor } from '../../auth/identity.js';
+import { insertOpenKitAccessTokenRecordInTx } from '../../auth/identity-tx.js';
 import { workspaceHistory } from '../../history/work-history.js';
 import { createThread } from '../../history/work-history-writes.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../../hosts/nanohost-lifecycle.js';
@@ -18,6 +20,7 @@ import {
   mutateWorkerStorageBindingOffMain,
   readWorkerStorageBindingOffMain,
 } from '../../runtime/worker-storage-binding-storage-ops.js';
+import { controlStoreFor } from '../control-store.js';
 import { serverStoragePath } from '../fs-layout.js';
 import { applyServerOwnerJournal } from '../migrate.js';
 import { EMPTY_CLOSED_THREADS, type StorageCaller } from '../storage-caller.js';
@@ -90,16 +93,17 @@ export async function setupAdminFixture(options?: {
        VALUES (?, ?, 'opaque-session-token', ?, ?, ?)`
     )
     .run(sessionId, adminUserId, futureMs, nowMs, nowMs);
-  fixture.core
-    .prepare(
-      `INSERT INTO openkit_access_tokens (
-         token_id, token_hash, owner_user_id, scope,
-         status, issued_at, expires_at, revoked_at, predecessor_token_id,
-         rotated_grace_expires_at, last_used_at, last_used_entry, last_used_source,
-         schema_version, issuer_ref_json, principal_ref_json, run_subject_json
-       ) VALUES (?, ?, ?, 'server-admin', 'active', ?, ?, NULL, NULL, NULL, NULL, NULL, NULL, 1, NULL, NULL, NULL)`
-    )
-    .run(tokenId, 'a'.repeat(64), adminUserId, nowIso, futureIso);
+  controlStoreFor(fixture.core).write((tx) => {
+    insertOpenKitAccessTokenRecordInTx(tx, {
+      tokenId,
+      tokenHash: hashOpenKitAccessTokenSecret(`okt_${tokenId}`),
+      ownerUserId: adminUserId,
+      scope: 'server-admin',
+      workspaceIds: [],
+      issuedAt: nowIso,
+      expiresAt: futureIso,
+    });
+  });
 
   if (options?.initializePolicy) initializeFixturePolicy(fixture);
 
