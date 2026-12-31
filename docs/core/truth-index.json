@@ -5015,25 +5015,25 @@
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/agent-storage.test.ts",
       "to": "C-A1",
-      "source": "apps/nanocore/src/storage/agent-storage.test.ts:191"
+      "source": "apps/nanocore/src/storage/agent-storage.test.ts:201"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/agent-storage.test.ts",
       "to": "C-A3",
-      "source": "apps/nanocore/src/storage/agent-storage.test.ts:212"
+      "source": "apps/nanocore/src/storage/agent-storage.test.ts:222"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/agent-storage.test.ts",
       "to": "C-A4",
-      "source": "apps/nanocore/src/storage/agent-storage.test.ts:254"
+      "source": "apps/nanocore/src/storage/agent-storage.test.ts:264"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/agent-storage.test.ts",
       "to": "C-T11",
-      "source": "apps/nanocore/src/storage/agent-storage.test.ts:200"
+      "source": "apps/nanocore/src/storage/agent-storage.test.ts:210"
     },
     {
       "kind": "test-tag",
@@ -5141,43 +5141,43 @@
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
       "to": "C-G1_",
-      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:186"
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:194"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
       "to": "C-G2_",
-      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:181"
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:189"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
       "to": "C-G3_",
-      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:190"
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:198"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
       "to": "C-G4_",
-      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:208"
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:216"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
       "to": "C-K3",
-      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:322"
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:457"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
       "to": "C-K6",
-      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:374"
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:509"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/goal-lifecycle.test.ts",
       "to": "C-V3",
-      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:1431"
+      "source": "apps/nanocore/src/storage/goal-lifecycle.test.ts:1566"
     },
     {
       "kind": "test-tag",
@@ -5237,19 +5237,19 @@
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-drain.test.ts",
       "to": "C-A2",
-      "source": "apps/nanocore/src/storage/workspace-drain.test.ts:1496"
+      "source": "apps/nanocore/src/storage/workspace-drain.test.ts:1376"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-drain.test.ts",
       "to": "C-W6",
-      "source": "apps/nanocore/src/storage/workspace-drain.test.ts:1443"
+      "source": "apps/nanocore/src/storage/workspace-drain.test.ts:1340"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/workspace-drain.test.ts",
       "to": "C-W9",
-      "source": "apps/nanocore/src/storage/workspace-drain.test.ts:1503"
+      "source": "apps/nanocore/src/storage/workspace-drain.test.ts:1383"
     },
     {
       "kind": "test-tag",

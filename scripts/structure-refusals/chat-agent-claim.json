@@ -1,0 +1,95 @@
+[
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "ArchiveStoppedChatAgent",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "ActiveWorkspaceRegistryFact",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "readActiveWorkspaceGenerationInCore",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "archiveStopRequestIdForAgent",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "inspectArchiveStoppedChatAgentInThread",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "findArchiveStoppedChatAgents",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "findArchiveStoppedChatAgentForThread",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "reopenArchiveStoppedChatAgent",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "reopenArchiveStoppedChatAgentEffects",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "reopenArchiveStoppedChatAgentInThread",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "reopenUnarchivedChatAgents",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "reopenUnarchived",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "ReopenUnarchived",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "workspace_unarchive_agent_reopen_deferred",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "literal": "history.agent.reopen-unarchived",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "literal": "'A4'",
+    "allowedModules": [
+      "apps/nanocore/src/history/agent-turns.ts",
+      "apps/nanocore/src/history/agent-storage.ts"
+    ],
+    "message": "Only the Turn claim and explicit Agent start can activate a retained chat Agent."
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "literal": "\"A4\"",
+    "allowedModules": [
+      "apps/nanocore/src/history/agent-turns.ts",
+      "apps/nanocore/src/history/agent-storage.ts"
+    ],
+    "message": "Only the Turn claim and explicit Agent start can activate a retained chat Agent."
+  }
+]

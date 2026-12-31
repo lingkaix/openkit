@@ -34,10 +34,6 @@ import {
 import { readRevisionGenerationContextInTx } from '../storage/installation-audit.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import {
-  reopenArchiveStoppedChatAgentEffects,
-  reopenArchiveStoppedChatAgentInThread,
-} from './agent-turns.js';
 import { workerInputId } from './core-run-turns.js';
 import { decidedGateEffect, type ShownOutcome } from './gate-outcomes.js';
 import type { HistoryReader, HistoryWriter } from './history-events.js';
@@ -274,7 +270,6 @@ export function admitWorkerTurnEffects(
   { agentId, text: message }: Pick<WorkerTurnFacts, 'agentId' | 'text'>
 ): LifecycleEffect[] {
   return [
-    ...reopenArchiveStoppedChatAgentEffects(reader, turn.threadId),
     { object: 'Turn', subjectKey: { id: turn.id }, endsIn: ['Queued'] },
     ...(message === null
       ? []
@@ -337,7 +332,6 @@ export function admitWorkerTurn(
     personOfOutcomes(facts.text, turn)
   );
   if (facts.text === null && outcomes.length === 0) refuse('invalid_request', 'worker-input');
-  reopenArchiveStoppedChatAgentInThread(writer, threadId);
   const row = createTurn(writer, thread, {
     turn: {
       ...turn,
@@ -442,7 +436,7 @@ function startCommand(command: StartCommand) {
     families: ['workspace'],
     readsCore: true,
     readsNanoHost: 'optional',
-    lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
+    lifecycleObjects: ['Turn', 'Item', 'Gate'],
     bindSubject: (input: StartTurnInput) => historyDbKey(input.owner),
     effects: ({ tx, coreTx, generation }: StorageReadContext, input: StartTurnInput) =>
       admitWorkerTurnEffects(
@@ -582,7 +576,7 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
     families: ['workspace'],
     readsCore: true,
     readsNanoHost: 'optional',
-    lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
+    lifecycleObjects: ['Turn', 'Item', 'Gate'],
     bindSubject: (input: StartForOutcomesInput) => historyDbKey(input.owner),
     authorize: authorizeHistoryCaller,
     receipt: { mode: 'none' },

@@ -171,6 +171,8 @@ A stopped-server command takes the lock of the Data Root, so it refuses while Na
 
 During whole-deployment restore, `openkit-restore` verifies the captured files and migration history. It brings private copies of earlier databases up to date before it compares access with the deployment being replaced. It does not migrate the original backup or the replaced deployment. A refusal names the affected owners when a required file is missing or its contents are invalid. If a read, copy or check fails, correct the reported problem and run the command again. For a newer record, configuration or Policy format, use the release of the deployment being replaced.
 
+After restore or unarchive, a person can continue a conversation in the same Thread. The next authorized Turn [claims its chat Agent](src/storage/README.md) when it starts. Returning the Workspace to service starts no Worker by itself.
+
 Telemetry is written to files below the server logs of the Data Root, bounded in size and age. `OTEL_EXPORTER_OTLP_ENDPOINT` adds an export, and `OTEL_SDK_DISABLED=true` turns both off. It never decides work, and a failure of it stops none.
 
 The [Vault](src/vault/README.md) checks current session validity before releasing a credential. A session can end while the person still has authority to renew it. Vault checks each required field deadline and the session limit. Person and Worker Action approvals compare the grant, field and observed version of each credential.

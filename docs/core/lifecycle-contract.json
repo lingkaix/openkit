@@ -330,7 +330,7 @@
       "guard": "Workspace == Archived, delete_after == false, and read-only preflight of active_db_generation succeeded.",
       "writer": "Core Instance Manager",
       "protocol": "L0",
-      "effects": "Deployment DB commits Workspace = Active and opens Workspace writer admission guard; eligible retained chat Agents may start via A4 to process preserved Thread inbox messages.",
+      "effects": "Deployment DB commits Workspace = Active and opens Workspace writer admission guard. Unarchive leaves chat Agents Stopped until a newly admitted Turn starts them (A4).",
       "premises": ["PM1", "PM2"],
       "exit": {
         "deadline": "none (Archived is quiescent resting state)",
@@ -774,7 +774,7 @@
       "object": "Agent",
       "from": "Active",
       "to": "Stopped",
-      "trigger": "Stop requested by user, Task.Stopping, Goal.Stopping, Workspace.Archiving (W4), or W1 restore sanitization when Agent has no active Turn.",
+      "trigger": "Stop requested by Task.Stopping, Goal.Stopping, Workspace.Archiving (W4), or W1 restore sanitization when Agent has no active Turn.",
       "guard": "Agent == Active and 0 non-terminal Turns exist for Agent (active_turn_id IS NULL).",
       "writer": "Core Workspace Runtime",
       "protocol": "none",
@@ -822,15 +822,15 @@
       "object": "Agent",
       "from": "Stopped",
       "to": "Active",
-      "trigger": "Authorized user StartAgent or Workspace unarchive (W6) for a retained chat Agent.",
-      "guard": "Agent == Stopped, Agent.scope_kind == 'chat' (retired Task/Goal Agents cannot reactivate), Workspace == Active under admission guard, current Policy/Membership permits activation, and 0 non-terminal Turns or conflicting claims exist.",
+      "trigger": "A newly admitted Turn claims a Stopped chat Agent (T1), or an authorized user invokes StartAgent.",
+      "guard": "Agent == Stopped, Agent.scope_kind == 'chat' (retired Task/Goal Agents cannot reactivate), Workspace == Active under admission guard, current Policy/Membership permits activation, and 0 non-terminal Turns or conflicting claims exist other than the claiming Turn, which was admitted in this generation under current Policy and Membership.",
       "writer": "Core Workspace Runtime",
       "protocol": "none",
-      "effects": "Single Workspace DB transaction sets Agent = Active and, if eligible Thread inboxes contain acknowledged messages, pops the next FIFO entry to create Turn(Queued) and claim active_turn_id.",
+      "effects": "A single Workspace DB transaction sets Agent = Active. When a Turn claims it, the same transaction sets active_turn_id. A4 creates no Turn.",
       "premises": ["PM1", "PM2", "PM7"],
       "exit": {
         "deadline": "none (Stopped is quiescent zero-compute state)",
-        "disposition": "A4 -> Active on authorized start/unarchive for retained chat Agents (permanently quiescent for retired Task/Goal Agents)."
+        "disposition": "A4 -> Active on an admitted Turn claim or authorized StartAgent for retained chat Agents (permanently quiescent for retired Task/Goal Agents)."
       }
     },
     {
@@ -1479,6 +1479,8 @@
     "added_edges": [],
     "removed_edges": ["T8", "S11"],
     "changed_v2_edges": [
+      "A1",
+      "A4",
       "H1",
       "H2",
       "I2",
@@ -1504,6 +1506,7 @@
       "V5",
       "V6",
       "W4",
+      "W6",
       "W8",
       "W9"
     ],

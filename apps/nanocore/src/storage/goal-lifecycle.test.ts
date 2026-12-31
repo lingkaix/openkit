@@ -10,6 +10,7 @@ import { StoredGoalV1Schema } from '../goals/goal-retained-v1.js';
 import { goalSettleOperations } from '../goals/goal-settle-operations.js';
 import { settleGoal, stopGoal } from '../goals/goal-stop.js';
 import { createTask } from '../goals/goal-tasks.js';
+import { goalWakeOperations } from '../goals/goal-wake-operations.js';
 import { stopAgent } from '../history/agent-stop.js';
 import { gateStorageOperations } from '../history/gate.js';
 import { selectGateRow } from '../history/gate-records.js';
@@ -37,9 +38,11 @@ import {
   readWorkerStorageBindingOffMain,
 } from '../runtime/worker-storage-binding-storage-ops.js';
 import { workspaceStorageOperations } from '../storage-operations/workspace.js';
+import { contentMount } from './content-body.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
-import { type GoalFact, goalState, readGoal } from './lifecycle-bindings-agents.js';
+import type { StorageWriteTx } from './core-write-operation-table.js';
+import { type GoalFact, goalState, readAgent, readGoal } from './lifecycle-bindings-agents.js';
 import {
   readTask,
   type TaskPatch,
@@ -71,6 +74,11 @@ beforeEach(() => {
   fixture = createStorageFixture([userId]);
 });
 afterEach(() => fixture.close());
+
+const writerOf = (tx: StorageWriteTx, workspaceId: string) => ({
+  ...{ tx, owner: { kind: 'workspace' as const, workspaceId }, contentRoot: null },
+  ...{ now: new Date().toISOString(), requestId: null, generation: 1 },
+});
 
 async function setup(missingChild = false) {
   const { dataRoot, workspaceId, workspace } = fixture;
@@ -207,6 +215,133 @@ it('G4_ and G7_ never treat a missing child record as terminal evidence', async 
   );
   // [C-G4_]
   expect(state()).toBe('Stopping');
+});
+
+it('a stopped Goal Agent takes no new Turn', async () => {
+  const { workspaceId, dataRoot, workspace } = fixture;
+  const { goalId, threadId, stop, client, target } = await setup();
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const store = controlStoreFor(workspace);
+  const change = (description: string) =>
+    client.write(target, goalOperations.ops['goal.card.create'], {
+      ...{ workspaceId, threadId, goalId, caller, actor },
+      operation: 'goal.card.create',
+      requestId: randomUUID(),
+      description,
+      disposition: 'selected',
+    });
+  const wake = () =>
+    client.write(target, goalWakeOperations.ops.wake, {
+      ...{ owner, goalId, caller: CORE_CALLER },
+      contentRoot: contentMount(dataRoot, owner).root,
+      captureCoverage: { scope: 'server', value: 'off' },
+    });
+  const turnCount = () => workspace.prepare('SELECT count(*) FROM control_turns').pluck().get();
+  const finish = (turnId: string) =>
+    store.write((tx) => endTurn(writerOf(tx, workspaceId), turnId, { outcome: 'completed' }));
+
+  // The same change starts a Turn as long as the Agent is active.
+  for (const description of ['Sound the channel', 'Mark the shoals']) {
+    await change(description);
+    const { value: turnId } = await wake();
+    expect(turnId).toEqual(expect.any(String));
+    finish(turnId!);
+  }
+
+  await change('Draw the chart');
+  stop();
+  const before = turnCount();
+  await expect(wake()).rejects.toMatchObject({ code: 'conflict' });
+  const agentKey = { threadId, scopeKey: JSON.stringify([workspaceId, 1, 'goal', goalId]) };
+  expect(store.read((tx) => readAgent(tx, agentKey)?.fact)).toMatchObject({
+    state: 'Stopped',
+    active_turn_id: null,
+  });
+  expect(turnCount()).toBe(before);
+});
+
+it('a stopped Task Agent takes no new Turn, although its Task is active', async () => {
+  const { workspaceId, workspace } = fixture;
+  const { goalId, threadId, client, target, at } = await setup();
+  const owner = { kind: 'workspace' as const, workspaceId };
+  const store = controlStoreFor(workspace);
+  const { value: board } = await client.write(target, goalOperations.ops['goal.card.create'], {
+    ...{ workspaceId, threadId, goalId, caller, actor },
+    operation: 'goal.card.create',
+    requestId: randomUUID(),
+    description: 'Survey the harbor',
+    disposition: 'selected',
+  });
+  const card = board.cards[0]!;
+  const { value: taskThread } = await client.write(target, threadCommandOperations.ops.open, {
+    ...{ owner, caller, userId },
+    contentRoot: fixture.dataRoot,
+    actor: { kind: 'user', id: userId },
+    authentication: null,
+    requestId: randomUUID(),
+    name: 'Harbor survey Task',
+    visibility: 'workspace',
+    conversationId: null,
+  });
+  const turnIds = [allocateEntityId('tu'), allocateEntityId('tu'), allocateEntityId('tu')];
+  const attempt = {
+    turnId: turnIds[0]!,
+    continuesTurnId: null,
+    dependencies: [],
+    taskSequence: 1,
+    cardRevision: card.revision,
+    intentRevision: 0,
+    role: 'worker' as const,
+    deliveryItemId: null,
+    requirementRevision: 0,
+    cadenceTickAt: null,
+  };
+  store.write((tx) =>
+    createTask(writerOf(tx, workspaceId), workspaceId, {
+      ...{ goalId, cardId: card.cardId, threadId: taskThread.id },
+      ...attempt,
+      attempts: [attempt],
+    })
+  );
+  const key = { workspaceId, threadId: taskThread.id, taskId: taskThread.id };
+  const task = () => store.read((tx) => readTask(tx, key)!.fact);
+  const agentKey = { threadId: taskThread.id, scopeKey: task().agentScopeKey };
+  const start = (id: string) =>
+    store.write((tx) =>
+      createTurn(writerOf(tx, workspaceId), readThreadRow(tx, owner, taskThread.id)!, {
+        turn: {
+          ...{ id, owner, threadId: taskThread.id },
+          triggerActor: { kind: 'user', id: userId },
+          agentId: 'worker-default',
+          error: null,
+          configVersion: null,
+          startedAt: at,
+          completedAt: null,
+          durationMs: null,
+        },
+        preview: 'Survey',
+        start: true,
+        captureCoverage: null,
+      })
+    );
+
+  const turnCount = () => workspace.prepare('SELECT count(*) FROM control_turns').pluck().get();
+
+  // The same Turn starts as long as the Agent is active.
+  for (const id of turnIds.slice(0, 2)) {
+    start(id);
+    store.write((tx) => endTurn(writerOf(tx, workspaceId), id, { outcome: 'completed' }));
+  }
+
+  store.write((tx) => stopAgent(writerOf(tx, workspaceId), agentKey, at));
+  expect(task().state).toBe('Active');
+  const before = turnCount();
+  expect(() => start(turnIds[2]!)).toThrow(expect.objectContaining({ code: 'conflict' }));
+  expect(store.read((tx) => readAgent(tx, agentKey)?.fact)).toMatchObject({
+    state: 'Stopped',
+    active_turn_id: null,
+  });
+  expect(turnCount()).toBe(before);
 });
 
 it('K3 refuses cleanup markers before terminal Task settlement and K5/K6/K7 require matching Execution evidence', async () => {
