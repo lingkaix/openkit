@@ -197,7 +197,7 @@ it('marks the whole Thread read from its menu, which offers this only while a re
   });
 });
 
-it('shows a failed receipt in place of the control, and repeats the same request', async () => {
+it('shows a failed receipt beside the control, and repeats the same request', async () => {
   const user = userEvent.setup();
   const { mark } = await open(new Set([SECOND.id, THIRD.id]));
   place(THIRD.text, 'below');
@@ -205,7 +205,7 @@ it('shows a failed receipt in place of the control, and repeats the same request
   place(SECOND.text, 'in view');
   const failure = await screen.findByText('Read state was not saved.');
   expect(failure).toBeVisible();
-  expect(control()).toBeNull();
+  expect(control()).toHaveAccessibleName('1 new reply');
   const alert = failure.closest<HTMLElement>('[role="alert"]')!;
   await user.click(within(alert).getByRole('button', { name: 'Try again' }));
   await waitFor(() => expect(mark).toHaveBeenCalledTimes(2));

@@ -742,7 +742,15 @@ export function TimelineScroll({
       {fillCopy(timelineCopy.newUpdates, { count: newCount })}
     </ActionButton>
   ) : null;
-  const updates = receipts?.feedback ?? newUpdatesButton ?? jump;
+  const navigation = newUpdatesButton ?? jump;
+  const updates = updatesHost ? (
+    <div className="flex flex-wrap items-center justify-center gap-x-3">
+      {receipts?.feedback}
+      {navigation}
+    </div>
+  ) : (
+    navigation
+  );
 
   return (
     <div

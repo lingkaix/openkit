@@ -268,27 +268,36 @@ export function ThreadReadReceipts({
         .filter((item) => belowView.has(item.id) && unreadIds.has(item.id))
         .map((item) => item.id)
     : [];
+  function notice(kind: 'read' | 'save', message: string, retry: () => void) {
+    if (!threadMenu) return <InlineAlert message={message} onRetry={retry} />;
+    const id = `receipt-${threadId}-${kind}`;
+    return (
+      <div role="alert" className="flex items-center gap-1 text-sm text-fg-muted">
+        <span id={id}>{message}</span>
+        <ActionButton isQuiet size="sm" aria-describedby={id} onPress={retry}>
+          Try again
+        </ActionButton>
+      </div>
+    );
+  }
   const feedback =
     viewerUserId && !disabled && (state.isError || displayFailed || all) ? (
       <>
-        {state.isError ? (
-          <InlineAlert message="Read state is unavailable." onRetry={() => void state.refetch()} />
-        ) : null}
+        {state.isError
+          ? notice('read', 'Read state is unavailable.', () => void state.refetch())
+          : null}
         <ChangeStatus
           changes={changes}
           state={all}
           refresh={refresh}
           current={<p>{countLabel ?? 'No new replies shown.'}</p>}
         />
-        {displayFailed ? (
-          <InlineAlert
-            message="Read state was not saved."
-            onRetry={() => {
+        {displayFailed
+          ? notice('save', 'Read state was not saved.', () => {
               failed.current = false;
               if (pending.current.size > 0) void flush();
-            }}
-          />
-        ) : null}
+            })
+          : null}
       </>
     ) : null;
   return (

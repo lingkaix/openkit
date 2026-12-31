@@ -172,14 +172,34 @@ export function AppShell() {
   }, [locationKey]);
 
   useEffect(() => {
-    const sync = () => setComposerFocused(document.activeElement instanceof HTMLTextAreaElement);
-    document.addEventListener('focusin', sync);
-    document.addEventListener('focusout', sync);
-    return () => {
-      document.removeEventListener('focusin', sync);
-      document.removeEventListener('focusout', sync);
+    if (persistentNav) return;
+    const listeners = new AbortController();
+    const { signal } = listeners;
+    const pointers = new Set<number>();
+    let frame = 0;
+    const sync = () => {
+      if (!pointers.size) setComposerFocused(document.activeElement instanceof HTMLTextAreaElement);
     };
-  }, []);
+    // A blur during a press must not move the target before the browser dispatches the click.
+    const finish = (event: PointerEvent) => {
+      if (!pointers.delete(event.pointerId) || pointers.size) return;
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(sync);
+    };
+    const capture = { capture: true, signal };
+    document.addEventListener('pointerdown', (event) => pointers.add(event.pointerId), capture);
+    document.addEventListener('pointerup', finish, capture);
+    document.addEventListener('pointercancel', finish, capture);
+    document.addEventListener('focusin', sync, capture);
+    document.addEventListener('focusout', sync, capture);
+    window.addEventListener('blur', () => pointers.clear(), { signal });
+    window.addEventListener('focus', sync, { signal });
+    sync();
+    return () => {
+      listeners.abort();
+      cancelAnimationFrame(frame);
+    };
+  }, [persistentNav]);
 
   const shell = useRef<HTMLDivElement>(null);
   useEffect(() => {
