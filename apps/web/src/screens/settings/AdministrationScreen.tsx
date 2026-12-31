@@ -78,8 +78,6 @@ const administrationKeys = {
       candidate.artifactVersion,
       candidate.contentDigest,
     ] as const,
-  environments: (workspaceId: string) =>
-    ['settings', 'administration', 'worker-environments', workspaceId] as const,
 };
 
 interface PreparedCandidate {
@@ -524,15 +522,6 @@ function WorkerEnvironmentSection({
 }) {
   const client = useCoreClient();
   const queryClient = useQueryClient();
-  const environments = useQuery({
-    queryKey: administrationKeys.environments(workspaceId ?? ''),
-    queryFn: () =>
-      client.operations['worker-environment.list']({
-        workspaceId: workspaceId as string,
-        ...{ limit: 100 },
-      }),
-    enabled: Boolean(workspaceId),
-  });
   const purge = useMutation({
     mutationKey: ['settings', 'administration', 'purge-worker-environment', workspaceId],
     mutationFn: (input: { environment: WorkerEnvironmentSummary; requestId: string }) =>
