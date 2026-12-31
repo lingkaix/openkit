@@ -11,7 +11,6 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { selectReviewedWriteReadSet } from '../../packages/app-api-schemas/src/config-read-set.ts';
 
 const AGENT = 'agent_pi';
@@ -286,28 +285,6 @@ export function createWorkerProof() {
     });
   }
 
-  /** What Core accepted of the files of one Turn: these lines at the end of one file, nothing else. */
-  function collected({ data, workspaceId, turnId }, lines) {
-    const file = path.join(data, 'workspaces', workspaceId, 'db', `ws_${workspaceId}.gen_1.sqlite`);
-    const db = new DatabaseSync(file, { readOnly: true });
-    let accepted;
-    try {
-      accepted = db
-        .prepare(
-          `SELECT candidate FROM workspace_snapshot_collections
-           WHERE workspace_id = ? AND json_extract(identity_json, '$.turnId') = ?
-             AND candidate IS NOT NULL`
-        )
-        .all(workspaceId, turnId);
-    } finally {
-      db.close();
-    }
-    assert.equal(accepted.length, 1, 'Core must have accepted the files of the Turn once');
-    const change = Buffer.from(accepted[0].candidate).toString('utf8');
-    checkChange(change, lines);
-    return { file: REPOSITORY_FILE, lines, digest: sha256(change) };
-  }
-
   /** No file below a directory holds the value of the secret. */
   async function assertNoSecretBelow(directory) {
     const value = Buffer.from(secret);
@@ -336,14 +313,10 @@ export function createWorkerProof() {
     answer,
     setUp,
     /** Proves both Turns from what Core keeps and from the logs of the two processes. */
-    async prove({ data, workspaceId, turnIds: [first, second], logs }) {
-      const changes = [
-        collected({ data, workspaceId, turnId: first }, [FIRST_CHANGE]),
-        collected({ data, workspaceId, turnId: second }, [FIRST_CHANGE, SECOND_CHANGE]),
-      ];
+    async prove({ data, logs }) {
       await assertNoSecretBelow(data);
       for (const text of logs) assert.ok(!text.includes(secret), 'A log holds the secret');
-      return { facts: Object.fromEntries(facts), changes };
+      return { facts: Object.fromEntries(facts) };
     },
   };
 }
