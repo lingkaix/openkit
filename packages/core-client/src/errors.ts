@@ -31,6 +31,8 @@ export class ProtocolValidationError extends Error {
  * Thrown when the core API returns a non-2xx HTTP response.
  */
 export class ApiCallError extends Error {
+  /** Set only for an error validated by ApiErrorSchema. The message may still be private. */
+  declare readonly coreMessage?: string;
   /** HTTP response status. */
   readonly status: number;
   /** Machine-readable server error code when available. */

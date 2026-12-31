@@ -19,6 +19,7 @@ The provider API-key request requires `expectedSecretRef` alongside `providerId`
 
 - Stable Core records, commands, events, errors and retained formats belong to [`@openkit/protocol`](../protocol/README.md). This package composes them into requests and read models and never defines a second copy.
 - A schema checks shape. It grants no access and proves no state. NanoCore checks authority, current facts and secrets when an operation runs ([Architecture](../../docs/core/architecture.md)).
+- [projectOperationFailure](src/operation-failure.ts) classifies a failed attempt after callers handle any typed outcome. Only its public reason may be shown. A refused check leaves an earlier unanswered request unsettled.
 - The package runs in browsers. It imports `@openkit/config-schema` only through the browser-safe subpaths, never through its root. `apps/web/test/browser-package-boundary.test.ts` checks the built import graph.
 - Request schemas and authority-bearing fields are strict. Schemas that read retained or observed data ignore additional descriptive fields and refuse unknown core values. The reasons are in [Contract Evolution](../../docs/core/contract-evolution.md).
 - What an operation means to a user is defined in [Core](../../docs/core/README.md), not here.

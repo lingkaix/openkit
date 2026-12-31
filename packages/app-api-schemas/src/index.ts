@@ -55,6 +55,7 @@ export * from './memory.js';
 export * from './nanohost.js';
 export * from './nanohost-operations.js';
 export * from './operation-definitions.js';
+export { projectOperationFailure } from './operation-failure.js';
 export * from './pending-request.js';
 export * from './provider-subscriptions.js';
 export { RECOVERY_OPERATION_DEFINITIONS } from './recovery-operations.js';

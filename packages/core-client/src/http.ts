@@ -23,7 +23,7 @@ export async function parseJsonResponse<TSchema extends z.ZodType>(
     const parsedError = ApiErrorSchema.safeParse(body);
 
     if (parsedError.success) {
-      throw new ApiCallError(response.status, parsedError.data.message, {
+      const error = new ApiCallError(response.status, parsedError.data.message, {
         code: parsedError.data.code,
         details: parsedError.data.details,
         ...(parsedError.data.path === undefined ? {} : { path: parsedError.data.path }),
@@ -32,6 +32,9 @@ export async function parseJsonResponse<TSchema extends z.ZodType>(
           : { requestId: parsedError.data.requestId }),
         ...retryAfterField,
       });
+      // Like Error.message, keep server text out of enumerable fields.
+      Object.defineProperty(error, 'coreMessage', { value: error.message });
+      throw error;
     }
 
     const betterAuthCode = jsonBetterAuthCode(body);
