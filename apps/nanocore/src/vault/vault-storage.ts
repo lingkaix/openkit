@@ -19,7 +19,6 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow, type PreparedAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
-import { revokeOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { providerKindDescriptor } from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { hasConfigTables, readConfigHeadInTx } from '../config/config-spine-sql.js';
@@ -741,20 +740,6 @@ const ConnectionRemoveInputSchema = VaultOwnerTargetSchema.extend({
   now: z.string().min(1).optional(),
 }).strict();
 
-const CascadeGrantInputSchema = z
-  .object({
-    grantId: z.string().min(1),
-    now: z.string().min(1).optional(),
-  })
-  .strict();
-
-const SealWorkspaceInputSchema = z
-  .object({
-    workspaceId: z.string().min(1),
-    now: z.string().min(1).optional(),
-  })
-  .strict();
-
 const ThreadLoginReadInputSchema = z
   .object({
     workspaceId: z.string().min(1),
@@ -1114,44 +1099,6 @@ function writeCredentialWriterInTx(
     now,
     referenceId
   );
-}
-
-/** Revoke the run credentials issued under this grant. */
-export function cascadeGrantRevocationInTx(
-  tx: StorageWriteTx,
-  grantId: string,
-  now = new Date()
-): void {
-  const tokens = tx.all<{ tokenId: string }>(
-    `SELECT t.token_id AS tokenId
-     FROM openkit_access_tokens t
-     WHERE t.run_subject_json IS NOT NULL
-       AND t.revoked_at IS NULL
-       AND json_extract(t.run_subject_json, '$.grantId') = ?`,
-    grantId
-  );
-  for (const row of tokens) {
-    revokeOpenKitAccessTokenRecordInTx(tx, row.tokenId, now);
-  }
-}
-
-/** Revoke every run credential of this Workspace in its deletion transaction. */
-export function sealWorkspaceVaultInTx(
-  tx: StorageWriteTx,
-  workspaceId: string,
-  now = new Date()
-): void {
-  const tokens = tx.all<{ tokenId: string }>(
-    `SELECT t.token_id AS tokenId
-     FROM openkit_access_tokens t
-     WHERE t.run_subject_json IS NOT NULL
-       AND t.revoked_at IS NULL
-       AND json_extract(t.run_subject_json, '$.lineage.workspaceId') = ?`,
-    workspaceId
-  );
-  for (const row of tokens) {
-    revokeOpenKitAccessTokenRecordInTx(tx, row.tokenId, now);
-  }
 }
 
 function assertGrantMatchesCreatePayload(
@@ -1743,9 +1690,6 @@ function narrowGrantRecordInTx(
   );
   if (inserted.changes !== 1 || retired.changes !== 1) {
     refuse('vault_grant_not_active', 'narrow-atomic-swap');
-  }
-  if (ctx.scope === 'core') {
-    cascadeGrantRevocationInTx(ctx.tx, original.grantId, new Date(timestamp));
   }
   if (payload.audit) {
     // Only the server database keeps Vault administration evidence.
@@ -2645,12 +2589,6 @@ export function revokeVaultReferenceInTx(
       openLaunchIds: payload.openLaunchIds,
       markUsedAtOrAfter: payload.markUsedAtOrAfter,
     }).launchIds;
-  }
-  if (ctx.scope === 'core') {
-    const nowDate = new Date(timestamp);
-    for (const grantId of revokedGrantIds) {
-      cascadeGrantRevocationInTx(ctx.tx, grantId, nowDate);
-    }
   }
   if (payload.subscriptionObservation) {
     applySubscriptionObservationInTx(
@@ -4332,10 +4270,6 @@ const vaultOperations = {
           payload.reason ?? 'withdrawn'
         );
       }
-      if (ctx.scope === 'core') {
-        const nowDate = payload.now ? new Date(payload.now) : new Date();
-        cascadeGrantRevocationInTx(ctx.tx, payload.grantId, nowDate);
-      }
       if (payload.audit) {
         appendAuditEvent(ctx.tx, payload.audit as PreparedAuditEvent);
       }
@@ -5455,27 +5389,6 @@ const vaultOperations = {
     },
   },
 
-  supplyCascadeGrant: {
-    kind: 'write',
-    op: 'vault.supply.cascade-grant',
-    families: ['core'],
-    validateInput: (payload: unknown): z.infer<typeof CascadeGrantInputSchema> =>
-      CascadeGrantInputSchema.parse(payload),
-    bindSubject: () => 'core',
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: () => null,
-    answer: ANSWERS_NO_RECORD,
-    receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, payload: z.infer<typeof CascadeGrantInputSchema>) => {
-      cascadeGrantRevocationInTx(
-        ctx.tx,
-        payload.grantId,
-        payload.now ? new Date(payload.now) : new Date()
-      );
-      return null;
-    },
-  },
-
   threadLoginRead: {
     kind: 'read',
     op: 'vault.thread-login.read',
@@ -5498,27 +5411,6 @@ const vaultOperations = {
         revision: thread.revision,
         login: thread.login === undefined ? null : NativeThreadLoginSchema.parse(thread.login),
       };
-    },
-  },
-
-  supplySealWorkspace: {
-    kind: 'write',
-    op: 'vault.supply.seal-workspace',
-    families: ['core'],
-    validateInput: (payload: unknown): z.infer<typeof SealWorkspaceInputSchema> =>
-      SealWorkspaceInputSchema.parse(payload),
-    bindSubject: () => 'core',
-    authorize: () => ({ allowed: true as const, grant: null }),
-    validateOutput: () => null,
-    answer: ANSWERS_NO_RECORD,
-    receipt: { mode: 'none' },
-    handler: (ctx: StorageWriteContext, payload: z.infer<typeof SealWorkspaceInputSchema>) => {
-      sealWorkspaceVaultInTx(
-        ctx.tx,
-        payload.workspaceId,
-        payload.now ? new Date(payload.now) : new Date()
-      );
-      return null;
     },
   },
 
@@ -6655,23 +6547,20 @@ export async function revokeVaultReferenceOffMain(
     outcome: 'stored',
   });
   if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
-  // The server write already revoked the associated run credentials.
-  if (owner.ownerScope === 'server') return value.reference;
+  if (owner.ownerScope !== 'user') return value.reference;
   return finishWithdrawal(value.reference, async (attempt) => {
-    for (const grantId of value.revokedGrantIds)
-      await attempt(() => cascadeGrantRevocationOffMain(dataRoot, grantId, nowStr));
-    if (owner.ownerScope !== 'user') return;
-    for (const grant of await workspaceGrantsOf(dataRoot, input.referenceId))
-      await attempt(() =>
-        grant.status === 'revoked'
-          ? cascadeGrantRevocationOffMain(dataRoot, grant.grantId, nowStr)
-          : revokeVaultGrantOffMain(dataRoot, {
-              grantId: grant.grantId,
-              actor: request.actor,
-              owner: { ownerScope: 'workspace', workspaceId: grant.workspaceId! },
-              now: nowStr,
-            })
-      );
+    for (const grant of await workspaceGrantsOf(dataRoot, input.referenceId)) {
+      if (grant.status !== 'revoked') {
+        await attempt(() =>
+          revokeVaultGrantOffMain(dataRoot, {
+            grantId: grant.grantId,
+            actor: request.actor,
+            owner: { ownerScope: 'workspace', workspaceId: grant.workspaceId! },
+            now: nowStr,
+          })
+        );
+      }
+    }
   });
 }
 
@@ -6764,11 +6653,7 @@ export async function setVaultLoginStateOffMain(
       return reference?.login?.quarantined === input.quarantined ? { value: reference } : null;
     }
   );
-  if (!input.quarantined) return value;
-  return finishWithdrawal(value, async (attempt) => {
-    for (const grant of await workspaceGrantsOf(dataRoot, input.referenceId))
-      await attempt(() => cascadeGrantRevocationOffMain(dataRoot, grant.grantId, input.now));
-  });
+  return value;
 }
 
 export async function observeVaultLoginOffMain(
@@ -7182,10 +7067,7 @@ export async function revokeVaultGrantOffMain(
     outcome: 'stored',
   });
   if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
-  if (owner.ownerScope === 'server') return value.grant;
-  return finishWithdrawal(value.grant, (attempt) =>
-    attempt(() => cascadeGrantRevocationOffMain(dataRoot, input.grantId, nowStr))
-  );
+  return value.grant;
 }
 
 export async function narrowVaultGrantOffMain(
@@ -7294,11 +7176,7 @@ export async function narrowVaultGrantOffMain(
       outcome: 'stored',
     });
     if (dispatch.failedOrTimedOut) input.onEndingDispatchFailed?.();
-    const narrowed = { revokedGrant: value.revokedGrant, grant: value.grant };
-    if (sourceGrant.ownerScope === 'server') return narrowed;
-    return await finishWithdrawal(narrowed, (attempt) =>
-      attempt(() => cascadeGrantRevocationOffMain(dataRoot, input.grantId, nowStr))
-    );
+    return { revokedGrant: value.revokedGrant, grant: value.grant };
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error) {
       if (error.code === 'vault_grant_narrow_invalid') {
@@ -7470,9 +7348,8 @@ export async function narrowVaultGrantCommandOffMain(
       ...(input.audit !== undefined ? { audit: input.audit } : {}),
     };
     let value: { revokedGrant: VaultGrantRecord; grant: VaultGrantRecord };
-    let replayed: boolean;
     try {
-      ({ value, replayed } = await decidedWrite<{
+      ({ value } = await decidedWrite<{
         readonly value: { revokedGrant: VaultGrantRecord; grant: VaultGrantRecord };
         readonly replayed: boolean;
       }>(
@@ -7513,9 +7390,6 @@ export async function narrowVaultGrantCommandOffMain(
     });
     if (!dispatch.allConfirmed) {
       input.onEndingDispatchFailed?.();
-    }
-    if (!replayed && sourceGrant.ownerScope !== 'server') {
-      await cascadeGrantRevocationOffMain(dataRoot, input.grantId, nowStr);
     }
     return value;
   } catch (error) {
@@ -8047,46 +7921,6 @@ export async function createVaultUseRecordOffMain(
     ...(input.audit !== undefined ? { audit: input.audit } : {}),
   });
   return value;
-}
-
-export async function cascadeGrantRevocationOffMain(
-  dataRoot: string,
-  grantId: string,
-  now?: string
-): Promise<void> {
-  await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.supplyCascadeGrant, {
-    grantId,
-    ...(now !== undefined ? { now } : {}),
-  });
-}
-
-export async function sealWorkspaceVaultOffMain(
-  dataRoot: string,
-  workspaceId: string,
-  now?: string
-): Promise<void> {
-  try {
-    await getCoreStorageClient(dataRoot).write(coreTarget(dataRoot), vaultOps.supplySealWorkspace, {
-      workspaceId,
-      ...(now !== undefined ? { now } : {}),
-    });
-  } catch (error) {
-    if (error instanceof ControlStoreWorkerError && error.commit === 'unknown') {
-      await notifyVaultEnding(dataRoot, {
-        kind: 'workspace-closed',
-        workspaceId,
-        reason: 'deleted',
-        outcome: 'unknown',
-      });
-    }
-    throw error;
-  }
-  await notifyVaultEnding(dataRoot, {
-    kind: 'workspace-closed',
-    workspaceId,
-    reason: 'deleted',
-    outcome: 'stored',
-  });
 }
 
 /** Stores or replaces a connection's secret item and `core-connection` grant(s) atomically. */
@@ -8629,13 +8463,11 @@ export function withdrawServerProviderKeyInTx(
     onlyTarget: true,
   });
   const revokedGrantIds: string[] = [];
-  const nowDate = new Date(args.now);
   for (const grant of targetGrants) {
     revokedGrantIds.push(grant.grantId);
     if (grant.status === 'active') {
       endGrant(tx, grant.grantId, args.now, actorJson, 'item-withdrawn');
     }
-    cascadeGrantRevocationInTx(tx, grant.grantId, nowDate);
   }
 
   return {
