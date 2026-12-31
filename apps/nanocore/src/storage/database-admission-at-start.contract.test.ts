@@ -79,7 +79,7 @@ it('serves every intact database, however long its integrity check takes', async
   }
 }, 120_000);
 
-it('keeps a Workspace closed while another process holds its database, with untouched bytes, serves a sibling, and admits it on the next start', async () => {
+it('holds a Workspace whose database another process keeps locked as unavailable, with untouched bytes, serves a sibling, and admits it on the next start', async () => {
   const team = await seedTeam();
   const heldWsId = team.workspaceId;
   let siblingWsId!: string;
@@ -105,17 +105,21 @@ it('keeps a Workspace closed while another process holds its database, with unto
     expect((await fetch(`${heldCore.baseUrl}/api/health`)).status).toBe(200);
     const diag = ok(await heldCore.call('diagnostics.app', {}, team.administrator.session));
     expect(diag.boot.acceptingProductWork).toBe(true);
-    expect(
-      diag.boot.subsystems.storage.reasons.map((reason: { blocks: string[] }) => reason.blocks)
-    ).toEqual([[`workspace:${heldWsId}`]]);
+    expect(diag.boot.subsystems.storage.reasons).toEqual([
+      {
+        code: 'storage.scope-unavailable',
+        message: `storage: workspace ${heldWsId}; check=database; stage=scope-admission. reason=unavailable.`,
+        blocks: [`workspace:${heldWsId}`],
+      },
+    ]);
 
     const denied = await heldCore.call(
       'thread.create',
       { workspaceId: heldWsId, name: 'Held', visibility: 'workspace' },
       team.owner.session
     );
-    // The next cases say that the answer is 503: a lock is no damage.
-    expect([409, 503]).toContain(denied.status);
+    expect(denied.status).toBe(503);
+    expect(denied.body).toMatchObject({ code: 'operation_storage_unavailable' });
 
     const siblingThread = ok(
       await heldCore.call(
