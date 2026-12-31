@@ -120,6 +120,7 @@ describe('administration Worker environment Tools', () => {
         configuration: {
           expectedRevision: `sha256:${'a'.repeat(64)}`,
           targetGeneration: `sha256:${'b'.repeat(64)}`,
+          dependencies: [],
         },
         declaration: {
           kind: 'reference',
