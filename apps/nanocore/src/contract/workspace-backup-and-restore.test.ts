@@ -22,6 +22,7 @@ import {
   walkLiveTree,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
+import { dailyBackupIsMade } from '../test-support/outside-host.js';
 import {
   type ContentRead,
   page,
@@ -146,6 +147,7 @@ beforeAll(async () => {
   original = await readContent(core);
   await core.stop();
 
+  const day = new Date().toISOString().slice(0, 10);
   core = await start(team.dataRoot);
   const backupId = 'wsbak_01a29bf6-0000-7000-8000-000000000001';
   const backup = { workspaceId, backupId };
@@ -159,6 +161,8 @@ beforeAll(async () => {
       )
     ).disposition
   ).toBe('sealed');
+  // Core also makes a backup of each day by itself. It is there before a case compares the backups.
+  await dailyBackupIsMade(core, team, day);
   const later = 'Written after the backup';
   ok(
     await call(

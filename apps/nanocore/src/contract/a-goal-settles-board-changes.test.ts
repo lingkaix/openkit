@@ -75,6 +75,8 @@ it('goal-board-to-accepted-result: after restart a live replacement finishes sto
   });
   await goal.crash();
   await goal.restart();
+  // Only the Host can tell that the replaced work has stopped.
+  await goal.host.connect();
   await expect.poll(async () => original(await goal.read()).stopping, patient).toBeNull();
   const settled = original(await goal.read());
   expect(settled).toMatchObject({
