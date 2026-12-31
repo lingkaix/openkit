@@ -279,7 +279,6 @@ export function createExecutionModule(
       };
     } catch (error) {
       if (storageGaveNoAnswer(error) || error instanceof DeploymentAdminRequiredError) throw error;
-      return null;
     }
   };
 

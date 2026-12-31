@@ -887,24 +887,6 @@ export function createWorkerEnvironmentPreparation(
       }
       await requirePendingBaseline(pending, authoredBody);
       if (shutdown?.aborted) return;
-
-      const authorize = async () => {
-        await requirePendingBaseline(pending, authoredBody);
-      };
-
-      const inspected = await desiredImage(binding, runtimeImage, authorize, signal).catch(
-        async (cause: unknown) => {
-          // The withdrawal by the person comes first, then what refuses the preparation, and the end of
-          // the time last.
-          if (cause instanceof ImagePreparationError) {
-            if (await isWithdrawn())
-              throw recoveryRequired('Preparation authority unavailable.', { cause });
-            if (cause.failure === imagePreparationInterrupted) await authorize();
-          }
-          throw cause;
-        }
-      );
-      if (shutdown?.aborted) return;
       await requirePendingBaseline(pending, authoredBody);
       if (shutdown?.aborted) return;
 
