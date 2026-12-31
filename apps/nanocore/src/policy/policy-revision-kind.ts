@@ -4,7 +4,6 @@ import {
   ApprovalRequestIdSchema,
   ArtifactIdSchema,
   allocateEntityId,
-  isEntityId,
   PolicyDigestV1Schema,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
@@ -1995,7 +1994,3 @@ export function requireVaultReplacementAuthorityInTx(
   )
     denied();
 }
-
-/** Ensures a plain `isEntityId('aud', ...)` check is re-exported for Policy tests if needed. */
-export const isPolicyInstallationAuditId = (value: unknown): value is string =>
-  isEntityId('aud', value);

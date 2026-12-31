@@ -75,11 +75,6 @@ export function getCachedCompiledPolicyDocument(
   return compiled;
 }
 
-/** Clears the bounded compiled-document cache (test/restore hygiene only). */
-export function clearCompiledPolicyDocumentCache(): void {
-  compiledPolicyCache.clear();
-}
-
 /** The final approval check may see its own new revision, but never another use. */
 export function workspaceApprovalUsedInTx(
   tx: StorageReadTx,
