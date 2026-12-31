@@ -1,8 +1,13 @@
 // openkit-test-platform: posix
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { afterAll, expect, it } from 'vitest';
+import { classifyUnrecordedScopeFailure } from '../bootstrap/readiness.js';
 import {
+  type Caller,
+  type Core,
   copyRoot,
   disposeCores,
   enableTestWebOrigin,
@@ -14,8 +19,11 @@ import {
   startCore,
   startEmptyDeployment,
 } from '../test-support/core-process.js';
-import { serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
+import { coreDbPath, serverStoragePath, userDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { applyNativeScopeMigrations } from './migrate.js';
 import { holdDatabase } from './test-support/held-database.js';
+import { laterRelease } from './test-support/later-release.js';
+import { createServerKnowledgeDatabase, createUserDatabase } from './user-database.js';
 
 afterAll(disposeCores);
 
@@ -311,3 +319,201 @@ it('lets a person sign into a fresh server session when their personal Workspace
     expect(await firstSessionCore.stop()).toBe(0);
   }
 }, 120_000);
+
+const UPGRADE = 'CREATE TABLE `later_release` (`id` text PRIMARY KEY NOT NULL);';
+
+/** Lists each statement that Core sent and another connection's lock refused, with its database. */
+async function refusedByLock() {
+  const root = await fixtureRoot();
+  const module = join(root, 'refused-by-lock.mjs');
+  const list = join(root, 'refused-by-lock.txt');
+  writeFileSync(list, '');
+  writeFileSync(
+    module,
+    `import { appendFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+const Database = createRequire(join(process.cwd(), 'package.json'))('better-sqlite3');
+const prepare = Database.prototype.prepare;
+Database.prototype.prepare = function (sql, ...rest) {
+  const statement = prepare.call(this, sql, ...rest);
+  const run = statement.run;
+  statement.run = (...values) => {
+    try {
+      return run.apply(statement, values);
+    } catch (error) {
+      if (error.code === 'SQLITE_BUSY')
+        appendFileSync(${JSON.stringify(list)}, JSON.stringify([this.name, sql]) + '\\n');
+      throw error;
+    }
+  };
+  return statement;
+};
+`
+  );
+  return {
+    env: { NODE_OPTIONS: `--import=${module}` },
+    refused: () =>
+      readFileSync(list, 'utf8')
+        .split('\n')
+        .filter(Boolean)
+        .map((line) => JSON.parse(line)),
+  };
+}
+
+const tablesOf = (path: string) => {
+  const database = new Database(path, { fileMustExist: true, readonly: true });
+  try {
+    return database.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").pluck().all();
+  } finally {
+    database.close();
+  }
+};
+
+/** Asks to retire a Workspace as the administrator who read its revision. */
+function retire(core: Core, workspaceId: string, registryRevision: number, caller: Caller) {
+  const requestId = randomUUID();
+  const input = {
+    workspaceId,
+    requestId,
+    expectedRegistryRevision: registryRevision,
+    confirmation: `retire-quarantined-workspace:${workspaceId}:${registryRevision}`,
+  };
+  return core.call('workspace.retire-quarantined', input, caller, requestId);
+}
+
+type Listed = {
+  readonly workspace: { readonly id: string };
+  readonly registryRevision: number;
+};
+
+it('holds each database that another process writes to during its upgrade as unavailable, lets nobody retire its Workspace, and upgrades it on the next start', async () => {
+  const team = await seedTeam();
+  const { workspaceId, owner, administrator, outsider } = team;
+  const setup = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  const { registryRevision } = ok(await setup.call('workspace.list', {}, owner.session)).items.find(
+    ({ workspace }: Listed) => workspace.id === workspaceId
+  );
+  expect(await setup.stop()).toBe(0);
+
+  const registry = new Database(coreDbPath(team.dataRoot), { fileMustExist: true });
+  try {
+    createUserDatabase(registry, team.dataRoot, outsider.userId);
+    createServerKnowledgeDatabase(registry, team.dataRoot);
+  } finally {
+    registry.close();
+  }
+
+  const scopes = ['workspace', 'user', 'extensions/nanohost', 'services/server-knowledge'];
+  const drizzleDir = await laterRelease(scopes, UPGRADE);
+  const held = {
+    [`workspace ${workspaceId}`]: wsDbPath(team.dataRoot, workspaceId),
+    [`user ${outsider.userId}`]: userDbPath(team.dataRoot, outsider.userId),
+    'extension nanohost': serverStoragePath(team.dataRoot, 'nanohost'),
+    'service server-knowledge': serverStoragePath(team.dataRoot, 'server-knowledge'),
+  };
+  const paths = Object.values(held);
+  const before = paths.map((path) => readFileSync(path));
+  const releases = paths.map((path) => holdDatabase(path, 'writes'));
+  const lock = await refusedByLock();
+  const core = await startCore({
+    dataRoot: team.dataRoot,
+    mode: 'server',
+    drizzleDir,
+    env: lock.env,
+  });
+  try {
+    // The lock refused only the upgrade itself: every check before it had passed.
+    expect(lock.refused().sort()).toEqual(paths.map((path) => [path, UPGRADE]).sort());
+    const { boot } = ok(await core.call('diagnostics.app', {}, administrator.session));
+    expect(boot.acceptingProductWork).toBe(true);
+    expect(
+      boot.subsystems.storage.reasons.map(({ message }: { message: string }) => message).sort()
+    ).toEqual(
+      Object.keys(held)
+        .map(
+          (name) => `storage: ${name}; check=database; stage=scope-admission. reason=unavailable.`
+        )
+        .sort()
+    );
+    const thread = { workspaceId, name: 'Held', visibility: 'workspace' };
+    const denied = await core.call('thread.create', thread, owner.session);
+    expect([denied.status, denied.body.code]).toEqual([503, 'operation_storage_unavailable']);
+    const retired = await retire(core, workspaceId, registryRevision, administrator.session);
+    expect([retired.status, retired.body.code]).toEqual([409, 'workspace_not_quarantined']);
+    ok(await core.call('workspace.create', { name: 'Works' }, owner.session));
+  } finally {
+    for (const release of releases) release();
+    expect(await core.stop()).toBe(0);
+  }
+  expect(paths.map((path, index) => readFileSync(path).equals(before[index]!))).toEqual(
+    paths.map(() => true)
+  );
+
+  const next = await startCore({ dataRoot: team.dataRoot, mode: 'server', drizzleDir });
+  try {
+    const { boot } = ok(await next.call('diagnostics.app', {}, administrator.session));
+    expect(boot.subsystems.storage).toMatchObject({ state: 'ready', reasons: [] });
+    const thread = { workspaceId, name: 'Upgraded', visibility: 'workspace' };
+    ok(await next.call('thread.create', thread, owner.session));
+  } finally {
+    expect(await next.stop()).toBe(0);
+  }
+  for (const path of paths) expect(tablesOf(path), path).toContain('later_release');
+}, 120_000);
+
+it('quarantines a Workspace whose upgrade fails with no lock, and lets the administrator retire it', async () => {
+  const team = await seedTeam();
+  const { workspaceId, owner, administrator } = team;
+  const setup = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+  const { registryRevision } = ok(await setup.call('workspace.list', {}, owner.session)).items.find(
+    ({ workspace }: Listed) => workspace.id === workspaceId
+  );
+  expect(await setup.stop()).toBe(0);
+
+  const core = await startCore({
+    dataRoot: team.dataRoot,
+    mode: 'server',
+    drizzleDir: await laterRelease(
+      ['workspace'],
+      `${UPGRADE}\n--> statement-breakpoint\n${UPGRADE}`
+    ),
+  });
+  try {
+    const thread = { workspaceId, name: 'Failed', visibility: 'workspace' };
+    const denied = await core.call('thread.create', thread, owner.session);
+    expect([denied.status, denied.body.code]).toEqual([409, 'recovery_required']);
+    ok(await retire(core, workspaceId, registryRevision, administrator.session));
+  } finally {
+    expect(await core.stop()).toBe(0);
+  }
+}, 120_000);
+
+it('calls an upgrade that met a lock unavailable only when Core could undo it', async () => {
+  const team = await seedTeam();
+  const path = wsDbPath(team.dataRoot, team.workspaceId);
+  const migrations = join(await laterRelease(['workspace'], UPGRADE), 'workspace');
+  const release = holdDatabase(path, 'writes');
+  const database = new Database(path, { timeout: 5 });
+  const failureOfUpgrade = () => {
+    try {
+      applyNativeScopeMigrations(database, 'workspace', migrations);
+    } catch (error) {
+      return error;
+    }
+    throw new Error('The upgrade got past the lock.');
+  };
+  try {
+    expect(classifyUnrecordedScopeFailure(failureOfUpgrade())).toBe('unavailable');
+
+    const prepare = database.prepare.bind(database);
+    database.prepare = ((sql: string) => {
+      if (sql === 'ROLLBACK') throw new Database.SqliteError('disk I/O error', 'SQLITE_IOERR');
+      return prepare(sql);
+    }) as typeof database.prepare;
+    expect(classifyUnrecordedScopeFailure(failureOfUpgrade())).not.toBe('unavailable');
+  } finally {
+    database.close();
+    release();
+  }
+}, 60_000);
