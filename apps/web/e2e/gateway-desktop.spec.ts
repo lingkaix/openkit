@@ -521,6 +521,7 @@ function trackOperations(
   });
   page.on('response', (response) => {
     if (response.request().method() !== 'POST' || response.status() !== 200) return;
+    if (isPreview(response)) return;
     const name = operationName(response.url());
     if (name === 'config.validate') counts.validate += 1;
     if (name === 'config.apply') counts.apply += 1;
@@ -529,9 +530,17 @@ function trackOperations(
   });
 }
 
+/** Matches the answer to one operation that changes something, not to the preview before it. */
 function operation(name: string): (response: Response) => boolean {
   return (response) =>
-    response.request().method() === 'POST' && operationName(response.url()) === name;
+    response.request().method() === 'POST' &&
+    operationName(response.url()) === name &&
+    !isPreview(response);
+}
+
+/** Whether the browser only asked what a save would change. It does so before each reviewed save. */
+function isPreview(response: Response): boolean {
+  return response.request().postDataJSON()?.dryRun === true;
 }
 
 function operationName(url: string): string {
