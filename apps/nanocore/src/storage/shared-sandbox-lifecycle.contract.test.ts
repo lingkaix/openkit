@@ -3409,25 +3409,31 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     fixture.workspace.close();
     fixture.core.close();
 
-    /** Replaces the stored record of one participant step and gives back what stood there. */
-    const store = async (step: 'sp-j1' | 'sp-j2', text: string) => {
+    const keyOf = (step: string) => `${step}:${sandboxRuntimeId}:${participantId}:${closeRef}`;
+    /** Works on the store while nothing of Core has it open. */
+    const inStore = async <T>(work: (db: Database.Database) => T): Promise<T> => {
       await shutdownAllCoreStorageClients();
       const db = new Database(nhPath);
       try {
-        const key = `${step}:${sandboxRuntimeId}:${participantId}:${closeRef}`;
-        const row = db
-          .prepare(
-            'SELECT intent_json AS text FROM lifecycle_original_commits WHERE original_key = ?'
-          )
-          .get(key) as { readonly text: string };
-        db.prepare(
-          'UPDATE lifecycle_original_commits SET intent_json = ? WHERE original_key = ?'
-        ).run(text, key); // write-time-exception: damage of a stored record cannot be written through its owner
-        return row.text;
+        return work(db);
       } finally {
         db.close();
       }
     };
+    const stored = (step: 'sp-j1' | 'sp-j2') =>
+      inStore(
+        (db) =>
+          db
+            .prepare('SELECT intent_json FROM lifecycle_original_commits WHERE original_key = ?')
+            .pluck()
+            .get(keyOf(step)) as string
+      );
+    const store = (step: 'sp-j1' | 'sp-j2', record: string) =>
+      inStore((db) => {
+        db.prepare(
+          'UPDATE lifecycle_original_commits SET intent_json = ? WHERE original_key = ?'
+        ).run(record, keyOf(step)); // write-time-exception: damage of a stored record cannot be written through its owner
+      });
     const read = async () => (await listOpenExecutionSandboxesOffMain(fixture.dataRoot))[0];
     const dispose = () =>
       mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
@@ -3442,12 +3448,22 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
         },
       });
 
-    const closing = await store('sp-j1', '{"schemaVersion":99}');
-    expect(await read()).toMatchObject({
-      recoveryRequired: true,
-      participants: [{ participantId, state: 'closing', closeDeadlineAt: null }],
-    });
-    await expect(dispose()).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    /** The record that the owner wrote, once without its version and once with an unknown one. */
+    const damaged = (record: string) => {
+      const { schemaVersion, ...rest } = JSON.parse(record);
+      expect(schemaVersion).toBe(1);
+      return [rest, { ...rest, schemaVersion: 99 }].map((value) => JSON.stringify(value));
+    };
+
+    const closing = await stored('sp-j1');
+    for (const record of damaged(closing)) {
+      await store('sp-j1', record);
+      expect(await read()).toMatchObject({
+        recoveryRequired: true,
+        participants: [{ participantId, state: 'closing', closeDeadlineAt: null }],
+      });
+      await expect(dispose()).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    }
 
     await store('sp-j1', closing);
     expect(await read()).toMatchObject({ recoveryRequired: false });
@@ -3457,16 +3473,18 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       participants: [{ participantId, state: 'disposed', unusedReservation: true }],
     });
 
-    await store('sp-j2', '{"schemaVersion":99}');
-    expect(await read()).toMatchObject({
-      recoveryRequired: true,
-      participants: [
-        { participantId, state: 'disposed', closeDeadlineAt: '2099-01-01T00:10:00.000Z' },
-      ],
-    });
-    await expect(
-      readSandboxTokenFenceOffMain(fixture.dataRoot, sandboxRuntimeId)
-    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    for (const record of damaged(await stored('sp-j2'))) {
+      await store('sp-j2', record);
+      expect(await read()).toMatchObject({
+        recoveryRequired: true,
+        participants: [
+          { participantId, state: 'disposed', closeDeadlineAt: '2099-01-01T00:10:00.000Z' },
+        ],
+      });
+      await expect(
+        readSandboxTokenFenceOffMain(fixture.dataRoot, sandboxRuntimeId)
+      ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+    }
   });
 
   it('isolates a damaged Draining record to that Sandbox only so healthy Sandboxes continue and the damaged Sandbox can still be stopped as a whole', async () => {
