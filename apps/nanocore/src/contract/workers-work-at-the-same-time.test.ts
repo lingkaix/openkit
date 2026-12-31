@@ -1,7 +1,13 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  MOVABLE_CLOCK,
+  ok,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   applyOneWorkerPerSandbox,
@@ -35,20 +41,22 @@ afterAll(async () => {
   await provider?.close();
 });
 
-/** Longer than Core needs to start a Worker, also on a busy machine. */
-const startOfAWorker = () => new Promise((resolve) => setTimeout(resolve, 15_000));
-
 /** Opens a Host with room for two Workers, whose Workers work until the case lets them end. */
-async function openTwoPlaces() {
-  const { core, host } = await openWorkers(seed);
+async function openTwoPlaces(clock?: typeof MOVABLE_CLOCK) {
+  const { core, host } = await openWorkers(seed, undefined, clock);
   await applyOneWorkerPerSandbox(core, seed.team.administrator);
   await host.disconnect();
   host.capacity = 2;
   const ends = new Map<string, () => void>();
+  const working = new Set<string>();
+  let mostAtWork = 0;
   host.worker = async (turn) => {
     const mayEnd = new Promise<void>((resolve) => ends.set(turn.lineage.turnId, resolve));
+    working.add(turn.lineage.turnId);
+    mostAtWork = Math.max(mostAtWork, working.size);
     await turn.start();
     await mayEnd;
+    working.delete(turn.lineage.turnId);
     turn.say('The work is done.');
     await turn.finish(COMPLETED);
   };
@@ -56,6 +64,13 @@ async function openTwoPlaces() {
   const { workspaceId, owner } = seed.team;
   return {
     ...{ core, host },
+    mostAtWork: () => mostAtWork,
+    waitsForAPlace: (task: WorkerTask) =>
+      expect
+        .poll(async () => (await readTask(core, task, owner)).startWait?.reason, {
+          timeout: 30_000,
+        })
+        .toBe('host_places_in_use'),
     give: () => startTask(core, workspaceId, owner),
     atWork: (task: WorkerTask) => workerTurn(host, task),
     letEnd: ({ turnId }: WorkerTask) => ends.get(turnId)?.(),
@@ -85,12 +100,14 @@ describe('a Host with room for two Workers', () => {
   });
 
   it('gives a place that becomes free to the Turn that waits longest, and never has a third Worker', async () => {
-    const { host, give, atWork, letEnd, end, status } = await openTwoPlaces();
+    const { host, give, atWork, letEnd, end, status, waitsForAPlace, mostAtWork } =
+      await openTwoPlaces();
     const [first, second] = [await give(), await give()];
     await atWork(first);
     await atWork(second);
     const [third, fourth] = [await give(), await give()];
-    await startOfAWorker();
+    await waitsForAPlace(third);
+    await waitsForAPlace(fourth);
     // Both places were free. The Host can report these two starts in either order.
     const initial = startedOn(host);
     expect(initial.toSorted()).toEqual([first.turnId, second.turnId].sort());
@@ -98,19 +115,26 @@ describe('a Host with room for two Workers', () => {
     letEnd(second);
     await atWork(third);
     expect(await status(first)).toBe('running');
-    await startOfAWorker();
+    // One place became free, and the third Turn has it. The fourth and a younger one both wait.
+    const fifth = await give();
+    await waitsForAPlace(fifth);
+    await waitsForAPlace(fourth);
     expect(startedOn(host)).toEqual([...initial, third.turnId]);
     for (const task of [first, third]) letEnd(task);
     await atWork(fourth);
-    letEnd(fourth);
-    for (const task of [first, second, third, fourth])
+    await atWork(fifth);
+    for (const task of [fourth, fifth]) letEnd(task);
+    for (const task of [first, second, third, fourth, fifth])
       expect(await end(task)).toMatchObject({ status: 'completed', error: null });
-    expect(startedOn(host)).toEqual([...initial, third.turnId, fourth.turnId]);
+    expect(startedOn(host).slice(0, 3)).toEqual([...initial, third.turnId]);
+    expect(startedOn(host).slice(3).sort()).toEqual([fourth.turnId, fifth.turnId].sort());
+    expect(mostAtWork()).toBe(2);
     expect(host.failure).toBeUndefined();
   });
 
   it('keeps a Worker at work while a person stops another one, or a Turn that still waits', async () => {
-    const { host, give, atWork, letEnd, end, status, stop } = await openTwoPlaces();
+    const { core, host, give, atWork, letEnd, end, status, stop } =
+      await openTwoPlaces(MOVABLE_CLOCK);
     const [first, second] = [await give(), await give()];
     await atWork(first);
     await atWork(second);
@@ -121,6 +145,18 @@ describe('a Host with room for two Workers', () => {
     await stop(waiting);
     expect(['cancelled', 'interrupted']).toContain((await end(waiting)).status);
     await stop(second);
+    await expect
+      .poll(
+        () =>
+          host.commands.some(
+            ({ operation, body }) =>
+              operation === 'turn.interrupt' && body?.turnId === second.turnId
+          ),
+        { timeout: 30_000 }
+      )
+      .toBe(true);
+    // This Worker does not end when it is asked to. Core ends it after half a minute.
+    await core.passTime(31_000);
     expect((await end(second)).status).toBe('interrupted');
     await atWork(last);
     expect(await status(first)).toBe('running');
