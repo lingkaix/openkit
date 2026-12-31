@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { deriveEntityId } from '@openkit/protocol';
 import { policyDigest, sha256CanonicalJson } from '@openkit/protocol/digest';
-import { afterAll, afterEach, beforeAll, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { readCapabilityAdmissionProofOffMain } from '../capability/usage-ledger.js';
 import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
@@ -202,7 +202,15 @@ beforeAll(async () => {
   }
 });
 
-afterEach(() => upstream.setCatalogDescription(undefined, false));
+beforeEach(() => {
+  received.length = 0;
+});
+afterEach(async () => {
+  listFails = false;
+  whenListing = undefined;
+  whenReceived = undefined;
+  await upstream.setCatalogDescription(undefined, false);
+});
 
 afterAll(async () => {
   await disposeCores();
@@ -232,16 +240,18 @@ async function bind(core: Core, change: Readonly<Record<string, unknown>>) {
 
 const resultOf = ({ text }: { readonly text: string }) => JSON.parse(text).result;
 
-/** A Worker that runs until the test ends it. */
-async function running(from = seed) {
+type Opened = Awaited<ReturnType<typeof openWorkers>>;
+
+/** Starts Workers on an open Core. Each runs until the test ends it. */
+async function workOn(from: WorkerSeed, { core, host }: Opened) {
   const { workspaceId, owner } = from.team;
-  const { core, host } = await openWorkers(from);
   host.worker = (turn) => turn.start();
   const start = async () => {
     const task = await startTask(core, workspaceId, owner);
     return { task, worker: await workerTurn(host, task) };
   };
   const { task, worker } = await start();
+  const ofThisTurn = ({ turnId }: { turnId: string | null }) => turnId === task.turnId;
   return {
     core,
     host,
@@ -249,22 +259,50 @@ async function running(from = seed) {
     worker,
     owner,
     start,
-    /** What Core recorded about the calls of a server, without the lists that it read for itself. */
+    /** What Core recorded about the calls of this Turn, without the lists that it read for itself. */
     calls: async () => {
-      const { capabilityCalls, usageRecords } = ok(
-        await core.call('usage.read', { workspaceId }, owner.session)
-      );
+      const usage = ok(await core.call('usage.read', { workspaceId }, owner.session));
+      const capabilityCalls = usage.capabilityCalls.filter(ofThisTurn);
       return {
         ends: capabilityCalls
           .filter(({ operation }: { operation: string }) => operation === 'tools/call')
           .map(({ status, errorCode }: Record<string, unknown>) => errorCode ?? status)
           .sort(),
-        used: usageRecords.length,
+        callIds: capabilityCalls
+          .filter(({ operation }: { operation: string }) => operation === 'tools/call')
+          .map(({ id }: { id: string }) => id),
+        used: usage.usageRecords.filter(ofThisTurn).length,
         statusOf: Object.fromEntries(
           capabilityCalls.map(({ id, status }: Record<string, string>) => [id, status])
         ),
       };
     },
+  };
+}
+
+/** A Worker on a Core of its own. */
+const running = async (from = seed) => workOn(from, await openWorkers(from));
+
+/** One Core for the cases of a group. Each case has a Worker in a new Thread, which ends with the case. */
+function sharedCore(from: () => WorkerSeed | Promise<WorkerSeed>) {
+  let used: WorkerSeed;
+  let opened: Opened;
+  let last: Awaited<ReturnType<typeof workOn>> | undefined;
+  beforeAll(async () => {
+    used = await from();
+    opened = await openWorkers(used);
+  });
+  afterEach(async () => {
+    const ending = last;
+    last = undefined;
+    if (!ending) return;
+    accepted(await ending.worker.finish());
+    await endOfTask(ending.core, ending.host, ending.task, ending.owner);
+    expect(ending.host.failure).toBeUndefined();
+  });
+  return async () => {
+    last = await workOn(used, opened);
+    return last;
   };
 }
 
@@ -281,47 +319,11 @@ async function call(worker: WorkerTurn, message: unknown, id?: string | number, 
   return resultOf(reply);
 }
 
-it('reaches the server with its credential, which the Worker never sees, and records each use', async () => {
-  const { core, worker, calls } = await running();
-  expect(await namesOf(worker)).toEqual(['echo']);
-  const before = upstream.observedHeaders.length;
-  expect(await call(worker, 'hello', 'first')).toEqual({
-    content: [{ type: 'text', text: 'hello' }],
-  });
-  const presented = upstream.observedHeaders
-    .slice(before)
-    .map((headers) => headers.get('authorization'));
-  expect(new Set(presented)).toEqual(new Set([`Bearer ${SECRET}`]));
-
-  // The answer got lost, so the Worker repeats the call. The server is not asked again.
-  expect(await call(worker, 'hello', 'first')).toMatchObject({
-    isError: true,
-    structuredContent: { code: 'already_ran' },
-  });
-  // Neither wrong arguments nor a Tool that this Agent was not given reach the server.
-  expect(await call(worker, 7)).toMatchObject({
-    structuredContent: { code: 'mcp-invalid-arguments' },
-  });
-  expect(await call(worker, 'all', 'erase', 'erase')).toMatchObject({
-    structuredContent: { code: 'tool_unavailable' },
-  });
-  expect(received).toEqual(['hello']);
-  expect(await calls()).toMatchObject({
-    ends: ['mcp-invalid-arguments', 'succeeded', 'tool_unavailable'],
-    used: 1,
-  });
-
-  const operator = await openOperator(core, seed.team.administrator);
-  const uses = ok(await core.call('vault.server-use-list', {}, operator));
-  expect(uses.vaultUseRecords).toHaveLength(2);
-  expect(JSON.stringify(uses)).not.toContain(SECRET);
-});
-
 /** The exact name of a call. `worker-tool-call-identity.contract.test.ts` states the rule. */
 const idOf = (
   { lineage }: WorkerTurn,
   protocolId: string | number | readonly unknown[],
-  message: string
+  message: unknown
 ) =>
   deriveEntityId('cap', [
     'mcp',
@@ -331,29 +333,6 @@ const idOf = (
     protocolId,
     sha256CanonicalJson({ toolName: 'echo', input: { message } }),
   ]);
-
-it('A-PRT-104: the number, its type and the content name a call, and the list that Core reads is a call of its own', async () => {
-  const { worker, calls } = await running();
-  expect(await namesOf(worker)).toEqual(['echo']);
-  expect(await namesOf(worker)).toEqual(['echo']);
-  const [list, ...others] = Object.keys((await calls()).statusOf);
-  expect(others).toEqual([]);
-  received.length = 0;
-  await call(worker, 'one', 5);
-  await call(worker, 'one', '5');
-  // A client that started again counts from the start. Its new call is not the earlier one.
-  await call(worker, 'two', 5);
-  expect(await call(worker, 'one', 5)).toMatchObject({
-    structuredContent: { code: 'already_ran' },
-  });
-  expect(received).toEqual(['one', 'one', 'two']);
-  expect((await calls()).statusOf).toEqual({
-    [list!]: 'succeeded',
-    [idOf(worker, 5, 'one')]: 'succeeded',
-    [idOf(worker, '5', 'one')]: 'succeeded',
-    [idOf(worker, 5, 'two')]: 'succeeded',
-  });
-});
 
 it('A-FLT-60: a repeat of a call whose end is unknown does not reach the server again', async () => {
   const { worker, calls } = await running();
@@ -372,6 +351,8 @@ it('A-PRT-104: a call that a person approved is named by its request alone', asy
   received.length = 0;
   const { requestId: approvalRequestId } = (await call(worker, 'asked', 5)).structuredContent;
   expect(received).toEqual([]);
+  // While it waits, the Thread shows only its request.
+  expect(await shownIn(core, task)).toEqual([]);
   const { workspaceId, owner } = seed.team;
   const { threadId, turnId } = worker.lineage;
   const requestId = randomUUID();
@@ -393,7 +374,13 @@ it('A-PRT-104: a call that a person approved is named by its request alone', asy
 });
 
 // Read the admission of each exact call after the test Core has stopped.
-async function expectBaseline(core: Core, userId: string, callIds: string[]) {
+async function expectBaseline(
+  core: Core,
+  userId: string,
+  callIds: string[],
+  /** The messages of these calls. No proof may repeat one. */
+  sent: readonly string[]
+) {
   const { dataRoot } = core;
   try {
     expect(callIds.length).toBeGreaterThan(0);
@@ -415,7 +402,7 @@ async function expectBaseline(core: Core, userId: string, callIds: string[]) {
         auditEventId: expect.any(String),
       });
       expect(JSON.stringify(proof)).not.toContain(SECRET);
-      expect(JSON.stringify(proof)).not.toContain('listed');
+      for (const message of sent) expect(JSON.stringify(proof)).not.toContain(message);
     }
   } finally {
     await shutdownCoreStorageClient(dataRoot, { drain: true });
@@ -532,128 +519,58 @@ it('shows each call of the server once in the Thread, with how it ended and what
   await endOfTask(core, host, task, owner);
   expect(await shownIn(core, task)).toEqual(shown);
   await core.stop();
-  await expectBaseline(core, owner.userId, completed);
+  await expectBaseline(core, owner.userId, completed, ['hello', token, 'a'.repeat(100), 'hunter2']);
 });
 
-it('permission.workspace-list: each decided call to a team server leaves one record, and a repeat adds none', async () => {
-  type Session = Person['session'];
-  const listed = async (core: Core, session: Session, callId: string) => {
-    const { permissionDecisions } = ok(
-      await core.call('permission.workspace-list', { workspaceId: seed.team.workspaceId }, session)
-    );
-    return permissionDecisions.filter(
-      (decision: { action: string; contextSummary: { capabilityCallId?: string } | null }) =>
-        decision.action === 'tool.use' && decision.contextSummary?.capabilityCallId === callId
-    );
+/** The decisions about one call that a person of the Workspace can list. */
+const decisionsAbout = async (core: Core, session: Person['session'], callId: string) =>
+  ok(
+    await core.call('permission.workspace-list', { workspaceId: seed.team.workspaceId }, session)
+  ).permissionDecisions.filter(
+    (decision: { action: string; contextSummary: { capabilityCallId?: string } | null }) =>
+      decision.action === 'tool.use' && decision.contextSummary?.capabilityCallId === callId
+  );
+
+it('permission.workspace-list: a call that fails for another reason than Policy leaves no record there', async () => {
+  const { core, worker, owner, calls } = await running();
+  const failed = async (message: unknown, id: string, code?: string) => {
+    expect(await call(worker, message, id)).toMatchObject({
+      isError: true,
+      ...(code ? { structuredContent: { code } } : {}),
+    });
+    return idOf(worker, id, message);
   };
-  const callsOf = async (core: Core, session: Session) => {
-    const { capabilityCalls } = ok(
-      await core.call('usage.read', { workspaceId: seed.team.workspaceId }, session)
-    );
-    return capabilityCalls.filter(
-      ({ operation }: { operation: string }) => operation === 'tools/call'
-    ) as Array<{ id: string; errorCode: string | null; status: string }>;
-  };
-
-  const allowed = await running();
-  expect(await call(allowed.worker, 'listed', 'allow-once')).toEqual({
-    content: [{ type: 'text', text: 'listed' }],
-  });
-  const allowedCalls = await callsOf(allowed.core, allowed.owner.session);
-  expect(allowedCalls).toHaveLength(1);
-  const allowedId = allowedCalls[0]!.id;
-  const allowedRows = await listed(allowed.core, allowed.owner.session, allowedId);
-  expect(allowedId).toBe(idOf(allowed.worker, 'allow-once', 'listed'));
-  expect(allowedRows).toEqual([]);
-  expect(JSON.stringify(allowedRows)).not.toContain(SECRET);
-  expect(JSON.stringify(allowedRows)).not.toContain('listed');
-  expect(await call(allowed.worker, 'listed', 'allow-once')).toMatchObject({
-    isError: true,
-    structuredContent: { code: 'already_ran' },
-  });
-  expect(await listed(allowed.core, allowed.owner.session, allowedId)).toEqual([]);
-  expect(await callsOf(allowed.core, allowed.owner.session)).toEqual(allowedCalls);
-  await stopCores();
-  await expectBaseline(allowed.core, allowed.owner.userId, [allowedId]);
-
-  const badArgs = await running();
-  expect(await call(badArgs.worker, 7, 'bad-args')).toMatchObject({
-    isError: true,
-    structuredContent: { code: 'mcp-invalid-arguments' },
-  });
-  const badArgsCalls = await callsOf(badArgs.core, badArgs.owner.session);
-  expect(badArgsCalls).toHaveLength(1);
-  expect(await listed(badArgs.core, badArgs.owner.session, badArgsCalls[0]!.id)).toEqual([]);
-  await stopCores();
-  await expectBaseline(badArgs.core, badArgs.owner.userId, [badArgsCalls[0]!.id]);
-
-  const undiscovered = await running();
+  // This comes first: a Turn asks for the list once, and keeps it.
   listFails = true;
-  expect(await call(undiscovered.worker, 'discover', 'discover-fail')).toMatchObject({
-    isError: true,
-  });
+  const notFound = await failed('find me', 'discover-fail');
   listFails = false;
-  const undiscoveredCalls = await callsOf(undiscovered.core, undiscovered.owner.session);
-  expect(undiscoveredCalls).toHaveLength(1);
-  expect(
-    await listed(undiscovered.core, undiscovered.owner.session, undiscoveredCalls[0]!.id)
-  ).toEqual([]);
-  await stopCores();
-  await expectBaseline(undiscovered.core, undiscovered.owner.userId, [undiscoveredCalls[0]!.id]);
+  const badArguments = await failed(7, 'bad-args', 'mcp-invalid-arguments');
+  await bind(core, { enabled: false });
+  const off = await failed('off', 'server-off', 'mcp-server-unavailable');
 
-  const unavailable = await running();
-  await bind(unavailable.core, { enabled: false });
-  expect(await call(unavailable.worker, 'off', 'server-off')).toMatchObject({
-    isError: true,
-    structuredContent: { code: 'mcp-server-unavailable' },
-  });
-  await bind(unavailable.core, { enabled: true });
-  const unavailableCalls = await callsOf(unavailable.core, unavailable.owner.session);
-  expect(unavailableCalls).toHaveLength(1);
-  const unavailableId = idOf(unavailable.worker, 'server-off', 'off');
-  expect(unavailableCalls[0]).toMatchObject({
-    id: unavailableId,
-    status: 'failed',
-    errorCode: 'mcp-server-unavailable',
-  });
-  expect(received).not.toContain('off');
-  expect(await listed(unavailable.core, unavailable.owner.session, unavailableId)).toEqual([]);
+  expect(received).toEqual([]);
+  const { ends, statusOf } = await calls();
+  expect(ends).toHaveLength(3);
+  for (const id of [badArguments, notFound, off]) {
+    expect(statusOf[id]).toBe('failed');
+    expect(await decisionsAbout(core, owner.session, id)).toEqual([]);
+  }
   await stopCores();
-  const { dataRoot } = unavailable.core;
+  await expectBaseline(core, owner.userId, [badArguments, notFound], ['find me']);
+  const { dataRoot } = core;
   try {
     expect(
       await readCapabilityAdmissionProofOffMain(
         { scope: 'workspace', dataRoot, workspaceId: seed.team.workspaceId },
-        unavailableId
+        off
       )
-    ).toMatchObject({ kind: 'missing', callId: unavailableId, reason: 'no-proof' });
+    ).toMatchObject({ kind: 'missing', callId: off, reason: 'no-proof' });
   } finally {
     await shutdownCoreStorageClient(dataRoot, { drain: true });
   }
+});
 
-  const refusingSeed = await restrictTool(seed, 'echo', 'prohibit', SERVER);
-  const refusing = await running(refusingSeed);
-  await call(refusing.worker, 'no', 'deny-once');
-  const refusedCalls = await callsOf(refusing.core, refusing.owner.session);
-  expect(refusedCalls).toHaveLength(1);
-  const refusedId = refusedCalls[0]!.id;
-  expect(await listed(refusing.core, refusing.owner.session, refusedId)).toMatchObject([
-    {
-      action: 'tool.use',
-      result: 'deny',
-      reasonCode: 'tool_unavailable',
-      enforcementPoint: 'worker.tool-call',
-      subjectSummary: {
-        principal: { kind: 'agent', id: 'agent_codex_host' },
-        onBehalfOf: refusing.owner.userId,
-        responsibleHumanId: refusing.owner.userId,
-      },
-      resourceSummary: { serverId: SERVER, toolName: 'echo' },
-      contextSummary: { capabilityCallId: refusedId, refusalReason: 'tool_unavailable' },
-    },
-  ]);
-  await stopCores();
-
+it('permission.workspace-list: a call that a Policy saved meanwhile refuses leaves one record of that Policy', async () => {
   const changing = await running();
   whenListing = async () => {
     whenListing = undefined;
@@ -694,24 +611,17 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
       )
     );
   };
-  expect(await call(changing.worker, 'changed', 'policy-changed')).toMatchObject({
+  expect(await call(changing.worker, 'say it later', 'policy-changed')).toMatchObject({
     isError: true,
     structuredContent: { code: 'tool_unavailable' },
   });
   whenListing = undefined;
-  expect(received).not.toContain('changed');
-  const changedCalls = await callsOf(changing.core, changing.owner.session);
-  expect(changedCalls).toHaveLength(1);
-  const changedRows = await listed(changing.core, changing.owner.session, changedCalls[0]!.id);
+  expect(received).toEqual([]);
+  const changedId = idOf(changing.worker, 'policy-changed', 'say it later');
+  expect((await changing.calls()).ends).toHaveLength(1);
+  const changedRows = await decisionsAbout(changing.core, changing.owner.session, changedId);
   expect(changedRows).toHaveLength(1);
-  const allowedAfterChange = changedRows.filter(
-    ({ result }: { result: string }) => result === 'allow'
-  );
-  const deniedAfterChange = changedRows.filter(
-    ({ result }: { result: string }) => result === 'deny'
-  );
-  expect(allowedAfterChange).toEqual([]);
-  expect(deniedAfterChange).toMatchObject([
+  expect(changedRows).toMatchObject([
     {
       result: 'deny',
       reasonCode: 'tool_unavailable',
@@ -722,50 +632,11 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
       },
     },
   ]);
-  expect(deniedAfterChange[0]?.policySnapshotId).toEqual(expect.any(String));
-  expect(deniedAfterChange[0]?.policySnapshotId).not.toBe('unknown');
-  expect(deniedAfterChange[0]?.policySnapshotId).not.toBe(initialRevision);
+  expect(changedRows[0]?.policySnapshotId).toEqual(expect.any(String));
+  expect(changedRows[0]?.policySnapshotId).not.toBe('unknown');
+  expect(changedRows[0]?.policySnapshotId).not.toBe(initialRevision);
   await stopCores();
-  await expectBaseline(changing.core, changing.owner.userId, [changedCalls[0]!.id]);
-});
-
-it('shows a call that Policy refuses as declined, and one that waits for a person only as its request', async () => {
-  const refusing = await running(await restrictTool(seed, 'echo', 'prohibit', SERVER));
-  await call(refusing.worker, 'no');
-  const declined = await shownIn(refusing.core, refusing.task);
-  expect(declined).toMatchObject([
-    { status: 'declined', arguments: { message: 'no' }, result: null, error: expect.any(String) },
-  ]);
-  const page = await policyIn(refusing.core, refusing.task);
-  expect(page).toMatchObject([
-    {
-      id: declined[0].id,
-      policy: {
-        outcome: 'denied',
-        capabilityCallId: declined[0].causationId,
-        permissionDecisionId: expect.any(String),
-      },
-    },
-  ]);
-  // A governed result leads to the real decision that the person can open.
-  const { permissionDecisions } = ok(
-    await refusing.core.call(
-      'permission.workspace-list',
-      { workspaceId: seed.team.workspaceId },
-      refusing.owner.session
-    )
-  );
-  expect(permissionDecisions).toContainEqual(
-    expect.objectContaining({
-      decisionId: page[0].policy.permissionDecisionId,
-      result: 'deny',
-      contextSummary: expect.objectContaining({ capabilityCallId: declined[0].causationId }),
-    })
-  );
-
-  const asking = await running(await restrictTool(seed, 'echo', 'require_approval', SERVER));
-  await call(asking.worker, 'asked');
-  expect(await shownIn(asking.core, asking.task)).toEqual([]);
+  await expectBaseline(changing.core, changing.owner.userId, [changedId], ['say it later']);
 });
 
 it('says that nobody knows what became of a call during which Core stopped', async () => {
@@ -801,91 +672,219 @@ async function discover(worker: WorkerTurn, name: string, input: object = {}, id
 }
 const factsOf = ({ content }: { content: { text: string }[] }) => JSON.parse(content[0]!.text);
 
-it('lets an Agent find and use a server through three fixed Tools, with the same checks', async () => {
-  const { worker, calls } = await running();
-  const reply = await worker.tools('_discovery');
-  accepted(reply);
-  expect(resultOf(reply).tools.map(({ name }: { name: string }) => name)).toEqual([
-    'mcp.list-servers',
-    'mcp.list-tools',
-    'mcp.call-tool',
-  ]);
-  const { servers } = factsOf(await discover(worker, 'mcp.list-servers'));
-  expect(servers).toEqual([
-    expect.objectContaining({ id: 'openkit-work', transport: 'builtin', health: 'ready' }),
-    expect.objectContaining({ id: 'openkit-generative', transport: 'builtin', health: 'ready' }),
-    { id: SERVER, transport: 'http', health: expect.any(String), toolNames: ['echo'] },
-  ]);
-  // Only the contact with the server is a call. What Core already knows costs and records nothing.
-  expect((await calls()).statusOf).toEqual({});
-  const { tools } = factsOf(await discover(worker, 'mcp.list-tools', { serverId: SERVER }));
-  const contacts = (await calls()).statusOf;
-  expect(Object.values(contacts)).toEqual(['succeeded']);
-  await discover(worker, 'mcp.list-tools', { serverId: SERVER });
-  await discover(worker, 'mcp.list-servers');
-  expect((await calls()).statusOf).toEqual(contacts);
-  expect(tools).toMatchObject([{ name: 'echo', inputSchema: { required: ['message'] } }]);
+describe('a server that the Agent can use', () => {
+  const start = sharedCore(() => seed);
 
-  received.length = 0;
-  const echo = { serverId: SERVER, toolName: 'echo', arguments: { message: 'same' } };
-  const answer = { content: [{ type: 'text', text: 'same' }] };
-  expect(await discover(worker, 'mcp.call-tool', echo, 7)).toEqual(answer);
-  // The Worker counts its requests to each server alone, so this is another call.
-  expect(await call(worker, 'same', 7)).toEqual(answer);
-  expect(await discover(worker, 'mcp.call-tool', echo, 7)).toMatchObject({
-    structuredContent: { code: 'already_ran' },
-  });
-  // Every number that a client can send names a call of its own.
-  for (const id of ['7', 'discovery:number:7', '["_discovery",7]'])
-    expect(await call(worker, 'same', id)).toEqual(answer);
-  expect(received).toEqual(Array(5).fill('same'));
-  expect((await calls()).statusOf).toEqual({
-    ...contacts,
-    [idOf(worker, ['_discovery', 7], 'same')]: 'succeeded',
-    [idOf(worker, 7, 'same')]: 'succeeded',
-    [idOf(worker, '7', 'same')]: 'succeeded',
-    [idOf(worker, 'discovery:number:7', 'same')]: 'succeeded',
-    [idOf(worker, '["_discovery",7]', 'same')]: 'succeeded',
-  });
-  const { used } = await calls();
+  it('reaches the server with its credential, which the Worker never sees, and records each use', async () => {
+    const { core, worker, calls } = await start();
+    const operator = await openOperator(core, seed.team.administrator);
+    const usesOf = async (): Promise<{ id: string }[]> =>
+      ok(await core.call('vault.server-use-list', {}, operator)).vaultUseRecords;
+    const earlier = (await usesOf()).length;
+    expect(await namesOf(worker)).toEqual(['echo']);
+    const before = upstream.observedHeaders.length;
+    expect(await call(worker, 'hello', 'first')).toEqual({
+      content: [{ type: 'text', text: 'hello' }],
+    });
+    const presented = upstream.observedHeaders
+      .slice(before)
+      .map((headers) => headers.get('authorization'));
+    expect(new Set(presented)).toEqual(new Set([`Bearer ${SECRET}`]));
 
-  for (const [name, input, code] of [
-    ['mcp.call-tool', { ...echo, toolName: 'erase' }, 'tool_unavailable'],
-    ['mcp.call-tool', { ...echo, arguments: { message: 7 } }, 'mcp-invalid-arguments'],
-    ['mcp.call-tool', { ...echo, serverId: 'another' }, 'mcp-server-unavailable'],
-    ['mcp.call-tool', { ...echo, serverId: '_discovery' }, 'mcp-server-unavailable'],
-    ['mcp.call-tool', { serverId: SERVER }, 'mcp-invalid-arguments'],
-    ['mcp.list-tools', { serverId: 'another' }, 'mcp-server-unavailable'],
-    ['mcp.list-tools', {}, 'mcp-invalid-arguments'],
-    ['mcp.other', {}, 'mcp-invalid-arguments'],
-  ] as const)
-    expect(await discover(worker, name, input)).toMatchObject({
+    // The answer got lost, so the Worker repeats the call. The server is not asked again.
+    expect(await call(worker, 'hello', 'first')).toMatchObject({
+      isError: true,
+      structuredContent: { code: 'already_ran' },
+    });
+    // Neither wrong arguments nor a Tool that this Agent was not given reach the server.
+    expect(await call(worker, 7)).toMatchObject({
+      structuredContent: { code: 'mcp-invalid-arguments' },
+    });
+    expect(await call(worker, 'all', 'erase', 'erase')).toMatchObject({
+      structuredContent: { code: 'tool_unavailable' },
+    });
+    expect(received).toEqual(['hello']);
+    expect(await calls()).toMatchObject({
+      ends: ['mcp-invalid-arguments', 'succeeded', 'tool_unavailable'],
+      used: 1,
+    });
+
+    const uses = await usesOf();
+    expect(uses).toHaveLength(earlier + 2);
+    expect(JSON.stringify(uses)).not.toContain(SECRET);
+  });
+
+  it('the number, its type and the content name a call, and the list that Core reads is a call of its own', async () => {
+    // A-PRT-104
+    const { worker, calls } = await start();
+    expect(await namesOf(worker)).toEqual(['echo']);
+    expect(await namesOf(worker)).toEqual(['echo']);
+    const [list, ...others] = Object.keys((await calls()).statusOf);
+    expect(others).toEqual([]);
+    received.length = 0;
+    await call(worker, 'one', 5);
+    await call(worker, 'one', '5');
+    // A client that started again counts from the start. Its new call is not the earlier one.
+    await call(worker, 'two', 5);
+    expect(await call(worker, 'one', 5)).toMatchObject({
+      structuredContent: { code: 'already_ran' },
+    });
+    expect(received).toEqual(['one', 'one', 'two']);
+    expect((await calls()).statusOf).toEqual({
+      [list!]: 'succeeded',
+      [idOf(worker, 5, 'one')]: 'succeeded',
+      [idOf(worker, '5', 'one')]: 'succeeded',
+      [idOf(worker, 5, 'two')]: 'succeeded',
+    });
+  });
+
+  it('lets an Agent find and use a server through three fixed Tools, with the same checks', async () => {
+    const { worker, calls } = await start();
+    const reply = await worker.tools('_discovery');
+    accepted(reply);
+    expect(resultOf(reply).tools.map(({ name }: { name: string }) => name)).toEqual([
+      'mcp.list-servers',
+      'mcp.list-tools',
+      'mcp.call-tool',
+    ]);
+    const { servers } = factsOf(await discover(worker, 'mcp.list-servers'));
+    expect(servers).toEqual([
+      expect.objectContaining({ id: 'openkit-work', transport: 'builtin', health: 'ready' }),
+      expect.objectContaining({ id: 'openkit-generative', transport: 'builtin', health: 'ready' }),
+      { id: SERVER, transport: 'http', health: expect.any(String), toolNames: ['echo'] },
+    ]);
+    // Only the contact with the server is a call. What Core already knows costs and records nothing.
+    expect((await calls()).statusOf).toEqual({});
+    const { tools } = factsOf(await discover(worker, 'mcp.list-tools', { serverId: SERVER }));
+    const contacts = (await calls()).statusOf;
+    expect(Object.values(contacts)).toEqual(['succeeded']);
+    await discover(worker, 'mcp.list-tools', { serverId: SERVER });
+    await discover(worker, 'mcp.list-servers');
+    expect((await calls()).statusOf).toEqual(contacts);
+    expect(tools).toMatchObject([{ name: 'echo', inputSchema: { required: ['message'] } }]);
+
+    received.length = 0;
+    const echo = { serverId: SERVER, toolName: 'echo', arguments: { message: 'same' } };
+    const answer = { content: [{ type: 'text', text: 'same' }] };
+    expect(await discover(worker, 'mcp.call-tool', echo, 7)).toEqual(answer);
+    // The Worker counts its requests to each server alone, so this is another call.
+    expect(await call(worker, 'same', 7)).toEqual(answer);
+    expect(await discover(worker, 'mcp.call-tool', echo, 7)).toMatchObject({
+      structuredContent: { code: 'already_ran' },
+    });
+    // Every number that a client can send names a call of its own.
+    for (const id of ['7', 'discovery:number:7', '["_discovery",7]'])
+      expect(await call(worker, 'same', id)).toEqual(answer);
+    expect(received).toEqual(Array(5).fill('same'));
+    expect((await calls()).statusOf).toEqual({
+      ...contacts,
+      [idOf(worker, ['_discovery', 7], 'same')]: 'succeeded',
+      [idOf(worker, 7, 'same')]: 'succeeded',
+      [idOf(worker, '7', 'same')]: 'succeeded',
+      [idOf(worker, 'discovery:number:7', 'same')]: 'succeeded',
+      [idOf(worker, '["_discovery",7]', 'same')]: 'succeeded',
+    });
+    const { used } = await calls();
+
+    for (const [name, input, code] of [
+      ['mcp.call-tool', { ...echo, toolName: 'erase' }, 'tool_unavailable'],
+      ['mcp.call-tool', { ...echo, arguments: { message: 7 } }, 'mcp-invalid-arguments'],
+      ['mcp.call-tool', { ...echo, serverId: 'another' }, 'mcp-server-unavailable'],
+      ['mcp.call-tool', { ...echo, serverId: '_discovery' }, 'mcp-server-unavailable'],
+      ['mcp.call-tool', { serverId: SERVER }, 'mcp-invalid-arguments'],
+      ['mcp.list-tools', { serverId: 'another' }, 'mcp-server-unavailable'],
+      ['mcp.list-tools', {}, 'mcp-invalid-arguments'],
+      ['mcp.other', {}, 'mcp-invalid-arguments'],
+    ] as const)
+      expect(await discover(worker, name, input)).toMatchObject({
+        isError: true,
+        structuredContent: { code },
+      });
+    expect(received).toEqual(Array(5).fill('same'));
+    // Each refused call has a record. A name that is no server of this Turn does not appear in one.
+    const refused = await calls();
+    expect(refused.ends.filter((end: string) => end !== 'succeeded')).toEqual([
+      'mcp-invalid-arguments',
+      'mcp-invalid-arguments',
+      'mcp-server-unavailable',
+      'mcp-server-unavailable',
+      'tool_unavailable',
+    ]);
+    expect(refused.used).toBe(used);
+  });
+
+  it('a call is recorded before Core contacts the server to find its Tool', async () => {
+    // A-FLT-60
+    const { worker, calls } = await start();
+    listFails = true;
+    const failed = await call(worker, 'hello', 5);
+    expect(failed).toMatchObject({ isError: true });
+    const { code } = failed.structuredContent;
+    listFails = false;
+    // The server works again, and the repeat still gets the end of the call that it repeats.
+    expect(await call(worker, 'hello', 5)).toMatchObject({
       isError: true,
       structuredContent: { code },
     });
-  expect(received).toEqual(Array(5).fill('same'));
-  // Each refused call has a record. A name that is no server of this Turn does not appear in one.
-  const refused = await calls();
-  expect(refused.ends.filter((end: string) => end !== 'succeeded')).toEqual([
-    'mcp-invalid-arguments',
-    'mcp-invalid-arguments',
-    'mcp-server-unavailable',
-    'mcp-server-unavailable',
-    'tool_unavailable',
-  ]);
-  expect(refused.used).toBe(used);
+    expect(received).toEqual([]);
+    expect((await calls()).statusOf).toMatchObject({ [idOf(worker, 5, 'hello')]: 'failed' });
+    expect(await call(worker, 'hello', 6)).not.toHaveProperty('isError');
+    expect(received).toEqual(['hello']);
+  });
 });
 
-it('hides a Tool that Policy prohibits from an Agent that looks for it, and refuses its use', async () => {
-  const { worker } = await running(await restrictTool(seed, 'echo', 'prohibit', SERVER));
-  received.length = 0;
-  const { servers } = factsOf(await discover(worker, 'mcp.list-servers'));
-  expect(servers).toContainEqual(expect.objectContaining({ id: SERVER, toolNames: [] }));
-  const listed = await discover(worker, 'mcp.list-tools', { serverId: SERVER });
-  expect(factsOf(listed)).toEqual({ tools: [] });
-  const echo = { serverId: SERVER, toolName: 'echo', arguments: { message: 'no' } };
-  expect(await discover(worker, 'mcp.call-tool', echo)).toMatchObject({ isError: true });
-  expect(received).toEqual([]);
+describe('a Tool that Policy prohibits', () => {
+  const start = sharedCore(() => restrictTool(seed, 'echo', 'prohibit', SERVER));
+
+  it('shows a refused call as declined, with the one decision that refused it', async () => {
+    const refusing = await start();
+    await call(refusing.worker, 'no');
+    const declined = await shownIn(refusing.core, refusing.task);
+    expect(declined).toMatchObject([
+      { status: 'declined', arguments: { message: 'no' }, result: null, error: expect.any(String) },
+    ]);
+    const page = await policyIn(refusing.core, refusing.task);
+    expect(page).toMatchObject([
+      {
+        id: declined[0].id,
+        policy: {
+          outcome: 'denied',
+          capabilityCallId: declined[0].causationId,
+          permissionDecisionId: expect.any(String),
+        },
+      },
+    ]);
+    // A governed result leads to the real decision that the person can open.
+    const { causationId } = declined[0];
+    expect((await refusing.calls()).callIds).toEqual([causationId]);
+    expect(await decisionsAbout(refusing.core, refusing.owner.session, causationId)).toMatchObject([
+      {
+        decisionId: page[0].policy.permissionDecisionId,
+        action: 'tool.use',
+        result: 'deny',
+        reasonCode: 'tool_unavailable',
+        enforcementPoint: 'worker.tool-call',
+        subjectSummary: {
+          principal: { kind: 'agent', id: 'agent_codex_host' },
+          onBehalfOf: refusing.owner.userId,
+          responsibleHumanId: refusing.owner.userId,
+        },
+        resourceSummary: { serverId: SERVER, toolName: 'echo' },
+        contextSummary: { capabilityCallId: causationId, refusalReason: 'tool_unavailable' },
+      },
+    ]);
+  });
+
+  it('hides a Tool that Policy prohibits from an Agent that looks for it, and refuses its use', async () => {
+    const { worker } = await start();
+    const { servers } = factsOf(await discover(worker, 'mcp.list-servers'));
+    expect(servers).toContainEqual(expect.objectContaining({ id: SERVER, toolNames: [] }));
+    const listed = await discover(worker, 'mcp.list-tools', { serverId: SERVER });
+    expect(factsOf(listed)).toEqual({ tools: [] });
+    const echo = { serverId: SERVER, toolName: 'echo', arguments: { message: 'no' } };
+    expect(await discover(worker, 'mcp.call-tool', echo)).toMatchObject({ isError: true });
+    expect(received).toEqual([]);
+  });
 });
 
 type Session = typeof seed.team.owner.session;
@@ -1051,25 +1050,6 @@ it('A-POL-118: keeps an accepted definition from a Turn that only listed the ser
     await finish(next.task, next.worker);
   }
   expect(received).toEqual([]);
-});
-
-it('A-FLT-60: a call is recorded before Core contacts the server to find its Tool', async () => {
-  const { worker, calls } = await running();
-  received.length = 0;
-  listFails = true;
-  const failed = await call(worker, 'hello', 5);
-  expect(failed).toMatchObject({ isError: true });
-  const { code } = failed.structuredContent;
-  listFails = false;
-  // The server works again, and the repeat still gets the end of the call that it repeats.
-  expect(await call(worker, 'hello', 5)).toMatchObject({
-    isError: true,
-    structuredContent: { code },
-  });
-  expect(received).toEqual([]);
-  expect((await calls()).statusOf).toMatchObject({ [idOf(worker, 5, 'hello')]: 'failed' });
-  expect(await call(worker, 'hello', 6)).not.toHaveProperty('isError');
-  expect(received).toEqual(['hello']);
 });
 
 it('shows a long change whole to the administrator who may accept it', async () => {
@@ -1294,7 +1274,7 @@ it('records the Policy revision that refused a gate saved while the Tool list wa
   expect(later?.policySnapshotId).toBe(deciding?.policySnapshotId);
   expect(later?.policySnapshotId).not.toBe(initialRevision);
   await stopCores();
-  await expectBaseline(changing.core, changing.owner.userId, [gated.id]);
+  await expectBaseline(changing.core, changing.owner.userId, [gated.id], ['gated-later']);
 });
 
 it('stops a running Worker from using a server that an administrator changed', async () => {
@@ -1339,9 +1319,9 @@ it('stops a running Worker from using a server that an administrator turned off,
   });
 });
 
-it('A-VLT-13: withdraws the credential of a Workspace server without a stop of the Worker that used it', async () => {
-  const own = await seedWorkers(provider);
-  const { dataRoot, workspaceId, administrator, owner } = own.team;
+/** Registers a server for one Workspace alone, with its credential, and gives it to the Agent. */
+async function prepareWorkspaceServer(own: WorkerSeed) {
+  const { dataRoot, workspaceId, administrator } = own.team;
   const setup = await startCore({ dataRoot, mode: 'server', identified: true });
   await attachServerMcpToAgent(setup, administrator);
   const operator = await openOperator(setup, administrator);
@@ -1375,186 +1355,118 @@ it('A-VLT-13: withdraws the credential of a Workspace server without a stop of t
   };
   ok(await setup.call('catalog.mcp-binding', binding, operator));
   await setup.stop();
+  return { grantId, binding };
+}
 
-  const { core, host, task, worker } = await running(own);
-  received.length = 0;
-  await namesOf(worker);
-  expect(await call(worker, 'before')).toMatchObject({ content: [{ text: 'before' }] });
-  ok(await core.call('vault.grant-revoke', { workspaceId, grantId }, administrator.session));
-  expect(await call(worker, 'after')).toMatchObject({ isError: true });
-  expect(received).toEqual(['before']);
-  accepted(await worker.finish());
-  expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
-});
-
-it('stops a running Worker from using a Workspace server that an administrator changed', async () => {
-  const own = await seedWorkers(provider);
-  const { dataRoot, workspaceId, administrator } = own.team;
-  const setup = await startCore({ dataRoot, mode: 'server', identified: true });
-  await attachServerMcpToAgent(setup, administrator);
-  const operator = await openOperator(setup, administrator);
-  const { readSet } = await registerTool(
-    setup,
-    operator,
-    { kind: 'workspace', workspaceId },
-    upstream.url
-  );
-  const secret = { workspaceId, secretKind: 'tool-server', material: SECRET };
-  const { referenceId } = ok(await setup.call('vault.secret-create', secret, operator));
-  const { grantId } = ok(
-    await setup.call(
-      'vault.grant-create',
-      { workspaceId, referenceId, destination: new URL(upstream.url).origin },
-      operator
-    )
-  );
-  const { items } = ok(await setup.call('catalog.mcp-list', { workspaceId }, operator));
-  const binding = {
-    workspaceId,
-    mcpId: SERVER,
-    expectedReadSet: readSet,
-    bindingRevision: items.find(({ id }: { id: string }) => id === SERVER).bindingRevision,
-    allowedTools: ['echo'],
-    enabled: true,
-    schemaPolicy: 'tracking',
-    timeoutMs: 10_000,
-    personActions: await workspaceEchoRead(setup, workspaceId, administrator),
-    credentialBindings: [
-      {
-        slot: 'token',
-        vaultGrantId: grantId,
-        presentation: 'bearer',
-        sink: { kind: 'header', name: 'Authorization' },
-      },
-    ],
-  };
-  ok(await setup.call('catalog.mcp-binding', binding, operator));
-  await setup.stop();
-
-  const { core, worker } = await running(own);
-  received.length = 0;
-  expect(await call(worker, 'before')).toMatchObject({ content: [{ text: 'before' }] });
-  const later = await openOperator(core, administrator);
-  const catalog = ok(await core.call('catalog.read', { workspaceId }, later));
-  const current = catalog.mcp.find(({ id }: { id: string }) => id === SERVER);
-  ok(
-    await core.call(
-      'catalog.mcp-binding',
-      {
-        ...binding,
-        expectedReadSet: catalog.readSet,
-        bindingRevision: current.bindingRevision,
-        timeoutMs: 9_000,
-      },
-      later
-    )
-  );
-  expect(await call(worker, 'after')).toMatchObject({
-    isError: true,
-    structuredContent: { code: 'mcp-server-unavailable' },
+describe('a server of one Workspace', () => {
+  let own: WorkerSeed;
+  let server: Awaited<ReturnType<typeof prepareWorkspaceServer>>;
+  beforeAll(async () => {
+    own = await seedWorkers(provider);
+    server = await prepareWorkspaceServer(own);
   });
-  expect(received).toEqual(['before']);
-  await stopCores();
-});
 
-it('A-VLT-13: refuses a Worker with an open stop request from opening an active Workspace server credential', async () => {
-  const own = await seedWorkers(provider);
-  const { dataRoot, workspaceId, owner, administrator } = own.team;
-  const setup = await startCore({ dataRoot, mode: 'server', identified: true });
-  await attachServerMcpToAgent(setup, administrator);
-  const operator = await openOperator(setup, administrator);
-  const { readSet } = await registerTool(
-    setup,
-    operator,
-    { kind: 'workspace', workspaceId },
-    upstream.url
-  );
-  const secret = { workspaceId, secretKind: 'tool-server', material: SECRET };
-  const { referenceId } = ok(await setup.call('vault.secret-create', secret, operator));
-  const { grantId } = ok(
-    await setup.call(
-      'vault.grant-create',
-      { workspaceId, referenceId, destination: new URL(upstream.url).origin },
-      operator
-    )
-  );
-  const { items } = ok(await setup.call('catalog.mcp-list', { workspaceId }, operator));
-  ok(
-    await setup.call(
-      'catalog.mcp-binding',
-      {
-        workspaceId,
-        mcpId: SERVER,
-        expectedReadSet: readSet,
-        bindingRevision: items.find(({ id }: { id: string }) => id === SERVER).bindingRevision,
-        allowedTools: ['echo'],
-        enabled: true,
-        schemaPolicy: 'tracking',
-        timeoutMs: 10_000,
-        personActions: await workspaceEchoRead(setup, workspaceId, administrator),
-        credentialBindings: [
-          {
-            slot: 'token',
-            vaultGrantId: grantId,
-            presentation: 'bearer',
-            sink: { kind: 'header', name: 'Authorization' },
-          },
-        ],
-      },
-      operator
-    )
-  );
-  await setup.stop();
-
-  const { core, host, stored } = await openWorkersWithSecrets(own, [
-    {
-      id: 'stop-trigger',
-      material: `fixture-stop-trigger-${randomUUID()}`,
-      way: { visibility: 'runtime-file', targetPath: SECRET_FILE },
-    },
-  ]);
-  const triggerRef = stored.get('stop-trigger')?.referenceId;
-  expect(triggerRef).toBeTruthy();
-
-  host.worker = (turn) => turn.start();
-  const task = await startTask(core, workspaceId, owner);
-  const worker = await workerTurn(host, task);
-
-  received.length = 0;
-  expect(await call(worker, 'before')).toMatchObject({ content: [{ text: 'before' }] });
-  expect(received).toEqual(['before']);
-
-  let interruptSeen = () => {};
-  const gotInterrupt = new Promise<void>((resolve) => {
-    interruptSeen = resolve;
-  });
-  host.stops = false;
-  host.answer = ({ operation }) => {
-    if (operation === 'turn.interrupt') interruptSeen();
-    return undefined;
-  };
-
-  // Emergency revoke on the OTHER secret sets stop_requested_at on this Worker's launch while the
-  // MCP server's own secret and grant remain active.
-  const revokePromise = core.call(
-    'vault.secret-emergency-revoke',
-    { workspaceId, referenceId: triggerRef },
-    administrator.session
-  );
-  await gotInterrupt;
-
-  try {
+  it('withdraws the credential of a Workspace server without a stop of the Worker that used it', async () => {
+    // A-VLT-13
+    const { workspaceId, administrator, owner } = own.team;
+    const { core, host, task, worker } = await running(own);
+    received.length = 0;
+    await namesOf(worker);
+    expect(await call(worker, 'before')).toMatchObject({ content: [{ text: 'before' }] });
+    ok(
+      await core.call(
+        'vault.grant-revoke',
+        { workspaceId, grantId: server.grantId },
+        administrator.session
+      )
+    );
     expect(await call(worker, 'after')).toMatchObject({ isError: true });
     expect(received).toEqual(['before']);
-  } finally {
-    host.stops = true;
-    await worker.finish().catch(() => {});
-    await revokePromise.catch(() => {});
-  }
-
-  expect(ok(await revokePromise)).toMatchObject({
-    status: 'revoked',
-    stillMayHave: { turns: [], hiddenCount: 0, complete: true },
+    accepted(await worker.finish());
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({ status: 'completed' });
   });
-  await stopCores();
+
+  it('stops a running Worker from using a Workspace server that an administrator changed', async () => {
+    const { workspaceId, administrator } = own.team;
+    const { core, worker } = await running(own);
+    received.length = 0;
+    expect(await call(worker, 'before')).toMatchObject({ content: [{ text: 'before' }] });
+    const later = await openOperator(core, administrator);
+    const catalog = ok(await core.call('catalog.read', { workspaceId }, later));
+    const current = catalog.mcp.find(({ id }: { id: string }) => id === SERVER);
+    ok(
+      await core.call(
+        'catalog.mcp-binding',
+        {
+          ...server.binding,
+          expectedReadSet: catalog.readSet,
+          bindingRevision: current.bindingRevision,
+          timeoutMs: 9_000,
+        },
+        later
+      )
+    );
+    expect(await call(worker, 'after')).toMatchObject({
+      isError: true,
+      structuredContent: { code: 'mcp-server-unavailable' },
+    });
+    expect(received).toEqual(['before']);
+    await stopCores();
+  });
+
+  it('refuses a Worker with an open stop request from opening an active Workspace server credential', async () => {
+    // A-VLT-13
+    const { workspaceId, administrator, owner } = own.team;
+    const { core, host, stored } = await openWorkersWithSecrets(own, [
+      {
+        id: 'stop-trigger',
+        material: `fixture-stop-trigger-${randomUUID()}`,
+        way: { visibility: 'runtime-file', targetPath: SECRET_FILE },
+      },
+    ]);
+    const triggerRef = stored.get('stop-trigger')?.referenceId;
+    expect(triggerRef).toBeTruthy();
+
+    host.worker = (turn) => turn.start();
+    const task = await startTask(core, workspaceId, owner);
+    const worker = await workerTurn(host, task);
+
+    received.length = 0;
+    expect(await call(worker, 'before')).toMatchObject({ content: [{ text: 'before' }] });
+    expect(received).toEqual(['before']);
+
+    let interruptSeen = () => {};
+    const gotInterrupt = new Promise<void>((resolve) => {
+      interruptSeen = resolve;
+    });
+    host.stops = false;
+    host.answer = ({ operation }) => {
+      if (operation === 'turn.interrupt') interruptSeen();
+      return undefined;
+    };
+
+    // Emergency revoke on the OTHER secret sets stop_requested_at on this Worker's launch while the
+    // MCP server's own secret and grant remain active.
+    const revokePromise = core.call(
+      'vault.secret-emergency-revoke',
+      { workspaceId, referenceId: triggerRef },
+      administrator.session
+    );
+    await gotInterrupt;
+
+    try {
+      expect(await call(worker, 'after')).toMatchObject({ isError: true });
+      expect(received).toEqual(['before']);
+    } finally {
+      host.stops = true;
+      await worker.finish().catch(() => {});
+      await revokePromise.catch(() => {});
+    }
+
+    expect(ok(await revokePromise)).toMatchObject({
+      status: 'revoked',
+      stillMayHave: { turns: [], hiddenCount: 0, complete: true },
+    });
+    await stopCores();
+  });
 });
