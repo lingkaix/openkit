@@ -317,14 +317,13 @@ export function listOpenKitAccessTokenRecordsInTx(tx: StorageReadTx): OpenKitAcc
   );
 }
 
-/** Lists potentially usable non-run access tokens in SQL so posture scans skip historical run tokens. */
+/** Lists potentially usable access tokens in SQL for posture scans. */
 export function listActiveNonRunOpenKitAccessTokenRecordsInTx(
   tx: StorageReadTx
 ): OpenKitAccessTokenRecord[] {
   const rows = tx.all<OpenKitAccessTokenRow>(
     `SELECT schema_version AS schemaVersion, * FROM openkit_access_tokens
-     WHERE run_subject_json IS NULL
-       AND (status = 'active' OR (status = 'rotated' AND rotated_grace_expires_at IS NOT NULL))
+     WHERE (status = 'active' OR (status = 'rotated' AND rotated_grace_expires_at IS NOT NULL))
        AND revoked_at IS NULL
      ORDER BY issued_at DESC, token_id DESC`
   );
@@ -450,8 +449,8 @@ export function insertOpenKitAccessTokenRecordInTx(
         expires_at,
         predecessor_token_id,
         issuer_ref_json,
-        principal_ref_json, run_subject_json
-      ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, NULL)`,
+        principal_ref_json
+      ) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)`,
     input.tokenId,
     input.tokenHash,
     input.ownerUserId,

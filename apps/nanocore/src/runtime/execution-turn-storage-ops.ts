@@ -957,8 +957,7 @@ function assertCoreSharingAuthorityInTx(
               scope,
               status,
               expires_at AS expiresAt,
-              revoked_at AS revokedAt,
-              run_subject_json AS runSubjectJson
+              revoked_at AS revokedAt
        FROM openkit_access_tokens
        WHERE token_id = ?`,
       tokenId
@@ -1047,8 +1046,7 @@ function assertCoreSharingAuthorityInTx(
         `SELECT owner_user_id AS ownerUserId,
                 status,
                 expires_at AS expiresAt,
-                revoked_at AS revokedAt,
-                run_subject_json AS runSubjectJson
+                revoked_at AS revokedAt
          FROM openkit_access_tokens
          WHERE token_id = ?`,
         credentialRef.id
