@@ -4,8 +4,8 @@ import { NANOHOST_OBJECTS_PER_SANDBOX_BUDGET } from '@openkit/worker-protocol';
 /**
  * Pure Core target placement decider.
  *
- * Filters ready, sync-ready, non-fenced Host targets by pinned data affinity, required
- * capabilities, pressure, and available slot/object-budget capacity, then ranks feasible
+ * Filters ready, sync-ready, non-fenced Host targets by pinned data affinity,
+ * pressure, and available slot/object-budget capacity, then ranks feasible
  * targets deterministically by compatible warm residence, health, lower effective load,
  * and stable `targetId` tie-break.
  *
@@ -74,7 +74,7 @@ export type PlacementSelectionDecision =
     }
   | {
       readonly kind: 'refuse';
-      readonly code: 'pinned_target_fenced' | 'no_capable_target';
+      readonly code: 'pinned_target_fenced';
       readonly reason: string;
     };
 
@@ -214,8 +214,8 @@ export function selectPlacementTarget(
   }
 
   const unexcludedTargets = excluded
-    ? capableTargets.filter((candidate) => !excluded.has(candidate.targetId))
-    : capableTargets;
+    ? activeTargets.filter((candidate) => !excluded.has(candidate.targetId))
+    : activeTargets;
   const feasible: PlacementTargetCandidate[] = [];
   const pressuredOnly: string[] = [];
   const capacityBlocked: string[] = [];
@@ -260,7 +260,7 @@ export function selectPlacementTarget(
     ...capacityBlocked,
     ...pressuredOnly,
     ...(excluded
-      ? capableTargets.filter((c) => excluded.has(c.targetId)).map((c) => c.targetId)
+      ? activeTargets.filter((c) => excluded.has(c.targetId)).map((c) => c.targetId)
       : []),
   ].sort(compareCodeUnits);
 

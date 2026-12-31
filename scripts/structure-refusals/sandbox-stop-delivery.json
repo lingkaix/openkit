@@ -1,0 +1,5 @@
+[
+  { "scope": "production", "symbol": "STOP_REPEAT_LIMIT", "allowedModules": [] },
+  { "scope": "production", "symbol": "repeatedStopIds", "allowedModules": [] },
+  { "scope": "production", "symbol": "stopsToRecord", "allowedModules": [] }
+]

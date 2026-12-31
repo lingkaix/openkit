@@ -1947,18 +1947,44 @@ export function createNanoHostObjectExchange(
     const tenure = buildHostTenureBinding(readiness);
     const barrier = readiness.nativeStorage?.publicationBarrier;
 
-    // The writer checks the durable Sync coordinate, receipt and Ready in that order.
+    const syncResult = await mutateHostDesiredObjects(
+      coreDb,
+      {
+        kind: 'apply-sync',
+        targetId: readiness.targetId,
+        inventory,
+        observer: {
+          identityId: readiness.identityId,
+          deploymentId: readiness.deploymentId,
+          receiptStoreId: readiness.receiptStoreId,
+        },
+      },
+      { readiness, readinessFrozen: true, deadline: exchangeDeadline, observedAt }
+    ).catch(translateRefusal);
+    if (syncResult.kind === 'committed-reply-not-retained') {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_reply_not_retained',
+        'Host desired-object sync committed previously, but its reply payload was not retained.'
+      );
+    }
+    if (syncResult.kind !== 'apply-sync') {
+      throw new NanoHostObjectExchangeError(
+        500,
+        'nanohost_object_protocol_fault',
+        'Unexpected desired-object mutation result for apply-sync.'
+      );
+    }
 
-    // SUP-W1-SYNC-REPLY-RULING-1215: The Sync reply is verbatim the snapshot committed and
-    // returned by `apply-sync`. Follow-up outbox settlement never alters reply revision or objects.
+    // Return the committed snapshot unchanged, even if a later handoff changes the desired set.
     const desired: HostDesiredSet = HostDesiredSetSchema.parse({
       schemaVersion: 1,
       session: {
         physicalEpoch: readiness.physicalEpoch,
         connectionGeneration: readiness.connectionGeneration,
       },
-      revision: answer.revision,
-      objects: answer.objects,
+      revision: syncResult.revision,
+      objects: syncResult.objects,
     });
     const encodedBytes = Buffer.byteLength(canonicalJsonText(desired), 'utf8');
     if (encodedBytes > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {

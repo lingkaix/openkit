@@ -1946,8 +1946,8 @@ function sentRevisions(meta: StoredSettlementMeta): readonly number[] {
 }
 
 /**
- * The revision from which on every answer named this object, or null when the latest one did not.
- * An object that leaves the answer gets a new `desiredRevision`, which no sent revision reaches.
+ * The first sent revision that covers the current desired state. Older stores can have a gap
+ * between an earlier stop and the answer that names the Sandbox again.
  */
 function namedSinceRevision(row: DesiredObjectRecordState): number | null {
   const current = sentRevisions(row.meta).filter((revision) => revision >= row.desiredRevision);
@@ -2100,6 +2100,15 @@ function decideApplySync(
     }
     // The process that replaced the origin of a Sandbox has nothing to report about it.
     if (row.kind === 'sandbox' && row.originEpochId !== inventory.session.physicalEpoch) continue;
+    const sent = sentRevisions(row.meta);
+    const since = namedSinceRevision(row);
+    const isOwed =
+      row.kind === 'sandbox'
+        ? (row.lastObservedEpoch === inventory.session.physicalEpoch &&
+            !retainedReleaseEvidence(row)) ||
+          sent.includes(inventory.appliedRevision) ||
+          (since !== null && since <= inventory.appliedRevision)
+        : Math.min(...sent) <= inventory.appliedRevision;
     if (isOwed) {
       return refusedOutput(
         state,
@@ -2861,6 +2870,31 @@ function decideApplySync(
   }
 
   // 7. Build emitted snapshot, stamp first-emission sent revisions and exposure (0 -> 1) in ONE pass.
+  const remainingActive = [...workingById.values()]
+    .filter(
+      (row) =>
+        row.forgottenAt === null &&
+        (row.kind !== 'sandbox' ||
+          row.want === 'forget' ||
+          row.originEpochId === null ||
+          row.originEpochId === ready.physicalEpoch)
+    )
+    .sort((left, right) => compareCodeUnits(left.objectId, right.objectId));
+
+  // Older answers could omit a Sandbox after a stop. Restoring it changes the snapshot bytes.
+  if (
+    lastSync !== null &&
+    nextRevision === lastSync.sentRevision &&
+    remainingActive.some(
+      (row) =>
+        row.kind === 'sandbox' &&
+        row.desiredRevision <= lastSync.sentRevision &&
+        sentRevisions(row.meta).length > 0 &&
+        namedSinceRevision(row) === null
+    )
+  ) {
+    bumpRevisionOnce();
+  }
   const emittedWireObjects = remainingActive.map(toDesiredWireObject);
   const boundError = checkSnapshotBounds(emittedWireObjects);
   if (boundError !== null) {
@@ -2882,6 +2916,11 @@ function decideApplySync(
       (row.meta.runSentRevision === null || row.meta.runSentRevision < row.desiredRevision)
         ? nextRevision
         : row.meta.runSentRevision;
+    const nextAbsentSent =
+      row.want === 'absent' &&
+      (row.meta.absentSentRevision === null || row.meta.absentSentRevision < row.desiredRevision)
+        ? nextRevision
+        : row.meta.absentSentRevision;
     const nextForgetSent =
       row.want === 'forget' &&
       (row.meta.forgetSentRevision === null || row.meta.forgetSentRevision < row.desiredRevision)
@@ -2968,7 +3007,7 @@ function decideApplySync(
   const revisionOp = buildRevisionWriteOp(
     state.targetId,
     state.targetRevision,
-    storedRevision,
+    nextRevision,
     nextLastSync,
     writtenAt
   );
@@ -2994,7 +3033,7 @@ function decideApplySync(
 
   return {
     disposition: 'mutated',
-    nextRevision: storedRevision,
+    nextRevision,
     revisionOp,
     blobOp: { kind: 'none' },
     blobPruneDigests,

@@ -1681,7 +1681,7 @@ function readSandboxRow(tx: StorageReadTx, sandboxRuntimeId: string): SandboxRow
               drain_state AS drainState,
               whole_retirement_pinned AS wholeRetirementPinned,
               max_active_turns AS maxActiveTurns,
-              membership_revision AS membershipRevision,
+              membership_revision AS membershipRevision
        FROM sandbox_runtime_records
        WHERE sandbox_runtime_id = ?`,
       sandboxRuntimeId
@@ -5649,7 +5649,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
          ORDER BY s.created_at ASC, s.sandbox_runtime_id ASC`
       );
       return rows.map((stored) => {
-        const { isHostFenced, receiptStoreId, wholeRetirementPinned, ...rest } = stored;
+        const { isHostFenced, receiptStoreId, wholeRetirementPinned, ...row } = stored;
         let drainIntent: SandboxDrainIntentV1 | null = null;
         let tokenFence: SandboxTokenFenceIntentV1 | null = null;
         let recoveryRequired = false;

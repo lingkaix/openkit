@@ -736,6 +736,7 @@ function withdrawClosedSandboxesInCoreTx(
     const shouldWithdraw =
       sandbox !== undefined &&
       (sandbox.lifecycleState === 'closing' ||
+        sandbox.lifecycleState === 'lost' ||
         sandbox.lifecycleState === 'stopped' ||
         sandbox.stopRequestId !== null);
     if (!shouldWithdraw) continue;
@@ -994,10 +995,8 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
         if (input.mutation.kind === 'apply-sync') {
           const { targetId } = input.mutation;
           const observedAt = input.observedAt ?? ctx.now;
-          // CR-PLACE-RELEASE-1222: Derive outbound Host Sandbox instructions strictly from
-          // durable Sandbox records before serving the first or any subsequent /objects/exchange.
-          // If a cross-DB crash or fault left a closing/stopped Sandbox at want='run', advance it to
-          // want='absent' (or Mark-0 forget) atomically here so stale 'run' never leaves Core.
+          // A crash can leave run in the desired set after Execution closed or lost the Sandbox.
+          // Withdraw it before making this answer, including a replay of the same report.
           withdrawClosedSandboxesInCoreTx(
             ctx.tx,
             ctx.readTx,

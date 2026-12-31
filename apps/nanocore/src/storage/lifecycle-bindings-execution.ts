@@ -1248,7 +1248,8 @@ const SELECT_STORED_SANDBOX_COLUMNS = `
   s.image_digest, s.environment_class, s.max_open_sessions, s.max_harnesses, s.max_active_turns,
   s.lifecycle_state, s.health_state, s.drain_state, s.cleanup_state,
   s.created_at, s.updated_at, s.create_request_id, s.alloc_deadline_at,
-  s.whole_retirement_pinned, s.adoption_boot_id, s.adoption_membership_revision,
+  s.stop_request_id, s.stop_deadline_at, s.membership_revision,
+  s.whole_retirement_pinned, s.adoption_boot_id, s.adoption_membership_revision, s.idle_expires_at,
   (SELECT COUNT(*) FROM sandbox_participants p
    WHERE p.sandbox_incarnation = s.sandbox_runtime_id
      AND p.state IN ('claimed', 'closing')) AS occupied_participant_count
@@ -1588,10 +1589,11 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
               sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key,
               image_digest, environment_class, max_open_sessions, max_harnesses, max_active_turns,
               lifecycle_state, health_state, drain_state, cleanup_state,
-              created_at, updated_at, create_request_id, alloc_deadline_at,
+              created_at, updated_at, create_request_id, alloc_deadline_at, membership_revision
             ) VALUES (
               ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
               'allocating', 'allocating', 'accepting', 'clean',
+              ?, ?, ?, ?, 0
             )`,
       params: [
         key.sandboxRuntimeId,
