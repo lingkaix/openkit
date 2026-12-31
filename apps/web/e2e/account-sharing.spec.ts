@@ -647,3 +647,29 @@ test('a new tab finishes a sign-out after the first tab closes', async ({ page, 
   expect(await accountEntry(next)).toBeNull();
   expect(await next.evaluate(() => localStorage.getItem('openkit-notify-completions'))).toBeNull();
 });
+
+test('a page sign-in starts with a fresh Workspace choice even without an account marker', async ({
+  page,
+  context,
+}) => {
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true });
+  await completeServerBootstrap(stack, { ...bootstrapAdministrator, password });
+  await page.goto(stack.webUrl);
+  await signUp(page, owner);
+  const selected = await createWorkspace(page, stack.webUrl);
+  await selectWorkspace(page, workspaceName);
+  await expect(page.getByLabel('Display name')).toHaveValue(workspaceName);
+
+  // Simulate a browser with a saved choice, no account marker and an expired session.
+  await page.evaluate((key) => localStorage.removeItem(key), ACCOUNT_KEY);
+  await page.goto('about:blank');
+  await context.clearCookies();
+  await page.goto(stack.webUrl);
+  await expect(page.getByRole('heading', { name: 'Account access' })).toBeVisible();
+  expect(await accountEntry(page)).toBeNull();
+  expect(await page.evaluate(() => localStorage.getItem('openkit-workspace'))).toContain(selected);
+
+  await signIn(page, owner);
+  await page.goto(`${stack.webUrl}/settings/general`);
+  await expect(page.getByLabel('Display name')).toHaveValue('Personal');
+});

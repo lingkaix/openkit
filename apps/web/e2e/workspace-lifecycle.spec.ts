@@ -242,3 +242,30 @@ test('archives a Workspace from General settings, groups it under Archived Works
     await stack?.stop();
   }
 });
+
+test('keeps the chosen Workspace across reloads and tabs for the same person', async ({ page }) => {
+  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  try {
+    const demo = stack.demo;
+    if (!demo) throw new Error('The local stack created no Demo Workspace.');
+    await page.goto(stack.webUrl);
+    await page.getByRole('button', { name: `${demo.workspaceName} options`, exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Workspace settings', exact: true }).click();
+    const displayName = page.getByLabel('Display name');
+    await expect(displayName).toHaveValue(demo.workspaceName);
+
+    await page.reload();
+    await expect(displayName).toHaveValue(demo.workspaceName);
+    const tab = await page.context().newPage();
+    await tab.goto(`${stack.webUrl}/settings/general`);
+    await expect(tab.getByLabel('Display name')).toHaveValue(demo.workspaceName);
+    await tab.close();
+
+    // A browser that predates the account marker still has the person's Workspace choice.
+    await page.evaluate(() => localStorage.removeItem('openkit-account'));
+    await page.reload();
+    await expect(displayName).toHaveValue(demo.workspaceName);
+  } finally {
+    await stack.stop();
+  }
+});

@@ -68,8 +68,6 @@ function update(signal: AbortSignal, change: (current: Marker) => Marker): Promi
           const current = read();
           const next = change(current);
           if (next !== current) {
-            // Only the tab that settles a different identity owns the shared slots.
-            if (!next.pending && next.userId !== current.userId) clearAccountStorage();
             if (next.userId === null && !next.pending) localStorage.removeItem(SLOT);
             else localStorage.setItem(SLOT, JSON.stringify(next));
           }
@@ -80,6 +78,17 @@ function update(signal: AbortSignal, change: (current: Marker) => Marker): Promi
       };
     };
   });
+}
+
+/** Only the tab settling the marker can clear the previous visit's shared slots. */
+function settle(
+  current: Marker,
+  userId: string | null,
+  source: 'admission' | 'page' | 'recovery'
+): Marker {
+  const firstAdmission = source === 'admission' && current.userId === null;
+  if (source === 'page' || (!firstAdmission && current.userId !== userId)) clearAccountStorage();
+  return { userId };
 }
 
 function attempt(phase: Attempt['phase']): Attempt {
@@ -152,7 +161,7 @@ export class BrowserAccount {
     if (this.confirmed === userId) return;
     const before = this.confirmed;
     const result = await update(this.lifetime, (current) =>
-      current.pending || current.userId !== before ? current : { userId }
+      current.pending || current.userId !== before ? current : settle(current, userId, 'admission')
     );
     if (!result.pending && result.userId === userId) this.confirmed = userId;
     if (!this.check()) throw new TypeError('Account changed.');
@@ -176,9 +185,9 @@ export class BrowserAccount {
     return AbortSignal.timeout(Math.max(0, current.until - Date.now()));
   }
 
-  private async finish(owner: Attempt, settled: Marker) {
+  private async finish(owner: Attempt, result: (current: Marker) => Marker) {
     return update(this.lifetime, (current) =>
-      current.pending?.id === owner.id ? settled : current
+      current.pending?.id === owner.id ? result(current) : current
     );
   }
 
@@ -190,7 +199,7 @@ export class BrowserAccount {
     if (marker.pending?.id === owner.id) {
       try {
         const userId = await this.identify(AbortSignal.timeout(READ_MS));
-        await this.finish(owner, { userId });
+        await this.finish(owner, (current) => settle(current, userId, 'recovery'));
       } catch {
         // Retry on reconnect or at the next deadline. Sign-out may now take its turn.
         await update(this.lifetime, (current) =>
@@ -251,7 +260,8 @@ export class BrowserAccount {
         error.status !== 408
       ) {
         // A refusal says nothing about an earlier attempt whose outcome is still unknown.
-        await this.finish(owner, previous);
+        const restore = previous;
+        await this.finish(owner, () => restore);
         this.check();
         throw error;
       }
@@ -262,7 +272,9 @@ export class BrowserAccount {
     }
     // Core has already confirmed the change. If storage failed, the pending
     // mark will be reconciled by the next visit, never reported as unsent.
-    await this.finish(owner, { userId }).catch(() => this.check());
+    await this.finish(owner, (current) => settle(current, userId, 'page')).catch(() =>
+      this.check()
+    );
     this.wakeSignOut?.();
   }
 }
