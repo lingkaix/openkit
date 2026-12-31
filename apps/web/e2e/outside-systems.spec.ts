@@ -1797,17 +1797,17 @@ test('proves explicit Worker supply grants, Base Agent confirmation, phone write
       connectors: expect.arrayContaining([entryId, peopleOnlyEntryId]),
     });
 
+  const shownWorkspace = `${stack.primaryWorkspaceName} (${stack.primaryWorkspaceId})`;
   await expect(
-    page.getByText(`Available to Workers in ${stack.primaryWorkspaceName}`, { exact: true })
+    page.getByText(`Available to Workers in ${shownWorkspace}`, { exact: true })
   ).toBeVisible();
   await expect(
-    page.getByText(`Not ready for Workers in ${stack.primaryWorkspaceName}`, { exact: true })
+    page.getByText(`Not ready for Workers in ${shownWorkspace}`, { exact: true })
   ).toBeVisible();
   await expect(
-    page.getByText(
-      `Not ready for Workers in ${stack.primaryWorkspaceName}: ${peopleOnlyEntryId}.`,
-      { exact: true }
-    )
+    page.getByText(`Not ready for Workers in ${shownWorkspace}: ${peopleOnlyEntryId}.`, {
+      exact: true,
+    })
   ).toBeVisible();
 
   // Command-line parity for live administration.connector-worker-check across both Workspaces.
@@ -2134,7 +2134,12 @@ test('proves explicit Worker supply grants, Base Agent confirmation, phone write
       'xpath=ancestor::div[contains(@class,"flex-col")][.//button[normalize-space()="Find read Actions"]][1]'
     );
   await readSection.getByRole('button', { name: /Workspace/i }).click();
-  await page.getByRole('option', { name: primaryWorkspace!.name }).click();
+  await page
+    .getByRole('option', {
+      name: `${primaryWorkspace!.name} (${stack.primaryWorkspaceId})`,
+      exact: true,
+    })
+    .click();
   const seenReadIds: string[] = [];
   let dropNextRead = false;
   await page.route('**/api/app/operations/action.read', async (route) => {

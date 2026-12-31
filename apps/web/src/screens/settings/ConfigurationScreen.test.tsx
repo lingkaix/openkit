@@ -335,8 +335,10 @@ it('uses live administration.connector-worker-check, preserves JSONC comments on
       agentId: 'ops',
     })
   );
-  expect(await screen.findByText(/Not ready for Workers in Alpha: stale-system/i)).toBeVisible();
-  expect(screen.getByText('Available to Workers in Alpha')).toBeVisible();
+  expect(
+    await screen.findByText(`Not ready for Workers in Alpha (${WORKSPACE_ALPHA_ID}): stale-system.`)
+  ).toBeVisible();
+  expect(screen.getByText(`Available to Workers in Alpha (${WORKSPACE_ALPHA_ID})`)).toBeVisible();
   expect(screen.getByText(/These systems are listed but not in use/i)).toBeVisible();
 
   const editor = screen.getByRole('textbox', { name: 'Agent · ops source' }) as HTMLTextAreaElement;
@@ -533,8 +535,12 @@ it('never guesses Worker availability from connector-list when administration.co
   expect(screen.queryByText(/Available to Workers/i)).not.toBeInTheDocument();
 
   await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(await screen.findByText('Not ready for Workers in Alpha')).toBeVisible();
-  expect(screen.getByText(/Not ready for Workers in Alpha: orders/i)).toBeVisible();
+  expect(
+    await screen.findByText(`Not ready for Workers in Alpha (${WORKSPACE_ALPHA_ID})`)
+  ).toBeVisible();
+  expect(
+    screen.getByText(`Not ready for Workers in Alpha (${WORKSPACE_ALPHA_ID}): orders.`)
+  ).toBeVisible();
 });
 
 it('allows confirming an explicit empty outside-systems list and keeps selection unchanged if connector listing fails', async () => {

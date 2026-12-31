@@ -116,10 +116,10 @@ describe('Account token disclosure and authority', () => {
     await user.click(screen.getByRole('radio', { name: /Model Context Protocol/ }));
     expect(screen.queryByRole('radio', { name: 'Server administrator' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Review access' })).toBeDisabled();
-    await user.click(screen.getByRole('switch', { name: 'Studio' }));
+    await user.click(screen.getByRole('switch', { name: `Studio (${WS})` }));
     await user.click(screen.getByRole('button', { name: 'Review access' }));
     const review = within(await screen.findByRole('dialog'));
-    expect(review.getByText(/Read only · Studio/)).toBeVisible();
+    expect(review.getByText(new RegExp(`Read only · Studio \\(${WS}\\)`))).toBeVisible();
     expect(create).not.toHaveBeenCalled();
     await user.click(review.getByRole('button', { name: 'Confirm creation' }));
     const copy = within(await screen.findByRole('dialog', { name: 'Copy this token now' }));
@@ -188,7 +188,7 @@ describe('Account token disclosure and authority', () => {
     const user = userEvent.setup();
     const { create, inventory } = mount({ lost: true });
     await user.click(await screen.findByRole('button', { name: 'Create token' }));
-    await user.click(screen.getByRole('switch', { name: 'Studio' }));
+    await user.click(screen.getByRole('switch', { name: `Studio (${WS})` }));
     await user.click(screen.getByRole('button', { name: 'Review access' }));
     await user.click(screen.getByRole('button', { name: 'Confirm creation' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/couldn't confirm/i);
@@ -201,7 +201,7 @@ describe('Account token disclosure and authority', () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole('button', { name: 'Create token' }));
     await user.click(screen.getByRole('switch', { name: 'Choose another owner' }));
-    await user.click(screen.getByRole('switch', { name: 'Studio' }));
+    await user.click(screen.getByRole('switch', { name: `Studio (${WS})` }));
     const name = screen.getByLabelText('Exact display name');
     await user.type(name, 'Robin');
     const find = screen.getByRole('button', { name: 'Find account' });
@@ -244,7 +244,7 @@ describe('Account token disclosure and authority', () => {
       const user = userEvent.setup();
       await user.click(await screen.findByRole('button', { name: 'Create token' }));
       await user.click(screen.getByRole('switch', { name: 'Choose another owner' }));
-      await user.click(screen.getByRole('switch', { name: 'Studio' }));
+      await user.click(screen.getByRole('switch', { name: `Studio (${WS})` }));
       await user.type(screen.getByLabelText('Exact display name'), 'Robin');
       await user.click(screen.getByRole('button', { name: 'Find account' }));
       expect(await screen.findByRole('alert')).toHaveTextContent(
@@ -275,9 +275,9 @@ describe('Account token disclosure and authority', () => {
     const user = userEvent.setup();
     const { create } = mount();
     await user.click(await screen.findByRole('button', { name: 'Create token' }));
-    await user.click(screen.getByRole('switch', { name: 'Studio' }));
+    await user.click(screen.getByRole('switch', { name: `Studio (${WS})` }));
     await user.click(screen.getByRole('radio', { name: 'Follow my Workspace access' }));
-    expect(screen.queryByRole('switch', { name: 'Studio' })).toBeNull();
+    expect(screen.queryByRole('switch', { name: `Studio (${WS})` })).toBeNull();
     await user.click(screen.getByRole('button', { name: 'Review access' }));
     const dialog = within(screen.getByRole('dialog'));
     expect(dialog.getByText(/current and future/)).toHaveTextContent(/accept your invitations/);

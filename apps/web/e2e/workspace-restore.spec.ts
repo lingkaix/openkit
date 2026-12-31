@@ -265,7 +265,7 @@ for (const name of ['Garden', 'Studio'] as const) {
         await page.getByRole('button', { name: 'Show backups' }).click();
       } else {
         await main.getByRole('button', { name: /Workspace(?! not listed)/ }).click();
-        await page.getByRole('option', { name, exact: true }).click();
+        await page.getByRole('option', { name: `${name} (${workspaceId})`, exact: true }).click();
       }
       const backup = page.getByRole('button', { name: /Verified backup/ });
       const review = async () => {
