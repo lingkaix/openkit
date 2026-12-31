@@ -841,10 +841,14 @@ export function coreProcessEnv(
     ...(options.mode === 'server'
       ? { BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters' }
       : {}),
-    ...(before.length > 0
-      ? { NODE_OPTIONS: before.map((module) => `--import=${module}`).join(' ') }
-      : {}),
     ...options.env,
+    ...(before.length > 0
+      ? {
+          NODE_OPTIONS: [options.env?.NODE_OPTIONS, ...before.map((module) => `--import=${module}`)]
+            .filter(Boolean)
+            .join(' '),
+        }
+      : {}),
   };
   return { ...env, ...reportEnvironment(report, env.NODE_OPTIONS) };
 }

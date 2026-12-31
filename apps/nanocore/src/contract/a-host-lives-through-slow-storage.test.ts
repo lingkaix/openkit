@@ -2,7 +2,13 @@
 import { rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, fixtureRoot, ok } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  fixtureRoot,
+  MOVABLE_CLOCK,
+  ok,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -68,10 +74,11 @@ afterAll(async () => {
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** A Core whose disk a case can stall, with one Task at work and a second one that waits for its place. */
-async function workOnASlowDisk() {
+async function workOnASlowDisk(clock?: typeof MOVABLE_CLOCK) {
   const { workspaceId, owner, administrator } = seed.team;
   const disk = join(await fixtureRoot(), 'stalled-disk');
   const { core, host } = await openWorkers(seed, undefined, {
+    ...clock,
     env: { NODE_OPTIONS: `--import=${stalledStorage(disk)}` },
   });
   await applyOneWorkerPerSandbox(core, administrator);
@@ -185,13 +192,14 @@ describe('a Host whose reports Core cannot store', () => {
   it('is lost after the time for a silent Host, also when it repeats its last report and the disk stands still', async () => {
     // A-FLT-39, A-FLT-41, A-FLT-54
     const { workspaceId, owner } = seed.team;
-    const { core, host, task, worker, waiting, stall, goOn } = await workOnASlowDisk();
+    const { core, host, task, worker, waiting, stall, goOn } = await workOnASlowDisk(MOVABLE_CLOCK);
     await stall();
     host.reports = false;
-    const silentFor = () => performance.now() - host.reportedAt;
-    while (silentFor() < 62_000) {
+    // If a repeated report counted as a sign of the Host, it would be silent for less than half a minute.
+    for (const seconds of [20, 20, 22]) {
       void host.reportAgain().catch(() => {});
-      await pause(5_000);
+      await pause(2_000);
+      await core.passTime(seconds * 1000);
     }
 
     // The next new report comes too late, and Core says so although it could store nothing.
