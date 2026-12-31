@@ -3,7 +3,7 @@ import {
   composeUserAuthoredKnowledgePage,
   type KnowledgePageState,
   patchKnowledgePageTitleBody,
-} from './knowledge-okf';
+} from '../screens/workspace/knowledge-okf';
 
 /** Computes the canonical page digest for fixtures and assertions. */
 export function knowledgePageContentDigest(content: string): string {

@@ -20,16 +20,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
+import {
+  knowledgeNotebookPageFixture,
+  knowledgeNotebookPageWithEdits,
+} from '../../test/knowledge-fixtures';
 import { credentialsKey } from '../account/session';
 import { chatKeys } from '../chat/data';
 import { anchorFromSearch } from '../chat/timeline/window';
 import { useWorkspaceStore } from '../workspace-store';
 import { type WorkspaceCatalogSummary, workspaceKeys } from './data';
 import { patchKnowledgePageTitleBody } from './knowledge-okf';
-import {
-  knowledgeNotebookPageFixture,
-  knowledgeNotebookPageWithEdits,
-} from './knowledge-test-fixtures';
 
 const TIMESTAMP_OLD = '2026-07-21T10:00:00.000Z';
 const TIMESTAMP_NEW = '2026-07-21T11:00:00.000Z';

@@ -7,9 +7,9 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { knowledgeNotebookPageFixture } from '../../test/knowledge-fixtures';
 import { useWorkspaceStore } from '../workspace-store';
 import { KnowledgeScreen } from './KnowledgeScreen';
-import { knowledgeNotebookPageFixture } from './knowledge-test-fixtures';
 
 const WORKSPACE_ID = allocateEntityId('ws');
 const KNOWLEDGE_BASE_ID = allocateEntityId('kb');
