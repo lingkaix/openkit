@@ -4,79 +4,62 @@ import { useOptionalCoreClient } from '../../../app/core-client';
 import { ActionButton, Icon } from '../../../primitives';
 import { capInlineOutput, utf8ByteLength } from '../../../primitives/inline-output';
 import { type ThreadItem, useThreadDashboard } from '../data';
-import { ItemView } from '../ItemView';
-import { digestsCarriedWith } from './argument-digest';
+import { ItemView, MessageText } from '../ItemView';
 import { fillCopy, timelineCopy } from './copy';
-import { RunEnvironment } from './environment';
-import { resolveRender } from './lens';
-import { OwnerRunError } from './owner-error';
 import {
   type ClosedFold,
   closedDecisionFold,
   closedDecisionLine,
-  formatRunDuration,
-  groupSteps,
   isStepItem,
-  noteWindow,
   plainActorName,
   type RequestLifecycle,
   runFilesLabel,
   stepsFoldLabel,
-  summaryLine,
   voiceClass,
 } from './present';
+import { itemVoice } from './registry';
 import type { TimelineEntry, TimelineTurn } from './source';
 import { TurnChangesPanel } from './TurnChangesPanel';
-import { PlanSegments, PolicyBadge } from './tb7';
-
-function recordedPolicy(entry: TimelineEntry, itemId: string) {
-  return entry.policies?.find((row) => row.id === itemId)?.policy ?? null;
-}
-
-import { durationDateTime } from './time';
-import type { LensName } from './types';
+import { PlanSegments } from './tb7';
+import { durationDateTime, formatDuration } from './time';
 import { type NarrativePreview, offersOpenAllSteps } from './window';
 
 /** A retained preview stays at its reading position when the full body arrives. */
 export function PreviewText({
   preview,
+  inInspector,
   onShowFullText,
 }: {
   preview: NarrativePreview;
+  inInspector?: boolean;
   onShowFullText?: (preview: NarrativePreview) => void;
 }) {
   return (
     <div
-      id={`timeline-item-${preview.id}`}
+      id={inInspector ? undefined : `timeline-item-${preview.id}`}
       className="ok-prose"
       data-preview={preview.id}
       tabIndex={-1}
     >
-      {capInlineOutput(
-        utf8ByteLength(preview.text),
-        <p className="whitespace-pre-wrap">{preview.text}</p>
+      {preview.field === 'json' && !inInspector ? (
+        <p>{timelineCopy[preview.type]}</p>
+      ) : (
+        capInlineOutput(
+          utf8ByteLength(preview.text),
+          preview.type === 'user-message' ? (
+            <MessageText text={preview.text} />
+          ) : (
+            <p className="whitespace-pre-wrap">{preview.text}</p>
+          )
+        )
       )}
       {preview.loadFailed ? <p role="alert">Couldn’t load the full text.</p> : null}
-      {preview.truncated && onShowFullText ? (
+      {onShowFullText && !preview.loading ? (
         <ActionButton isQuiet size="sm" onPress={() => onShowFullText(preview)}>
           {timelineCopy.showFullText}
         </ActionButton>
       ) : null}
     </div>
-  );
-}
-
-function SummaryText({ summary, durationMs }: { summary: string; durationMs: number | null }) {
-  if (durationMs == null || durationMs < 1000) return summary;
-  const label = formatRunDuration(durationMs);
-  const index = summary.indexOf(label);
-  if (index < 0) return summary;
-  return (
-    <>
-      {summary.slice(0, index)}
-      <time dateTime={durationDateTime(durationMs)}>{label}</time>
-      {summary.slice(index + label.length)}
-    </>
   );
 }
 
@@ -176,24 +159,15 @@ function ClosedDecisionFold({
   );
 }
 
-/**
- * Dashboard failures are presented by the surrounding Thread, including when it has no items.
- */
-function dashboardPresents(turn: TimelineTurn | undefined): boolean {
-  const error = turn?.error as { presentation?: unknown } | null | undefined;
-  return error?.presentation != null;
-}
-
 function RunEntryBody({
   entry,
   items,
   turn,
-  lens,
   expanded,
-  actorName,
-  waiting,
   triggerName,
-  omitTrigger,
+  liveActivity,
+  steps,
+  problem,
   durationMs,
   hiddenIds,
   renderItem,
@@ -205,14 +179,11 @@ function RunEntryBody({
   onStepsToggle,
   onOpenAllSteps,
   stepsSheetOpen,
-  anchoredItemId,
-  runningStatus,
   previews,
   onShowFullText,
   requests,
   viewerUserId,
   names,
-  digests,
   workspaceId = null,
   threadId = null,
 }: {
@@ -222,15 +193,14 @@ function RunEntryBody({
   workspaceId?: string | null;
   threadId?: string | null;
   turn?: TimelineTurn;
-  lens: LensName;
   expanded: boolean;
-  actorName: string;
-  waiting?: boolean;
   triggerName?: string;
-  omitTrigger: boolean;
+  liveActivity?: string;
+  steps?: ReactNode;
+  problem?: string | null;
   durationMs: number | null;
   hiddenIds: ReadonlySet<string>;
-  renderItem: (item: ThreadItem, voiceClassName: string) => ReactNode;
+  renderItem: (item: ThreadItem, voiceClassName: string, details?: ReactNode) => ReactNode;
   inspectRef?: Ref<HTMLButtonElement>;
   inspected: boolean;
   onInspect: () => void;
@@ -241,72 +211,34 @@ function RunEntryBody({
   onStepsToggle?: (open: boolean) => void;
   onOpenAllSteps?: () => void;
   stepsSheetOpen?: boolean;
-  anchoredItemId?: string | null;
-  runningStatus?: ReactNode;
   /** Previews in read order. They stay at the Item they follow, including when not truncated. */
   previews?: readonly NarrativePreview[];
   onShowFullText?: (preview: NarrativePreview) => void;
   requests: readonly AdmittedRequest[] | undefined;
   viewerUserId: string | null;
   names: ReadonlyMap<string, string>;
-  /** Recorded argument digests from the timeline read. Missing ids stay ungrouped. */
-  digests?: ReadonlyMap<string, string | null>;
 }) {
-  const runLens: LensName = lens === 'full' || expanded ? 'full' : 'work';
-  const notes = noteWindow(
-    entry.notes.map((note) => note.itemId),
-    runLens,
-    entry.long
-  );
-  const foldedNotes = new Set(entry.notes.slice(0, notes.earlierCount).map((note) => note.itemId));
-  const firstFoldedNote = items.find((item) => foldedNotes.has(item.id));
-  const steps = items.filter((item) => isStepItem(item));
-  const groups = groupSteps(steps, digests);
-  const [openGroups, setOpenGroups] = useState<ReadonlySet<string>>(new Set());
-  const [showEarlierNotes, setShowEarlierNotes] = useState(false);
   const [localOpen, setLocalOpen] = useState(false);
-  const [fullCollapsed, setFullCollapsed] = useState(false);
-  const addressedPreview = previews?.find(
-    (preview) => preview.placement === 'step' && preview.id === anchoredItemId
-  );
-  const stepAnchor = addressedPreview?.id ?? steps.find((step) => step.id === anchoredItemId)?.id;
-  const [revealedAnchor, setRevealedAnchor] = useState<string>();
-  if (stepAnchor !== revealedAnchor) {
-    setRevealedAnchor(stepAnchor);
-    if (stepAnchor) {
-      setFullCollapsed(false);
-      const target = addressedPreview?.afterItemId ?? stepAnchor;
-      const group = groups.find(
-        (group) => group.items.length > 1 && group.items.some((step) => step.id === target)
-      );
-      if (group) setOpenGroups(new Set(openGroups).add(group.key));
-    }
-  }
-  const stepsOpen = stepsInSheet
-    ? Boolean(stepsSheetOpen)
-    : lens === 'full'
-      ? !fullCollapsed
-      : expanded || localOpen;
   const [changesOpen, setChangesOpen] = useState(false);
   const [showEarlierPlans, setShowEarlierPlans] = useState(false);
   const plans = items.filter((item) => item.type === 'plan');
   const latestPlan = plans.at(-1);
   const earlierPlans = plans.slice(0, -1);
-  const showChecklist = Boolean(latestPlan) && (runLens === 'full' || entry.long);
-  const knowledge = items.filter((item) => item.type === 'knowledge-injection');
-  const showKnowledgeRows = runLens === 'full';
-  let knowledgeLineShown = false;
-  const recordedMessage = entry.header?.copyKey === 'message-recorded';
-  const summary = recordedMessage
-    ? [!omitTrigger && triggerName, timelineCopy['message-recorded']].filter(Boolean).join(' · ')
-    : summaryLine({
-        actor: actorName,
-        running: (turn?.status ?? entry.status) === 'running',
-        status: waiting ? undefined : (turn?.status ?? entry.status),
-        durationMs,
-        stats: entry.stats,
-      });
-
+  const stepsOpen = stepsInSheet ? Boolean(stepsSheetOpen) : expanded || localOpen;
+  const showChecklist = stepsOpen || entry.long;
+  const partial = entry.stats.partial;
+  const count = entry.stats.stepCount;
+  const hasSteps = partial || count > 0;
+  const duration = durationMs == null ? null : formatDuration(durationMs);
+  const activity =
+    liveActivity ??
+    (partial ? (
+      timelineCopy.partialWork
+    ) : duration && durationMs != null ? (
+      <>
+        Worked for <time dateTime={durationDateTime(durationMs)}>{duration}</time>
+      </>
+    ) : null);
   function requestFor(item: ThreadItem): RequestLifecycle | null {
     const id = requestItemId(item);
     if (!id) return null;
@@ -362,11 +294,7 @@ function RunEntryBody({
   }
 
   function renderMember(item: ThreadItem): ReactNode {
-    const decision = resolveRender(
-      item.type === 'assistant-message' ? 'assistant-message' : item.type,
-      runLens
-    );
-    const rendered = renderItem(item, voiceClass(decision.voice));
+    const rendered = renderItem(item, voiceClass(itemVoice[item.type]));
     if (rendered) return rendered;
     return (
       <ItemView
@@ -382,6 +310,15 @@ function RunEntryBody({
   function row(item: ThreadItem): ReactNode {
     if (hiddenIds.has(item.id) || isStepItem(item)) return null;
     if (item.type === 'plan') return null;
+    if (
+      item.type === 'status' &&
+      !item.knowledgeMaintenanceResult &&
+      !item.goalEntry &&
+      (item.title === 'Worker Turn accepted' ||
+        item.title === 'Worker Turn failed' ||
+        item.title === 'Worker Turn interrupted')
+    )
+      return null;
     if (foldedIntoRequest(item)) return null;
     const fold = foldFor(item);
     if (fold.fold) {
@@ -404,66 +341,32 @@ function RunEntryBody({
         />
       );
     }
-    if (foldedNotes.has(item.id) && !showEarlierNotes) return null;
-    if (item.type === 'knowledge-injection' && !showKnowledgeRows) {
-      if (knowledgeLineShown) return null;
-      knowledgeLineShown = true;
-      return (
-        <p key="sources" data-voice="fact" className="ok-voice-fact ok-meta">
-          {fillCopy(timelineCopy.usedSources, { count: knowledge.length })}
-        </p>
-      );
-    }
-    const decision = resolveRender(
-      item.type === 'assistant-message' ? 'assistant-message' : item.type,
-      runLens
-    );
-    const className = voiceClass(decision.voice);
+    const voice = itemVoice[item.type];
+    const className = voiceClass(voice);
     return (
       <div
         key={item.id}
         id={`timeline-item-${item.id}`}
         tabIndex={-1}
-        data-voice={decision.voice}
-        data-disclosure={decision.disclosure}
+        data-voice={voice}
         data-invariant={
-          decision.voice === 'human' ||
-          decision.voice === 'decision' ||
-          decision.voice === 'output' ||
-          item.type === 'status'
+          voice === 'human' || voice === 'decision' || voice === 'output' || item.type === 'status'
             ? 'true'
             : undefined
         }
-        className={decision.voice === 'decision' ? 'min-w-0' : className}
+        className={voice === 'decision' ? 'min-w-0' : className}
       >
-        {(decision.voice === 'output' || decision.voice === 'derived') && (
+        {voice === 'output' && (
           <span className="ok-generated-chip">{timelineCopy.generatedChip}</span>
         )}
-        {renderItem(item, className)}
+        {renderItem(item, className, item === answer ? details : undefined)}
       </div>
     );
-  }
-
-  function stepPreviews(afterItemId: string | null) {
-    return (previews ?? [])
-      .filter((preview) => preview.placement === 'step' && preview.afterItemId === afterItemId)
-      .map((preview) => (
-        <PreviewText key={preview.id} preview={preview} onShowFullText={onShowFullText} />
-      ));
   }
 
   const factsScope = workspaceId && threadId ? { workspaceId, threadId } : workspaceOf(items);
   const plan = (
     <>
-      {turn?.status === 'pending' && runLens !== 'full' ? (
-        <RunEnvironment
-          turnId={entry.turnId}
-          workspaceId={factsScope?.workspaceId ?? null}
-          threadId={factsScope?.threadId ?? null}
-          facts="wait"
-        />
-      ) : null}
-      {runningStatus}
       {showChecklist && latestPlan?.type === 'plan' ? (
         <ul data-voice="claim" className="ok-voice-claim ok-prose" aria-label={timelineCopy.plan}>
           {latestPlan.steps.map((step) => (
@@ -506,16 +409,27 @@ function RunEntryBody({
       ) : null}
     </>
   );
-  const leadingSteps = stepPreviews(null);
-  const hasSteps = steps.length > 0 || entry.stats.stepCount > 0 || leadingSteps.length > 0;
+  const details = (
+    <ActionButton ref={inspectRef} isQuiet size="sm" aria-expanded={inspected} onPress={onInspect}>
+      {problem ? timelineCopy.seeDetails : timelineCopy.inspectRun}
+    </ActionButton>
+  );
+  const answer =
+    !hasSteps && !liveActivity && !problem
+      ? items.find((item) => item.type === 'assistant-message' && !hiddenIds.has(item.id))
+      : undefined;
   const work = (
     <>
-      <div data-fold-depth="1" className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+      <div
+        data-fold-depth="1"
+        className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 empty:hidden"
+      >
         {hasSteps ? (
           <>
             <ActionButton
               isQuiet
               size="sm"
+              className="ps-0 max-w-full"
               data-fold-control="true"
               aria-expanded={stepsOpen}
               onPress={() => {
@@ -523,26 +437,27 @@ function RunEntryBody({
                   onOpenSteps?.();
                   return;
                 }
-                if (lens === 'full') setFullCollapsed(stepsOpen);
-                else if (onStepsToggle) onStepsToggle(!stepsOpen);
+                if (onStepsToggle) onStepsToggle(!stepsOpen);
                 else setLocalOpen(!stepsOpen);
               }}
             >
               <Icon name={stepsOpen ? 'chevron-down' : 'chevron-right'} size="sm" />
-              {stepsFoldLabel(entry.stats.stepCount, entry.stats.failedStepCount)}
+              <span className="min-w-0 truncate">
+                {activity}
+                {activity && !partial ? ' · ' : null}
+                {partial ? null : stepsFoldLabel(count, entry.stats.failedStepCount)}
+              </span>
             </ActionButton>
-            {offersOpenAllSteps(entry.stats.stepCount) ? (
+            {!stepsInSheet && !partial && offersOpenAllSteps(count) ? (
               <ActionButton isQuiet size="sm" onPress={onOpenAllSteps}>
                 {timelineCopy.openAllSteps}
               </ActionButton>
             ) : null}
           </>
-        ) : null}
-        {turn || entry.status ? (
-          <p data-voice="fact" className="ok-voice-fact ok-meta min-w-0">
-            <SummaryText summary={summary} durationMs={recordedMessage ? null : durationMs} />
-            <span className="sr-only"> {timelineCopy.countedFromRecords}</span>
-          </p>
+        ) : liveActivity ? (
+          <span className="ok-meta" role="status">
+            {liveActivity}
+          </span>
         ) : null}
         {factsScope && (entry.stats.fileCount > 0 || (entry.stats.collectedFileCount ?? 0) > 0) ? (
           <ActionButton
@@ -554,97 +469,15 @@ function RunEntryBody({
             {runFilesLabel(entry.stats)}
           </ActionButton>
         ) : null}
-        <ActionButton
-          ref={inspectRef}
-          className="ml-auto"
-          isQuiet
-          size="sm"
-          aria-expanded={inspected}
-          onPress={onInspect}
-        >
-          {timelineCopy.inspectRun}
-        </ActionButton>
+        {!problem && !answer ? details : null}
       </div>
+      {stepsOpen && !stepsInSheet ? steps : null}
       {factsScope && changesOpen ? (
         <TurnChangesPanel
           workspaceId={factsScope.workspaceId}
           threadId={factsScope.threadId}
           turnId={entry.turnId}
           hideWhenEmpty={false}
-        />
-      ) : null}
-      {hasSteps && !stepsInSheet && stepsOpen ? (
-        <ul data-fold-depth="2" className="mt-2 flex flex-col gap-2">
-          {leadingSteps.length ? <li>{leadingSteps}</li> : null}
-          {groups.map((group) =>
-            group.items.length > 1 ? (
-              <li key={group.key} data-step-members={group.digest ?? group.key}>
-                <ActionButton
-                  isQuiet
-                  size="sm"
-                  aria-expanded={openGroups.has(group.key)}
-                  onPress={() =>
-                    setOpenGroups((current) => {
-                      const next = new Set(current);
-                      if (next.has(group.key)) next.delete(group.key);
-                      else next.add(group.key);
-                      return next;
-                    })
-                  }
-                >
-                  {group.label}
-                </ActionButton>
-                {openGroups.has(group.key)
-                  ? group.items.map((item) => (
-                      <div
-                        key={item.id}
-                        id={`timeline-item-${item.id}`}
-                        tabIndex={-1}
-                        data-voice="process"
-                        data-step-member={item.id}
-                        className="ok-step"
-                      >
-                        {renderItem(item, 'ok-step')}
-                        {runLens === 'full' && item.type === 'tool-call' ? (
-                          <PolicyBadge
-                            policy={recordedPolicy(entry, item.id)}
-                            workspaceId={factsScope?.workspaceId ?? null}
-                          />
-                        ) : null}
-                        {stepPreviews(item.id)}
-                      </div>
-                    ))
-                  : null}
-              </li>
-            ) : (
-              <li
-                key={group.key}
-                id={`timeline-item-${group.items[0]!.id}`}
-                tabIndex={-1}
-                data-voice="process"
-                className="ok-step"
-              >
-                {renderItem(group.items[0]!, 'ok-step')}
-                {runLens === 'full' && group.items[0]!.type === 'tool-call' ? (
-                  <PolicyBadge
-                    policy={recordedPolicy(entry, group.items[0]!.id)}
-                    workspaceId={factsScope?.workspaceId ?? null}
-                  />
-                ) : null}
-                {stepPreviews(group.items[0]!.id)}
-              </li>
-            )
-          )}
-        </ul>
-      ) : null}
-      {runLens === 'full' ? (
-        <RunEnvironment
-          usage={entry.usage}
-          fallback={entry.fallback}
-          turnId={entry.turnId}
-          workspaceId={factsScope?.workspaceId ?? null}
-          threadId={factsScope?.threadId ?? null}
-          facts="standing"
         />
       ) : null}
       {plan}
@@ -661,30 +494,10 @@ function RunEntryBody({
   const request = narrative.find((item) => item.type === 'user-message');
   return (
     <article data-voice="fact" data-entry="run" className="ok-run flex min-w-0 flex-col gap-2">
-      {!recordedMessage && !omitTrigger && triggerName ? (
-        <details data-voice="fact" className="ok-voice-fact ok-meta">
-          <summary className="cursor-pointer">
-            {timelineCopy['run-trigger']} · {actorName}
-          </summary>
-          <p>Started by {triggerName}</p>
-        </details>
-      ) : null}
+      {!request && triggerName ? <p className="ok-meta">{triggerName}</p> : null}
       {!request ? work : null}
       {narrative.map((item) => (
         <Fragment key={item.id}>
-          {item === firstFoldedNote ? (
-            <div data-fold-depth="1">
-              <ActionButton
-                isQuiet
-                size="sm"
-                aria-expanded={showEarlierNotes}
-                onPress={() => setShowEarlierNotes((open) => !open)}
-              >
-                <Icon name={showEarlierNotes ? 'chevron-down' : 'chevron-right'} size="sm" />
-                {fillCopy(timelineCopy.earlierNotes, { count: notes.earlierCount })}
-              </ActionButton>
-            </div>
-          ) : null}
           {'afterItemId' in item ? (
             <PreviewText preview={item} onShowFullText={onShowFullText} />
           ) : (
@@ -693,11 +506,16 @@ function RunEntryBody({
           {item === request ? work : null}
         </Fragment>
       ))}
-      {entry.errorPresentation && !dashboardPresents(turn) ? (
-        <OwnerRunError presentation={entry.errorPresentation} />
-      ) : entry.outcome && !entry.errorPresentation && turn?.status !== 'failed' ? (
+      {problem ? (
+        <div className="flex flex-wrap items-center gap-1 text-sm">
+          <span role="alert" data-voice="fact" data-invariant="true">
+            {problem}
+          </span>
+          {details}
+        </div>
+      ) : entry.outcome && entry.status !== 'failed' && turn?.status !== 'failed' ? (
         <p data-voice="fact" data-invariant="true" className="ok-voice-fact ok-outcome">
-          {capInlineOutput(utf8ByteLength(entry.outcome.text), entry.outcome.text)}
+          {entry.outcome.text}
         </p>
       ) : null}
     </article>
@@ -736,21 +554,12 @@ export function RunEntry(
 ) {
   const client = useOptionalCoreClient();
   const scope = workspaceOf(props.items);
-  const digests = props.digests ?? digestsCarriedWith(props.items);
   if (!client || !scope) {
-    return (
-      <RunEntryBody
-        {...props}
-        requests={undefined}
-        viewerUserId={null}
-        names={new Map()}
-        digests={digests}
-      />
-    );
+    return <RunEntryBody {...props} requests={undefined} viewerUserId={null} names={new Map()} />;
   }
   return (
     <AdmittedRequests workspaceId={scope.workspaceId} threadId={scope.threadId}>
-      {(lifecycle) => <RunEntryBody {...props} {...lifecycle} digests={digests} />}
+      {(lifecycle) => <RunEntryBody {...props} {...lifecycle} />}
     </AdmittedRequests>
   );
 }

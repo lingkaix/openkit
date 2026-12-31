@@ -780,7 +780,7 @@ function register_p2_nav_behavior_test_tsx_1() {
       expect(goalRow).toHaveAccessibleDescription(/^Goal(?: ·|$)/);
       expect(
         await within(navigation).findByRole('link', { name: 'Conversation 3' })
-      ).toHaveAccessibleDescription(/^Needs repair(?: ·|$)/);
+      ).toHaveAccessibleDescription(/^Conversation(?: ·|$)/);
       // One list for every type: the glyph tells the type, no Tasks or Goals sections.
       expect(within(navigation).queryByText('Tasks', { exact: true })).not.toBeInTheDocument();
       expect(within(navigation).queryByText('Goals', { exact: true })).not.toBeInTheDocument();

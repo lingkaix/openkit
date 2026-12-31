@@ -112,7 +112,8 @@ test('R4a an anchored running step on phone opens Steps and focuses its content'
   await page.goto(url(`?item=${step.id}`));
   const sheet = page.getByRole('dialog', { name: 'Steps' });
   await expect(sheet).toBeVisible({ timeout: 10_000 });
-  const content = sheet.getByText('Phone anchored inspection', { exact: true });
+  const content = sheet.locator(`#timeline-item-${step.id}`);
+  await expect(content).toContainText('Ran a command');
   await expect(content).toBeInViewport();
   await expect
     .poll(() =>

@@ -62,7 +62,7 @@ test('keeps the step fold in place on desktop and at 360px', async ({ page }) =>
     ]) {
       await page.setViewportSize(viewport);
       await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
-      const control = page.getByRole('button', { name: /^\d+ steps$/ });
+      const control = page.getByRole('button', { name: /\d+ steps?$/ });
       await expect(control).toBeVisible({ timeout: 15_000 });
       let seen = '';
       await expect

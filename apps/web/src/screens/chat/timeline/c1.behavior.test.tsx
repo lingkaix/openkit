@@ -1,4 +1,4 @@
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -47,22 +47,23 @@ function AccountBoundary() {
     </>
   );
 }
+/** The line of a live run that has steps: its current step, then the count. */
+const liveStep = /^Running a command · 40 min · 1 step$/;
+
 describe('C1 independent clock witnesses through real SDK transport', () => {
-  it('gives the same 40-minute duration to Now and the current run summary', async () => {
+  it('tells the current step and its 40 minutes once, in the run itself', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(SERVER + 5 * MINUTE);
     io.run = true;
     renderStream([new Date(SERVER).toISOString()]);
-    expect(await screen.findByText('Running a command · 40 min')).toBeInTheDocument();
-    const run = document.querySelector('[data-entry="run"]') as HTMLElement;
-    expect(run).not.toBeNull();
-    console.log('C1 run summary:', run.textContent);
-    expect(within(run).getByText('40 min')).toBeInTheDocument();
+    const step = await screen.findByText(liveStep);
+    expect(step.closest('[data-entry="run"]')).not.toBeNull();
+    expect(screen.getAllByText(/40 min/)).toHaveLength(1);
   });
   it('measures retained refresh age in the receipt clock domain, not five minutes of skew', async () => {
     vi.spyOn(Date, 'now').mockReturnValue(SERVER - 5 * MINUTE);
     io.run = true;
     const view = renderStream([new Date(SERVER).toISOString()]);
-    expect(await screen.findByText('Running a command · 40 min')).toBeInTheDocument();
+    expect(await screen.findByText(liveStep)).toBeInTheDocument();
     await waitFor(() => expect(view.queryClient.isFetching()).toBe(0));
     io.failTimeline = true;
     await view.queryClient.invalidateQueries({ queryKey: ['thread-timeline', WS, THREAD] });
@@ -80,7 +81,7 @@ describe('C1 independent clock witnesses through real SDK transport', () => {
     const clock = vi.spyOn(Date, 'now').mockReturnValue(loaded);
     io.run = true;
     const view = renderStream([new Date(SERVER).toISOString()]);
-    expect(await screen.findByText('Running a command · 40 min')).toBeVisible();
+    expect(await screen.findByText(liveStep)).toBeVisible();
     await waitFor(() => expect(view.queryClient.isFetching()).toBe(0));
     io.failTimeline = true;
 

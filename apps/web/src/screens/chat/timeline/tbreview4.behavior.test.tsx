@@ -331,6 +331,24 @@ function fixture(options: { sameTurn?: boolean; recordedEnvironment?: boolean } 
         nextRevision: null,
       };
     },
+    'environment.snapshot-list': () => ({ items: [] }),
+    'sync.turn-changes': (input) => ({
+      workspaceId,
+      threadId,
+      turnId: input.turnId,
+      status: 'none',
+      sourceKind: null,
+      comparisonScope: null,
+      unchangedAcceptedCount: null,
+      turnAttribution: null,
+      unavailableCause: null,
+      collectionId: null,
+      turnChangedPaths: [],
+      changedPaths: [],
+      diffSummary: null,
+      patchPayload: null,
+      review: null,
+    }),
   };
   const fetch: typeof globalThis.fetch = async (resource, init) => {
     const url = new URL(
@@ -439,13 +457,7 @@ function mount(
 }
 function Stream({ f, anchor }: { f: Fixture; anchor: TimelineAnchorRequest }) {
   return (
-    <ThreadStream
-      workspaceId={f.workspaceId}
-      threadId={f.threadId}
-      mode="task"
-      lens="full"
-      anchor={anchor}
-    />
+    <ThreadStream workspaceId={f.workspaceId} threadId={f.threadId} mode="task" anchor={anchor} />
   );
 }
 function DenialJourney({ f }: { f: Fixture }) {
@@ -509,7 +521,13 @@ describe('TB-REVIEW-4 independent behavioral regressions', () => {
   it('W1 current null usage and fallback cannot recover older cached numbers', async () => {
     const f = fixture({ sameTurn: true, recordedEnvironment: true });
     const cache = queryOwner();
+    const user = userEvent.setup();
     const old = mount(f, cache, <Stream f={f} anchor={f.historical} />);
+    await waitFor(() => {
+      expect(cache.isFetching()).toBe(0);
+      expect(screen.getByRole('button', { name: 'Details' })).toBeVisible();
+    });
+    await user.click(screen.getByRole('button', { name: 'Details' }));
     await waitFor(() => {
       expect(cache.isFetching()).toBe(0);
       expect(screen.getByText('at least 7 llm input tokens')).toBeVisible();
@@ -522,6 +540,8 @@ describe('TB-REVIEW-4 independent behavioral regressions', () => {
       expect(cache.isFetching()).toBe(0);
       expect(screen.getByText(currentText)).toBeVisible();
     });
+    await user.click(screen.getByRole('button', { name: 'Details' }));
+    expect(await screen.findByRole('complementary', { name: 'Run details' })).toBeVisible();
     // G11: current null is no admitted number, not permission to reuse history.
     expect
       .soft(

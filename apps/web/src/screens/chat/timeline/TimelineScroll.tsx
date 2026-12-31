@@ -1,8 +1,10 @@
-import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { type ReactNode, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { ActionButton } from '../../../primitives';
+import { ReadReceiptContext } from '../ThreadReadReceipts';
 import { fillCopy, timelineCopy } from './copy';
 import { writeTimelineHistory } from './navigation-state';
+import { focusTimelineItem } from './needs-you';
 import { ShortcutActionButton } from './shortcut-controls';
 import { isFollowing, scrollCorrection, sentinelDistancePx, shouldPageEdge } from './window';
 
@@ -263,7 +265,7 @@ export function TimelineScroll({
   pinKey,
   restoreTop,
   followRequest = 0,
-  reserveStickyScroll = false,
+  phone = false,
   children,
 }: {
   topEntryId: string | null;
@@ -290,7 +292,7 @@ export function TimelineScroll({
   /** Bumps when Jump to latest or the catch-up control asks the scroller to follow. */
   followRequest?: number;
   /** Phone only. Desktop back-navigation restores the saved scroll offset unchanged. */
-  reserveStickyScroll?: boolean;
+  phone?: boolean;
   children: ReactNode;
 }) {
   const frame = useRef<HTMLDivElement>(null);
@@ -340,15 +342,18 @@ export function TimelineScroll({
     onFollowChange(next);
   }
 
+  const receipts = useContext(ReadReceiptContext);
+  const below = receipts?.below ?? [];
+  const firstReply = below[0];
   const offerJump = updatesHost
     ? canLater || (!following && (showJump || newCount === 0))
     : showJump;
   useLayoutEffect(() => {
-    if (!reserveStickyScroll || !offerJump) return;
+    if (!phone || updatesHost || !offerJump) return;
     const node = jumpRef.current;
     if (!node) return;
     return bindScrollPadding(node, 'bottom');
-  }, [reserveStickyScroll, offerJump]);
+  }, [phone, updatesHost, offerJump]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: the scroll listener stays on the scroller and reads the latest follow callback through setFollow.
   useLayoutEffect(() => {
@@ -482,12 +487,21 @@ export function TimelineScroll({
 
   useLayoutEffect(() => {
     if (restoreLock.current) return;
+    const scroller = scrollParent(frame.current);
+    if (
+      !followingRef.current &&
+      updatesHost &&
+      !canLater &&
+      !showJump &&
+      scroller.clientHeight > 0 &&
+      scroller.scrollHeight <= scroller.clientHeight
+    )
+      setFollow(true);
     if (followingRef.current) {
       pending.current = null;
       held.current = null;
     }
     if (pinDivider || !followingRef.current || pending.current) return;
-    const scroller = scrollParent(frame.current);
     scroller.scrollTop = scroller.scrollHeight;
   });
 
@@ -698,19 +712,37 @@ export function TimelineScroll({
     };
   }
 
-  const newUpdatesButton =
-    newCount > 0 && !following ? (
-      <ActionButton
-        isQuiet
-        size="sm"
-        className={updatesHost ? undefined : 'self-center'}
-        data-emphasis={decisionNew ? 'decision' : undefined}
-        onPress={onCatchUp}
-      >
-        {fillCopy(timelineCopy.newUpdates, { count: newCount })}
-      </ActionButton>
-    ) : null;
-  const newUpdates = updatesHost ? createPortal(newUpdatesButton, updatesHost) : newUpdatesButton;
+  const jump = offerJump ? (
+    <ShortcutActionButton
+      ref={jumpRef}
+      isQuiet
+      size="sm"
+      className={
+        updatesHost ? undefined : 'sticky bottom-3 z-10 self-center bg-layer-1 shadow-ok-menu'
+      }
+      onPress={onJump}
+      aria-keyshortcuts="Control+Shift+2"
+    >
+      {timelineCopy.jumpToLatest}
+    </ShortcutActionButton>
+  ) : null;
+  const newUpdatesButton = firstReply ? (
+    <ActionButton isQuiet size="sm" onPress={() => focusTimelineItem(firstReply)}>
+      <span aria-hidden>↓</span>
+      {below.length === 1 ? '1 new reply' : `${below.length} new replies`}
+    </ActionButton>
+  ) : newCount > 0 && !following ? (
+    <ActionButton
+      isQuiet
+      size="sm"
+      className={updatesHost ? undefined : 'self-center'}
+      data-emphasis={decisionNew ? 'decision' : undefined}
+      onPress={onCatchUp}
+    >
+      {fillCopy(timelineCopy.newUpdates, { count: newCount })}
+    </ActionButton>
+  ) : null;
+  const updates = receipts?.feedback ?? newUpdatesButton ?? jump;
 
   return (
     <div
@@ -745,19 +777,7 @@ export function TimelineScroll({
         </ActionButton>
       ) : null}
       <div ref={bottomSentinel} aria-hidden="true" />
-      {offerJump ? (
-        <ShortcutActionButton
-          ref={jumpRef}
-          isQuiet
-          size="sm"
-          className="sticky bottom-3 z-10 self-center bg-layer-1 shadow-ok-menu"
-          onPress={onJump}
-          aria-keyshortcuts="Control+Shift+2"
-        >
-          {timelineCopy.jumpToLatest}
-        </ShortcutActionButton>
-      ) : null}
-      {newUpdates}
+      {updatesHost ? createPortal(updates, updatesHost) : updates}
     </div>
   );
 }

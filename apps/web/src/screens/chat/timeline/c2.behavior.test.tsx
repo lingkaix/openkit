@@ -8,6 +8,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { ApiErrorSchema, allocateEntityId, ItemSchema, PROTOCOL_VERSION } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { CoreClientProvider } from '../../../app/core-client';
@@ -16,7 +17,7 @@ import { chatKeys } from '../data';
 import { ThreadStream } from '../ThreadStream';
 
 // Owners: conversation_timeline G11/TW2: only the current admitted source may
-// supply facts, and a missing part is explicitly unavailable in Full. This
+// supply facts, and a missing part is explicitly unavailable in the run details. This
 // projection fixture replaces HTTP only; the SDK, hooks and stream stay real.
 type Answer = 'admitted' | 'refused' | 'null' | 'omitted' | 'restricted';
 const at = '2026-11-08T12:00:00.000Z';
@@ -246,6 +247,24 @@ function fixture(empty = false) {
     'conversation.navigation': () => ({ items: [], nextCursor: null }),
     'thread.items': () => ({ items: [], nextCursor: null }),
     'attention.list': () => ({ items: [] }),
+    'environment.snapshot-list': () => ({ items: [] }),
+    'sync.turn-changes': (input) => ({
+      workspaceId,
+      threadId,
+      turnId: input.turnId,
+      status: 'none',
+      sourceKind: null,
+      comparisonScope: null,
+      unchangedAcceptedCount: null,
+      turnAttribution: null,
+      unavailableCause: null,
+      collectionId: null,
+      turnChangedPaths: [],
+      changedPaths: [],
+      diffSummary: null,
+      patchPayload: null,
+      review: null,
+    }),
   };
   const fetch: typeof globalThis.fetch = async (resource, init) => {
     const url = new URL(
@@ -315,7 +334,6 @@ function mount(f: Fixture, historical = false) {
             workspaceId={f.workspaceId}
             threadId={f.threadId}
             mode="task"
-            lens="full"
             anchor={historical ? f.historical : f.latest}
           />
         </MemoryRouter>
@@ -332,14 +350,8 @@ async function ready(cache: QueryClient, f: Fixture) {
       f.reads.some((read) => read.operation === 'thread.dashboard' && read.status === 200)
     ).toBe(true);
   });
-  // Dashboard admission may remount the run. Never retain a detached article.
-  return () => {
-    const article = screen
-      .getAllByRole('article')
-      .find((node) => !node.parentElement?.closest('article'));
-    if (!article) throw new Error('The admitted run article did not mount.');
-    return within(article);
-  };
+  await userEvent.setup().click(screen.getByRole('button', { name: 'Details' }));
+  return () => within(screen.getByRole('complementary', { name: 'Run details' }));
 }
 
 // Fault injection is at HTTP: this does not claim a native ACL mutation.
@@ -368,7 +380,7 @@ it('C2 S1 a refused current dashboard retracts the previously admitted facts', a
     ).not.toBeInTheDocument();
     expect(
       run().queryByText('unavailable'),
-      'Full must state that the current model is unavailable'
+      'The run details must state that the current model is unavailable'
     ).toBeInTheDocument();
   });
 });

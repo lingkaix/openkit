@@ -139,9 +139,6 @@ test('phone retains a stable layout through a Worker run', async ({ page }) => {
       throw new Error('The Worker must complete the submitted run with an assistant body.');
     }
     expect(message.text).toBe('The work is done.');
-    await expect(
-      page.getByRole('button', { name: 'Timeline view: Summary', exact: true })
-    ).toBeVisible();
     await expect(page.getByRole('article').getByText(message.text, { exact: true })).toBeVisible({
       timeout: 60_000,
     });

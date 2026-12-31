@@ -6,7 +6,6 @@ import { usePersistentNavigation } from '../../app/AppShell';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import {
   ActionButton,
-  ActionGroup,
   Button,
   Composer,
   type ComposerDraft,
@@ -22,6 +21,7 @@ import {
   submitCurrentComposerDraft,
   TextField,
 } from '../../primitives';
+import { StopRunButton } from '../../primitives/StopRunButton';
 import { useSteerController } from '../../primitives/steer-context';
 import { useArtifacts, useArtifactVersion } from '../artifacts/data';
 import { type GoalView, useGoalView } from '../goal/data';
@@ -38,6 +38,7 @@ import {
   threadRouteState,
   useArchiveThread,
   useComposerWorkerEnvironments,
+  useConversationNavigation,
   useConversationSubmission,
   useConversationTargets,
   useCurrentWorkspaceId,
@@ -54,14 +55,11 @@ import { ThreadStream } from './ThreadStream';
 import { timelineCopy } from './timeline/copy';
 import { classifySendFailure } from './timeline/degraded';
 import { composerDraftKey, seededComposerDraft } from './timeline/draft-undo';
-import { readStoredLens, writeStoredLens } from './timeline/lens-store';
 import { contentAdmitted, historyModeForHref, turnIdFromSearch } from './timeline/navigation-state';
 import { useTimelineSheets } from './timeline/PhoneChrome';
 import { plainActorName } from './timeline/present';
 import { selectAgentProfile } from './timeline/profiles';
 import { SendFailure, SendPending } from './timeline/SendState';
-import { ShortcutToggleButton } from './timeline/shortcut-controls';
-import type { LensName } from './timeline/types';
 import {
   anchorFromSearch,
   provisionalOpeningAnchor,
@@ -134,16 +132,21 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   // without issuing goal.read on Chat visits.
   const parentGoalThreadId = mode === 'task' ? (thread.data?.parentThreadId ?? '') : '';
   const parentGoalView = useGoalView(workspaceId, parentGoalThreadId);
-  const taskMentionDeliveries =
+  const hasParentGoal =
     mode === 'task' &&
     parentGoalView.data?.goal?.threadId === parentGoalThreadId &&
-    parentGoalView.data.tasks.some((entry) => entry.threadId === threadId)
-      ? (
-          parentGoalView.data as GoalView & {
-            readonly mentionDeliveries?: readonly GoalMentionDelivery[];
-          }
-        ).mentionDeliveries
-      : undefined;
+    parentGoalView.data.tasks.some((entry) => entry.threadId === threadId);
+  const navigation = useConversationNavigation(hasParentGoal ? workspaceId : null);
+  const parentGoalName = hasParentGoal
+    ? (navigation.data?.find((row) => row.thread.id === parentGoalThreadId)?.thread.name ?? '')
+    : undefined;
+  const taskMentionDeliveries = hasParentGoal
+    ? (
+        parentGoalView.data as GoalView & {
+          readonly mentionDeliveries?: readonly GoalMentionDelivery[];
+        }
+      ).mentionDeliveries
+    : undefined;
   const draftKey = composerDraftKey(workspaceId ?? '', threadId);
   const dashboard = useThreadDashboard(workspaceId, threadId, true, true);
   const admissionMount = useRef<{ id: string; at: number; admitted: boolean } | null>(null);
@@ -370,21 +373,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const panelHost = useRef<HTMLDivElement>(null);
   const phone = !usePersistentNavigation();
   const sheets = useTimelineSheets();
-  const [lens, setLens] = useState<LensName>(() =>
-    typeof window !== 'undefined' && window.matchMedia?.('(max-width: 799px)')?.matches
-      ? 'work'
-      : readStoredLens()
-  );
-  function chooseLens(choice: LensName) {
-    if (phone) {
-      const turnId = dashboard.data?.turns.at(-1)?.id;
-      if (choice === 'full' && turnId) sheets.open('steps', turnId);
-      else if (sheets.stepsTurnId) sheets.close();
-      return;
-    }
-    setLens(choice);
-    writeStoredLens(choice);
-  }
   const moreButtonRef = useRef<HTMLButtonElement>(null);
 
   const title = thread.data?.name ?? thread.data?.preview ?? (mode === 'task' ? 'Task' : 'Chat');
@@ -404,7 +392,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
     workspaceId ? { workspaceId, action: 'thread.archive', threadId } : null,
     archiveConfirmOpen
   );
-  const failedTurn = latestTurn?.status === 'failed' ? latestTurn : undefined;
   const isGoalConversation = Boolean(
     targets.data?.targets.some((target) => target.kind === 'goal-coordinator')
   );
@@ -501,6 +488,17 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
     );
   }
 
+  const stop = activeTurn
+    ? {
+        turnId: activeTurn.id,
+        label: timelineCopy.stopRun,
+        pending: interruptState?.status === 'pending',
+        offline: disconnected,
+        consequence: timelineCopy.stopConsequence,
+        waitReason: `${timelineCopy.stopping} ${timelineCopy.waitForStop}`,
+        onStop: () => interrupt.mutate({ workspaceId, threadId, turnId: activeTurn.id }),
+      }
+    : undefined;
   return (
     <>
       {openingShell ? <Skeleton lines={5} className="m-6" /> : null}
@@ -538,70 +536,8 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                 // Product projection that differs from sealed terminals: the interrupted header chip is interrupted-only.
                 <StatusLight tone="neutral">Interrupted</StatusLight>
               ) : null}
-              {failedTurn ? <StatusLight tone="negative">Failed</StatusLight> : null}
             </div>
-            {activeTurn && (!phone || record) ? (
-              <div className="flex items-center gap-2 text-xs text-fg-muted">
-                <p id="stop-consequence" className="max-w-sm">
-                  {timelineCopy.stopConsequence}
-                </p>
-                {interruptState?.status === 'pending' ? (
-                  <p id="stop-wait" role="status">
-                    {timelineCopy.stopping} {timelineCopy.waitForStop}
-                  </p>
-                ) : null}
-                <Button
-                  size="sm"
-                  variant="negative"
-                  fillStyle="outline"
-                  isDisabled={!workspaceId || interruptState?.status === 'pending'}
-                  aria-describedby={
-                    interruptState?.status === 'pending' ? 'stop-wait' : 'stop-consequence'
-                  }
-                  onPress={() => {
-                    interrupt.mutate({
-                      workspaceId: workspaceId ?? '',
-                      threadId,
-                      turnId: activeTurn.id,
-                    });
-                  }}
-                >
-                  {timelineCopy.stopRun}
-                </Button>
-              </div>
-            ) : null}
-            <div className="ml-auto flex items-center gap-2">
-              {phone ? (
-                <Menu
-                  icon="view"
-                  label={`${timelineCopy.lensName}: ${sheets.stepsTurnId ? timelineCopy.lensFull : timelineCopy.lensWork}`}
-                  selectedKey={sheets.stepsTurnId ? 'full' : 'work'}
-                  items={[
-                    { id: 'work', label: timelineCopy.lensWork },
-                    { id: 'full', label: timelineCopy.lensFull },
-                  ]}
-                  onAction={(choice) => chooseLens(choice === 'full' ? 'full' : 'work')}
-                />
-              ) : (
-                <ActionGroup aria-label={timelineCopy.lensName} size="sm">
-                  {(['work', 'full'] as const).map((choice) => (
-                    <ShortcutToggleButton
-                      key={choice}
-                      size="sm"
-                      aria-label={
-                        choice === 'work' ? timelineCopy.lensWorkName : timelineCopy.lensFullName
-                      }
-                      isSelected={lens === choice}
-                      aria-keyshortcuts="Control+Shift+4"
-                      data-timeline-lens-choice={choice}
-                      onPress={() => chooseLens(choice)}
-                    >
-                      {choice === 'work' ? timelineCopy.lensWork : timelineCopy.lensFull}
-                    </ShortcutToggleButton>
-                  ))}
-                </ActionGroup>
-              )}
-            </div>
+            {stop && (!phone || record) ? <StopRunButton {...stop} /> : null}
           </header>
           {renameDraft ? (
             <div className="border-b border-separator bg-layer-1 px-6 py-3">
@@ -671,7 +607,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
             <div className="border-b border-separator px-6 py-3">
               <InlineAlert
                 message={timelineCopy.stopFailed}
-                onRetry={() => interrupt.mutate(interruptState.variables!)}
+                onRetry={disconnected ? undefined : stop?.onStop}
               />
             </div>
           ) : null}
@@ -688,6 +624,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   threadId={threadId}
                   readOnly={disconnected}
                   mentionDeliveries={taskMentionDeliveries}
+                  parentGoalName={parentGoalName}
                   focusTurnId={turnIdFromSearch(new URLSearchParams(location.search))}
                   focusItemId={new URLSearchParams(location.search).get('item')}
                   anchor={windowAnchor}
@@ -733,8 +670,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   }}
                   emptyTitle={record ? 'No work recorded yet.' : undefined}
                   panelHost={panelHost}
-                  lens={lens}
-                  onLensChange={chooseLens}
                   mode={mode}
                   stopPending={interruptState?.status === 'pending'}
                   onOpen={(href) =>
@@ -747,13 +682,16 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   sheets={sheets}
                   updatesHost={updatesHost}
                   chromeHost={chromeHost}
-                  renderMenu={(inspect, help) => (
+                  renderMenu={(inspect, help, markAll) => (
                     <Menu
                       triggerRef={moreButtonRef}
                       icon="more"
                       label="More"
                       items={[
                         { id: 'rename', label: 'Rename thread', icon: 'edit' },
+                        ...(markAll
+                          ? [{ id: 'read', label: 'Mark read', isDisabled: markAll.pending }]
+                          : []),
                         {
                           id: 'archive',
                           label: 'Archive thread',
@@ -787,7 +725,8 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                             ),
                             { workspaceId, threadId, name: title },
                           ]);
-                        } else if (key === 'archive') {
+                        } else if (key === 'read') markAll?.run();
+                        else if (key === 'archive') {
                           if (supportsCascadePreview) setArchiveConfirmOpen(true);
                           else archive.mutate({ workspaceId, threadId });
                         } else if (key === 'inspect' && latestTurn)
@@ -930,25 +869,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                         : targets.data,
                   })}
                   onSubmit={submitConversation}
-                  phoneRun={
-                    phone && activeTurn
-                      ? {
-                          stop: {
-                            label: timelineCopy.stopRun,
-                            pending: interruptState?.status === 'pending',
-                            consequence: timelineCopy.stopConsequence,
-                            waitReason: `${timelineCopy.stopping} ${timelineCopy.waitForStop}`,
-                            onStop: () => {
-                              interrupt.mutate({
-                                workspaceId: workspaceId ?? '',
-                                threadId,
-                                turnId: activeTurn.id,
-                              });
-                            },
-                          },
-                        }
-                      : undefined
-                  }
+                  phoneRun={phone && stop ? { stop } : undefined}
                 />
               )}
             </div>

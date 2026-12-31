@@ -127,11 +127,10 @@ The body changes to Back to app, a Workspace picker with New workspace, and the 
 | --- | --- |
 | Private conversation with the Core Assistant | Personal Assistant |
 | Queue of what waits for a person | Needs you |
-| Activity of a Thread | Chat · Task · Goal; Needs repair when it is unknown |
+| Activity of a Thread | Chat · Task · Goal · Conversation when the type is unknown |
 | One Turn | Run |
 | Choice of model | Model |
 | Reasoning effort | Thinking |
-| Amount of detail in a Thread | Summary / All activity |
 | Gallery of components | All components, under Appearance |
 | Evidence and records for administrators | Diagnostics |
 | Models, accounts and routes | Models and providers |
@@ -148,16 +147,15 @@ Daily UI shows no identifiers, hashes, file paths or internal words. `apps/web/s
 ### 3.2 Main panel
 
 - **One centered column.** Do not split the main panel unless the work needs a comparison.
-- **Thread header:** one bar with the name, a state dot and word while running, failed, interrupted or archived, Stop run during work, the view choice (Summary / All activity) and More. The menu holds Rename thread, Archive thread, Details of the run and Keyboard help. A Task names its Goal. Keep the outcome beside the run. Show the new reply count only when positive. Offer a jump to the latest entry when the reader scrolls up. On a phone, Stop run stays within reach beside the composer or in the read-only record header.
-- **View choice.** Summary shows messages, decisions, outputs and outcomes, and counts the steps. All activity also shows each step. A desktop browser keeps the choice; a phone starts with Summary.
-- **Timeline:** entries are grouped by run, in order, and say what started the run and how it ended. A line shows what is happening now. A person who returns finds "New since you were here", with a short count of what changed since then.
-- **Needs you bar:** decisions that wait in this Thread are pinned above the timeline and lead to the exact request.
-- **Composer:** at the bottom of a Thread. On every work surface the bottom is where people talk to the AI.
+- **Thread header:** one bar with the name, a state dot and word while running, interrupted or archived, Stop run during work and More. Stop run opens a confirmation that explains what stays and offers Keep running. The menu holds Rename thread, Archive thread, Details of the run and Keyboard help. A Task names its Goal. Keep the outcome beside the run. More offers Mark read when there are unread replies. Above the composer show one control. A down arrow and the count of unread replies below the view lead to the first such reply. Otherwise offer a jump to the latest entry when the reader scrolls up. On a phone, Stop run stays within reach beside the composer or in the read-only record header.
+- **Timeline:** use one view. Show messages and answers in order, decisions with their actions and results with their names. Offer Show more for a person's message longer than twelve lines. Keep answers open. If there are no steps, put Details beside the author of the answer. Name the initiator when no message starts the run. One line describes live work and opens a list with one short description per step. Afterward it shows elapsed time and the step count when known. A failure appears once with the action the person can take and See details. Keep run numbers, identifiers, raw input and output, supplied Skills and audit links in the inspector. A person who returns finds "New since you were here", with a short count of what changed since then.
+- **Needs you bar:** links above the timeline lead to waiting requests that are outside the visible area.
+- **Composer:** at the bottom of a Thread. While a Task cannot take a message, an empty box says when sending becomes possible. When there is text, a file or an Artifact, say that the draft stays. Discard draft is in the Add menu. Browsers without content sizing show a single line that scrolls inside the field. On every work surface the bottom is where people talk to the AI.
 - **Goal page:** the board of the Goal comes first (intent, cards with their Tasks, Plan, decisions), then what needs a person, then the timeline of the Coordinator.
 
 ### 3.3 Inspector
 
-The inspector shows the details of one run that daily UI leaves out: identifiers, raw outputs, audit links, supplied Skills and activity that the worker reported. It is 15rem wide beside the conversation when the Thread is at least 47rem wide, and covers the whole Thread when the Thread is narrower. It has its own Close control and does not trap focus. On a phone it is a sheet (§3.4).
+The panel titled Run details shows the facts about one run that daily UI leaves out: identifiers, raw outputs, audit links, supplied Skills and activity that the worker reported. It is 15rem wide beside the conversation when the Thread is at least 47rem wide, and covers the whole Thread when the Thread is narrower. It has its own Close control and does not trap focus. On a phone it is a sheet (§3.4).
 
 **The inspector is never required.** Anything that needs a person appears in the Thread itself, in Needs you with its counts, and, when it is urgent, as a toast (§9.10).
 
@@ -260,7 +258,7 @@ Key roles: page and dialog title `22px/800` (27 touch, S2 heading M); display `2
 - **Spacing ramp (px):** 2 · 4 · 8 · 12 · 16 · 24 · 32 · 40 · 48 · 64. Compact by default; group with tone and spacing, not boxes.
 - **Control heights** are Spectrum 2 `component-height-*` tokens: S 24 · **M 32 (default)** · L 40 on desktop; 30 · 40 · 50 on a coarse pointer. Buttons, Pickers, text fields, nav rows and Tabs draw at the token height; dense contexts (card actions, inline approvals, toolbars) use S; L is for a rare emphasized call to action.
 - **Hit area:** on a coarse pointer every button and link gets a centered 44×44px minimum hit area from a transparent pseudo-element, so the drawn control keeps its scale while touch stays at least 44px. A fine pointer keeps the drawn size (S2 desktop). Neighbouring controls keep at least 8px between them on touch, and small ones enough that the 44px areas do not overlap (ActionGroup). No global minimum height on buttons or inputs, and no 44px height override on a control, except in the action row of the composer (a test checks this).
-- **Pill buttons:** side padding is the S2 pill edge-to-text token for the size (12 · 16 · 20 desktop, 15 · 20 · 25 touch). Minimum width is 3 × the height (S2's floor is 2.25 ×), so a one- or two-word label stays a slim pill, never a near-circle; the floor applies to plain-text labels only, not to icon buttons or toggles (a choice such as Summary / All activity). Radius stays full (height / 2). Button sizes live in the CSS components layer, so a call site's utility can still override them.
+- **Pill buttons:** side padding is the S2 pill edge-to-text token for the size (12 · 16 · 20 desktop, 15 · 20 · 25 touch). Minimum width is 3 × the height (S2's floor is 2.25 ×), so a one- or two-word label stays a slim pill, never a near-circle; the floor applies to plain-text labels only, not to icon buttons or toggles. Radius stays full (height / 2). Button sizes live in the CSS components layer, so a call site's utility can still override them.
 - **Radius:** 4 chips/swatches · **8 cards, inputs, menus, nav, kanban cards** · 10 item/dialog cards · 16 composer & user bubble · full (pill) for buttons, chips, avatars, phase pills. Radii come from Spectrum's corner scale expressed as bridge tokens only — no ad-hoc literals.
 - **Borders:** 1px default control border; 2px emphasized/selected/focus.
 - Use stable dimensions for fixed-format controls (theme cards, composer, counters, badges); dynamic content must not resize surrounding layout.
@@ -513,7 +511,7 @@ The field `board` of each surface in `apps/web/src/app/surfaces.ts` names its bo
 4. **Plan before delegation.** Approving a Plan allows the Coordinator to start the Tasks inside that Plan without asking for each one. The control says exactly that.
 5. **Stopping is honest.** Stop says that finished steps and their effects stay. Actions that take other work with them list it first (§9.12).
 6. **Everything has an initiator.** Each instruction, approval and message names who gave it. The Thread is the shared place of several people.
-7. **Keyboard:** the timeline has shortcuts for the next decision, the latest entry, the start of new entries and the view choice, and a dialog that lists them. They do not run while a person types.
+7. **Keyboard:** the timeline has shortcuts for the next decision, the latest entry and the start of new entries, and a dialog that lists them. They do not run while a person types.
 8. **Generated interfaces.** An agent can present a result as data for a fixed set of OpenKit components (A2UI). The app draws only these components and runs no code from an agent today. A presentation is an item of the Thread, looks like built UI, and carries a "Generated" tag. It has three states without a dead end: skeleton, rendered, and plain content when something in it is unknown. Its values are a view of the past until a refresh, and its actions follow §9.12.
 
 ---

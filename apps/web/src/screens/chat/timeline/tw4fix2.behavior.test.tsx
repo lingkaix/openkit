@@ -1,5 +1,6 @@
+import { OPERATION_DEFINITIONS, THREAD_TIMELINE_PLACEMENT } from '@openkit/app-api-schemas';
 import type { CoreClient } from '@openkit/core-client';
-import { allocateEntityId } from '@openkit/protocol';
+import { allocateEntityId, type ItemType } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -86,7 +87,12 @@ function mount(
     'thread.item-body': vi.fn(async ({ itemId }) => {
       const item = [options.body, ...(options.bodies ?? [])].find((item) => item?.id === itemId);
       if (!item) throw new Error('Unexpected full body request');
-      return { item };
+      return OPERATION_DEFINITIONS['thread.item-body'].outputSchema.parse({
+        workspaceId: f.workspaceId,
+        threadId: f.threadId,
+        turnId: item.turnId,
+        item,
+      });
     }),
     'thread.read-state': vi.fn(async () => ({
       scope: 'window',
@@ -126,6 +132,77 @@ function mount(
       query.setQueryData(chatKeys.items(f.workspaceId, f.threadId), items),
     change: (props: Partial<ComponentProps<typeof ThreadStream>>) => view.rerender(tree(props)),
   };
+}
+
+type StepType = {
+  [Type in ItemType]: (typeof THREAD_TIMELINE_PLACEMENT)[Type] extends 'step' ? Type : never;
+}[ItemType];
+const stepTypes = (Object.keys(THREAD_TIMELINE_PLACEMENT) as ItemType[]).filter(
+  (type): type is StepType => THREAD_TIMELINE_PLACEMENT[type] === 'step'
+);
+
+/** One recorded step of each type, its line in the list, and words of it in the run details. */
+function stepBodies(itemId: string): Record<StepType, [Record<string, unknown>, string, RegExp]> {
+  const digest = `sha256:${'a'.repeat(64)}`;
+  const sourceRange = {
+    ...{ firstItemId: itemId, lastItemId: itemId, itemCount: 1 },
+    ...{ sourceDigest: digest, evidenceDigest: digest },
+  };
+  return {
+    'context-summary': [
+      {
+        ...{ logicalModelId: 'standard', strategy: 'rolling', text: 'Earlier summary' },
+        ...{ environmentDigest: digest, sourceRange },
+      },
+      'Summarized the conversation',
+      /Continuation summary|Earlier summary/,
+    ],
+    'knowledge-injection': [
+      { knowledgeEntryIds: [], summary: 'One source', policySummary: null },
+      'Used Knowledge',
+      /Sources used|One source/,
+    ],
+    reasoning: [
+      { summary: ['Compare both results'], content: [] },
+      'Thought through the task',
+      /Compare both results/,
+    ],
+    'command-execution': [
+      {
+        ...{ command: 'pnpm test', cwd: '.', durationMs: 1000 },
+        ...{ output: 'Recorded output', exitCode: 0 },
+      },
+      'Ran a command',
+      /pnpm test/,
+    ],
+    'file-change': [
+      { path: 'docs/report.md', changeKind: 'modified' },
+      'Changed a file',
+      /report\.md/,
+    ],
+    'tool-call': [
+      { tool: 'review', server: null, arguments: {}, result: null, error: null, durationMs: 120 },
+      'Used a tool',
+      /review/,
+    ],
+  };
+}
+
+const stepRow = (item: { id: string }) => document.getElementById(`timeline-item-${item.id}`);
+
+/** Opens the steps of a run. A phone shows them in a sheet. */
+async function openSteps(user: ReturnType<typeof userEvent.setup>, name: RegExp) {
+  await user.click(await screen.findByRole('button', { name }));
+  return width < 800 ? within(await screen.findByRole('dialog', { name: 'Steps' })) : screen;
+}
+
+/** Opens the run details from one step. */
+async function openStep(user: ReturnType<typeof userEvent.setup>, item: { id: string }) {
+  await waitFor(() => expect(stepRow(item)).not.toBeNull());
+  await user.click(within(stepRow(item)!).getByRole('button'));
+  return within(
+    await screen.findByRole(width < 800 ? 'dialog' : 'complementary', { name: 'Run details' })
+  );
 }
 
 function ApprovalLink() {
@@ -245,46 +322,7 @@ describe('TW4FIX2 independent behavior regressions', () => {
     }
   );
 
-  it.each([false, true])(
-    'drops the earlier link once Full displays its target, preview=%s',
-    async (preview) => {
-      const f = timelineFixture();
-      const turn = allocateEntityId('tu');
-      const latest = allocateEntityId('tu');
-      const earlier = f.detail(f.message(turn, 'Earlier message'));
-      if (preview)
-        earlier.detail = {
-          kind: 'preview',
-          field: 'text',
-          text: 'Earlier message',
-          sizeBytes: 5000,
-          side: 'head',
-          truncated: true,
-        };
-      const runs = [
-        f.run(1, turn, [f.detail(f.message(turn, 'Start'))]),
-        f.run(2, latest, [f.detail(f.message(latest, 'Latest'))]),
-      ];
-      const read: TimelineRead = (input) =>
-        input.view === 'items'
-          ? f.page([], { view: 'items', items: input.turnId === turn ? [earlier] : [] })
-          : f.page(runs, {
-              earlierUnread: {
-                count: 1,
-                capped: false,
-                oldest: { turnId: turn, itemId: earlier.id },
-              },
-            });
-      const view = mount(f, read, { props: { lens: 'work' } });
-      const link = await screen.findByRole('link', { name: 'Earlier new messages · Load' });
-      expect(link).toBeVisible();
-      view.change({ lens: 'full' });
-      expect(await screen.findByText('Earlier message')).toBeVisible();
-      expect(link).not.toBeInTheDocument();
-    }
-  );
-
-  it('R2 Full shows each historical run’s own bounded steps', async () => {
+  it('R2 each run opens its own steps', async () => {
     const f = timelineFixture();
     const old = allocateEntityId('tu'),
       latest = allocateEntityId('tu');
@@ -294,16 +332,21 @@ describe('TW4FIX2 independent behavior regressions', () => {
       f.run(1, old, [f.detail(f.message(old, 'Historical request'))], 1),
       f.run(2, latest, [f.detail(f.message(latest, 'Latest request'))], 1),
     ];
-    mount(
-      f,
-      (input) =>
-        input.view === 'items'
-          ? f.page([], { view: 'items', items: [f.detail(input.turnId === old ? a : b)] })
-          : f.page(runs),
-      { props: { lens: 'full' } }
+    mount(f, (input) =>
+      input.view === 'items'
+        ? f.page([], { view: 'items', items: [f.detail(input.turnId === old ? a : b)] })
+        : f.page(runs)
     );
-    await screen.findByText('Latest inspection command');
-    expect(await screen.findByText('Historical inspection command')).toBeVisible();
+    const user = userEvent.setup();
+    const [first, second] = await screen.findAllByRole('button', { name: /\b1 step$/ });
+    await user.click(first!);
+    const earlier = await openStep(user, a);
+    expect(await earlier.findByText('Historical inspection command')).toBeVisible();
+    expect(earlier.queryByText('Latest inspection command')).toBeNull();
+    await user.click(second!);
+    const later = await openStep(user, b);
+    expect(await later.findByText('Latest inspection command')).toBeVisible();
+    expect(later.queryByText('Historical inspection command')).toBeNull();
   });
 
   it('R3 a second Item anchor in the same run pages from that Item, not the first anchor', async () => {
@@ -332,16 +375,17 @@ describe('TW4FIX2 independent behavior regressions', () => {
       });
     };
     const view = mount(f, read, {
-      props: { lens: 'full', anchor: { kind: 'item', itemId: a.id } },
+      props: { anchor: { kind: 'item', itemId: a.id } },
     });
-    await screen.findByText('First anchored command');
-    view.change({ lens: 'full', anchor: { kind: 'item', itemId: b.id } });
-    await screen.findByText('Second anchored command');
+    await waitFor(() => expect(stepRow(a)).toBeVisible());
+    view.change({ anchor: { kind: 'item', itemId: b.id } });
+    await waitFor(() => expect(stepRow(b)).toBeVisible());
     await userEvent.setup().click(screen.getByRole('button', { name: 'Load later' }));
-    await screen.findByText('Neighbor of second anchor');
+    await waitFor(() => expect(stepRow(nextB)).toBeVisible());
+    expect(stepRow(nextA)).toBeNull();
   });
 
-  it('reveals a new step link in a manually collapsed Full run only once', async () => {
+  it('reveals a new step link in a manually collapsed run only once', async () => {
     const f = timelineFixture();
     const turn = allocateEntityId('tu');
     const first = f.detail(f.command(turn, 'First link'));
@@ -357,18 +401,17 @@ describe('TW4FIX2 independent behavior regressions', () => {
           itemWindow: { turnId: turn, items: [target], beforeCursor: null, afterCursor: null },
         });
       },
-      { props: { lens: 'full', anchor: { kind: 'item', itemId: first.id } } }
+      { props: { anchor: { kind: 'item', itemId: first.id } } }
     );
     const user = userEvent.setup();
-    await screen.findByText('First link');
-    const fold = screen.getByRole('button', { name: '2 steps' });
+    await waitFor(() => expect(stepRow(first)).toBeVisible());
+    const fold = screen.getByRole('button', { name: /\b2 steps$/ });
     await user.click(fold);
-    expect(screen.queryByText('First link')).toBeNull();
-    view.change({ lens: 'full', anchor: { kind: 'item', itemId: second.id } });
-    const linked = await screen.findByText('Second link');
-    await waitFor(() => expect(document.activeElement?.closest('li')).toContainElement(linked));
+    expect(stepRow(first)).toBeNull();
+    view.change({ anchor: { kind: 'item', itemId: second.id } });
+    await waitFor(() => expect(stepRow(second)).toHaveFocus());
     await user.click(fold);
-    expect(screen.queryByText('Second link')).toBeNull();
+    expect(stepRow(second)).toBeNull();
   });
 
   it('splits two consecutive previews at the request, even after both expand', async () => {
@@ -391,57 +434,119 @@ describe('TW4FIX2 independent behavior regressions', () => {
     const run = f.run(1, turn, narrative, 1);
     mount(f, () => f.page([run]), { bodies: [request, answer] });
     const user = userEvent.setup();
-    const fold = await screen.findByRole('button', { name: '1 steps' });
     for (const label of ['Short', 'Whole']) {
       const before = await screen.findByText(`${label} request`);
       const after = await screen.findByText(`${label} answer`);
+      const fold = screen.getByRole('button', { name: /\b1 step$/ });
       expect(before.compareDocumentPosition(fold) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(fold.compareDocumentPosition(after) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      for (const button of screen.queryAllByRole('button', { name: 'Show the full text' }))
-        await user.click(button);
+      if (label === 'Short') {
+        const expand = { name: 'Show the full text' };
+        await user.click(screen.getAllByRole('button', expand)[0]!);
+        await screen.findByText('Whole request');
+        await user.click(screen.getByRole('button', expand));
+      }
     }
   });
 
+  it.each(stepTypes.flatMap((type) => [[type, 360] as const, [type, 1280] as const]))(
+    'counts a %s as one step and shows that step at %i px',
+    async (type, viewport) => {
+      width = viewport;
+      const f = timelineFixture();
+      const turn = allocateEntityId('tu');
+      const request = f.message(turn, 'Inspect the results');
+      const [fields, label, shown] = stepBodies(request.id)[type];
+      const step = f.detail(f.item(turn, { type, ...fields }));
+      const run = f.run(1, turn, [f.detail(request)], 1);
+      mount(f, (input) =>
+        input.view === 'items' ? f.page([], { view: 'items', items: [step] }) : f.page([run])
+      );
+      const user = userEvent.setup();
+      const view = await openSteps(user, /\b1 step$/);
+      await view.findByRole('button', { name: label });
+      expect(view.getAllByRole('listitem')).toHaveLength(1);
+      expect(view.queryByText(shown)).toBeNull();
+      const details = await openStep(user, step);
+      expect((await details.findAllByText(shown))[0]).toBeVisible();
+    }
+  );
+
+  it('names declined and failed tools without showing inputs in the steps or the plan', async () => {
+    const f = timelineFixture();
+    const turn = allocateEntityId('tu');
+    const plan = f.detail(
+      f.item(turn, {
+        type: 'plan',
+        title: 'Review',
+        summary: null,
+        steps: [{ id: 'check', title: 'Check results', status: 'completed' }],
+      })
+    );
+    const tool = (status: 'declined' | 'failed') =>
+      f.item(turn, {
+        type: 'tool-call',
+        status,
+        tool: 'review',
+        server: null,
+        arguments: { note: 'Review draft notes' },
+        result: null,
+        error: status === 'failed' ? 'Unavailable' : null,
+        durationMs: 120,
+      });
+    const items = [f.command(turn, 'print draft output'), tool('declined'), tool('failed')].map(
+      (item, index) => ({ ...f.detail(item), firstPublicationSequence: index + 3 })
+    );
+    const run = f.run(1, turn, [f.detail(f.message(turn, 'Review the report'))], items.length, {
+      plan,
+      planSegments: {
+        coverage: 'complete',
+        segments: [
+          {
+            planItemId: plan.id,
+            planRevision: 1,
+            stepId: 'check',
+            title: 'Check results',
+            startSequence: 2,
+            endSequence: 6,
+            steps: items.length,
+          },
+        ],
+      },
+    });
+    run.statistics.failedStepCount = 1;
+    mount(f, (input) =>
+      input.view === 'items' ? f.page([], { view: 'items', items }) : f.page([run])
+    );
+    const user = userEvent.setup();
+    const inputs = /print draft output|Review draft notes/;
+    const fold = await screen.findByRole('button', { name: /3 steps.*failed/ });
+    expect(document.body).not.toHaveTextContent(inputs);
+    await user.click(fold);
+    const labels = ['Ran a command', 'Tool call was declined', 'Tool call failed'];
+    for (const name of labels) expect(await screen.findByRole('button', { name })).toBeVisible();
+    expect(document.body).not.toHaveTextContent(inputs);
+    const progress = within(screen.getByRole('list', { name: 'Plan progress' }));
+    await user.click(progress.getByRole('button', { name: /Check results/ }));
+    for (const label of labels) expect(await progress.findByText(label)).toBeVisible();
+    expect(document.body).not.toHaveTextContent(inputs);
+  });
+
   it.each([360, 1280])(
-    'keeps reasoning and structured bodies after non-step rows at %i px',
+    'opens the full bodies of reasoning and of a structured step at %i px',
     async (viewport) => {
       width = viewport;
       const f = timelineFixture();
       const turn = allocateEntityId('tu');
       const request = f.message(turn, 'Inspect the results');
-      const digest = `sha256:${'a'.repeat(64)}`;
-      const context = f.detail(
-        f.item(turn, {
-          type: 'context-summary',
-          logicalModelId: 'standard',
-          strategy: 'rolling',
-          text: 'Earlier summary',
-          environmentDigest: digest,
-          sourceRange: {
-            firstItemId: request.id,
-            lastItemId: request.id,
-            itemCount: 1,
-            sourceDigest: digest,
-            evidenceDigest: digest,
-          },
-        })
-      );
-      const knowledge = f.detail(
-        f.item(turn, {
-          type: 'knowledge-injection',
-          knowledgeEntryIds: [],
-          summary: 'One source',
-          policySummary: null,
-        })
-      );
-      context.placement = knowledge.placement = 'step';
       const lines = ['Beginning', 'Recorded progress '.repeat(300), 'End'];
       const reasoning = f.item(turn, { type: 'reasoning', summary: [], content: lines });
+      const expectedArguments = { note: 'Recorded note '.repeat(400) };
       const call = f.item(turn, {
         type: 'tool-call',
         tool: 'review',
         server: null,
-        arguments: { note: 'Recorded note '.repeat(400) },
+        arguments: { ...expectedArguments },
         result: null,
         error: null,
         durationMs: 120,
@@ -462,21 +567,25 @@ describe('TW4FIX2 independent behavior regressions', () => {
         f,
         (input) =>
           input.view === 'items'
-            ? f.page([], { view: 'items', items: [context, note, knowledge, structured] })
+            ? f.page([], { view: 'items', items: [note, structured] })
             : f.page([run]),
         { bodies: [reasoning, call] }
       );
       const user = userEvent.setup();
-      await user.click(await screen.findByRole('button', { name: '2 steps' }));
-      const view =
-        viewport === 360 ? within(await screen.findByRole('dialog', { name: 'Steps' })) : screen;
+      await openSteps(user, /\b2 steps$/);
+      const view = await openStep(user, note);
       await view.findByText('Progress preview');
       expect(view.getByText('Call preview')).toBeVisible();
       for (const button of view.getAllByRole('button', { name: 'Show the full text' }))
         await user.click(button);
       await waitFor(() => expect(view.queryByText('Call preview')).toBeNull());
-      expect(view.getByText(/Beginning/).textContent).toBe(lines.join('\n'));
-      expect(view.getByText(/Recorded note/).textContent).toBe(JSON.stringify(call));
+      const thought = view.getByRole('group', { name: 'Step 1' });
+      await user.click(await within(thought).findByText('Full reasoning'));
+      for (const part of lines) expect(thought).toHaveTextContent(part.trim());
+      const tool = within(view.getByRole('group', { name: 'Step 2' }));
+      const recorded = await tool.findByText(/Recorded note/);
+      expect(recorded).toBeVisible();
+      expect(JSON.parse(recorded.textContent!)).toEqual(expectedArguments);
     }
   );
 
@@ -495,7 +604,7 @@ describe('TW4FIX2 independent behavior regressions', () => {
     };
     const run = f.run(1, turn, [f.detail(f.message(turn, 'Read the report')), answer], 1);
     mount(f, () => f.page([run]), { body });
-    const fold = await screen.findByRole('button', { name: '1 steps' });
+    const fold = await screen.findByRole('button', { name: /\b1 step$/ });
     const follows = (node: HTMLElement) =>
       expect(fold.compareDocumentPosition(node) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     follows(screen.getByText('Report preview'));
@@ -536,12 +645,12 @@ describe('TW4FIX2 independent behavior regressions', () => {
         { body }
       );
       const user = userEvent.setup();
-      await user.click(await screen.findByRole('button', { name: '3 steps' }));
-      const view =
-        viewport === 360 ? within(await screen.findByRole('dialog', { name: 'Steps' })) : screen;
-      expect(await view.findByText('First preview')).toBeVisible();
-      await user.click(view.getByRole('button', { name: 'Show the full text' }));
-      const firstText = await view.findByText('Recorded output');
+      await openSteps(user, /\b3 steps$/);
+      const view = await openStep(user, first);
+      const firstStep = within(await view.findByRole('group', { name: 'Step 1' }));
+      expect(await firstStep.findByText('First preview')).toBeVisible();
+      await user.click(firstStep.getByRole('button', { name: 'Show the full text' }));
+      const firstText = await firstStep.findByText('Recorded output');
       await user.click(view.getByRole('button', { name: 'Load later' }));
       const middle = await view.findByText('Middle command');
       expect(
@@ -554,7 +663,7 @@ describe('TW4FIX2 independent behavior regressions', () => {
     }
   );
 
-  it('opens the next step link in the same phone Thread after closing All activity', async () => {
+  it('opens the next step link in the same phone Thread after closing the steps', async () => {
     width = 360;
     const f = timelineFixture();
     const turn = allocateEntityId('tu');
@@ -579,18 +688,16 @@ describe('TW4FIX2 independent behavior regressions', () => {
           )
     );
     const user = userEvent.setup();
-    await user.click(await screen.findByRole('button', { name: 'All activity' }));
-    await screen.findByRole('dialog', { name: 'Steps' });
+    await openSteps(user, /\b1 step$/);
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     view.change({ anchor: { kind: 'item', itemId: step.id } });
     const sheet = await screen.findByRole('dialog', { name: 'Steps' });
-    await waitFor(() =>
-      expect(document.activeElement).toContainElement(within(sheet).getByText('Linked command'))
-    );
+    await waitFor(() => expect(stepRow(step)).toHaveFocus());
+    expect(sheet).toContainElement(stepRow(step));
   });
 
-  it('R5 renders a Level-2 command preview and the run’s plan preview', async () => {
+  it('shows a command preview and the steps of a large plan without its JSON', async () => {
     const f = timelineFixture(),
       turn = allocateEntityId('tu');
     const loaded = f.command(turn, 'Complete command proves the page arrived');
@@ -603,19 +710,18 @@ describe('TW4FIX2 independent behavior regressions', () => {
       side: 'head',
       truncated: true,
     };
-    const plan = f.detail(
-      f.item(turn, {
-        type: 'plan',
-        title: 'Large plan',
-        summary: 'Inspect the recorded inputs',
-        steps: [{ id: 's', title: 'Inspect inputs', status: 'pending' }],
-      })
-    );
+    const planBody = f.item(turn, {
+      type: 'plan',
+      title: 'Large plan',
+      summary: 'Inspect the recorded inputs. '.repeat(240),
+      steps: [{ id: 's', title: 'Inspect inputs', status: 'completed' }],
+    });
+    const plan = f.detail(planBody);
     plan.detail = {
       kind: 'preview',
       field: 'json',
-      text: 'Retained large plan preview',
-      sizeBytes: 6000,
+      text: '{"title":"Large plan",',
+      sizeBytes: new TextEncoder().encode(JSON.stringify(planBody)).length,
       side: 'head',
       truncated: true,
     };
@@ -626,11 +732,17 @@ describe('TW4FIX2 independent behavior regressions', () => {
         input.view === 'items'
           ? f.page([], { view: 'items', items: [f.detail(loaded), command] })
           : f.page(runs),
-      { props: { lens: 'full' } }
+      { body: planBody }
     );
-    await screen.findByText('Complete command proves the page arrived');
-    expect.soft(screen.queryByText('Retained large command output preview')).toBeVisible();
-    expect.soft(screen.queryByText('Retained large plan preview')).toBeVisible();
+    const user = userEvent.setup();
+    await waitFor(() => expect(screen.getByText('Plan')).toBeVisible());
+    expect(document.body).not.toHaveTextContent(plan.detail.text);
+    await openSteps(user, /\b2 steps$/);
+    expect(await screen.findByRole('list', { name: 'Plan' })).toHaveTextContent('Inspect inputs');
+    expect(document.body).not.toHaveTextContent(plan.detail.text);
+    const details = await openStep(user, command);
+    expect(await details.findByText('Complete command proves the page arrived')).toBeVisible();
+    expect(details.getByText('Retained large command output preview')).toBeVisible();
   });
 
   it.each([false, true])(

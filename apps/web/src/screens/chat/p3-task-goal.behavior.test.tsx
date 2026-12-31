@@ -503,7 +503,10 @@ describe('P3 Assistant composer', () => {
       "We couldn't confirm OpenKit received this. Check."
     );
     expect(input).toBeDisabled();
-    expect(screen.queryByRole('button', { name: 'Discard draft' })).not.toBeInTheDocument();
+    // Discard draft is in this menu.
+    expect(
+      screen.getByRole('button', { name: 'Add artifact or upload attachment' })
+    ).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Check' }));
@@ -651,7 +654,10 @@ describe('P3 Assistant composer', () => {
       "We couldn't confirm OpenKit received this. Check."
     );
     expect(input).toBeDisabled();
-    expect(screen.queryByRole('button', { name: 'Discard draft' })).not.toBeInTheDocument();
+    // Discard draft is in this menu.
+    expect(
+      screen.getByRole('button', { name: 'Add artifact or upload attachment' })
+    ).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: 'Check' }));
@@ -716,7 +722,10 @@ describe('P3 Assistant composer', () => {
 
       await user.type(input, ' additional unsent text');
       expect(input).toHaveValue('Original send');
-      expect(screen.queryByRole('button', { name: 'Discard draft' })).not.toBeInTheDocument();
+      // Discard draft is in this menu.
+      expect(
+        screen.getByRole('button', { name: 'Add artifact or upload attachment' })
+      ).toBeDisabled();
 
       resolveRetry(
         chatResponse(ASSISTANT_THREAD_ID, ASSISTANT_THREAD_ID, ASSISTANT_TARGET.targetRef)
@@ -2295,7 +2304,7 @@ describe('Thread route activity beyond the first navigation page', () => {
     renderAt(`/w/${WORKSPACE_ID}/t/${GOAL_THREAD_ID}`, client);
 
     const message = await screen.findByText("Couldn't open this Thread.");
-    expect(screen.queryByRole('group', { name: 'Timeline view' })).not.toBeInTheDocument();
+    expect(document.querySelector('[data-timeline-scroll]')).toBeNull();
     expect(client.operations['goal.read']).not.toHaveBeenCalled();
     const alert = message.closest('[role="alert"]') as HTMLElement;
     reads.failing = false;

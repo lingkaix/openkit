@@ -399,6 +399,7 @@ export function AdministrationScreen() {
                 administrationThread.isSuccess ? (
                   <Card className="max-h-[420px] overflow-y-auto">
                     <ThreadStream
+                      hostFailureTurnId={failedTurn?.id}
                       workspaceId={quickChat.id}
                       threadId={threadId}
                       readOnly={connection.failed}

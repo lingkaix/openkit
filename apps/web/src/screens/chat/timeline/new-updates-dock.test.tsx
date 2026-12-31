@@ -50,17 +50,19 @@ describe('new updates dock', () => {
     vi.stubGlobal('IntersectionObserver', StubObserver);
   });
 
-  it('places the new-updates control outside the scrolling entries', () => {
+  it('shows one control outside the scrolling entries: new updates, else the way to the end', () => {
     const host = document.createElement('div');
     host.setAttribute('data-new-updates-dock', 'bar');
     document.body.appendChild(host);
-    render(scroll({ host, count: 3, showJump: true }));
+    const view = render(scroll({ host, count: 3, showJump: true }));
     const pill = screen.getByRole('button', { name: '↓ 3 new' });
     expect(pill.closest('[data-new-updates-dock]')).toBe(host);
     expect(pill.closest('[data-timeline-scroll]')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Jump to latest' })).toBeNull();
+    view.rerender(scroll({ host, count: 0, showJump: true }));
+    expect(screen.queryByRole('button', { name: /new$/ })).toBeNull();
     const jump = screen.getByRole('button', { name: 'Jump to latest' });
-    expect(jump.closest('[data-timeline-scroll]')).not.toBeNull();
-    expect(jump.className).toContain('sticky');
+    expect(jump.closest('[data-new-updates-dock]')).toBe(host);
     host.remove();
   });
 

@@ -119,7 +119,7 @@ async function loadEarlierMember(
   });
   expect(continuation?.view).toBeUndefined();
   await waitFor(() => expect(memberIds(container)).toEqual([fixture.earlier.id]));
-  expect(within(planSection(container)).getByText('Earlier canonical member')).toBeVisible();
+  expect(within(planSection(container)).getByText('Used a tool')).toBeVisible();
 }
 
 describe('TW-INTERVAL independent ownership and cursor regressions', () => {

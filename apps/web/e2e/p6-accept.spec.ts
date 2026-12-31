@@ -3,6 +3,7 @@ import {
   ListHumanAttentionResponseSchema,
   OPERATION_DEFINITIONS,
   type OperationId,
+  THREAD_TIMELINE_PLACEMENT,
   ThreadDashboardResponseSchema,
   ThreadTimelineResponseSchema,
   type TimelineItem,
@@ -17,6 +18,7 @@ import {
   toolResult,
 } from '../../nanocore/src/test-support/outside-host.js';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
+import { hitArea, withCoarsePointer } from './_lib/hit-area.js';
 import {
   type IsolatedWebStack,
   ownerCookie,
@@ -57,6 +59,7 @@ async function fixture(
     live?: boolean;
     paging?: boolean;
     interrupted?: boolean;
+    summarized?: boolean;
     padding?: boolean;
   } = {}
 ) {
@@ -174,7 +177,7 @@ async function fixture(
     id: value.id,
     turnId: value.turnId,
     type: value.type,
-    placement: value.type === 'command-execution' ? 'step' : 'narrative',
+    placement: THREAD_TIMELINE_PLACEMENT[value.type],
     status: value.status,
     createdAt: value.createdAt,
     completedAt: value.completedAt ?? null,
@@ -211,7 +214,6 @@ async function fixture(
     narrative: [
       detail(human),
       detail(claim),
-      detail(generated),
       ...(options.needs && question ? [detail(question)] : []),
       ...(state.steer ? [state.steer] : []),
     ],
@@ -220,12 +222,17 @@ async function fixture(
     finalItemId: claim.id,
     narrativeCursor: null,
     statistics: {
-      steps: 1,
+      steps: options.summarized ? 2 : 1,
       failedStepCount: 0,
       failedCommandCount: 0,
       filesChanged: 0,
       messages: 2,
-      itemCounts: { 'command-execution': 1, 'user-message': 1, 'assistant-message': 1 },
+      itemCounts: {
+        'command-execution': 1,
+        'user-message': 1,
+        'assistant-message': 1,
+        ...(options.summarized ? { 'context-summary': 1 } : {}),
+      },
       coverage: 'complete',
     },
     interruptedBy: { visibility: 'available', actor: null },
@@ -398,7 +405,9 @@ async function fixture(
                   mainRun(),
                   ...(state.later ? [newer] : []),
                 ],
-            items: itemView ? [detail(step)] : [],
+            items: itemView
+              ? [detail(step), ...(options.summarized ? [detail(generated)] : [])]
+              : [],
             beforeCursor: options.paging && !itemView ? 'p6-older' : null,
             afterCursor: options.paging && !itemView ? 'p6-newer' : null,
             itemWindow: null,
@@ -452,13 +461,14 @@ async function tabTo(page: Page, target: Locator) {
   }
   await expect(target).toBeFocused();
 }
-async function thumb(locator: Locator) {
-  const box = await locator.boundingBox();
-  console.log('P6 thumb', await locator.textContent(), JSON.stringify(box));
+/** The action is where a thumb reaches it, and large enough for a finger. */
+async function thumb(page: Page, action: Locator) {
+  const box = await action.boundingBox();
   expect(box).not.toBeNull();
   expect(box!.y).toBeGreaterThanOrEqual(740 * 0.6);
-  expect(box!.height).toBeGreaterThanOrEqual(44);
-  expect(box!.width).toBeGreaterThanOrEqual(44);
+  const target = await withCoarsePointer(page, () => hitArea(action));
+  expect(target.height).toBeGreaterThanOrEqual(44);
+  expect(target.width).toBeGreaterThanOrEqual(44);
 }
 
 test('reads the request, collapsed work and answer in order with one composer row', async ({
@@ -466,12 +476,12 @@ test('reads the request, collapsed work and answer in order with one composer ro
 }) => {
   const f = await open(page);
   const request = page.getByText(f.humanText, { exact: true });
-  const steps = page.getByRole('button', { name: /^1 steps/ }).first();
+  const steps = page.getByRole('button', { name: /\b1 step$/ }).first();
   const answer = page.getByText(CLAIM, { exact: true });
   for (const width of [1280, 390, 360]) {
     await page.setViewportSize({ width, height: 844 });
     await expect(steps).toHaveAttribute('aria-expanded', 'false');
-    await expect(page.getByText('printf release-ready')).toBeHidden();
+    await expect(page.getByText('Ran a command')).toBeHidden();
     await expect
       .poll(
         async () =>
@@ -501,42 +511,24 @@ test('reads the request, collapsed work and answer in order with one composer ro
   await steps.focus();
   await page.keyboard.press('Enter');
   const sheet = page.getByRole('dialog', { name: 'Steps', exact: true });
-  await expect(sheet.getByText('printf release-ready')).toBeVisible();
+  await expect(sheet.getByText('Ran a command')).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(steps).toBeFocused();
 });
 
-test('the phone shortcut reopens All activity after Escape returns to Summary', async ({
-  page,
-}) => {
-  await page.setViewportSize({ width: 390, height: 844 });
-  const f = await open(page);
-  const summary = page.getByRole('button', { name: 'Timeline view: Summary' });
-  await summary.click();
-  await page.getByRole('menuitem', { name: 'All activity' }).click();
-  const sheet = page.getByRole('dialog', { name: 'Steps', exact: true });
-  await expect(sheet).toBeVisible();
-  await page.keyboard.press('Escape');
-  await expect(sheet).toBeHidden();
-  await expect(summary).toBeVisible();
-  await page.keyboard.press('Control+Shift+4');
-  await expect(sheet.getByText('printf release-ready')).toBeVisible();
-  expect(f.faults).toEqual([]);
-});
-
-test('P6 two-deep Steps to Inspector Back and focus restoration', async ({ page }) => {
+test('P6 two-deep Steps to Run details Back and focus restoration', async ({ page }) => {
   await page.setViewportSize({ width: 360, height: 740 });
   const f = await open(page);
-  const fold = page.getByRole('button', { name: /^1 steps/ }).first();
+  const fold = page.getByRole('button', { name: /\b1 step$/ }).first();
   await fold.click();
   const steps = page.getByRole('dialog', { name: 'Steps', exact: true });
   await expect(steps).toBeVisible();
-  const inspect = steps.getByRole('button', { name: 'Inspect', exact: true });
+  const inspect = steps.getByRole('button', { name: /Ran a command/ });
   await expect(inspect).toBeVisible();
   await inspect.click();
-  await expect(page.getByRole('dialog', { name: 'Inspector', exact: true })).toBeVisible();
+  await expect(page.getByRole('dialog', { name: 'Run details', exact: true })).toBeVisible();
   await page.goBack();
-  await expect(page.getByRole('dialog', { name: 'Inspector', exact: true })).toBeHidden();
+  await expect(page.getByRole('dialog', { name: 'Run details', exact: true })).toBeHidden();
   await expect(steps).toBeVisible();
   await expect(inspect).toBeFocused();
   await page.goBack();
@@ -554,8 +546,8 @@ test('P6 unconditional live phone Steer in the thumb zone', async ({ page }) => 
   const stop = page.getByRole('button', { name: 'Stop run', exact: true });
   await expect(steer).toBeVisible();
   await expect(stop).toBeVisible();
-  await thumb(steer);
-  await thumb(stop);
+  await thumb(page, steer);
+  await thumb(page, stop);
   await expect(steer).toBeEnabled();
   await steer.click();
   await expect
@@ -575,12 +567,14 @@ test('P6 unconditional live phone Stop in the thumb zone', async ({ page }) => {
   const stop = page.getByRole('button', { name: 'Stop run', exact: true });
   await expect(stop).toBeVisible();
   await expect(stop).toBeEnabled();
-  await thumb(stop);
-  page.on('dialog', (dialog) => dialog.accept());
+  await thumb(page, stop);
   await stop.click();
-  // Accommodate the existing DOM or native confirmation; never branch on live-control presence.
-  const confirm = page.getByRole('dialog').or(page.getByRole('alertdialog'));
-  if (await confirm.isVisible()) await confirm.getByRole('button', { name: /Stop/ }).click();
+  const question = page.getByRole('dialog', { name: 'Stop this run?' });
+  await question.getByRole('button', { name: 'Keep running', exact: true }).click();
+  await expect(question).toBeHidden();
+  expect(f.calls.some((c) => c.name === 'turn.interrupt')).toBe(false);
+  await stop.click();
+  await question.getByRole('button', { name: 'Stop run', exact: true }).click();
   await expect
     .poll(() => f.calls.some((c) => c.name === 'turn.interrupt' && c.input.turnId === f.turnId))
     .toBe(true);
@@ -602,9 +596,8 @@ test('P6 assembled S1 feed articles and axe', async ({ page }) => {
 
 test('P6 assembled S2 Needs you decision sheet axe and keyboard trap', async ({ page }) => {
   const f = await open(page, { needs: true });
-  await expect(page.getByRole('region', { name: 'Needs you', exact: true })).toBeVisible();
   await page.setViewportSize({ width: 360, height: 740 });
-  await page.locator('[data-phone-bar]').click();
+  await page.getByRole('button', { name: /^Review: / }).click();
   const decision = page.getByRole('dialog', { name: 'Decision', exact: true });
   await expect(decision).toBeVisible();
   for (let count = 0; count < 12; count += 1) {
@@ -615,8 +608,8 @@ test('P6 assembled S2 Needs you decision sheet axe and keyboard trap', async ({ 
   expect(f.faults).toEqual([]);
 });
 
-test('P6 keyboard paging keeps focus and reaches Needs you', async ({ page }) => {
-  const f = await open(page, { needs: true, paging: true });
+test('keyboard paging keeps focus and reaches the question through Needs you', async ({ page }) => {
+  const f = await open(page, { needs: true, paging: true, padding: true });
   const earlier = page.getByRole('button', { name: 'Load earlier', exact: true });
   const later = page.getByRole('button', { name: 'Load later', exact: true });
   await expect(earlier).toBeAttached();
@@ -631,19 +624,24 @@ test('P6 keyboard paging keeps focus and reaches Needs you', async ({ page }) =>
   await expect(page.getByText('Later recorded release context', { exact: true })).toBeAttached();
   await expect(later).toBeEnabled();
   await expect.soft(later).toBeFocused();
+  // With the question out of view, the page points to it.
+  const question = page.locator(`#timeline-item-${f.questionId}`);
+  await expect(question).toBeAttached();
+  await page.locator('[data-timeline-scroll]').hover();
+  await page.mouse.wheel(0, -10_000);
+  await expect(question).not.toBeInViewport();
   const need = page
     .getByRole('region', { name: 'Needs you', exact: true })
-    .getByRole('button')
-    .first();
+    .getByRole('button', { name: /Which summary tone should the Worker use/ });
+  await expect(need).toBeVisible();
   await tabTo(page, need);
   await page.keyboard.press('Enter');
-  await expect(page.locator(`#timeline-item-${f.questionId}`)).toBeFocused();
+  await expect(question).toBeFocused();
   expect(f.faults).toEqual([]);
 });
 
 test('P6 timeline shortcuts move focus and open keyboard help', async ({ page }) => {
   const f = await open(page, { needs: true });
-  await expect(page.getByRole('region', { name: 'Needs you', exact: true })).toBeVisible();
   await page.keyboard.press('Control+Shift+1');
   await expect(page.locator(`#timeline-item-${f.questionId}`)).toBeFocused();
   await page.keyboard.press('Control+Shift+2');
@@ -670,18 +668,8 @@ for (const theme of ['light', 'dark']) {
       theme
     );
     const f = await open(page, { interrupted: true });
-    await page
-      .getByRole('button', { name: /^All activity/ })
-      .first()
-      .click();
-    await expect(page.getByText(GENERATED, { exact: true })).toBeVisible();
     const human = page.getByText(f.humanText, { exact: true });
     const claim = page.getByText(CLAIM, { exact: true });
-    const fact = page
-      .locator('p[data-voice="fact"]')
-      .filter({ hasText: 'from the run record' })
-      .first();
-    const generated = page.locator('[data-voice="derived"]').filter({ hasText: GENERATED }).first();
     const outcome = page
       .locator('p[data-invariant="true"]')
       .filter({ hasText: /^Stopped$/ })
@@ -714,17 +702,12 @@ for (const theme of ['light', 'dark']) {
           line: Number.parseFloat(s.lineHeight),
           weight: Number(s.fontWeight),
           background: s.backgroundColor,
-          border: s.borderLeftStyle,
-          borderWidth: Number.parseFloat(s.borderLeftWidth),
-          numeric: s.fontVariantNumeric,
           max: s.maxWidth,
         };
       });
     const styles = {
       human: await measure(human),
       claim: await measure(claim),
-      fact: await measure(fact),
-      generated: await measure(generated),
     };
     const raised = await page.evaluate(() => {
       const sample = document.createElement('span');
@@ -745,12 +728,6 @@ for (const theme of ['light', 'dark']) {
     expect.soft(styles.claim.font).toBe(16);
     expect.soft(styles.claim.line).toBe(24);
     expect.soft(styles.claim.surface).toBe('rgba(0, 0, 0, 0)');
-    expect.soft(styles.fact.font).toBe(14);
-    expect.soft(styles.fact.numeric).toContain('tabular-nums');
-    expect.soft(styles.fact.border).toBe('solid');
-    expect.soft(styles.fact.borderWidth).toBeGreaterThan(0);
-    expect.soft(styles.generated.border).toBe('dotted');
-    await expect(generated.getByText('Generated', { exact: true })).toBeVisible();
     await expect(outcome).toBeVisible();
     const outcomeStyle = await measure(outcome);
     console.log('P6 outcome', theme, JSON.stringify(outcomeStyle));
@@ -765,10 +742,6 @@ test('P6 rendered Work copy excludes identifiers enums digests and internal word
   page,
 }) => {
   const f = await open(page, { needs: true });
-  await expect(page.getByRole('button', { name: 'Summary', exact: true })).toHaveAttribute(
-    'aria-pressed',
-    'true'
-  );
   // This disclosure is genuinely available in Work. Scan its rendered content, not hidden text.
   const history = page.getByText('Covered history range', { exact: true });
   if (await history.isVisible()) await history.click();
@@ -917,71 +890,31 @@ test('paging keeps a subsequent keyboard focus choice after the earlier response
   }
 });
 
-test('Work is identifier-safe and every offered history disclosure is meaningful', async ({
+test('the feed shows no identifiers, and Run details say what a generated summary covers', async ({
   page,
 }) => {
-  const f = await open(page);
+  const f = await open(page, { summarized: true });
   const user = page.getByText(f.humanText, { exact: true });
   await expect(user).toBeVisible();
   await user.evaluate((node) => {
     (node as HTMLElement).dataset.authoredMessage = 'true';
   });
-  for (const lens of ['Summary', 'All activity']) {
-    await page.getByRole('button', { name: lens, exact: true }).click();
-    await expect(page.getByRole('button', { name: lens, exact: true })).toHaveAttribute(
-      'aria-pressed',
-      'true'
-    );
-    const generated = page.locator('[data-voice="derived"]').filter({ hasText: GENERATED }).first();
-    const disclosures = generated.locator('details');
-    const count = await disclosures.count();
-    for (let index = 0; index < count; index += 1) {
-      const disclosure = disclosures.nth(index);
-      if (!(await disclosure.isVisible())) continue;
-      if (!(await disclosure.evaluate((node) => (node as HTMLDetailsElement).open)))
-        await disclosure.locator(':scope > summary').click();
-      const body = await renderedCopy(disclosure, true);
-      const boundaries =
-        body.text.includes(f.range.firstItemId) && body.text.includes(f.range.lastItemId);
-      const coverageCount =
-        new RegExp(`\\b${f.range.itemCount}\\b`).test(body.text) &&
-        /\b(messages?|records?|entries|replies|history)\b/i.test(body.text);
-      const summary =
-        (await disclosure.locator(':scope > summary').textContent())
-          ?.replace(/\s+/g, ' ')
-          .trim()
-          .toLowerCase() ?? '';
-      const rangeProse =
-        body.text.toLowerCase() !== summary &&
-        body.text.split(/\s+/).length >= 3 &&
-        /\b(earlier|covered|history|range|messages?|replies|through|from)\b/i.test(body.text);
-      const usefulLink = body.links.some(
-        (link) =>
-          link.href.trim() !== '' &&
-          link.href.trim() !== '#' &&
-          !/^javascript:/i.test(link.href) &&
-          /\b(history|range|messages?|earlier|covered)\b/i.test(link.label)
-      );
-      const meaningful = boundaries || coverageCount || rangeProse || usefulLink;
-      expect
-        .soft(
-          meaningful,
-          `${lens}: an offered covered-history disclosure needs useful range content or navigation`
-        )
-        .toBe(true);
-    }
-    // A view may simply omit the control. No existence/count assertion forces one implementation.
-    if (lens === 'Summary') {
-      const product = await renderedCopy(page.getByRole('main'));
-      const raw =
-        product.text.match(
-          /\b(?:ws|th|tu|it|usr|as|agent|apr|mat|art|rev|cap)_[a-z0-9_-]{8,}|\bsha256:[a-f0-9]{64}\b/gi
-        ) ?? [];
+  const product = await renderedCopy(page.getByRole('main'));
+  expect
+    .soft(
+      product.text.match(
+        /\b(?:ws|th|tu|it|usr|as|agent|apr|mat|art|rev|cap)_[a-z0-9_-]{8,}|\bsha256:[a-f0-9]{64}\b/gi
+      ) ?? []
+    )
+    .toEqual([]);
+  expect.soft(product.text).not.toContain(GENERATED);
 
-      expect.soft(raw).toEqual([]);
-      expect.soft(product.text).not.toContain(f.range.firstItemId);
-      expect.soft(product.text).not.toContain(f.range.lastItemId);
-    }
-  }
+  await page.getByRole('button', { name: 'Details', exact: true }).last().click();
+  const details = page.getByRole('complementary', { name: 'Run details' });
+  await expect(details.getByText(GENERATED, { exact: true })).toBeVisible();
+  await details.getByText('Covered history range', { exact: true }).click();
+  await expect(
+    details.getByText(`${f.range.itemCount} earlier messages are in this range.`)
+  ).toBeVisible();
   expect(f.faults).toEqual([]);
 });

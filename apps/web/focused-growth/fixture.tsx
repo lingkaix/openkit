@@ -11,7 +11,7 @@ function Fixture() {
   const [height, setHeight] = useState(500);
   window.growAbove = () => setHeight(637);
   return (
-    <div data-timeline-lens="work">
+    <div>
       <div data-timeline-scroll style={{ height: 300, width: 340, overflow: 'auto' }}>
         <TimelineScroll
           topEntryId="visible-run"

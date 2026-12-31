@@ -2,10 +2,14 @@ import { fireEvent, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { page, renderStream, run, segment, step, transport } from './__fixtures__/interval';
 
+/** The steps that this interval shows, by the record that each row stands for. */
 function members(stepId: string) {
   const segment = document.querySelector<HTMLElement>(`[data-plan-segment="${stepId}"]`);
   if (!segment) throw new Error(`Missing interval ${stepId}`);
-  return [...segment.querySelectorAll<HTMLElement>('[data-plan-member]')];
+  return [...segment.querySelectorAll<HTMLElement>('[data-plan-member]')].map((row) => {
+    expect(row).toHaveTextContent('Used a tool');
+    return row.dataset.planMember;
+  });
 }
 
 /** One virtual click on the live button. React Aria treats detail 0 as a single press. */
@@ -27,11 +31,7 @@ describe('finished plan intervals use firstPublicationSequence', () => {
     await screen.findByRole('button', { name: 'Collect quotes · 2 steps' });
     activate('Collect quotes · 2 steps');
     await waitFor(() => expect(members('collect')).toHaveLength(2));
-    expect(members('collect').map((node) => node.textContent)).toEqual([
-      expect.stringContaining('First call'),
-      expect.stringContaining('Previewed step'),
-    ]);
-    expect(screen.queryByText('Outside call')).not.toBeInTheDocument();
+    expect(members('collect')).toEqual([first.id, preview.id]);
     expect(document.querySelector(`[data-plan-member="${outside.id}"]`)).toBeNull();
     expect(screen.queryByText('Interval members are unavailable.')).not.toBeInTheDocument();
     expect(screen.queryByText('These counts are incomplete.')).not.toBeInTheDocument();
@@ -60,10 +60,8 @@ describe('finished plan intervals use firstPublicationSequence', () => {
     await screen.findByRole('button', { name: 'Publish notes · 1 steps' });
     activate('Publish notes · 1 steps');
     await waitFor(() => expect(members('publish')).toHaveLength(1));
-    expect(members('format')[0]).toHaveTextContent('Revised formatter');
-    expect(members('publish')[0]).toHaveTextContent('Ship the note');
-    expect(members('publish')[0]).not.toHaveTextContent('Revised formatter');
-    expect(members('format')[0]).not.toHaveTextContent('Ship the note');
+    expect(members('format')).toEqual([revised.id]);
+    expect(members('publish')).toEqual([shipped.id]);
     expect(screen.queryByText('These counts are incomplete.')).not.toBeInTheDocument();
     expect(screen.queryByText('Interval members are unavailable.')).not.toBeInTheDocument();
   });
@@ -80,8 +78,7 @@ describe('finished plan intervals use firstPublicationSequence', () => {
     await screen.findByRole('button', { name: 'Place calls · 2 steps' });
     activate('Place calls · 2 steps');
     await waitFor(() => expect(members('place')).toHaveLength(1));
-    expect(members('place')[0]).toHaveTextContent('Placed call');
-    expect(screen.queryByText('Unplaced call')).not.toBeInTheDocument();
+    expect(members('place')).toEqual([placed.id]);
     expect(document.querySelector(`[data-plan-member="${unplaced.id}"]`)).toBeNull();
     expect(screen.getByRole('button', { name: 'Place calls · 2 steps' })).toBeVisible();
     expect(screen.getByText('These counts are incomplete.')).toBeVisible();
@@ -99,16 +96,14 @@ describe('finished plan intervals use firstPublicationSequence', () => {
     await screen.findByRole('button', { name: 'Walk the log · 1 steps' });
     activate('Walk the log · 1 steps');
     await waitFor(() => expect(members('walk')).toHaveLength(1));
-    expect(members('walk')[0]).toHaveTextContent('Visible step');
+    expect(members('walk')).toEqual([visible.id]);
     expect(screen.getByText('These counts are incomplete.')).toBeVisible();
-    expect(screen.queryByText('Hidden step')).not.toBeInTheDocument();
     const before = fixture.reads.length;
     activate('Load later');
     await waitFor(() => expect(fixture.reads.length).toBeGreaterThan(before));
     const read = fixture.reads.at(-1);
     expect(read?.cursor).toBe('later-steps');
     expect(read?.view).toBeUndefined();
-    expect(screen.queryByText('Hidden step')).not.toBeInTheDocument();
-    expect(members('walk')).toHaveLength(1);
+    expect(members('walk')).toEqual([visible.id]);
   });
 });

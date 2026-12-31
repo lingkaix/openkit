@@ -411,11 +411,9 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
     await expect(input).toBeVisible({ timeout: 20_000 });
     await input.fill(NOTE);
     await expect(page.getByText("This worker can't take notes while running.")).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Keep draft', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Stop run', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Steer', exact: true })).toHaveCount(0);
     await expect(page.getByText(RAW_REASON)).toHaveCount(0);
-    await page.getByRole('button', { name: 'Keep draft', exact: true }).click();
     await expect(input).toHaveValue(NOTE);
     expect(steered).toEqual(manualSteers);
   } finally {

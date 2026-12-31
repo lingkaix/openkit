@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
+import { stopTheRun } from '../../test/stop-run';
 import { useWorkspaceStore } from '../workspace-store';
 import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from '../workspace-sync/__fixtures__/ordinary-diff';
 import { chatKeys, threadRouteState } from './data';
@@ -1372,7 +1373,7 @@ describe('chat starter (board 01)', () => {
     );
     expect(startTurn).not.toHaveBeenCalled();
     // Navigated into the thread screen (its index toggle is present).
-    expect(await screen.findByRole('group', { name: 'Timeline view' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: THREAD.name })).toBeInTheDocument();
     expect(getThread).toHaveBeenCalledWith({
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       threadId: 'th_00000000-0000-75c2-bada-0a01c17d153e',
@@ -1907,7 +1908,6 @@ describe('chat thread (boards 02/03)', () => {
   });
 
   it('responds to an inline approval', async () => {
-    localStorage.setItem('openkit.timeline.lens', 'full');
     const user = userEvent.setup();
     const respondApproval = vi.fn().mockResolvedValue({});
     const client = makeClient(
@@ -2372,7 +2372,6 @@ describe('chat thread (boards 02/03)', () => {
   });
 
   it('renders every non-secret Gate question and submits one complete answer map', async () => {
-    localStorage.setItem('openkit.timeline.lens', 'full');
     const user = userEvent.setup();
     const answerUserInput = vi.fn().mockResolvedValue({
       requestId: 'uir1',
@@ -2960,6 +2959,44 @@ describe('thread lifecycle and attribution (S7)', () => {
     expect(await screen.findByText('Archived')).toBeInTheDocument();
   });
 
+  it('asks before it stops a run, and never stops a later run with the answer for an earlier one', async () => {
+    const user = userEvent.setup();
+    const interruptTurn = vi.fn().mockReturnValue(new Promise(() => {}));
+    let turn: typeof ACTIVE_TURN = ACTIVE_TURN;
+    const client = makeClient(
+      { 'turn.interrupt': interruptTurn },
+      { 'thread.dashboard': vi.fn(async () => ({ turns: [turn] })) }
+    );
+    const queryClient = renderApp(
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Stop run' }));
+    const question = await screen.findByRole('dialog', { name: 'Stop this run?' });
+    expect(question).toHaveTextContent(
+      'Finished steps and their effects stay. The step in progress is cut short.'
+    );
+    await user.click(within(question).getByRole('button', { name: 'Keep running' }));
+    await waitFor(() => expect(question).not.toBeInTheDocument());
+    expect(interruptTurn).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Stop run' }));
+    expect(await screen.findByRole('dialog', { name: 'Stop this run?' })).toBeVisible();
+    turn = { ...ACTIVE_TURN, id: 'tu_00000000-0000-7da3-a7fc-80982f9b2999' };
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Stop this run?' })).not.toBeInTheDocument()
+    );
+    expect(interruptTurn).not.toHaveBeenCalled();
+
+    await stopTheRun(user);
+    expect(interruptTurn).toHaveBeenCalledOnce();
+    expect(interruptTurn.mock.calls[0]?.[0]).toMatchObject({ turnId: turn.id });
+  });
+
   it('does not project interruption until Core returns the interrupted turn', async () => {
     const user = userEvent.setup();
     const interruptResult = deferred<Record<string, unknown>>();
@@ -2998,7 +3035,7 @@ describe('thread lifecycle and attribution (S7)', () => {
       client
     );
 
-    await user.click(await screen.findByRole('button', { name: 'Stop run' }));
+    await stopTheRun(user);
     expect(interruptTurn).toHaveBeenCalledWith({
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
@@ -3106,7 +3143,7 @@ describe('thread lifecycle and attribution (S7)', () => {
       } else if (command === 'archive') {
         await chooseFromMore(user, 'Archive thread');
       } else {
-        await user.click(await screen.findByRole('button', { name: 'Stop run' }));
+        await stopTheRun(user);
       }
 
       const expectedArgs =
@@ -3295,7 +3332,7 @@ describe('thread lifecycle and attribution (S7)', () => {
       } else if (command === 'archive') {
         await chooseFromMore(user, 'Archive thread');
       } else {
-        await user.click(await screen.findByRole('button', { name: 'Stop run' }));
+        await stopTheRun(user);
       }
 
       const workspaceAArgs =
@@ -3331,7 +3368,7 @@ describe('thread lifecycle and attribution (S7)', () => {
       } else if (command === 'archive') {
         await chooseFromMore(user, 'Archive thread');
       } else {
-        await user.click(await screen.findByRole('button', { name: 'Stop run' }));
+        await stopTheRun(user);
       }
 
       const workspaceBArgs =
@@ -3470,7 +3507,7 @@ describe('thread lifecycle and attribution (S7)', () => {
       client
     );
 
-    await user.click(await screen.findByRole('button', { name: 'Stop run' }));
+    await stopTheRun(user);
     expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't stop this run.");
     expect(interruptTurn).toHaveBeenNthCalledWith(1, {
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
@@ -3492,7 +3529,7 @@ describe('thread lifecycle and attribution (S7)', () => {
 
     await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Stop run' }));
+    await stopTheRun(user);
     expect(interruptTurn).toHaveBeenNthCalledWith(2, {
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
@@ -3621,7 +3658,7 @@ describe('thread lifecycle and attribution (S7)', () => {
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       client
     );
-    await user.click(await screen.findByRole('button', { name: 'Stop run' }));
+    await stopTheRun(user);
 
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent("Couldn't stop this run.");
@@ -3663,11 +3700,12 @@ describe('thread lifecycle and attribution (S7)', () => {
         client
       );
 
-      await screen.findByRole('button', { name: 'Inspect' });
-      const work = document.querySelector('[data-timeline-lens="work"]');
-      expect(work?.textContent ?? '').not.toContain(actorId);
-      await user.click(screen.getByRole('button', { name: 'Inspect' }));
-      const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+      await screen.findByRole('button', { name: 'Details' });
+      const work = document.querySelector('[data-timeline-scroll]');
+      expect(work).not.toBeNull();
+      expect(work?.textContent).not.toContain(actorId);
+      await user.click(screen.getByRole('button', { name: 'Details' }));
+      const inspector = await screen.findByRole('complementary', { name: 'Run details' });
       expect(within(inspector).getByText(actorId)).toBeInTheDocument();
       expect(setupDiagnosticsOperation).not.toHaveBeenCalled();
     }
@@ -5097,7 +5135,6 @@ describe('open thread external activity', () => {
   )(
     'says that the state cannot be read after a $status refresh with Items=$hasItems until retry succeeds',
     async ({ status, hasItems }) => {
-      localStorage.setItem('openkit.timeline.lens', 'full');
       const user = userEvent.setup();
       const initialDashboard = {
         pendingRequests: [
@@ -5446,7 +5483,6 @@ describe('open thread external activity', () => {
       makeClient({ 'thread.items': listThreadItems }, { 'thread.dashboard': getThreadDashboard })
     );
     await user.click(await screen.findByRole('button', { name: 'Load earlier' }));
-    await user.click(await screen.findByRole('button', { name: 'Earlier notes (1)' }));
     expect(await screen.findByText('EARLIER_PAGE_GROK')).toBeInTheDocument();
     expect(screen.getByText('On it — gathering the details.')).toBeInTheDocument();
     const scroller = screen.getByText('EARLIER_PAGE_GROK').closest('.overflow-y-auto');
@@ -5688,8 +5724,8 @@ describe('task thread (board 04)', () => {
     });
     expect(within(article).getByText(INITIATING_OBJECTIVE)).toBeVisible();
     expect(within(article).queryByText(INITIATING_REQUEST_TEXT)).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Inspect' }));
-    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+    await user.click(screen.getByRole('button', { name: 'Details' }));
+    const inspector = await screen.findByRole('complementary', { name: 'Run details' });
     const preview = [...inspector.querySelectorAll('pre')].find(
       (node) => node.textContent === INITIATING_REQUEST_TEXT
     );
@@ -5860,8 +5896,8 @@ describe('task thread (board 04)', () => {
     expect(within(self).getByText(INITIATING_OBJECTIVE)).toBeVisible();
     expect(within(agent).getByText(INITIATING_OBJECTIVE)).toBeVisible();
     expect(within(self).queryByText(INITIATING_REQUEST_TEXT)).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Inspect' }));
-    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+    await user.click(screen.getByRole('button', { name: 'Details' }));
+    const inspector = await screen.findByRole('complementary', { name: 'Run details' });
     const bodies = [...inspector.querySelectorAll('pre')].map((node) => node.textContent);
     expect(bodies).toContain(INITIATING_REQUEST_TEXT);
     expect(bodies).toContain(`${INITIATING_REQUEST_TEXT}\n`);
@@ -6110,8 +6146,8 @@ describe('conversation artifact inspection', () => {
         }),
       })
     );
-    await user.click(await screen.findByRole('button', { name: 'Inspect' }));
-    const panel = await screen.findByRole('complementary', { name: 'Inspector' });
+    await user.click(await screen.findByRole('button', { name: 'Details' }));
+    const panel = await screen.findByRole('complementary', { name: 'Run details' });
     expect(await within(panel).findByText('Saved output · Version 1')).toBeInTheDocument();
     expect(within(panel).getAllByText('Saved output · Version 1')).toHaveLength(1);
     expect(within(panel).getAllByText('Saved output · Version 2')).toHaveLength(1);
@@ -6146,9 +6182,9 @@ describe('conversation artifact inspection', () => {
     });
     expect(within(dialog).getByText('Version 1')).toBeInTheDocument();
     await user.click(within(dialog).getByRole('button', { name: 'Close' }));
-    await user.click(screen.getByRole('button', { name: 'Inspect' }));
+    await user.click(screen.getByRole('button', { name: 'Details' }));
     await user.click(
-      within(screen.getByRole('complementary', { name: 'Inspector' })).getByRole('button', {
+      within(screen.getByRole('complementary', { name: 'Run details' })).getByRole('button', {
         name: 'View content',
       })
     );
@@ -6476,20 +6512,20 @@ it('closes the inspector from inside and returns focus to its toggle', async () 
       'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
     })
   );
-  const toggle = await screen.findByRole('button', { name: 'Inspect' });
+  const toggle = await screen.findByRole('button', { name: 'Details' });
   await user.click(toggle);
-  const panel = await screen.findByRole('complementary', { name: 'Inspector' });
+  const panel = await screen.findByRole('complementary', { name: 'Run details' });
   expect(panel).toHaveClass('w-full', '@min-[47rem]/thread:w-60');
-  const close = within(panel).getByRole('button', { name: 'Close inspector' });
+  const close = within(panel).getByRole('button', { name: 'Close run details' });
   expect(close).toHaveClass('ok-action-icon');
   close.focus();
-  expect(screen.queryByRole('tooltip', { name: 'Close inspector' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('tooltip', { name: 'Close run details' })).not.toBeInTheDocument();
   await user.click(close);
-  expect(screen.queryByRole('complementary', { name: 'Inspector' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('complementary', { name: 'Run details' })).not.toBeInTheDocument();
   expect(toggle).toHaveFocus();
   expect(toggle).toHaveAttribute('aria-expanded', 'false');
   await user.click(toggle);
-  expect(screen.getByRole('complementary', { name: 'Inspector' })).toBeInTheDocument();
+  expect(screen.getByRole('complementary', { name: 'Run details' })).toBeInTheDocument();
   expect(toggle).toHaveAttribute('aria-expanded', 'true');
 });
 

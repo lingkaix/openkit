@@ -5,7 +5,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { testEntityId } from '../../../../nanocore/src/test-support/entity-ids.js';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
@@ -251,12 +251,6 @@ const besideTheTimeline = (text: RegExp | string) =>
   screen.queryAllByText(text).filter((node) => !node.closest('[data-timeline-scroll]'));
 
 describe('task runtime activity', () => {
-  beforeEach(() => {
-    localStorage.setItem('openkit.timeline.lens', 'full');
-  });
-  afterEach(() => {
-    localStorage.removeItem('openkit.timeline.lens');
-  });
   it.each([true, false])(
     'locates only a retained Turn from the current authorized Thread: %s',
     async (present) => {
@@ -361,8 +355,8 @@ describe('inspected Turn Skill supply', () => {
       })
     );
 
-    await user.click(await screen.findByRole('button', { name: 'Inspect' }));
-    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+    await user.click(await screen.findByRole('button', { name: 'See details' }));
+    const inspector = await screen.findByRole('complementary', { name: 'Run details' });
     const supply = await within(inspector).findByRole('region', { name: 'Skills supplied' });
 
     expect(within(supply).getByText('openkit-ops')).toBeInTheDocument();
@@ -381,8 +375,8 @@ describe('inspected Turn Skill supply', () => {
     const list = vi.fn().mockResolvedValue({ items: [latestStart] });
     const { queryClient } = renderTask(makeClient({ 'environment.snapshot-list': list }));
 
-    await user.click(await screen.findByRole('button', { name: 'Inspect' }));
-    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+    await user.click(await screen.findByRole('button', { name: 'See details' }));
+    const inspector = await screen.findByRole('complementary', { name: 'Run details' });
     expect(await within(inspector).findByText('openkit-ops')).toBeInTheDocument();
 
     list.mockRejectedValueOnce(
@@ -411,8 +405,8 @@ describe('inspected Turn Skill supply', () => {
     const list = vi.fn().mockResolvedValue({ items: [] });
     renderTask(makeClient({ 'environment.snapshot-list': list }));
 
-    await user.click(await screen.findByRole('button', { name: 'Inspect' }));
-    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+    await user.click(await screen.findByRole('button', { name: 'See details' }));
+    const inspector = await screen.findByRole('complementary', { name: 'Run details' });
     await waitFor(() => expect(list).toHaveBeenCalled());
 
     expect(within(inspector).queryByRole('region', { name: 'Skills supplied' })).toBeNull();
@@ -437,7 +431,7 @@ describe('the header of a Thread', () => {
       expect(items[index]).toHaveAccessibleName(name);
     });
     await user.click(items[2]!);
-    expect(await screen.findByRole('complementary', { name: 'Inspector' })).toBeVisible();
+    expect(await screen.findByRole('complementary', { name: 'Run details' })).toBeVisible();
 
     await user.click(more);
     await user.click(await screen.findByRole('menuitem', { name: 'Keyboard help' }));
@@ -457,27 +451,32 @@ describe('the header of a Thread', () => {
         }
       )
     );
-    await screen.findByText('Run accepted');
+    await screen.findByText('Start the worker task.');
     expect(besideTheTimeline(/Finished|Idle|^Failed$/)).toEqual([]);
   });
 });
 
 describe('task turn failure (dashboard reload)', () => {
-  it('says once, at the run that failed, what went wrong, and does not retry', async () => {
+  it('says once, at the run that failed, that it failed, keeps the raw error in the run details, and does not retry', async () => {
+    const user = userEvent.setup();
     const { client } = renderTask(makeClient());
 
-    expect(await screen.findByText(FAILURE_MESSAGE)).toBeInTheDocument();
-    expect(screen.getByRole('alert')).toHaveTextContent(FAILURE_MESSAGE);
-    expect(besideTheTimeline(FAILURE_MESSAGE)).toEqual([]);
-    expect(within(headerOfThread()).getByText('Failed')).toBeInTheDocument();
-    expect(screen.getByText('Run accepted')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(MISSING_ERROR_FALLBACK);
+    expect(screen.getAllByText(MISSING_ERROR_FALLBACK)).toHaveLength(1);
+    expect(besideTheTimeline(MISSING_ERROR_FALLBACK)).toEqual([]);
+    expect(within(headerOfThread()).queryByText('Failed')).not.toBeInTheDocument();
+    expect(screen.queryByText(FAILURE_MESSAGE)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
-    await waitFor(() => expect(client.operations['turn.start']).not.toHaveBeenCalled());
+
+    await user.click(screen.getByRole('button', { name: 'See details' }));
+    const details = await screen.findByRole('complementary', { name: 'Run details' });
+    expect(within(details).getByText(FAILURE_MESSAGE)).toBeVisible();
+    expect(client.operations['turn.start']).not.toHaveBeenCalled();
     expect(client.operations['conversation.submit']).not.toHaveBeenCalled();
     expect(client.operations['task.start']).not.toHaveBeenCalled();
   });
 
-  it('shows the server owner error and only its inspect action', async () => {
+  it('shows the server owner error once, and its inspect action only in the run details', async () => {
     const user = userEvent.setup();
     const summary = 'OpenKit could not finish this run because a system operation failed.';
     const turn = ProductTurnSchema.parse({
@@ -510,19 +509,51 @@ describe('task turn failure (dashboard reload)', () => {
       )
     );
 
-    expect(await screen.findByRole('link', { name: 'Inspect this run' })).toHaveAttribute(
-      'href',
-      expect.stringContaining(`turn=${FAILED_DASHBOARD_TURN.id}`)
-    );
+    expect(await screen.findByRole('alert')).toHaveTextContent(summary);
     expect(screen.getAllByText(summary)).toHaveLength(1);
+    expect(screen.queryByRole('link', { name: 'Inspect this run' })).not.toBeInTheDocument();
     expect(besideTheTimeline(summary)).toEqual([]);
     expect(screen.queryByText(FAILURE_MESSAGE)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
 
-    await user.click(screen.getAllByRole('button', { name: 'Inspect' })[0]!);
-    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+    await user.click(screen.getByRole('button', { name: 'See details' }));
+    const inspector = await screen.findByRole('complementary', { name: 'Run details' });
     expect(within(inspector).getByText(summary)).toBeInTheDocument();
-    expect(within(inspector).getByRole('link', { name: 'Inspect this run' })).toBeInTheDocument();
+    expect(within(inspector).getByRole('link', { name: 'Inspect this run' })).toHaveAttribute(
+      'href',
+      expect.stringContaining(`turn=${FAILED_DASHBOARD_TURN.id}`)
+    );
+  });
+
+  it.each([
+    ['failed', 'worker_governance_turn_failed'],
+    ['interrupted', 'worker_outcome_unknown'],
+  ] as const)('shows one unknown result for a run reported as %s', async (status, code) => {
+    const summary = 'OpenKit lost the connection to the outside system.';
+    const turn = ProductTurnSchema.parse({
+      ...FAILED_DASHBOARD_TURN,
+      status,
+      error: {
+        code,
+        message: FAILURE_MESSAGE,
+        presentation: { class: 'unknown-outcome', summary, actions: [] },
+      },
+    });
+    renderTask(
+      makeClient(
+        {},
+        { 'thread.dashboard': vi.fn().mockResolvedValue({ thread: THREAD, turns: [turn] }) }
+      )
+    );
+    const message = "This did not finish. We can't tell whether it changed anything.";
+    expect(await screen.findByRole('alert')).toHaveTextContent(message);
+    expect(screen.getAllByText(message)).toHaveLength(1);
+    expect(screen.queryByText(summary)).not.toBeInTheDocument();
+    const run = document.querySelector<HTMLElement>('[data-timeline-entry]');
+    expect(run).toContainElement(screen.getByRole('alert'));
+    expect(run).not.toHaveTextContent(/stopped|failed/i);
+    expect(screen.queryByText('Failed')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
   });
 
   it('keeps an unclassified owner error neutral and invents no action', async () => {
@@ -542,26 +573,8 @@ describe('task turn failure (dashboard reload)', () => {
       )
     );
 
-    const owner = await screen.findByText(summary);
-    expect(owner.closest('[data-owner-error="unclassified"]')).not.toBeNull();
+    expect(await screen.findByRole('alert')).toHaveTextContent(summary);
     expect(screen.queryByRole('link', { name: 'Inspect this run' })).not.toBeInTheDocument();
-    expect(screen.queryByText(FAILURE_MESSAGE)).not.toBeInTheDocument();
-  });
-
-  it('does not treat a completed dashboard Turn with an accepted status item as failed', async () => {
-    renderTask(
-      makeClient(
-        {},
-        {
-          'thread.dashboard': vi
-            .fn()
-            .mockResolvedValue({ thread: THREAD, turns: [COMPLETED_DASHBOARD_TURN] }),
-        }
-      )
-    );
-
-    expect(await screen.findByText('Run accepted')).toBeInTheDocument();
-    expect(screen.queryByText('Failed')).not.toBeInTheDocument();
     expect(screen.queryByText(FAILURE_MESSAGE)).not.toBeInTheDocument();
   });
 
@@ -588,8 +601,9 @@ describe('task turn failure (dashboard reload)', () => {
       )
     );
 
-    const failure = await screen.findByText(HISTORICAL_FAILURE_MESSAGE);
-    expect(screen.getByRole('alert')).toHaveTextContent(HISTORICAL_FAILURE_MESSAGE);
+    const failure = await screen.findByRole('alert');
+    expect(failure).toHaveTextContent(MISSING_ERROR_FALLBACK);
+    expect(screen.queryByText(HISTORICAL_FAILURE_MESSAGE)).not.toBeInTheDocument();
     expect(screen.queryByText('Failed')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
     expect(screen.getByText('Start the earlier worker task.')).toBeInTheDocument();
@@ -599,7 +613,8 @@ describe('task turn failure (dashboard reload)', () => {
         Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
     expect(
-      failure.compareDocumentPosition(screen.getByText('Run 2')) & Node.DOCUMENT_POSITION_FOLLOWING
+      failure.compareDocumentPosition(screen.getByText('Continue after the failure.')) &
+        Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
   });
 
@@ -637,11 +652,11 @@ describe('task turn failure (dashboard reload)', () => {
     const second = screen.getByText('Start the worker task.');
     expect(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(
-      second.compareDocumentPosition(screen.getByText('Run accepted')) &
-        Node.DOCUMENT_POSITION_FOLLOWING
-    ).toBeTruthy();
-    expect(screen.getAllByText(HISTORICAL_FAILURE_MESSAGE)).toHaveLength(1);
-    expect(screen.getAllByText(FAILURE_MESSAGE)).toHaveLength(1);
+      screen
+        .getAllByRole('alert')
+        .map((alert) => alert.closest('[data-timeline-entry]')?.getAttribute('data-timeline-entry'))
+        .sort()
+    ).toEqual([HISTORICAL_FAILED_TURN.id, FAILED_DASHBOARD_TURN.id].sort());
     expect(screen.queryByText('Failed')).not.toBeInTheDocument();
   });
 
@@ -657,10 +672,8 @@ describe('task turn failure (dashboard reload)', () => {
       )
     );
 
-    expect(await screen.findByText(FAILURE_MESSAGE)).toBeInTheDocument();
-    expect(screen.getByRole('alert')).toHaveTextContent(FAILURE_MESSAGE);
-    expect(besideTheTimeline(FAILURE_MESSAGE)).toEqual([]);
-    expect(within(headerOfThread()).getByText('Failed')).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(MISSING_ERROR_FALLBACK);
+    expect(besideTheTimeline(MISSING_ERROR_FALLBACK)).toEqual([]);
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
     expect(screen.queryByText('Done')).not.toBeInTheDocument();
   });
@@ -690,7 +703,8 @@ describe('task turn failure (dashboard reload)', () => {
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
     expect(screen.getByText('Done')).toBeInTheDocument();
     expect(
-      failure.compareDocumentPosition(screen.getByText('Run 2')) & Node.DOCUMENT_POSITION_FOLLOWING
+      failure.compareDocumentPosition(screen.getByText('Continue after the failure.')) &
+        Node.DOCUMENT_POSITION_FOLLOWING
     ).toBeTruthy();
   });
 });

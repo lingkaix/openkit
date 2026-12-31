@@ -51,7 +51,6 @@ export function SteerFixtureScreen() {
             mode: 'keep-draft',
             turnId: TURN_ID,
             consequence: steerCopy.unqualified,
-            actionLabel: steerCopy.keepDraft,
           }}
           phoneRun={
             stopped

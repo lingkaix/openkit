@@ -409,25 +409,18 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
       await expect(page.getByText('Live note from Ada').first()).toBeVisible({ timeout: 20_000 });
       await expect(page.getByText(/no activity for/)).toHaveCount(0);
       if (viewport.width < 800) {
-        await expect(
-          page.getByRole('button', { name: /Work is waiting · 2 needs you/ })
-        ).toBeVisible();
+        // One question is in view. The page points to the other one, which it has not loaded.
+        await expect(page.getByRole('button', { name: /\b1 needs you/ })).toBeVisible();
       } else {
         await expect(page.getByText(/Waiting for you · 2 decisions/).first()).toBeVisible();
       }
       await expect(page.getByText(questionText).first()).toBeVisible();
 
-      const mark = page.getByRole('button', { name: 'Mark read', exact: true });
       // The page keeps the place where the person left this Task until the person moves the timeline.
       const scroller = page.locator('[data-timeline-scroll]');
       await scroller.hover();
       await page.mouse.wheel(0, -10_000);
-      await expect(mark).toBeInViewport({ ratio: 1 });
-      await expect(mark).toBeEnabled();
-      await mark.click({ trial: true });
-      const markBox = await mark.boundingBox();
-      expect(markBox).not.toBeNull();
-      expect(markBox!.x + markBox!.width / 2).toBeLessThan(viewport.width * 0.4);
+      await expect(page.getByRole('button', { name: 'Mark read', exact: true })).toHaveCount(0);
       await page.screenshot({ path: join(shotsDir, `${viewport.name}-bar.png`), fullPage: false });
 
       if (viewport.width < 800) {
@@ -482,7 +475,7 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
         )
         .toBeGreaterThan(48);
       revealNew = true;
-      await expect(page.getByRole('button', { name: /↓ \d+ new/ })).toBeVisible({
+      await expect(page.getByRole('button', { name: '1 new reply', exact: true })).toBeVisible({
         timeout: 15_000,
       });
       const overlaps = await page.evaluate(() => {
@@ -515,15 +508,17 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
       expect(overlaps).toBe(false);
       await page.screenshot({ path: join(shotsDir, `${viewport.name}-pill.png`), fullPage: false });
 
-      const openAll = page.getByRole('button', { name: 'Open all steps' });
+      const openAll = page.getByRole('button', {
+        name: viewport.width === 360 ? /\b501 steps\b/ : 'Open all steps',
+      });
       await openAll.scrollIntoViewIfNeeded();
       await openAll.focus();
       await page.keyboard.press('Enter');
       const steps = page.getByRole('dialog', { name: 'Steps' });
       await expect(steps).toBeVisible();
       await expect(page.getByRole('dialog', { name: 'Open all steps' })).toHaveCount(0);
-      await expect(page.getByRole('button', { name: 'Close inspector' })).toHaveCount(0);
-      await expect(steps.getByText('Step 1')).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Close run details' })).toHaveCount(0);
+      await expect(steps.locator('.ok-step').first()).toBeVisible();
       await page.screenshot({
         path: join(shotsDir, `${viewport.name}-steps.png`),
         fullPage: false,

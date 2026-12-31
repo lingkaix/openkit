@@ -291,14 +291,13 @@ function mount(
 
 afterEach(() => {
   cleanup();
-  localStorage.removeItem('openkit.timeline.lens');
   vi.unstubAllGlobals();
 });
 
-it('keeps identifiers and banned words out of the Goal screen in Work', async () => {
+it('keeps identifiers and banned words out of the Goal screen', async () => {
   mount();
   expect(await screen.findByRole('region', { name: 'Goal board' })).toBeVisible();
-  await waitFor(() => expect(document.querySelector('[data-timeline-lens="work"]')).not.toBeNull());
+  await waitFor(() => expect(document.querySelector('.ok-timeline')).not.toBeNull());
   expect(lintCopyText(document.body.textContent ?? '')).toEqual([]);
   expect(document.body.textContent).not.toMatch(/usr_|th_|tu_|sha256:/);
 });
@@ -317,9 +316,13 @@ it('merges the Goal and Task Needs you rows and labels each Task', async () => {
   const user = userEvent.setup();
   const board = await screen.findByRole('region', { name: 'Goal board' });
   const summary = await screen.findByRole('button', { name: /3 need you/ });
-  const lens = await screen.findByRole('group', { name: 'Timeline view' });
+  const timeline = await waitFor(() => {
+    const scroll = document.querySelector('.ok-timeline');
+    if (!scroll) throw new Error('The timeline is not shown yet.');
+    return scroll;
+  });
   expect(board.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  expect(summary.compareDocumentPosition(lens) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(summary.compareDocumentPosition(timeline) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   await user.click(summary);
   const needs = screen.getByRole('region', { name: timelineCopy.needsYouRegion });
   expect(within(needs).getByRole('button', { name: /Review the release change/ })).toBeVisible();

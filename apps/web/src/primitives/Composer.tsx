@@ -35,12 +35,14 @@ import {
 } from '../screens/chat/timeline/draft-undo';
 import { SteerOutcome } from '../screens/chat/timeline/SteerOutcome';
 import { steerCopy } from '../screens/chat/timeline/steer';
+import { ActionButton } from './ActionButton';
 import { Button } from './Button';
 import { Dialog as ConfirmationDialog, DialogFooter, Modal } from './Dialog';
 import { Icon } from './Icon';
 import { Picker as FieldSelect } from './Picker';
+import { StopRunButton, type StopRunProps } from './StopRunButton';
 import { InlineAlert } from './states';
-import { useSteerController } from './steer-context';
+import { type SteerLiveMode, useSteerController } from './steer-context';
 import { appendTranscript, VoiceInputControl, type VoiceTranscribe } from './voice-input';
 
 /** New-Turn submit owned by the mounted Composer. It never follows the form into steer. */
@@ -196,26 +198,9 @@ export interface ComposerProps {
     transcribe?: VoiceTranscribe;
     unavailableReason?: string | null;
   };
-  /**
-   * Task run controls. Steer sends into the running run. Keep draft does not send.
-   * Absent means ordinary Send.
-   */
-  liveInput?: {
-    mode: 'steer' | 'keep-draft';
-    turnId: string;
-    consequence: string;
-    actionLabel: string;
-  };
+  liveInput?: SteerLiveMode;
   /** Phone-only controls for the current run. Task steering uses liveInput. */
-  phoneRun?: {
-    stop?: {
-      label: string;
-      pending: boolean;
-      consequence: string;
-      waitReason: string;
-      onStop: () => void;
-    };
-  };
+  phoneRun?: { stop?: StopRunProps };
 }
 
 const selectionRow = 'mt-2 flex min-w-0 gap-1.5 overflow-x-auto overflow-y-hidden border-0 p-0';
@@ -385,6 +370,7 @@ export function Composer({
     : (holdSubmit ??
       (assistantMissing && !assistantNotice ? 'The Assistant is not available.' : undefined));
   const assistantAdmitted = variant !== 'assistant' || selectedTarget?.kind === 'assistant';
+  const hasDraft = Boolean(value.trim() || selectedArtifacts.length || files.length);
   const canSubmit =
     !disabled &&
     !voiceBusy &&
@@ -392,7 +378,7 @@ export function Composer({
     !pending &&
     environmentReady &&
     assistantAdmitted &&
-    Boolean(value.trim() || selectedArtifacts.length || files.length) &&
+    hasDraft &&
     selectedTarget?.availability === 'available' &&
     (!logicalModelId || selectedTarget.logicalModels.some((model) => model.id === logicalModelId));
   const steerApi = useSteerController();
@@ -865,6 +851,22 @@ export function Composer({
                   }}
                 />
               ) : null}
+              {!isSubmitting &&
+              !pending &&
+              !steerPending &&
+              !frozenRequest &&
+              fileHandoff === null &&
+              (value.trim() || files.length || selectedArtifacts.length) ? (
+                <ActionButton
+                  isQuiet
+                  onPress={() => {
+                    setAttachmentsOpen(false);
+                    discardCurrentDraft();
+                  }}
+                >
+                  Discard draft
+                </ActionButton>
+              ) : null}
             </Dialog>
           </Popover>
         </DialogTrigger>
@@ -916,22 +918,6 @@ export function Composer({
             />
           ) : null}
         </div>
-        {!isSubmitting &&
-        !pending &&
-        !steerPending &&
-        !frozenRequest &&
-        fileHandoff === null &&
-        (value.trim() || files.length || selectedArtifacts.length) ? (
-          <button
-            type="button"
-            aria-label="Discard draft"
-            title="Discard draft"
-            onClick={discardCurrentDraft}
-            className="flex size-control-md shrink-0 items-center justify-center rounded-full text-fg-muted hover:bg-overlay focus-visible:outline-2 focus-visible:outline-focus"
-          >
-            <Icon name="close" size="sm" />
-          </button>
-        ) : null}
         {voice && !frozenRequest && !isSubmitting && !pending && !steerPending ? (
           <VoiceInputControl
             transcribe={voice.transcribe}
@@ -943,6 +929,7 @@ export function Composer({
             }}
           />
         ) : null}
+        {phoneRun?.stop ? <StopRunButton {...phoneRun.stop} /> : null}
         {live ? null : (
           <AriaButton
             type="submit"
@@ -954,7 +941,11 @@ export function Composer({
           </AriaButton>
         )}
       </div>
-      {live ? (
+      {live?.mode === 'keep-draft' ? (
+        <p className="mt-2 text-sm text-fg-muted">
+          {hasDraft ? live.consequence : 'You can send when this run ends.'}
+        </p>
+      ) : live ? (
         <div
           className="mt-2 flex max-w-full flex-wrap items-center justify-between gap-2 [&>p:first-child]:min-w-32 [&>p:first-child]:flex-1"
           data-composer-action={live.mode}
@@ -962,7 +953,7 @@ export function Composer({
           <p id="steer-consequence" className="text-sm text-fg-muted wrap-anywhere">
             {live.consequence}
           </p>
-          {live?.mode === 'steer' && steerExtras ? (
+          {steerExtras ? (
             <div className="flex flex-col items-start gap-2">
               <p id="steer-inapplicable" className="break-words text-base leading-normal">
                 {steerCopy.inapplicable}
@@ -977,7 +968,7 @@ export function Composer({
               {steerCopy.sending}
             </p>
           ) : null}
-          {steerApi?.failure && live?.mode === 'steer' ? (
+          {steerApi?.failure ? (
             <SteerOutcome
               onReplay={steerApi.replay}
               receipt={{
@@ -989,44 +980,14 @@ export function Composer({
               }}
             />
           ) : null}
-          <div className="flex justify-end">
-            {live.mode === 'steer' ? (
-              <button
-                type="submit"
-                className="min-h-11 rounded-full bg-accent px-3 text-sm font-bold text-on-accent disabled:bg-disabled-bg disabled:text-disabled-fg"
-                disabled={!canSteer}
-                aria-describedby={steerExtras ? 'steer-inapplicable' : 'steer-consequence'}
-              >
-                {live.actionLabel}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="min-h-11 rounded-full border border-border px-3 text-sm font-bold text-fg"
-                aria-describedby="steer-consequence"
-                onClick={() => textareaRef.current?.focus()}
-              >
-                {live.actionLabel}
-              </button>
-            )}
-          </div>
-        </div>
-      ) : null}
-      {phoneRun?.stop ? (
-        <div className="mt-2 flex items-center justify-between gap-2">
-          <p id="composer-stop-why" role="status" className="text-xs text-fg-muted">
-            {phoneRun.stop.pending ? phoneRun.stop.waitReason : phoneRun.stop.consequence}
-          </p>
-          <Button
-            variant="negative"
-            fillStyle="outline"
-            className="min-h-11 shrink-0"
-            isDisabled={phoneRun.stop.pending}
-            aria-describedby="composer-stop-why"
-            onPress={phoneRun.stop.onStop}
+          <button
+            type="submit"
+            className="min-h-11 rounded-full bg-accent px-3 text-sm font-bold text-on-accent disabled:bg-disabled-bg disabled:text-disabled-fg"
+            disabled={!canSteer}
+            aria-describedby={steerExtras ? 'steer-inapplicable' : 'steer-consequence'}
           >
-            {phoneRun.stop.label}
-          </Button>
+            {live.actionLabel}
+          </button>
         </div>
       ) : null}
       <Modal

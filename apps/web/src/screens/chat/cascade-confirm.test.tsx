@@ -8,6 +8,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { boardDefaults } from '../../test/goal-fixtures';
+import { stopTheRun } from '../../test/stop-run';
 import { CascadeImpactList } from './CascadeImpactList';
 
 const WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
@@ -448,8 +449,7 @@ describe('CascadeImpactList (#978)', () => {
     );
 
     const user = userEvent.setup();
-    const stopButton = await screen.findByRole('button', { name: 'Stop run' });
-    await user.click(stopButton);
+    await stopTheRun(user);
 
     await waitFor(() => {
       expect(turnInterrupt).toHaveBeenCalledWith(

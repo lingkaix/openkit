@@ -9,6 +9,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { READ_STATE_CHUNK, readThreadWindowState } from './ThreadReadReceipts';
 import { ThreadStream } from './ThreadStream';
+import {
+  Harness,
+  ITEM,
+  message,
+  page,
+  queryOwner,
+  THREAD,
+  TURN,
+  client as timelineClient,
+  WS,
+} from './timeline/__fixtures__/tw57fix';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -396,4 +407,114 @@ describe('windowed thread.read-state', () => {
     }
     expect(calls.length).toBeGreaterThan(0);
   });
+});
+
+function unreadAnswer(preview = false) {
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+  vi.stubGlobal('matchMedia', () => ({
+    matches: false,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  vi.stubGlobal(
+    'IntersectionObserver',
+    class {
+      private notify: IntersectionObserverCallback;
+      constructor(notify: IntersectionObserverCallback) {
+        this.notify = notify;
+      }
+      observe(target: Element) {
+        if (target.textContent?.trim() === 'Answer behind the sheet') {
+          this.notify(
+            [{ target, isIntersecting: true, intersectionRatio: 1 } as IntersectionObserverEntry],
+            this as unknown as IntersectionObserver
+          );
+        }
+      }
+      disconnect() {}
+      unobserve() {}
+    }
+  );
+  const mark = vi.fn(async () => ({ scope: 'window', acknowledgedItemIds: [ITEM] }));
+  const cache = queryOwner();
+  const text = 'Answer behind the sheet';
+  const answer = page(text);
+  if (preview) {
+    answer.runs[0]!.narrative[0]!.detail = {
+      kind: 'preview',
+      field: 'text',
+      text: 'Answer',
+      truncated: true,
+      sizeBytes: text.length,
+      side: 'head',
+    };
+  }
+  const api = timelineClient({
+    'thread.timeline': async () => answer,
+    'conversation.navigation': async () => ({
+      items: [{ thread: { id: THREAD }, unreadCount: 1 }],
+      nextCursor: null,
+    }),
+    'thread.item-body': async () => ({
+      workspaceId: WS,
+      threadId: THREAD,
+      turnId: TURN,
+      item: message(text),
+    }),
+    'thread.read-state': async () => ({
+      scope: 'window',
+      readItemIds: [],
+      unreadItemIds: mark.mock.calls.length ? [] : [ITEM],
+    }),
+    'thread.mark-read': mark,
+  });
+  const stream = (inspectTurnId: string | null) => (
+    <Harness api={api} cache={cache}>
+      <ThreadStream
+        workspaceId={WS}
+        threadId={THREAD}
+        mode="task"
+        sheets={{
+          phone: true,
+          inspectTurnId,
+          stepsTurnId: null,
+          decisionId: null,
+          under: null,
+          open: vi.fn(),
+          close: vi.fn(),
+        }}
+      />
+    </Harness>
+  );
+  return { stream, cache, mark };
+}
+
+it('keeps an answer unread behind phone run details until it is revealed', async () => {
+  const { stream, cache, mark } = unreadAnswer();
+  const view = render(stream(TURN));
+  await screen.findByText('Answer behind the sheet');
+  await userEvent.setup().click(await screen.findByRole('button', { name: 'Expand' }));
+  await screen.findByRole('button', { name: 'Mark read', hidden: true });
+  expect(mark).not.toHaveBeenCalled();
+  view.rerender(stream(null));
+  await waitFor(() =>
+    expect(mark).toHaveBeenCalledWith(expect.objectContaining({ itemIds: [ITEM] }))
+  );
+  view.unmount();
+  cache.clear();
+});
+
+it('records the displayed body of a reply expanded from a preview', async () => {
+  const { stream, cache, mark } = unreadAnswer(true);
+  const view = render(stream(null));
+  await screen.findByRole('button', { name: 'Mark read' });
+  const expand = await screen.findByRole('button', { name: 'Show the full text' });
+  expect(mark).not.toHaveBeenCalled();
+  await userEvent.click(expand);
+  await screen.findByText('Answer behind the sheet');
+  await waitFor(() =>
+    expect(mark).toHaveBeenCalledWith(expect.objectContaining({ itemIds: [ITEM] }))
+  );
+  view.unmount();
+  cache.clear();
 });

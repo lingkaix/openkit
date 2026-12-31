@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useConnection } from '../../app/core-client';
 import { ConversationLoadMore } from '../../app/Sidebar';
+import { threadActivityIcon, threadActivityLabel } from '../../app/sidebar/thread-tree';
 import {
   Button,
   Card,
@@ -10,7 +11,6 @@ import {
   EmptyState,
   Eyebrow,
   Icon,
-  type IconName,
   InlineAlert,
   ListRow,
   Page,
@@ -61,20 +61,6 @@ import { RequestDecision } from './RequestDecision';
 type ConversationItem = NonNullable<ReturnType<typeof useConversationNavigation>['data']>[number];
 type ThreadDashboard = NonNullable<ReturnType<typeof useThreadDashboard>['data']>;
 type WorkspaceCompletion = WorkspaceDashboard['recentCompletions'][number];
-
-const ACTIVITY_ICON: Record<ConversationItem['activity'], IconName> = {
-  chat: 'chat',
-  task: 'agents',
-  goal: 'goal',
-  unknown: 'info',
-};
-
-const ACTIVITY_LABEL: Record<ConversationItem['activity'], string> = {
-  chat: 'Chat',
-  task: 'Task',
-  goal: 'Goal',
-  unknown: 'Needs repair',
-};
 
 /**
  * Needs you (WP-6, board 07) — decisions and ongoing Tasks and Goals across every
@@ -621,7 +607,9 @@ function AttentionListRow({
   return (
     <div ref={opener} className="min-w-0">
       <ListRow className="flex-wrap items-start sm:items-center">
-        {activity ? <Icon name={ACTIVITY_ICON[activity]} label={ACTIVITY_LABEL[activity]} /> : null}
+        {activity ? (
+          <Icon name={threadActivityIcon(activity)} label={threadActivityLabel(activity)} />
+        ) : null}
         <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
           <h3 className="text-sm font-bold text-fg-strong">{row.title}</h3>
           {inspectOnly ? <StatusLight tone="informative">Inspection only</StatusLight> : null}
@@ -723,7 +711,9 @@ function CompletionRow({
 
   return (
     <ListRow className="flex-wrap items-start sm:items-center">
-      {activity ? <Icon name={ACTIVITY_ICON[activity]} label={ACTIVITY_LABEL[activity]} /> : null}
+      {activity ? (
+        <Icon name={threadActivityIcon(activity)} label={threadActivityLabel(activity)} />
+      ) : null}
       <div className="min-w-0 flex-1">
         <h3 title={completion.title} className="line-clamp-2 text-sm font-bold text-fg-strong">
           {completion.title}
@@ -758,7 +748,7 @@ function ConversationWorkRow({
   const threadWorkspaceId =
     item.thread.owner.kind === 'workspace' ? item.thread.owner.workspaceId : null;
   const href = threadWorkspaceId ? threadPath(threadWorkspaceId, item.thread.id) : null;
-  const title = item.thread.name ?? ACTIVITY_LABEL[item.activity];
+  const title = item.thread.name ?? threadActivityLabel(item.activity);
   const waitingToStart =
     read?.dashboard?.now?.status === 'pending' && Boolean(read.dashboard.now.startWait);
   const clock = useCorrectedTimelineNow(threadWorkspaceId, item.thread.id, waitingToStart);
@@ -767,13 +757,13 @@ function ConversationWorkRow({
 
   return (
     <ListRow className="flex-wrap items-start sm:items-center">
-      <Icon name={ACTIVITY_ICON[item.activity]} label={ACTIVITY_LABEL[item.activity]} />
+      <Icon name={threadActivityIcon(item.activity)} label={threadActivityLabel(item.activity)} />
       <div className="min-w-0 flex-1">
         <h3 title={title} className="line-clamp-2 text-sm font-bold text-fg-strong">
           {title}
         </h3>
         <p className="mt-0.5 text-xs text-fg-muted">
-          {[workspaceLabel, ACTIVITY_LABEL[item.activity], status.label, status.detail]
+          {[workspaceLabel, threadActivityLabel(item.activity), status.label, status.detail]
             .filter((part): part is string => Boolean(part))
             .join(' · ')}
         </p>

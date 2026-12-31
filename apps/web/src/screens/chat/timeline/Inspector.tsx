@@ -7,7 +7,7 @@ import { capInlineOutput, utf8ByteLength } from '../../../primitives/inline-outp
 import type { ThreadItem } from '../data';
 import { ItemView } from '../ItemView';
 import { timelineCopy } from './copy';
-import { RunEnvironment, RunStartLink } from './environment';
+import { RunEnvironment } from './environment';
 import { OwnerRunError } from './owner-error';
 import { isStepItem } from './present';
 import { auditUsageHref } from './resolve';
@@ -29,6 +29,10 @@ function scopeOf(items: readonly ThreadItem[]): { workspaceId: string; threadId:
  */
 export function Inspector({
   turnId,
+  actorName,
+  runNumber,
+  stepDetails,
+  rawError,
   items,
   interrupted,
   onClose,
@@ -44,6 +48,10 @@ export function Inspector({
   threadId = null,
 }: {
   turnId: string;
+  actorName?: string;
+  runNumber?: number;
+  stepDetails?: ReactNode;
+  rawError?: string | null;
   usage?: TimelineRunEntry['usage'];
   fallback?: TimelineRunEntry['fallback'];
   /** Server owner error for this run. Absent reads render nothing here. */
@@ -85,8 +93,8 @@ export function Inspector({
       }}
       className={
         sheet
-          ? `fixed inset-x-0 bottom-0 z-40 flex flex-col overflow-y-auto rounded-t-ok-xl border border-separator bg-layer-1 p-3 shadow-ok-modal outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus ${expanded ? 'top-0 h-full' : 'h-[60vh]'}`
-          : 'absolute inset-y-0 right-0 z-10 flex w-full shrink-0 flex-col overflow-y-auto border-l border-separator bg-layer-1 p-3 shadow-ok-menu outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus @min-[47rem]/thread:static @min-[47rem]/thread:w-60 @min-[47rem]/thread:shadow-none'
+          ? `fixed inset-x-0 bottom-0 z-40 flex flex-col overflow-y-auto rounded-t-ok-xl border border-separator bg-layer-1 p-3 shadow-ok-modal outline-none focus-visible:[&:not([data-pointer-focus])]:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus ${expanded ? 'top-0 h-full' : 'h-[60vh]'}`
+          : 'absolute inset-y-0 right-0 z-10 flex w-full shrink-0 flex-col overflow-y-auto border-l border-separator bg-layer-1 p-3 shadow-ok-menu outline-none focus-visible:[&:not([data-pointer-focus])]:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus @min-[47rem]/thread:static @min-[47rem]/thread:w-60 @min-[47rem]/thread:shadow-none'
       }
     >
       {sheet ? (
@@ -116,17 +124,15 @@ export function Inspector({
           <Icon name="close" />
         </ActionButton>
       </div>
-      {sheet ? (
-        <RunEnvironment
-          usage={usage}
-          fallback={fallback}
-          turnId={turnId}
-          workspaceId={scope?.workspaceId ?? null}
-          threadId={scope?.threadId ?? null}
-        />
-      ) : scope ? (
-        <RunStartLink {...scope} turnId={turnId} />
-      ) : null}
+      {runNumber != null ? <p className="ok-meta">Run {runNumber}</p> : null}
+      {actorName ? <p className="ok-meta">{actorName}</p> : null}
+      <RunEnvironment
+        usage={usage}
+        fallback={fallback}
+        turnId={turnId}
+        workspaceId={scope?.workspaceId ?? null}
+        threadId={scope?.threadId ?? null}
+      />
       {presentation ? <OwnerRunError presentation={presentation} /> : null}
       {scope ? (
         <TurnChangesPanel
@@ -178,17 +184,16 @@ export function Inspector({
       <section className="mt-4" aria-label={timelineCopy.rawOutputs}>
         <h3 className="text-xs font-bold text-fg">{timelineCopy.rawOutputs}</h3>
         <div className="mt-2 flex flex-col gap-3">
-          {items
-            .filter((item) => isStepItem(item))
-            .map((item) => (
-              <ItemView key={item.id} item={item} />
-            ))}
+          {stepDetails}
+          {rawError && presentation?.summary !== rawError ? rawPre('error', rawError) : null}
           {artifactCards(items).map((item) => (
             <ItemView key={item.id} item={item} />
           ))}
-          {items.map((item) => (
-            <Fragment key={item.id}>{rawOutput(item)}</Fragment>
-          ))}
+          {items
+            .filter((item) => !isStepItem(item))
+            .map((item) => (
+              <Fragment key={item.id}>{rawOutput(item)}</Fragment>
+            ))}
         </div>
       </section>
       <p className="mt-4 text-sm">
@@ -228,10 +233,24 @@ function rawPre(key: string, text: string): ReactNode {
   );
 }
 
+export function InspectorStep({ item }: { item: ThreadItem }) {
+  return (
+    <>
+      <ItemView item={item} />
+      {rawOutput(item)}
+    </>
+  );
+}
+
 function rawOutput(item: ThreadItem): ReactNode {
   if (item.type === 'user-message') return rawPre(item.id, item.text);
-  if (item.type === 'tool-call' && (item.result || item.error)) {
-    return rawPre(item.id, item.error ?? item.result ?? '');
+  if (item.type === 'tool-call') {
+    return (
+      <>
+        {item.arguments ? rawPre('input', JSON.stringify(item.arguments)) : null}
+        {item.result || item.error ? rawPre('output', item.error ?? item.result ?? '') : null}
+      </>
+    );
   }
   if (item.type === 'command-execution' && item.output) return rawPre(item.id, item.output);
   if (item.type === 'status') {

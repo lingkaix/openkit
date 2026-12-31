@@ -1,0 +1,17 @@
+[
+  {
+    "scope": "production",
+    "file": "apps/web/src/screens/chat/timeline/lens-store.ts",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "file": "apps/web/src/screens/chat/timeline/lens.ts",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "file": "apps/web/src/screens/chat/timeline/argument-digest.ts",
+    "allowedModules": []
+  }
+]

@@ -1,5 +1,6 @@
 import type { TimelineItem } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
+import type { SteerLiveMode } from '../../../primitives/steer-context';
 import { lintCopyText, timelineCopy } from './copy';
 
 /**
@@ -9,7 +10,6 @@ import { lintCopyText, timelineCopy } from './copy';
 export const steerCopy = {
   sending: 'Sending',
   steer: 'Steer',
-  keepDraft: 'Keep draft',
   check: 'Check',
   retry: 'Retry',
   clearExtras: 'Remove extra choices',
@@ -56,13 +56,6 @@ export interface SteerReceiptView {
   /** Exact text when the read included the complete message. Null when only a preview is present. */
   text: string | null;
   turnId: string;
-}
-
-export interface SteerLiveMode {
-  mode: 'steer' | 'keep-draft';
-  turnId: string;
-  consequence: string;
-  actionLabel: string;
 }
 
 const KNOWN_REASONS: Record<string, string> = {
@@ -163,7 +156,6 @@ export function composerLiveMode(input: {
     mode: 'keep-draft',
     turnId: input.runningTurnId,
     consequence: refused ? timelineCopy.keepDraft : steerCopy.unqualified,
-    actionLabel: steerCopy.keepDraft,
   };
 }
 

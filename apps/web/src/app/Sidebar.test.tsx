@@ -392,7 +392,7 @@ describe('B2 Thread rows', () => {
     expect(indicator(chat)).toEqual(['unread']);
     expect(within(rowOf(chat)).getByText('2')).toBeVisible();
     const unknown = await threadLink('Unknown row');
-    expect(unknown).toHaveAccessibleDescription('Needs repair · Idle');
+    expect(unknown).toHaveAccessibleDescription('Conversation · Idle');
     expect(indicator(unknown)).toEqual([]);
   });
 

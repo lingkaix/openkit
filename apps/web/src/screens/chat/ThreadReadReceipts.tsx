@@ -8,13 +8,11 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
 } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { ActionButton, InlineAlert } from '../../primitives';
 import { chatKeys, type ThreadItem, useConversationNavigation } from './data';
-import { timelineCopy } from './timeline/copy';
-import { ShortcutActionButton } from './timeline/shortcut-controls';
-
 /** Server window for one thread.read-state call. Larger loaded sets are chunked. */
 export const READ_STATE_CHUNK = 200;
 
@@ -115,9 +113,13 @@ export function useThreadUnreadIds(
 }
 
 /** Display callbacks exist only beneath the current authenticated Thread receipt read. */
-const ReadReceiptContext = createContext<{
+export const ReadReceiptContext = createContext<{
+  markAll?: { run: () => void; pending: boolean };
+  below: readonly string[];
+  feedback?: ReactNode;
   unreadIds: ReadonlySet<string>;
-  displayed: (itemId: string) => void;
+  displayed?: (itemId: string) => void;
+  trackBelow?: (id: string, belowView: boolean) => void;
 } | null>(null);
 
 /** Reads User-owned receipt state and batches actual displayed bodies without optimistic unread changes. */
@@ -127,8 +129,10 @@ export function ThreadReadReceipts({
   viewerUserId,
   items,
   disabled,
-  jump,
+  covered,
+  threadMenu,
   jumpEarlier,
+  onMarkAll,
   children,
 }: {
   workspaceId: string | null;
@@ -136,8 +140,10 @@ export function ThreadReadReceipts({
   viewerUserId: string | null | undefined;
   items: readonly ThreadItem[];
   disabled: boolean;
-  jump?: () => void;
+  covered?: boolean;
+  threadMenu?: boolean;
   jumpEarlier?: () => void;
+  onMarkAll?: () => void;
   children: ReactNode;
 }) {
   const client = useCoreClient();
@@ -210,76 +216,93 @@ export function ThreadReadReceipts({
     () => new Set(state.isSuccess && !disabled ? state.data.unreadItemIds : []),
     [disabled, state.data, state.isSuccess]
   );
-  const context = useMemo(() => ({ unreadIds, displayed }), [unreadIds, displayed]);
+  // An unread body is not a jump target until its observer places it below the view.
+  const [belowView, setBelowView] = useState<ReadonlySet<string>>(new Set());
+  const track = useCallback((id: string, isBelow: boolean) => {
+    setBelowView((previous) => {
+      if (previous.has(id) === isBelow) return previous;
+      const next = new Set(previous);
+      if (isBelow) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+  const canMark =
+    viewerUserId &&
+    !disabled &&
+    (unreadIds.size > 0 || countLabel || (!threadMenu && exactUnread == null));
+  function markAll() {
+    mark.mutate(
+      {},
+      {
+        onSuccess: () => {
+          pending.current.clear();
+          failed.current = false;
+          onMarkAll?.();
+        },
+      }
+    );
+  }
+  const below = belowView.size
+    ? items
+        .filter((item) => belowView.has(item.id) && unreadIds.has(item.id))
+        .map((item) => item.id)
+    : [];
+  const feedback =
+    viewerUserId && !disabled && (state.isError || mark.isError) ? (
+      <>
+        {state.isError ? (
+          <InlineAlert message="Read state is unavailable." onRetry={() => void state.refetch()} />
+        ) : null}
+        {mark.isError ? (
+          <InlineAlert
+            message="Read state was not saved."
+            onRetry={() => {
+              failed.current = false;
+              if (pending.current.size > 0) void flush();
+              else if (mark.variables) mark.mutate(mark.variables);
+            }}
+          />
+        ) : null}
+      </>
+    ) : null;
   return (
-    <ReadReceiptContext.Provider value={context}>
-      {viewerUserId && !disabled ? (
-        <div className="sticky top-2 z-10 flex h-0">
-          <div className="flex max-w-full flex-wrap items-center gap-2 self-start rounded-ok bg-layer-1 px-2 py-1 shadow-ok-menu empty:hidden">
-            {state.isError ? (
-              <InlineAlert
-                message="Read state is unavailable."
-                onRetry={() => void state.refetch()}
-              />
-            ) : null}
-            {mark.isError ? (
-              <InlineAlert
-                message="Read state was not saved."
-                onRetry={() => {
-                  failed.current = false;
-                  if (pending.current.size > 0) void flush();
-                  else if (mark.variables) mark.mutate(mark.variables);
-                }}
-              />
-            ) : null}
-            {unreadIds.size > 0 || exactUnread == null || exactUnread > 0 ? (
-              <div data-read-dock="bar" className="flex justify-start">
-                <ActionButton
-                  isQuiet
-                  size="sm"
-                  className="self-start"
-                  isDisabled={mark.isPending}
-                  onPress={() =>
-                    mark.mutate(
-                      {},
-                      {
-                        onSuccess: () => {
-                          pending.current.clear();
-                          failed.current = false;
-                        },
-                      }
-                    )
-                  }
-                >
-                  Mark read
-                </ActionButton>
-              </div>
-            ) : null}
-            {countLabel && jumpEarlier ? (
-              <ActionButton isQuiet size="sm" onPress={jumpEarlier}>
-                {countLabel}
-              </ActionButton>
-            ) : jump && unreadIds.size > 0 ? (
-              <ShortcutActionButton
-                isQuiet
-                size="sm"
-                aria-label={timelineCopy.newSinceHere}
-                aria-keyshortcuts="Control+Shift+3"
-                onPress={jump}
-              >
-                {countLabel ?? timelineCopy.newSinceHere}
-              </ShortcutActionButton>
-            ) : countLabel ? (
-              <p className="text-xs text-fg-muted">{countLabel}</p>
-            ) : null}
-            {navigation.isSuccess && exactUnread == null ? (
-              <span
-                aria-hidden
-                data-unread="unknown"
-                className="inline-block size-1.5 rounded-full bg-fg-muted"
-              />
-            ) : null}
-          </div>
+    <ReadReceiptContext.Provider
+      value={{
+        unreadIds,
+        displayed: covered ? undefined : displayed,
+        below,
+        feedback: threadMenu ? feedback : null,
+        trackBelow: threadMenu ? track : undefined,
+        markAll: canMark ? { run: markAll, pending: mark.isPending } : undefined,
+      }}
+    >
+      {!threadMenu ? feedback : null}
+      {!threadMenu && canMark ? (
+        <div data-read-dock="bar" className="flex items-center justify-start gap-2">
+          <ActionButton
+            isQuiet
+            size="sm"
+            className="self-start"
+            isDisabled={mark.isPending}
+            onPress={markAll}
+          >
+            Mark read
+          </ActionButton>
+          {countLabel && jumpEarlier ? (
+            <ActionButton isQuiet size="sm" onPress={jumpEarlier}>
+              {countLabel}
+            </ActionButton>
+          ) : countLabel ? (
+            <p className="text-xs text-fg-muted">{countLabel}</p>
+          ) : null}
+          {navigation.isSuccess && exactUnread == null ? (
+            <span
+              aria-hidden
+              data-unread="unknown"
+              className="inline-block size-1.5 rounded-full bg-fg-muted"
+            />
+          ) : null}
         </div>
       ) : null}
       {children}
@@ -293,18 +316,26 @@ export function useDisplayedMessageBody(itemId: string) {
   const body = useRef<HTMLDivElement>(null);
   const eligible = receipt?.unreadIds.has(itemId) ?? false;
   const displayed = receipt?.displayed;
+  const trackBelow = receipt?.trackBelow;
   useEffect(() => {
     const element = body.current;
     if (!element || !eligible || !displayed || typeof IntersectionObserver === 'undefined') return;
     let observed = false;
     const observer = new IntersectionObserver((entries) => {
       if (observed || document.visibilityState !== 'visible') return;
-      if (
-        !entries.some(
-          (entry) => entry.target === element && entry.isIntersecting && entry.intersectionRatio > 0
-        )
-      )
-        return;
+      const entry = entries.findLast((candidate) => candidate.target === element);
+      if (!entry) return;
+      const visible = entry.isIntersecting && entry.intersectionRatio > 0;
+      if (trackBelow) {
+        const scroller = element.closest('[data-timeline-scroll]');
+        trackBelow(
+          itemId,
+          !visible &&
+            entry.boundingClientRect.top >=
+              (scroller?.getBoundingClientRect().bottom ?? window.innerHeight)
+        );
+      }
+      if (!visible) return;
       observed = true;
       observer.disconnect();
       displayed(itemId);
@@ -318,9 +349,11 @@ export function useDisplayedMessageBody(itemId: string) {
     observer.observe(element);
     document.addEventListener('visibilitychange', refreshVisibleBody);
     return () => {
+      observed = true;
       observer.disconnect();
+      trackBelow?.(itemId, false);
       document.removeEventListener('visibilitychange', refreshVisibleBody);
     };
-  }, [displayed, eligible, itemId]);
+  }, [displayed, eligible, itemId, trackBelow]);
   return body;
 }

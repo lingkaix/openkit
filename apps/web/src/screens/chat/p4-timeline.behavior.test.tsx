@@ -1,7 +1,7 @@
 import type { CoreClient } from '@openkit/core-client';
 import { ItemSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -400,7 +400,7 @@ function expectBefore(first: Node, second: Node) {
 
 /** The Inspector is closed until a run asks for it. */
 function detailsPanel(): HTMLElement | null {
-  return screen.queryByRole('complementary', { name: 'Inspector' });
+  return screen.queryByRole('complementary', { name: 'Run details' });
 }
 
 /** Waits for the Details panel that holds the hidden timeline steps. */
@@ -488,7 +488,7 @@ async function expectLiveApproval(surface: 'desktop' | 'phone', scroll: ReturnTy
   const details = detailsPanel();
   expect(textOutside(APPROVAL_TITLE, details).length).toBeGreaterThan(0);
   expect(textOutside(TOOL_TITLE, details)).toHaveLength(0);
-  expect(screen.getAllByRole('button', { name: '1 steps' }).length).toBeGreaterThan(0);
+  expect(screen.getAllByRole('button', { name: /1 steps?$/ }).length).toBeGreaterThan(0);
 
   await waitFor(() => expect(announcedOrScrolled(APPROVAL_TITLE, scroll)).toBe(true));
 
@@ -538,8 +538,58 @@ describe('P4 timeline disclosure', () => {
     }
   });
 
-  it('shows one progress line with elapsed time and the step title and updates it on a new tool call without a tool card', async () => {
+  it('names a waiting decision above the timeline only while its card is out of view', async () => {
+    const observers = new Set<{ notify: IntersectionObserverCallback; seen: Set<Element> }>();
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class {
+        private readonly own: { notify: IntersectionObserverCallback; seen: Set<Element> };
+        constructor(notify: IntersectionObserverCallback) {
+          this.own = { notify, seen: new Set() };
+          observers.add(this.own);
+        }
+        observe(target: Element) {
+          this.own.seen.add(target);
+        }
+        unobserve(target: Element) {
+          this.own.seen.delete(target);
+        }
+        disconnect() {
+          observers.delete(this.own);
+        }
+      }
+    );
+    try {
+      renderAt(THREAD_PATH, makeLiveApprovalClient());
+      const card = (await screen.findByText(APPROVAL_TITLE)).closest('[data-decision]')!;
+      const above = () => screen.queryByRole('region', { name: 'Needs you' });
+      await waitFor(() => expect(above()).toBeVisible(), { timeout: 8_000 });
+      const scrollCard = (isIntersecting: boolean) =>
+        act(() => {
+          for (const observer of observers)
+            if (observer.seen.has(card))
+              observer.notify(
+                [{ target: card, isIntersecting } as unknown as IntersectionObserverEntry],
+                {} as IntersectionObserver
+              );
+        });
+      scrollCard(true);
+      expect(above()).not.toBeInTheDocument();
+      expect(card).toBeVisible();
+      scrollCard(false);
+      expect(above()).toBeVisible();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('shows the current step and its elapsed time on one line of the run and updates it on a new tool call without a tool card', async () => {
     const startedAt = new Date(Date.now() - 12_000).toISOString();
+    // A step of this run cannot be older than the run.
+    const liveStep = (id: string, tool: string) => ({
+      ...toolCall(id, tool, 'in_progress'),
+      createdAt: startedAt,
+    });
     let release: (() => void) | undefined;
     // The next tool call waits until the test has seen the first line. Without this gate the
     // event can land before the first assertion runs, and the first line is already replaced.
@@ -552,7 +602,7 @@ describe('P4 timeline disclosure', () => {
         await nextSent;
         yield turnStreamEvent(1, 'item.created', {
           type: 'item-created',
-          item: toolCall(NEXT_TOOL_ITEM_ID, NEXT_TOOL_TITLE, 'in_progress'),
+          item: liveStep(NEXT_TOOL_ITEM_ID, NEXT_TOOL_TITLE),
         });
         await new Promise<void>((resolve) => {
           release = resolve;
@@ -563,11 +613,7 @@ describe('P4 timeline disclosure', () => {
     const client = makeClient({
       navigation: [navigationRow(THREAD_ID, 'Ship the notes', 'chat', 'working')],
       threadItems: vi.fn().mockResolvedValue({
-        items: [
-          userMessage(),
-          assistantMessage(),
-          toolCall(TOOL_ITEM_ID, TOOL_TITLE, 'in_progress'),
-        ],
+        items: [userMessage(), assistantMessage(), liveStep(TOOL_ITEM_ID, TOOL_TITLE)],
         nextCursor: null,
       }),
       dashboard: vi
@@ -579,39 +625,17 @@ describe('P4 timeline disclosure', () => {
     });
     renderAt(THREAD_PATH, client);
 
-    const initial = await waitFor(() => {
-      const line = screen
-        .getAllByRole('status')
-        .find((element) => element.textContent?.includes(TOOL_TITLE));
-      expect(line).toBeDefined();
-      return line as HTMLElement;
-    });
-    expect(initial).toHaveTextContent('Sam');
-    expect(initial).toHaveTextContent(/running/i);
-    expect(initial).toHaveTextContent(/\b\d+\s*(?:s|sec|secs|second|seconds)\b/i);
-    expect(
-      screen.getAllByRole('status').filter((element) => element.textContent?.includes(TOOL_TITLE))
-    ).toHaveLength(1);
+    const line = (title: string) => screen.getAllByText(new RegExp(title));
+    const lineOf = (title: string) =>
+      new RegExp(`^Using filesystem: ${title} · \\d+ (?:s|min) · \\d+ steps?$`);
+    const initial = await screen.findByRole('button', { name: lineOf(TOOL_TITLE) });
+    expect(initial.closest('[data-timeline-entry]')).toContainElement(screen.getByText(USER_TEXT));
+    expect(line(TOOL_TITLE)).toHaveLength(1);
     sendNext?.();
 
-    const updated = await waitFor(() => {
-      const line = screen
-        .getAllByRole('status')
-        .find((element) => element.textContent?.includes(NEXT_TOOL_TITLE));
-      expect(line).toBeDefined();
-      return line as HTMLElement;
-    });
-    expect(updated).toHaveTextContent('Sam');
-    expect(updated).toHaveTextContent(/running/i);
-    expect(updated).toHaveTextContent(/\b\d+\s*(?:s|sec|secs|second|seconds)\b/i);
-
-    const details = detailsPanel();
-    expect(textOutside(TOOL_TITLE, details)).toHaveLength(0);
-    const nextOutside = textOutside(NEXT_TOOL_TITLE, details);
-    expect(nextOutside.length).toBeGreaterThan(0);
-    for (const element of nextOutside) {
-      expect(element.closest('[role="status"]')).not.toBeNull();
-    }
+    await screen.findByRole('button', { name: lineOf(NEXT_TOOL_TITLE) });
+    expect(line(NEXT_TOOL_TITLE)).toHaveLength(1);
+    expect(screen.queryByText(new RegExp(TOOL_TITLE))).not.toBeInTheDocument();
     release?.();
   });
 
@@ -633,7 +657,7 @@ describe('P4 timeline disclosure', () => {
     await screen.findByText(USER_TEXT);
     expect(screen.queryByText(TOOL_TITLE)).not.toBeInTheDocument();
     const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: 'Inspect' }));
+    await user.click(screen.getByRole('button', { name: 'Details' }));
     const details = await findDetailsPanel();
     expect(within(details).getByText(TOOL_TITLE)).toBeVisible();
     expect(textOutside(TOOL_TITLE, details)).toHaveLength(0);
@@ -761,12 +785,12 @@ describe('P4 timeline disclosure', () => {
         dashboard: vi.fn().mockResolvedValue(threadDashboard()),
       })
     );
-    const showSteps = await screen.findByRole('button', { name: 'Inspect' });
+    const showSteps = await screen.findByRole('button', { name: 'Details' });
     await user.click(showSteps);
-    const steps = await screen.findByRole('complementary', { name: 'Inspector' });
+    const steps = await screen.findByRole('complementary', { name: 'Run details' });
     await waitFor(() => expect(steps).toHaveFocus());
     await user.keyboard('{Escape}');
-    expect(screen.queryByRole('complementary', { name: 'Inspector' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('complementary', { name: 'Run details' })).not.toBeInTheDocument();
     expect(showSteps).toHaveFocus();
   });
 });

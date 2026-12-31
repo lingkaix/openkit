@@ -1,7 +1,19 @@
-import type { TimelineRunEntry } from '@openkit/app-api-schemas';
+import { THREAD_TIMELINE_PLACEMENT, type TimelineRunEntry } from '@openkit/app-api-schemas';
 import type { ThreadItem } from '../data';
 import { fillCopy, lintCopyText, timelineCopy } from './copy';
-import type { LensName, VoiceCategory } from './types';
+
+import type { VoiceCategory } from './types';
+
+type Placement = typeof THREAD_TIMELINE_PLACEMENT;
+type StepKind = {
+  [K in keyof Placement]: Placement[K] extends 'step' ? K : never;
+}[keyof Placement];
+
+export function isStepItem<T extends Pick<ThreadItem, 'type'>>(
+  item: T
+): item is T & { type: StepKind } {
+  return THREAD_TIMELINE_PLACEMENT[item.type] === 'step';
+}
 
 /** A run is long above this many steps. Calibrated later on real runs. */
 export const LONG_RUN_STEP_THRESHOLD = 100;
@@ -9,18 +21,11 @@ export const LONG_RUN_STEP_THRESHOLD = 100;
 /** A run is long at or above this duration. */
 export const LONG_RUN_DURATION_MS = 30 * 60 * 1000;
 
-const STEP_TYPES = new Set(['tool-call', 'command-execution', 'file-change', 'reasoning']);
-
 const STATUS_TITLES: Record<string, string> = {
   'Worker Turn accepted': timelineCopy.runAccepted,
   'Worker Turn failed': timelineCopy.runFailedTitle,
   'Worker Turn interrupted': timelineCopy.runStoppedTitle,
 };
-
-/** Tool calls, commands, file changes, and reasoning are steps. */
-export function isStepItem(item: { type: string }): boolean {
-  return STEP_TYPES.has(item.type);
-}
 
 /** True when the visible string would fail the U11 lint. */
 export function looksLikeIdentifier(text: string): boolean {
@@ -64,16 +69,8 @@ export function isLongRun(input: {
   return duration != null && duration >= LONG_RUN_DURATION_MS;
 }
 
-/** Minutes-and-hours label used by the run summary. */
-export function formatRunDuration(ms: number): string {
-  const minutes = Math.floor(ms / 60_000);
-  if (minutes < 60) return `${minutes} min`;
-  const hours = Math.floor(minutes / 60);
-  const rest = minutes % 60;
-  return rest === 0 ? `${hours} h` : `${hours} h ${rest} min`;
-}
-
 export interface StepStats {
+  partial?: boolean;
   stepCount: number;
   fileCount: number;
   /** The files that Core collected from the directory of the run. Not each of them has to be a change. */
@@ -146,32 +143,6 @@ export function turnHeader(
     : { copyKey: 'run-trigger' as const };
 }
 
-/** Summary counted from records. The actor is already a plain name. */
-export function summaryLine(input: {
-  actor: string;
-  running: boolean;
-  status?: string;
-  durationMs: number | null;
-  stats: StepStats;
-}): string {
-  const pace = input.running
-    ? timelineCopy.statusRunning
-    : input.status === 'completed'
-      ? timelineCopy.statusCompleted
-      : input.status === 'pending'
-        ? timelineCopy.statusPending
-        : null;
-  const commands = recordedCount(input.stats.failedCommandCount);
-  return [
-    input.actor,
-    pace,
-    input.durationMs == null ? null : formatRunDuration(input.durationMs),
-    commands ? fillCopy(timelineCopy.commandsFailed, { count: commands }) : null,
-  ]
-    .filter((part) => part != null)
-    .join(' · ');
-}
-
 /**
  * Outcome line for a run that did not finish cleanly.
  * Unknown is never called failed.
@@ -214,142 +185,6 @@ export function taskSpecObjective(text: string): string | null {
   } catch {
     return null;
   }
-}
-
-export interface StepGroup {
-  key: string;
-  label: string;
-  items: ThreadItem[];
-  /** Shared recorded digest, only when every member has that same non-null value. */
-  digest: string | null;
-}
-
-const ARGUMENT_DIGEST = /^sha256:[a-f0-9]{64}$/;
-
-function singleStepLabel(item: ThreadItem): string {
-  if (item.type === 'tool-call') return item.tool;
-  if (item.type === 'command-execution') return item.command;
-  if (item.type === 'file-change') return item.path;
-  if (item.type === 'reasoning') return item.summary[0] ?? timelineCopy.reasoning;
-  return timelineCopy['tool-call'];
-}
-
-function recordedDigest(
-  item: ThreadItem,
-  digests: ReadonlyMap<string, string | null> | undefined
-): string | null {
-  const value = digests?.get(item.id);
-  return typeof value === 'string' && ARGUMENT_DIGEST.test(value) ? value : null;
-}
-
-function stepFailed(item: ThreadItem): boolean {
-  return toolFailed(item) || commandFailed(item);
-}
-
-/** A recorded success. Unknown, running, and missing outcomes are not success. */
-function stepSucceeded(item: ThreadItem): boolean {
-  if (item.type === 'tool-call') return item.status === 'completed' && !item.error;
-  if (item.type === 'command-execution') return item.status === 'completed' && item.exitCode === 0;
-  return false;
-}
-
-function callName(item: ThreadItem): string {
-  if (item.type === 'tool-call') return item.tool;
-  if (item.type === 'command-execution') return item.command;
-  return singleStepLabel(item);
-}
-
-/** Span of the recorded timestamps. Missing clocks add no duration. */
-function recordedSpan(items: readonly ThreadItem[]): string | null {
-  const start = Date.parse(items[0]?.createdAt ?? '');
-  const endItem = items.at(-1);
-  const end = Date.parse(endItem?.completedAt ?? endItem?.createdAt ?? '');
-  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
-  if (end - start < 60_000) return null;
-  return formatRunDuration(end - start);
-}
-
-/**
- * Exact repeat or retry label. The count is this group's membership, not a run total.
- * A retry is named only when an earlier member failed and the last member succeeded.
- */
-function exactLabel(items: ThreadItem[]): string {
-  const name = callName(items[0]!);
-  if (items.length < 2) return name;
-  const earlierFailed = items.slice(0, -1).some((entry) => stepFailed(entry));
-  if (earlierFailed && stepSucceeded(items.at(-1)!)) {
-    return fillCopy(timelineCopy.triedSucceeded, { count: items.length });
-  }
-  const head = fillCopy(timelineCopy.exactRepeats, { name, count: items.length });
-  const span = recordedSpan(items);
-  const withSpan = span ? `${head} · ${fillCopy(timelineCopy.overSpan, { duration: span })}` : head;
-  return stepFailed(items.at(-1)!) ? `${withSpan} · ${timelineCopy.lastFailing}` : withSpan;
-}
-
-/**
- * R2 stays a same-tool or same-file count when the digest is null.
- * R3/R4 group only consecutive steps that share one non-null argumentDigest.
- * A null digest never joins an exact group, and a preview is never an identity.
- */
-export function groupSteps(
-  items: readonly ThreadItem[],
-  digests?: ReadonlyMap<string, string | null>
-): StepGroup[] {
-  const groups: StepGroup[] = [];
-  for (const item of items) {
-    if (!isStepItem(item)) continue;
-    const digest = recordedDigest(item, digests);
-    const last = groups.at(-1);
-    const lastItem = last?.items[0];
-    if (digest && last?.digest === digest) {
-      last.items.push(item);
-      last.label = exactLabel(last.items);
-      continue;
-    }
-    const sameFiles =
-      item.type === 'file-change' && lastItem?.type === 'file-change' && last?.digest == null;
-    const sameTool =
-      digest == null &&
-      item.type === 'tool-call' &&
-      last?.digest == null &&
-      lastItem?.type === 'tool-call' &&
-      lastItem.tool === item.tool;
-    if (last && (sameFiles || sameTool)) {
-      last.items.push(item);
-      if (sameFiles) {
-        last.label = filesChangedLabel(last.items.length);
-      } else if (lastItem?.type === 'tool-call') {
-        last.label = fillCopy(timelineCopy.exactRepeats, {
-          name: lastItem.tool,
-          count: last.items.length,
-        });
-      }
-      continue;
-    }
-    groups.push({
-      key: item.id,
-      label: singleStepLabel(item),
-      items: [item],
-      digest:
-        digest && (item.type === 'tool-call' || item.type === 'command-execution') ? digest : null,
-    });
-  }
-  return groups;
-}
-
-/**
- * Latest three notes on a long Work run.
- * Short Work runs fold every earlier note. Full shows every note.
- */
-export function noteWindow(
-  noteIds: readonly string[],
-  lens: LensName,
-  long: boolean
-): { visible: string[]; earlierCount: number } {
-  if (lens === 'full') return { visible: [...noteIds], earlierCount: 0 };
-  if (!long) return { visible: [], earlierCount: noteIds.length };
-  const visible = noteIds.slice(-3);
-  return { visible, earlierCount: Math.max(0, noteIds.length - visible.length) };
 }
 
 /** Voice class for the four U1 treatments. The data-voice attribute stays the registry category. */
@@ -453,7 +288,7 @@ export function closedDecisionLine(
 }
 
 export function stepsFoldLabel(count: number, failed?: number): string {
-  const base = fillCopy(timelineCopy.stepsFold, { count });
+  const base = count === 1 ? '1 step' : fillCopy(timelineCopy.stepsFold, { count });
   const recorded = recordedCount(failed);
   if (recorded == null || recorded <= 0) return base;
   return `${base} · ${fillCopy(timelineCopy.failedCount, { count: recorded })}`;

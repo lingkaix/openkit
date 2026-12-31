@@ -1,10 +1,12 @@
 import { ApiCallError } from '@openkit/core-client';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { allocateEntityId } from '@openkit/protocol';
+import { act, cleanup, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DisconnectedBanner } from '../../../app/DisconnectedBanner';
 import { deferred } from '../../../test/deferred';
 import { useLiveThreadItems } from '../data';
 import { client, Harness, ITEM, page, queryOwner, THREAD, TURN, WS } from './__fixtures__/tw57fix';
+import { timelineFixture } from './tw4fix2-fixture';
 import { useRunItemWindow, useTimelineWindow } from './use-timeline-window';
 import type { TimelineAnchorRequest } from './window';
 
@@ -126,4 +128,58 @@ describe('TW57FIX bounded resync', () => {
       ).not.toBeInTheDocument();
     }
   );
+});
+
+it('keeps a late page of steps with the run that requested it', async () => {
+  const f = timelineFixture(WS, THREAD);
+  const other = allocateEntityId('tu');
+  const earlier = deferred<ReturnType<typeof f.page>>();
+  const read = vi.fn(async ({ turnId, cursor }: { turnId: string; cursor?: string }) =>
+    cursor
+      ? earlier.promise
+      : f.page([], {
+          view: 'items',
+          items: [f.detail(f.command(turnId, 'Current step'))],
+          beforeCursor: turnId === TURN ? 'earlier' : null,
+        })
+  );
+  const cache = queryOwner();
+  owners.push(cache);
+  const api = client({ 'thread.timeline': read });
+  const { result, rerender } = renderHook(
+    (turnId: string) =>
+      useRunItemWindow({ workspaceId: WS, threadId: THREAD, turnId, enabled: true }),
+    {
+      initialProps: TURN as string,
+      wrapper: ({ children }) => (
+        <Harness api={api} cache={cache}>
+          {children}
+        </Harness>
+      ),
+    }
+  );
+  await waitFor(() => expect(result.current.data?.beforeCursor).toBe('earlier'));
+  act(() => result.current.pageEarlier());
+  await waitFor(() =>
+    expect(read).toHaveBeenCalledWith(expect.objectContaining({ cursor: 'earlier' }))
+  );
+  rerender(other);
+  await waitFor(() => expect(result.current.completeItems[0]?.turnId).toBe(other));
+  expect(result.current.paging).toBe(false);
+  await act(async () => {
+    earlier.resolve(
+      f.page([], {
+        view: 'items',
+        items: [f.detail(f.command(TURN, 'Earlier step'))],
+        beforeCursor: 'oldest',
+      })
+    );
+    await earlier.promise;
+  });
+  rerender(TURN);
+  await waitFor(() => expect(result.current.completeItems).toHaveLength(2));
+  expect(result.current.data?.beforeCursor).toBe('oldest');
+  rerender(other);
+  expect(result.current.completeItems.map((item) => item.turnId)).toEqual([other]);
+  expect(result.current.data?.beforeCursor).toBeNull();
 });

@@ -276,7 +276,7 @@ describe('send states', () => {
       />
     );
     expect(screen.getByRole('alert')).toHaveTextContent(
-      'This Task is busy. Your message stays here. Send it when the run ends, or stop the run first.'
+      'Your message stays here. You can send it when this run ends.'
     );
     expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
@@ -456,7 +456,7 @@ describe('admission and reconnect', () => {
         <CoreClientProvider client={core}>
           <MemoryRouter>
             <DisconnectedBanner />
-            <ThreadStream workspaceId="ws" threadId="th" lens="full" />
+            <ThreadStream workspaceId="ws" threadId="th" />
           </MemoryRouter>
         </CoreClientProvider>
       </QueryClientProvider>

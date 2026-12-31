@@ -1,8 +1,15 @@
 import type { ApprovalEffectPreview } from '@openkit/app-api-schemas';
 import { responsibleUserIdForActor } from '@openkit/protocol';
-import type { ReactNode } from 'react';
+import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AssistantMessage, Button, InlineAlert, ItemCard, UserMessage } from '../../primitives';
+import {
+  ActionButton,
+  AssistantMessage,
+  Button,
+  InlineAlert,
+  ItemCard,
+  UserMessage,
+} from '../../primitives';
 import {
   capInlineOutput,
   outputExceedsInlineOutputCap,
@@ -23,6 +30,45 @@ import { SteerOutcome } from './timeline/SteerOutcome';
 import { contextSummaryCopy } from './timeline/source';
 import { TimelineTime } from './timeline/TimelineTime';
 import { durationDateTime, formatDuration } from './timeline/time';
+
+export function MessageText({ text }: { text: string }) {
+  const paragraph = useRef<HTMLParagraphElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [long, setLong] = useState(false);
+  useLayoutEffect(() => {
+    const node = paragraph.current;
+    if (!node || expanded) return;
+    const measure = () =>
+      setLong(text.split('\n').length > 12 || node.scrollHeight > node.clientHeight);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [expanded, text]);
+  return (
+    <>
+      <p
+        ref={paragraph}
+        className={
+          expanded ? 'ok-prose whitespace-pre-wrap' : 'ok-prose whitespace-pre-wrap line-clamp-[12]'
+        }
+      >
+        {text}
+      </p>
+      {long ? (
+        <ActionButton
+          size="sm"
+          isQuiet
+          aria-expanded={expanded}
+          onPress={() => setExpanded(!expanded)}
+        >
+          {expanded ? 'Show less' : 'Show more'}
+        </ActionButton>
+      ) : null}
+    </>
+  );
+}
 
 /** Role mention target carried by `GoalView.mentionDeliveries`. */
 export type GoalRoleMention =
@@ -48,6 +94,7 @@ export type GoalMentionDelivery =
     };
 
 export interface ItemViewProps {
+  details?: ReactNode;
   /** Item projected by the authoritative Thread stream. */
   item: ThreadItem;
   /** Authenticated viewer from the authorized dashboard; absent while loading. */
@@ -286,6 +333,7 @@ function formatMentionDeliveryState(
 
 export function ItemView({
   item,
+  details,
   viewerUserId,
   participantNames,
   mentionDeliveries,
@@ -328,12 +376,9 @@ export function ItemView({
       if (item.actor.kind === 'system' && item.actor.id === 'nanocore-pending-request') return null;
       const shown = requestObjective ?? item.text;
       const body = requestObjective
-        ? capInlineOutput(
-            utf8ByteLength(requestObjective),
-            <p className="ok-prose">{requestObjective}</p>
-          )
+        ? capInlineOutput(utf8ByteLength(requestObjective), <MessageText text={requestObjective} />)
         : item.actor.kind === 'user'
-          ? capInlineOutput(utf8ByteLength(item.text), <p className="ok-prose">{item.text}</p>)
+          ? capInlineOutput(utf8ByteLength(item.text), <MessageText text={item.text} />)
           : capInlineOutput(utf8ByteLength(item.text), item.text);
       const receiptRef = withholdReceipt(shown) ? undefined : bodyRef;
       return item.actor.kind === 'user' ? (
@@ -353,6 +398,7 @@ export function ItemView({
           hue="scout"
           initials="AI"
           author={authorName ?? 'Agent'}
+          details={details}
           time={<TimelineTime iso={item.createdAt} />}
           bodyRef={receiptRef}
         >
@@ -367,6 +413,7 @@ export function ItemView({
           hue="scout"
           initials="AI"
           author={authorName ?? 'Agent'}
+          details={details}
           time={<TimelineTime iso={item.createdAt} />}
           bodyRef={item.text && withholdReceipt(item.text) ? undefined : bodyRef}
         >

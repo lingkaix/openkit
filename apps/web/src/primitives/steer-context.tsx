@@ -8,12 +8,10 @@ export interface SteerReplay {
 }
 
 /** Composer action while a Task run is open. */
-export interface SteerLiveMode {
-  mode: 'steer' | 'keep-draft';
-  turnId: string;
-  consequence: string;
-  actionLabel: string;
-}
+export type SteerLiveMode = { turnId: string; consequence: string } & (
+  | { mode: 'steer'; actionLabel: string }
+  | { mode: 'keep-draft' }
+);
 
 /** Receipt joined onto one user message. */
 export interface SteerReceiptView {

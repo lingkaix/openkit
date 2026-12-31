@@ -52,10 +52,10 @@ test('a person goes from a run to what it was started with and back, on a deskto
   ]) {
     await page.setViewportSize(viewport);
     await page.goto(run);
-    await page.getByRole('button', { name: 'Inspect' }).last().click();
+    await page.getByRole('button', { name: 'Details', exact: true }).last().click();
     await page
-      .getByRole('complementary', { name: 'Inspector' })
-      .or(page.getByRole('dialog', { name: 'Inspector' }))
+      .getByRole('complementary', { name: 'Run details' })
+      .or(page.getByRole('dialog', { name: 'Run details' }))
       .getByRole('link', { name: 'How this run started' })
       .click();
 

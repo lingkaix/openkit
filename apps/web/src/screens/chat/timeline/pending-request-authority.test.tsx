@@ -11,6 +11,7 @@ import {
   Harness,
   ITEM,
   page,
+  projected,
   queryOwner,
   question,
   THREAD,
@@ -45,6 +46,7 @@ function openRequest({
   noActions = false,
   removeOnAnswer = false,
   anchored = false,
+  inline = false,
   operations = {},
 }: {
   item?: ReturnType<typeof question>;
@@ -55,6 +57,7 @@ function openRequest({
   noActions?: boolean;
   removeOnAnswer?: boolean;
   anchored?: boolean;
+  inline?: boolean;
   operations?: Record<string, unknown>;
 } = {}) {
   const cache = queryOwner();
@@ -135,15 +138,19 @@ function openRequest({
       <ThreadStream
         workspaceId={WS}
         threadId={THREAD}
-        sheets={{
-          phone: true,
-          decisionId: row.id,
-          stepsTurnId: null,
-          inspectTurnId: null,
-          under: null,
-          open: vi.fn(),
-          close: vi.fn(),
-        }}
+        sheets={
+          inline
+            ? undefined
+            : {
+                phone: true,
+                decisionId: row.id,
+                stepsTurnId: null,
+                inspectTurnId: null,
+                under: null,
+                open: vi.fn(),
+                close: vi.fn(),
+              }
+        }
       />
     </Harness>
   );
@@ -401,4 +408,38 @@ describe('Pending Request authority in the Thread decision sheet', () => {
     expect(answer).toHaveBeenCalledTimes(1);
     expect(dialog.getByRole('button', { name: 'Close' })).toBeEnabled();
   });
+});
+
+it('opens a pending approval from its card even when the original request exceeds the preview budget', async () => {
+  const item = approval();
+  if (item.type !== 'approval-request') throw new Error('Approval fixture');
+  item.description = 'Publication detail. '.repeat(250);
+  const text = JSON.stringify(item);
+  const result = page('Earlier work');
+  result.runs[0]!.narrative = [
+    {
+      ...projected(''),
+      type: item.type,
+      detail: {
+        kind: 'preview',
+        field: 'json',
+        text: text.slice(0, 100),
+        sizeBytes: text.length,
+        side: 'head',
+        truncated: true,
+      },
+    },
+  ];
+  openRequest({
+    inline: true,
+    item,
+    canRespond: true,
+    effect: true,
+    operations: { 'thread.timeline': async () => result },
+  });
+  await userEvent.click(await screen.findByRole('button', { name: 'Review: Publish the summary' }));
+  const dialog = await decision();
+  expect(await dialog.findByRole('button', { name: 'Approve' })).toBeEnabled();
+  expect(dialog.getByRole('button', { name: 'Deny' })).toBeEnabled();
+  expect(document.body).not.toHaveTextContent(text.slice(0, 100));
 });

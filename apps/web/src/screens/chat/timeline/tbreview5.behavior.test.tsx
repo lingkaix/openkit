@@ -407,13 +407,7 @@ function mount(f: Fixture, children: ReactNode) {
 }
 function Stream({ f, anchor }: { f: Fixture; anchor: TimelineAnchorRequest }) {
   return (
-    <ThreadStream
-      workspaceId={f.workspaceId}
-      threadId={f.threadId}
-      mode="task"
-      lens="work"
-      anchor={anchor}
-    />
+    <ThreadStream workspaceId={f.workspaceId} threadId={f.threadId} mode="task" anchor={anchor} />
   );
 }
 function ForeignJourney({ f }: { f: Fixture }) {

@@ -175,7 +175,7 @@ function fixture() {
   }
   function timeline(input: Record<string, unknown>) {
     const itemView = input.view === 'items' || typeof input.cursor === 'string';
-    const old = itemView ? input.cursor === oldCursor : !current;
+    const old = typeof input.cursor === 'string' ? input.cursor === oldCursor : !current;
     return ThreadTimelineResponseSchema.parse({
       workspaceId,
       threadId,
@@ -386,13 +386,7 @@ function mount(f: Fixture, cache: QueryClient, children: ReactNode) {
 }
 function Stream({ f, anchor }: { f: Fixture; anchor: TimelineAnchorRequest }) {
   return (
-    <ThreadStream
-      workspaceId={f.workspaceId}
-      threadId={f.threadId}
-      mode="task"
-      lens="full"
-      anchor={anchor}
-    />
+    <ThreadStream workspaceId={f.workspaceId} threadId={f.threadId} mode="task" anchor={anchor} />
   );
 }
 function TimelineRefresh({ f }: { f: Fixture }) {
@@ -436,9 +430,15 @@ function SteerReads({ f }: { f: Fixture }) {
 
 describe('TB-REVIEW-3 independent behavior regressions', () => {
   it('W1a a fresh null policy cannot inherit an Allowed badge from an older window', async () => {
+    const user = userEvent.setup();
     const f = fixture();
     const cache = queryOwner();
     const earlier = mount(f, cache, <Stream f={f} anchor={f.historical} />);
+    await waitFor(() => {
+      expect(cache.isFetching()).toBe(0);
+      expect(screen.getByRole('button', { name: 'Details' })).toBeVisible();
+    });
+    await user.click(screen.getByRole('button', { name: 'Details' }));
     await waitFor(() => {
       expect(cache.isFetching()).toBe(0);
       expect(screen.getByText('Allowed by policy')).toBeVisible();
@@ -448,7 +448,12 @@ describe('TB-REVIEW-3 independent behavior regressions', () => {
     mount(f, cache, <Stream f={f} anchor={f.latest} />);
     await waitFor(() => {
       expect(cache.isFetching()).toBe(0);
-      expect(screen.getByText('Current admitted Item window')).toBeVisible();
+      expect(screen.getByText('Current admitted root window')).toBeVisible();
+    });
+    await user.click(screen.getByRole('button', { name: 'Details' }));
+    await waitFor(() => {
+      expect(cache.isFetching()).toBe(0);
+      expect(screen.getByText('The recorded tool result')).toBeVisible();
     });
     // G12: null means no currently admitted complete lineage, not old permission.
     expect(

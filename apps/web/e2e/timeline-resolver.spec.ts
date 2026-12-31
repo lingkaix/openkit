@@ -156,10 +156,6 @@ test('resolves an exact output, hides a private source, and toasts within the ca
   page,
 }) => {
   test.setTimeout(240_000);
-  await page.addInitScript(() => {
-    // An unload listener keeps back navigation from restoring a frozen scroll snapshot.
-    window.addEventListener('unload', () => {});
-  });
   const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
   const client = createCoreClient({ baseUrl: stack.coreUrl });
   const runtimeErrors: string[] = [];
@@ -355,10 +351,9 @@ test('resolves an exact output, hides a private source, and toasts within the ca
     });
     const entries = page.locator('[data-timeline-entry]');
     const scroller = page.locator('[data-timeline-scroll]');
+    await page.clock.install();
     await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
     await expect(entries).toHaveCount(tall.runs.length, { timeout: 20_000 });
-    await page.getByRole('button', { name: 'All activity' }).click();
-    await expect(page.locator('[data-timeline-lens="full"]')).toBeVisible();
     await page.evaluate(async () => {
       await document.fonts.ready;
     });
@@ -386,12 +381,18 @@ test('resolves an exact output, hides a private source, and toasts within the ca
         return savedTop;
       })
       .toBeGreaterThan(40);
-    // Don't expose the short page to the outgoing document. The returning timeline
-    // must restore against a genuinely too-short first read before the full read arrives.
-    await page.goto(`${stack.webUrl}/artifacts?workspaceId=${workspaceId}`);
+    // Stay in this account visit, but leave long enough for the inactive window to expire.
+    await page.evaluate(() => Reflect.set(window, 'timelineVisit', true));
+    await page.getByRole('button', { name: 'Artifacts', exact: true }).click();
+    await page.waitForURL('**/artifacts*');
+    await page.clock.fastForward('06:00');
+    // The first read on Back is too short to restore the saved position.
     timelineResponse = short;
+    const firstRead = page.waitForResponse('**/api/app/operations/thread.timeline');
     await page.goBack();
-    await expect(page.locator('[data-timeline-lens="full"]')).toBeVisible({ timeout: 20_000 });
+    await firstRead;
+    expect(await page.evaluate(() => Reflect.get(window, 'timelineVisit'))).toBe(true);
+    await expect(scroller).toBeVisible({ timeout: 20_000 });
     await expect(entries).toHaveCount(short.runs.length);
     expect(await scroller.evaluate((node) => node.scrollHeight - node.clientHeight)).toBeLessThan(
       savedTop

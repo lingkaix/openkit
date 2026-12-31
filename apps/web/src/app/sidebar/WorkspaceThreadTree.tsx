@@ -10,14 +10,7 @@ import {
   TooltipTrigger,
 } from 'react-aria-components';
 import { useLocation } from 'react-router-dom';
-import {
-  ActionButton,
-  CountBadge,
-  Icon,
-  type IconName,
-  Tooltip,
-  useFullWidthRows,
-} from '../../primitives';
+import { ActionButton, CountBadge, Icon, Tooltip, useFullWidthRows } from '../../primitives';
 import {
   chatKeys,
   threadPath,
@@ -31,18 +24,12 @@ import {
   type ThreadIndicator,
   type ThreadNode,
   type ThreadTypeFilter,
+  threadActivityIcon,
   threadActivityLabel,
   threadIndicator,
   threadRowDescription,
   threadRowName,
 } from './thread-tree';
-
-const GLYPH: Record<ThreadNode['row']['activity'], IconName> = {
-  chat: 'chat',
-  task: 'agents',
-  goal: 'goal',
-  unknown: 'info',
-};
 
 const EMPTY: Record<ThreadTypeFilter, string> = {
   all: 'No Threads yet.',
@@ -182,7 +169,7 @@ export function WorkspaceThreadTree({
                   aria-describedby={descriptionId}
                   className="flex min-w-0 flex-1 items-center gap-2 outline-none after:absolute after:inset-0 after:content-['']"
                 >
-                  <Icon name={GLYPH[row.activity] ?? 'info'} />
+                  <Icon name={threadActivityIcon(row.activity)} />
                   <span className="min-w-0 flex-1 truncate">{name}</span>
                 </Link>
                 {/* The full name and state, and "via <parent>" for a flattened row (DESIGN.md §3.1). */}

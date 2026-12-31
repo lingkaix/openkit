@@ -7,6 +7,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../../app/core-client';
 import { Composer, type ComposerDraft } from '../../../primitives/Composer';
+import { stopTheRun } from '../../../test/stop-run';
 import { useConversationTargets, useThreadDashboard } from '../data';
 import { lintCopyText, timelineCopy } from './copy';
 import { SteerOutcome } from './SteerOutcome';
@@ -200,6 +201,35 @@ describe('steer qualification', () => {
 });
 
 describe('composer steer', () => {
+  it.each([
+    ['text', { input: NOTE }],
+    ['a file', { files: [new File(['a'], 'a.txt')] }],
+    ['an Artifact', { artifactRefs: [{ artifactId: 'ar_a', artifactVersion: 1 }] }],
+  ])(
+    'says that a draft with %s stays, and says when to send when there is none',
+    (_what, draft) => {
+      const composer = (initialDraft?: ComposerDraft) => (
+        <Composer
+          artifacts={[{ id: 'ar_a', version: 1, label: 'Brief' }]}
+          initialDraft={initialDraft}
+          liveInput={{ mode: 'keep-draft', turnId: TURN, consequence: timelineCopy.keepDraft }}
+        />
+      );
+      const empty = render(composer());
+      expect(screen.getByText('You can send when this run ends.')).toBeTruthy();
+      expect(screen.queryByText(timelineCopy.keepDraft)).toBeNull();
+      empty.unmount();
+      render(
+        composer({ input: '', targetRef: '', artifactRefs: [], requestId: REQUEST, ...draft })
+      );
+      expect(
+        screen.getByText('Your message stays here. You can send it when this run ends.')
+      ).toBeTruthy();
+      expect(screen.queryByText('You can send when this run ends.')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Send message' })).toBeNull();
+    }
+  );
+
   it('keeps the draft when the worker cannot take a note, and does not send it later', async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn();
@@ -207,7 +237,6 @@ describe('composer steer', () => {
       mode: 'keep-draft' as const,
       turnId: TURN,
       consequence: steerCopy.unqualified,
-      actionLabel: steerCopy.keepDraft,
     };
     const onStop = vi.fn();
     const { rerender } = render(
@@ -225,11 +254,12 @@ describe('composer steer', () => {
         }}
       />
     );
-    expect(screen.getByText(steerCopy.unqualified)).toBeTruthy();
     const input = screen.getByRole('textbox', { name: 'Message' });
     await user.type(input, NOTE);
-    await user.click(screen.getByRole('button', { name: steerCopy.keepDraft }));
-    await user.click(screen.getByRole('button', { name: timelineCopy.stopRun }));
+    expect(screen.getByText(steerCopy.unqualified)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Send message' })).toBeNull();
+    await user.keyboard('{Enter}');
+    await stopTheRun(user);
     expect(onStop).toHaveBeenCalledTimes(1);
     expect(onSubmit).not.toHaveBeenCalled();
     expect(input).toHaveValue(NOTE);
@@ -402,6 +432,10 @@ function renderCatalog(options: {
   return steer;
 }
 
+async function typeNote() {
+  await userEvent.setup().type(screen.getByRole('textbox', { name: 'Message' }), NOTE);
+}
+
 describe('steer availability on the composer', () => {
   it('sends task.steer for the catalog Turn when the server says available', async () => {
     const user = userEvent.setup();
@@ -417,7 +451,6 @@ describe('steer availability on the composer', () => {
       expect.objectContaining({ turnId: LIVE, threadId: THREAD, input: NOTE })
     );
     expect(screen.getByText(steerCopy.consequence)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: steerCopy.keepDraft })).toBeNull();
   });
 
   it.each(['busy', 'unavailable'] as const)(
@@ -428,7 +461,7 @@ describe('steer availability on the composer', () => {
         targets: [worker(availability, TURN, RAW)],
       });
       expect(await screen.findByText('Catalog loaded')).toBeTruthy();
-      expect(screen.getByRole('button', { name: steerCopy.keepDraft })).toBeTruthy();
+      await typeNote();
       expect(screen.getByText(timelineCopy.keepDraft)).toBeTruthy();
       expect(screen.queryByRole('button', { name: steerCopy.steer })).toBeNull();
       expect(screen.queryByText(RAW)).toBeNull();
@@ -437,15 +470,15 @@ describe('steer availability on the composer', () => {
     }
   );
 
-  it('shows the unsupported sentence with Keep draft and Stop', async () => {
+  it('says that this worker takes no notes, and offers Stop run', async () => {
     const steer = renderCatalog({
       turns: [{ id: TURN, status: 'running' }],
       targets: [worker('unsupported', TURN, RAW)],
       stop: true,
     });
     expect(await screen.findByText('Catalog loaded')).toBeTruthy();
+    await typeNote();
     expect(screen.getByText(steerCopy.unqualified)).toBeTruthy();
-    expect(screen.getByRole('button', { name: steerCopy.keepDraft })).toBeTruthy();
     expect(screen.getByRole('button', { name: timelineCopy.stopRun })).toBeTruthy();
     expect(screen.queryByRole('button', { name: steerCopy.steer })).toBeNull();
     expect(screen.queryByText(RAW)).toBeNull();
@@ -458,7 +491,7 @@ describe('steer availability on the composer', () => {
       targets: [worker('unavailable', LIVE, RAW)],
     });
     expect(await screen.findByText('Catalog loaded')).toBeTruthy();
-    expect(screen.getByRole('button', { name: steerCopy.keepDraft })).toBeTruthy();
+    await typeNote();
     expect(screen.getByText(timelineCopy.keepDraft)).toBeTruthy();
     expect(screen.queryByRole('button', { name: steerCopy.steer })).toBeNull();
     expect(screen.queryByText(RAW)).toBeNull();
@@ -470,7 +503,7 @@ describe('steer availability on the composer', () => {
       targets: [{ kind: 'running-worker' }],
     });
     expect(await screen.findByText('Catalog loaded')).toBeTruthy();
-    expect(screen.getByRole('button', { name: steerCopy.keepDraft })).toBeTruthy();
+    await typeNote();
     expect(screen.getByText(steerCopy.unqualified)).toBeTruthy();
     expect(screen.queryByRole('button', { name: steerCopy.steer })).toBeNull();
   });
@@ -483,7 +516,6 @@ describe('steer availability on the composer', () => {
     expect(await screen.findByText('Catalog loaded')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Send message' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: steerCopy.steer })).toBeNull();
-    expect(screen.queryByRole('button', { name: steerCopy.keepDraft })).toBeNull();
   });
 
   it('never steers the Coordinator, even when that row says available', async () => {
@@ -499,8 +531,8 @@ describe('steer availability on the composer', () => {
       ],
     });
     expect(await screen.findByText('Catalog loaded')).toBeTruthy();
+    await typeNote();
     expect(screen.getByText(steerCopy.unqualified)).toBeTruthy();
-    expect(screen.getByRole('button', { name: steerCopy.keepDraft })).toBeTruthy();
     expect(screen.queryByRole('button', { name: steerCopy.steer })).toBeNull();
   });
 });

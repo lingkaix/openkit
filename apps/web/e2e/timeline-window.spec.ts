@@ -445,7 +445,7 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
       await page.goto(prefix);
       await expect(page.locator('[data-timeline-entry]').first()).toBeVisible({ timeout: 20_000 });
-      const nodes = await page.locator('[data-timeline-lens] *').count();
+      const nodes = await page.locator('[data-timeline-scroll] *').count();
       console.log(`timeline-dom ${viewport.name}=${nodes}`);
       expect(nodes).toBeLessThanOrEqual(3_000);
       await page.screenshot({
@@ -631,7 +631,9 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
       expect(p95).toBeLessThan(50);
       await page.screenshot({ path: join(shotsDir, `${viewport.name}-new.png`), fullPage: false });
 
-      const openAll = page.getByRole('button', { name: 'Open all steps' });
+      const openAll = page.getByRole('button', {
+        name: viewport.width === 360 ? /\b501 steps\b/ : 'Open all steps',
+      });
       await openAll.focus();
       await page.keyboard.press('Enter');
       await expect(page.getByRole('dialog', { name: 'Steps' })).toBeVisible();

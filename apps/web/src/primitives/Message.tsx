@@ -86,6 +86,7 @@ export interface AssistantMessageProps {
   author: string;
   /** Relative time, e.g. "2m ago". */
   time?: ReactNode;
+  details?: ReactNode;
   /** Origin channel; renders a quiet "via …" tag when set. */
   via?: string;
   /** The actual body element; Markdown rendering and author metadata remain separate. */
@@ -104,6 +105,7 @@ export function AssistantMessage({
   initials,
   author,
   time,
+  details,
   via,
   bodyRef,
   children,
@@ -122,6 +124,7 @@ export function AssistantMessage({
         <span className="min-w-0 break-words font-bold text-fg">{author}</span>
         {time ? <span className="shrink-0 whitespace-nowrap">{time}</span> : null}
         {via ? <ChannelTag channel={via} /> : null}
+        {details}
       </div>
       {report === null ? (
         <div

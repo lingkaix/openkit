@@ -14,7 +14,7 @@ export interface ThreadNode {
   readonly children: readonly ThreadNode[];
 }
 
-/** Rows kept by a type filter. Needs repair rows show only under All. */
+/** Rows kept by a type filter. Rows without a known activity show only under All. */
 export function filterThreadRows(
   rows: readonly ConversationRow[],
   filter: ThreadTypeFilter
@@ -92,17 +92,22 @@ export function threadIndicator(
   return { kind: 'none' };
 }
 
-const ACTIVITY_LABEL: Record<ConversationRow['activity'], string> = {
-  chat: 'Chat',
-  task: 'Task',
-  goal: 'Goal',
-  unknown: 'Needs repair',
-};
-
-/** The type word of a row: Chat, Task, Goal, or Needs repair. */
+/** An older browser may not know a newer server's activity type. */
 export function threadActivityLabel(activity: ConversationRow['activity']): string {
-  // An activity this build does not know reads as a row that needs repair.
-  return ACTIVITY_LABEL[activity] ?? ACTIVITY_LABEL.unknown;
+  switch (activity) {
+    case 'chat':
+      return 'Chat';
+    case 'task':
+      return 'Task';
+    case 'goal':
+      return 'Goal';
+    default:
+      return 'Conversation';
+  }
+}
+
+export function threadActivityIcon(activity: ConversationRow['activity']) {
+  return activity === 'task' ? 'agents' : activity === 'goal' ? 'goal' : 'chat';
 }
 
 /**

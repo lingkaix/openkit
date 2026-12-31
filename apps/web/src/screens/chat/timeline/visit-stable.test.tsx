@@ -141,12 +141,13 @@ it('keeps a recorded message separate from a later Worker completion on reload',
         expect(row).toHaveTextContent('You');
         return row;
       });
-      expect(entry).toHaveTextContent('Message recorded');
-      expect(entry).not.toHaveTextContent(/Worker|Agent|Finished|What started this run/);
-      expect(within(entry).getByRole('button', { name: 'Inspect' })).toBeVisible();
+      expect(entry).not.toHaveTextContent(/Worker|Agent|Finished|Worked for|step|Started by/);
+      expect(within(entry).getByRole('button', { name: 'Details' })).toBeVisible();
       if (mode === 'task') {
         const reply = await screen.findByText('The Task finished.');
-        expect(reply.closest('[data-timeline-entry]')).toHaveTextContent('Worker · Finished');
+        const run = reply.closest('[data-timeline-entry]');
+        expect(run).not.toBeNull();
+        expect(run).not.toBe(entry);
       }
       if (phone) {
         const bar = visit.container.querySelector('[data-phone-bar]');
@@ -333,7 +334,7 @@ it('keeps a populated conversation visible while the first dashboard read is sti
   await act(async () => {
     releaseDashboard();
   });
-  expect(await screen.findByText('What started this run · Worker')).toBeVisible();
+  await waitFor(() => expect(cache.isFetching()).toBe(0));
   expect(screen.getByText('Boundary note B')).toBeVisible();
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
 });
@@ -400,7 +401,6 @@ it('shows loading instead of an empty state while a stale empty dashboard catche
     releaseCatchUp();
   });
   expect(await screen.findByText('Boundary note B')).toBeVisible();
-  expect(screen.getByText('What started this run · Worker')).toBeVisible();
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
   expect(document.querySelector('[aria-busy="true"]')).toBeNull();
 
@@ -423,9 +423,10 @@ it('shows loading instead of an empty state while a stale empty dashboard catche
   expect(document.querySelector('[aria-busy="true"]')).toBeNull();
   failDashboard.mockResolvedValue(dashboard());
   await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(await screen.findByText('What started this run · Worker')).toBeVisible();
+  await waitFor(() =>
+    expect(screen.queryByText(/state of this thread cannot be read/i)).toBeNull()
+  );
   expect(screen.getByText('Boundary note B')).toBeVisible();
-  expect(screen.queryByText(/state of this thread cannot be read/i)).toBeNull();
 });
 
 it('shows loading until the timeline contains the newly reported run', async () => {
@@ -600,7 +601,7 @@ it('shows an accepted answer while the dashboard lags without resending the mess
   await act(async () => {
     await cache.invalidateQueries({ queryKey: ['thread-dashboard'] });
   });
-  expect(await screen.findByText('What started this run · Worker')).toBeVisible();
+  await waitFor(() => expect(cache.isFetching()).toBe(0));
   expect(screen.getByText('Boundary note B')).toBeVisible();
   // A projection refresh must never repeat an accepted command.
   expect(submit).toHaveBeenCalledTimes(1);

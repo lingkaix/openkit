@@ -1,4 +1,4 @@
-import type { TimelineItem, TimelineRunEntry } from '@openkit/app-api-schemas';
+import type { TimelineRunEntry } from '@openkit/app-api-schemas';
 import { allocateEntityId, ItemSchema } from '@openkit/protocol';
 import { cleanup, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
@@ -25,61 +25,14 @@ function item(extra: Record<string, unknown>): ThreadItem {
   }) as ThreadItem;
 }
 
-function badge(
-  outcome: 'allowed' | 'denied',
-  capabilityCallId: string,
-  permissionDecisionId: string
-): NonNullable<TimelineItem['policy']> {
-  return {
-    outcome,
-    capabilityCallId,
-    permissionDecisionId,
-  };
-}
-
-function renderRun(lens: 'work' | 'full', coverage: 'complete' | 'partial') {
+function renderRun(coverage: 'complete' | 'partial') {
   const plan = item({
     type: 'plan',
     title: 'Current plan',
     summary: 'In progress',
     steps: [{ id: 'fix', title: 'Fix formatter', status: 'completed' }],
   });
-  const allowed = item({
-    type: 'tool-call',
-    tool: 'format',
-    server: null,
-    arguments: null,
-    result: 'ok',
-    error: null,
-    durationMs: 10,
-  });
-  const denied = item({
-    type: 'tool-call',
-    tool: 'search',
-    server: null,
-    arguments: null,
-    result: null,
-    error: 'no',
-    durationMs: 10,
-  });
-  const unlabeled = item({
-    type: 'tool-call',
-    tool: 'preview',
-    server: null,
-    arguments: null,
-    result: null,
-    error: null,
-    durationMs: null,
-  });
-  const command = item({
-    type: 'command-execution',
-    command: 'npm test',
-    cwd: '/workspace',
-    output: '',
-    exitCode: 0,
-    durationMs: 10,
-  });
-  const items = [plan, allowed, denied, unlabeled, command];
+  const items = [plan];
   const turn: TimelineTurn = {
     id: turnId,
     status: 'completed',
@@ -110,30 +63,16 @@ function renderRun(lens: 'work' | 'full', coverage: 'complete' | 'partial') {
       },
     ],
   };
-  const policies = [
-    { id: allowed.id, policy: badge('allowed', 'call-allowed', 'decision-allowed') },
-    { id: denied.id, policy: badge('denied', 'call-denied', 'decision-denied') },
-    { id: unlabeled.id, policy: null },
-    { id: command.id, policy: badge('allowed', 'call-command', 'decision-command') },
-  ];
   render(
     <MemoryRouter>
       <RunEntry
-        entry={{ ...timeline.entries[0]!, planSegments: segments, policies }}
+        entry={{ ...timeline.entries[0]!, planSegments: segments }}
         items={items}
         turn={turn}
-        lens={lens}
-        expanded={false}
-        actorName="Worker"
-        omitTrigger={false}
+        expanded
         durationMs={null}
         hiddenIds={new Set()}
-        renderItem={(entry) => {
-          if (entry.type === 'tool-call') return <p>{entry.tool}</p>;
-          if (entry.type === 'command-execution') return <p>{entry.command}</p>;
-          if (entry.type === 'plan') return <p>{entry.title}</p>;
-          return null;
-        }}
+        renderItem={() => null}
         inspected={false}
         onInspect={() => {}}
       />
@@ -141,7 +80,7 @@ function renderRun(lens: 'work' | 'full', coverage: 'complete' | 'partial') {
   );
 }
 
-describe('timeline evidence, policy, and plan segments', () => {
+describe('timeline evidence and plan segments', () => {
   it('opens audit records for this run on the filtered usage page', () => {
     render(
       <MemoryRouter>
@@ -154,28 +93,8 @@ describe('timeline evidence, policy, and plan segments', () => {
     );
   });
 
-  it('shows denied and allowed badges only for full tool calls', () => {
-    renderRun('work', 'complete');
-    expect(screen.queryByRole('link', { name: 'Denied by policy' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: 'Allowed by policy' })).not.toBeInTheDocument();
-
-    cleanup();
-    renderRun('full', 'complete');
-    expect(screen.getByRole('link', { name: 'Denied by policy' })).toHaveAttribute(
-      'href',
-      `/w/${owner.workspaceId}/decisions/decision-denied`
-    );
-    expect(screen.getByRole('link', { name: 'Allowed by policy' })).toHaveAttribute(
-      'href',
-      `/w/${owner.workspaceId}/decisions/decision-allowed`
-    );
-    expect(screen.getByText('preview')).toBeInTheDocument();
-    expect(screen.getByText('npm test')).toBeInTheDocument();
-    expect(screen.getAllByRole('link', { name: /policy|approval/ })).toHaveLength(2);
-  });
-
   it('shows recorded segment counts and says when coverage is partial', () => {
-    renderRun('full', 'partial');
+    renderRun('partial');
     const list = screen.getByRole('list', { name: 'Plan progress' });
     expect(within(list).getByText('Fix formatter · 18 steps')).toBeInTheDocument();
     expect(within(list).getByText('Write notes · 4 steps')).toBeInTheDocument();
@@ -183,7 +102,7 @@ describe('timeline evidence, policy, and plan segments', () => {
     expect(screen.getByText('These counts are incomplete.')).toBeInTheDocument();
 
     cleanup();
-    renderRun('full', 'complete');
+    renderRun('complete');
     expect(screen.getByRole('list', { name: 'Plan progress' })).toBeInTheDocument();
     expect(screen.queryByText('These counts are incomplete.')).not.toBeInTheDocument();
   });

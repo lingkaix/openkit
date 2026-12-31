@@ -73,13 +73,12 @@ describe('D650 review regressions', () => {
     await settleShortcutTimeline();
     const composer = screen.getByRole('textbox', { name: 'Message' });
     await user.type(composer, 'Unsent draft');
-    const discard = screen.getByRole('button', { name: 'Discard draft' });
-    expect(discard).toBeEnabled();
-    discard.focus();
-    expect(discard).toHaveFocus();
+    const add = screen.getByRole('button', { name: 'Add artifact or upload attachment' });
+    expect(add).toBeEnabled();
+    add.focus();
+    expect(add).toHaveFocus();
     for (const digit of ['1', '2', '3', '4', '5']) await shortcutChord(user, digit);
-    expect(discard).toHaveFocus();
-    expect(document.querySelector('[data-timeline-lens="work"]')).not.toBeNull();
+    expect(add).toHaveFocus();
     expect(screen.queryByRole('dialog', { name: 'Timeline shortcuts' })).toBeNull();
   });
 

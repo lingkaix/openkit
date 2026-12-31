@@ -6,9 +6,8 @@ import {
   type TimelineRunEntry,
 } from '@openkit/app-api-schemas';
 import type { ThreadItem } from '../data';
-import { noteAdmittedArgumentDigest } from './argument-digest';
 import { recordedFailureText } from './owner-error';
-import { isStepItem, outcomeLine, recordedCount, turnHeader } from './present';
+import { outcomeLine, recordedCount, turnHeader } from './present';
 import type { AgentProfileId } from './profiles';
 import type { TimelineEntry } from './source';
 
@@ -350,17 +349,16 @@ export function itemAnchorHasLevel2(
   );
 }
 
-function carryDigest(item: TimelineItem): ThreadItem | null {
+function completeDetail(item: TimelineItem): ThreadItem | null {
   if (item.detail.kind !== 'complete') return null;
   const value = item.detail.value;
   if (!value || typeof value !== 'object') return null;
-  noteAdmittedArgumentDigest(value, item.argumentDigest);
   return value as ThreadItem;
 }
 
 export function completeDetails(items: readonly TimelineItem[]): ThreadItem[] {
   return items.flatMap((item) => {
-    const value = carryDigest(item);
+    const value = completeDetail(item);
     return value ? [value] : [];
   });
 }
@@ -369,11 +367,11 @@ export function completeThreadItems(runs: readonly TimelineRunEntry[]): ThreadIt
   const items: ThreadItem[] = [];
   for (const run of runs) {
     for (const item of run.narrative) {
-      const value = carryDigest(item);
+      const value = completeDetail(item);
       if (value) items.push(value);
     }
     if (run.plan) {
-      const value = carryDigest(run.plan);
+      const value = completeDetail(run.plan);
       if (value) items.push(value);
     }
   }
@@ -386,6 +384,7 @@ export interface NarrativePreview {
   type: TimelineItem['type'];
   field: Extract<TimelineItem['detail'], { kind: 'preview' }>['field'];
   loadFailed?: boolean;
+  loading?: boolean;
   afterItemId: string | null;
   text: string;
   truncated: boolean;
@@ -413,8 +412,7 @@ export function narrativePreviews(items: readonly TimelineItem[]): NarrativePrev
       });
       continue;
     }
-    // Core also pages summaries and knowledge with steps. Neither has a row in the step list.
-    if (item.placement === 'narrative' || isStepItem(item)) previous[item.placement] = item.id;
+    previous[item.placement] = item.id;
   }
   return previews;
 }
@@ -449,7 +447,7 @@ export function mergeDisplayedItems(
   return merged;
 }
 
-export function entryFromRun(run: TimelineRunEntry): TimelineEntry {
+export function entryFromRun(run: TimelineRunEntry, anchor?: TimelineAnchorRequest): TimelineEntry {
   const failed =
     run.status === 'failed'
       ? recordedFailureText(run.error, outcomeLine('failed'))
@@ -460,35 +458,24 @@ export function entryFromRun(run: TimelineRunEntry): TimelineEntry {
     turnId: run.id,
     status: run.status,
     header: turnHeader(run, run.statistics),
-    narrative: run.narrative.map((item) => ({ kind: item.type, itemId: item.id })),
-    notes: run.noteItemIds.map((itemId) => ({
-      kind: 'assistant-message-earlier' as const,
-      itemId,
-    })),
-    plan: run.plan ? { itemId: run.plan.id } : null,
     stats: {
       stepCount: run.statistics.steps,
+      ...(run.statistics.coverage === 'partial' ? { partial: true } : {}),
       fileCount: run.statistics.filesChanged,
       collectedFileCount: run.statistics.collectedFilesChanged ?? 0,
       ...(failedCommandCount == null ? {} : { failedCommandCount }),
       ...(failedStepCount == null ? {} : { failedStepCount }),
     },
     long: run.long,
-    stepWindow: [],
     outcome: failed ? { copyKey: 'run-outcome', text: failed } : null,
-    usage: run.usage ?? null,
-    fallback: run.fallback ?? null,
     planSegments: run.planSegments ?? null,
     admittedRun: {
+      anchor,
       id: run.id,
       narrative: run.narrative,
       plan: run.plan ?? null,
     },
     errorPresentation: run.error?.presentation ?? null,
-    policies: [
-      ...run.narrative.map((item) => ({ id: item.id, policy: item.policy ?? null })),
-      ...(run.plan ? [{ id: run.plan.id, policy: run.plan.policy ?? null }] : []),
-    ],
   };
 }
 

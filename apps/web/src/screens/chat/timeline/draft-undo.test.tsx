@@ -14,6 +14,15 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+function addMenu() {
+  return screen.getByRole('button', { name: 'Add artifact or upload attachment' });
+}
+
+function discardDraft() {
+  fireEvent.click(addMenu());
+  fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+}
+
 describe('discarded draft undo', () => {
   it('restores the discarded draft until 10 s have elapsed', () => {
     const draft = { input: 'Keep the exact draft', requestId: 'req-discard' };
@@ -28,7 +37,7 @@ describe('discarded draft undo', () => {
     render(<Composer initialDraft={{ input: 'Keep the exact draft', requestId: 'req-discard' }} />);
     const input = screen.getByRole('textbox', { name: 'Message' });
     expect(input).toHaveValue('Keep the exact draft');
-    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+    discardDraft();
     expect(input).toHaveValue('');
     expect(screen.getByText('Draft discarded. Undo within 10 s.')).toBeInTheDocument();
     const undo = screen.getByRole('button', { name: 'Undo' });
@@ -37,7 +46,7 @@ describe('discarded draft undo', () => {
     expect(input).toHaveValue('Keep the exact draft');
     expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+    discardDraft();
     expect(input).toHaveValue('');
     act(() => {
       vi.advanceTimersByTime(10_000);
@@ -61,7 +70,7 @@ describe('discarded draft undo', () => {
       />
     );
     const input = screen.getByRole('textbox', { name: 'Message' });
-    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+    discardDraft();
     fireEvent.change(input, { target: { value: 'New draft' } });
     expect(input).toHaveValue('New draft');
     expect(screen.queryByRole('button', { name: 'Undo' })).not.toBeInTheDocument();
@@ -76,7 +85,7 @@ describe('discarded draft undo', () => {
     const seed = { input: 'Refused draft', requestId: 'req-busy' };
     const key = composerDraftKey('ws-market', 'th-1');
     const { unmount } = render(<Composer draftKey={key} initialDraft={seed} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+    discardDraft();
     unmount();
     render(<Composer draftKey={key} initialDraft={seededComposerDraft(seed, key)} />);
     expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('');
@@ -91,7 +100,7 @@ describe('discarded draft undo', () => {
         initialDraft={{ input: 'Market research', requestId: 'req-a' }}
       />
     );
-    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+    discardDraft();
     expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('');
     rerender(
       <Composer
@@ -108,7 +117,7 @@ describe('discarded draft undo', () => {
     const seed = { input: 'Refused draft', requestId: 'req-busy' };
     const key = composerDraftKey('ws-market', 'th-1');
     const { unmount } = render(<Composer draftKey={key} initialDraft={seed} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+    discardDraft();
     fireEvent.change(screen.getByRole('textbox', { name: 'Message' }), {
       target: { value: 'Replacement draft' },
     });
@@ -137,11 +146,11 @@ describe('discarded draft undo', () => {
       />
     );
     fireEvent.click(screen.getByRole('button', { name: 'Steer' }));
-    expect(screen.queryByRole('button', { name: 'Discard draft' })).not.toBeInTheDocument();
+    expect(addMenu()).toBeDisabled();
     finish(new Error('unknown outcome'));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Discard draft' })).toBeInTheDocument()
-    );
+    await waitFor(() => expect(addMenu()).toBeEnabled());
+    fireEvent.click(addMenu());
+    expect(screen.getByRole('button', { name: 'Discard draft' })).toBeInTheDocument();
   });
 
   it('does not erase a different replacement request seed and clears effort and environment', () => {
@@ -159,7 +168,7 @@ describe('discarded draft undo', () => {
       },
     };
     const { unmount } = render(<Composer draftKey={key} initialDraft={original} />);
-    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+    discardDraft();
     unmount();
     expect(seededComposerDraft(replacementSeed, key)).toBe(replacementSeed);
     const erasedOriginal = seededComposerDraft(
@@ -230,7 +239,7 @@ describe('discarded draft undo', () => {
         onSubmit={onSubmit}
       />
     );
-    fireEvent.click(screen.getByRole('button', { name: 'Discard draft' }));
+    discardDraft();
     fireEvent.click(screen.getByRole('button', { name: 'Undo' }));
     fireEvent.click(screen.getByRole('button', { name: 'Send message' }));
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
