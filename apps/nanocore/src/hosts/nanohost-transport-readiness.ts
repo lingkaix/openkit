@@ -52,7 +52,6 @@ export interface NanoHostLiveReadiness {
   readonly connectionId?: string | undefined;
   readonly slotCount: number;
   readonly machineMaxSandboxes: number;
-  readonly deleteRepeatSupported: boolean;
   readonly liveSandboxes: readonly string[];
   readonly liveMounts: readonly string[];
   readonly physicalConnection: object;
@@ -495,7 +494,6 @@ export function registerNanoHostTransportReadinessRoute(input: {
         ...(connectionId ? { connectionId } : {}),
         slotCount: effectiveSlotCount,
         machineMaxSandboxes,
-        deleteRepeatSupported: readiness.deleteRepeat === true,
         liveSandboxes: readiness.liveSandboxes,
         liveMounts: readiness.liveMounts,
         physicalConnection,

@@ -66,7 +66,6 @@ export type LifecycleEdgeId =
   | 'S8'
   | 'S9'
   | 'S10'
-  | 'S11'
   | 'S12'
   | 'S13'
   | 'V1'
@@ -580,16 +579,6 @@ export const LIFECYCLE_EDGE_CONTRACTS: readonly LifecycleEdgeContract[] = Object
     object: 'Sandbox',
     from: 'Stopping',
     to: 'Lost',
-    writer: 'Core Compute Manager',
-    ownerModule: 'Execution',
-    protocol: 'P2',
-    premises: ['PM1', 'PM2', 'PM4', 'PM5', 'PM7', 'PM9'],
-  },
-  {
-    id: 'S11',
-    object: 'Sandbox',
-    from: 'Lost',
-    to: 'Stopping',
     writer: 'Core Compute Manager',
     ownerModule: 'Execution',
     protocol: 'P2',

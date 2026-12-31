@@ -30,7 +30,6 @@ import {
   readConfiguredSlotCountOnHost,
   readOpenSandboxIdsOnHost,
   readReservedSandboxIdsForBudget,
-  readSandboxStopRecords,
 } from '../storage/lifecycle-bindings-execution.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import type { ApprovedStorageRefusalCode } from '../storage/storage-refusals.js';
@@ -507,16 +506,6 @@ function createOffMainObligationHooks(
       readAuthoritativeReadyFromNanoHost(ownerTx, targetId, pinnedReady),
     readReservedSandboxIds: (targetId) =>
       ownerTx ? readReservedSandboxIdsForBudget(ownerTx, targetId) : [],
-    readSandboxStops: (sandboxRuntimeIds) => {
-      if (!ownerTx) {
-        throw new StorageOperationRefusalError('recovery_required', {
-          owner: 'Hosts',
-          check: 'hosts.desired-objects.sandbox-stops-nanohost-unavailable',
-          stage: 'load',
-        });
-      }
-      return readSandboxStopRecords(ownerTx, sandboxRuntimeIds);
-    },
     verifyPhysicalEpochReplacementFence: (input) =>
       verifyEpochReplacementFenceInNanoHost(ownerTx, input),
     // There is no durable operator attestation owner; an asserted reference proves nothing.
@@ -746,7 +735,6 @@ function withdrawClosedSandboxesInCoreTx(
     );
     const shouldWithdraw =
       sandbox !== undefined &&
-      sandbox.lifecycleState !== 'lost' &&
       (sandbox.lifecycleState === 'closing' ||
         sandbox.lifecycleState === 'stopped' ||
         sandbox.stopRequestId !== null);
@@ -1010,7 +998,6 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
           // durable Sandbox records before serving the first or any subsequent /objects/exchange.
           // If a cross-DB crash or fault left a closing/stopped Sandbox at want='run', advance it to
           // want='absent' (or Mark-0 forget) atomically here so stale 'run' never leaves Core.
-          // A Lost Sandbox gets its order only over S11 or a recorded repeat.
           withdrawClosedSandboxesInCoreTx(
             ctx.tx,
             ctx.readTx,

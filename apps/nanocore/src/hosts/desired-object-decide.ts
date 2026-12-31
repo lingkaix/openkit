@@ -13,11 +13,6 @@ import {
 } from '@openkit/worker-protocol';
 import type { z } from 'zod';
 import {
-  nextStopRepeat,
-  type SandboxStopRecord,
-  stopCarriage,
-} from '../storage/lifecycle-bindings-execution.js';
-import {
   type CallerSettlementMeta,
   type ControlNanoHostDesiredObjectsResult,
   checkDesiredObjectStatus,
@@ -240,11 +235,6 @@ export type DesiredObjectDecideEvent =
       readonly priorEpochStops?: ReadonlySet<string>;
       /** The Host sent its latest accepted report again, because it may not have the answer. */
       readonly isExactRepeat?: boolean;
-      /** What the records of the Sandboxes say about their end. */
-      readonly sandboxStops?: ReadonlyMap<string, SandboxStopRecord>;
-      readonly hostRepeatsStops?: boolean;
-      /** Sandboxes whose order is on record, but has not left Core yet. This answer has to carry it. */
-      readonly repeatedStopIds?: ReadonlySet<string>;
       /** When the report arrived. What the Host reported counts from then. */
       readonly observedAt: string;
       /** The clock of the write that stores this decision, when it differs from the arrival. */
@@ -1964,55 +1954,11 @@ function namedSinceRevision(row: DesiredObjectRecordState): number | null {
   return current.length > 0 ? Math.min(...current) : null;
 }
 
-/**
- * Whether the records prove that the answer with `revision` named a Sandbox. Core leaves a Sandbox
- * out while it is Lost and after its order to end, but does not record which answers did. Where the
- * records do not tell, the answer is no: a missing report then proves nothing.
- */
-function wasNamedAt(
-  row: DesiredObjectRecordState,
-  revision: number,
-  lastSentRevision: number,
-  lifecycleState: string | undefined
-): boolean {
-  const { runSentRevision, absentSentRevision } = row.meta;
-  const sent = sentRevisions(row.meta);
-  if (sent.length === 0 || revision < Math.min(...sent)) return false;
-  if (sent.includes(revision)) return true;
-  const since = namedSinceRevision(row);
-  if (since !== null && revision >= since) return true;
-  // An answer with an order puts `desiredRevision` one further, and the next answer reaches it.
-  const lastHadOrder =
-    row.want === 'absent' && absentSentRevision !== null && row.desiredRevision > lastSentRevision;
-  if (lastHadOrder && revision === lastSentRevision) return true;
-  // A Sandbox comes back from Lost only after a report of it. Without one, every answer named it
-  // from the first on, up to its order to end or up to Lost.
-  if (row.contactLevel === 2) return false;
-  const wasLost = lifecycleState === 'lost' || lifecycleState === 'stopped';
-  return revision <= (absentSentRevision ?? (wasLost ? (runSentRevision ?? 0) : lastSentRevision));
-}
-
-/** Whether a report shows that the Host still has this Sandbox or still makes it (S11). */
-function showsPresence(status: HostObjectStatus): boolean {
-  switch (status.phase) {
-    case 'running':
-    case 'attempting':
-      return true;
-    case 'failed':
-      return status.residue === 'present';
-    case 'unknown':
-      return status.what === 'cancel_unjoined' || status.what === 'standing_bridge_lost';
-    default:
-      return false;
-  }
-}
-
 function decideApplySync(
   state: DesiredObjectDecisionState,
   event: Extract<DesiredObjectDecideEvent, { readonly kind: 'apply-sync' }>
 ): DesiredObjectDecideOutput {
   const { inventory, inventoryDigest, observer, observedAt } = event;
-  // Whatever waits for the storage between the arrival and this write uses up the time of a stop.
   const writtenAt = event.writtenAt ?? observedAt;
   const isExactRepeat = event.isExactRepeat === true;
   // 1. Verify 7-field authoritative Ready pin, inventory.session, and observer.
@@ -2154,19 +2100,6 @@ function decideApplySync(
     }
     // The process that replaced the origin of a Sandbox has nothing to report about it.
     if (row.kind === 'sandbox' && row.originEpochId !== inventory.session.physicalEpoch) continue;
-    // This process of the Host keeps a Sandbox that it reported, whatever it applied since. Once the
-    // end is proved, it may drop the Sandbox as soon as an answer leaves it out.
-    const isOwed =
-      row.kind === 'sandbox'
-        ? (row.lastObservedEpoch === inventory.session.physicalEpoch &&
-            !retainedReleaseEvidence(row)) ||
-          wasNamedAt(
-            row,
-            inventory.appliedRevision,
-            effectiveSentUpperBound,
-            event.sandboxStops?.get(row.objectId)?.lifecycleState
-          )
-        : Math.min(...sentRevisions(row.meta)) <= inventory.appliedRevision;
     if (isOwed) {
       return refusedOutput(
         state,
@@ -2927,88 +2860,7 @@ function decideApplySync(
     nextRevision = Math.max(nextRevision, lastSync.sentRevision) + 1;
   }
 
-  // One answer carries an order to end a Sandbox, in Stopping as in Lost. The first one needs the
-  // unused right, each later one a recorded repeat (`delete_repeat`). Every other answer leaves the
-  // Sandbox out, which ends nothing at the Host. A Lost Sandbox needs S11 before its first order.
-  const elapsedStopIds: string[] = [];
-  const isLeftOut = (row: DesiredObjectRecordState): boolean => {
-    if (row.kind !== 'sandbox' || row.want === 'forget') return false;
-    if (row.originEpochId !== null && row.originEpochId !== ready.physicalEpoch) return true;
-    if (row.want === 'absent' && event.repeatedStopIds?.has(row.objectId)) return false;
-    const record = event.sandboxStops?.get(row.objectId);
-    if (record?.lifecycleState === 'lost') return true;
-    return (
-      row.want === 'absent' &&
-      stopCarriage(row.meta.absentSentRevision !== null, record) !== 'unused'
-    );
-  };
-  // The deadline of a stop holds from its first order on, against the clock of the write that marks
-  // that order, and later against the write of each next answer. Over without a proved end: S10.
-  const isOverdue = (row: DesiredObjectRecordState, record: SandboxStopRecord | undefined) =>
-    row.want === 'absent' &&
-    record?.lifecycleState === 'closing' &&
-    (row.contactLevel === 0 || !retainedReleaseEvidence(row)) &&
-    record.stopDeadlineAt !== null &&
-    Date.parse(record.stopDeadlineAt) <= Date.parse(writtenAt);
-  const stopsToRecord: { readonly objectId: string; readonly order: 'first' | 'again' }[] = [];
-  for (const row of [...workingById.values()]) {
-    if (row.kind !== 'sandbox' || row.forgottenAt !== null) continue;
-    const isNamed = namedSinceRevision(row) !== null;
-    if (!isLeftOut(row)) {
-      // The Host refuses a revision that it already has with other content.
-      const comesBack =
-        !isNamed &&
-        sentRevisions(row.meta).length > 0 &&
-        lastSync !== null &&
-        row.desiredRevision <= lastSync.sentRevision;
-      if (comesBack) bumpRevisionOnce();
-      if (isOverdue(row, event.sandboxStops?.get(row.objectId))) elapsedStopIds.push(row.objectId);
-      continue;
-    }
-    if (isNamed) {
-      workingById.set(row.objectId, {
-        ...row,
-        desiredRevision: bumpRevisionOnce(),
-        updatedAt: writtenAt,
-      });
-      mutatedIds.add(row.objectId);
-    }
-    const record = event.sandboxStops?.get(row.objectId);
-    const carriage = stopCarriage(row.meta.absentSentRevision !== null, record);
-    const isExpired =
-      carriage === 'carried' && row.originEpochId === ready.physicalEpoch && isOverdue(row, record);
-    if (isExpired) elapsedStopIds.push(row.objectId);
-    const status = reportedById.get(row.objectId);
-    if (
-      record === undefined ||
-      isExactRepeat ||
-      inventory.health.status !== 'healthy' ||
-      row.originEpochId !== ready.physicalEpoch ||
-      perObjectRefusals.some(({ objectId }) => objectId === row.objectId) ||
-      retainedReleaseEvidence(row)
-    )
-      continue;
-    const isLost = isExpired || record.lifecycleState === 'lost';
-    // A Lost Sandbox gets an order only while the Host shows that it is there. In Stopping the Host
-    // can also have missed the order, or the Sandbox with it.
-    const mayNeedOrder = isLost
-      ? status !== undefined && showsPresence(status)
-      : record.lifecycleState === 'closing' && status?.phase !== 'releasing';
-    if (!mayNeedOrder) continue;
-    if (carriage === 'unused' && isLost)
-      stopsToRecord.push({ objectId: row.objectId, order: 'first' });
-    else if (
-      carriage === 'carried' &&
-      event.hostRepeatsStops === true &&
-      nextStopRepeat(record, writtenAt) !== null
-    )
-      stopsToRecord.push({ objectId: row.objectId, order: 'again' });
-  }
-
   // 7. Build emitted snapshot, stamp first-emission sent revisions and exposure (0 -> 1) in ONE pass.
-  const remainingActive = [...workingById.values()]
-    .filter((row) => row.forgottenAt === null && !isLeftOut(row))
-    .sort((left, right) => compareCodeUnits(left.objectId, right.objectId));
   const emittedWireObjects = remainingActive.map(toDesiredWireObject);
   const boundError = checkSnapshotBounds(emittedWireObjects);
   if (boundError !== null) {
@@ -3021,7 +2873,6 @@ function decideApplySync(
   }
 
   const emittedRecords: StoredNanoHostDesiredObject[] = [];
-  let storedRevision = nextRevision;
   for (const row of remainingActive) {
     // A Forget sent for an object the Host never saw exposes nothing (contact stays 0).
     const nextContactLevel: DesiredContactLevel =
@@ -3031,23 +2882,12 @@ function decideApplySync(
       (row.meta.runSentRevision === null || row.meta.runSentRevision < row.desiredRevision)
         ? nextRevision
         : row.meta.runSentRevision;
-    // Only this one answer carries the order to end a Sandbox. The next one is due to differ, so the
-    // desired state is already one revision further. The mark of the first order stays.
-    const isStop = row.kind === 'sandbox' && row.want === 'absent';
-    if (isStop) storedRevision = nextRevision + 1;
-    const nextAbsentSent =
-      row.want === 'absent' &&
-      (row.meta.absentSentRevision === null ||
-        (!isStop && row.meta.absentSentRevision < row.desiredRevision))
-        ? nextRevision
-        : row.meta.absentSentRevision;
     const nextForgetSent =
       row.want === 'forget' &&
       (row.meta.forgetSentRevision === null || row.meta.forgetSentRevision < row.desiredRevision)
         ? nextRevision
         : row.meta.forgetSentRevision;
     const changedEmission =
-      isStop ||
       nextContactLevel !== row.contactLevel ||
       nextRunSent !== row.meta.runSentRevision ||
       nextAbsentSent !== row.meta.absentSentRevision ||
@@ -3056,7 +2896,6 @@ function decideApplySync(
       const updated: DesiredObjectRecordState = {
         ...row,
         contactLevel: nextContactLevel,
-        ...(isStop ? { desiredRevision: storedRevision } : {}),
         meta: {
           ...row.meta,
           runSentRevision: nextRunSent,
@@ -3151,8 +2990,6 @@ function decideApplySync(
     ...(pendingHandoffsOut.length > 0 ? { pendingNativeHandoffs: pendingHandoffsOut } : {}),
     ...(perObjectRefusals.length > 0 ? { perObjectRefusals } : {}),
     ...(isExactRepeat ? { exactCursorReplay: true } : {}),
-    ...(stopsToRecord.length > 0 ? { stopsToRecord } : {}),
-    ...(elapsedStopIds.length > 0 ? { elapsedStopIds } : {}),
   };
 
   return {

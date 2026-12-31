@@ -28,7 +28,6 @@ export interface PlacementTargetCandidate {
   readonly activePreparations: number;
   readonly remainingObjectBudget: number;
   readonly hasObjectHeadroom: boolean;
-  readonly deleteRepeatSupported: boolean;
   /** Live pressure tokens reported by the Host (`host:memory`, `host:disk`). */
   readonly pressureTokens: readonly PlacementPressureToken[];
   /** True when this target already has an accepting compatible shared Sandbox for the Turn. */
@@ -49,8 +48,6 @@ export interface PlacementSelectionRequest {
    * Allows a contention loser to reconsider another eligible target before Host contact.
    */
   readonly excludeTargetIds?: ReadonlySet<string> | undefined;
-  /** True when the caller requires a Host that supports bounded Delete repetition. */
-  readonly requiresDeleteRepeat?: boolean | undefined;
   /** Required object budget per new Sandbox (defaults to `NANOHOST_OBJECTS_PER_SANDBOX_BUDGET`). */
   readonly requiredObjectBudget?: number | undefined;
 }
@@ -168,13 +165,6 @@ export function selectPlacementTarget(
         blockedTargetIds: [pinnedTargetId],
       };
     }
-    if (request.requiresDeleteRepeat && !pinned.deleteRepeatSupported) {
-      return {
-        kind: 'refuse',
-        code: 'no_capable_target',
-        reason: `Pinned target ${pinnedTargetId} does not support required delete repetition.`,
-      };
-    }
     if (excluded?.has(pinned.targetId)) {
       return {
         kind: 'wait',
@@ -220,17 +210,6 @@ export function selectPlacementTarget(
       kind: 'wait',
       reason: 'no_host_connected',
       blockedTargetIds: candidates.map((candidate) => candidate.targetId).sort(compareCodeUnits),
-    };
-  }
-
-  const capableTargets = activeTargets.filter(
-    (candidate) => !request.requiresDeleteRepeat || candidate.deleteRepeatSupported
-  );
-  if (capableTargets.length === 0) {
-    return {
-      kind: 'refuse',
-      code: 'no_capable_target',
-      reason: 'No ready NanoHost target satisfies the required capabilities.',
     };
   }
 

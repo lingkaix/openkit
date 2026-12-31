@@ -13,7 +13,6 @@ import type {
 } from '@openkit/worker-protocol';
 import { z } from 'zod';
 import type { StorageReadTx, StorageWriteTx } from '../storage/core-write-operation-table.js';
-import type { SandboxStopRecord } from '../storage/lifecycle-bindings-execution.js';
 import {
   computeDesiredObjectBudget,
   type DesiredAuthoritativeReadyContext,
@@ -203,9 +202,6 @@ export interface HostDesiredSyncObserver {
 export interface HostDesiredSyncObligationHooks {
   readAuthoritativeReadyFacts(targetId: string): DesiredAuthoritativeReadyContext | null;
   readReservedSandboxIds?: ((targetId: string) => readonly string[]) | undefined;
-  readSandboxStops?:
-    | ((sandboxRuntimeIds: readonly string[]) => ReadonlyMap<string, SandboxStopRecord>)
-    | undefined;
   verifyPhysicalEpochReplacementFence(
     input: {
       readonly deploymentId: string;
@@ -2014,9 +2010,6 @@ export function applyNanoHostDesiredObjectsMutation(
     }
   }
 
-  const sandboxIds = state.activeObjects
-    .filter((row) => row.kind === 'sandbox')
-    .map((row) => row.objectId);
   const reply = runDesiredTransaction(
     tx,
     state,
@@ -2027,12 +2020,6 @@ export function applyNanoHostDesiredObjectsMutation(
       inventory,
       inventoryDigest,
       isExactRepeat,
-      sandboxStops:
-        sandboxIds.length > 0
-          ? (obligationHooks.readSandboxStops?.(sandboxIds) ?? new Map())
-          : new Map(),
-      hostRepeatsStops: input.hostRepeatsStops,
-      repeatedStopIds: new Set(input.repeatedStopIds),
       observer,
       reportFactsByObjectId,
       observedAt,
