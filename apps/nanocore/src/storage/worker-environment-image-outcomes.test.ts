@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { AgentConfigV2Schema } from '@openkit/config-schema';
+import { allocateEntityId } from '@openkit/protocol';
 import type { HostObjectStatus } from '@openkit/worker-protocol';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DeploymentAdminRequiredError } from '../auth/access-token-store.js';
 import { agentKindDescriptor } from '../config/config-kind-descriptors.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { endTurn } from '../history/work-history-writes.js';
@@ -13,6 +15,7 @@ import {
   type ImageStep,
   noAnswer,
 } from '../hosts/test-support/image-host.js';
+import { WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { buildTurnImageObjectInput } from '../runtime/nanohost-image-journal.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
 import { recordTurnInterruption } from '../turns/turn-commands.js';
@@ -20,6 +23,7 @@ import {
   imagePreparationFailed,
   imagePreparationInterrupted,
 } from '../turns/turn-error-presentation.js';
+import { WorkerEnvironmentOperationError } from '../worker-environments/worker-environment-operations.js';
 import { createWorkerEnvironmentPreparation } from '../worker-environments/worker-environment-preparation.js';
 import { ControlStoreBusyError } from './control-store-errors.js';
 import { getCoreStorageClient } from './core-write-entry.js';
@@ -108,11 +112,19 @@ function selectedAgent() {
   };
 }
 
+const checks = [
+  'first administrator check',
+  'affected storage check',
+  'second administrator check',
+] as const;
+type Check = (typeof checks)[number] | 'agent read';
+type Authority = 'administrator' | 'no administrator' | 'signed out';
+
 /**
  * One preparation over the real image effects and the real object exchange. The Host is a stand-in at
  * the wire. It answers what `holds` does not name.
  */
-async function preparing(holds?: ImageStep) {
+async function preparing(holds?: ImageStep, replace = false) {
   const image = await connectedHost();
   const host = answeringHost(image);
   host.holds = holds;
@@ -121,7 +133,15 @@ async function preparing(holds?: ImageStep) {
   const agent = selectedAgent();
   /** Says which configuration of the agent is in use now. */
   const selected = { agent };
-  const person = { isPermitted: true };
+  const storageRef = allocateEntityId('wst');
+  // A-PRT-116. All three checks refer to the same person and the same sign-in.
+  const person = {
+    state: 'administrator' as Authority,
+    before: (_check: Check): void => {},
+    cannotRead: false,
+    unanswered: 0,
+  };
+  let firstCheck = true;
 
   /** What storage does with the requests to the Host. `failed` counts what got no answer. */
   const storage = {
@@ -184,11 +204,37 @@ async function preparing(holds?: ImageStep) {
             signal: shutdown,
           }),
       },
-      requireCurrentAdministrator: async () => {},
-      resumeActor: async () => (person.isPermitted ? { actor, caller } : null),
+      requireCurrentAdministrator: async () => {
+        person.before(firstCheck ? 'first administrator check' : 'second administrator check');
+        firstCheck = false;
+        if (person.state !== 'administrator') throw new DeploymentAdminRequiredError();
+      },
+      resumeActor: async () => {
+        if (person.cannotRead && person.state !== 'administrator') {
+          person.unanswered++;
+          throw noAnswer();
+        }
+        if (person.state === 'signed out') return null;
+        if (person.state === 'no administrator') throw new DeploymentAdminRequiredError();
+        firstCheck = true;
+        return { actor, caller };
+      },
       resolvePersonalWorkspaceId: async () => fixture.workspaceId,
-      deriveAffectedStorage: async () => [],
-      readSelectedAgentConfig: async () => selected.agent,
+      deriveAffectedStorage: async ({ replaceNow }) => {
+        if (!replaceNow) return [];
+        person.before('affected storage check');
+        if (person.state !== 'administrator') {
+          throw new WorkerEnvironmentOperationError(
+            WORKSPACE_ACCESS_DENIED.code,
+            WORKSPACE_ACCESS_DENIED.message
+          );
+        }
+        return [{ storageRef, expectedRevision: 1 }];
+      },
+      readSelectedAgentConfig: async () => {
+        person.before('agent read');
+        return selected.agent;
+      },
       runtimeEffects: createWorkerEnvironmentRuntimeEffects({ objectExchange: exchange }),
     });
   };
@@ -222,7 +268,14 @@ async function preparing(holds?: ImageStep) {
     {
       ...{ mode: 'prepare', administrationThreadId: threadId, configuration: agent.readSet },
       declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:latest' },
-      ...{ replaceNow: null, requestId, target: { kind: 'agent', agentId: agent.agentId } },
+      replaceNow: replace
+        ? {
+            workspaceId: fixture.workspaceId,
+            threadId: env.workThreadId,
+            prompt: 'Continue the work.',
+          }
+        : null,
+      ...{ requestId, target: { kind: 'agent', agentId: agent.agentId } },
     }
   );
   const observed = async () => {
@@ -664,14 +717,98 @@ it('stays refused when the person stops it only after Core stored the refusal', 
   expect(await work.observed()).toEqual(refused);
 });
 
-it('ends for the lost permission of the person also when the Host refused the image in time', async () => {
+// A-PRT-114, A-PRT-116. Only a sign-out calls for recovery.
+const signedOut = {
+  state: 'recovery-required',
+  turn: 'failed',
+  error: { code: 'recovery_required' },
+};
+const changes = [
+  ['signed out', signedOut],
+  ['no administrator', { state: 'failed', turn: 'failed', error: { code: 'effect_failed' } }],
+] as const;
+
+describe.each(changes)('the person is %s', (change, end) => {
+  it.each(checks)('stops before inspection when authority changes at the %s', async (check) => {
+    const work = await preparing('acquire', check === 'affected storage check');
+    await waitingFor('acquire', work);
+    work.person.before = (at) => {
+      if (at === check) work.person.state = change;
+    };
+    work.host.holds = undefined;
+    const answer = await work.ended();
+    expect(work.person.state).toBe(change);
+    expect(work.host.asked).toEqual(['fetch', 'acquire']);
+    expect(answer).toMatchObject(end);
+    if (check === 'affected storage check' && change === 'no administrator') {
+      expect(answer.error?.message).toBe(WORKSPACE_ACCESS_DENIED.message);
+    }
+  });
+
+  it('uses the current authority when the Host gave no answer in time', async () => {
+    const work = await preparing('acquire');
+    await waitingFor('acquire', work);
+    // Core reads the unanswered lookup after the time is over, before it checks the person again.
+    await work.startAgain(ALLOWED_MS + 1_000, () => {
+      work.storage.afterRead = (answer) => {
+        if (!answer.includes(work.host.idOf('acquire'))) return;
+        work.person.before = (at) => {
+          if (at === 'first administrator check') work.person.state = change;
+        };
+      };
+    });
+    const answer = await work.ended();
+    expect(work.person.state).toBe(change);
+    expect(work.host.asked).toEqual(['fetch', 'acquire']);
+    expect(answer).toMatchObject(end);
+    if (change === 'signed out')
+      expect(answer.error?.message).not.toBe(imagePreparationInterrupted.message);
+  });
+
+  it('keeps the Turn open until storage can answer about the original sign-in', async () => {
+    const work = await preparing('acquire');
+    await waitingFor('acquire', work);
+    work.person.before = (at) => {
+      if (at === 'first administrator check') work.person.state = change;
+    };
+    work.person.cannotRead = true;
+    work.host.holds = undefined;
+    // Wait for a retry or an early end so a single unanswered read cannot pass the check.
+    await expect
+      .poll(async () => work.person.unanswered > 1 || (await work.observed()).state !== 'pending', {
+        timeout: 5_000,
+      })
+      .toBe(true);
+    expect(await work.observed()).toEqual(open);
+    expect(work.person.unanswered).toBeGreaterThan(0);
+    work.person.cannotRead = false;
+    expect(await work.ended()).toMatchObject(end);
+    expect(work.host.asked).toEqual(['fetch', 'acquire']);
+  });
+});
+
+it('requires recovery when the person signs out as Core reads a changed agent', async () => {
+  const work = await preparing('acquire');
+  await waitingFor('acquire', work);
+  work.changeAgent();
+  work.person.before = (at) => {
+    if (at === 'agent read') work.person.state = 'signed out';
+  };
+  work.host.holds = undefined;
+  const answer = await work.ended();
+  expect(work.person.state).toBe('signed out');
+  expect(work.host.asked).toEqual(['fetch', 'acquire']);
+  expect(answer).toMatchObject(signedOut);
+});
+
+it('requires recovery after sign-out even when the Host refused the image in time', async () => {
   // A-PRT-116
   const work = await preparing('inspect');
   work.host.refuses = 'inspect';
   await waitingFor('inspect', work);
   const goOn = readsNothingFromTheEndOf('inspect', work);
   await expect.poll(() => work.request('inspect')?.settledAt).toEqual(expect.any(String));
-  work.person.isPermitted = false;
+  work.person.state = 'signed out';
   goOn();
   await work.startAgain(ALLOWED_MS + 1_000);
   const { state, error } = await work.ended();

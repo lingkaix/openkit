@@ -194,10 +194,10 @@ it.each([
     const input = await preparationOfTheImage(core, helper);
 
     // The Host has fetched the image, and holds the lookup.
-    let isFetched = false;
+    let fetchedId: string | undefined;
     host.beforeReport = async (status) => {
-      if (status.kind !== 'image' || status.phase !== 'succeeded' || isFetched) return;
-      isFetched = true;
+      if (status.kind !== 'image' || status.phase !== 'succeeded' || fetchedId) return;
+      fetchedId = status.id;
       host.answersImages = false;
     };
     const { workspaceId, turnId } = ok(
@@ -210,7 +210,17 @@ it.each([
       );
     await eventually(
       'the lookup',
-      async () => (isFetched && operations().includes('acquire')) || undefined,
+      async () =>
+        (fetchedId !== undefined &&
+          host.desiredObjects.some(
+            (object) =>
+              object.kind === 'image' &&
+              object.id !== fetchedId &&
+              object.want === 'run' &&
+              object.spec.operation === 'acquire' &&
+              object.spec.imageReference.startsWith('sha256:')
+          )) ||
+        undefined,
       host
     );
 
