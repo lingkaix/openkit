@@ -37,9 +37,11 @@ import {
 } from '../config/config-bundle.js';
 import {
   type AnyConfigKindDescriptor,
+  API_KEY_PROVIDER_KINDS,
   agentKindDescriptor,
   findGatewayMembersReferencingProvider,
   gatewayKindDescriptor,
+  isKeylessApiKeyProvider,
   localAiKindDescriptor,
   providerKindDescriptor,
   serverRuntimeKindDescriptor,
@@ -803,6 +805,36 @@ export function currentConfigReadSet(
 }
 
 /**
+ * Authoritatively checks inside the Core SQLite transaction whether any current non-removed
+ * Server provider profile already assigns `secretRef` as its `vault-key` reference (even if
+ * Vault material has not been stored yet), reading through the Config SQL and descriptor owners.
+ */
+function isServerProviderSecretRefAssignedToLiveProviderInTx(
+  sql: ConfigSqlHandle,
+  secretRef: string
+): boolean {
+  const liveProviderHeads = listConfigHeadsInTx(sql, {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'provider',
+    includeRemoved: false,
+  });
+  for (const row of liveProviderHeads) {
+    const key: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: row.instance_id,
+    };
+    const doc = providerKindDescriptor.readBodyInTx(sql, key, row.revision_id);
+    if (doc.credentialSource.kind === 'vault-key' && doc.credentialSource.secretRef === secretRef) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Validates and hashes the concrete resolved dependency occurrences of one member against the
  * COMPLETE resulting view (`staged` overlay + SQLite heads + Core Vault references) BEFORE any
  * decision, Audit, or revision write (S2 §4.8:209-211).
@@ -939,7 +971,10 @@ function resolveAndValidateDependenciesInTx(args: {
           initialProviderKeySecretRef === cred.secretRef ||
           (args.previewInitialProvider && binding.state === 'absent')
         ) {
-          if (binding.state !== 'absent') {
+          if (
+            binding.state !== 'absent' ||
+            isServerProviderSecretRefAssignedToLiveProviderInTx(sql, cred.secretRef)
+          ) {
             throw new StorageOperationRefusalError('conflict', {
               owner: 'Entry',
               check: 'config-initial-provider-key-already-exists',
@@ -1446,6 +1481,23 @@ function assertExpectedWorkerStorageInTx(
   }
 }
 
+/**
+ * Single eligibility predicate for atomic first-key provisioning through `config.apply` and
+ * `config.validate`: preserves fresh-create semantics when absent, and restricts both widened
+ * paths (observed removal tombstone and active keyless API-key provider) to API-key candidates
+ * (`direct`, `llm-gateway`, or `custom`) carrying a `vault-key` reference.
+ */
+function canProvisionFirstProviderKey(
+  currentHead: ConfigStoredRevision<unknown> | null,
+  candidate: ProviderConfigV2 | null
+): boolean {
+  if (!candidate || candidate.credentialSource.kind !== 'vault-key') return false;
+  if (currentHead === null) return true;
+  if (!API_KEY_PROVIDER_KINDS.has(candidate.kind)) return false;
+  if (currentHead.removed) return true;
+  return isKeylessApiKeyProvider(currentHead.document as ProviderConfigV2 | null);
+}
+
 function executeOrderedSingleApply(
   ctx: StorageWriteContext,
   input: OrderedSingleApplyInput,
@@ -1486,7 +1538,6 @@ function executeOrderedSingleApply(
       input.key.ownerId !== 'server' ||
       input.key.kind !== 'provider' ||
       input.remove ||
-      input.expectedReadSet.expectedRevision !== null ||
       rollbackSourceRevisionId !== null ||
       input.expectedProviderKey !== undefined
     ) {
@@ -1602,6 +1653,35 @@ function executeOrderedSingleApply(
       throw new StorageOperationRefusalError('invalid_request', {
         owner: 'Entry',
         check: 'config-initial-provider-key-mismatch',
+        stage: 'validate',
+      });
+    }
+    const currentHeadId = currentHead?.revisionId ?? null;
+    if (input.expectedReadSet.expectedRevision !== currentHeadId) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-expected-revision-stale',
+        stage: 'validate',
+      });
+    }
+    if (input.expectedReadSet.targetGeneration !== trustedGeneration) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-target-generation-stale',
+        stage: 'validate',
+      });
+    }
+    if (!canProvisionFirstProviderKey(currentHead, candidateProvider)) {
+      const activeProvider =
+        currentHead && !currentHead.removed
+          ? (currentHead.document as ProviderConfigV2 | null)
+          : null;
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'Entry',
+        check:
+          activeProvider?.credentialSource.kind === 'vault-key'
+            ? 'config-provider-key-already-referenced'
+            : 'config-initial-provider-key-not-allowed',
         stage: 'validate',
       });
     }
@@ -2819,7 +2899,9 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
             coreTx: family === 'core' ? ctx.tx : ctx.coreTx,
             staged: singleStaged,
             previewInitialProvider:
-              current === null && input.key.scopeKind === 'server' && input.key.kind === 'provider',
+              input.key.scopeKind === 'server' &&
+              input.key.kind === 'provider' &&
+              canProvisionFirstProviderKey(current, parsed.document as ProviderConfigV2),
             key: input.key,
             nextDoc: parsed.document,
             previousDoc: current?.document ?? null,

@@ -909,6 +909,7 @@ function summarizeSources(sources: readonly ConfigSource[]): string {
 interface SettingsChangeStoreSnapshot {
   readonly states: ReadonlyMap<string, SettingsChangeState>;
   readonly notices: readonly SettingsChangeNotice[];
+  readonly commitCounts: ReadonlyMap<string, number>;
 }
 
 /**
@@ -917,17 +918,20 @@ interface SettingsChangeStoreSnapshot {
  */
 export class SettingsChangeStore {
   private readonly states = new Map<string, SettingsChangeState>();
+  private readonly commitCounts = new Map<string, number>();
   private notices: SettingsChangeNotice[] = [];
   private readonly listeners = new Set<() => void>();
   private snapshot: SettingsChangeStoreSnapshot = {
     states: new Map(),
     notices: [],
+    commitCounts: new Map(),
   };
 
   private emit() {
     this.snapshot = {
       states: new Map(this.states),
       notices: [...this.notices],
+      commitCounts: new Map(this.commitCounts),
     };
     for (const listener of this.listeners) listener();
   }
@@ -997,6 +1001,9 @@ export class SettingsChangeStore {
   dispatch(changeId: string, event: SettingsChangeEvent): SettingsChangeState {
     const prev = this.getState(changeId);
     const next = transitionSettingsChange(prev, event);
+    if (next.phase === 'committed' && prev.phase !== 'committed') {
+      this.commitCounts.set(changeId, (this.commitCounts.get(changeId) ?? 0) + 1);
+    }
     if (next.phase === 'editing') this.states.delete(changeId);
     else this.states.set(changeId, next);
     this.emit();
@@ -1385,7 +1392,8 @@ export function useSettingsChange(client: CoreClient, changeId: string | null) {
   const state = changeId
     ? (snapshot.states.get(changeId) ?? INITIAL_SETTINGS_CHANGE_STATE)
     : INITIAL_SETTINGS_CHANGE_STATE;
-  return { store, state };
+  const commitCount = changeId ? (snapshot.commitCounts.get(changeId) ?? 0) : 0;
+  return { store, state, commitCount };
 }
 
 /**
@@ -1517,7 +1525,7 @@ export function SettingsChangeNotices({
                 value={typedKey}
                 onChange={(value) => setEntryKeys((current) => ({ ...current, [changeId]: value }))}
                 isDisabled={disconnected || isRepeating}
-                description={`Applies only to the pending creation of provider ${frozenProviderId}; never shared with the form below.`}
+                description={`Applies only to the pending API-key change for provider ${frozenProviderId}; never shared with the form below.`}
               />
             ) : null}
             <div className="flex flex-wrap gap-2">

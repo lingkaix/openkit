@@ -2012,7 +2012,6 @@ const PROVIDER_CREATE_CHANGE_ID = 'provider:create';
 function describeReviewedHead(
   sources: readonly ConfigSource[],
   providerId: string,
-  needsInitialKey: boolean,
   bundledModelId: string
 ): { readonly summary: string; readonly blocked: boolean } {
   const providerSource =
@@ -2028,11 +2027,6 @@ function describeReviewedHead(
       if (sameTargetId) blocked = true;
       parts.push(
         `Provider "${reviewedProviderId}" already exists at revision ${providerSource.currentRevisionId}. Choose a different provider id.`
-      );
-    } else if (needsInitialKey && providerSource.currentRevisionId !== null) {
-      if (sameTargetId) blocked = true;
-      parts.push(
-        `Provider "${reviewedProviderId}" was previously removed at revision ${providerSource.currentRevisionId}. Choose a new provider id to create a key-backed provider.`
       );
     } else {
       parts.push(
@@ -2357,16 +2351,6 @@ function ProviderProfileForm({
         );
         return;
       }
-      if (needsInitialKey && existingProvider.currentRevisionId !== null) {
-        setLocalError(
-          new ApiCallError(
-            409,
-            `Provider "${providerId}" was previously removed. Choose a new provider id to create a key-backed provider.`,
-            { code: 'config_revision_conflict' }
-          )
-        );
-        return;
-      }
 
       const providerText = formatConfigDocument(buildProviderDocument(providerId));
       const fp = fingerprintFor({});
@@ -2501,7 +2485,6 @@ function ProviderProfileForm({
       ? describeReviewedHead(
           changeState.reviewedCurrentSources,
           id.trim(),
-          needsInitialKey,
           needsInitialKey ? '' : routeModelId.trim()
         )
       : null;

@@ -20,7 +20,10 @@ import { z } from 'zod';
 import { appendAuditEvent, auditEventFromRow, type PreparedAuditEvent } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import { revokeOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
-import { providerKindDescriptor } from '../config/config-kind-descriptors.js';
+import {
+  isKeylessApiKeyProvider,
+  providerKindDescriptor,
+} from '../config/config-kind-descriptors.js';
 import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { hasConfigTables, readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { readThreadRow } from '../history/history-records.js';
@@ -2972,6 +2975,7 @@ const vaultOperations = {
         readonly revisionId: string;
         readonly credentialSourceKind: string;
         readonly secretRef: string | null;
+        readonly keylessApiKeyProvider: boolean;
       } | null,
     handler: (ctx: StorageReadContext, providerId: string) =>
       readServerProviderKeyHeadInTx(ctx.tx, providerId),
@@ -8305,6 +8309,7 @@ function readServerProviderKeyHeadInTx(
   readonly revisionId: string;
   readonly credentialSourceKind: string;
   readonly secretRef: string | null;
+  readonly keylessApiKeyProvider: boolean;
 } | null {
   const hasBodies =
     tx.get<{ readonly ok: number }>(
@@ -8347,6 +8352,7 @@ function readServerProviderKeyHeadInTx(
     revisionId: head.revisionId,
     credentialSourceKind: cs.kind,
     secretRef: cs.kind === 'vault-key' ? cs.secretRef : null,
+    keylessApiKeyProvider: isKeylessApiKeyProvider(head.document),
   };
 }
 

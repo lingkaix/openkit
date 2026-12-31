@@ -409,6 +409,7 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
       await expect(save(null)).rejects.toMatchObject({
         status: 400,
         code: 'provider_api_key_not_supported',
+        message: expect.stringMatching(/config\.apply/i),
       });
       const after = await client.operations['config.read']({ key: OPENAI_PROVIDER_KEY });
       expect((after.document as { credentialSource?: { kind?: string } }).credentialSource).toEqual(
@@ -416,6 +417,41 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
           kind: 'none',
         }
       );
+
+      const localKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'provider' as const,
+        instanceId: 'local_no_key',
+      };
+      const localBefore = await client.operations['config.read']({ key: localKey });
+      await client.operations['config.apply'](
+        await reviewConfigWrite(client.operations, {
+          key: localKey,
+          expectedReadSet: localBefore.readSet,
+          text: JSON.stringify({
+            schemaVersion: 2,
+            id: 'local_no_key',
+            kind: 'local',
+            displayName: 'Local No Key',
+            models: ['local-chat'],
+            credentialSource: { kind: 'none' },
+          }),
+          remove: false,
+          reason: 'Create keyless local provider to verify no first-key guidance',
+          requestId: randomUUID(),
+        })
+      );
+      await expect(
+        vaultOps['vault.provider-api-key-set'](
+          { providerId: 'local_no_key', expectedSecretRef: null, apiKey: 'unused' },
+          context
+        )
+      ).rejects.toMatchObject({
+        status: 400,
+        code: 'provider_api_key_not_supported',
+        message: expect.not.stringMatching(/config\.apply/i),
+      });
     } finally {
       await stop();
     }
