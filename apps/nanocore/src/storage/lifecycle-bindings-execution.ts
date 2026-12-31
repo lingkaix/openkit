@@ -125,14 +125,6 @@ export type HostReport =
       readonly physicalEpoch: string;
     }
   | {
-      readonly kind: 'sandbox-present';
-      readonly sandboxRuntimeId: string;
-      readonly physicalEpoch: string;
-      readonly receiptStoreId: string;
-      /** Core has no record of ever sending an order to end this Sandbox. */
-      readonly firstStopUnused: true;
-    }
-  | {
       readonly kind: 'sandbox-stopped';
       readonly sandboxRuntimeId: string;
       readonly physicalEpoch: string;
@@ -599,75 +591,6 @@ export function readReservedSandboxIdsForBudget(
       runtimeTargetId
     )
     .map((row) => row.sandboxRuntimeId);
-}
-
-/** How often Core sends the order to end a Sandbox again (`delete_repeat`), and how long it waits. */
-const STOP_REPEAT_LIMIT = 8;
-const STOP_REPEAT_FIRST_PAUSE_MS = 30_000;
-const STOP_REPEAT_LONGEST_PAUSE_MS = 600_000;
-
-/** The repeat that Core may record at `at` for a Sandbox, or null while it waits or has none left. */
-export function nextStopRepeat(
-  sandbox: { readonly deleteRepeatCount: number; readonly deleteNextRepeatAt: string | null },
-  at: string
-): { readonly deleteRepeatCount: number; readonly deleteNextRepeatAt: string } | null {
-  const { deleteRepeatCount, deleteNextRepeatAt } = sandbox;
-  if (deleteRepeatCount >= STOP_REPEAT_LIMIT) return null;
-  if (deleteNextRepeatAt !== null && Date.parse(at) < Date.parse(deleteNextRepeatAt)) return null;
-  const pauseMs = Math.min(
-    STOP_REPEAT_FIRST_PAUSE_MS * 2 ** deleteRepeatCount,
-    STOP_REPEAT_LONGEST_PAUSE_MS
-  );
-  return {
-    deleteRepeatCount: deleteRepeatCount + 1,
-    deleteNextRepeatAt: new Date(Date.parse(at) + pauseMs).toISOString(),
-  };
-}
-
-/** What the record of a Sandbox says about its end and the orders to end it. */
-export interface SandboxStopRecord {
-  readonly lifecycleState: string;
-  readonly stopDeadlineAt: string | null;
-  readonly firstSendState: 'unsent' | 'sent' | null;
-  readonly deleteRepeatCount: number;
-  readonly deleteNextRepeatAt: string | null;
-}
-
-/**
- * Whether the one first order to end a Sandbox is still unused. Its mark in the desired object
- * commits before the order leaves Core. A record that says "sent" without this mark contradicts it,
- * and then Core sends nothing.
- */
-export function stopCarriage(
-  isMarkedSent: boolean,
-  record: Pick<SandboxStopRecord, 'firstSendState' | 'deleteRepeatCount'> | undefined
-): 'unused' | 'carried' | 'contradictory' {
-  if (isMarkedSent) return 'carried';
-  return record !== undefined && (record.firstSendState === 'sent' || record.deleteRepeatCount > 0)
-    ? 'contradictory'
-    : 'unused';
-}
-
-/** Reads the stop records of the named Sandboxes. */
-export function readSandboxStopRecords(
-  tx: StorageReadTx,
-  sandboxRuntimeIds: readonly string[]
-): ReadonlyMap<string, SandboxStopRecord> {
-  const records = new Map<string, SandboxStopRecord>();
-  for (const id of sandboxRuntimeIds) {
-    const record = tx.get<SandboxStopRecord>(
-      `SELECT lifecycle_state AS lifecycleState,
-              stop_deadline_at AS stopDeadlineAt,
-              first_send_state AS firstSendState,
-              delete_repeat_count AS deleteRepeatCount,
-              delete_next_repeat_at AS deleteNextRepeatAt
-       FROM sandbox_runtime_records
-       WHERE sandbox_runtime_id = ?`,
-      id
-    );
-    if (record !== undefined) records.set(id, record);
-  }
-  return records;
 }
 
 /** Reads the current effective slot count recorded for `runtimeTargetId`, or 1 when absent. */
@@ -1274,13 +1197,10 @@ export interface StoredSandboxRow {
   readonly alloc_deadline_at: string | null;
   readonly stop_request_id: string | null;
   readonly stop_deadline_at: string | null;
-  readonly first_send_state: 'unsent' | 'sent' | null;
   readonly membership_revision: number;
   readonly whole_retirement_pinned: number;
   readonly adoption_boot_id: string | null;
   readonly adoption_membership_revision: number | null;
-  readonly delete_repeat_count: number;
-  readonly delete_next_repeat_at: string | null;
   readonly idle_expires_at: string | null;
   /** Derived count of active occupied participants (`state IN ('claimed','closing') AND turn_occupied=1`). */
   readonly occupied_participant_count: number;
@@ -1299,7 +1219,6 @@ export interface SandboxCreateData {
   readonly maxActiveTurns: number;
   readonly createRequestId?: string | null | undefined;
   readonly allocDeadlineAt?: string | null | undefined;
-  readonly firstSendState?: 'unsent' | 'sent' | null | undefined;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -1309,22 +1228,16 @@ export interface SandboxTransitionPatch {
   readonly drainState?: 'accepting' | 'draining' | undefined;
   readonly stopRequestId?: string | null | undefined;
   readonly stopDeadlineAt?: string | null | undefined;
-  readonly firstSendState?: 'unsent' | 'sent' | null | undefined;
   readonly wholeRetirementPinned?: number | undefined;
-  readonly deleteRepeatCount?: number | undefined;
-  readonly deleteNextRepeatAt?: string | null | undefined;
   readonly idleExpiresAt?: string | null | undefined;
   readonly updatedAt: string;
 }
 
 export interface SandboxFactPatch {
   readonly drainState?: 'accepting' | 'draining' | undefined;
-  readonly firstSendState?: 'unsent' | 'sent' | null | undefined;
   readonly wholeRetirementPinned?: number | undefined;
   readonly adoptionBootId?: string | null | undefined;
   readonly adoptionMembershipRevision?: number | null | undefined;
-  readonly deleteRepeatCount?: number | undefined;
-  readonly deleteNextRepeatAt?: string | null | undefined;
   readonly idleExpiresAt?: string | null | undefined;
   readonly updatedAt: string;
 }
@@ -1335,9 +1248,8 @@ const SELECT_STORED_SANDBOX_COLUMNS = `
   s.image_digest, s.environment_class, s.max_open_sessions, s.max_harnesses, s.max_active_turns,
   s.lifecycle_state, s.health_state, s.drain_state, s.cleanup_state,
   s.created_at, s.updated_at, s.create_request_id, s.alloc_deadline_at,
-  s.stop_request_id, s.stop_deadline_at, s.first_send_state, s.membership_revision,
-  s.whole_retirement_pinned, s.adoption_boot_id, s.adoption_membership_revision,
-  s.delete_repeat_count, s.delete_next_repeat_at, s.idle_expires_at,
+  s.stop_request_id, s.stop_deadline_at, s.membership_revision,
+  s.whole_retirement_pinned, s.adoption_boot_id, s.adoption_membership_revision, s.idle_expires_at,
   (SELECT COUNT(*) FROM sandbox_participants p
    WHERE p.sandbox_incarnation = s.sandbox_runtime_id
      AND p.state IN ('claimed', 'closing')) AS occupied_participant_count
@@ -1658,32 +1570,6 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
       }
       return 'Host loss, elapsed stop deadline, or ambiguous stop evidence on this Sandbox';
     },
-    S11: ({ tx, current, patch, evidence }) => {
-      const host = sandboxHostIsOnlineOnOrigin(tx, current);
-      if (host === null) return 'its own online Host Epoch';
-      if (
-        evidence?.kind !== 'sandbox-present' ||
-        evidence.sandboxRuntimeId !== current.sandbox_runtime_id ||
-        evidence.physicalEpoch !== current.origin_physical_epoch ||
-        evidence.receiptStoreId !== host.receiptStoreId
-      ) {
-        return 'a report from its own Host store and Epoch that this Sandbox is still there';
-      }
-      if (
-        evidence.firstStopUnused !== true ||
-        current.first_send_state === 'sent' ||
-        current.delete_repeat_count !== 0
-      ) {
-        return 'an order to end it that Core never sent';
-      }
-      const { stopRequestId, stopDeadlineAt } = patch;
-      return stopRequestId &&
-        stopDeadlineAt &&
-        (current.stop_request_id ?? stopRequestId) === stopRequestId &&
-        (current.stop_deadline_at ?? stopDeadlineAt) === stopDeadlineAt
-        ? null
-        : 'its original stop request and deadline';
-    },
     S12: sandboxStoppedGuard,
     S13: sandboxLostToStoppedGuard,
   },
@@ -1703,12 +1589,11 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
               sandbox_binding_ref, sandbox_integration_binding_ref, sandbox_compatibility_key,
               image_digest, environment_class, max_open_sessions, max_harnesses, max_active_turns,
               lifecycle_state, health_state, drain_state, cleanup_state,
-              created_at, updated_at, create_request_id, alloc_deadline_at,
-              first_send_state, membership_revision
+              created_at, updated_at, create_request_id, alloc_deadline_at, membership_revision
             ) VALUES (
               ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
               'allocating', 'allocating', 'accepting', 'clean',
-              ?, ?, ?, ?, ?, 0
+              ?, ?, ?, ?, 0
             )`,
       params: [
         key.sandboxRuntimeId,
@@ -1726,7 +1611,6 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
         data.updatedAt,
         data.createRequestId ?? null,
         data.allocDeadlineAt ?? null,
-        data.firstSendState ?? null,
       ],
     };
   },
@@ -1771,11 +1655,6 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
       (nextSqlState === 'closing' || nextSqlState === 'lost' || nextSqlState === 'stopped'
         ? 'draining'
         : current.drain_state);
-    // The order to end it can go out from now on, so the pause before its first repeat starts here.
-    const nextRepeatAt =
-      (nextSqlState === 'closing' || nextSqlState === 'lost') && current.delete_repeat_count === 0
-        ? new Date(Date.parse(patch.updatedAt) + STOP_REPEAT_FIRST_PAUSE_MS).toISOString()
-        : current.delete_next_repeat_at;
     return {
       permits: [{ table: 'sandbox_runtime_records', action: 'UPDATE' }],
       sql: `UPDATE OR ABORT sandbox_runtime_records
@@ -1785,11 +1664,8 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
                 cleanup_state = ?,
                 stop_request_id = ?,
                 stop_deadline_at = ?,
-                first_send_state = ?,
                 membership_revision = membership_revision + 1,
                 whole_retirement_pinned = ?,
-                delete_repeat_count = ?,
-                delete_next_repeat_at = ?,
                 idle_expires_at = ?,
                 updated_at = ?
             WHERE sandbox_runtime_id = ?
@@ -1802,10 +1678,7 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
         nextCleanupState,
         patch.stopRequestId !== undefined ? patch.stopRequestId : current.stop_request_id,
         patch.stopDeadlineAt !== undefined ? patch.stopDeadlineAt : current.stop_deadline_at,
-        patch.firstSendState !== undefined ? patch.firstSendState : current.first_send_state,
         patch.wholeRetirementPinned ?? current.whole_retirement_pinned,
-        patch.deleteRepeatCount ?? current.delete_repeat_count,
-        patch.deleteNextRepeatAt !== undefined ? patch.deleteNextRepeatAt : nextRepeatAt,
         patch.idleExpiresAt !== undefined ? patch.idleExpiresAt : current.idle_expires_at,
         patch.updatedAt,
         key.sandboxRuntimeId,
@@ -1849,13 +1722,10 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
       permits: [{ table: 'sandbox_runtime_records', action: 'UPDATE' }],
       sql: `UPDATE OR ABORT sandbox_runtime_records
             SET drain_state = ?,
-                first_send_state = ?,
                 membership_revision = membership_revision + 1,
                 whole_retirement_pinned = ?,
                 adoption_boot_id = ?,
                 adoption_membership_revision = ?,
-                delete_repeat_count = ?,
-                delete_next_repeat_at = ?,
                 idle_expires_at = ?,
                 updated_at = ?
             WHERE sandbox_runtime_id = ?
@@ -1863,16 +1733,11 @@ export const SANDBOX_BINDING: DeclarativeLifecycleBinding<'Sandbox'> = {
               AND membership_revision = ?`,
       params: [
         patch.drainState ?? current.drain_state,
-        patch.firstSendState !== undefined ? patch.firstSendState : current.first_send_state,
         patch.wholeRetirementPinned ?? current.whole_retirement_pinned,
         patch.adoptionBootId !== undefined ? patch.adoptionBootId : current.adoption_boot_id,
         patch.adoptionMembershipRevision !== undefined
           ? patch.adoptionMembershipRevision
           : current.adoption_membership_revision,
-        patch.deleteRepeatCount ?? current.delete_repeat_count,
-        patch.deleteNextRepeatAt !== undefined
-          ? patch.deleteNextRepeatAt
-          : current.delete_next_repeat_at,
         patch.idleExpiresAt !== undefined ? patch.idleExpiresAt : current.idle_expires_at,
         patch.updatedAt,
         key.sandboxRuntimeId,

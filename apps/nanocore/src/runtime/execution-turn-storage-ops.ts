@@ -70,10 +70,8 @@ import {
 } from '../storage/core-write-operation-table.js';
 import { readAgent } from '../storage/lifecycle-bindings-agents.js';
 import {
-  nextStopRepeat,
   onlineHostSubject,
   type SandboxParticipantSubjectKey,
-  stopCarriage,
 } from '../storage/lifecycle-bindings-execution.js';
 import {
   type LifecycleEffect,
@@ -1238,24 +1236,6 @@ const SandboxLifecycleInputSchema = z.discriminatedUnion('kind', [
     kind: z.literal('mark-lost'),
     sandboxRuntimeId: z.string().min(1),
     reason: z.enum(['stop-expired', 'host-loss']),
-    /** The connection with the Host now. Its stored state survives a crash of Core. */
-    isHostHere: z.boolean().optional(),
-  }),
-  /** S11: the Host still has a Lost Sandbox whose first order to end was never sent. */
-  z.strictObject({
-    caller: z.unknown().transform(parseStorageCaller),
-    kind: z.literal('resume-stop'),
-    sandboxRuntimeId: z.string().min(1),
-    physicalEpoch: NanoHostPhysicalEpochSchema,
-    receiptStoreId: storeIdSchema,
-  }),
-  /** `delete_repeat`: records one more sending of the original order before Core sends it. */
-  z.strictObject({
-    caller: z.unknown().transform(parseStorageCaller),
-    kind: z.literal('repeat-stop'),
-    sandboxRuntimeId: z.string().min(1),
-    physicalEpoch: NanoHostPhysicalEpochSchema,
-    receiptStoreId: storeIdSchema,
   }),
   z.strictObject({
     caller: z.unknown().transform(parseStorageCaller),
@@ -1450,9 +1430,6 @@ interface SandboxRow {
   readonly wholeRetirementPinned: 0 | 1;
   readonly maxActiveTurns: number;
   readonly membershipRevision: number;
-  readonly firstSendState: 'unsent' | 'sent' | null;
-  readonly deleteRepeatCount: number;
-  readonly deleteNextRepeatAt: string | null;
 }
 
 interface DesiredSandboxInspection {
@@ -1466,8 +1443,6 @@ interface DesiredSandboxInspection {
   readonly exactStopProved: boolean;
   /** Whether the Host never began to make this Sandbox: Core never asked for it, or the Host says so. */
   readonly neverStarted: boolean;
-  /** Whether Core may have sent the order to end it. A record that Core cannot read counts as sent. */
-  readonly isStopMarkedSent: boolean;
 }
 
 function matchesExactStopProofPayload(
@@ -1484,33 +1459,6 @@ function matchesExactStopProofPayload(
     p.observingPhysicalEpoch === observingPhysicalEpoch &&
     p.incarnationId === sandboxRuntimeId &&
     p.sandboxId === sandboxRuntimeId
-  );
-}
-
-/**
- * Whether the end of the time of a stop leaves this Sandbox as it is: its Host is here, and Core has
- * not sent the first order to end it. The next answer takes that order out, and S10 follows it. This
- * is read in the write that would make it lost, because the order can go out at any time before.
- */
-function isFirstStopOrderOpen(
-  coreTx: StorageReadTx | undefined,
-  sandbox: SandboxRow,
-  input: Extract<SandboxLifecycleInput, { readonly kind: 'mark-lost' }>
-): boolean {
-  if (!input.isHostHere || input.reason !== 'stop-expired') return false;
-  if (sandbox.lifecycleState !== 'closing') return false;
-  if (!coreTx) refuseExecution('recovery_required', 'sandbox-stop-core-view', 'load');
-  const { sandboxRuntimeId, runtimeTargetId, originPhysicalEpoch } = sandbox;
-  const desired = inspectDesiredSandboxInTx(
-    coreTx,
-    runtimeTargetId,
-    sandboxRuntimeId,
-    originPhysicalEpoch,
-    originPhysicalEpoch
-  );
-  return (
-    (desired.want === 'run' || desired.want === 'absent') &&
-    stopCarriage(desired.isStopMarkedSent, sandbox) === 'unused'
   );
 }
 
@@ -1551,7 +1499,6 @@ function inspectDesiredSandboxInTx(
       settlementMetaJson: null,
       exactStopProved: false,
       neverStarted: true,
-      isStopMarkedSent: false,
     };
   }
   let exactStopProved = false;
@@ -1604,16 +1551,6 @@ function inspectDesiredSandboxInTx(
       // Remain unproved.
     }
   }
-  let isStopMarkedSent = true;
-  try {
-    const meta = JSON.parse(desired.settlementMetaJson ?? '{}') as {
-      readonly absentSentRevision?: unknown;
-      readonly forgetSentRevision?: unknown;
-    };
-    isStopMarkedSent = (meta.absentSentRevision ?? meta.forgetSentRevision ?? null) !== null;
-  } catch {
-    // Remain possibly sent.
-  }
   let deleteRequestId: string | null = null;
   try {
     const parsedSpec = JSON.parse(desired.specJson) as { readonly deleteRequestId?: unknown };
@@ -1633,7 +1570,6 @@ function inspectDesiredSandboxInTx(
     settlementMetaJson: desired.settlementMetaJson,
     exactStopProved,
     neverStarted,
-    isStopMarkedSent,
   };
 }
 
@@ -1745,10 +1681,7 @@ function readSandboxRow(tx: StorageReadTx, sandboxRuntimeId: string): SandboxRow
               drain_state AS drainState,
               whole_retirement_pinned AS wholeRetirementPinned,
               max_active_turns AS maxActiveTurns,
-              membership_revision AS membershipRevision,
-              first_send_state AS firstSendState,
-              delete_repeat_count AS deleteRepeatCount,
-              delete_next_repeat_at AS deleteNextRepeatAt
+              membership_revision AS membershipRevision
        FROM sandbox_runtime_records
        WHERE sandbox_runtime_id = ?`,
       sandboxRuntimeId
@@ -4167,7 +4100,6 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
             },
           ];
         }
-        if (isFirstStopOrderOpen(ctx.coreTx, sandbox, input)) return [];
         const participants = readOpenParticipantsForSandbox(ctx.tx, input.sandboxRuntimeId);
         const effects: LifecycleEffect[] = participants
           .filter((p) => p.state === 'claimed')
@@ -4182,20 +4114,6 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           endsIn: ['Lost'],
         });
         return effects;
-      }
-      if (input.kind === 'resume-stop' || input.kind === 'repeat-stop') {
-        return [
-          {
-            object: 'Sandbox',
-            subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
-            // A repeat changes no state.
-            endsIn: [
-              input.kind === 'repeat-stop' && sandbox.lifecycleState === 'lost'
-                ? 'Lost'
-                : 'Stopping',
-            ],
-          },
-        ];
       }
       // complete-stop
       if (sandbox.lifecycleState === 'stopped') {
@@ -4999,7 +4917,6 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
 
       if (input.kind === 'mark-lost') {
         if (sandbox.lifecycleState === 'stopped' || sandbox.lifecycleState === 'lost') return;
-        if (isFirstStopOrderOpen(ctx.coreTx, sandbox, input)) return;
         const participants = readOpenParticipantsForSandbox(ctx.readTx, input.sandboxRuntimeId);
         const lostCloseDeadline = sandbox.stopDeadlineAt ?? ctx.now;
         const closeRef = `lost:${input.sandboxRuntimeId}`;
@@ -5049,7 +4966,6 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
           edgeId,
           subjectKey: { sandboxRuntimeId: input.sandboxRuntimeId },
           expectedVersion: sandbox.membershipRevision,
-          // S11 can bring a Sandbox back to Stopping, so S10 can follow more than once.
           originalKey: `sbx-${edgeId.toLowerCase()}:${input.sandboxRuntimeId}:${input.reason}:${sandbox.membershipRevision}`,
           evidence:
             edgeId === 'S10' && input.reason === 'stop-expired'
@@ -5070,81 +4986,6 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
               updatedAt: ctx.now,
             },
           }),
-        });
-        return;
-      }
-
-      if (input.kind === 'resume-stop' || input.kind === 'repeat-stop') {
-        const { sandboxRuntimeId, physicalEpoch, receiptStoreId } = input;
-        if (!ctx.coreTx) refuseExecution('recovery_required', 'sandbox-stop-core-view', 'load');
-        const desired = inspectDesiredSandboxInTx(
-          ctx.coreTx,
-          sandbox.runtimeTargetId,
-          sandboxRuntimeId,
-          sandbox.originPhysicalEpoch,
-          sandbox.originPhysicalEpoch
-        );
-        const { deleteRequestId } = desired;
-        if (
-          (sandbox.lifecycleState !== 'lost' &&
-            (input.kind === 'resume-stop' || sandbox.lifecycleState !== 'closing')) ||
-          sandbox.originPhysicalEpoch !== physicalEpoch ||
-          desired.exactStopProved ||
-          desired.neverStarted ||
-          deleteRequestId === null ||
-          (sandbox.stopRequestId ?? deleteRequestId) !== deleteRequestId
-        )
-          refuseExecution('worker_storage_fenced', 'sandbox-stop-not-open', 'execute');
-        const carriage = stopCarriage(desired.isStopMarkedSent, sandbox);
-        if (input.kind === 'resume-stop') {
-          if (carriage !== 'unused')
-            refuseExecution('worker_storage_fenced', 'sandbox-stop-already-sent', 'execute');
-          runLifecycleTransition(ctx.tx, {
-            object: 'Sandbox',
-            ownerModule: 'Execution',
-            edgeId: 'S11',
-            subjectKey: { sandboxRuntimeId },
-            expectedVersion: sandbox.membershipRevision,
-            originalKey: `sbx-s11:${sandboxRuntimeId}:${deleteRequestId}:${sandbox.membershipRevision}`,
-            evidence: {
-              kind: 'sandbox-present',
-              sandboxRuntimeId,
-              physicalEpoch,
-              receiptStoreId,
-              firstStopUnused: true,
-            },
-            committedAt: ctx.now,
-            decide: () => ({
-              authorized: true,
-              patch: {
-                stopRequestId: deleteRequestId,
-                stopDeadlineAt:
-                  sandbox.stopDeadlineAt ??
-                  new Date(Date.parse(ctx.now) + STOP_DEADLINE_MS).toISOString(),
-                updatedAt: ctx.now,
-              },
-            }),
-          });
-          return;
-        }
-        const host = onlineHostSubject(ctx.readTx, sandbox.runtimeTargetId);
-        const repeat = nextStopRepeat(sandbox, ctx.now);
-        if (
-          carriage !== 'carried' ||
-          repeat === null ||
-          host?.physicalEpoch !== physicalEpoch ||
-          host.receiptStoreId !== receiptStoreId
-        )
-          refuseExecution('worker_storage_fenced', 'sandbox-stop-repeat-not-due', 'execute');
-        runObjectFactWrite(ctx.tx, {
-          kind: 'fact',
-          object: 'Sandbox',
-          ownerModule: 'Execution',
-          subjectKey: { sandboxRuntimeId },
-          expectedVersion: sandbox.membershipRevision,
-          originalKey: `sbx-stop-repeat:${sandboxRuntimeId}:${repeat.deleteRepeatCount}`,
-          committedAt: ctx.now,
-          decide: () => ({ authorized: true, patch: { ...repeat, updatedAt: ctx.now } }),
         });
         return;
       }
@@ -5762,8 +5603,6 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
         readonly drainState: 'accepting' | 'draining';
         readonly wholeRetirementPinned: 0 | 1;
         readonly isHostFenced: 0 | 1;
-        readonly firstSendState: 'unsent' | 'sent' | null;
-        readonly deleteRepeatCount: number;
         readonly receiptStoreId: string | null;
         readonly stopRequestId: string | null;
         readonly stopDeadlineAt: string | null;
@@ -5789,8 +5628,6 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
                 s.drain_state AS drainState,
                 s.whole_retirement_pinned AS wholeRetirementPinned,
                 h.lifecycle_state = 'Fenced' AS isHostFenced,
-                s.first_send_state AS firstSendState,
-                s.delete_repeat_count AS deleteRepeatCount,
                 h.receipt_store_id AS receiptStoreId,
                 s.stop_request_id AS stopRequestId,
                 s.stop_deadline_at AS stopDeadlineAt,
@@ -5812,8 +5649,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
          ORDER BY s.created_at ASC, s.sandbox_runtime_id ASC`
       );
       return rows.map((stored) => {
-        const { isHostFenced, receiptStoreId, wholeRetirementPinned, ...rest } = stored;
-        const { firstSendState, deleteRepeatCount, ...row } = rest;
+        const { isHostFenced, receiptStoreId, wholeRetirementPinned, ...row } = stored;
         let drainIntent: SandboxDrainIntentV1 | null = null;
         let tokenFence: SandboxTokenFenceIntentV1 | null = null;
         let recoveryRequired = false;
@@ -7034,8 +6870,6 @@ export async function mutateExecutionSandboxLifecycleOffMain(
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'begin-drain' }>, 'caller'>
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'begin-stop' }>, 'caller'>
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'mark-lost' }>, 'caller'>
-    | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'resume-stop' }>, 'caller'>
-    | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'repeat-stop' }>, 'caller'>
     | Omit<Extract<SandboxLifecycleInput, { readonly kind: 'complete-stop' }>, 'caller'>,
   signal?: AbortSignal
 ): Promise<{ readonly sandboxRuntimeId: string; readonly lifecycleState: string }> {

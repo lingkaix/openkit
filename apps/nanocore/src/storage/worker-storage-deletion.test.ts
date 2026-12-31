@@ -2195,7 +2195,6 @@ describe('The deletion of a Worker storage', () => {
       connectionGeneration: 2,
       physicalEpoch: epoch2,
       receiptStoreId: STORE_ID,
-      deleteRepeatSupported: true,
       liveSandboxes: [],
       liveMounts: [],
       physicalConnection: {},

@@ -21,7 +21,6 @@ function makeCandidate(
     activePreparations: 0,
     remainingObjectBudget: NANOHOST_OBJECTS_PER_SANDBOX_BUDGET * 4,
     hasObjectHeadroom: true,
-    deleteRepeatSupported: true,
     pressureTokens: [],
     hasAcceptingSharedSandbox: false,
     hasSettledImage: false,
@@ -153,21 +152,7 @@ describe('selectPlacementTarget', () => {
     });
   });
 
-  it('filters by capability and lets atomic-claim contention losers reconsider disjoint targets', () => {
-    const incapable = makeCandidate({ targetId: 'nh_alpha', deleteRepeatSupported: false });
-    const capable = makeCandidate({ targetId: 'nh_beta', deleteRepeatSupported: true });
-    expect(selectPlacementTarget([incapable, capable], { requiresDeleteRepeat: true })).toEqual({
-      kind: 'selected',
-      targetId: 'nh_beta',
-      mode: 'new-sandbox',
-      reason: 'balanced_target_available',
-    });
-    expect(selectPlacementTarget([incapable], { requiresDeleteRepeat: true })).toEqual({
-      kind: 'refuse',
-      code: 'no_capable_target',
-      reason: 'No ready NanoHost target satisfies the required capabilities.',
-    });
-
+  it('lets the loser of a claim take another target', () => {
     // Contention loser excludes nh_alpha and immediately lands on nh_beta.
     const alpha = makeCandidate({ targetId: 'nh_alpha', occupiedSlots: 0 });
     const beta = makeCandidate({ targetId: 'nh_beta', occupiedSlots: 1 });
@@ -210,7 +195,6 @@ describe('selectPlacementTarget', () => {
             activePreparations,
             hasObjectHeadroom: nextBool(4, 5),
             remainingObjectBudget: nextUint() % (NANOHOST_OBJECTS_PER_SANDBOX_BUDGET * 3),
-            deleteRepeatSupported: nextBool(4, 5),
             pressureTokens,
             hasAcceptingSharedSandbox: nextBool(1, 4),
             hasSettledImage: nextBool(1, 2),
@@ -219,7 +203,6 @@ describe('selectPlacementTarget', () => {
       }
 
       const pinnedTargetId = nextBool(1, 4) ? candidates[nextUint() % targetCount]!.targetId : null;
-      const requiresDeleteRepeat = nextBool(1, 3);
       const excludeTargetIds = new Set<string>();
       for (const c of candidates) {
         if (nextBool(1, 5)) excludeTargetIds.add(c.targetId);
@@ -227,7 +210,6 @@ describe('selectPlacementTarget', () => {
 
       const decision = selectPlacementTarget(candidates, {
         pinnedTargetId,
-        requiresDeleteRepeat,
         excludeTargetIds,
       });
       // Reordering input candidates must never change the decision (determinism).
@@ -235,7 +217,6 @@ describe('selectPlacementTarget', () => {
       expect(
         selectPlacementTarget(reversed, {
           pinnedTargetId,
-          requiresDeleteRepeat,
           excludeTargetIds,
         })
       ).toEqual(decision);
@@ -249,9 +230,6 @@ describe('selectPlacementTarget', () => {
         expect(excludeTargetIds.has(chosen.targetId)).toBe(false);
         if (pinnedTargetId !== null) {
           expect(chosen.targetId).toBe(pinnedTargetId);
-        }
-        if (requiresDeleteRepeat) {
-          expect(chosen.deleteRepeatSupported).toBe(true);
         }
         if (decision.mode === 'new-sandbox') {
           expect(chosen.pressureTokens).toEqual([]);

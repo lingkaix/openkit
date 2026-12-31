@@ -1036,14 +1036,6 @@
       "projection": true
     },
     {
-      "id": "C-S11",
-      "kind": "contract",
-      "member": "S11",
-      "source": "docs/core/lifecycle-contract.json",
-      "writer": "Core Compute Manager",
-      "projection": true
-    },
-    {
       "id": "C-S12",
       "kind": "contract",
       "member": "S12",
@@ -5005,133 +4997,19 @@
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
       "to": "C-S10",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1046"
+      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1343"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
       "to": "C-S10",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1114"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S10",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1171"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S10",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1363"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S10",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1807"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S10",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:957"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S10",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:992"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1046"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1114"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1724"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1749"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1766"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1807"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:740"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:778"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:803"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:845"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:871"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:902"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:957"
-    },
-    {
-      "kind": "test-tag",
-      "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
-      "to": "C-S11",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:992"
+      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:985"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts",
       "to": "C-S13",
-      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1461"
+      "source": "apps/nanocore/src/storage/a-sandbox-is-given-back-only-with-its-proofs.contract.test.ts:1083"
     },
     {
       "kind": "test-tag",
@@ -5185,7 +5063,7 @@
       "kind": "test-tag",
       "from": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts",
       "to": "C-V4",
-      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:3284"
+      "source": "apps/nanocore/src/storage/execution-lifecycle-bindings-contract.test.ts:3240"
     },
     {
       "kind": "test-tag",

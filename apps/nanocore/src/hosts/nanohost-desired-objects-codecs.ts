@@ -125,10 +125,6 @@ export const ControlNanoHostDesiredObjectsInputSchema = z.discriminatedUnion('ki
       targetId: z.string().min(1),
       inventory: HostObjectInventorySchema,
       observer: ControlHostSyncObserverSchema.optional(),
-      /** The Host takes the same order to end a Sandbox again without a second effect. */
-      hostRepeatsStops: z.boolean().optional(),
-      /** Sandboxes whose order to end is on record, but has not left Core yet. */
-      repeatedStopIds: z.array(z.string().min(1)).optional(),
     })
     .strict(),
   z
@@ -219,14 +215,6 @@ export const ControlNanoHostDesiredObjectsResultSchema = z.discriminatedUnion('k
             .strict()
         )
         .optional(),
-      /** Sandboxes that may get an order to end once it is on record, and which one. */
-      stopsToRecord: z
-        .array(
-          z.object({ objectId: z.string().min(1), order: z.enum(['first', 'again']) }).strict()
-        )
-        .optional(),
-      /** Sandboxes in Stopping whose order went out, or goes out now, and whose deadline is over. */
-      elapsedStopIds: z.array(z.string().min(1)).optional(),
     })
     .strict(),
   z
@@ -945,8 +933,6 @@ export type ParsedDesiredObjectsCommand =
       readonly targetId: string;
       readonly inventory: z.output<typeof HostObjectInventorySchema>;
       readonly observer: z.output<typeof ControlHostSyncObserverSchema> | null;
-      readonly hostRepeatsStops: boolean;
-      readonly repeatedStopIds: readonly string[];
     }
   | {
       readonly kind: 'withdraw-core-sandbox-allocation';
@@ -1023,8 +1009,6 @@ export function parseRawDesiredObjectsCommand(raw: unknown): ParsedDesiredObject
         targetId: input.targetId,
         inventory: input.inventory,
         observer: input.observer === undefined ? null : input.observer,
-        hostRepeatsStops: input.hostRepeatsStops === true,
-        repeatedStopIds: input.repeatedStopIds ?? [],
       };
     case 'withdraw-core-sandbox-allocation':
       return {

@@ -3214,7 +3214,6 @@ export function createWorkerTurnRunner(deps: {
             kind: 'mark-lost',
             sandboxRuntimeId: sandbox.sandboxRuntimeId,
             reason: 'stop-expired',
-            isHostHere: isHostReady(),
           },
           signal
         );
@@ -3522,7 +3521,6 @@ export function createWorkerTurnRunner(deps: {
         activePreparations: countActivePrepsOnTarget(readiness.targetId, turnId),
         hasObjectHeadroom: cap.hasHeadroom,
         remainingObjectBudget: cap.remainingFree,
-        deleteRepeatSupported: readiness.deleteRepeatSupported,
         pressureTokens: readTargetPressure(readiness.targetId),
         hasAcceptingSharedSandbox:
           options?.preferWarmSharedSandbox === true &&
@@ -7869,7 +7867,6 @@ export function createWorkerTurnRunner(deps: {
             activePreparations: countActivePrepsOnTarget(readiness.targetId),
             hasObjectHeadroom: cap.hasHeadroom,
             remainingObjectBudget: cap.remainingFree,
-            deleteRepeatSupported: readiness.deleteRepeatSupported,
             pressureTokens: readTargetPressure(readiness.targetId),
             hasAcceptingSharedSandbox:
               preferWarmShared &&

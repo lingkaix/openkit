@@ -2,7 +2,6 @@ import { addAbortListener } from 'node:events';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalJsonText, HOST_OBJECT_BLOB_MAX_BYTES, isEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson, sha256Hex } from '@openkit/protocol/digest';
-import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
   type HostDesiredObject,
   type HostDesiredSet,
@@ -215,8 +214,6 @@ export class ImagePresenceCancelledBeforeContact extends Error {
   readonly code = 'image_presence_cancelled_before_contact';
 }
 
-type AppliedReport = Extract<ControlNanoHostDesiredObjectsResult, { readonly kind: 'apply-sync' }>;
-
 /** Active authenticated NanoHost session facts verified on every exchange request. */
 export interface NanoHostExchangeReadiness {
   readonly targetId: string;
@@ -226,8 +223,6 @@ export interface NanoHostExchangeReadiness {
   readonly connectionId?: string | undefined;
   readonly physicalEpoch: string;
   readonly receiptStoreId: string;
-  /** The Host takes the same order to end a Sandbox again without a second effect (`delete_repeat`). */
-  readonly deleteRepeatSupported?: boolean | undefined;
   readonly nativeStorage?: AdmittedNanoHostTransportStorage | undefined;
 }
 
@@ -528,18 +523,6 @@ export interface CreateNanoHostObjectExchangeInput {
     physicalConnection: object,
     report: { readonly seq: number; readonly healthy: boolean }
   ) => void;
-  /**
-   * Records that the first order to end a Lost Sandbox follows (S11), one more repeat of an order
-   * (`delete_repeat`), or that an order goes out after its deadline (S10). Fails when the records do
-   * not allow it.
-   */
-  readonly recordStop?: (input: {
-    readonly sandboxRuntimeId: string;
-    readonly order: 'first' | 'again' | 'elapsed';
-    readonly physicalEpoch: string;
-    readonly receiptStoreId: string;
-    readonly signal: AbortSignal;
-  }) => Promise<void>;
   /** Verifies deciding storage is configured before admitting prepared image work. */
   readonly requireImageDecidingStorage?: () => void;
   /** Admits Core execution journal intent (`core-image-acquire/v1`) before desired-object upsert (idempotent). */
@@ -782,15 +765,6 @@ export interface NanoHostObjectExchange {
     readonly revision: number;
     readonly objects: readonly HostDesiredObject[];
   }>;
-  /** Reads the latest bounded untracked Host census observation for one target on the current synced session (00:50Z/01:50Z, T25; null until first accepted Sync). */
-  readHostCensus(
-    targetId: string,
-    signal?: AbortSignal
-  ): Promise<{
-    readonly targetId: string;
-    readonly lastSync: StoredHostDesiredSyncCoordinates | null;
-    readonly untrackedObjects: readonly HostObjectStatus[];
-  } | null>;
   /** Awaits a matching status for an object ID, reading SQLite immediately and on each Sync. */
   waitForObjectStatus(
     targetId: string,
@@ -879,19 +853,6 @@ export function createNanoHostObjectExchange(
   const consumers = new Map<HostDesiredObject['kind'], HostObjectStatusConsumer[]>();
   const readyWaiters = new Set<() => void>();
   const commitListeners = new Set<() => void>();
-  const lastCensusByTarget = new Map<
-    string,
-    {
-      readonly targetId: string;
-      readonly lastSync: {
-        readonly epoch: string;
-        readonly generation: number;
-        readonly seq: number;
-        readonly digest: string;
-      };
-      readonly untrackedObjects: readonly HostObjectStatus[];
-    }
-  >();
   const lastAcceptedSyncSessionKeyByTarget = new Map<string, string>();
   const lastPressureByTarget = new Map<string, readonly HostPressureReasonToken[]>();
 
@@ -1202,13 +1163,6 @@ export function createNanoHostObjectExchange(
             ...(options?.signal ? { signal: options.signal } : {}),
           }
         );
-        if (result.kind === 'apply-sync') {
-          lastCensusByTarget.set(mutation.targetId, {
-            targetId: mutation.targetId,
-            lastSync: result.lastSync,
-            untrackedObjects: structuredClone(result.untrackedObjects),
-          });
-        }
         notifyDesiredCommit();
         return result;
       } catch (error) {
@@ -1392,28 +1346,6 @@ export function createNanoHostObjectExchange(
         { cause: error }
       );
     }
-  }
-
-  async function readHostCensus(
-    targetId: string,
-    _signal?: AbortSignal
-  ): Promise<{
-    readonly targetId: string;
-    readonly lastSync: StoredHostDesiredSyncCoordinates | null;
-    readonly untrackedObjects: readonly HostObjectStatus[];
-  } | null> {
-    const census = lastCensusByTarget.get(targetId);
-    if (!census) return null;
-    const current = resolveReadinessForTarget(targetId);
-    if (
-      current &&
-      current.targetId === targetId &&
-      (census.lastSync.epoch !== current.physicalEpoch ||
-        census.lastSync.generation !== current.connectionGeneration)
-    ) {
-      return null;
-    }
-    return structuredClone(census);
   }
 
   function readTargetPressureTokens(targetId: string): readonly HostPressureReasonToken[] {
@@ -2004,74 +1936,6 @@ export function createNanoHostObjectExchange(
     }
   }
 
-  /**
-   * Records what has to be on record before an order to end a Sandbox goes out, and gives the answer
-   * that carries these orders. A problem keeps back only the order of its own Sandbox.
-   */
-  async function withStops(
-    result: AppliedReport,
-    applyReport: (repeatedStopIds: readonly string[]) => Promise<AppliedReport>,
-    readiness: NanoHostExchangeReadiness,
-    deadline: AbsoluteMonotonicDeadline
-  ): Promise<AppliedReport> {
-    const { recordStop } = deps;
-    if (!recordStop) return result;
-    const record = async (sandboxRuntimeId: string, order: 'first' | 'again' | 'elapsed') => {
-      try {
-        await recordStop({
-          sandboxRuntimeId,
-          order,
-          physicalEpoch: readiness.physicalEpoch,
-          receiptStoreId: readiness.receiptStoreId,
-          signal: AbortSignal.timeout(Math.max(1, Math.floor(remainingTimeMs(deadline)))),
-        });
-        return true;
-      } catch (error) {
-        logRedactedErrorCause('nanohost_sandbox_stop_not_recorded', error);
-        return false;
-      }
-    };
-    // The time of a stop is over (S10): the order in this answer still goes out, or an earlier one
-    // did, but only after Core has the Sandbox on record as lost. Otherwise the order is held back.
-    const heldBack = new Set<string>();
-    const recordElapsed = async ({ elapsedStopIds = [] }: AppliedReport) => {
-      for (const id of elapsedStopIds) if (!(await record(id, 'elapsed'))) heldBack.add(id);
-    };
-    const isOrder = ({ kind, want }: HostDesiredObject) => kind === 'sandbox' && want === 'absent';
-    // An answer that has not left Core still owes its orders to the next one.
-    const ordersOf = ({ objects }: AppliedReport) =>
-      objects.filter((object) => isOrder(object) && !heldBack.has(object.id)).map(({ id }) => id);
-    await recordElapsed(result);
-    let answer = result;
-    let hasNewOrder = false;
-    const repeatedStopIds = ordersOf(result);
-    for (const { objectId, order } of result.stopsToRecord ?? []) {
-      if (!(await record(objectId, order))) continue;
-      hasNewOrder = true;
-      if (order === 'again') repeatedStopIds.push(objectId);
-    }
-    if (hasNewOrder) {
-      try {
-        answer = await applyReport(repeatedStopIds);
-        await recordElapsed(answer);
-      } catch (error) {
-        // The first answer may not leave with a held order, and an answer without it would hide that
-        // Core could not store the new order. The Host gets the storage error.
-        if (answer.objects.some((object) => isOrder(object) && heldBack.has(object.id)))
-          throw error;
-        // The first answer is still true. A later report brings the order out.
-        logRedactedErrorCause('nanohost_sandbox_stop_not_sent', error);
-      }
-    }
-    // The same report gets an answer without the held orders, which are used. The Host then leaves
-    // these Sandboxes as they are. When Core cannot store that answer, none leaves.
-    while (answer.objects.some((object) => isOrder(object) && heldBack.has(object.id))) {
-      answer = await applyReport(ordersOf(answer));
-      await recordElapsed(answer);
-    }
-    return answer;
-  }
-
   async function exchangeSerialized(
     coreDb: CoreDataRoot,
     physicalConnection: object,
@@ -2083,54 +1947,44 @@ export function createNanoHostObjectExchange(
     const tenure = buildHostTenureBinding(readiness);
     const barrier = readiness.nativeStorage?.publicationBarrier;
 
-    // The writer checks the durable Sync coordinate, receipt and Ready in that order.
-
-    const applyReport = async (repeatedStopIds: readonly string[]) => {
-      const reply = await mutateHostDesiredObjects(
-        coreDb,
-        {
-          kind: 'apply-sync',
-          targetId: readiness.targetId,
-          inventory,
-          observer: {
-            identityId: readiness.identityId,
-            deploymentId: readiness.deploymentId,
-            receiptStoreId: readiness.receiptStoreId,
-          },
-          hostRepeatsStops: readiness.deleteRepeatSupported === true,
-          repeatedStopIds: [...repeatedStopIds],
+    const syncResult = await mutateHostDesiredObjects(
+      coreDb,
+      {
+        kind: 'apply-sync',
+        targetId: readiness.targetId,
+        inventory,
+        observer: {
+          identityId: readiness.identityId,
+          deploymentId: readiness.deploymentId,
+          receiptStoreId: readiness.receiptStoreId,
         },
-        { readiness, readinessFrozen: true, deadline: exchangeDeadline, observedAt }
+      },
+      { readiness, readinessFrozen: true, deadline: exchangeDeadline, observedAt }
+    ).catch(translateRefusal);
+    if (syncResult.kind === 'committed-reply-not-retained') {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_reply_not_retained',
+        'Host desired-object sync committed previously, but its reply payload was not retained.'
       );
-      if (reply.kind === 'committed-reply-not-retained') {
-        throw new NanoHostObjectExchangeError(
-          409,
-          'nanohost_object_reply_not_retained',
-          'Host desired-object sync committed previously, but its reply payload was not retained.'
-        );
-      }
-      if (reply.kind !== 'apply-sync') {
-        throw new NanoHostObjectExchangeError(
-          500,
-          'nanohost_object_protocol_fault',
-          'Unexpected desired-object mutation result for apply-sync.'
-        );
-      }
-      return reply;
-    };
-    const syncResult = await applyReport([]).catch((error) => translateRefusal(error));
-    const answer = await withStops(syncResult, applyReport, readiness, exchangeDeadline);
+    }
+    if (syncResult.kind !== 'apply-sync') {
+      throw new NanoHostObjectExchangeError(
+        500,
+        'nanohost_object_protocol_fault',
+        'Unexpected desired-object mutation result for apply-sync.'
+      );
+    }
 
-    // SUP-W1-SYNC-REPLY-RULING-1215: The Sync reply is verbatim the snapshot committed and
-    // returned by `apply-sync`. Follow-up outbox settlement never alters reply revision or objects.
+    // Return the committed snapshot unchanged, even if a later handoff changes the desired set.
     const desired: HostDesiredSet = HostDesiredSetSchema.parse({
       schemaVersion: 1,
       session: {
         physicalEpoch: readiness.physicalEpoch,
         connectionGeneration: readiness.connectionGeneration,
       },
-      revision: answer.revision,
-      objects: answer.objects,
+      revision: syncResult.revision,
+      objects: syncResult.objects,
     });
     const encodedBytes = Buffer.byteLength(canonicalJsonText(desired), 'utf8');
     if (encodedBytes > NANOHOST_OBJECT_EXCHANGE_MAX_BYTES) {
@@ -4767,7 +4621,6 @@ export function createNanoHostObjectExchange(
     advanceDesiredWant,
     readDesiredObject,
     readDesiredSet,
-    readHostCensus,
     readTargetPressureTokens,
     isTargetSessionSyncReady,
     waitForObjectStatus,

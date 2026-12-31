@@ -1,6 +1,5 @@
 import { Buffer } from 'node:buffer';
 import { types } from 'node:util';
-import type { HostObjectStatus } from '@openkit/worker-protocol';
 import type { ControlCoreJournalInput } from '../storage/core-journal-codecs.js';
 import type {
   CommandFinalAck,
@@ -215,20 +214,6 @@ export interface NanoHostClientPort {
     readonly objectId: string;
     readonly handoffKind: 'image-prepared' | 'sandbox-runtime';
   }): Promise<string | null>;
-  readHostCensus(input: {
-    readonly databaseKey: string;
-    readonly targetId: string;
-    readonly signal?: AbortSignal | undefined;
-  }): Promise<{
-    readonly targetId: string;
-    readonly lastSync: {
-      readonly epoch: string | null;
-      readonly generation: number | null;
-      readonly seq: number | null;
-      readonly digest: string | null;
-    };
-    readonly untrackedObjects: readonly HostObjectStatus[];
-  } | null>;
   revokeConnectionCommands?(connectionId: string): number;
 }
 

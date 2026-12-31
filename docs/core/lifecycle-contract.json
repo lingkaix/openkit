@@ -9,7 +9,7 @@
     "states": 50,
     "non_terminal_states": 31,
     "terminal_states": 19,
-    "transitions": 70,
+    "transitions": 69,
     "protocols": 5,
     "premises": 9
   },
@@ -61,11 +61,11 @@
   "protocols": [
     {
       "id": "P1",
-      "rule": "Host Observation & Inventory Reconciliation (Host <-> Core): Authenticate (host_id, host_store_id, boot_id, seq); reject stale or out-of-order snapshots; observations never reverse terminal states. A Core reboot expires every connection generation and closes placement on each Host until it reattaches (new connection generation, full inventory, reconciliation against all Core claims); it does not quarantine resources of an unchanged Epoch, which keep their state. A missed monotonic lease_ttl (restarted at Core boot), boot_id change, Host self-fence, or missing/corrupt host_store_id expires placement authority and quarantines affected resources until full inventory reconciliation covering all daemon containers (running, created, paused, exited/removing), secret/Volume mounts, and Host ledger entries. Query exact outstanding subjects even on an unchanged Online connection and preserve the original T1 preparation deadline across reconnections (M03, M14, M15). Include the incarnation, membership revision, exact participant IDs, durable Host admissions and closures, cgroups/descendants, outstanding calls and unassigned physical activity. Compare with all Core claims, including unsent reservations, closed originals and retired evidence. A current process list, missing row or count equality cannot establish disposal. Missing, extra or mismatched members quarantine the whole incarnation until reconciled. On an unchanged Epoch before Forget is applied, omitting an instance from a P1 inventory is a protocol fault only when retained facts prove this Epoch already reported the instance or applied a desired revision naming it; when `appliedRevision` precedes every naming revision the omission proves nothing; when prior downward withholding leaves naming unproved at `appliedRevision`, the omission is unknown (no protocol fault, no release, instance stays held). P1 observations never authorize a launch or release. Contact and record are two facts: a Host is in contact from the moment in which a new, authenticated and healthy snapshot arrives on its current connection, before Core stores it, and only a snapshot with a higher seq than every earlier one on that connection renews lease_ttl. A repeated or damaged snapshot, a connection or its keep-alive, an admission or reattach attempt, and a late write or answer renew nothing. Contact renews lease_ttl and nothing else: every grant, settlement and release still waits for its committed record, and Core answers a snapshot that it cannot store in time as temporarily unavailable. The Epoch (boot_id) is one NanoHost process incarnation: identity, message dedupe and rejection of the old process; it is not the unit of fate or fencing for one Sandbox, which is its sandbox_incarnation. On a successor connection of the same Epoch, Core decides per instance before it answers the first effect poll: an instance with an original effect that may have been delivered and has no settled delivery evidence is held (one unknown recorded on that original; the original is never carried again, except the same-original Delete repeat on a qualifying Host (delete_repeat); the instance takes no new bind, JOIN or P3 dispatch until the original settles or the instance exits; its stop path keeps the S11 first-send rule). The poll is answered normally for every other instance and the Host keeps its Epoch. The decision reads original records and separates verified-absent from read-failed; a read failure holds each instance whose originals were not read."
+      "rule": "Host Observation & Inventory Reconciliation (Host <-> Core): Authenticate (host_id, host_store_id, boot_id, seq); reject stale or out-of-order snapshots; observations never reverse terminal states. A Core reboot expires every connection generation and closes placement on each Host until it reattaches (new connection generation, full inventory, reconciliation against all Core claims); it does not quarantine resources of an unchanged Epoch, which keep their state. A missed monotonic lease_ttl (restarted at Core boot), boot_id change, Host self-fence, or missing/corrupt host_store_id expires placement authority and quarantines affected resources until full inventory reconciliation covering all daemon containers (running, created, paused, exited/removing), secret/Volume mounts, and Host ledger entries. Query exact outstanding subjects even on an unchanged Online connection and preserve the original T1 preparation deadline across reconnections (M03, M14, M15). Include the incarnation, membership revision, exact participant IDs, durable Host admissions and closures, cgroups/descendants, outstanding calls and unassigned physical activity. Compare with all Core claims, including unsent reservations, closed originals and retired evidence. A current process list, missing row or count equality cannot establish disposal. Missing, extra or mismatched members quarantine the whole incarnation until reconciled. Before the Host applies Forget, refuse an omitted Sandbox if the same Epoch previously reported it without retained release evidence or if the applied revision named it. A matching sent revision proves naming, as does continuous inclusion from a sent revision at or above desiredRevision through appliedRevision. Other omissions prove nothing. Restoring an omitted instance requires a new revision if the content would otherwise change at the same revision. An unchanged replay keeps its revision. P1 observations never authorize a launch or release. Contact and record are two facts: a Host is in contact from the moment in which a new, authenticated and healthy snapshot arrives on its current connection, before Core stores it, and only a snapshot with a higher seq than every earlier one on that connection renews lease_ttl. A repeated or damaged snapshot, a connection or its keep-alive, an admission or reattach attempt, and a late write or answer renew nothing. Contact renews lease_ttl and nothing else: every grant, settlement and release still waits for its committed record, and Core answers a snapshot that it cannot store in time as temporarily unavailable. The Epoch (boot_id) is one NanoHost process incarnation: identity, message dedupe and rejection of the old process; it is not the unit of fate or fencing for one Sandbox, which is its sandbox_incarnation. On a successor connection of the same Epoch, Core decides per instance before it answers the first effect poll: an instance with an original effect that may have been delivered and has no settled delivery evidence is held (one unknown recorded on that original; the instance takes no new bind, JOIN or P3 dispatch until the original settles or the instance exits; the original effect is never dispatched again; the desired set continues to carry the same stop under P2). The poll is answered normally for every other instance and the Host keeps its Epoch. The decision reads original records and separates verified-absent from read-failed; a read failure holds each instance whose originals were not read."
     },
     {
       "id": "P2",
-      "rule": "Sandbox & Volume Lifecycle (Core -> Host -> Daemon): Commit Deployment DB reservation before any Host mutation. Serialize live point-of-use authority (principal, Membership, Policy, active parent scope, VaultSecret version) with exact (sandbox_id, sandbox_incarnation); retry idempotently with identical immutable spec and reject conflicting reuse or revoked grants. Only brand-new unpinned Volumes may initialize an on-disk volume_id marker; existing Volumes must verify marker, placement, full target set, and zero writers. Before StoppedAck (S12/S13), Host durably closes ingress for sandbox_incarnation across worker replacement/reboot, joins or physically fences all accepted daemon mutations, and verifies zero processes, unmounted/wiped secret tmpfs, and unmounted Volume while retaining P3 command tombstones until Workspace settlement. Separate verified wipe (V7), unavailability, and unknown cleanup (V8 -> Lost). Lost replies safely repeat the same proof (M02-M05, M15). Membership, per-subject fencing and whole-retirement follow the participant_contract. Commit a claim before any session launch, serialize grant handoff with revocation, durably admit launch at most once, and reject closed IDs across reconnect and worker replacement. Fence and prove only the named process tree for member close. Before whole drain freeze new joins, capture original members and close each ingress; qualification must include accepted or delayed starts, execs, captures, mounts and all contributors. Report member proof independently of whole stop. Replay original committed coverage before consulting current generation. Physical proof has two kinds only: exact Stop of the instance in the live Epoch and qualified Epoch replacement (S13); a verified operator fence (H3/H4) is the manual exit. Every Host mutation is accepted only from the current connection of the Host's own Epoch. An instance-scoped mutation names (sandbox_id, sandbox_incarnation), and the Host executes it only for that current instance generation, so a stale or foreign command cannot touch another instance. A standalone Volume mutation (DeleteVolume) names its own original (volume_id, generation) and delete intent, never a Sandbox generation; the Host runs it only on a verified detached Volume with zero writers and returns an idempotent erasure proof (V7). An exact Stop still unproved at its saved deadline holds only that instance (S10): its Host slot and Volume writer stay held, other instances on the Host continue, and no Epoch-wide action follows. A Host whose local allowance for a parsed Stop expires without proof keeps its Epoch, keeps that instance's ingress closed and reports the instance as held in the P1 inventory; the Host ends its Epoch only for a whole-host fault (shared runtime member or ledger). A possibly delivered Delete is never sent again under a new identity; the only repeat is the same original Delete on a qualifying Host (delete_repeat). Core persists each result to a recoverable state before 204; stop-pending and effect_failed settle delivery only; a result that arrives before any live receiver is matched to its original by lineage. Lost reconciliation (S11) carries a Delete only under a proved unused first-send right and the original request identity; otherwise it reads back the original result."
+      "rule": "Sandbox & Volume Lifecycle (Core -> Host -> Daemon): Commit Deployment DB reservation before any Host mutation. Serialize live point-of-use authority (principal, Membership, Policy, active parent scope, VaultSecret version) with exact (sandbox_id, sandbox_incarnation); retry idempotently with identical immutable spec and reject conflicting reuse or revoked grants. Only brand-new unpinned Volumes may initialize an on-disk volume_id marker; existing Volumes must verify marker, placement, full target set, and zero writers. Before StoppedAck (S12/S13), Host durably closes ingress for sandbox_incarnation across worker replacement/reboot, joins or physically fences all accepted daemon mutations, and verifies zero processes, unmounted/wiped secret tmpfs, and unmounted Volume while retaining P3 command tombstones until Workspace settlement. Separate verified wipe (V7), unavailability, and unknown cleanup (V8 -> Lost). Lost replies safely repeat the same proof (M02-M05, M15). Membership, per-subject fencing and whole-retirement follow the participant_contract. Commit a claim before any session launch, serialize grant handoff with revocation, durably admit launch at most once, and reject closed IDs across reconnect and worker replacement. Fence and prove only the named process tree for member close. Before whole drain freeze new joins, capture original members and close each ingress; qualification must include accepted or delayed starts, execs, captures, mounts and all contributors. Report member proof independently of whole stop. Replay original committed coverage before consulting current generation. Physical proof has two kinds only: exact Stop of the instance in the live Epoch and qualified Epoch replacement (S13); a verified operator fence (H3/H4) is the manual exit. Every Host mutation is accepted only from the current connection of the Host's own Epoch. An instance-scoped mutation names (sandbox_id, sandbox_incarnation), and the Host executes it only for that current instance generation, so a stale or foreign command cannot touch another instance. A standalone Volume mutation (DeleteVolume) names its own original (volume_id, generation) and delete intent, never a Sandbox generation; the Host runs it only on a verified detached Volume with zero writers and returns an idempotent erasure proof (V7). An exact Stop still unproved at its saved deadline holds only that instance (S10): its Host slot and Volume writer stay held, other instances on the Host continue, and no Epoch-wide action follows. A Host whose local allowance for a parsed Stop expires without proof keeps its Epoch, keeps that instance's ingress closed and reports the instance as held in the P1 inventory; the Host ends its Epoch only for a whole-host fault (shared runtime member or ledger). The sandbox_stop rules apply to every answer, including the first after reconnect and a replay of the same report. Core persists each result to a recoverable state before 204; stop-pending and effect_failed settle delivery only; a result that arrives before any live receiver is matched to its original by lineage."
     },
     {
       "id": "P3",
@@ -103,21 +103,7 @@
       "owner": "Core Compute Manager",
       "states": ["Allocating", "Ready", "InUse", "Stopping", "Lost", "Stopped"],
       "terminal": ["Stopped"],
-      "transitions": [
-        "S1",
-        "S2",
-        "S3",
-        "S4",
-        "S5",
-        "S6",
-        "S7",
-        "S8",
-        "S9",
-        "S10",
-        "S11",
-        "S12",
-        "S13"
-      ]
+      "transitions": ["S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10", "S12", "S13"]
     },
     {
       "name": "SandboxParticipant",
@@ -421,10 +407,10 @@
       "from": "Unreachable",
       "to": "Online",
       "trigger": "Authenticated Heartbeat received after Host completed full local container, mount, and ledger census.",
-      "guard": "Host == Unreachable, host_store_id matches registered Host store (or faults quarantined), seq is strictly newer for (host_store_id, boot_id), and unknown physical containers are fenced/scheduled for teardown before advertising free slots. Apply the per-member inventory and discrepancy quarantine in P1. A quarantined unknown footprint must remain charged (or exclude the Host from new placements) until qualified physical proof. On a new boot_id the Host census also carries the start barrier and closure watermark used by S13 qualification. On the same boot_id (the Host returned inside its Epoch) Lost Sandboxes exit by S11 or by S13 on exact proof.",
+      "guard": "Host == Unreachable, host_store_id matches registered Host store (or faults quarantined), seq is strictly newer for (host_store_id, boot_id), and unknown physical containers are fenced/scheduled for teardown before advertising free slots. Apply the per-member inventory and discrepancy quarantine in P1. A quarantined unknown footprint must remain charged (or exclude the Host from new placements) until qualified physical proof. On a new boot_id the Host census also carries the start barrier and closure watermark used by S13 qualification. On the same boot_id (the Host returned inside its Epoch) Lost Sandboxes stay Lost until S13. The same Epoch continues to receive each outstanding stop.",
       "writer": "Core Compute Manager",
       "protocol": "P1",
-      "effects": "Deployment DB commits Host = Online with fresh monotonic lease_ttl and triggers Lost Sandbox reconciliation (S11/S13; one qualification commits S13 for every covered Lost incarnation of this target in one transaction) and Volume integrity reconciliation (V4/V8).",
+      "effects": "Deployment DB commits Host = Online with fresh monotonic lease_ttl and triggers Lost Sandbox reconciliation (S13; one qualification commits S13 for every covered Lost incarnation of this target in one transaction) and Volume integrity reconciliation (V4/V8).",
       "premises": ["PM1", "PM2", "PM4", "PM5", "PM6", "PM7", "PM9"],
       "exit": {
         "deadline": "Host exits on reconnect or operator fence. T1 bounds preparation already in progress.",
@@ -612,31 +598,15 @@
       "object": "Sandbox",
       "from": "Stopping",
       "to": "Lost",
-      "trigger": "stop_deadline_at expired without complete M03 stop proof, Host returned partial/ambiguous census, Host -> Unreachable, or H3 fencing sequence. Expiry is checked against the saved absolute deadline before any destructive write. While the Host is Online, `stop_deadline_at` expiry is gated on the durable first-send stamp, also after `S11`, and judged against the stamp commit clock or a later one (never report arrival). A nonproof reply (stop-pending, effect_failed) neither satisfies nor extends it.",
+      "trigger": "stop_deadline_at expired without complete M03 stop proof, Host returned partial/ambiguous census, Host -> Unreachable, or H3 fencing sequence. Expiry is checked against the saved absolute deadline before any destructive write. Execution checks expiry by its own clock, even if the Host has received no order. A nonproof reply (stop-pending, effect_failed) neither satisfies nor extends it.",
       "guard": "Sandbox == Stopping.",
       "writer": "Core Compute Manager",
       "protocol": "P2",
-      "effects": "Commit Lost for this instance only; retain its frozen membership, all unresolved claims, its physical slot and its Volume writer. Report unresolved originals to every affected Task and to W5. An original deadline or quarantine escalation never renews a parent wait. S10 only quarantines this instance: other instances on the Host and the Host's Epoch are unaffected, and no Epoch-wide action follows. The instance exits by S11 (unused first send only) or S13 (exact proof, qualified Epoch replacement or fence); until then the hold is visible with its cause and exits.",
+      "effects": "Commit Lost for this instance only; retain its frozen membership, all unresolved claims, its physical slot and its Volume writer. Report unresolved originals to every affected Task and to W5. An original deadline or quarantine escalation never renews a parent wait. S10 only quarantines this instance: other instances on the Host and the Host's Epoch are unaffected, and no Epoch-wide action follows. The instance exits by S13 (exact proof, qualified Epoch replacement or fence); until then the hold is visible with its cause and exits.",
       "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
       "exit": {
         "deadline": "stop_deadline_at (monotonic elapsed timer)",
-        "disposition": "S12 -> Stopped on verified stop proof, or S10 -> Lost fail-closed quarantine of this instance; from Lost, S11 (unused first send only) or S13 on exact proof, qualified Epoch replacement or fence."
-      }
-    },
-    {
-      "id": "S11",
-      "object": "Sandbox",
-      "from": "Lost",
-      "to": "Stopping",
-      "trigger": "Valid P1 reconciliation on an Online Host (after H2 reconnect or continuously Online after S10) observes a container, mount, or unjoined mutation still present. Only an authenticated, healthy report from the original Epoch for this exact Sandbox incarnation establishes presence: phase=running, phase=attempting, phase=failed with residue=present, or phase=unknown with what=cancel_unjoined or what=standing_bridge_lost.",
-      "guard": "Sandbox == Lost and Host == Online on the incarnation's original Epoch, and either no whole-stop request exists or its first-send right is proved unused against the durable before-write boundary. If the original Delete may have been carried, S11 does not fire: the Sandbox stays Lost under the original deadline with result-only readback and exit by S13; on a qualifying Host on the original Epoch, Core also repeats the original Delete under delete_repeat (no state edge, no new Delete identity).",
-      "writer": "Core Compute Manager",
-      "protocol": "P2",
-      "effects": "Deployment DB commits Stopping preserving any stored `stop_deadline_at` unchanged, even if elapsed, and setting it only if absent. Core durably stamps first carriage before the wire write and sends DestroySandbox under the original request identity if one exists, never a replacement Delete identity. If the stamp commit clock is at or past `stop_deadline_at` without complete stop proof, commit `S10` (`Stopping -> Lost`) synchronously in the same exchange, before its answer leaves and without waiting for background reconciliation; the same holds for the first carriage of a Sandbox that is Stopping without S11, and the next exchange commits an S10 that is still due. Otherwise the existing S10 and S12 rules apply. A tainted Lost Sandbox never re-enters Ready/InUse. Replay the original whole drain with frozen membership and outstanding participant proofs.",
-      "premises": ["PM1", "PM2", "PM4", "PM5", "PM7", "PM9"],
-      "exit": {
-        "deadline": "Reconciled on every P1 cycle while Host == Online, or exited by human FenceHost (H3/H4)",
-        "disposition": "S11 -> Stopping -> S12 Stopped, or direct S13 -> Stopped once proof or FenceHost completes; parent Task/Goal already exits bounded via K6/G6_."
+        "disposition": "S12 -> Stopped on verified stop proof, or S10 -> Lost fail-closed quarantine of this instance; from Lost, S13 on exact proof, qualified Epoch replacement or fence."
       }
     },
     {
@@ -1442,15 +1412,12 @@
     "ruling": "ENG-EPOCH-THREAD-1212 (D-THREAD); review-target-model-r2.md R2, R9; one process per session (adapter code check, round 4).",
     "report": "A run's session report (native session id) is saved by original key into that run's history and attached once to its binding. Runtime updates the Thread's session_ref only by a conditional write in the Workspace DB: current_run equals the reporting run and harness_kind equals that run's harness kind; otherwise the Thread is unchanged. This write, the switch and fork publication serialize under the Workspace guard, so a late report never undoes a switch or overwrites a later run's ref."
   },
-  "delete_repeat": {
-    "decision": "Q-R3-1 = option B, level-triggered (SUPERVISOR with the reviewer, ENG-CONSENSUS-1210; review-target-model-r2.md Q-R3-1). Option A (hold) stays for every Host that does not qualify.",
+  "sandbox_stop": {
+    "delivery": "For every accepted report from the original Epoch, Hosts includes want=absent for each known Sandbox with a stop request or in Stopping, Lost or Stopped until proof of absence, Epoch change or Host fence. This includes loss without a prior stop request. Use the original spec.deleteRequestId. A storage failure cannot consume an order. Delivery never changes lifecycle state or sets or extends a deadline. A never-exposed object can be cancelled locally. Accepted exact_stop or never_started permits Forget only after the remaining obligations are discharged.",
     "scope": "Only the original whole-stop Delete of one Sandbox instance. Never Create, P3 work, another instance's operation, a Volume operation or an old-Epoch mutation.",
-    "qualification": "A Host qualifies only if it declares this contract in its authenticated P1 capability and passes its conformance cases, including the negative control: a Host that only caches parsed request ids does not qualify.",
     "host_1_immutable_original": "The Delete id is bound to deployment, target, authenticated Host and store, Epoch, Workspace generation, sandbox_id and sandbox_incarnation, the original retirement reference and the immutable operation spec. Delivery is admitted only through the current authenticated connection of that same Epoch for an authorized original retirement. A reconnect does not mint a Delete. A conflicting tuple is rejected. The victim is never selected by display name, mount path, current occupant or the fact that the Host has one slot.",
     "host_2_atomic_admission": "Admission of every copy is serialized with Create, dispatch, close and generation reuse. Before any destructive handoff the Host durably records the operation as pending and closes the original instance's ingress. A concurrent or late copy joins or reads that operation; it cannot start an independent cleanup, reopen ingress or extend the original deadline. The runtime mutation targets the immutable native instance under the generation fence, not a name resolved after the check. A worker interruption leaves a recoverable pending operation, never a 'seen' bit that suppresses the only worker.",
-    "host_3_evidence_not_success": "An in-progress copy returns pending or readback. A completed copy returns the retained original result or cover, also after G+1 is installed, without touching G+1. Dedupe records and tombstones are kept for the whole replay exposure, across connection and worker replacement, until Core has durably consumed the original proof and delayed delivery is excluded. A missing ledger, NotFound, a duplicate ACK, effect_failed or an expiry is not E. Core saves evidence before ACK and releases once under the unchanged S12/S13, WS and writer gates. Completion need not show which transmission was parsed.",
-    "host_4_bounded_repeat": "Core bounds repeats separately from release. Before each wire write Core durably reserves that repeat on the original Delete record (repeat sequence), so a Core crash before or after the write counts it as possibly written and the bound holds across a second crash.",
-    "core_rule": "Level-triggered: while the instance's original Epoch stays Online (same boot_id, current authenticated connection), the original Delete may have been carried and no E exists, Core repeats the ORIGINAL Delete (same request id, same immutable tuple) with backoff, in Stopping or Lost. A repeat mints no Delete identity, sets or extends no deadline and is not an INV. Exhausted repeats leave the instance held (option A exits: E, Q or F); two lost copies still leave it held. A changed boot_id, an unreadable Host store or a Host that does not qualify stops the repeats; Q, F or hold apply."
+    "host_3_evidence_not_success": "An in-progress copy returns pending or readback. A completed copy returns the retained original result or cover, also after G+1 is installed, without touching G+1. Dedupe records and tombstones are kept for the whole replay exposure, across connection and worker replacement, until Core has durably consumed the original proof and delayed delivery is excluded. A missing ledger, NotFound, a duplicate ACK, effect_failed or an expiry is not E. Core saves evidence before ACK and releases once under the unchanged S12/S13, WS and writer gates. Completion need not show which transmission was parsed."
   },
   "guarantees": [
     {
@@ -1507,10 +1474,10 @@
   ],
   "delta": {
     "base": "v3",
-    "representation": "Materialized transition table v3.1 = v3 plus engineer rulings to ENG-EPOCH-THREAD-1212 (2026-12-11 13:30Z), the L2 disposition of TARGET-FREEZE repair 1, the round-3 fold-in and the round-4 repair of review-target-model-r2.md (see target-model.md). changed_v2_edges keeps its v3 key name and lists every v3 edge whose row changed in v3.1.",
+    "representation": "Materialized transition table v3.1 = v3 plus engineer rulings to ENG-EPOCH-THREAD-1212 (2026-12-11 13:30Z), the L2 disposition of TARGET-FREEZE repair 1, the round-3 fold-in, the round-4 repair of review-target-model-r2.md and the change to Sandbox stop delivery. changed_v2_edges keeps its v3 key name and lists every v3 edge whose row changed in v3.1.",
     "added_object": "",
     "added_edges": [],
-    "removed_edges": ["T8"],
+    "removed_edges": ["T8", "S11"],
     "changed_v2_edges": [
       "H1",
       "H2",
@@ -1519,7 +1486,6 @@
       "J2",
       "K2",
       "S10",
-      "S11",
       "S12",
       "S13",
       "S4",
@@ -1543,14 +1509,13 @@
     ],
     "changed_protocols": ["P1", "P2", "P3", "L0"],
     "changed_premises": ["PM7"],
-    "added_sections": ["thread_binding", "delete_repeat", "objects.Thread.fields"],
+    "added_sections": ["thread_binding", "sandbox_stop", "objects.Thread.fields"],
     "r3": {
       "ruling": "ENG-EPOCH-THREAD-1212",
       "changed_edges": [
         "H1",
         "S4",
         "S10",
-        "S11",
         "S13",
         "J1",
         "T1",
@@ -1570,7 +1535,7 @@
         "participant_contract.admission.bind"
       ],
       "removed_rules": [
-        "epoch.invalidate control action and its delivery identity, result rule and due check (P2, S10, S11)",
+        "epoch.invalidate control action and its delivery identity, result rule and due check (P2, S10)",
         "H1 trigger: self-fence by epoch.invalidate or by an interrupted successor first poll",
         "P1 first-poll refusal that ends the Epoch, and the Host first-poll terminal window",
         "Host Epoch fence on one expired instance Stop allowance",
@@ -1582,7 +1547,6 @@
       "review": "review-target-model-r2.md (REJECT 9 A)",
       "changed_edges": [
         "S7",
-        "S11",
         "S12",
         "S13",
         "T1",
@@ -1605,7 +1569,7 @@
         "participant_contract.admission.bind",
         "thread_binding (one process per session; report; switch)",
         "objects.Thread.fields (current_run added, process_ref removed)",
-        "delete_repeat (new)"
+        "sandbox_stop"
       ],
       "fixes": {
         "R1": "admission.predicate",
@@ -1617,7 +1581,7 @@
         "R7": "P2, V5",
         "R8": "T12, T13",
         "R9": "T1, thread_binding, Thread.fields",
-        "Q-R3-1": "delete_repeat, P1, P2, S11"
+        "Q-R3-1": "sandbox_stop, P1, P2"
       },
       "changed_premises": ["PM7"],
       "removed": [
