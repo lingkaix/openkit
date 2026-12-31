@@ -1,6 +1,12 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  MOVABLE_CLOCK,
+  ok,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   endOfTask,
@@ -36,7 +42,7 @@ afterAll(async () => {
   await provider?.close();
 });
 
-const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const pause = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /** Starts a Task and waits until a person sees that its Worker works. */
 async function workingTask(core: Core, host: OutsideHost) {
@@ -52,10 +58,11 @@ async function workingTask(core: Core, host: OutsideHost) {
   return { task, worker };
 }
 
+const hostSeenBy = async (core: Core) =>
+  ok(await core.call('nanohost.runtime-target', {}, seed.team.administrator.session));
+
 /** Whether an administrator sees that Core gave the Host up. */
-const isGivenUp = async (core: Core) =>
-  ok(await core.call('nanohost.runtime-target', {}, seed.team.administrator.session))
-    .physicalEpoch === null;
+const isGivenUp = async (core: Core) => (await hostSeenBy(core)).physicalEpoch === null;
 
 const unfinished = {
   status: 'interrupted',
@@ -64,17 +71,18 @@ const unfinished = {
 
 describe('a Task whose Host does not come back', () => {
   /** Loses the Host for good while one Task works and another one waits, and gives what a person then has. */
-  async function lostWork() {
+  async function lostWork(pass = (core: Core, ms: number) => core.passTime(ms)) {
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await openWorkers(seed, undefined, MOVABLE_CLOCK);
     const { task, worker } = await workingTask(core, host);
     const waiting = await startTask(core, workspaceId, owner);
     await host.disconnect();
 
     // A short loss decides nothing.
-    await pause(30_000);
+    await pass(core, 40_000);
     expect((await readTask(core, task, owner)).completedAt).toBeNull();
-    await pause(20_000);
+    expect(await isGivenUp(core)).toBe(false);
+    await pass(core, 21_000);
     const turn = await endOfTask(core, host, task, owner);
     expect(turn).toMatchObject(unfinished);
     expect(await isGivenUp(core)).toBe(true);
@@ -85,7 +93,16 @@ describe('a Task whose Host does not come back', () => {
   it('is unfinished after the time for the Host, and stays so when a new process of the Host connects later', async () => {
     // A-FLT-39, A-FLT-41, A-FLT-54, A-FLT-59
     const { owner } = seed.team;
-    const { core, host, task, worker, turn, waiting } = await lostWork();
+    // This case waits in real time. The others move the clock of Core, which has to end the same way.
+    const [{ core, host, task, worker, turn, waiting }, moved] = await Promise.all([
+      lostWork((_, ms) => pause(ms)),
+      lostWork(),
+    ]);
+    const { code, message } = turn.error;
+    expect(moved.turn.error).toMatchObject({ code, message });
+    const { observedAt, ...state } = await hostSeenBy(core);
+    expect(observedAt).toEqual(expect.any(String));
+    expect(await hostSeenBy(moved.core)).toMatchObject(state);
     await host.restart();
     worker.say('The work is done.');
     await worker.finish().catch(() => {});
@@ -132,7 +149,7 @@ describe('a Task whose Host does not come back', () => {
     // A-FLT-39, A-FLT-54
     const { workspaceId, owner } = seed.team;
     const { core, host, task, waiting } = await lostWork();
-    const soon = () => new Date(Date.now() + 1000).toISOString();
+    const soon = () => new Date(core.now() + 1000).toISOString();
     const held = await scheduleWork(core, workspaceId, owner, soon(), task.threadId);
     const free = await scheduleWork(core, workspaceId, owner, soon());
     const { automationId } = held;
@@ -161,10 +178,10 @@ describe('a Task whose Host does not come back', () => {
   it('is unfinished also when the same process connects at the moment in which Core gives it up', async () => {
     // A-FLT-39, A-FLT-41, A-FLT-54
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await openWorkers(seed, undefined, MOVABLE_CLOCK);
     const { task, worker } = await workingTask(core, host);
     await host.disconnect();
-    await pause(55_000);
+    await core.passTime(61_000);
     await expect.poll(() => isGivenUp(core), { timeout: 30_000, interval: 10 }).toBe(true);
     await host.connect();
 
@@ -190,12 +207,15 @@ describe('a Task whose Host does not come back', () => {
       await end(core);
       await host.disconnect();
 
-      const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+      const next = await startCore({
+        ...{ dataRoot: core.dataRoot, mode: 'server', identified: true },
+        ...MOVABLE_CLOCK,
+      });
       const turn = await endOfTask(next, host, task, owner);
       expect(turn).toMatchObject(unfinished);
       expect(await isGivenUp(next)).toBe(false);
-      await pause(30_000);
-      await expect.poll(() => isGivenUp(next), { timeout: 60_000, interval: 500 }).toBe(true);
+      await next.passTime(61_000);
+      await expect.poll(() => isGivenUp(next), { timeout: 30_000, interval: 100 }).toBe(true);
 
       await host.restart();
       const later = await startTask(next, workspaceId, owner, task.threadId);

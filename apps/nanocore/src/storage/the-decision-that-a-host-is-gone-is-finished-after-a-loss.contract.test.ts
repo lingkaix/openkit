@@ -11,6 +11,7 @@ import {
   type Core,
   disposeCores,
   fixtureRoot,
+  MOVABLE_CLOCK,
   ok,
   type Person,
   type Reply,
@@ -45,8 +46,8 @@ import { withReadOnlySqliteCopy } from './test-support/read-sqlite-copy.js';
  */
 
 const HOST = 'stand-in-host';
-/** Ten minutes without a call of the Host become ten seconds. */
-const SHORT_SILENCE = { shorterWaits: { overMs: 5 * 60_000, by: 60 } };
+/** Longer than the ten minutes in which a call of the Host speaks against the decision. */
+const SILENCE_MS = 11 * 60_000;
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -72,7 +73,7 @@ afterAll(async () => {
 });
 
 const start = ({ dataRoot }: Core) =>
-  startCore({ dataRoot, mode: 'server', identified: true, ...SHORT_SILENCE });
+  startCore({ dataRoot, mode: 'server', identified: true, ...MOVABLE_CLOCK });
 
 /** Closes the test's storage client on a root whose Core was SIGKILLed and will recover on next start. */
 async function closeAfterCrash(dataRoot: string): Promise<void> {
@@ -99,9 +100,8 @@ async function decide(
 ) {
   const { session } = seed.team.administrator;
   const read = async () => ok(await core.call('nanohost.fence-read', { hostId: HOST }, session));
-  await expect
-    .poll(async () => (await read()).refusal, { timeout: 100_000, interval: 250 })
-    .toBeNull();
+  if ((await read()).refusal !== null) await core.passTime(SILENCE_MS);
+  await expect.poll(async () => (await read()).refusal, PATIENCE).toBeNull();
   const view = await read();
   const { expectedRevision } = view;
   const input = { hostId: HOST, expectedRevision, machineCannotRunAgain: true };
@@ -280,7 +280,7 @@ it('carries out the same request when the store of the Host refused it, and clos
 it('stores the files that the Host sent before it was lost, also when their storage works only after the decision', async () => {
   // A-FLT-50
   const { workspaceId, owner } = seed.team;
-  const { core, host, task, begin } = await files.taskWithFiles(seed, undefined, SHORT_SILENCE);
+  const { core, host, task, begin } = await files.taskWithFiles(seed, undefined, MOVABLE_CLOCK);
   const workspace = workspaceGenerationPath(
     join(core.dataRoot, 'workspaces', workspaceId),
     workspaceId,
