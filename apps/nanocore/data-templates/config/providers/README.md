@@ -8,7 +8,7 @@ Startup leaves these three templates out. They are not copied into the Data Root
 
 - `openai-compatible-custom`: an endpoint that OpenAI clients can use. An operator authors the address, the model and its real context size in standing Provider configuration.
 - `openai-flagship`: more models for the OpenAI profile, with their metadata. Merge its `models` and `modelMetadata` into the existing `openai` profile; do not publish a second profile with the same ID.
-- `openai-codex-subscription`: sample model IDs for a ChatGPT subscription. An operator adds that profile through standing Provider configuration (`kind` `oauth` and `credentialSource.kind` `subscription`), not by renaming this file. OpenKit caps subscription context at 256000 tokens.
+- `openai-codex-subscription`: sample model IDs for a ChatGPT subscription. An operator adds that profile through standing Provider configuration, not by renaming this file. Set `kind` to `oauth` and `credentialSource.kind` to `subscription`, and set `subscriptionProviderId` and `accountSlotId` (`packages/config-schema/src/config-kinds.ts`). The setup steps are in `skills/openkit-ops/references/nanocore-data-root-config.en.md`. OpenKit caps subscription context at 256000 tokens.
 
 ## Logical models
 

@@ -1,8 +1,8 @@
 # Providers
 
-This directory turns the authored provider files into the providers that this server can use. `../llm/` sends the requests.
+This directory turns standing Provider documents into the providers that this server can use. Editing files under `config/providers/` does not update the registry. `../llm/` sends the requests.
 
-- `../config/providers-loader.ts` exports the Provider profile types and `ProviderProfileSchema`. `../config/config-kind-descriptors.ts` validates a Provider document. `../config/runtime-config.ts` adds model-catalog metadata and builds the registry.
+- `../config/providers-loader.ts` exports the Provider profile types and `ProviderProfileSchema`. `../config/config-kind-descriptors.ts` validates a Provider document. `../config/runtime-config.ts` adds model-catalog metadata and rebuilds the registry from those documents.
 - `registry.ts` is the only list of configured providers. Do not add a second one.
 - `profile-capabilities.ts` says what a kind of provider can do and whether it needs a credential. The kind of a gateway is `llm-gateway`. A stored file with the old word `gateway` is still read, and a new file with it is refused.
 - `llm-config.ts` gives `../llm/` the endpoint, the models and the credential of one configured provider, plus non-secret live profile authority checks. It never falls back to another provider with a similar name.
