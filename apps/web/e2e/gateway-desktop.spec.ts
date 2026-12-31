@@ -244,8 +244,12 @@ test('manages providers, keys, routes, persistence across reload, and conflictin
     .getByRole('textbox', { name: 'Model setup display name (optional)', exact: true })
     .fill(FRESH_MODEL_NAME);
 
+  const previewed = page.waitForResponse(
+    (response) => operationName(response.url()) === 'config.bundle-apply' && isPreview(response)
+  );
   const bundled = page.waitForResponse(operation('config.bundle-apply'));
   await page.getByRole('button', { name: 'Create provider profile', exact: true }).click();
+  const previewResponse = await previewed;
   const bundleResponse = await bundled;
   expect(bundleResponse.status()).toBe(200);
   const bundleBody = ConfigBundleApplyResponseSchema.parse(await bundleResponse.json());
@@ -253,9 +257,13 @@ test('manages providers, keys, routes, persistence across reload, and conflictin
     `provider/${LOCAL_PROVIDER_ID}`,
     'gateway/default',
   ]);
-  const bundleRequestText = bundleResponse.request().postData() ?? '';
-  expect(bundleRequestText).not.toContain(SYNTHETIC_API_KEY);
-  expect(bundleRequestText).not.toContain(SYNTHETIC_ROTATED_KEY);
+  // Neither the preview nor the save carries a key. A failure must not print the request.
+  for (const response of [previewResponse, bundleResponse]) {
+    const text = response.request().postData() ?? '';
+    expect(text.length).toBeGreaterThan(0);
+    expect(text.includes(SYNTHETIC_API_KEY)).toBe(false);
+    expect(text.includes(SYNTHETIC_ROTATED_KEY)).toBe(false);
+  }
 
   // Provider and model setup become live immediately without any reload step.
   const providerCard = page.getByRole('region', { name: LOCAL_PROVIDER_NAME, exact: true });
@@ -521,6 +529,7 @@ function trackOperations(
   });
   page.on('response', (response) => {
     if (response.request().method() !== 'POST' || response.status() !== 200) return;
+    if (isPreview(response)) return;
     const name = operationName(response.url());
     if (name === 'config.validate') counts.validate += 1;
     if (name === 'config.apply') counts.apply += 1;
@@ -529,9 +538,17 @@ function trackOperations(
   });
 }
 
+/** Matches the answer to one operation that changes something, not to the preview before it. */
 function operation(name: string): (response: Response) => boolean {
   return (response) =>
-    response.request().method() === 'POST' && operationName(response.url()) === name;
+    response.request().method() === 'POST' &&
+    operationName(response.url()) === name &&
+    !isPreview(response);
+}
+
+/** Whether the browser only asked what a save would change. It does so before each reviewed save. */
+function isPreview(response: Response): boolean {
+  return response.request().postDataJSON()?.dryRun === true;
 }
 
 function operationName(url: string): string {
