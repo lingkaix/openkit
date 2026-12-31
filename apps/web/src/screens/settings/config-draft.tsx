@@ -15,6 +15,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import { sha256DigestOfUtf8 } from '../../app/content-digest';
 import { Button, Card, InlineAlert, TextField } from '../../primitives';
 import { redactSecretShapedText } from './secret-safe';
 
@@ -1724,18 +1725,6 @@ export function isConfigUnknownOutcome(error: unknown): boolean {
 
 export function isConfigConflictError(error: unknown): boolean {
   return error instanceof ApiCallError && (error.status === 409 || error.status === 404);
-}
-
-async function sha256DigestOfUtf8(text: string): Promise<{
-  readonly digest: string;
-  readonly byteLength: number;
-}> {
-  const bytes = new TextEncoder().encode(text);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', bytes);
-  const hex = Array.from(new Uint8Array(hashBuffer), (b) => b.toString(16).padStart(2, '0')).join(
-    ''
-  );
-  return { digest: `sha256:${hex}`, byteLength: bytes.byteLength };
 }
 
 /**

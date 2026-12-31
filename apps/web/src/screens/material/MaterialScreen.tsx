@@ -1,6 +1,7 @@
 import { ApiCallError } from '@openkit/core-client';
 import { useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { sha256DigestOfUtf8 } from '../../app/content-digest';
 import { useConnection } from '../../app/core-client';
 import { useSurfaceParams } from '../../app/route-params';
 import {
@@ -22,7 +23,6 @@ import { useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import {
   type MaterialKind,
   type MaterialSensitivity,
-  sha256Content,
   useCreateWorkspaceMaterial,
   useSaveWorkspaceMaterialRevision,
   useWorkspaceMaterial,
@@ -261,7 +261,7 @@ function MaterialDetail({
     try {
       const saved = await save.mutateAsync({
         expectedRevisionId: baseRevisionId,
-        contentDigest: await sha256Content(content),
+        contentDigest: (await sha256DigestOfUtf8(content)).digest,
         content,
       });
       setOwnRevisions((existing) => {

@@ -8,6 +8,7 @@ import {
   type ShippedContextPreset,
 } from '@openkit/protocol';
 import { useMutation, useMutationState, useQueryClient } from '@tanstack/react-query';
+import { sha256DigestOfUtf8 } from '../../app/content-digest';
 import { useCoreClient } from '../../app/core-client';
 import { operationFailure } from '../../app/operation-failure';
 import {
@@ -391,13 +392,8 @@ async function configurationRequestId(
     candidate.artifactVersion,
     candidate.contentDigest,
   ]);
-  const bytes = await globalThis.crypto.subtle.digest(
-    'SHA-256',
-    new TextEncoder().encode(identity)
-  );
-  const hash = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join(
-    ''
-  );
+  const { digest } = await sha256DigestOfUtf8(identity);
+  const hash = digest.slice('sha256:'.length);
   const variant = ((Number.parseInt(hash[16]!, 16) & 0x3) | 0x8).toString(16);
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-${variant}${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 }

@@ -1,0 +1,23 @@
+[
+  {
+    "scope": "apps/web/src/",
+    "literal": ".subtle",
+    "allowedModules": ["apps/web/src/app/content-digest.ts"],
+    "message": "Use the shared content digest so hashing works without Web Crypto."
+  },
+  {
+    "scope": "apps/web/src/",
+    "literal": "@noble/hashes/",
+    "allowedModules": ["apps/web/src/app/content-digest.ts"],
+    "message": "Keep text and incremental file hashing in the shared content digest."
+  },
+  {
+    "scope": "apps/web/src/",
+    "literal": ".clipboard",
+    "allowedModules": [
+      "apps/web/src/app/CopyText.tsx",
+      "apps/web/src/screens/account/SignInScreen.tsx"
+    ],
+    "message": "Use CopyText so manual copying remains available."
+  }
+]

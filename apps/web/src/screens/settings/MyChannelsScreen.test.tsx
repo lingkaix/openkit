@@ -512,6 +512,29 @@ describe('My channels', () => {
   });
 
   describe('a code or key', () => {
+    it('offers manual selection of a confirmation code when the clipboard is unavailable', async () => {
+      const page = setup(listOf());
+      const browser: Partial<Navigator> = navigator;
+      const clipboard = vi.spyOn(browser, 'clipboard', 'get').mockReturnValue(undefined);
+      try {
+        page.show();
+        await unlocked();
+        page.core.now = listOf({ channels: [waiting] });
+        await press(page, 'Open channel');
+        await send(page, 'Start confirmation');
+        await screen.findByText('Confirmation code (shown once)');
+        expect(screen.queryByLabelText('Confirmation code')).toBeNull();
+        expect(screen.getByText(/reveal.*select.*copy/i)).toBeVisible();
+        await page.user.click(screen.getByRole('switch', { name: 'Reveal code' }));
+        const field = screen.getByLabelText<HTMLInputElement>('Confirmation code');
+        expect(field).toHaveAttribute('readonly');
+        field.select();
+        expect(field.value.slice(field.selectionStart!, field.selectionEnd!)).toBe(CODE);
+      } finally {
+        clipboard.mockRestore();
+      }
+    });
+
     it('is shown in its row until the row changes, and is kept nowhere else', async () => {
       const page = setup(listOf());
       page.show();

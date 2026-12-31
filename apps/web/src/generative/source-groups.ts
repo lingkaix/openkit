@@ -2,6 +2,7 @@ import type { GetGenerativePresentationResponse } from '@openkit/app-api-schemas
 import type { WorkOwner } from '@openkit/protocol';
 import { useQueries } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
+import { sha256DigestOfUtf8 } from '../app/content-digest';
 import { useCoreClient } from '../app/core-client';
 import type { ThreadItem } from '../screens/chat/data';
 
@@ -143,7 +144,6 @@ export async function exactGenerativeSource(
     return null;
   const text = source.type === 'assistant-message' ? source.text : source.result;
   if (text === null) return null;
-  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-  const digest = `sha256:${[...new Uint8Array(hash)].map((byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+  const { digest } = await sha256DigestOfUtf8(text);
   return digest === presentation.source.contentDigest ? source : null;
 }

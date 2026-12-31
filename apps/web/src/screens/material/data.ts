@@ -1,7 +1,6 @@
-import { sha256 } from '@noble/hashes/sha2.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
 import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { createContentDigest } from '../../app/content-digest';
 import { useCoreClient } from '../../app/core-client';
 import { workspaceReadSignal } from '../account/leave-scope';
 import { useCurrentWorkspaceId } from '../chat/data';
@@ -132,7 +131,7 @@ export function useMaterialProposalText(workspaceId: string, artifact: GetArtifa
         { signal: readSignal }
       );
       const reader = download.body.getReader();
-      const hash = sha256.create();
+      const hash = createContentDigest();
       const cancel = () => {
         void reader.cancel().catch(() => undefined);
       };
@@ -160,10 +159,7 @@ export function useMaterialProposalText(workspaceId: string, artifact: GetArtifa
           parts.push(decoder.decode(value, { stream: true }));
         }
         parts.push(decoder.decode());
-        if (
-          byteLength !== content.byteLength ||
-          `sha256:${bytesToHex(hash.digest())}` !== artifact.contentDigest
-        )
+        if (byteLength !== content.byteLength || hash.digest() !== artifact.contentDigest)
           throw new Error('The reviewed proposal text is unavailable.');
         return parts.join('');
       } finally {
@@ -345,18 +341,6 @@ export function useSaveWorkspaceMaterialRevision(
       });
     },
   });
-}
-
-/** Computes the lowercase SHA-256 digest required by the Material contract. */
-export async function sha256Content(content: string): Promise<string> {
-  const digest = await globalThis.crypto.subtle.digest(
-    'SHA-256',
-    new TextEncoder().encode(content)
-  );
-  const hex = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join(
-    ''
-  );
-  return `sha256:${hex}`;
 }
 
 /** Re-exports the shared Workspace selection owner for the Material screen. */

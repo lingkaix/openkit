@@ -6,6 +6,7 @@ import { ApiCallError } from '@openkit/core-client';
 import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { CopyText } from '../../app/CopyText';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { operationFailureMessage } from '../../app/operation-failure';
 import {
@@ -113,16 +114,6 @@ function OperationsPreset() {
 
 function CopyOnce({ issued, onClose }: { issued: Issued; onClose: () => void }) {
   const [reveal, setReveal] = useState(false);
-  const [copy, setCopy] = useState<'busy' | 'done' | 'failed'>();
-  async function copyValue() {
-    setCopy('busy');
-    try {
-      await navigator.clipboard.writeText(issued.token);
-      setCopy('done');
-    } catch {
-      setCopy('failed');
-    }
-  }
   return (
     <Modal
       isOpen
@@ -144,14 +135,8 @@ function CopyOnce({ issued, onClose }: { issued: Issued; onClose: () => void }) 
         {reveal ? (
           <TextField label="Issued token" value={issued.token} autoComplete="off" isReadOnly />
         ) : null}
-        {copy === 'done' ? <p role="status">Copied to clipboard.</p> : null}
-        {copy === 'failed' ? (
-          <InlineAlert message="Couldn't copy the token. Reveal it and copy it manually." />
-        ) : null}
         <DialogFooter>
-          <Button variant="secondary" isDisabled={copy === 'busy'} onPress={() => void copyValue()}>
-            Copy
-          </Button>
+          <CopyText value={issued.token} revealed={reveal} />
           <Button slot="close">Done</Button>
         </DialogFooter>
       </Dialog>

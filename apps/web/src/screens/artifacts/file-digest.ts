@@ -1,9 +1,8 @@
-import { sha256 } from '@noble/hashes/sha2.js';
-import { bytesToHex } from '@noble/hashes/utils.js';
+import { createContentDigest } from '../../app/content-digest.js';
 
 /** Hashes exact file bytes in bounded slices without decoding or allocating a whole-file ArrayBuffer. */
 export async function sha256ArtifactFile(file: Blob): Promise<string> {
-  const hash = sha256.create();
+  const hash = createContentDigest();
   const chunkBytes = 65_536;
   try {
     for (let offset = 0; offset < file.size; offset += chunkBytes) {
@@ -17,7 +16,7 @@ export async function sha256ArtifactFile(file: Blob): Promise<string> {
         await new Promise<void>((resolve) => setTimeout(resolve, 0));
       }
     }
-    return `sha256:${bytesToHex(hash.digest())}`;
+    return hash.digest();
   } finally {
     hash.destroy();
   }
