@@ -40,7 +40,6 @@ import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import * as fileWorkerClient from './file-worker-client.js';
-import { installPackageFilesSync } from './file-worker-entry.js';
 import { workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { EMPTY_CLOSED_THREADS } from './storage-caller.js';
 import {
