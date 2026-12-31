@@ -51,6 +51,7 @@ import {
   useThreadDashboard,
   useThreadItems,
   useThreads,
+  useWorkerEnvironments,
   useWorkspaceSummaries,
   useWorkspaces,
 } from '../chat/data';
@@ -522,6 +523,7 @@ function WorkerEnvironmentSection({
 }) {
   const client = useCoreClient();
   const queryClient = useQueryClient();
+  const environments = useWorkerEnvironments(workspaceId);
   const purge = useMutation({
     mutationKey: ['settings', 'administration', 'purge-worker-environment', workspaceId],
     mutationFn: (input: { environment: WorkerEnvironmentSummary; requestId: string }) =>
@@ -551,7 +553,7 @@ function WorkerEnvironmentSection({
         setInspectedStorageRef(null);
       }
       void queryClient.invalidateQueries({
-        queryKey: administrationKeys.environments(workspaceId ?? ''),
+        queryKey: chatKeys.workerEnvironments(workspaceId ?? ''),
       });
     },
   });
@@ -582,7 +584,7 @@ function WorkerEnvironmentSection({
   useEffect(() => {
     if (!shownStatus || statusRetained || !inspectedStorageRef) return;
     void queryClient.invalidateQueries({
-      queryKey: administrationKeys.environments(workspaceId ?? ''),
+      queryKey: chatKeys.workerEnvironments(workspaceId ?? ''),
     });
     if (
       shownStatus.storage.state !== 'unknown' &&
@@ -1312,7 +1314,7 @@ function PreparedCandidateReview({
       });
       if (result.replaceNow) {
         void queryClient.invalidateQueries({
-          queryKey: administrationKeys.environments(result.replaceNow.workspaceId),
+          queryKey: chatKeys.workerEnvironments(result.replaceNow.workspaceId),
         });
       }
     },

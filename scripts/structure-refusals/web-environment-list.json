@@ -1,0 +1,8 @@
+[
+  {
+    "scope": "apps/web/src/",
+    "literal": "operations['worker-environment.list']",
+    "allowedModules": ["apps/web/src/screens/chat/data.ts"],
+    "message": "Read the Workspace Sandbox list through useWorkerEnvironments."
+  }
+]

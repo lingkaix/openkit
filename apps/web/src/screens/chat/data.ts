@@ -169,6 +169,21 @@ export function projectWorkerEnvironmentOptions(
   });
 }
 
+/** The Workspace Sandbox page shared by Administration and the composer. */
+export function useWorkerEnvironments(workspaceId: string | null) {
+  const client = useCoreClient();
+  return useQuery({
+    queryKey: chatKeys.workerEnvironments(workspaceId ?? ''),
+    enabled: Boolean(workspaceId),
+    retry: false,
+    queryFn: () =>
+      client.operations['worker-environment.list']({
+        workspaceId: workspaceId as string,
+        ...{ limit: 100 },
+      }),
+  });
+}
+
 /** Loads retained environments for Composer Advanced settings after the operator opens them. */
 export function useComposerWorkerEnvironments(
   workspaceId: string | null,
@@ -176,6 +191,9 @@ export function useComposerWorkerEnvironments(
 ): ComposerWorkerEnvironments {
   const client = useCoreClient();
   const [browse, setBrowse] = useState(false);
+  const selectedWorkspace = browse ? workspaceId : null;
+  const query = useWorkerEnvironments(selectedWorkspace);
+  const threads = useThreads(selectedWorkspace);
   const check = useMutation({
     mutationFn: async (environment: ComposerWorkerEnvironmentOption) =>
       client.operations['worker-environment.select']({
@@ -184,10 +202,14 @@ export function useComposerWorkerEnvironments(
       }),
   });
   return {
-    items: query.data ?? [],
+    items:
+      query.isSuccess && threads.isSuccess
+        ? projectWorkerEnvironmentOptions(query.data.items, threads.data)
+        : [],
     onBrowse: () => {
       if (browse) {
         void query.refetch();
+        void threads.refetch();
         return;
       }
       setBrowse(true);
@@ -211,12 +233,13 @@ export function useComposerWorkerEnvironments(
         : null,
     status: !browse
       ? 'idle'
-      : query.isPending
-        ? 'loading'
-        : query.isError
-          ? isWorkerEnvironmentAccessDenied(query.error)
-            ? 'denied'
-            : 'error'
+      : query.isError || threads.isError
+        ? isWorkerEnvironmentAccessDenied(query.error) ||
+          isWorkerEnvironmentAccessDenied(threads.error)
+          ? 'denied'
+          : 'error'
+        : query.isPending || threads.isPending
+          ? 'loading'
           : 'ready',
     threadId,
   };
@@ -1462,6 +1485,10 @@ export function useSendTurn() {
       });
       void queryClient.invalidateQueries({
         queryKey: chatKeys.dashboard(response.receivingWorkspaceId, response.receivingThreadId),
+      });
+      void queryClient.invalidateQueries({
+        queryKey: chatKeys.workerEnvironments(response.receivingWorkspaceId),
+        refetchType: 'none',
       });
       void queryClient.invalidateQueries({
         queryKey: chatKeys.threads(response.receivingWorkspaceId),
