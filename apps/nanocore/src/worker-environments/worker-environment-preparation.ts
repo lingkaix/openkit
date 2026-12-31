@@ -917,6 +917,11 @@ export function createWorkerEnvironmentPreparation(
       });
     } catch (cause) {
       if (shutdown?.aborted || cause instanceof ImageAdmissionPending) return;
+      const isDecided =
+        cause instanceof ImagePreparationError ||
+        cause instanceof WorkerEnvironmentOperationError ||
+        cause instanceof WorkerReleaseIncompatibleError;
+      if (!isDecided && storageGaveNoAnswer(cause)) throw cause;
       // A current refusal takes precedence over the end of the inspection time.
       let error = cause;
       if (cause instanceof ImagePreparationError && cause.failure === imagePreparationInterrupted) {
@@ -928,11 +933,6 @@ export function createWorkerEnvironmentPreparation(
         }
         if (shutdown?.aborted) return;
       }
-      const isDecided =
-        error instanceof ImagePreparationError ||
-        error instanceof WorkerEnvironmentOperationError ||
-        error instanceof WorkerReleaseIncompatibleError;
-      if (!isDecided && storageGaveNoAnswer(error)) throw error;
       let failure = preparationFailure(error);
       // Any check can stop an effect. Only Policy can tell whether the original credential
       // still counts. A sign-out is permanent for that credential, so ask last.
