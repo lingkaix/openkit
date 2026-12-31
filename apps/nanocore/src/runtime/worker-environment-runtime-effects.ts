@@ -460,7 +460,6 @@ export function createWorkerEnvironmentRuntimeEffects(
         proof.objectId !== objectId ||
         proof.storageRef !== input.binding.storageRef ||
         proof.attachmentGeneration !== input.binding.attachmentGeneration ||
-        proof.physicalEpoch !== input.volumeTarget.physicalEpoch ||
         proof.receiptStoreId !== input.volumeTarget.hostStoreId
       ) {
         return null;

@@ -795,31 +795,15 @@ export function createWorkerEnvironmentOperations(
             throw refusal;
           }
 
-          const v8DeadlineExpired = isPurgeDeadlineExpired(pending);
-          const hasTimelyProof =
-            outcome === 'purged' &&
-            verifiedErasureProof !== null &&
-            pinnedTarget !== null &&
-            isTimelyVolumeErasureProof(pending, verifiedErasureProof);
           if (hasTimelyProof || v8DeadlineExpired || hostFenced) {
-            const responseOutcome = hasTimelyProof ? 'purged' : 'unknown';
             try {
               const settled = await mutateWorkerStorageBindingOffMain(dataRoot, {
                 kind: 'purge-settle',
                 storageRef,
                 expectedRevision: pending.revision,
-                outcome: responseOutcome,
                 settlementRequestId: input.requestId,
                 deleteRequestId: pending.deleteRequestId ?? input.requestId,
-                ...(responseOutcome === 'purged' && verifiedErasureProof
-                  ? {
-                      erasureProof: verifiedErasureProof,
-                      physicalEpoch: verifiedErasureProof.physicalEpoch,
-                      receiptStoreId: verifiedErasureProof.receiptStoreId,
-                    }
-                  : {}),
               });
-              return { settled, responseOutcome };
             } catch (error) {
               if (
                 error instanceof WorkerEnvironmentOperationError ||
@@ -905,37 +889,6 @@ function purgeRevisionConflict(): WorkerEnvironmentOperationError {
   );
 }
 
-function matchesVolumeErasureProof(
-  pending: WorkerStorageBinding,
-  pinnedTarget: { readonly physicalEpoch: string; readonly receiptStoreId: string },
-  proof: VolumeErasureProof | null | undefined
-): proof is VolumeErasureProof {
-  return Boolean(
-    proof &&
-      (proof.kind === 'storage_purge_ack' || proof.kind === 'erasure_tombstone') &&
-      proof.storageRef === pending.storageRef &&
-      proof.attachmentGeneration === pending.attachmentGeneration &&
-      pending.deleteRequestId !== null &&
-      proof.deleteRequestId === pending.deleteRequestId &&
-      proof.physicalEpoch === pinnedTarget.physicalEpoch &&
-      pending.hostStoreId !== null &&
-      proof.receiptStoreId === pending.hostStoreId &&
-      proof.receiptStoreId === pinnedTarget.receiptStoreId &&
-      typeof proof.observedAt === 'string' &&
-      Number.isFinite(Date.parse(proof.observedAt))
-  );
-}
-
-function isTimelyVolumeErasureProof(
-  pending: WorkerStorageBinding,
-  proof: VolumeErasureProof | null | undefined
-): proof is VolumeErasureProof {
-  if (!proof || !pending.deleteDeadlineAt) return false;
-  const deadlineMs = Date.parse(pending.deleteDeadlineAt);
-  const observedMs = Date.parse(proof.observedAt);
-  return Number.isFinite(deadlineMs) && Number.isFinite(observedMs) && observedMs <= deadlineMs;
-}
-
 function classifyPendingPurgeInspection(
   pending: WorkerStorageBinding,
   inspection: Awaited<ReturnType<WorkerEnvironmentRuntimeEffects['inspectStorage']>>,
@@ -953,8 +906,6 @@ function classifyPendingPurgeInspection(
     (inspection.scopeDigest === null || inspection.scopeDigest === pending.scopeDigest) &&
     (inspection.layoutDigest === null || inspection.layoutDigest === pending.layoutDigest)
   ) {
-    // V7 requires an original authenticated erasure acknowledgement or verified tombstone matched
-    // to exact Volume, generation, delete intent, Epoch, and pinned Host store before expiry.
     if (
       matchesVolumeErasureProof(pending, pinnedTarget, inspection.erasureProof) &&
       isTimelyVolumeErasureProof(pending, inspection.erasureProof)
