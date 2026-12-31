@@ -11,6 +11,7 @@ import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
 import { NewGoalDialog } from '../../app/StartWorkDialogs';
 import { boardDefaults, firstAssignment, selectedCard } from '../../test/goal-fixtures';
+import { coreFailure } from '../../test/operation-failure';
 import type { GoalMentionDelivery } from '../chat/ItemView';
 import { ThreadScreen } from '../chat/ThreadScreen';
 import type { GoalCard, GoalView } from './data';
@@ -797,7 +798,7 @@ describe('Goal Web — Coordinator permission (#6)', () => {
 
     // Take back in one step: first simulate a 409 conflict -> refreshes instead of overwriting.
     operations['goal.intent.revise'].mockRejectedValueOnce(
-      new ApiCallError(409, 'Revision conflict', { code: 'revision_conflict' })
+      await coreFailure(409, 'revision_conflict', 'Revision conflict')
     );
     const readCountBefore = operations['goal.read'].mock.calls.length;
     await user.click(within(section).getByRole('button', { name: 'Take back permission' }));
@@ -1689,7 +1690,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     // A confirmed non-409 refusal on Start conversation while open offers Try again; transitioning
     // to Stopping must remove the mutating retry while keeping read-only refresh available.
     operations['goal.conversation.link'].mockRejectedValueOnce(
-      new ApiCallError(403, 'Forbidden', { code: 'forbidden' })
+      await coreFailure(403, 'forbidden', 'Forbidden')
     );
     await user.click(await screen.findByRole('button', { name: 'Start conversation' }));
     const writeAlert = await screen.findByRole('alert');
@@ -1780,7 +1781,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         })
     );
     operations['goal.intent.revise'].mockRejectedValueOnce(
-      new ApiCallError(409, 'Revision conflict', { code: 'revision_conflict' })
+      await coreFailure(409, 'revision_conflict', 'Revision conflict')
     );
     await user.click(screen.getByRole('button', { name: 'Save intent' }));
 
@@ -1898,7 +1899,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     );
     const readCallsBeforeClosed = operations['goal.read'].mock.calls.length;
     operations['goal.intent.revise'].mockRejectedValueOnce(
-      new ApiCallError(409, 'Goal closed', { code: 'goal_closed' })
+      await coreFailure(409, 'goal_closed', 'Goal closed')
     );
     await user.click(screen.getByRole('button', { name: 'Save intent' }));
     const closedAlert = await screen.findByRole('alert');
@@ -1992,7 +1993,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         })
     );
     operations['goal.card.edit'].mockRejectedValueOnce(
-      new ApiCallError(409, 'Revision conflict', { code: 'revision_conflict' })
+      await coreFailure(409, 'revision_conflict', 'Revision conflict')
     );
     await user.click(
       within(screen.getByRole('listitem', { name: 'Draft trail map sheet' })).getByRole('button', {
@@ -2082,7 +2083,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
         })
     );
     operations['goal.settings.update'].mockRejectedValueOnce(
-      new ApiCallError(409, 'Revision conflict', { code: 'revision_conflict' })
+      await coreFailure(409, 'revision_conflict', 'Revision conflict')
     );
     await user.click(screen.getByRole('button', { name: 'Save settings' }));
     await waitFor(() =>
@@ -2550,7 +2551,7 @@ describe('Goal Web — Stopping state and concurrent draft revisions', () => {
     // 3. Confirmed 4xx refusal control: definitively states the change was not saved (without raw
     //    codes) and offers Try again while open, preserving the exact same requestId on retry.
     operations['goal.conversation.link'].mockRejectedValueOnce(
-      new ApiCallError(409, 'Task not allowed', { code: 'goal_task_not_allowed' })
+      await coreFailure(409, 'goal_task_not_allowed', 'Task not allowed')
     );
     await user.click(screen.getByRole('button', { name: 'Start conversation' }));
     const refusedAlert = await screen.findByRole('alert');

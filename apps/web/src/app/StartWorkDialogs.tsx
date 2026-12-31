@@ -25,11 +25,7 @@ import {
   useCreateThread,
   useSendTurn,
 } from '../screens/chat/data';
-import {
-  classifySendFailure,
-  isWorkerSetupRefusal,
-  sendFailureCopy,
-} from '../screens/chat/timeline/degraded';
+import { sendFailure } from '../screens/chat/timeline/degraded';
 import { createGoalWithOptionalPermission, useGoalWorkspaceAgents } from '../screens/goal/data';
 import { GoalCreatePermissionPicker } from '../screens/goal/GoalPermissionPanel';
 import type { GoalDelegationProposal } from '../screens/goal/goal-authority';
@@ -258,7 +254,8 @@ export function NewTaskDialog({
     setPending(true);
     setError(null);
     setSubmissionHold(null);
-    let phase: 'command' | 'route' = 'command';
+    let checking = submissionHold?.kind === 'unknown';
+    let phase: 'create' | 'submit' | 'route' = 'create';
     try {
       let threadId = createdThreadId;
       if (!threadId) {
@@ -270,8 +267,16 @@ export function NewTaskDialog({
         if (!stillHere(origin)) return;
         threadId = thread.id;
         setCreatedThreadId(threadId);
+        // A confirmed creation ends its check. The first submit is a separate operation.
+        checking = false;
       }
-      const response = await send.mutateAsync({ workspaceId: origin, threadId, draft });
+      phase = 'submit';
+      const response = await send.mutateAsync({
+        workspaceId: origin,
+        threadId,
+        draft,
+        checking,
+      });
       if (!stillHere(origin)) return;
       phase = 'route';
       const listed = await client.operations['conversation.navigation']({
@@ -300,13 +305,13 @@ export function NewTaskDialog({
         setError("The task started, but OpenKit couldn't open it. Try again.");
         return;
       }
-      const kind = classifySendFailure(error, draft.targetRef);
-      setSubmissionHold(kind === 'unknown' ? { kind: 'unknown', draft } : null);
-      setError(
-        kind === 'unknown' || kind === 'refused' || isWorkerSetupRefusal(error)
-          ? sendFailureCopy(kind, error)
-          : "Couldn't start that task. Try again."
+      const failure = sendFailure(
+        error,
+        phase === 'submit' ? draft.targetRef : undefined,
+        checking
       );
+      setSubmissionHold(failure.kind === 'unknown' ? { kind: 'unknown', draft } : null);
+      setError(failure.message);
     } finally {
       if (stillHere(origin)) setPending(false);
     }
@@ -451,7 +456,7 @@ export function NewTaskDialog({
         {error ? (
           <InlineAlert
             message={error}
-            onRetry={submissionHold?.kind === 'unknown' ? undefined : () => void start()}
+            onRetry={submissionHold?.kind === 'accepted' ? () => void start() : undefined}
             action={
               submissionHold?.kind === 'unknown' ? (
                 <Button variant="secondary" size="sm" onPress={() => void start()}>

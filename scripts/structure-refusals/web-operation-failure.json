@@ -1,0 +1,8 @@
+[
+  {
+    "scope": "apps/web/src/",
+    "symbol": "WORKER_SETUP_REFUSAL_CODES",
+    "allowedModules": [],
+    "message": "Only projectOperationFailure decides which Core refusals carry a public reason."
+  }
+]

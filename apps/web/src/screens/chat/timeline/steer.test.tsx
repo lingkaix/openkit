@@ -1,5 +1,4 @@
 import type { CoreClient } from '@openkit/core-client';
-import { ApiCallError } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -7,6 +6,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../../app/core-client';
 import { Composer, type ComposerDraft } from '../../../primitives/Composer';
+import { coreFailure } from '../../../test/operation-failure';
 import { stopTheRun } from '../../../test/stop-run';
 import { useConversationTargets, useThreadDashboard } from '../data';
 import { lintCopyText, timelineCopy } from './copy';
@@ -270,9 +270,7 @@ describe('composer steer', () => {
 
   it('keeps the draft and the request id when delivery is refused', async () => {
     const user = userEvent.setup();
-    const onSubmit = vi
-      .fn()
-      .mockRejectedValue(new ApiCallError(409, 'busy', { code: 'steer_busy' }));
+    const onSubmit = vi.fn().mockRejectedValue(await coreFailure(409, 'steer_busy', 'busy'));
     render(
       <Composer
         initialDraft={{ input: NOTE, targetRef: '', requestId: REQUEST }}

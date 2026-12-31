@@ -1,9 +1,10 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { coreFailure } from '../../test/operation-failure';
 import { useWorkspaceStore } from '../workspace-store';
 import { RequestNotSentError } from './account-visit';
 import { MembersScreen } from './MembersScreen';
@@ -88,16 +89,30 @@ afterEach(() => useWorkspaceStore.setState({ currentWorkspaceId: null, selection
 
 describe('workspace.invitation-create · full membership and a transient address', () => {
   it.each([
-    ['invitee_unavailable', 422, /invitee unavailable/i],
+    ['invitee_unavailable', 409, /The invited user is unavailable/i],
     ['workspace_access_denied', 403, /access denied/i],
-    ['idempotency_key_conflict', 409, /request conflict/i],
-    ['recovery_required', 500, /recovery required/i],
+    [
+      'idempotency_key_conflict',
+      409,
+      /OpenKit refused the change. Check the current Workspace records/i,
+    ],
+    [
+      'recovery_required',
+      500,
+      /We couldn't confirm the change. Check the current records before trying again/i,
+    ],
   ] as const)(
     'retains only the live field on %s and clears after a confirmed correction',
     async (code, status, outcome) => {
       const { operations, field, queryClient, user } = await openMembers();
       const create = operations['workspace.invitation-create'];
-      create.mockRejectedValueOnce(new ApiCallError(status, address, { code }));
+      const reason =
+        code === 'workspace_access_denied'
+          ? 'Workspace access denied.'
+          : code === 'invitee_unavailable'
+            ? 'The invited user is unavailable.'
+            : `Private detail for ${address}.`;
+      create.mockRejectedValueOnce(await coreFailure(status, code, reason));
       expect(screen.getByText(/full membership in Research/)).toBeVisible();
       await user.click(field);
       await user.keyboard(address);
@@ -106,6 +121,7 @@ describe('workspace.invitation-create · full membership and a transient address
       const alert = await screen.findByRole('alert');
       expect(alert).toHaveTextContent(outcome);
       expect(alert.textContent?.includes(address)).toBe(false);
+      expect(document.body.textContent?.includes(address)).toBe(false);
       expect(field).toHaveValue(address);
       expect(create).toHaveBeenCalledTimes(1);
       expect(create.mock.calls[0][0].inviteeEmail === address).toBe(true);

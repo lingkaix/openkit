@@ -9,6 +9,7 @@ import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { deferred } from '../../test/deferred';
 import { deniedCommands } from '../../test/observed-commands';
+import { coreFailure } from '../../test/operation-failure';
 import type { ConfigEntityKey, ConfigFieldHorizon } from './config-draft';
 import { settingsKeys } from './data';
 import { renderScreen } from './gateway-test-support';
@@ -1065,11 +1066,10 @@ describe('Gateway deployment-admin workflow', () => {
         readSet: baseSet(REV_2),
       };
       const status = vi.fn().mockResolvedValue(LOGGED_IN_ACCOUNT);
+      const serverText = 'Review the account again.';
       const submit = vi
         .fn()
-        .mockRejectedValue(
-          new ApiCallError(409, 'Review the account again.', { code: 'config_revision_conflict' })
-        );
+        .mockRejectedValue(await coreFailure(409, 'config_revision_conflict', serverText));
       if (action === 'settings') submit.mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'));
       const client = makeConnectedClient({
         operations: {
@@ -1119,6 +1119,10 @@ describe('Gateway deployment-admin workflow', () => {
         await retry();
         expect(submit).toHaveBeenNthCalledWith(2, change);
       }
+      expect(
+        await card.findByText('The configuration changed. Load it again.')
+      ).toBeInTheDocument();
+      expect(document.body).not.toHaveTextContent(serverText);
       status.mockClear().mockResolvedValue(updated);
       await retry();
       await waitFor(() => expect(status).toHaveBeenCalledExactlyOnceWith(pair));
@@ -1204,7 +1208,7 @@ describe('Gateway deployment-admin workflow', () => {
     await waitFor(() => expect(getAccountStatus).toHaveBeenCalledTimes(2));
   });
 
-  it('logs out and refreshes quota without swallowing a failed mutation', async () => {
+  it('asks the person to check the account after an unconfirmed logout and retries only on request', async () => {
     const user = userEvent.setup();
     const logoutAccount = vi
       .fn()
@@ -1230,7 +1234,12 @@ describe('Gateway deployment-admin workflow', () => {
     expect(within(codex).queryByRole('button', { name: 'Start login' })).not.toBeInTheDocument();
     await user.click(within(codex).getByText('Account settings'));
     await user.click(within(codex).getByRole('button', { name: 'Log out' }));
-    expect(await screen.findByText(/Couldn't log out this account/i)).toBeInTheDocument();
+    expect(
+      await within(codex).findByText(
+        "Couldn't confirm the change. Check the account status before trying again."
+      )
+    ).toBeInTheDocument();
+    expect(logoutAccount).toHaveBeenCalledTimes(1);
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(logoutAccount).toHaveBeenCalledTimes(2));
   });
@@ -5844,4 +5853,28 @@ describe('Round 2 Gateway dependency recovery', () => {
     expect(screen.queryByText(invitation)).not.toBeInTheDocument();
     expect(screen.queryByText(/No model is chosen/)).not.toBeInTheDocument();
   });
+});
+
+it.each([
+  [
+    'account-quota',
+    'Refresh quota',
+    'provider_subscription_provider_unanswered',
+    'The provider did not answer. Wait and try later.',
+  ],
+  [
+    'account-use-reset',
+    'Use reset',
+    'provider_subscription_quota_unanswered',
+    'The quota service did not answer. No reset was used.',
+  ],
+] as const)('explains the confirmed refusal of %s', async (operation, label, code, reason) => {
+  const user = userEvent.setup();
+  const failed = vi.fn().mockRejectedValue(await coreFailure(503, code, reason));
+  renderScreen(
+    makeConnectedClient({ operations: { [`provider-subscription.${operation}`]: failed } })
+  );
+  const card = within(await screen.findByRole('region', { name: 'OpenAI Codex' }));
+  await user.click(await card.findByRole('button', { name: label }));
+  expect(await card.findByText(reason)).toBeVisible();
 });

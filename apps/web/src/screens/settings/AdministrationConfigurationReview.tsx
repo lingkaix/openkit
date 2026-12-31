@@ -2,7 +2,6 @@ import type {
   ApplyAdministrationConfigurationResponse,
   ConfigurationCandidateArtifact,
 } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
 import {
   PolicyConfigurationCandidateSchema,
   type PolicyConfigurationWarning,
@@ -10,6 +9,7 @@ import {
 } from '@openkit/protocol';
 import { useMutation, useMutationState, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
+import { operationFailure } from '../../app/operation-failure';
 import {
   Button,
   Card,
@@ -334,6 +334,7 @@ function ApplyResultCard({
 
 /** Core recorded that it refused before the write. Its reason is in the answer of this visit only. */
 function NotWritten({ error }: { error: unknown }) {
+  const failure = operationFailure(error);
   return (
     <div
       role="alert"
@@ -341,8 +342,8 @@ function NotWritten({ error }: { error: unknown }) {
       className="rounded-ok border border-border bg-sunken p-3"
     >
       <p className="text-sm font-bold text-negative-fg">The configuration was not written</p>
-      {error instanceof ApiCallError && error.code ? (
-        <p className="text-sm text-fg">{error.message}</p>
+      {failure.kind === 'refused' && failure.reason ? (
+        <p className="text-sm text-fg">{failure.reason}</p>
       ) : null}
       <p className="text-sm text-fg">
         Nothing was changed by this command. Prepare a new candidate from the current configuration.

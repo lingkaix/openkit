@@ -11,6 +11,7 @@ import {
 } from '@tanstack/react-query';
 import { useCallback, useEffect } from 'react';
 import { useCoreClient } from '../../app/core-client';
+import { operationFailure } from '../../app/operation-failure';
 import { useObservedQuery } from '../../primitives';
 import { accountGeneration } from '../account/generation';
 import { accountAdmissionKey } from '../account/session';
@@ -1606,9 +1607,7 @@ export function isArchiveDrainingError(error: unknown): boolean {
 /** True when a lifecycle command lost its reply or failed without proving whether Core committed it. */
 export function isUnknownLifecycleOutcome(error: unknown): boolean {
   if (isArchiveDrainingError(error)) return false;
-  return (
-    !(error instanceof ApiCallError) || error.status >= 500 || error.code === 'recovery_required'
-  );
+  return operationFailure(error).kind === 'unknown';
 }
 
 /** Archives one Workspace with exact command replay and cascade-digest confirmation. */

@@ -1,5 +1,4 @@
 import type { TimelineItem } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
 import type { SteerLiveMode } from '../../../primitives/steer-context';
 import { lintCopyText, timelineCopy } from './copy';
 
@@ -164,28 +163,6 @@ export function steerReplayFrom(receipt: SteerReceiptView): SteerReplay | null {
   if (!receipt.text) return null;
   if (receipt.state !== 'not-delivered' && receipt.state !== 'unknown') return null;
   return { turnId: receipt.turnId, requestId: receipt.requestId, text: receipt.text };
-}
-
-/** A transport loss or an unproved outcome is unknown. A definite refusal is not delivered. */
-export function classifySteerError(error: unknown): 'not-delivered' | 'unknown' {
-  // `recovery_required`: the note may have been sent, and Core holds no complete record of its end.
-  if (
-    error instanceof ApiCallError &&
-    (error.code === 'steer_outcome_unknown' || error.code === 'recovery_required')
-  )
-    return 'unknown';
-  if (error instanceof ApiCallError) {
-    if (error.status === 0 || error.status === 408 || error.status === 504 || error.status >= 500) {
-      return 'unknown';
-    }
-    return 'not-delivered';
-  }
-  return 'unknown';
-}
-
-export function steerErrorCode(error: unknown): string | null {
-  if (error instanceof ApiCallError && error.code) return error.code;
-  return null;
 }
 
 function messageText(item: TimelineItem): string | null {

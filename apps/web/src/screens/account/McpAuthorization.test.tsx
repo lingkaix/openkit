@@ -6,6 +6,7 @@ import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { AppProviders } from '../../app/providers';
 import { AppRoutes } from '../../app/routes';
+import { coreFailure } from '../../test/operation-failure';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -293,3 +294,31 @@ it.each(['changed', 'signed out'])('ends the return when the account is %s', asy
   expect(returned).not.toHaveBeenCalled();
   expect(approve).toHaveBeenCalledTimes(1);
 });
+
+it.each([
+  [409, 'connection_offer_ended', 'The offer ended. Start again in the client.'],
+  [409, 'connection_choice_refused', 'Reload this page and choose again.'],
+  [429, 'temporarily_unavailable', 'Try again in one minute.'],
+] as const)(
+  'shows the reason for %s %s after a connection decision',
+  async (status, code, reason) => {
+    const { user, approve } = visit();
+    approve.mockRejectedValue(await coreFailure(status, code, reason));
+    await user.click(await screen.findByRole('button', { name: 'Deny' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(reason);
+    expect(screen.queryByRole('link', { name: 'Continue to client' })).toBeNull();
+  }
+);
+
+it.each([
+  new TypeError('offline'),
+  new ApiCallError(409, 'Local fallback', { code: 'connection_offer_ended' }),
+])(
+  'keeps an unconfirmed connection decision unknown without a valid Core answer',
+  async (error) => {
+    const { user, approve } = visit();
+    approve.mockRejectedValue(error);
+    await user.click(await screen.findByRole('button', { name: 'Deny' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Check Access Tokens/);
+  }
+);

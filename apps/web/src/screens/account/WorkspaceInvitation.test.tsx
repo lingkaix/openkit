@@ -7,6 +7,7 @@ import { axe } from 'vitest-axe';
 import { AppProviders } from '../../app/providers';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
 import { RequestNotSentError } from './account-visit';
 
 const offer = {
@@ -15,9 +16,7 @@ const offer = {
   inviterName: 'Sam',
   membershipStatus: null,
 };
-const unavailable = new ApiCallError(403, 'Internal diagnostic', {
-  code: 'workspace_access_denied',
-});
+const unavailable = await coreFailure(403, 'workspace_access_denied', 'Internal diagnostic');
 const signedOut = new ApiCallError(401, 'Sign in', { code: 'core.auth.unauthenticated' });
 const route = '/invite/workspace';
 
@@ -219,15 +218,24 @@ it('says when accepting the invitation did not send a request', async () => {
   expect(await screen.findByRole('alert')).toHaveTextContent(/not sent/i);
 });
 
-it.each([unavailable, new TypeError('diagnostic')])(
-  'never repeats a failed acceptance or shows stale details',
-  async (error) => {
+it.each([
+  [
+    await coreFailure(403, 'workspace_access_denied', 'Workspace access denied.'),
+    /used.*expired.*ask for a new invitation/i,
+  ],
+  [
+    await coreFailure(409, 'invitation_not_pending', 'Workspace invitation is no longer pending.'),
+    /used.*expired.*ask for a new invitation/i,
+  ],
+  [new TypeError('diagnostic'), /couldn’t confirm/i],
+] as const)(
+  'never repeats a failed acceptance or shows stale details for %s',
+  async (error, guidance) => {
     const { operations, user } = openLink();
     operations['workspace.invitation-redeem'].mockRejectedValueOnce(error);
     await user.click(await screen.findByRole('button', { name: 'Accept' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      error === unavailable ? /used.*expired/ : /couldn’t confirm/i
-    );
+    expect(await screen.findByRole('alert')).toHaveTextContent(guidance);
+    expect(document.body).not.toHaveTextContent(error.message);
     expect(document.body.textContent).not.toMatch(/diagnostic|Field studies/);
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
     expect(operations['workspace.invitation-redeem']).toHaveBeenCalledTimes(1);

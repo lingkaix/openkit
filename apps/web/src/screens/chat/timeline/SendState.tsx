@@ -1,5 +1,5 @@
 import { timelineCopy } from './copy';
-import { classifySendFailure, sendFailureCopy } from './degraded';
+import { sendFailure } from './degraded';
 
 /** Sending is its own state and is never styled as a sent message. */
 export function SendPending() {
@@ -10,35 +10,32 @@ export function SendPending() {
   );
 }
 
-/** Not-sent, refused, unknown, or a kept draft. A retry reuses the caller's request id. */
+/** A refused send keeps the draft editable. A check reuses the caller's request id. */
 export function SendFailure({
   error,
   targetRef,
+  checking,
   requestId,
   onRetry,
   onEdit,
 }: {
   error: unknown;
   targetRef?: string;
+  checking?: boolean;
   requestId?: string;
   onRetry?: () => void;
   onEdit: () => void;
 }) {
-  const kind = classifySendFailure(error, targetRef);
+  const { kind, message } = sendFailure(error, targetRef, checking);
   return (
     <div className="mb-2 flex flex-col gap-2" data-send-state={kind} data-request-id={requestId}>
       <p role="alert" className="text-xs font-medium text-negative-fg">
-        {sendFailureCopy(kind, error)}
+        {message}
       </p>
       <div className="flex gap-2">
         {kind === 'unknown' && onRetry ? (
           <button type="button" className="underline" onClick={onRetry}>
             {timelineCopy.checkSend}
-          </button>
-        ) : null}
-        {kind === 'not-sent' && onRetry ? (
-          <button type="button" className="underline" onClick={onRetry}>
-            {timelineCopy.retry}
           </button>
         ) : null}
         {kind !== 'unknown' ? (

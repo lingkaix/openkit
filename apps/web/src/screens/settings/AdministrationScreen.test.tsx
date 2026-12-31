@@ -10,6 +10,7 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
 import { chatKeys, useComposerWorkerEnvironments } from '../chat/data';
 import { timelineFixture } from '../chat/timeline/tw4fix2-fixture';
 import { useWorkspaceStore } from '../workspace-store';
@@ -2421,7 +2422,7 @@ describe('Administration', () => {
     let items: Array<typeof CONFIG_ITEM | typeof CONFIG_OUTCOME_ITEM> = [CONFIG_ITEM];
     const applyAdministrationConfiguration = vi.fn().mockImplementation(async () => {
       items = [CONFIG_ITEM, CONFIG_OUTCOME_ITEM];
-      throw new ApiCallError(409, reason, { code: 'config_revision_conflict' });
+      throw await coreFailure(409, 'config_revision_conflict', reason);
     });
     const refused = {
       ...CONFIG_OUTCOME_ARTIFACT,
@@ -2457,7 +2458,9 @@ describe('Administration', () => {
 
     const result = await screen.findByRole('alert', { name: 'Configuration command result' });
     expect(result).toHaveTextContent('The configuration was not written');
-    expect(result).toHaveTextContent(reason);
+    expect(result).toHaveTextContent('The configuration changed. Load it again.');
+    expect(document.body).not.toHaveTextContent(reason);
+    expect(applyAdministrationConfiguration).toHaveBeenCalledTimes(1);
     expect(result).toHaveTextContent('Prepare a new candidate');
     expect(screen.getByText('Not written')).toBeInTheDocument();
     expect(screen.queryByText(/could not be confirmed/)).not.toBeInTheDocument();

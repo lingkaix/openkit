@@ -27,7 +27,8 @@ import { AppRoutes } from '../../app/routes';
 import { useThemeStore } from '../../app/theme-store';
 import { Composer } from '../../primitives';
 import { deferred } from '../../test/deferred';
-import { classifySendFailure } from '../chat/timeline/degraded';
+import { coreFailure } from '../../test/operation-failure';
+import { sendFailure } from '../chat/timeline/degraded';
 import { claimCrossTabToast } from '../chat/timeline/toast-broadcast';
 import { isConfigUnknownOutcome } from '../settings/config-draft';
 import { useWorkspaceStore } from '../workspace-store';
@@ -1258,6 +1259,7 @@ describe('email/password session operations', () => {
       useWorkspaceStore.setState({ currentWorkspaceId: before.workspaceId });
       const guards = guardSensitiveSinks(privateValues);
       const answer = deferred<unknown>();
+      const conflict = await coreFailure(409, 'revision_conflict', 'Invitation changed.');
       const settle = () =>
         decision.startsWith('is') || decision === 'was accepted'
           ? answer.resolve({
@@ -1268,17 +1270,15 @@ describe('email/password session operations', () => {
                 revision: 22,
               },
             })
-          : answer.reject(
-              new ApiCallError(409, 'Invitation changed.', {
-                code: 'revision_conflict',
-                details: { current: { ...before, revision: 23 }, resource: 'invitation' },
-              })
-            );
+          : answer.reject(conflict);
       const nextList = deferred<{ items: (typeof next)[] }>();
       const listMyWorkspaceInvitations = vi
         .fn()
         .mockResolvedValueOnce({ items: [before] })
         .mockReturnValue(nextList.promise);
+      const conflictBeforeSignIn = decision === 'could not be accepted';
+      if (conflictBeforeSignIn)
+        listMyWorkspaceInvitations.mockResolvedValueOnce({ items: [before] });
       const acceptWorkspaceInvitation = vi.fn(() => answer.promise);
       const { client, listAuthorizedWorkspaces } = makeSharingClient({
         methods: { acceptWorkspaceInvitation, listMyWorkspaceInvitations },
@@ -1319,11 +1319,14 @@ describe('email/password session operations', () => {
         );
       }
 
+      if (conflictBeforeSignIn) expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(2);
       await userEvent.click(screen.getByRole('button', { name: operation }));
       await waitFor(() => expect(listAuthorizedWorkspaces).toHaveBeenCalledTimes(2));
       page.rerender(tree(false));
       page.rerender(tree(true));
-      await waitFor(() => expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(2));
+      await waitFor(() =>
+        expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(conflictBeforeSignIn ? 3 : 2)
+      );
       const expectNothingBefore = () => {
         const retained = retainedAccountSurfaces(current, guards);
         for (const value of privateValues) expect(retained).not.toContain(value);
@@ -1334,6 +1337,12 @@ describe('email/password session operations', () => {
       await act(async () => nextList.resolve({ items: [next] }));
       expect(await screen.findByText(new RegExp(next.invitationId))).toBeVisible();
       expectNothingBefore();
+      if (
+        decision === 'is accepted only then' ||
+        decision === 'cannot be accepted, which Core says only then'
+      ) {
+        expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(2);
+      }
     }
   );
 });
@@ -1663,9 +1672,7 @@ describe('selected-Workspace member management', () => {
   });
 
   it('keeps an invite email transient while creating a full-member invitation and invents no directory or delivery flow', async () => {
-    const failure = new ApiCallError(422, 'Invitation failed.', {
-      code: 'invitee_unavailable',
-    });
+    const failure = await coreFailure(422, 'invitee_unavailable', 'Invitation failed.');
     expect(parseWorkspaceSharingError(failure)?.code).toBe('invitee_unavailable');
     const invite = deferred<never>();
     const createWorkspaceInvitation = vi.fn().mockReturnValue(invite.promise);
@@ -2050,9 +2057,7 @@ describe('selected-Workspace member management', () => {
 
   it('lets an active member attempt an eligible command but preserves a typed server denial', async () => {
     const guards = guardSensitiveSinks([EMAIL]);
-    const denial = new ApiCallError(403, 'Workspace access denied.', {
-      code: 'workspace_access_denied',
-    });
+    const denial = await coreFailure(403, 'workspace_access_denied', 'Workspace access denied.');
     expect(parseWorkspaceSharingError(denial)?.code).toBe('workspace_access_denied');
     const removeWorkspaceMember = vi.fn().mockRejectedValue(denial);
     const { client, methods } = makeSharingClient({ methods: { removeWorkspaceMember } });
@@ -2088,17 +2093,9 @@ describe('selected-Workspace member management', () => {
     {
       action: /revoke invitation/i,
       code: 'invitation_not_pending',
-      currentEvidence: 'revision:99',
-      details: {
-        current: {
-          ...PENDING_INVITATION,
-          effectiveStatus: 'revoked' as const,
-          revision: 99,
-          revokedAt: MEMBER_UPDATED_AT,
-        },
-      },
       currentIdentity: /usr_00000000-0000-7be5-be91-ebcf883846d3/i,
       currentState: /revoked/i,
+      nextRevision: null,
       expectedCall: [
         {
           workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
@@ -2107,23 +2104,16 @@ describe('selected-Workspace member management', () => {
         },
       ],
       method: 'revokeWorkspaceInvitation',
-      outcome: /not pending|revoked/i,
       precludedState: /revoked/i,
       region: 'Workspace invitations',
       row: /usr_00000000-0000-7be5-be91-ebcf883846d3.*pending/i,
-      statusState:
-        /usr_00000000-0000-7be5-be91-ebcf883846d3.*revoked|revoked.*usr_00000000-0000-7be5-be91-ebcf883846d3/i,
     },
     {
       action: /revoke invitation/i,
       code: 'revision_conflict',
-      details: {
-        resource: 'invitation',
-        current: { ...PENDING_INVITATION, revision: 99 },
-      },
-      currentEvidence: 'revision:99',
       currentIdentity: /usr_00000000-0000-7be5-be91-ebcf883846d3/i,
       currentState: /pending/i,
+      nextRevision: 99,
       expectedCall: [
         {
           workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
@@ -2132,20 +2122,16 @@ describe('selected-Workspace member management', () => {
         },
       ],
       method: 'revokeWorkspaceInvitation',
-      outcome: /conflict|changed/i,
       precludedState: null,
       region: 'Workspace invitations',
       row: /usr_00000000-0000-7be5-be91-ebcf883846d3.*pending/i,
-      statusState:
-        /usr_00000000-0000-7be5-be91-ebcf883846d3.*pending|pending.*usr_00000000-0000-7be5-be91-ebcf883846d3/i,
     },
     {
       action: /remove member/i,
       code: 'revision_conflict',
-      currentEvidence: 'revision:98',
       currentIdentity: /usr_00000000-0000-7b55-a9d9-1852a5d31d88/i,
       currentState: /Active member/i,
-      details: { resource: 'membership', current: { ...EDITOR_MEMBER, revision: 98 } },
+      nextRevision: 98,
       expectedCall: [
         {
           workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
@@ -2154,28 +2140,16 @@ describe('selected-Workspace member management', () => {
         },
       ],
       method: 'removeWorkspaceMember',
-      outcome: /conflict|changed/i,
       precludedState: null,
       region: 'Workspace members',
       row: /usr_00000000-0000-7b55-a9d9-1852a5d31d88.*member/i,
-      statusState:
-        /usr_00000000-0000-7b55-a9d9-1852a5d31d88.*Active member|Active member.*usr_00000000-0000-7b55-a9d9-1852a5d31d88/i,
     },
     {
       action: /transfer ownership/i,
       code: 'revision_conflict',
-      currentEvidence: 'registryRevision:97',
       currentIdentity: /usr_00000000-0000-7b55-a9d9-1852a5d31d88/i,
       currentState: /owner/i,
-      details: {
-        resource: 'workspace',
-        current: {
-          ...OWNER_WORKSPACES.items[0],
-          isOwner: false,
-          ownerUserId: 'usr_00000000-0000-7b55-a9d9-1852a5d31d88',
-          registryRevision: 97,
-        },
-      },
+      nextRevision: null,
       expectedCall: [
         {
           workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
@@ -2184,72 +2158,134 @@ describe('selected-Workspace member management', () => {
         },
       ],
       method: 'transferWorkspaceOwnership',
-      outcome: /conflict|changed/i,
       precludedState: /owner/i,
       region: 'Workspace members',
       row: /usr_00000000-0000-7b55-a9d9-1852a5d31d88.*member/i,
-      statusState:
-        /usr_00000000-0000-7b55-a9d9-1852a5d31d88.*owner|owner.*usr_00000000-0000-7b55-a9d9-1852a5d31d88/i,
     },
   ] as const)(
-    'uses the safe current record for $code from $method instead of synthesizing success',
+    'reads the current record after $code from $method without replaying the action',
     async ({
       action,
       code,
-      currentEvidence,
       currentIdentity,
       currentState,
-      details,
       expectedCall,
       method,
-      outcome,
+      nextRevision,
       precludedState,
       region,
       row,
-      statusState,
     }) => {
       const guards = guardSensitiveSinks([EMAIL]);
-      const failure = new ApiCallError(409, 'Workspace sharing conflict.', {
-        code,
-        details,
+      const reason =
+        code === 'invitation_not_pending'
+          ? 'Workspace invitation is no longer pending.'
+          : 'Workspace sharing conflict.';
+      const operation = vi.fn().mockRejectedValue(await coreFailure(409, code, reason));
+      const { client, methods, listAuthorizedWorkspaces } = makeSharingClient({
+        methods: { [method]: operation },
       });
-      expect(parseWorkspaceSharingError(failure)?.code).toBe(code);
-      const operation = vi.fn().mockRejectedValue(failure);
-      const { client, methods } = makeSharingClient({ methods: { [method]: operation } });
       useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' });
       const { queryClient } = renderApp('/settings/account', client);
 
       await screen.findByText(/Workspace access:/i);
-      const ownerRegion = screen.getByRole('region', { name: region });
-      const target = await within(ownerRegion).findByRole('row', { name: row });
+      const ownerRegion = within(screen.getByRole('region', { name: region }));
+      const target = await ownerRegion.findByRole('row', { name: row });
       if (precludedState) expect(target).not.toHaveTextContent(precludedState);
-      expect(
-        screen.queryByRole('status', { name: /workspace sharing conflict/i })
-      ).not.toBeInTheDocument();
+      const read =
+        method === 'revokeWorkspaceInvitation'
+          ? methods.listWorkspaceInvitations
+          : method === 'removeWorkspaceMember'
+            ? methods.listWorkspaceMembers
+            : listAuthorizedWorkspaces;
+      const reads = read.mock.calls.length;
+      const memberReads = methods.listWorkspaceMembers.mock.calls.length;
+      if (method === 'revokeWorkspaceInvitation') {
+        read.mockResolvedValue({
+          items: [
+            nextRevision === null
+              ? {
+                  ...PENDING_INVITATION,
+                  effectiveStatus: 'revoked',
+                  revokedAt: MEMBER_UPDATED_AT,
+                  revision: 99,
+                }
+              : { ...PENDING_INVITATION, revision: nextRevision },
+          ],
+        });
+      } else if (method === 'removeWorkspaceMember') {
+        read.mockResolvedValue({
+          items: [OWNER_MEMBER, { ...EDITOR_MEMBER, revision: nextRevision }],
+        });
+      } else {
+        methods.listWorkspaceMembers.mockResolvedValue({
+          items: [
+            { ...OWNER_MEMBER, isOwner: false, revision: 96 },
+            { ...EDITOR_MEMBER, isOwner: true, revision: 98 },
+            { ...VIEWER_MEMBER, revision: 95 },
+          ],
+        });
+        read.mockResolvedValue({
+          items: [
+            {
+              ...OWNER_WORKSPACES.items[0],
+              isOwner: false,
+              ownerUserId: EDITOR_MEMBER.userId,
+              registryRevision: 97,
+            },
+            OWNER_WORKSPACES.items[1],
+          ],
+        });
+      }
       const myInvitationReads = methods.listMyWorkspaceInvitations.mock.calls.length;
       const user = userEvent.setup();
-      await user.click(await revealRowAction(user, target, action));
-      const dialog = screen.getByRole('dialog', { name: /confirm/i });
-      await user.click(within(dialog).getByRole('button', { name: /confirm/i }));
-
-      expect(await screen.findByRole('alert')).toHaveTextContent(outcome);
-      await expectScopedOperationSettlement({
-        regionName: region,
-        rowIdentity: currentIdentity,
-        rowState: currentState,
-        statusName: /workspace sharing conflict/i,
-        statusState,
-      });
+      const confirm = async (element: HTMLElement, command = action) => {
+        await user.click(await revealRowAction(user, element, command));
+        const dialog = screen.getByRole('dialog', { name: /confirm/i });
+        await user.click(within(dialog).getByRole('button', { name: /confirm/i }));
+      };
+      await confirm(target);
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        code === 'invitation_not_pending'
+          ? reason
+          : 'This record changed. Check the latest version.'
+      );
+      if (code === 'revision_conflict') expect(document.body).not.toHaveTextContent(reason);
+      expect(read).toHaveBeenCalledTimes(reads + 1);
+      await waitFor(() =>
+        expect(ownerRegion.getByRole('row', { name: currentIdentity })).toHaveTextContent(
+          currentState
+        )
+      );
       expect(operation).toHaveBeenCalledTimes(1);
       expect(operation).toHaveBeenCalledWith(...expectedCall);
-      expect(
-        inspectRetained(
-          queryClient
-            .getQueryCache()
-            .getAll()
-            .map((query) => query.state.data)
-        )
-      ).toContain(currentEvidence);
+      if (method === 'transferWorkspaceOwnership') {
+        expect(methods.listWorkspaceMembers).toHaveBeenCalledTimes(memberReads + 1);
+        expect(ownerRegion.getByText(/Current owner:/i)).toHaveTextContent(EDITOR_MEMBER.userId);
+        methods.removeWorkspaceMember.mockRejectedValue(
+          await coreFailure(403, 'workspace_access_denied', 'Workspace access denied.')
+        );
+        await confirm(
+          ownerRegion.getByRole('row', { name: new RegExp(VIEWER_MEMBER.userId) }),
+          /remove member/i
+        );
+        await waitFor(() =>
+          expect(methods.removeWorkspaceMember).toHaveBeenCalledExactlyOnceWith({
+            workspaceId: VIEWER_MEMBER.workspaceId,
+            targetUserId: VIEWER_MEMBER.userId,
+            expectedRevision: 95,
+          })
+        );
+        expect(operation).toHaveBeenCalledTimes(1);
+      }
+      if (nextRevision !== null) {
+        await confirm(ownerRegion.getByRole('row', { name: currentIdentity }));
+        await waitFor(() => expect(operation).toHaveBeenCalledTimes(2));
+        expect(operation).toHaveBeenLastCalledWith({
+          ...expectedCall[0],
+          expectedRevision: nextRevision,
+        });
+      }
       expect(methods.listMyWorkspaceInvitations).toHaveBeenCalledTimes(myInvitationReads);
       expectNoRetainedInviteEmail(queryClient, guards);
     }
@@ -2257,14 +2293,24 @@ describe('selected-Workspace member management', () => {
 
   it.each([
     ['workspace_access_denied', 403, /access denied/i],
-    ['idempotency_key_conflict', 409, /request conflict/i],
-    ['recovery_required', 500, /recovery required/i],
+    [
+      'idempotency_key_conflict',
+      409,
+      /OpenKit refused the change. Check the current Workspace records/i,
+    ],
+    [
+      'recovery_required',
+      500,
+      /We couldn't confirm the change. Check the current records before trying again/i,
+    ],
   ] as const)(
     'keeps typed invite failure %s visible without automatic replay or email retention',
     async (code, status, label) => {
-      const failure = new ApiCallError(status, 'Workspace invitation failed.', {
-        code,
-      });
+      const reason =
+        code === 'workspace_access_denied'
+          ? 'Workspace access denied.'
+          : `Request detail for ${EMAIL}.`;
+      const failure = await coreFailure(status, code, reason);
       if (code === 'workspace_access_denied') {
         expect(parseWorkspaceSharingError(failure)?.code).toBe(code);
       } else {
@@ -2273,7 +2319,7 @@ describe('selected-Workspace member management', () => {
       const createWorkspaceInvitation = vi.fn().mockRejectedValue(failure);
       const { client, methods } = makeSharingClient({ methods: { createWorkspaceInvitation } });
       useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0' });
-      renderApp('/settings/account', client);
+      const { queryClient } = renderApp('/settings/account', client);
 
       await screen.findByText(/Workspace access:/i);
       const invitations = screen.getByRole('region', { name: 'Workspace invitations' });
@@ -2287,6 +2333,16 @@ describe('selected-Workspace member management', () => {
       );
       const alert = await within(invitations).findByRole('alert');
       expect(alert).toHaveTextContent(label);
+      expect(document.body).not.toHaveTextContent(EMAIL);
+      if (code !== 'workspace_access_denied') expect(document.body).not.toHaveTextContent(reason);
+      expect(
+        JSON.stringify(
+          queryClient
+            .getMutationCache()
+            .getAll()
+            .map((m) => m.state)
+        )
+      ).not.toContain(EMAIL);
       expect(createWorkspaceInvitation).toHaveBeenCalledTimes(1);
       expect(createWorkspaceInvitation).toHaveBeenCalledWith({
         workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
@@ -2302,9 +2358,7 @@ describe('selected-Workspace member management', () => {
     let accessEnded = false;
     const createWorkspaceInvitation = vi.fn().mockImplementation(async () => {
       accessEnded = true;
-      throw new ApiCallError(403, 'Workspace access denied.', {
-        code: 'workspace_access_denied',
-      });
+      throw await coreFailure(403, 'workspace_access_denied', 'Workspace access denied.');
     });
     const { client, listAuthorizedWorkspaces } = makeSharingClient({
       methods: { createWorkspaceInvitation },
@@ -2335,9 +2389,7 @@ describe('selected-Workspace member management', () => {
     const secondWorkspace = OWNER_WORKSPACES.items[1]!;
     const createWorkspaceInvitation = vi.fn().mockImplementation(async () => {
       accessEnded = true;
-      throw new ApiCallError(403, 'Workspace access denied.', {
-        code: 'workspace_access_denied',
-      });
+      throw await coreFailure(403, 'workspace_access_denied', 'Workspace access denied.');
     });
     const { client, listAuthorizedWorkspaces } = makeSharingClient({
       methods: { createWorkspaceInvitation },
@@ -2398,9 +2450,7 @@ describe('selected-Workspace member management', () => {
       let accessEnded = false;
       const denied = vi.fn().mockImplementation(async () => {
         accessEnded = true;
-        throw new ApiCallError(403, 'Workspace access denied.', {
-          code: 'workspace_access_denied',
-        });
+        throw await coreFailure(403, 'workspace_access_denied', 'Workspace access denied.');
       });
       const { client, listAuthorizedWorkspaces } = makeSharingClient({
         methods: { [method]: denied },
@@ -2424,9 +2474,7 @@ describe('selected-Workspace member management', () => {
     let accessEnded = false;
     const transferWorkspaceOwnership = vi.fn().mockImplementation(async () => {
       accessEnded = true;
-      throw new ApiCallError(403, 'Workspace access denied.', {
-        code: 'workspace_access_denied',
-      });
+      throw await coreFailure(403, 'workspace_access_denied', 'Workspace access denied.');
     });
     const { client, listAuthorizedWorkspaces } = makeSharingClient({
       methods: { transferWorkspaceOwnership },
@@ -2669,102 +2717,6 @@ describe('account-level My invitations', () => {
       expectNoRetainedInviteEmail(queryClient, guards);
     }
   );
-
-  it.each([
-    [
-      'invitation_not_pending',
-      {
-        ...PENDING_INVITATION,
-        effectiveStatus: 'revoked' as const,
-        revision: 91,
-        revokedAt: MEMBER_UPDATED_AT,
-      },
-      { current: null as never },
-      /not pending|revoked/i,
-      /revoked/i,
-    ],
-    [
-      'revision_conflict',
-      { ...PENDING_INVITATION, revision: 92 },
-      { resource: 'invitation' as const },
-      /conflict|changed/i,
-      /pending/i,
-    ],
-  ] as const)(
-    'replaces the exact My invitation from safe current %s without a collection scan',
-    async (code, current, detailPrefix, outcome, currentState) => {
-      const guards = guardSensitiveSinks([EMAIL]);
-      const details =
-        code === 'invitation_not_pending' ? { current } : { ...detailPrefix, current };
-      const failure = new ApiCallError(409, `Invitation conflict for ${EMAIL}.`, {
-        code,
-        details,
-      });
-      expect(parseWorkspaceSharingError(failure)?.code).toBe(code);
-      const acceptWorkspaceInvitation = vi.fn().mockRejectedValue(failure);
-      const listMyWorkspaceInvitations = vi.fn().mockResolvedValue({
-        items: [PENDING_INVITATION, OTHER_PENDING_INVITATION],
-      });
-      const { client } = makeSharingClient({
-        authorizedWorkspaces: { items: [] },
-        coreWorkspaces: [],
-        methods: { acceptWorkspaceInvitation, listMyWorkspaceInvitations },
-      });
-      const { queryClient } = renderApp('/settings/account', client);
-
-      await screen.findByRole('heading', { name: 'Account' });
-      const invitations = screen.getByRole('region', { name: 'My invitations' });
-      const pending = await within(invitations).findByRole('row', {
-        name: /ws_00000000-0000-7b10-9af8-12fd37a880e0.*pending|pending.*ws_00000000-0000-7b10-9af8-12fd37a880e0/i,
-      });
-      const user = userEvent.setup();
-      await user.click(await revealRowAction(user, pending, /^accept/i));
-      const dialog = screen.queryByRole('dialog', { name: /confirm/i });
-      if (dialog) {
-        await user.click(within(dialog).getByRole('button', { name: /confirm/i }));
-      }
-
-      expect(await within(invitations).findByRole('alert')).toHaveTextContent(outcome);
-      expect(
-        await within(invitations).findByRole('row', {
-          name: new RegExp(
-            `ws_00000000-0000-7b10-9af8-12fd37a880e0.*${currentState.source}|${currentState.source}.*ws1`,
-            'i'
-          ),
-        })
-      ).toBeInTheDocument();
-      const currentRows = within(invitations).getAllByRole('row');
-      expect(currentRows).toHaveLength(2);
-      expect(currentRows[0]).toHaveTextContent(
-        new RegExp(
-          `ws_00000000-0000-7b10-9af8-12fd37a880e0.*${currentState.source}|${currentState.source}.*ws1`,
-          'i'
-        )
-      );
-      expect(currentRows[1]).toHaveTextContent(
-        /ws_00000000-0000-7ec6-8e33-a3b1d758efc6.*pending|pending.*ws_00000000-0000-7ec6-8e33-a3b1d758efc6/i
-      );
-      expect(acceptWorkspaceInvitation.mock.calls).toEqual([
-        [{ invitationId: 'inv_00000000-0000-7112-ab59-8b98f3c7a0f6', ...{ expectedRevision: 21 } }],
-      ]);
-      expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(1);
-      expect(
-        inspectRetained(
-          queryClient
-            .getQueryCache()
-            .getAll()
-            .map((query) => query.state.data)
-        )
-      ).toContain(`revision:${current.revision}`);
-      if (code === 'invitation_not_pending') {
-        const terminal = within(invitations).getByRole('row', {
-          name: /ws_00000000-0000-7b10-9af8-12fd37a880e0.*revoked|revoked.*ws_00000000-0000-7b10-9af8-12fd37a880e0/i,
-        });
-        await expectNoRowAction(user, terminal, /accept|decline/i);
-      }
-      expectNoRetainedInviteEmail(queryClient, guards);
-    }
-  );
 });
 
 describe('selected-membership self-leave', () => {
@@ -2821,12 +2773,8 @@ describe('selected-membership self-leave', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
-  it('settles a removed safe-current membership conflict without replaying leave', async () => {
-    const failure = new ApiCallError(409, 'Membership changed.', {
-      code: 'revision_conflict',
-      details: { current: SELF_REMOVED_MEMBER, resource: 'membership' },
-    });
-    expect(parseWorkspaceSharingError(failure)?.code).toBe('revision_conflict');
+  it('settles a removed membership after a conflict without replaying leave', async () => {
+    const failure = await coreFailure(409, 'revision_conflict', 'Membership changed.');
     const leaveWorkspace = vi.fn().mockRejectedValue(failure);
     const { client, listAuthorizedWorkspaces, methods } = makeSharingClient({
       authorizedWorkspaces: NON_OWNER_WORKSPACES,
@@ -2850,7 +2798,10 @@ describe('selected-membership self-leave', () => {
     const dialog = screen.getByRole('dialog', { name: /confirm.*leave|leave.*confirm/i });
     await user.click(within(dialog).getByRole('button', { name: /confirm|leave/i }));
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(/conflict|changed/i);
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'This record changed. Check the latest version.'
+    );
+    expect(document.body).not.toHaveTextContent('Membership changed.');
     expect(leaveWorkspace.mock.calls).toEqual([
       [{ workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0', ...{ expectedRevision: 17 } }],
     ]);
@@ -2870,13 +2821,25 @@ describe('selected-membership self-leave', () => {
   it.each([
     ['workspace_access_denied', 403, /access denied/i],
     ['owner_transfer_required', 409, /transfer.*ownership|ownership.*transfer/i],
-    ['idempotency_key_conflict', 409, /request conflict/i],
-    ['recovery_required', 500, /recovery required/i],
+    [
+      'idempotency_key_conflict',
+      409,
+      /OpenKit refused the change. Check the current Workspace records/i,
+    ],
+    [
+      'recovery_required',
+      500,
+      /We couldn't confirm the change. Check the current records before trying again/i,
+    ],
   ] as const)(
     'keeps self-leave failure %s truthful, resumes Workspace reads, and does not replay leave',
     async (code, status, outcome) => {
       const guards = guardSensitiveSinks([EMAIL]);
-      const failure = new ApiCallError(status, `Leave failed for ${EMAIL}.`, { code });
+      const reason =
+        code === 'workspace_access_denied'
+          ? 'Workspace access denied.'
+          : `Leave failed for ${EMAIL}.`;
+      const failure = await coreFailure(status, code, reason);
       const leaveWorkspace = vi.fn().mockRejectedValue(failure);
       const { client, methods } = makeSharingClient({
         authorizedWorkspaces: NON_OWNER_WORKSPACES,
@@ -2896,6 +2859,7 @@ describe('selected-membership self-leave', () => {
       await user.click(within(dialog).getByRole('button', { name: /confirm|leave/i }));
 
       expect(await screen.findByRole('alert')).toHaveTextContent(outcome);
+      if (code !== 'workspace_access_denied') expect(document.body).not.toHaveTextContent(reason);
       expect(leaveWorkspace.mock.calls).toEqual([
         [{ workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0', ...{ expectedRevision: 17 } }],
       ]);
@@ -3332,11 +3296,15 @@ describe('one account per visit', () => {
     await screen.findByRole('form', { name: /account access/i });
     const refused = await write();
     expect(send).toHaveBeenCalledTimes(1);
-    expect(classifySendFailure(refused)).toBe('not-sent');
+    expect(sendFailure(refused)).toEqual({
+      kind: 'refused',
+      message: 'Request not sent. Check which account is signed in and try again.',
+    });
+    expect(sendFailure(refused, undefined, true).kind).toBe('unknown');
     expect(isConfigUnknownOutcome(refused)).toBe(false);
     reply.resolve(Response.json({}));
     const sent = await first;
-    expect(classifySendFailure(sent)).toBe('unknown');
+    expect(sendFailure(sent).kind).toBe('unknown');
     expect(isConfigUnknownOutcome(sent)).toBe(true);
   });
 
@@ -3386,4 +3354,53 @@ describe('one account per visit', () => {
       expect(screen.queryByDisplayValue('For later')).toBeNull();
     }
   );
+});
+
+it.each([
+  ['revision_conflict', 'This invitation changed. Reload it.'],
+  ['invitation_not_pending', 'This invitation ended. Ask for a new one.'],
+])('reloads My invitations without repeating the decision after %s', async (code, reason) => {
+  const acceptWorkspaceInvitation = vi.fn().mockRejectedValue(await coreFailure(409, code, reason));
+  const listMyWorkspaceInvitations = vi
+    .fn()
+    .mockResolvedValueOnce({ items: [PENDING_INVITATION, OTHER_PENDING_INVITATION] })
+    .mockResolvedValue({
+      items: [
+        {
+          ...PENDING_INVITATION,
+          effectiveStatus: 'revoked',
+          revision: 91,
+          revokedAt: MEMBER_UPDATED_AT,
+        },
+        OTHER_PENDING_INVITATION,
+      ],
+    });
+  const { client } = makeSharingClient({
+    authorizedWorkspaces: { items: [] },
+    coreWorkspaces: [],
+    methods: { acceptWorkspaceInvitation, listMyWorkspaceInvitations },
+  });
+  renderApp('/settings/account', client);
+  const invitations = within(await screen.findByRole('region', { name: 'My invitations' }));
+  const first = new RegExp(PENDING_INVITATION.workspaceId);
+  const other = new RegExp(OTHER_PENDING_INVITATION.workspaceId);
+  const before = (await invitations.findByRole('row', { name: other })).textContent;
+  const user = userEvent.setup();
+  await user.click(
+    await revealRowAction(user, await invitations.findByRole('row', { name: first }), /^accept/i)
+  );
+  const dialog = screen.queryByRole('dialog', { name: /confirm/i });
+  if (dialog) await user.click(within(dialog).getByRole('button', { name: /confirm/i }));
+  expect(await invitations.findByRole('alert')).toHaveTextContent(
+    code === 'revision_conflict' ? 'This record changed. Check the latest version.' : reason
+  );
+  if (code === 'revision_conflict') expect(document.body).not.toHaveTextContent(reason);
+  await waitFor(() =>
+    expect(invitations.getByRole('row', { name: first })).toHaveTextContent(/revoked/i)
+  );
+  await expectNoRowAction(user, invitations.getByRole('row', { name: first }), /accept|decline/i);
+  expect(invitations.getAllByRole('row')).toHaveLength(2);
+  expect(invitations.getByRole('row', { name: other }).textContent).toBe(before);
+  expect(listMyWorkspaceInvitations).toHaveBeenCalledTimes(2);
+  expect(acceptWorkspaceInvitation).toHaveBeenCalledTimes(1);
 });

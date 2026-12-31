@@ -1,4 +1,4 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { boardDefaults } from '../../test/goal-fixtures';
+import { coreFailure } from '../../test/operation-failure';
 import { useWorkspaceStore } from '../workspace-store';
 import { chatKeys } from './data';
 
@@ -838,10 +839,17 @@ describe('P3 Assistant composer', () => {
 
   it('sends the edited starter draft after a definite refusal', async () => {
     const user = userEvent.setup();
-    const createThread = vi.fn().mockResolvedValue(threadRecord(ASSISTANT_THREAD_ID, 'Assistant'));
+    const names = new Map<string, string>();
+    const createThread = vi.fn(async ({ requestId, name }: { requestId: string; name: string }) => {
+      if (names.has(requestId) && names.get(requestId) !== name) {
+        throw await coreFailure(409, 'idempotency_key_conflict', 'The request name changed.');
+      }
+      names.set(requestId, name);
+      return threadRecord(ASSISTANT_THREAD_ID, 'Assistant');
+    });
     const submitConversation = vi
       .fn()
-      .mockRejectedValueOnce(new ApiCallError(400, 'Invalid request'))
+      .mockRejectedValueOnce(await coreFailure(400, 'invalid_request', 'Request parser detail'))
       .mockResolvedValue(
         chatResponse(ASSISTANT_THREAD_ID, ASSISTANT_THREAD_ID, ASSISTANT_TARGET.targetRef)
       );
@@ -858,20 +866,26 @@ describe('P3 Assistant composer', () => {
     await user.type(input, 'Original send');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
     expect(await screen.findByRole('alert')).toHaveTextContent(
-      "Couldn't send that message. Try again."
+      'The message was not sent. Check the recipient and model.'
     );
+    expect(document.body).not.toHaveTextContent('Request parser detail');
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
     expect(input).toBeEnabled();
 
     await user.type(input, ' newly edited text');
     expect(input).toHaveValue('Original send newly edited text');
-    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(submitConversation).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
 
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
     expect(submitConversation.mock.calls[0]?.[0]).toEqual(
-      expect.objectContaining({ input: 'Original send' })
+      expect.objectContaining({ threadId: ASSISTANT_THREAD_ID, input: 'Original send' })
     );
     expect(submitConversation.mock.calls[1]?.[0]).toEqual(
-      expect.objectContaining({ input: 'Original send newly edited text' })
+      expect.objectContaining({
+        threadId: ASSISTANT_THREAD_ID,
+        input: 'Original send newly edited text',
+      })
     );
     await waitFor(() =>
       expect(screen.getByLabelText('Location')).toHaveTextContent(
@@ -881,9 +895,11 @@ describe('P3 Assistant composer', () => {
     expect(await screen.findByRole('textbox', { name: 'Message' })).toHaveValue('');
   });
 
-  it('withholds Retry when a refused new-Turn send meets a running Task', async () => {
+  it('delivers a refused new-Turn message to a running Task only when the person presses Steer', async () => {
     const user = userEvent.setup();
-    const submitConversation = vi.fn().mockRejectedValue(new ApiCallError(400, 'Invalid request'));
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValue(await coreFailure(400, 'invalid_request', 'Request parser detail'));
     const steer = vi.fn().mockResolvedValue({ delivery: 'accepted' });
     let board = {
       turns: [] as Array<Record<string, unknown>>,
@@ -936,9 +952,9 @@ describe('P3 Assistant composer', () => {
     const input = await screen.findByRole('textbox', { name: 'Message' });
     await user.type(input, 'Intended for a new turn');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
-    expect(await screen.findByRole('button', { name: 'Retry' })).toBeVisible();
+    expect(await screen.findByRole('button', { name: 'Edit' })).toBeVisible();
+    expect(input).toBeEnabled();
     expect(submitConversation).toHaveBeenCalledTimes(1);
-    const requestId = submitConversation.mock.calls[0]?.[0]?.requestId;
 
     board = {
       ...board,
@@ -991,7 +1007,7 @@ describe('P3 Assistant composer', () => {
       expect.objectContaining({
         threadId: DRAFT_THREAD_ID,
         turnId: RUNNING_TURN_ID,
-        requestId,
+        requestId: expect.any(String),
         input: 'Intended for a new turn',
       })
     );
@@ -1274,7 +1290,7 @@ describe('P3 New Task dialog', () => {
       'Model "image-only" cannot start a Worker because it does not accept text input. Choose another model or ask an administrator to check it in Models and providers.';
     const submitConversation = vi
       .fn()
-      .mockRejectedValue(new ApiCallError(409, reason, { code: 'agent_not_ready' }));
+      .mockRejectedValue(await coreFailure(409, 'agent_not_ready', reason));
     renderAt(
       '/needs-you',
       makeClient({
@@ -1962,7 +1978,7 @@ describe('P3 review: New Task admission and Workspace scope', () => {
   it('confirms file handoff before a Worker submission and reuses that consent', async () => {
     const user = userEvent.setup();
     const createThread = vi.fn().mockResolvedValue(threadRecord(DRAFT_THREAD_ID, 'Ship the notes'));
-    const submitConversation = vi.fn().mockRejectedValue(new Error('Submit failed'));
+    const submitConversation = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
     const client = makeClient({
       navigation: [navigationRow(RECEIVING_THREAD_ID, 'Task', 'task')],
       createThread,
@@ -2006,29 +2022,25 @@ describe('P3 review: New Task admission and Workspace scope', () => {
         visibility: 'workspace',
       })
     );
-    const first = submitConversation.mock.calls[0]?.[0];
+    const first = structuredClone(submitConversation.mock.calls[0]?.[0]);
     expect(first).toEqual(
       expect.objectContaining({
         input: 'Ship the notes',
         fileHandoffConfirmed: true,
+        fileInputs: [expect.objectContaining({ name: file.name, sizeBytes: file.size })],
         requestId: expect.any(String),
       })
     );
     expect(within(dialog).getByRole('textbox', { name: 'Brief' })).toHaveValue('Ship the notes');
 
     const alert = await screen.findByRole('alert');
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await user.click(within(alert).getByRole('button', { name: 'Check' }));
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
     expect(
       screen.queryByRole('dialog', { name: 'Share selected files with Worker' })
     ).not.toBeInTheDocument();
-    expect(submitConversation.mock.calls[1]?.[0]).toEqual(
-      expect.objectContaining({
-        input: 'Ship the notes',
-        fileHandoffConfirmed: true,
-        requestId: first.requestId,
-      })
-    );
+    expect(submitConversation.mock.calls[1]?.[0]).toEqual(first);
+    expect(createThread).toHaveBeenCalledTimes(1);
   });
 
   it('confirms a private brief with no files before a Worker submission', async () => {

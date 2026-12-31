@@ -141,10 +141,6 @@ function WorkspaceMembers({
   const leaveError =
     selfLeave.leave.variables?.workspaceId === workspaceId ? selfLeave.leave.error : null;
   const transferSuccess = management.transferOwnership.data?.workspace;
-  const transferConflict =
-    management.transferOwnership.error?.resource === 'workspace'
-      ? management.transferOwnership.error.current
-      : undefined;
   const activeMemberName = (userId: string) =>
     management.members.data?.items.find(
       (member) => member.userId === userId && member.status === 'active'
@@ -208,16 +204,6 @@ function WorkspaceMembers({
         >
           Ownership transferred to{' '}
           {personWithId(activeMemberName(transferSuccess.ownerUserId), transferSuccess.ownerUserId)}
-          . All active members have full Workspace eligibility.
-        </p>
-      ) : null}
-      {transferConflict && 'ownerUserId' in transferConflict ? (
-        <p role="status" aria-label="Workspace sharing conflict" className="text-sm text-notice-fg">
-          Current owner:{' '}
-          {personWithId(
-            activeMemberName(transferConflict.ownerUserId),
-            transferConflict.ownerUserId
-          )}
           . All active members have full Workspace eligibility.
         </p>
       ) : null}

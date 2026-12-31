@@ -1,5 +1,5 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import { TurnSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
@@ -10,6 +10,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
 import { useWorkspaceStore } from '../workspace-store';
 import { chatKeys } from './data';
 
@@ -396,11 +397,12 @@ describe.each([
   });
 
   it.each([
-    ['failure', new ApiCallError(409, 'Busy', { code: 'target_busy' })],
+    ['refusal', coreFailure(409, 'agent_work_paused', 'Work is paused.')],
     ['uncertainty', new TypeError('Transport closed')],
   ])(
-    'retains the entire %s request across a catalog refresh and exact retry',
-    async (_kind, error) => {
+    'retains the draft, artifact and effort across a catalog refresh after %s',
+    async (kind, failure) => {
+      const error = await failure;
       const user = userEvent.setup();
       const pending = deferred<unknown>();
       const submitConversation = vi
@@ -443,7 +445,7 @@ describe.each([
       await user.type(screen.getByRole('textbox', { name: 'Message' }), 'Exact draft  ');
       await user.click(screen.getByRole('button', { name: 'Send message' }));
       await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(1));
-      const first = submitConversation.mock.calls[0];
+      const first = structuredClone(submitConversation.mock.calls[0]);
       expect(first?.[0]).toEqual({
         workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
         threadId:
@@ -472,19 +474,29 @@ describe.each([
       await act(async () => pending.reject(error));
       expect(
         await screen.findByText(
-          error instanceof TypeError
+          kind === 'uncertainty'
             ? "We couldn't confirm OpenKit received this. Check."
-            : "Couldn't send that message. Try again."
+            : 'Work is paused.'
         )
       ).toBeInTheDocument();
+      if (kind === 'refusal') {
+        expect(screen.getByRole('button', { name: 'Edit' })).toBeVisible();
+        expect(screen.queryByRole('button', { name: 'Check' })).toBeNull();
+      }
       expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Exact draft  ');
       expect(screen.getByRole('button', { name: 'Remove Brief' })).toBeInTheDocument();
       await user.click(screen.getByRole('button', { name: /Thinking/ }));
       expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual(['Low']);
       await user.keyboard('{Escape}');
+      expect(submitConversation).toHaveBeenCalledTimes(1);
       await user.click(screen.getByRole('button', { name: 'Send message' }));
       await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
-      expect(submitConversation.mock.calls[1]).toEqual(first);
+      if (kind === 'uncertainty') expect(submitConversation.mock.calls[1]).toEqual(first);
+      else
+        expect(submitConversation.mock.calls[1]?.[0]).toEqual({
+          ...first[0],
+          requestId: expect.any(String),
+        });
       expect(createThread).toHaveBeenCalledTimes(surface === 'starter' ? 1 : 0);
     }
   );

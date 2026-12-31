@@ -14,6 +14,7 @@ import {
 } from '../../../app/core-client';
 import { DisconnectedBanner } from '../../../app/DisconnectedBanner';
 import { ToastProvider, toastQueue } from '../../../primitives';
+import { coreFailure } from '../../../test/operation-failure';
 import { advanceAccountGeneration } from '../../account/generation';
 import { useSendTurn, useThreadItems } from '../data';
 import { ItemView } from '../ItemView';
@@ -190,20 +191,6 @@ describe('send states', () => {
     expect(screen.queryByText('Sent')).not.toBeInTheDocument();
   });
 
-  it('keeps a not-sent draft and retries the same request id', async () => {
-    const user = userEvent.setup();
-    const submit = vi.fn().mockRejectedValue(new Error('refused'));
-    renderSend(submit);
-    await user.click(screen.getByRole('button', { name: 'Send' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      "Couldn't send that message. Try again."
-    );
-    await user.click(screen.getByRole('button', { name: 'Retry' }));
-    await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
-    expect(submit.mock.calls[1]?.[0].requestId).toBe(submit.mock.calls[0]?.[0].requestId);
-    expect(screen.queryByText('reported by the worker')).not.toBeInTheDocument();
-  });
-
   it('asks for a check that replays the same request id', async () => {
     const user = userEvent.setup();
     const submit = vi.fn().mockRejectedValue(new Error('Response lost.'));
@@ -218,12 +205,16 @@ describe('send states', () => {
   });
 
   const ASSISTANT = 'internal-role:assistant';
-  const refusedByPolicy = new ApiCallError(403, 'Internal words about a context preset.', {
-    code: 'context_permission_denied',
-  });
-  const policyUnusable = new ApiCallError(503, 'Internal words about a Policy revision.', {
-    code: 'policy_admission_unavailable',
-  });
+  const refusedByPolicy = coreFailure(
+    403,
+    'context_permission_denied',
+    'Internal words about a context preset.'
+  );
+  const policyUnusable = coreFailure(
+    503,
+    'policy_admission_unavailable',
+    'Internal words about a Policy revision.'
+  );
 
   it.each([
     [
@@ -236,10 +227,10 @@ describe('send states', () => {
       policyUnusable,
       "OpenKit can't answer because the Policy of this server can't be used right now. Sending the message again won't help. An administrator has to check the Policy in Settings, Administration.",
     ],
-  ])('says who can help and offers no repeat when %s', (_reason, error, text) => {
+  ])('says who can help and offers no repeat when %s', async (_reason, error, text) => {
     render(
       <SendFailure
-        error={error}
+        error={await error}
         targetRef={ASSISTANT}
         requestId="req-original"
         onRetry={() => {}}
@@ -250,10 +241,10 @@ describe('send states', () => {
     expect(screen.getAllByRole('button').map((button) => button.textContent)).toEqual(['Edit']);
   });
 
-  it('keeps an unusable Policy unknown for a Worker, whose message can be stored by then', () => {
+  it('keeps an unusable Policy unknown for a Worker, whose message can be stored by then', async () => {
     render(
       <SendFailure
-        error={policyUnusable}
+        error={await policyUnusable}
         targetRef="workspace-worker:codex"
         requestId="req-original"
         onRetry={() => {}}
@@ -266,10 +257,10 @@ describe('send states', () => {
     expect(screen.getByRole('button', { name: 'Check' })).toBeInTheDocument();
   });
 
-  it('keeps the draft when the task is busy', () => {
+  it('keeps the draft when the task is busy', async () => {
     render(
       <SendFailure
-        error={new ApiCallError(409, 'busy', { code: 'thread_busy' })}
+        error={await coreFailure(409, 'thread_busy', 'busy')}
         requestId="req-original"
         onRetry={() => {}}
         onEdit={() => {}}
@@ -300,10 +291,10 @@ describe('send states', () => {
     ],
   ])(
     'shows Core setup refusal reason for %s without exposing arbitrary errors',
-    (code, status, reason) => {
+    async (code, status, reason) => {
       render(
         <SendFailure
-          error={new ApiCallError(status, reason, { code })}
+          error={await coreFailure(status, code, reason)}
           targetRef="new-task-worker"
           requestId="req-original"
           onRetry={() => {}}

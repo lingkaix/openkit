@@ -1,9 +1,9 @@
 import type { OperationOutput } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useId, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { operationFailure } from '../../app/operation-failure';
 import { Button, Card, InlineAlert, Skeleton } from '../../primitives';
 import { callerQuickChatWorkspace, chatKeys, workspaceBelongsToCaller } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
@@ -87,22 +87,15 @@ type Decision =
 
 /** Keep transport diagnostics out of both the screen and the cache. */
 function invitationFailure(error: unknown, stage: 'preview' | 'decision') {
+  if (error === unavailable) return unavailable;
   const local = notSentMessage(error);
   if (local) return new Error(local);
-  if (error === unavailable) return unavailable;
   if (isUnauthenticated(error)) return new Error('Sign in again to check this invitation.');
-  if (
-    error instanceof ApiCallError &&
-    ([400, 403, 404, 410].includes(error.status) ||
-      error.code === 'invitation_not_pending' ||
-      error.code === 'revision_conflict')
-  )
-    return unavailable;
-  return stage === 'preview'
-    ? retryPreview
-    : new Error(
-        'We couldn’t confirm your decision. Check your Workspaces and invitations before trying again.'
-      );
+  if (operationFailure(error).kind === 'refused') return unavailable;
+  if (stage === 'preview') return retryPreview;
+  return new Error(
+    'We couldn’t confirm your decision. Check your Workspaces and invitations before trying again.'
+  );
 }
 
 /** The code stays in this visit's closure, outside mutation variables and query keys. */

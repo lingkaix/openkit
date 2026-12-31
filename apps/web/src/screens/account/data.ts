@@ -1,12 +1,13 @@
-import { ApiCallError, type CoreClient, parseWorkspaceSharingError } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { useIsFetching, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { operationFailure } from '../../app/operation-failure';
 import { chatKeys, useCurrentWorkspaceId } from '../chat/data';
 import { parseWorkspaceFreezeRefusal } from '../workspace-freeze';
 import { useWorkspaceStore } from '../workspace-store';
 import { useAccountVisit } from './AccountScope';
-import { notSentMessage, RequestNotSentError } from './account-visit';
+import { RequestNotSentError } from './account-visit';
 import {
   beginWorkspaceLeave,
   completeWorkspaceLeave,
@@ -72,10 +73,6 @@ export interface WorkspaceSharingFailure {
   code: string;
   /** Safe plain-language message containing no transient input. */
   message: string;
-  /** Safe current record returned by the server when available. */
-  current?: AccountWorkspaceSummary | AccountWorkspaceMember | AccountWorkspaceInvitation;
-  /** Current record family for a compare-and-swap conflict. */
-  resource?: 'workspace' | 'membership' | 'invitation' | 'workspace_recovery';
 }
 
 /** Exact current member removal command. */
@@ -123,10 +120,8 @@ export const memberManagementKeys = {
   invitations: (workspaceId: string) => ['account', 'workspace-invitations', workspaceId] as const,
 };
 
-/** Converts one request failure through the closed sharing parser into safe UI state. */
+/** Keep only the public reason and the code needed to reload sharing or admission. */
 function safeSharingFailure(error: unknown): WorkspaceSharingFailure {
-  const local = notSentMessage(error);
-  if (local) return { code: 'not_sent', message: local };
   const refusal = parseWorkspaceFreezeRefusal(error);
   if (refusal?.retryable) {
     return {
@@ -139,51 +134,36 @@ function safeSharingFailure(error: unknown): WorkspaceSharingFailure {
       code: 'workspace_blocked',
       message: 'Workspace sharing operation failed. Check the Workspace before trying again.',
     };
-  const parsed = parseWorkspaceSharingError(error);
-  if (parsed) {
-    if (parsed.code === 'invitation_not_pending') {
-      return {
-        code: parsed.code,
-        current: parsed.details.current,
-        message: 'Invitation is not pending.',
-        resource: 'invitation',
-      };
-    }
-    if (parsed.code === 'revision_conflict') {
-      return {
-        code: parsed.code,
-        current: parsed.details.current as WorkspaceSharingFailure['current'],
-        message: 'Workspace sharing conflict. The record changed.',
-        resource: parsed.details.resource,
-      };
-    }
+  const result = operationFailure(error);
+  if (result.kind !== 'refused' || !(error instanceof ApiCallError)) {
     return {
-      code: parsed.code,
-      message:
-        parsed.code === 'workspace_access_denied'
-          ? 'Workspace access denied.'
-          : parsed.code === 'invitee_unavailable'
-            ? "Couldn't create invitation. Invitee unavailable."
-            : parsed.code === 'owner_transfer_required'
-              ? 'Transfer ownership before leaving this Workspace.'
-              : 'Workspace sharing operation failed.',
+      code: 'unknown',
+      message: "We couldn't confirm the change. Check the current records before trying again.",
     };
   }
-  if (error instanceof ApiCallError && error.code === 'idempotency_key_conflict') {
-    return { code: error.code, message: 'Request conflict.' };
-  }
-  if (error instanceof ApiCallError && error.code === 'recovery_required') {
-    return { code: error.code, message: 'Recovery required.' };
-  }
-  if (error instanceof ApiCallError && (error.status === 401 || error.status === 403)) {
-    return error.status === 401
-      ? { code: 'unauthenticated', message: 'Please sign in again.' }
-      : { code: 'forbidden', message: 'Workspace access denied.' };
-  }
-  return {
-    code: 'unknown',
-    message: "We couldn't confirm the change. Check the current records before trying again.",
-  };
+  const code =
+    error.status === 401
+      ? 'unauthenticated'
+      : error.status === 403
+        ? 'forbidden'
+        : (error.code ?? 'refused');
+  if (code === 'owner_transfer_required')
+    return { code, message: 'Transfer ownership before leaving this Workspace.' };
+  const fallback =
+    code === 'unauthenticated'
+      ? 'Please sign in again.'
+      : code === 'forbidden' || code === 'workspace_access_denied'
+        ? 'Workspace access denied.'
+        : 'OpenKit refused the change. Check the current Workspace records.';
+  return { code, message: result.reason ?? fallback };
+}
+
+function refreshAfterFailure(error: WorkspaceSharingFailure) {
+  return (
+    error.code === 'unknown' ||
+    error.code === 'revision_conflict' ||
+    error.code === 'invitation_not_pending'
+  );
 }
 
 function needsAccessCheck(error: WorkspaceSharingFailure) {
@@ -295,7 +275,7 @@ export function useWorkspaceMemberManagement() {
 
   function rememberAccessRefusal(error: WorkspaceSharingFailure, workspaceId: string) {
     if (error.code === 'workspace_access_denied' || error.code === 'forbidden') {
-      setActionRefusal({ message: 'Workspace access denied.', workspaceId });
+      setActionRefusal({ message: error.message, workspaceId });
     }
   }
 
@@ -319,7 +299,7 @@ export function useWorkspaceMemberManagement() {
       onError: async (error, workspaceId) => {
         rememberAccessRefusal(error, workspaceId);
         refreshAccess(error);
-        if (error.code === 'unknown') {
+        if (refreshAfterFailure(error)) {
           await queryClient.invalidateQueries({
             queryKey: memberManagementKeys.invitations(workspaceId),
           });
@@ -378,25 +358,10 @@ export function useWorkspaceMemberManagement() {
     onError: (error, variables) => {
       rememberAccessRefusal(error, variables.workspaceId);
       refreshAccess(error);
-      if (error.code === 'unknown')
+      if (refreshAfterFailure(error))
         void queryClient.invalidateQueries({
           queryKey: memberManagementKeys.invitations(variables.workspaceId),
         });
-      if (error.resource !== 'invitation' || !error.current) return;
-      const invitation = error.current as AccountWorkspaceInvitation;
-      queryClient.setQueryData<
-        Awaited<ReturnType<CoreClient['operations']['workspace.invitation-list']>>
-      >(memberManagementKeys.invitations(variables.workspaceId), (current) =>
-        current
-          ? {
-              items: current.items.map((item) =>
-                item.invitationId === invitation.invitationId
-                  ? mergeProjectedInvitation(item, invitation)
-                  : item
-              ),
-            }
-          : current
-      );
     },
   });
 
@@ -437,23 +402,10 @@ export function useWorkspaceMemberManagement() {
     onError: (error, variables) => {
       rememberAccessRefusal(error, variables.workspaceId);
       refreshAccess(error);
-      if (error.code === 'unknown')
+      if (refreshAfterFailure(error))
         void queryClient.invalidateQueries({
           queryKey: memberManagementKeys.members(variables.workspaceId),
         });
-      if (error.resource !== 'membership' || !error.current) return;
-      const member = error.current as AccountWorkspaceMember;
-      queryClient.setQueryData<
-        Awaited<ReturnType<CoreClient['operations']['workspace.member-list']>>
-      >(memberManagementKeys.members(variables.workspaceId), (current) =>
-        current
-          ? {
-              items: current.items.map((item) =>
-                item.userId === member.userId ? mergeProjectedMember(item, member) : item
-              ),
-            }
-          : current
-      );
     },
   });
 
@@ -502,12 +454,12 @@ export function useWorkspaceMemberManagement() {
     },
     onSuccess: ({ workspace }) => settleOwnership(workspace),
     onMutate: () => setActionRefusal(null),
-    onError: (error) => {
+    onError: (error, { workspaceId }) => {
       refreshAccess(error);
-      if (error.code === 'unknown')
+      if (refreshAfterFailure(error)) {
         void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
-      if (error.resource === 'workspace' && error.current)
-        settleOwnership(error.current as AccountWorkspaceSummary);
+        void queryClient.invalidateQueries({ queryKey: memberManagementKeys.members(workspaceId) });
+      }
     },
   });
 
@@ -606,18 +558,13 @@ export function useMyWorkspaceInvitations() {
       );
     },
     onError: (error) => {
-      if (error.resource === 'invitation' && error.current) {
-        queryClient.setQueryData<MyInvitationCollection>(myInvitationsKey, (current) =>
-          replaceInvitation(current, error.current as AccountWorkspaceInvitation)
-        );
-        return;
-      }
       if (needsAccessCheck(error)) {
         void queryClient.invalidateQueries({ exact: true, queryKey: accountAdmissionKey });
       }
       if (
         needsAccessCheck(error) ||
-        ['idempotency_key_conflict', 'recovery_required', 'unknown'].includes(error.code)
+        refreshAfterFailure(error) ||
+        error.code === 'idempotency_key_conflict'
       ) {
         void queryClient.invalidateQueries({ exact: true, queryKey: myInvitationsKey });
       }
@@ -699,22 +646,20 @@ export function useSelfLeave() {
     },
     onSettled: (result, error, { workspaceId }) => {
       if (visit.ended) return;
-      const member =
-        result?.member ??
-        (error?.resource === 'membership'
-          ? (error.current as AccountWorkspaceMember | undefined)
-          : undefined);
       const scoped = workspaceQueryFilter(workspaceId);
-      if (result || member?.status === 'removed') {
+      if (result || error?.code === 'revision_conflict') {
+        // Keep the previous membership's data closed until fresh admission allows reads again.
         completeWorkspaceLeave(workspaceId);
         queryClient.removeQueries(scoped);
       } else {
         resumeWorkspaceReads(workspaceId);
         void queryClient.invalidateQueries(scoped);
+      }
+      if (result) settleMembership(result.member);
+      else {
         void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
         void queryClient.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true });
       }
-      if (member) settleMembership(member);
     },
   });
 

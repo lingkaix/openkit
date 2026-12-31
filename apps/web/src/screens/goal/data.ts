@@ -4,6 +4,7 @@ import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef, useState } from 'react';
 import { useCoreClient } from '../../app/core-client';
+import { operationFailure } from '../../app/operation-failure';
 import { useAccountVisit } from '../account/AccountScope';
 import { accountGeneration } from '../account/generation';
 import { useAccountCredentials, useAccountIdentity } from '../account/session';
@@ -241,7 +242,7 @@ type GoalCommandInput = {
 }[Command];
 /** A read after a lost reply cannot establish which request wrote the state. */
 export function isConfirmedGoalCommandRefusal(error: unknown): error is ApiCallError {
-  return error instanceof ApiCallError && error.status >= 400 && error.status < 500;
+  return operationFailure(error).kind === 'refused';
 }
 
 /** Keeps one exact command identity through uncertain retries and installs the returned owner view. */

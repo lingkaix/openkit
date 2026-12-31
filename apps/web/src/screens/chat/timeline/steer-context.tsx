@@ -2,6 +2,7 @@ import { hashKey, useMutation, useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useCallback, useMemo, useSyncExternalStore } from 'react';
 import { useLocation, useParams } from 'react-router-dom';
 import { useCoreClient } from '../../../app/core-client';
+import { operationFailure } from '../../../app/operation-failure';
 import {
   type SteerController,
   SteerControllerProvider,
@@ -15,12 +16,9 @@ import {
 } from '../data';
 import { getDisplayedTimeline, subscribeDisplayedTimeline } from './displayed-timeline';
 import {
-  classifySteerError,
   composerLiveMode,
   receiptCoversRequest,
   type SteerFailureView,
-  steerErrorCode,
-  steerReasonSentence,
   steerReceiptsFromWindows,
 } from './steer';
 import { timelineReadAvailable, useTimelineWindow } from './use-timeline-window';
@@ -88,7 +86,7 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
   });
   const mutation = useMutation({
     mutationKey: ['task', 'steer', ownerId, threadId] as const,
-    mutationFn: async (replay: SteerReplay) => {
+    mutationFn: async (replay: SteerReplay & { checking?: boolean }) => {
       if (!ownerId) throw new Error('Workspace is unavailable.');
       return client.operations['task.steer']({
         workspaceId: ownerId,
@@ -108,11 +106,15 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
     },
   });
   const recorded = receiptCoversRequest(receipts, mutation.variables?.requestId);
+  const outcome = mutation.isError ? operationFailure(mutation.error) : null;
   const failure: SteerFailureView | null =
     mutation.isError && mutation.variables && !recorded
       ? {
-          kind: classifySteerError(mutation.error),
-          reason: steerReasonSentence(steerErrorCode(mutation.error)),
+          kind:
+            outcome?.kind === 'refused' && !mutation.variables.checking
+              ? 'not-delivered'
+              : 'unknown',
+          reason: outcome?.kind === 'refused' ? outcome.reason : null,
           replay: mutation.variables,
         }
       : null;
@@ -126,9 +128,12 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
   const replay = useCallback(
     (target: SteerReplay) => {
       if (mutation.isPending) return;
-      mutation.mutate(target);
+      mutation.mutate({
+        ...target,
+        checking: failure?.kind === 'unknown' && failure.replay.requestId === target.requestId,
+      });
     },
-    [mutation.isPending, mutation.mutate]
+    [failure, mutation.isPending, mutation.mutate]
   );
   const receipt = useCallback((itemId: string) => receipts.get(itemId) ?? null, [receipts]);
   const value: SteerController = {

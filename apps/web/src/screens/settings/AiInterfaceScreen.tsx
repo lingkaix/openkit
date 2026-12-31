@@ -9,6 +9,7 @@ import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { operationFailure, operationFailureMessage } from '../../app/operation-failure';
 import {
   Button,
   Card,
@@ -714,6 +715,9 @@ function SubscriptionAccounts({
   );
 }
 
+const accountChangeUnknown =
+  "Couldn't confirm the change. Check the account status before trying again.";
+
 /** Account list and slot controls for one subscription provider. */
 function ProviderAccounts({
   client,
@@ -804,7 +808,11 @@ function ProviderAccounts({
           ) : null}
           {create.isError ? (
             <InlineAlert
-              message={dependencyMessage(create.error, "Couldn't create that account slot.")}
+              message={operationFailureMessage(
+                create.error,
+                "Couldn't create that account slot.",
+                accountChangeUnknown
+              )}
               onRetry={() => create.mutate(create.variables!)}
             />
           ) : null}
@@ -1188,13 +1196,21 @@ function AccountControls({
             ) : null}
             {login.isError ? (
               <InlineAlert
-                message={dependencyMessage(login.error, "Couldn't start login.")}
+                message={operationFailureMessage(
+                  login.error,
+                  "Couldn't start login.",
+                  accountChangeUnknown
+                )}
                 onRetry={() => login.mutate()}
               />
             ) : null}
             {cancel.isError ? (
               <InlineAlert
-                message={dependencyMessage(cancel.error, "Couldn't cancel login.")}
+                message={operationFailureMessage(
+                  cancel.error,
+                  "Couldn't cancel login.",
+                  accountChangeUnknown
+                )}
                 onRetry={() => cancel.mutate()}
               />
             ) : null}
@@ -1334,7 +1350,11 @@ function AccountControls({
                 />
                 {rename.isError ? (
                   <InlineAlert
-                    message={dependencyMessage(rename.error, "Couldn't rename this account.")}
+                    message={operationFailureMessage(
+                      rename.error,
+                      "Couldn't rename this account.",
+                      accountChangeUnknown
+                    )}
                     onRetry={() => {
                       if (isAccountReviewConflict(rename.error)) {
                         setRenameDraft(null);
@@ -1346,7 +1366,11 @@ function AccountControls({
                 ) : null}
                 {remove.isError ? (
                   <InlineAlert
-                    message={dependencyMessage(remove.error, "Couldn't delete this account.")}
+                    message={operationFailureMessage(
+                      remove.error,
+                      "Couldn't delete this account.",
+                      accountChangeUnknown
+                    )}
                     onRetry={() => {
                       if (isAccountReviewConflict(remove.error)) {
                         remove.reset();
@@ -1357,7 +1381,11 @@ function AccountControls({
                 ) : null}
                 {logout.isError ? (
                   <InlineAlert
-                    message={dependencyMessage(logout.error, "Couldn't log out this account.")}
+                    message={operationFailureMessage(
+                      logout.error,
+                      "Couldn't log out this account.",
+                      accountChangeUnknown
+                    )}
                     onRetry={() => logout.mutate()}
                   />
                 ) : null}
@@ -1709,7 +1737,11 @@ function CodexSubscriptionControls({
       </Switch>
       {updateSettings.isError ? (
         <InlineAlert
-          message={dependencyMessage(updateSettings.error, "Couldn't update Codex settings.")}
+          message={operationFailureMessage(
+            updateSettings.error,
+            "Couldn't update Codex settings.",
+            accountChangeUnknown
+          )}
           onRetry={() => {
             if (isAccountReviewConflict(updateSettings.error)) {
               updateSettings.reset();
@@ -1730,7 +1762,11 @@ function CodexSubscriptionControls({
       </div>
       {useReset.isError ? (
         <InlineAlert
-          message={dependencyMessage(useReset.error, "Couldn't use a Codex reset.")}
+          message={operationFailureMessage(
+            useReset.error,
+            "Couldn't use a Codex reset.",
+            accountChangeUnknown
+          )}
           onRetry={() => useReset.mutate()}
         />
       ) : null}
@@ -1913,11 +1949,17 @@ function ProviderProfiles({
 }
 
 function isAccountReviewConflict(error: unknown): boolean {
-  return error instanceof ApiCallError && error.code === 'config_revision_conflict';
+  return (
+    error instanceof ApiCallError &&
+    error.code === 'config_revision_conflict' &&
+    operationFailure(error).kind === 'refused'
+  );
 }
 
 /** Labels typed denial without displaying private error payloads; every caller supplies its own retry. */
 export function dependencyMessage(error: unknown, dependency: string): string {
+  const failure = operationFailure(error);
+  if (failure.kind === 'refused' && failure.reason) return failure.reason;
   return isAdminDenied(error)
     ? `Access denied: ${dependency}. Retry with deployment-admin authority.`
     : dependency.startsWith("Couldn't")

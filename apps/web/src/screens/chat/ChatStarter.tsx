@@ -10,7 +10,6 @@ import {
   InlineAlert,
   ListRow,
   Skeleton,
-  submitCurrentComposerDraft,
 } from '../../primitives';
 import { useAccountCredentials, useAccountIdentity } from '../account/session';
 import { useArtifacts } from '../artifacts/data';
@@ -26,7 +25,7 @@ import {
   useWorkspaceAcceptsChanges,
   useWorkspaces,
 } from './data';
-import { classifySendFailure } from './timeline/degraded';
+import { sendFailure } from './timeline/degraded';
 import { composerDraftKey } from './timeline/draft-undo';
 import { SendFailure } from './timeline/SendState';
 import { composerVoice } from './voice';
@@ -70,12 +69,17 @@ export function ChatStarter() {
     workspaceId: string;
     draft: ComposerDraft;
     error: unknown;
-    stage: 'create' | 'submit';
+    checking: boolean;
+    threadId?: string;
   } | null>(null);
   const { failed: disconnected, retry: retryConnection } = useConnection();
   const failureKind =
     commandFailure?.workspaceId === workspaceId
-      ? classifySendFailure(commandFailure?.error, commandFailure?.draft.targetRef)
+      ? sendFailure(
+          commandFailure.error,
+          commandFailure.threadId ? commandFailure.draft.targetRef : undefined,
+          commandFailure.checking
+        ).kind
       : null;
   const conversations = navigation.data ?? [];
   // Retry the read that prevented authorized Workspace resolution, never navigation with a null ID.
@@ -149,14 +153,24 @@ export function ChatStarter() {
     }
   }
 
+  const createdThreadId =
+    commandFailure?.workspaceId === workspaceId ? commandFailure.threadId : undefined;
+  const checkingSubmission = failureKind === 'unknown' && !!createdThreadId;
+
   function recordCommandFailure(
     origin: string,
     draft: ComposerDraft,
     error: unknown,
-    stage: 'create' | 'submit'
+    threadId?: string
   ) {
     if (!mounted.current || currentWorkspace.current !== origin) return;
-    setCommandFailure({ workspaceId: origin, draft, error, stage });
+    setCommandFailure({
+      workspaceId: origin,
+      draft,
+      error,
+      threadId,
+      checking: failureKind === 'unknown' && threadId === createdThreadId,
+    });
   }
 
   async function startAdmitted(draft: ComposerDraft) {
@@ -174,18 +188,25 @@ export function ChatStarter() {
     // Timeline (the existing one, or a new one). Navigation rows never pick it. A shared chat row
     // is refused (assistant_timeline_required), and a newer private Knowledge Manager Thread is
     // also a private chat row but another entry path (thread_entry_path_mismatch).
-    const thread = await create
-      .mutateAsync({ workspaceId: origin, draft: exactDraft })
-      .catch((error) => {
-        recordCommandFailure(origin, exactDraft, error, 'create');
-        throw error;
-      });
-    if ((navigation.data ?? []).some((row) => row.thread.id === thread.id)) {
+    const threadId =
+      createdThreadId ??
+      (
+        await create.mutateAsync({ workspaceId: origin, draft: exactDraft }).catch((error) => {
+          recordCommandFailure(origin, exactDraft, error);
+          throw error;
+        })
+      ).id;
+    if ((navigation.data ?? []).some((row) => row.thread.id === threadId)) {
       // A listed Timeline: follow wherever Core accepted the request.
       const response = await send
-        .mutateAsync({ workspaceId: origin, threadId: thread.id, draft: exactDraft })
+        .mutateAsync({
+          workspaceId: origin,
+          threadId,
+          draft: exactDraft,
+          checking: checkingSubmission,
+        })
         .catch((error) => {
-          recordCommandFailure(origin, exactDraft, error, 'submit');
+          recordCommandFailure(origin, exactDraft, error, threadId);
           throw error;
         });
       if (!mounted.current || currentWorkspace.current !== origin) return;
@@ -200,27 +221,17 @@ export function ChatStarter() {
     // A Timeline that is not listed yet: open it now and show the submission there.
     const submission = send.mutateAsync({
       workspaceId: origin,
-      threadId: thread.id,
+      threadId,
       draft: exactDraft,
+      checking: checkingSubmission,
     });
     if (mounted.current && currentWorkspace.current === origin) {
-      navigate(threadPath(origin, thread.id), {
+      navigate(threadPath(origin, threadId), {
         state: { submissionRequestId: exactDraft.requestId, threadActivity: 'chat' },
       });
     }
     // Keep failure observable through the mutation cache after this Composer unmounts.
     await submission;
-  }
-
-  /** Unknown Check replays the captured draft. A definite refusal sends the live Composer draft. */
-  function retryCommand() {
-    const failure = commandFailure;
-    if (!failure || failure.workspaceId !== workspaceId) return;
-    if (failureKind === 'unknown') {
-      void start(failure.draft);
-      return;
-    }
-    submitCurrentComposerDraft();
   }
 
   async function start(draft: ComposerDraft) {
@@ -249,20 +260,18 @@ export function ChatStarter() {
       </div>
 
       {commandFailure?.workspaceId === workspaceId ? (
-        commandFailure.stage === 'create' && failureKind === 'not-sent' ? (
-          <InlineAlert
-            message="Couldn't start that chat. Try again."
-            onRetry={() => retryCommand()}
-          />
-        ) : (
-          <SendFailure
-            error={commandFailure.error}
-            targetRef={commandFailure.draft.targetRef}
-            requestId={commandFailure.draft.requestId}
-            onRetry={() => retryCommand()}
-            onEdit={() => document.querySelector<HTMLTextAreaElement>('textarea')?.focus()}
-          />
-        )
+        <SendFailure
+          error={commandFailure.error}
+          targetRef={commandFailure.threadId ? commandFailure.draft.targetRef : undefined}
+          checking={commandFailure.checking}
+          requestId={commandFailure.draft.requestId}
+          onRetry={() =>
+            void start(commandFailure.draft).catch(() => {
+              /* The command owns its error. */
+            })
+          }
+          onEdit={() => document.querySelector<HTMLTextAreaElement>('textarea')?.focus()}
+        />
       ) : null}
       {routeFailure?.workspaceId === workspaceId ? (
         <InlineAlert message={routeFailure.message} onRetry={() => void retryClassification()} />
@@ -300,6 +309,7 @@ export function ChatStarter() {
                 ? "Couldn't load conversation agents."
                 : undefined
         }
+        cancelledRequestId={failureKind === 'stopped' ? commandFailure?.draft.requestId : undefined}
         frozenRequestId={
           failureKind === 'unknown'
             ? commandFailure?.draft.requestId

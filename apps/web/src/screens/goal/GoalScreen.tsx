@@ -3,6 +3,7 @@ import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained'
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { useConnection, useOptionalCoreClient } from '../../app/core-client';
+import { operationFailure } from '../../app/operation-failure';
 import { useSurfaceParams } from '../../app/route-params';
 import {
   ActionButton,
@@ -283,11 +284,11 @@ function isCascadeConfirmationError(error: unknown): boolean {
 }
 
 function isRevisionConflictError(error: unknown): boolean {
-  return error instanceof ApiCallError && error.code === 'revision_conflict';
+  return isConfirmedGoalCommandRefusal(error) && error.code === 'revision_conflict';
 }
 
 function isGoalClosedError(error: unknown): boolean {
-  return error instanceof ApiCallError && error.code === 'goal_closed';
+  return isConfirmedGoalCommandRefusal(error) && error.code === 'goal_closed';
 }
 
 function formatCleanupActor(
@@ -944,10 +945,12 @@ function formatGoalCommandError(error: unknown, isClosed: boolean): string {
   if (isRevisionConflictError(error)) {
     return 'This Goal changed meanwhile. Refresh and review the current state before trying again.';
   }
+  const result = operationFailure(error);
+  if (result.kind === 'refused' && result.reason) return result.reason;
   if (isClosed) {
     return 'This Goal is stopping or has ended, so nothing was changed. Refresh to see where it stands.';
   }
-  if (isConfirmedGoalCommandRefusal(error)) {
+  if (result.kind === 'refused' && error instanceof ApiCallError) {
     if (error.status === 401 || error.status === 403 || error.code === 'forbidden') {
       return 'The change was not saved. You do not have permission to make this change.';
     }
@@ -962,9 +965,6 @@ function formatGoalCommandError(error: unknown, isClosed: boolean): string {
     }
     if (error.code === 'goal_evidence_unavailable') {
       return 'The change was not saved. Required evidence is unavailable right now.';
-    }
-    if (error.code === 'recovery_required') {
-      return 'The change was not saved. Work state could not be verified right now. Refresh or try again later.';
     }
     if (error.status === 404 || error.code === 'not_found') {
       return 'The change was not saved. This Goal or card is no longer available. Refresh to see where it stands.';

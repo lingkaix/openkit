@@ -4,8 +4,8 @@ import { useMutation, useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { operationFailureMessage } from '../../app/operation-failure';
 import { Button, Card, InlineAlert, Picker, RadioGroup, Skeleton } from '../../primitives';
-import { notSentMessage } from './account-visit';
 import { AccountBoundary, AccountFrame } from './SignInScreen';
 import { useAccountAdmission, useAccountIdentity } from './session';
 import { tokenWorkspaceChoices } from './token-workspaces';
@@ -265,10 +265,11 @@ function Decision({
       {connection.failed && connectionAlert}
       {decision.isError && (
         <InlineAlert
-          message={
-            notSentMessage(decision.error) ??
+          message={operationFailureMessage(
+            decision.error,
+            'OpenKit declined this decision. Check the connection request in your client.',
             'Couldn’t confirm your decision. Check Access Tokens before starting again.'
-          }
+          )}
         />
       )}
       <div className="flex justify-end gap-2">

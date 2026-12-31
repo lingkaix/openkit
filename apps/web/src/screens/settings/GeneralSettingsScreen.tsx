@@ -8,6 +8,7 @@ import {
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useConnection, useOptionalCoreClient } from '../../app/core-client';
+import { operationFailure } from '../../app/operation-failure';
 import {
   ActionButton,
   Button,
@@ -907,30 +908,19 @@ function ArchiveOrReopenFailure({
   if (refusal) {
     return <WorkspaceFreezeRefusalPanel refusal={refusal} />;
   }
-  const sharing = parseWorkspaceSharingError(error);
-  if (
-    sharing?.code === 'workspace_access_denied' ||
-    (error instanceof ApiCallError && (error.status === 401 || error.status === 403))
-  ) {
-    return <InlineAlert message="Workspace access denied." />;
-  }
-  if (error instanceof ApiCallError && error.status === 409) {
-    return (
-      <InlineAlert
-        message={
-          action === 'archive'
-            ? 'Archiving conflicts with the current Workspace state.'
-            : 'Reopening conflicts with the current Workspace state.'
-        }
-      />
-    );
-  }
+  const result = operationFailure(error);
+  const fallback =
+    error instanceof ApiCallError && (error.status === 401 || error.status === 403)
+      ? 'Workspace access denied.'
+      : action === 'archive'
+        ? 'Archiving conflicts with the current Workspace state.'
+        : 'Reopening conflicts with the current Workspace state.';
   return (
     <InlineAlert
       message={
-        action === 'archive'
-          ? "Couldn't archive that Workspace."
-          : "Couldn't reopen that Workspace."
+        result.kind === 'refused'
+          ? (result.reason ?? fallback)
+          : "Couldn't confirm the change. Check the Workspace state."
       }
     />
   );

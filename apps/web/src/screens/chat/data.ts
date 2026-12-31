@@ -127,6 +127,8 @@ export interface ConversationDraft {
 
 /** Exact owner and draft retained by the shared conversation submission mutation. */
 interface ConversationSubmission {
+  /** A refused check cannot settle the message whose response was lost. Never sent to Core. */
+  checking?: boolean;
   workspaceId: string;
   threadId: string;
   draft: ConversationDraft;

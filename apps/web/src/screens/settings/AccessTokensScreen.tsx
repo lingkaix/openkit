@@ -7,6 +7,7 @@ import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { operationFailureMessage } from '../../app/operation-failure';
 import {
   ActionButton,
   Button,
@@ -311,9 +312,13 @@ function Credentials({
         if (error instanceof ApiCallError && error.status === 401)
           void cache.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
         throw new Error(
-          isAccessDenied(error)
-            ? 'Access denied. Check the current account before trying again.'
-            : "We couldn't confirm the change. Check the updated list before replacing a token."
+          operationFailureMessage(
+            error,
+            isAccessDenied(error)
+              ? 'Access denied. Check the current account before trying again.'
+              : 'OpenKit refused the change. Check the token and its access.',
+            "We couldn't confirm the change. Check the updated list before replacing a token."
+          )
         );
       }
     },

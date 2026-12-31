@@ -1,5 +1,6 @@
 import { ApiCallError } from '@openkit/core-client';
-import { redactSecretShapedText } from '../../settings/secret-safe';
+import { operationFailure } from '../../../app/operation-failure';
+import { DraftFileError } from '../file-drafts';
 import { fillCopy, timelineCopy } from './copy';
 import { formatRelativeAge } from './time';
 
@@ -14,7 +15,7 @@ export type ConnectionPosture =
   | 'unreachable';
 
 /** How a failed send is shown. The client does not queue it. A repeat cannot help one that is refused. */
-export type SendFailureKind = 'not-sent' | 'unknown' | 'kept' | 'refused';
+export type SendFailureKind = 'stopped' | 'unknown' | 'kept' | 'refused';
 
 const ASSISTANT_TARGET_REF = 'internal-role:assistant';
 
@@ -242,56 +243,34 @@ export function isDeniedRead(error: unknown): boolean {
   return error instanceof ApiCallError && (error.status === 401 || error.status === 403);
 }
 
-/**
- * Classifies a send failure. A transport loss is unknown, not a confirmed refusal.
- *
- * @param targetRef Who the message was for. Only for the Assistant does Core always check its Policy
- *   before it stores the message, so only there is an unusable Policy a refusal and not an unknown end.
- */
-export function classifySendFailure(error: unknown, targetRef?: string): SendFailureKind {
-  if (error instanceof ApiCallError) {
-    if (error.code === 'thread_busy') return 'kept';
-    if (error.status === 403 && error.code === 'context_permission_denied') return 'refused';
-    if (isPolicyUnavailable(error) && targetRef === ASSISTANT_TARGET_REF) return 'refused';
-    if (error.status === 0 || error.status === 408 || error.status >= 500) return 'unknown';
-    return 'not-sent';
-  }
-  if (error instanceof TypeError) return 'unknown';
-  if (error instanceof Error && /lost|network|fetch|abort|timeout/i.test(error.message)) {
-    return 'unknown';
-  }
-  return 'not-sent';
-}
-
-const isPolicyUnavailable = (error: unknown): boolean =>
-  error instanceof ApiCallError &&
-  error.status === 503 &&
-  error.code === 'policy_admission_unavailable';
-
-const WORKER_SETUP_REFUSAL_CODES = new Set([
-  'agent_not_ready',
-  'task_mode_not_delegated',
-  'model_not_supported_by_agent',
-]);
-
-/** Closed Core admission refusals that explain why a Worker or model choice cannot start. */
-export function isWorkerSetupRefusal(error: unknown): error is ApiCallError {
-  return (
-    error instanceof ApiCallError &&
-    error.code !== null &&
-    WORKER_SETUP_REFUSAL_CODES.has(error.code) &&
-    error.message.trim().length > 0
-  );
-}
-
-/** Copy for a send failure. Never describes the failure as a worker report. */
-export function sendFailureCopy(kind: SendFailureKind, error: unknown): string {
-  if (kind === 'kept') return timelineCopy.keepDraft;
-  if (kind === 'unknown') return timelineCopy.sendUnknown;
-  if (kind === 'refused')
-    return isPolicyUnavailable(error) ? timelineCopy.policyUnusable : timelineCopy.policyRefuses;
-  if (isWorkerSetupRefusal(error)) return redactSecretShapedText(error.message.trim());
-  return timelineCopy.notSent;
+export function sendFailure(
+  error: unknown,
+  targetRef?: string,
+  checking = false
+): {
+  kind: SendFailureKind;
+  message: string;
+} {
+  if (error instanceof DraftFileError && !checking)
+    return { kind: 'refused', message: error.message };
+  const result = operationFailure(error, targetRef === ASSISTANT_TARGET_REF);
+  if (result.kind === 'stopped') return { kind: 'stopped', message: timelineCopy.runStopped };
+  if (result.kind === 'unknown') return { kind: 'unknown', message: timelineCopy.sendUnknown };
+  if (checking)
+    return {
+      kind: 'unknown',
+      message: `We couldn't check the original message. ${result.reason ?? 'Check your access and connection.'} Delivery is still unknown.`,
+    };
+  const code = error instanceof ApiCallError ? error.code : null;
+  if (code === 'thread_busy')
+    return { kind: 'kept', message: result.reason ?? timelineCopy.keepDraft };
+  const fallback =
+    code === 'context_permission_denied'
+      ? timelineCopy.policyRefuses
+      : code === 'policy_admission_unavailable'
+        ? timelineCopy.policyUnusable
+        : 'The message was not sent. Check the recipient and model.';
+  return { kind: 'refused', message: result.reason ?? fallback };
 }
 
 /** "Updated N min ago" after three missed refreshes. Otherwise nothing. */

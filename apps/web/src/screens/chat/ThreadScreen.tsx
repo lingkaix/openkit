@@ -1,9 +1,9 @@
-import { ApiCallError } from '@openkit/core-client';
 import { useMutationState } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { usePersistentNavigation } from '../../app/AppShell';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { operationFailure } from '../../app/operation-failure';
 import {
   ActionButton,
   Button,
@@ -18,11 +18,9 @@ import {
   Modal,
   Skeleton,
   StatusLight,
-  submitCurrentComposerDraft,
   TextField,
 } from '../../primitives';
 import { StopRunButton } from '../../primitives/StopRunButton';
-import { useSteerController } from '../../primitives/steer-context';
 import { useArtifacts, useArtifactVersion } from '../artifacts/data';
 import { type GoalView, useGoalView } from '../goal/data';
 import { PartOfGoal } from '../goal/PartOfGoal';
@@ -53,7 +51,7 @@ import {
 import type { GoalMentionDelivery } from './ItemView';
 import { ThreadStream } from './ThreadStream';
 import { timelineCopy } from './timeline/copy';
-import { classifySendFailure } from './timeline/degraded';
+import { sendFailure } from './timeline/degraded';
 import { composerDraftKey, seededComposerDraft } from './timeline/draft-undo';
 import { contentAdmitted, historyModeForHref, turnIdFromSearch } from './timeline/navigation-state';
 import { useTimelineSheets } from './timeline/PhoneChrome';
@@ -295,20 +293,14 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       : undefined;
   const submissionFailureKind =
     submission?.status === 'error'
-      ? classifySendFailure(submission.error, submission.variables?.draft.targetRef)
+      ? sendFailure(
+          submission.error,
+          submission.variables?.draft.targetRef,
+          submission.variables?.checking
+        ).kind
       : undefined;
-  const newTurnHeld = useSteerController()?.live != null;
-  // Holds the unknown request across the pending Check. The mutation itself is pending
-  // then, so its error class cannot keep the freeze. A later unknown error restores it.
-  const [exactRetryRequestId, setExactRetryRequestId] = useState<string | null>(null);
   const cancelledRequestId =
-    submission?.status === 'error' &&
-    submission.variables?.draft.targetRef === 'internal-role:assistant' &&
-    submission.error instanceof ApiCallError &&
-    submission.error.status === 499 &&
-    submission.error.code === 'provider_call_aborted'
-      ? submission.variables.draft.requestId
-      : undefined;
+    submissionFailureKind === 'stopped' ? submission?.variables?.draft.requestId : undefined;
   useEffect(() => {
     if (
       !submission ||
@@ -348,12 +340,15 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const archiveState = useMutationState({
     filters: { exact: true, mutationKey: chatKeys.archiveMutation },
     select: (mutation) => ({
+      error: mutation.state.error,
       status: mutation.state.status,
       variables: mutation.state.variables as { workspaceId: string; threadId: string } | undefined,
     }),
   }).findLast(
     (state) => state.variables?.workspaceId === workspaceId && state.variables.threadId === threadId
   );
+  const archiveFailure =
+    archiveState?.status === 'error' ? operationFailure(archiveState.error) : null;
   const interruptState = useMutationState({
     filters: { exact: true, mutationKey: chatKeys.interruptMutation },
     select: (mutation) => ({
@@ -448,21 +443,17 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
     const unknownRetry =
       submissionFailureKind === 'unknown' && original?.requestId === draft.requestId;
     const exactDraft = unknownRetry && original ? original : draft;
-    if (unknownRetry) setExactRetryRequestId(exactDraft.requestId);
     const result = send.mutateAsync({
       workspaceId: workspaceId ?? '',
       threadId,
       draft: exactDraft,
+      checking: unknownRetry,
     });
     navigate(location.pathname, {
       replace: true,
       state: { submissionRequestId: exactDraft.requestId },
     });
-    try {
-      await result;
-    } finally {
-      if (unknownRetry) setExactRetryRequestId(null);
-    }
+    await result;
   }
 
   if (workspaces.isError && !openingShell) {
@@ -595,11 +586,19 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
               />
             </div>
           ) : null}
-          {archiveState?.status === 'error' && archiveState.variables ? (
+          {archiveFailure && archiveState?.variables ? (
             <div className="border-b border-separator px-6 py-3">
               <InlineAlert
-                message="Couldn't archive this thread."
-                onRetry={() => archive.mutate(archiveState.variables!)}
+                message={
+                  archiveFailure.kind === 'refused'
+                    ? (archiveFailure.reason ?? "Couldn't archive this thread.")
+                    : "Couldn't confirm the archive. Check the Thread."
+                }
+                onRetry={
+                  archiveFailure.kind === 'unknown'
+                    ? () => archive.mutate(archiveState.variables!)
+                    : undefined
+                }
               />
             </div>
           ) : null}
@@ -755,18 +754,14 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     error={submission.error}
                     targetRef={submission.variables?.draft.targetRef}
                     requestId={submission.variables?.draft.requestId}
-                    onRetry={
-                      submissionFailureKind === 'unknown'
-                        ? () => {
-                            const draft = submission.variables?.draft;
-                            if (draft) void submitConversation(draft);
-                          }
-                        : newTurnHeld
-                          ? undefined
-                          : () => {
-                              submitCurrentComposerDraft();
-                            }
-                    }
+                    checking={submission.variables?.checking}
+                    onRetry={() => {
+                      const draft = submission.variables?.draft;
+                      if (draft)
+                        void submitConversation(draft).catch(() => {
+                          /* The mutation owns the error. */
+                        });
+                    }}
                     onEdit={() => {
                       document
                         .querySelector<HTMLTextAreaElement>('textarea[name="message"], textarea')
@@ -827,9 +822,10 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   }
                   cancelledRequestId={cancelledRequestId}
                   frozenRequestId={
-                    submissionFailureKind === 'unknown'
+                    submissionFailureKind === 'unknown' ||
+                    (submission?.status === 'pending' && submission.variables?.checking)
                       ? submission?.variables?.draft.requestId
-                      : (exactRetryRequestId ?? undefined)
+                      : undefined
                   }
                   completedRequestId={
                     submission?.status === 'success'
