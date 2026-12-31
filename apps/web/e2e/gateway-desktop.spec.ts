@@ -6,6 +6,7 @@ import {
   ConfigApplyResponseSchema,
   ConfigBundleApplyResponseSchema,
 } from '@openkit/app-api-schemas';
+import { createCoreClient } from '@openkit/core-client';
 import { expect, type Page, type Response, test } from '@playwright/test';
 import {
   type IsolatedWebStack,
@@ -113,6 +114,33 @@ async function configureBrowserOriginOnFreshServer(
     reason: 'Trust isolated Playwright web origin on fresh S2 server',
   });
 }
+
+test('saves configuration and sends a message without crypto.randomUUID', async ({ page }) => {
+  stack = await startIsolatedWebStack({ mode: 'local', withAssistant: true });
+  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const { items } = await client.operations['workspace.list']({});
+  const workspaceId = items.find(({ workspace }) => workspace.kind === 'personal')!.workspace.id;
+  const thread = await client.operations['thread.create']({ workspaceId, name: 'Assistant' });
+  await page.addInitScript(() => {
+    Object.defineProperty(crypto, 'randomUUID', { value: undefined });
+  });
+
+  await page.goto(`${stack.webUrl}/settings/configuration`);
+  const editor = page.getByRole('textbox', { name: 'Server runtime source', exact: true });
+  const current = JSON.parse(await editor.inputValue());
+  await editor.fill(JSON.stringify({ ...current, workDataCapture: { value: 'off' } }));
+  const applied = page.waitForResponse(operation('config.apply'));
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  expect.soft((await applied).status()).toBe(200);
+
+  await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
+  const message = page.getByRole('textbox', { name: 'Message' });
+  await expect(message).toBeVisible();
+  await message.fill('Please reply to this message.');
+  const submitted = page.waitForResponse(operation('conversation.submit'));
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  expect(await (await submitted).json()).toMatchObject({ outcome: 'answered' });
+});
 
 test('manages providers, keys, routes, persistence across reload, and conflicting saves on a fresh S2 Server', async ({
   page,

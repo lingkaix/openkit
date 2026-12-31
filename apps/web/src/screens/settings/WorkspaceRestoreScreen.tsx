@@ -1,5 +1,5 @@
 import type { WorkspaceRestorePreview, WorkspaceRestoreResult } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
+import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Disclosure, DisclosurePanel } from 'react-aria-components';
@@ -204,7 +204,7 @@ function RestoreForm() {
     const myEpoch = ++epochRef.current;
     setPendingAction('restore');
     setErrorMessage(null);
-    const requestId = restoreRequestId ?? crypto.randomUUID();
+    const requestId = restoreRequestId ?? createRequestId();
     setRestoreRequestId(requestId);
     try {
       const response = await client.operations['workspace.backup-restore']({

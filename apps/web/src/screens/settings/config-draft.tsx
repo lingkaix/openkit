@@ -4,7 +4,7 @@ import {
   sameConfigReadSet,
   selectReviewedWriteReadSet,
 } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
 import { type QueryKey, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ParseError, parse as parseJsonc } from 'jsonc-parser';
 import {
@@ -134,13 +134,6 @@ export function configScopeLabel(scopeKind: ConfigScopeKind): string {
     case 'user':
       return 'Personal';
   }
-}
-
-function createConfigRequestId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `cfg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
 }
 
 export function configDocumentVersion(kind: ConfigKindId): 1 | 2 {
@@ -1008,7 +1001,7 @@ export class SettingsChangeStore {
       throw new UnfinishedSettingsChangeError(changeId, prev.change.label);
     }
     const frozen: FrozenSettingsChange =
-      input.kind === 'config-write' ? { ...input, requestId: createConfigRequestId() } : input;
+      input.kind === 'config-write' ? { ...input, requestId: createRequestId() } : input;
     const unfinished = this.findUnfinishedChangeForKeys(targetKeysForChange(frozen));
     if (unfinished) {
       throw new UnfinishedSettingsChangeError(unfinished.changeId, unfinished.label);

@@ -1,4 +1,5 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
+import { createRequestId } from '@openkit/core-client';
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -77,7 +78,7 @@ function StartDialog({
 }
 
 function retainedRequestId(slot: { current: string | null }): string {
-  if (!slot.current) slot.current = crypto.randomUUID();
+  if (!slot.current) slot.current = createRequestId();
   return slot.current;
 }
 
@@ -599,7 +600,7 @@ export function NewGoalDialog({
         permission.enabled && permission.delegation ? permission.delegation : undefined;
       const createSignature = JSON.stringify({ workspaceId: origin, intent });
       if (createSlot.current?.signature !== createSignature) {
-        createSlot.current = { signature: createSignature, id: crypto.randomUUID() };
+        createSlot.current = { signature: createSignature, id: createRequestId() };
       }
       const reviseSignature = JSON.stringify({
         workspaceId: origin,
@@ -607,7 +608,7 @@ export function NewGoalDialog({
         delegation: baseDelegation,
       });
       if (reviseSlot.current?.signature !== reviseSignature) {
-        reviseSlot.current = { signature: reviseSignature, id: crypto.randomUUID() };
+        reviseSlot.current = { signature: reviseSignature, id: createRequestId() };
       }
       const result = await createGoalWithOptionalPermission(client, {
         workspaceId: origin,

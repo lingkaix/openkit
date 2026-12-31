@@ -328,20 +328,21 @@ describe('HTTP error parsing, request identity, and sharing error helpers', () =
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
     );
 
-    const originalCrypto = globalThis.crypto;
+    const uuidDescriptor = Object.getOwnPropertyDescriptor(crypto, 'randomUUID');
+    const random = vi.spyOn(Math, 'random').mockImplementation(() => {
+      throw new Error('Request IDs require browser randomness');
+    });
     try {
-      Object.defineProperty(globalThis, 'crypto', {
-        value: undefined,
-        configurable: true,
-      });
-      expect(createRequestId()).toMatch(
+      Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true });
+      const first = createRequestId();
+      expect(first).toMatch(
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
       );
+      expect(createRequestId()).not.toBe(first);
     } finally {
-      Object.defineProperty(globalThis, 'crypto', {
-        value: originalCrypto,
-        configurable: true,
-      });
+      random.mockRestore();
+      if (uuidDescriptor) Object.defineProperty(crypto, 'randomUUID', uuidDescriptor);
+      else Reflect.deleteProperty(crypto, 'randomUUID');
     }
   });
 

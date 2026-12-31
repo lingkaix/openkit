@@ -5,7 +5,7 @@ import {
   VaultGrantRequestTermsSchema,
   type VaultGrantRequestView,
 } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
+import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
@@ -173,7 +173,7 @@ export function VaultGrantRequestsPanel({
           await client.operations['vault.grant-request']({
             workspaceId,
             threadId,
-            requestId: crypto.randomUUID(),
+            requestId: createRequestId(),
             terms: input.terms,
           });
         else

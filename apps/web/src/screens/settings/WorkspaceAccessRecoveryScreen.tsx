@@ -1,4 +1,4 @@
-import { ApiCallError } from '@openkit/core-client';
+import { ApiCallError, createRequestId } from '@openkit/core-client';
 import type { RecoverWorkspaceAccessRequest } from '@openkit/protocol/retained';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
@@ -120,7 +120,7 @@ function RecoveryForm() {
       workspaceId,
       request: {
         action,
-        requestId: crypto.randomUUID(),
+        requestId: createRequestId(),
         expectedRegistryRevision: summary.registryRevision,
       },
     });

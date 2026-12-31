@@ -16,6 +16,7 @@ In Vault, My secrets manages personal items, Workspace shares, and withdrawal. A
 - A new sign-in starts with fresh data. The [account provider](src/screens/account/AccountScope.tsx) gives each visit its own query client and page state. During a connection loss, the page keeps unsent text and files. An account change in another tab briefly disconnects the page while the browser checks the result. When the browser confirms a different account, it clears the previous person’s Workspace selection, completion preference and notice history once. Other tabs start fresh visits and keep the new person’s choices. Returning to the page checks the account in the background. Each Workspace read names its Workspace in the query key.
 - Administration and the composer share [one Sandbox list per Workspace](src/screens/chat/data.ts). The composer adds names from the Threads the person can see.
 - Secret input stays in component state until it is sent. It never enters a query cache, a mutation cache, browser storage or a URL.
+- Web uses `createRequestId()` from `@openkit/core-client` for fresh request IDs, including when the browser lacks `crypto.randomUUID`.
 - An unknown result of a command is shown as unknown. A retry repeats the same request identity; the app never repeats a command on its own to refresh a view.
 
 The Thread feed shows who a Goal entry addresses, using “To you” for the current viewer. This label makes no claim about delivery or reading.

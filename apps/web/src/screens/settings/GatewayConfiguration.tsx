@@ -2,7 +2,7 @@ import {
   ProviderApiKeyProfileIdSchema,
   type ProviderRegistryEntry,
 } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { applyEdits, getNodeValue, modify, type ParseError, parse, parseTree } from 'jsonc-parser';
@@ -1423,7 +1423,7 @@ function parseStrictPresetTier(content: string, tier: string): StructuredPresetR
     const displayProvider = String(projectSafeValue(rawProvider));
     const displayModel = String(projectSafeValue(rawModel));
     rows.push({
-      key: crypto.randomUUID(),
+      key: createRequestId(),
       rawProvider,
       rawModel,
       displayProvider,
@@ -1548,7 +1548,7 @@ function PresetTierEditor({
             onChange([
               ...rows,
               {
-                key: crypto.randomUUID(),
+                key: createRequestId(),
                 rawProvider: '',
                 rawModel: '',
                 displayProvider: '',
@@ -1599,7 +1599,7 @@ function RouteChainEditor({
   // moves with it, and is not written into the route JSON.
   const keysFor = (count: number) => {
     const keys = rowKeys.current;
-    while (keys.length < count) keys.push(crypto.randomUUID());
+    while (keys.length < count) keys.push(createRequestId());
     if (keys.length > count) keys.splice(count);
     return keys;
   };
@@ -1701,7 +1701,7 @@ function RouteChainEditor({
           variant="secondary"
           isDisabled={disabled}
           onPress={() => {
-            keysFor(routes.length).push(crypto.randomUUID());
+            keysFor(routes.length).push(createRequestId());
             commit([...routes, { id: '', providerProfileId: '', providerModel: '' }]);
           }}
         >

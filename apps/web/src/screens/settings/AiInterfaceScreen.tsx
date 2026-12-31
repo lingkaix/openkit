@@ -3,7 +3,7 @@ import {
   ProviderApiKeyProfileIdSchema,
   type ProviderSubscriptionResetResponse,
 } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -1647,7 +1647,7 @@ function CodexSubscriptionControls({
   const useReset = useMutation({
     mutationFn: async () => {
       if (!redeemRequestIdRef.current) {
-        redeemRequestIdRef.current = crypto.randomUUID();
+        redeemRequestIdRef.current = createRequestId();
       }
       return client.operations['provider-subscription.account-use-reset']({
         subscriptionProviderId: providerId,

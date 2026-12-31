@@ -1,4 +1,5 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
+import { createRequestId } from '@openkit/core-client';
 import {
   MAX_ARTIFACT_FILE_BYTES,
   REASONING_EFFORT_LEVELS,
@@ -277,7 +278,7 @@ export function Composer({
       : null
   );
   const [importFailed, setImportFailed] = useState(false);
-  const [requestId, setRequestId] = useState(() => initialDraft?.requestId ?? crypto.randomUUID());
+  const [requestId, setRequestId] = useState(() => initialDraft?.requestId ?? createRequestId());
   const valueRef = useRef(value);
   const requestIdRef = useRef(requestId);
   const sentDraftRef = useRef<{ requestId: string; input: string } | null>(null);
@@ -432,7 +433,7 @@ export function Composer({
     setEffortChoice(null);
     setEffortSubmitted(false);
     setImportFailed(false);
-    setRequestId(crypto.randomUUID());
+    setRequestId(createRequestId());
   }
 
   function undoDiscard() {
@@ -488,7 +489,7 @@ export function Composer({
     setEffortChoice(null);
     setEffortSubmitted(false);
     setDraftUndo(null);
-    const nextId = crypto.randomUUID();
+    const nextId = createRequestId();
     requestIdRef.current = nextId;
     valueRef.current = retained;
     setValue(retained);
@@ -621,7 +622,7 @@ export function Composer({
         artifactId: artifact.id,
         artifactVersion: artifact.version,
       })),
-      requestId: cancelledRequestId === requestId ? crypto.randomUUID() : requestId,
+      requestId: cancelledRequestId === requestId ? createRequestId() : requestId,
       ...(selectedEnvironment
         ? {
             workerStorageChoice: {
