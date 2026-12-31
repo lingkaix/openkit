@@ -268,6 +268,9 @@ async function workOn(from: WorkerSeed, { core, host }: Opened) {
           .filter(({ operation }: { operation: string }) => operation === 'tools/call')
           .map(({ status, errorCode }: Record<string, unknown>) => errorCode ?? status)
           .sort(),
+        callIds: capabilityCalls
+          .filter(({ operation }: { operation: string }) => operation === 'tools/call')
+          .map(({ id }: { id: string }) => id),
         used: usage.usageRecords.filter(ofThisTurn).length,
         statusOf: Object.fromEntries(
           capabilityCalls.map(({ id, status }: Record<string, string>) => [id, status])
@@ -371,7 +374,13 @@ it('A-PRT-104: a call that a person approved is named by its request alone', asy
 });
 
 // Read the admission of each exact call after the test Core has stopped.
-async function expectBaseline(core: Core, userId: string, callIds: string[]) {
+async function expectBaseline(
+  core: Core,
+  userId: string,
+  callIds: string[],
+  /** The messages of these calls. No proof may repeat one. */
+  sent: readonly string[]
+) {
   const { dataRoot } = core;
   try {
     expect(callIds.length).toBeGreaterThan(0);
@@ -393,7 +402,7 @@ async function expectBaseline(core: Core, userId: string, callIds: string[]) {
         auditEventId: expect.any(String),
       });
       expect(JSON.stringify(proof)).not.toContain(SECRET);
-      expect(JSON.stringify(proof)).not.toContain('listed');
+      for (const message of sent) expect(JSON.stringify(proof)).not.toContain(message);
     }
   } finally {
     await shutdownCoreStorageClient(dataRoot, { drain: true });
@@ -510,7 +519,7 @@ it('shows each call of the server once in the Thread, with how it ended and what
   await endOfTask(core, host, task, owner);
   expect(await shownIn(core, task)).toEqual(shown);
   await core.stop();
-  await expectBaseline(core, owner.userId, completed);
+  await expectBaseline(core, owner.userId, completed, ['hello', token, 'a'.repeat(100), 'hunter2']);
 });
 
 /** The decisions about one call that a person of the Workspace can list. */
@@ -533,7 +542,7 @@ it('permission.workspace-list: a call that fails for another reason than Policy 
   };
   // This comes first: a Turn asks for the list once, and keeps it.
   listFails = true;
-  const notFound = await failed('discover', 'discover-fail');
+  const notFound = await failed('find me', 'discover-fail');
   listFails = false;
   const badArguments = await failed(7, 'bad-args', 'mcp-invalid-arguments');
   await bind(core, { enabled: false });
@@ -547,7 +556,7 @@ it('permission.workspace-list: a call that fails for another reason than Policy 
     expect(await decisionsAbout(core, owner.session, id)).toEqual([]);
   }
   await stopCores();
-  await expectBaseline(core, owner.userId, [badArguments, notFound]);
+  await expectBaseline(core, owner.userId, [badArguments, notFound], ['find me']);
   const { dataRoot } = core;
   try {
     expect(
@@ -602,13 +611,13 @@ it('permission.workspace-list: a call that a Policy saved meanwhile refuses leav
       )
     );
   };
-  expect(await call(changing.worker, 'changed', 'policy-changed')).toMatchObject({
+  expect(await call(changing.worker, 'say it later', 'policy-changed')).toMatchObject({
     isError: true,
     structuredContent: { code: 'tool_unavailable' },
   });
   whenListing = undefined;
-  expect(received).not.toContain('changed');
-  const changedId = idOf(changing.worker, 'policy-changed', 'changed');
+  expect(received).toEqual([]);
+  const changedId = idOf(changing.worker, 'policy-changed', 'say it later');
   expect((await changing.calls()).ends).toHaveLength(1);
   const changedRows = await decisionsAbout(changing.core, changing.owner.session, changedId);
   expect(changedRows).toHaveLength(1);
@@ -627,7 +636,7 @@ it('permission.workspace-list: a call that a Policy saved meanwhile refuses leav
   expect(changedRows[0]?.policySnapshotId).not.toBe('unknown');
   expect(changedRows[0]?.policySnapshotId).not.toBe(initialRevision);
   await stopCores();
-  await expectBaseline(changing.core, changing.owner.userId, [changedId]);
+  await expectBaseline(changing.core, changing.owner.userId, [changedId], ['say it later']);
 });
 
 it('says that nobody knows what became of a call during which Core stopped', async () => {
@@ -847,6 +856,7 @@ describe('a Tool that Policy prohibits', () => {
     ]);
     // A governed result leads to the real decision that the person can open.
     const { causationId } = declined[0];
+    expect((await refusing.calls()).callIds).toEqual([causationId]);
     expect(await decisionsAbout(refusing.core, refusing.owner.session, causationId)).toMatchObject([
       {
         decisionId: page[0].policy.permissionDecisionId,
@@ -1264,7 +1274,7 @@ it('records the Policy revision that refused a gate saved while the Tool list wa
   expect(later?.policySnapshotId).toBe(deciding?.policySnapshotId);
   expect(later?.policySnapshotId).not.toBe(initialRevision);
   await stopCores();
-  await expectBaseline(changing.core, changing.owner.userId, [gated.id]);
+  await expectBaseline(changing.core, changing.owner.userId, [gated.id], ['gated-later']);
 });
 
 it('stops a running Worker from using a server that an administrator changed', async () => {
