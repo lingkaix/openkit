@@ -2,6 +2,8 @@ import { mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  OPERATION_DEFINITIONS,
+  operationHttpPath,
   ThreadTimelineResponseSchema,
   type TimelineItem,
   type TimelineRunEntry,
@@ -339,6 +341,27 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
         status: 200,
         contentType: 'application/json',
         body: JSON.stringify(payload),
+      });
+    });
+    // Only this window's synthetic messages are absent from Core.
+    const messageIds = new Set(turns.map(({ itemId }) => itemId));
+    await page.route(`**${operationHttpPath('thread.read-state')}`, async (route) => {
+      const definition = OPERATION_DEFINITIONS['thread.read-state'];
+      const input = definition.inputSchema.parse(route.request().postDataJSON());
+      if (
+        input.workspaceId !== workspaceId ||
+        input.threadId !== threadId ||
+        !input.itemIds?.length ||
+        !input.itemIds.every((id) => messageIds.has(id))
+      ) {
+        return route.fallback();
+      }
+      await route.fulfill({
+        json: definition.outputSchema.parse({
+          scope: 'window',
+          readItemIds: input.itemIds,
+          unreadItemIds: [],
+        }),
       });
     });
     await page.route('**/api/app/operations/thread.dashboard', async (route) => {
