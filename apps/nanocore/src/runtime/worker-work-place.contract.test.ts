@@ -1,6 +1,6 @@
 // openkit-test-platform: posix
 import { sha256Hex } from '@openkit/protocol/digest';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { EMPTY_DIRECTORY } from '../files/workspace-collect-wire.js';
 import { arrangePolicy, switchOf } from '../test-support/conversation-policy.js';
 import {
@@ -25,6 +25,7 @@ import {
   type WorkerTask,
   type WorkerTurn,
 } from '../test-support/outside-host.js';
+import { sharedWorkers } from '../test-support/worker-tools.js';
 
 /*
  * What a Worker works on: its directory, the repository of the Workspace, and the conversation that the
@@ -176,30 +177,8 @@ const directoryOf = ({ package: { extensions } }: WorkerTurn): string =>
 const storageOf = ({ place }: WorkerTurn): string => place.spec.storage.storageRef;
 const resumeOf = ({ place }: WorkerTurn) => place.session.resume;
 
-/**
- * One Core with one Host for the cases of a group. Each case works in Threads of its own, and finds the
- * Host as it was at first. A case that starts Core again, or gives the Host another size, opens its own.
- */
-function sharedWorkers() {
-  let opened: Awaited<ReturnType<typeof openWorkers>>;
-  let atFirst: Partial<OutsideHost>;
-  beforeAll(async () => {
-    opened = await openWorkers(seed);
-    const { answer, collected, conversesAtStart, creates, image, worker } = opened.host;
-    atFirst = { answer, collected, conversesAtStart, creates, image, worker };
-  });
-  beforeEach(() => {
-    const { host } = opened;
-    expect(host.failure).toBeUndefined();
-    Object.assign(host, atFirst);
-    host.turns.length = 0;
-    host.commands.length = 0;
-  });
-  return () => opened;
-}
-
 describe('the directory of a Worker', () => {
-  const workers = sharedWorkers();
+  const { opened: workers } = sharedWorkers(() => seed);
 
   it('is the one whose files Core collects', async () => {
     const { core, host } = workers();
@@ -243,7 +222,7 @@ describe('the directory of a Worker', () => {
 });
 
 describe('the conversation of a Thread', () => {
-  const workers = sharedWorkers();
+  const { opened: workers } = sharedWorkers(() => seed);
 
   it.each([true, false])(
     'goes on in the same directory with each later Task (known at the start: %s)',
@@ -330,7 +309,7 @@ describe('the conversation of a Thread', () => {
 });
 
 describe('the storage of a Thread', () => {
-  const workers = sharedWorkers();
+  const { opened: workers } = sharedWorkers(() => seed);
 
   /** The next image has one more directory that stays, or it is the ordinary image again. */
   const useImage = (host: OutsideHost, ...more: string[]) => {
@@ -512,7 +491,7 @@ describe('the storage of a Thread', () => {
 });
 
 describe('the repository of a Workspace', () => {
-  const workers = sharedWorkers();
+  const { opened: workers } = sharedWorkers(() => seed);
 
   it('is checked out in the directory of the Worker at the attached commit', async () => {
     const { core, host } = await openWorkers(seed);

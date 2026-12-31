@@ -30,7 +30,6 @@ import {
   endOfTask,
   eventually,
   openBeforeTheHost,
-  openWorkers,
   readTask,
   seedWorkers,
   startTask,
@@ -42,7 +41,7 @@ import {
 } from '../test-support/outside-host.js';
 import { openOperator, registerTool } from '../test-support/stored-credentials.js';
 import { openWorkersWithSecrets, SECRET_FILE } from '../test-support/worker-secret.js';
-import { restrictTool } from '../test-support/worker-tools.js';
+import { restrictTool, runWorker, sharedWorkers } from '../test-support/worker-tools.js';
 
 /*
  * What a Worker can do with a tool server that an administrator registered for the team.
@@ -240,17 +239,19 @@ async function bind(core: Core, change: Readonly<Record<string, unknown>>) {
 
 const resultOf = ({ text }: { readonly text: string }) => JSON.parse(text).result;
 
-type Opened = Awaited<ReturnType<typeof openWorkers>>;
-
-/** Starts Workers on an open Core. Each runs until the test ends it. */
-async function workOn(from: WorkerSeed, { core, host }: Opened) {
-  const { workspaceId, owner } = from.team;
-  host.worker = (turn) => turn.start();
+/** The first Worker of a case, a way to start more, and what Core recorded about the calls of its Turn. */
+function withRecords({
+  core,
+  host,
+  task,
+  worker,
+  owner,
+  workspaceId,
+}: Awaited<ReturnType<typeof runWorker>>) {
   const start = async () => {
-    const task = await startTask(core, workspaceId, owner);
-    return { task, worker: await workerTurn(host, task) };
+    const next = await startTask(core, workspaceId, owner);
+    return { task: next, worker: await workerTurn(host, next) };
   };
-  const { task, worker } = await start();
   const ofThisTurn = ({ turnId }: { turnId: string | null }) => turnId === task.turnId;
   return {
     core,
@@ -281,29 +282,12 @@ async function workOn(from: WorkerSeed, { core, host }: Opened) {
 }
 
 /** A Worker on a Core of its own. */
-const running = async (from = seed) => workOn(from, await openWorkers(from));
+const running = async (from = seed) => withRecords(await runWorker(from));
 
-/** One Core for the cases of a group. Each case has a Worker in a new Thread, which ends with the case. */
+/** One Core for the cases of a group. */
 function sharedCore(from: () => WorkerSeed | Promise<WorkerSeed>) {
-  let used: WorkerSeed;
-  let opened: Opened;
-  let last: Awaited<ReturnType<typeof workOn>> | undefined;
-  beforeAll(async () => {
-    used = await from();
-    opened = await openWorkers(used);
-  });
-  afterEach(async () => {
-    const ending = last;
-    last = undefined;
-    if (!ending) return;
-    accepted(await ending.worker.finish());
-    await endOfTask(ending.core, ending.host, ending.task, ending.owner);
-    expect(ending.host.failure).toBeUndefined();
-  });
-  return async () => {
-    last = await workOn(used, opened);
-    return last;
-  };
+  const { run } = sharedWorkers(from);
+  return async () => withRecords(await run());
 }
 
 const namesOf = async (worker: WorkerTurn) => {

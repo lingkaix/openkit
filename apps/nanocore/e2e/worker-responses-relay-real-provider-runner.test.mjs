@@ -487,6 +487,13 @@ function assertExclusiveSecretSafeCliFailure(evidenceDir, expected, prohibited =
   return { evidenceText, failure };
 }
 
+/** Time for the stand-in child that never ends by itself; it is meant to run out. */
+const HUNG_STAND_IN_DEADLINE_MS = 80;
+/** Time for a stand-in child that ends by itself; starting its process on a busy machine must fit in. */
+const ENDING_STAND_IN_DEADLINE_MS = 30_000;
+/** Time beyond the supervisor's own deadline before the fixture calls the supervisor stuck. */
+const SUPERVISOR_SETTLE_MS = 10_000;
+
 /**
  * Runs one exported CLI supervisor invocation against a detached stand-in child.
  *
@@ -502,6 +509,7 @@ async function runRelayCliStandIn(kind, verify, options = {}) {
   const evidenceDir = join(tempRoot, 'evidence');
   /** @type {import('node:child_process').ChildProcess | undefined} */
   let standInChild;
+  const timeoutMs = kind === 'timeout' ? HUNG_STAND_IN_DEADLINE_MS : ENDING_STAND_IN_DEADLINE_MS;
   const kills = [];
   const spawnProcess = (_command, _args, options) => {
     standInChild = spawn(process.execPath, ['-e', relayCliStandInSource(kind)], {
@@ -527,14 +535,14 @@ async function runRelayCliStandIn(kind, verify, options = {}) {
         killProcess,
         spawnProcess,
         stdout: () => {},
-        timeoutMs: 80,
+        timeoutMs,
       }),
-      800
+      timeoutMs + SUPERVISOR_SETTLE_MS
     );
     assert.equal(
       outcome.fixtureTimedOut,
       false,
-      `CLI ${kind} child did not settle within the injected short timeout`
+      `CLI ${kind} child did not settle within the injected timeout`
     );
     await verify({ evidenceDir, kills, outcome, standInChild });
   } finally {

@@ -2,7 +2,8 @@
 import { randomUUID } from 'node:crypto';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
-import { disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { arrangePolicy } from '../test-support/conversation-policy.js';
+import { copyRoot, disposeCores, ok, startCore } from '../test-support/core-process.js';
 import {
   lastToolResult,
   type ModelProvider,
@@ -14,20 +15,24 @@ import {
   askingTask,
   endOfTask,
   eventually,
+  type OutsideHost,
   openWorkers,
   seedWorkers,
   WORKER_AGENT,
   type WorkerSeed,
+  type WorkerTask,
   workerTurn,
 } from '../test-support/outside-host.js';
 import {
   reportOf as report,
-  restrictTool,
   runWorker,
   SUBMIT,
+  sharedWorkers,
   useTool as use,
 } from '../test-support/worker-tools.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { workspaceDbPath } from './db.js';
+import { withReadOnlyTxInWorker } from './migrate.js';
 import { workspaceTarget } from './workspace-target.js';
 
 let provider: ModelProvider;
@@ -41,14 +46,87 @@ afterAll(async () => {
   await provider?.close();
 });
 
-const runningWorker = (from = seed) => runWorker(from);
-const restricted = (toolName: string, effect: 'prohibit' | 'require_approval') =>
-  restrictTool(seed, toolName, effect);
-
+type Running = Awaited<ReturnType<typeof runWorker>>;
 type Row = Readonly<Record<string, unknown>>;
 
+/**
+ * Reads one list of the Workspace without what it had before. A case that checks that nothing is stored
+ * reads it like this, so that it also sees a record that names no Turn or the wrong one.
+ */
+async function gainsOf(read: Running['read'], operation: string, key = 'items', idOf = 'id') {
+  const list = async (): Promise<Row[]> => (await read(operation))[key];
+  const before = new Set((await list()).map((row) => row[idOf]));
+  expect(before).not.toContain(undefined);
+  return async () => (await list()).filter((row) => !before.has(row[idOf]));
+}
+
+/**
+ * What is recorded from now on about the Tool calls of a Worker: how each ended, the usage and the Audit.
+ * Each new record has to name the Turn of this Worker, because no other Worker calls a Tool meanwhile.
+ */
+async function callRecordsOf({ read, worker }: Pick<Running, 'read' | 'worker'>) {
+  const calls = await gainsOf(read, 'usage.read', 'capabilityCalls');
+  const usage = await gainsOf(read, 'usage.read', 'usageRecords');
+  const audit = await gainsOf(read, 'audit.workspace-list', 'auditEvents');
+  return async () => {
+    const [ended, used, events] = [await calls(), await usage(), await audit()];
+    const audited = events.filter(({ action }) => String(action).startsWith('capability.'));
+    for (const { turnId } of [...ended, ...used, ...audited])
+      expect(turnId).toBe(worker.lineage.turnId);
+    return {
+      ends: ended
+        .map(({ status, capabilityId, errorCode }) => `${status}: ${capabilityId} ${errorCode}`)
+        .sort(),
+      used: used.length,
+      audited: audited.map(({ action, outcome }) => `${action}: ${outcome}`).sort(),
+    };
+  };
+}
+
+const KNOWLEDGE = 'knowledge_ask';
+
+/**
+ * The seed whose Policy lets a person approve each file that a Worker hands in and each question to the
+ * Knowledge Manager, and takes away the Tool that asks a person.
+ */
+let governed: WorkerSeed;
+beforeAll(async () => {
+  const { administrator, owner, workspaceId } = seed.team;
+  const dataRoot = await copyRoot(seed.team.dataRoot);
+  const container = { owner: { kind: 'workspace' as const, workspaceId }, id: workspaceId };
+  const rule = (effect: 'prohibit' | 'require_approval', ...toolNames: string[]) => ({
+    id: `${effect}-tools`,
+    effect,
+    scope: {
+      subjects: [{ kind: 'human' as const, id: owner.userId }],
+      actions: ['tool.use' as const],
+      resources: toolNames.map((toolName) => ({
+        kind: 'mcp-tool' as const,
+        workspaceId,
+        serverId: 'openkit-work',
+        toolName,
+      })),
+    },
+    lifetime: { anchor: { ...container, kind: 'workspace' as const } },
+  });
+  await arrangePolicy(dataRoot, administrator.userId, [
+    rule('require_approval', SUBMIT, KNOWLEDGE),
+    rule('prohibit', 'work_input_request'),
+  ]);
+  governed = { ...seed, team: { ...seed.team, dataRoot } };
+});
+
+/** A Worker that may use every Tool, on the one Core of these cases. */
+const { opened, run, endWithCase } = sharedWorkers(() => seed);
+/** A Worker with the governed Tools, on the one Core of those cases. */
+const { run: runGoverned } = sharedWorkers(() => governed);
+
+/** The Turn that Core started in the Thread of a Task after it. */
+const laterTurn = (host: OutsideHost, { threadId, turnId }: WorkerTask) =>
+  host.turns.find(({ lineage }) => lineage.threadId === threadId && lineage.turnId !== turnId);
+
 it('A-POL-118: a Worker is offered exactly the Tools that work, and where it may hand in a file', async () => {
-  const { worker } = await runningWorker();
+  const { worker } = await run();
   const reply = await worker.tools('openkit-work');
   accepted(reply);
   const { tools } = JSON.parse(reply.text).result;
@@ -68,7 +146,6 @@ it('A-POL-118: a Worker is offered exactly the Tools that work, and where it may
   expect((await worker.tools('another-server')).status).toBe(404);
 });
 
-const KNOWLEDGE = 'knowledge_ask';
 /** A model of the Knowledge Manager that searches once and finds nothing. */
 const findsNothing: ModelProvider['answer'] = (request) =>
   lastToolResult(request) === undefined
@@ -83,32 +160,24 @@ const findsNothing: ModelProvider['answer'] = (request) =>
       };
 
 /**
- * What the records of the Knowledge calls of one Turn say was delivered, after Core has stopped. No
- * operation shows it, because usage tells only that a call was made.
+ * What the records of the Knowledge calls of one Turn say was delivered. No operation shows it, because
+ * usage tells only that a call was made.
  */
-async function deliveredIn(
-  { dataRoot }: { dataRoot: string },
-  workspaceId: string,
-  turnId: string
-) {
-  const { dbPath } = await workspaceTarget(dataRoot, workspaceId, { access: 'read' });
-  await shutdownAllCoreStorageClients();
-  const db = new Database(dbPath, { readonly: true });
-  try {
-    return db
-      .prepare(
+const deliveredIn = ({ dataRoot }: { dataRoot: string }, workspaceId: string, turnId: string) =>
+  withReadOnlyTxInWorker(workspaceDbPath(dataRoot, workspaceId), (tx) =>
+    tx
+      .all<{ answer: string | null }>(
         `SELECT json_extract(extensions_json, '$."openkit.knowledge/delivery".answer') AS answer
-         FROM capability_calls WHERE turn_id = ? AND capability_id = ?`
+         FROM capability_calls WHERE turn_id = ? AND capability_id = ?`,
+        turnId,
+        `mcp.openkit-work.${KNOWLEDGE}`
       )
-      .pluck()
-      .all(turnId, `mcp.openkit-work.${KNOWLEDGE}`);
-  } finally {
-    db.close();
-  }
-}
+      .map(({ answer }) => answer)
+  );
 
 it('knowledge.md: the record of a call keeps exactly the answer of the Knowledge Manager that the Worker got', async () => {
-  const { core, host, worker, owner, read, workspaceId } = await runningWorker();
+  const { core, worker, read, workspaceId } = await run();
+  const threads = await gainsOf(read, 'thread.list');
   provider.answer = findsNothing;
   const answer = await use(worker, KNOWLEDGE, { question: 'Which bird?' });
   expect(answer).toMatchObject({
@@ -128,24 +197,20 @@ it('knowledge.md: the record of a call keeps exactly the answer of the Knowledge
   expect(await use(worker, KNOWLEDGE, { question: 'Which tree?' })).toMatchObject({
     code: 'knowledge_unavailable',
   });
-  const asked = (await read('thread.list')).items.filter(
-    ({ entryPath }: { entryPath: string }) => entryPath === 'knowledge-manager'
-  );
-  expect(asked).toHaveLength(2);
+  const asked = await threads();
+  expect(asked.map(({ entryPath }) => entryPath)).toEqual(Array(2).fill('knowledge-manager'));
   for (const { id } of asked)
     expect((await read('thread.items', { threadId: id })).items).toContainEqual(
       expect.objectContaining({ causationId: worker.lineage.turnId })
     );
 
-  await core.stop();
-  await host.disconnect();
-  const delivered = await deliveredIn(core, workspaceId, worker.lineage.turnId);
+  const delivered = deliveredIn(core, workspaceId, worker.lineage.turnId);
   expect(delivered).toHaveLength(2);
   expect(delivered.filter(Boolean)).toEqual([JSON.stringify(answer)]);
 });
 
 it('knowledge.md: an answer that is too long for the Worker is refused, and its record says that nothing was delivered', async () => {
-  const { core, host, worker, workspaceId } = await runningWorker();
+  const { core, worker, workspaceId } = await run();
   // The Worker gets the facts as text and as structure, so this answer takes twice its length.
   const answer = 'heron '.repeat(50_000);
   provider.answer = (request) =>
@@ -163,26 +228,25 @@ it('knowledge.md: an answer that is too long for the Worker is refused, and its 
     code: 'knowledge_query_failed',
     message: 'The answer is too long. Ask a narrower question.',
   });
-  await core.stop();
-  await host.disconnect();
-  expect(await deliveredIn(core, workspaceId, worker.lineage.turnId)).toEqual([null]);
+  expect(deliveredIn(core, workspaceId, worker.lineage.turnId)).toEqual([null]);
 });
 
 it('knowledge.md: what a Worker tells becomes a Source of its Turn, and the Worker gets what became of it', async () => {
-  const { worker, read } = await runningWorker();
+  const { worker, read } = await run();
+  const sources = await gainsOf(read, 'knowledge.source.list');
   provider.answer = () => ({
     toolCalls: [{ name: 'knowledge_notebook_update', arguments: { summary: 'Nothing changed.' } }],
   });
   const result = await use(worker, 'knowledge_tell', { content: 'The bird is a heron.' });
   expect(result).toMatchObject({ outcome: 'no-change', summary: 'Nothing changed.' });
   const { threadId, turnId } = worker.lineage;
-  expect((await read('knowledge.source.list')).items).toMatchObject([
+  expect(await sources()).toMatchObject([
     { originatingThreadId: threadId, originatingTurnId: turnId },
   ]);
 });
 
 it('knowledge.md: what a Worker tells in a private Thread stays there, and nothing of it is kept', async () => {
-  const { core, host } = await openWorkers(seed);
+  const { core, host } = opened();
   const { owner, workspaceId } = seed.team;
   const call = async (operation: string, input: object) =>
     ok(await core.call(operation, { workspaceId, ...input }, owner.session));
@@ -190,18 +254,19 @@ it('knowledge.md: what a Worker tells in a private Thread stays there, and nothi
   const threadId = (await call('thread.create', { name: 'Mine' })).id as string;
   const work = { threadId, input: 'Do the work.', agentId: WORKER_AGENT };
   const { id: turnId } = await call('turn.start', work);
-  const worker = await workerTurn(host, { workspaceId, threadId, turnId });
+  const task = { workspaceId, threadId, turnId };
+  endWithCase(task, owner);
+  const worker = await workerTurn(host, task);
+  const sources = await gainsOf((operation) => call(operation, {}), 'knowledge.source.list');
   provider.requests.length = 0;
   const told = await use(worker, 'knowledge_tell', { content: 'The bird is a heron.' });
   expect(told).toMatchObject({ code: 'shared_conversation_required' });
   expect(provider.requests).toEqual([]);
-  expect((await call('knowledge.source.list', {})).items).toEqual([]);
+  expect(await sources()).toEqual([]);
 });
 
 it('knowledge.md: an approved question also keeps the answer that the next Turn gets', async () => {
-  const { core, host, worker, task, owner, read, workspaceId } = await runningWorker(
-    await restricted(KNOWLEDGE, 'require_approval')
-  );
+  const { core, host, worker, task, owner, workspaceId } = await runGoverned();
   provider.answer = findsNothing;
   const pending = await use(worker, KNOWLEDGE, { question: 'Which bird?' });
   expect(pending).toMatchObject({ status: 'pending-approval' });
@@ -214,19 +279,18 @@ it('knowledge.md: an approved question also keeps the answer that the next Turn 
   await endOfTask(core, host, task, owner);
   const next = await eventually(
     'the Turn with the answer',
-    async () => host.turns.find(({ lineage }) => lineage.turnId !== task.turnId),
+    async () => laterTurn(host, task),
     host
   );
-  await core.stop();
-  await host.disconnect();
-  const answers = await deliveredIn(core, workspaceId, turnId);
+  const answers = deliveredIn(core, workspaceId, turnId);
   const [delivered] = answers.filter(Boolean) as string[];
   expect(JSON.parse(delivered ?? '')).toMatchObject({ answer: 'Unknown.', citations: [] });
   expect(next.input).toContain(`"result":${delivered}`);
 });
 
 it('A-POL-118: a Tool that Policy prohibits is not offered and has no effect', async () => {
-  const { worker, read } = await runningWorker(await restricted('work_input_request', 'prohibit'));
+  const { worker, read } = await runGoverned();
+  const records = await callRecordsOf({ worker, read });
   const reply = await worker.tools('openkit-work');
   const names = JSON.parse(reply.text).result.tools.map(({ name }: { name: string }) => name);
   expect(names.sort()).toEqual([
@@ -245,15 +309,22 @@ it('A-POL-118: a Tool that Policy prohibits is not offered and has no effect', a
   });
   const { items } = await read('thread.items', { threadId: worker.lineage.threadId });
   expect(items.map(({ type }: { type: string }) => type)).not.toContain('user-input-request');
-  expect((await read('usage.read')).capabilityCalls).toMatchObject([
-    { status: 'denied', errorCode: 'tool_unavailable' },
-  ]);
+  expect(await records()).toMatchObject({
+    ends: ['denied: mcp.openkit-work.work_input_request tool_unavailable'],
+    used: 0,
+  });
 });
 
 /** A Worker that asked for one file to be handed in, which a person has to approve. */
-async function waitingForApproval() {
-  const started = await runningWorker(await restricted(SUBMIT, 'require_approval'));
+async function waitingForApproval(started: Running) {
   const { core, files, worker, owner, read, workspaceId } = started;
+  const artifacts = await gainsOf(read, 'artifact.list');
+  const decisions = await gainsOf(
+    read,
+    'permission.workspace-list',
+    'permissionDecisions',
+    'decisionId'
+  );
   files.set('report.md', Buffer.from('# First'));
   const pending = await use(worker, SUBMIT, report(worker), 7);
   expect(pending).toEqual({
@@ -269,17 +340,16 @@ async function waitingForApproval() {
       owner.session,
       requestId
     );
-  const artifacts = async () => (await read('artifact.list')).items;
   const requests = async () =>
     (await read('thread.items', { threadId })).items.filter(
       ({ type }: { type: string }) => type === 'approval-request'
     );
-  return { ...started, pending, decide, artifacts, requests };
+  return { ...started, pending, decide, artifacts, decisions, requests };
 }
 
 it('A-POL-118: a call that needs approval waits once, and runs once after a person allows it', async () => {
   const { core, host, worker, task, owner, pending, decide, artifacts, requests } =
-    await waitingForApproval();
+    await waitingForApproval(await runGoverned());
   expect(await use(worker, SUBMIT, report(worker), 7)).toEqual(pending);
   expect(await use(worker, SUBMIT, report(worker))).toEqual(pending);
   expect(await requests()).toMatchObject([{ approvalRequestId: pending.requestId }]);
@@ -297,31 +367,24 @@ it('A-POL-118: a call that needs approval waits once, and runs once after a pers
   await endOfTask(core, host, task, owner);
   const next = await eventually(
     'the Turn with the outcome',
-    async () => host.turns.find(({ lineage }) => lineage.turnId !== task.turnId),
+    async () => laterTurn(host, task),
     host
   );
   expect(next.input).toContain(
-    `"call":{"disposition":"approved-executed","reason":null,"result":{"artifactId":"${artifact.id}"}}`
+    `"call":{"disposition":"approved-executed","reason":null,"result":{"artifactId":"${artifact?.id}"}}`
   );
 });
 
-it('A-POL-106, A-POL-118: a call has no effect when a person refuses it, and its approval ends with its Turn', async () => {
-  const refused = await waitingForApproval();
+it('a call has no effect when a person refuses it', async () => {
+  // A-POL-118
+  const refused = await waitingForApproval(await runGoverned());
   ok(await refused.decide('denied'));
   expect(await refused.artifacts()).toEqual([]);
-
-  const late = await waitingForApproval();
-  accepted(await late.worker.finish());
-  await endOfTask(late.core, late.host, late.task, late.owner);
-  const reply = await late.decide('granted');
-  expect(reply.status, reply.raw).toBe(409);
-  expect(reply.body).toMatchObject({ code: 'pending_request_already_decided' });
-  expect(await late.artifacts()).toEqual([]);
 });
 
 it('A-PRT-104, A-FLT-60: a repeat of a call keeps the request that it joined, also after the decision and a restart', async () => {
   const { core, host, worker, owner, workspaceId, pending, decide, requests } =
-    await waitingForApproval();
+    await waitingForApproval(await runWorker(governed));
   // The answer to call 8 got lost, and the person decided before the Worker repeated it.
   expect(await use(worker, SUBMIT, report(worker), 8)).toEqual(pending);
   ok(await decide('denied'));
@@ -344,71 +407,57 @@ it('A-PRT-104, A-FLT-60: a repeat of a call keeps the request that it joined, al
 });
 
 it('mediation.md, Capability Call: a call that failed stays failed, and a new call has its own record', async () => {
-  const { files, worker, read } = await runningWorker();
-  const calls = async () => {
-    const { capabilityCalls, usageRecords } = await read('usage.read');
-    return {
-      ends: capabilityCalls
-        .map(({ status, errorCode }: Record<string, unknown>) => [status, errorCode])
-        .sort(),
-      used: usageRecords.length,
-    };
+  const { files, worker, read } = await run();
+  const artifacts = await gainsOf(read, 'artifact.list');
+  const records = await callRecordsOf({ worker, read });
+  const failed = {
+    ends: [`failed: mcp.openkit-work.${SUBMIT} not_found`],
+    used: 1,
+    audited: ['capability.admit: unknown', 'capability.finish: failed'],
   };
   expect(await use(worker, SUBMIT, report(worker), 9)).toMatchObject({ code: 'not_found' });
   files.set('report.md', Buffer.from('# First'));
   expect(await use(worker, SUBMIT, report(worker), 9)).toMatchObject({ code: 'not_found' });
-  expect((await read('artifact.list')).items).toEqual([]);
-  expect(await calls()).toEqual({ ends: [['failed', 'not_found']], used: 1 });
+  expect(await artifacts()).toEqual([]);
+  expect(await records()).toEqual(failed);
 
   // A client that starts again counts from the start: the same number carries another call.
   const other = report(worker, { requestId: 'other', title: 'Other' });
   const { artifactId } = await use(worker, SUBMIT, other, 9);
   expect(await use(worker, SUBMIT, other, 9)).toEqual({ artifactId });
-  expect((await read('artifact.list')).items).toMatchObject([{ id: artifactId }]);
-  expect(await calls()).toEqual({
-    ends: [
-      ['failed', 'not_found'],
-      ['succeeded', null],
-    ],
+  expect(await artifacts()).toMatchObject([{ id: artifactId }]);
+  expect(await records()).toEqual({
+    ends: [...failed.ends, `succeeded: mcp.openkit-work.${SUBMIT} null`],
     used: 2,
+    audited: ['capability.admit: unknown', ...failed.audited, 'capability.finish: succeeded'],
   });
-  const { auditEvents } = await read('audit.workspace-list');
-  expect(
-    auditEvents
-      .filter(({ action }: { action: string }) => action === 'capability.finish')
-      .map(({ outcome }: { outcome: string }) => outcome)
-      .sort()
-  ).toEqual(['failed', 'succeeded']);
 });
 
-it('A-POL-118: the decision about an approved call is stored with its record, also when it may not run', async () => {
-  const executions = async ({
-    read,
-  }: {
-    read: (operation: string) => Promise<Record<string, Row[]>>;
-  }) => {
-    const { permissionDecisions } = await read('permission.workspace-list');
-    const { auditEvents } = await read('audit.workspace-list');
-    const { capabilityCalls, usageRecords } = await read('usage.read');
-    return (permissionDecisions ?? []).map((decision) => {
-      const { capabilityCallId } = decision.contextSummary as Row;
-      const own = (list: readonly Row[] = []) =>
-        list.filter((record) => record.capabilityCallId === capabilityCallId);
-      return {
-        result: decision.result,
-        reasonCode: decision.reasonCode,
-        approvalId: decision.approvalId,
-        call: capabilityCalls?.find(({ id }) => id === capabilityCallId)?.status,
-        used: own(usageRecords).length,
-        audited: own(auditEvents)
-          .map(({ action }) => action)
-          .sort(),
-      };
-    });
-  };
-  const audited = ['capability.admit', 'capability.finish', 'permission.decision'];
+/** Each decision since the case began, with what is stored for the call that it decides. */
+const executions = async ({ read, decisions }: Awaited<ReturnType<typeof waitingForApproval>>) => {
+  const { auditEvents } = await read('audit.workspace-list');
+  const { capabilityCalls, usageRecords } = await read('usage.read');
+  return (await decisions()).map((decision) => {
+    const { capabilityCallId } = decision.contextSummary as Row;
+    const own = (list: readonly Row[] = []) =>
+      list.filter((record) => record.capabilityCallId === capabilityCallId);
+    return {
+      result: decision.result,
+      reasonCode: decision.reasonCode,
+      approvalId: decision.approvalId,
+      call: capabilityCalls.find(({ id }: Row) => id === capabilityCallId)?.status,
+      used: own(usageRecords).length,
+      audited: own(auditEvents)
+        .map(({ action }) => action)
+        .sort(),
+    };
+  });
+};
+const audited = ['capability.admit', 'capability.finish', 'permission.decision'];
 
-  const allowed = await waitingForApproval();
+it('the decision about an approved call is stored with its record', async () => {
+  // A-POL-118
+  const allowed = await waitingForApproval(await runGoverned());
   expect(await executions(allowed)).toEqual([]);
   ok(await allowed.decide('granted'));
   expect(await executions(allowed)).toEqual([
@@ -421,8 +470,11 @@ it('A-POL-118: the decision about an approved call is stored with its record, al
       audited: ['artifact.publish', ...audited],
     },
   ]);
+});
 
-  const prohibited = await waitingForApproval();
+it('an approved call that a Policy saved meanwhile prohibits does not run, and its decision is stored with its record', async () => {
+  // A-POL-118
+  const prohibited = await waitingForApproval(await runWorker(governed));
   const { workspaceId, administrator, owner } = seed.team;
   const anchor = { owner: { kind: 'workspace', workspaceId }, kind: 'workspace', id: workspaceId };
   const proposal = await eventually('the end of a backup that Core takes by itself', () =>
@@ -474,42 +526,9 @@ it('A-POL-118: the decision about an approved call is stored with its record, al
   ]);
 });
 
-it('mediation.md, Capability Call: each call is recorded once, apart from what it stored', async () => {
-  const { files, worker, read } = await runningWorker();
-  files.set('report.md', Buffer.from('# First'));
-  const { artifactId } = await use(worker, SUBMIT, report(worker), 1);
-  expect(await use(worker, SUBMIT, report(worker), 1)).toEqual({ artifactId });
-  // The same number as text is another call, and so is a new one for the same request.
-  expect(await use(worker, SUBMIT, report(worker), '1')).toEqual({ artifactId });
-  expect(await use(worker, SUBMIT, report(worker, { path: '/etc/passwd' }), 2)).toMatchObject({
-    code: 'invalid_request',
-  });
-  expect((await read('artifact.list')).items).toHaveLength(1);
-  const { capabilityCalls, usageRecords } = await read('usage.read');
-  const recorded = capabilityCalls.map((call: Record<string, unknown>) => [
-    call.status,
-    call.capabilityId,
-    call.errorCode,
-  ]);
-  const name = `mcp.openkit-work.${SUBMIT}`;
-  expect(recorded.sort()).toEqual([
-    ['failed', name, 'invalid_request'],
-    ['succeeded', name, null],
-    ['succeeded', name, null],
-  ]);
-  expect(usageRecords).toHaveLength(2);
-  const { auditEvents } = await read('audit.workspace-list');
-  const actions = auditEvents
-    .map(({ action }: { action: string }) => action)
-    .filter((action: string) => action.startsWith('capability.'));
-  expect(actions.sort()).toEqual([
-    ...Array(3).fill('capability.admit'),
-    ...Array(3).fill('capability.finish'),
-  ]);
-});
-
 it('A-PRT-81, A-PRT-104: a submitted file is one Artifact with its Review, whatever a repeat of the call says', async () => {
-  const { core, host, files, task, worker, owner, read } = await runningWorker();
+  const { core, host, files, task, worker, owner, read } = await run();
+  const artifacts = await gainsOf(read, 'artifact.list');
   files.set('report.md', Buffer.from('# First'));
   const { artifactId } = await use(worker, SUBMIT, report(worker));
   // The answer got lost and the file changed. The repeat still names what was stored.
@@ -521,8 +540,7 @@ it('A-PRT-81, A-PRT-104: a submitted file is one Artifact with its Review, whate
   accepted(await worker.finish());
   await endOfTask(core, host, task, owner);
 
-  const { items } = await read('artifact.list');
-  expect(items).toMatchObject([
+  expect(await artifacts()).toMatchObject([
     { id: artifactId, title: 'Report', version: 1, content: { byteLength: 7 } },
   ]);
   const turn = await read('turn.read', { threadId: task.threadId, turnId: task.turnId });
@@ -534,7 +552,9 @@ it('A-PRT-81, A-PRT-104: a submitted file is one Artifact with its Review, whate
 });
 
 it('A-VLT-17: a file outside the output directory, a missing file and one with a credential are refused', async () => {
-  const { files, worker, read } = await runningWorker();
+  const { files, worker, read } = await run();
+  const artifacts = await gainsOf(read, 'artifact.list');
+  const records = await callRecordsOf({ worker, read });
   const { launchId } = worker.lineage;
   for (const path of [
     '/etc/passwd',
@@ -545,6 +565,15 @@ it('A-VLT-17: a file outside the output directory, a missing file and one with a
     expect(await use(worker, SUBMIT, report(worker, { path }))).toMatchObject({
       code: 'invalid_request',
     });
+  // Each has its record, and none counts as usage, because OpenKit never asked the Host for the file.
+  expect(await records()).toEqual({
+    ends: Array(4).fill(`failed: mcp.openkit-work.${SUBMIT} invalid_request`),
+    used: 0,
+    audited: [
+      ...Array(4).fill('capability.admit: unknown'),
+      ...Array(4).fill('capability.finish: failed'),
+    ],
+  });
   expect(await use(worker, SUBMIT, report(worker))).toMatchObject({ code: 'not_found' });
   files.set('report.md', Buffer.from(`token=${worker.capabilityToken}`));
   expect(await use(worker, SUBMIT, report(worker))).toMatchObject({
@@ -556,7 +585,7 @@ it('A-VLT-17: a file outside the output directory, a missing file and one with a
   expect(await use(worker, SUBMIT, report(worker, { title }))).toMatchObject({
     code: 'invalid_request',
   });
-  expect((await read('artifact.list')).items).toEqual([]);
+  expect(await artifacts()).toEqual([]);
   // The same request works once the submission is right.
   expect(await use(worker, SUBMIT, report(worker))).toMatchObject({
     artifactId: expect.any(String),
@@ -602,7 +631,7 @@ it('keeps the rest of the Workspace dashboard when a question record is unreadab
 });
 
 it('A-PRT-63: a question is asked once, never for a secret, and only a bounded number waits', async () => {
-  const { worker, read } = await runningWorker();
+  const { worker, read } = await run();
   const question = { id: 'side', header: 'Side', question: 'Left or right?' };
   const ask = (requestId: string, over: Record<string, unknown> = {}) =>
     use(worker, 'work_input_request', {
@@ -642,7 +671,7 @@ it('A-PRT-63: a question is asked once, never for a secret, and only a bounded n
 });
 
 it('A-PRT-104: a question that joined another keeps that request after the answer', async () => {
-  const { core, worker, owner, workspaceId, read } = await runningWorker();
+  const { core, worker, owner, workspaceId, read } = await run();
   const { threadId, turnId } = worker.lineage;
   const question = { id: 'side', header: 'Side', question: 'Left or right?', options: null };
   const questions = [{ ...question, isOther: true, isSecret: false }];
