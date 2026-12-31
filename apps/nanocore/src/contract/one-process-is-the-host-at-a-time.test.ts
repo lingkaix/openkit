@@ -76,6 +76,7 @@ async function isRefusedAgainAndAgain(core: Core, host: OutsideHost, other: Outs
     await core.passTime(26_000);
     await pause(2_000); // The Host that works reports again.
   }
+  await isRefusedBeside(host, other);
 }
 
 describe('a Host that connects again before Core sees that its earlier connection is closed', () => {

@@ -2,8 +2,9 @@
  * Lets a test move the time of one Core process ahead. Core loads this file before its own program, in
  * each of its threads, only when the case asks for it (`movableClock` of `startCore`).
  *
- * `Date`, `performance.now` and each timer of one second or more move together. A timer whose time is
- * over then runs as soon as it can, the earliest first. Storage deadlines use `process.hrtime` and keep
+ * `Date`, `performance.now`, `AbortSignal.timeout` and each `setTimeout` of one second or more move
+ * together. A timer whose time is over then runs as soon as it can, the earliest first. `setInterval` and
+ * `node:timers/promises` keep the real time: Core uses them for short pauses only. Storage deadlines use `process.hrtime` and keep
  * the real time, so work that runs at that moment does not fail.
  */
 import { BroadcastChannel, isMainThread } from 'node:worker_threads';
@@ -60,6 +61,15 @@ function movable(run, ms, ...input) {
   return timer;
 }
 globalThis.setTimeout = Object.defineProperties(movable, Object.getOwnPropertyDescriptors(wait));
+
+const realSignal = AbortSignal.timeout.bind(AbortSignal);
+AbortSignal.timeout = (ms) => {
+  if (!(ms >= LONG_MS)) return realSignal(ms);
+  const over = new AbortController();
+  const reason = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  movable(() => over.abort(reason), ms).unref();
+  return over.signal;
+};
 
 function pass(ms) {
   ahead += ms;

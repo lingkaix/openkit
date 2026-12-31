@@ -95,12 +95,12 @@ describe('the place of a Worker on the Host', () => {
 
   it('is free when the proof comes after the time for the stop is over, also after a crash of Core', async () => {
     // A-FLT-16, A-FLT-50, A-FLT-53
-    const { workspaceId, owner } = seed.team;
+    const { workspaceId, owner, administrator } = seed.team;
     const { core, host } = await openWorkers(seed);
     const ordinary = host.worker;
     host.worker = (turn) => turn.start();
     host.stops = false;
-    await workerTurn(host, await startTask(core, workspaceId, owner));
+    const { place } = await workerTurn(host, await startTask(core, workspaceId, owner));
     await core.kill();
     await host.disconnect();
 
@@ -113,12 +113,22 @@ describe('the place of a Worker on the Host', () => {
     await host.connect();
     host.worker = ordinary;
     const second = await startTask(next, workspaceId, owner);
+    const stateOfTheSandbox = async () =>
+      ok(await next.call('administration.cleanup-read', {}, administrator.session)).items.find(
+        ({ source, target }: { source: string; target?: { sandboxRuntimeId?: string } }) =>
+          source === 'sandbox-runtime' && target?.sandboxRuntimeId === place.spec.incarnationId
+      )?.state?.lifecycleState;
+    await expect.poll(stateOfTheSandbox, { timeout: 30_000 }).toBe('closing');
     // Core asks for a stop for two minutes. After that the Sandbox counts as lost, and its place is taken.
     for (let step = 0; step < 5; step += 1) {
       await next.passTime(26_000);
       // The Host stays connected, so it reports again within the time that Core waits for a silent one.
       await new Promise((resolve) => setTimeout(resolve, 2_000));
     }
+    await expect.poll(stateOfTheSandbox, { timeout: 30_000 }).toBe('lost');
+    expect(
+      ok(await next.call('nanohost.runtime-target', {}, administrator.session)).physicalEpoch
+    ).not.toBeNull();
     expect(host.failure).toBeUndefined();
     expect(host.turns).toHaveLength(1);
 
