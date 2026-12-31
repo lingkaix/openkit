@@ -144,8 +144,3 @@ export function unknownConfigKeys(
   }
   return keys;
 }
-
-/** Formats a warning with an escaped key and location, never an authored value. */
-export function unknownConfigKeyMessage(key: UnknownConfigKey): string {
-  return `Unknown configuration key ${JSON.stringify(key.key)} at ${key.path} was ignored.`;
-}

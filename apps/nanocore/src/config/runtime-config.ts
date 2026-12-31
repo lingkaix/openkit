@@ -67,10 +67,6 @@ import {
   workspaceSettingsKey,
 } from './workspace-config-lookup.js';
 
-/** Shared truthful refusal for source kinds outside the release's work-slot importer. */
-export const WORKSPACE_MATERIALIZATION_UNSUPPORTED_MESSAGE =
-  'Only credential-free remote Git sources can be materialized into a work slot in this release. Folder and other source kinds are not supported yet. Work without a source input still runs.';
-
 /**
  * Projects a committed SQLite `workspace.data-sources/default` (v2) document into the runtime
  * `WorkspaceDataSourceCatalog` (v1) representation used by Worker source selection and setup
