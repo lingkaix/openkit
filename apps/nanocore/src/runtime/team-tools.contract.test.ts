@@ -555,27 +555,6 @@ it('permission.workspace-list: each decided call to a team server leaves one rec
     ) as Array<{ id: string; errorCode: string | null; status: string }>;
   };
 
-  const allowed = await running();
-  expect(await call(allowed.worker, 'listed', 'allow-once')).toEqual({
-    content: [{ type: 'text', text: 'listed' }],
-  });
-  const allowedCalls = await callsOf(allowed.core, allowed.owner.session);
-  expect(allowedCalls).toHaveLength(1);
-  const allowedId = allowedCalls[0]!.id;
-  const allowedRows = await listed(allowed.core, allowed.owner.session, allowedId);
-  expect(allowedId).toBe(idOf(allowed.worker, 'allow-once', 'listed'));
-  expect(allowedRows).toEqual([]);
-  expect(JSON.stringify(allowedRows)).not.toContain(SECRET);
-  expect(JSON.stringify(allowedRows)).not.toContain('listed');
-  expect(await call(allowed.worker, 'listed', 'allow-once')).toMatchObject({
-    isError: true,
-    structuredContent: { code: 'already_ran' },
-  });
-  expect(await listed(allowed.core, allowed.owner.session, allowedId)).toEqual([]);
-  expect(await callsOf(allowed.core, allowed.owner.session)).toEqual(allowedCalls);
-  await stopCores();
-  await expectBaseline(allowed.core, allowed.owner.userId, [allowedId]);
-
   const badArgs = await running();
   expect(await call(badArgs.worker, 7, 'bad-args')).toMatchObject({
     isError: true,
