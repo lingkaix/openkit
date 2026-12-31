@@ -337,7 +337,7 @@ describe('Policy Tier 1 storage contracts', () => {
       digest: policyDigest({ id: 'stmt.finite.1', limit: 2 }),
     };
 
-    const recordWorkspaceUse = () =>
+    const recordWorkspaceUse = (statement = statementRef) =>
       recordProductPermissionDecision({
         workspaceDb,
         decisionId: allocateEntityId('pd'),
@@ -368,9 +368,9 @@ describe('Policy Tier 1 storage contracts', () => {
           role: 'final',
           kernel: { effect: 'allow', reason: 'granted' },
           invocations: [],
-          consumedStatements: [statementRef],
+          consumedStatements: [statement],
         },
-        uses: [{ statement: statementRef, limit: 2 }],
+        uses: [{ statement, limit: 2 }],
         auditActor: { kind: 'user', id: ownerUserId },
       });
 
@@ -383,14 +383,25 @@ describe('Policy Tier 1 storage contracts', () => {
       )
     ).toBe(1);
 
+    // Uses belong to the content of a statement, not only to its name. Earlier content that comes back keeps what it used.
+    const changedRef = {
+      ...statementRef,
+      digest: policyDigest({ id: statementRef.id, limit: 2, changed: true }),
+    };
+    await recordWorkspaceUse(changedRef);
+
     await recordWorkspaceUse();
-    expect(
-      await readPolicyStatementUseCountOffMain(
-        dataRoot,
-        { kind: 'workspace', workspaceId },
-        statementRef
-      )
-    ).toBe(2);
+    for (const [statement, count] of [
+      [statementRef, 2],
+      [changedRef, 1],
+    ] as const)
+      expect(
+        await readPolicyStatementUseCountOffMain(
+          dataRoot,
+          { kind: 'workspace', workspaceId },
+          statement
+        )
+      ).toBe(count);
 
     // Third attempt exceeds limit=2 and is refused cleanly without writing a 3rd row.
     await expect(recordWorkspaceUse()).rejects.toMatchObject({ code: 'conflict', status: 409 });

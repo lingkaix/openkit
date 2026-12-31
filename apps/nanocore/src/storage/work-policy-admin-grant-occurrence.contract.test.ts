@@ -517,7 +517,7 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
         workspaceIds: [],
         issuerRef: { kind: 'token', id: issuerTok },
         issuedAt: t0,
-        expiresAt: t3,
+        expiresAt: '2026-12-28T11:00:00.000Z',
       });
       insertOpenKitAccessTokenRecordInTx(core.tx, {
         tokenId: tokenB,
@@ -624,7 +624,7 @@ describe('NC4 #176: Goal work-policy grant authority occurrences & continuity (9
         })
       ).toBe(true);
 
-      // Expiry at exact equality (expiresAt === nowMs) ends session & token grants!
+      // The grant ends exactly when the browser session ends, while its token still lives.
       expect(
         verifyGoalDelegationWorkGrantInTx(ws.tx, {
           workspaceId: wsId,

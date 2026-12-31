@@ -449,38 +449,38 @@ describe('turnDecisionSubject (gh-908 / S8 contract)', () => {
       )
     ).toBeNull();
 
-    // Revoked Token
-    expect(
-      await withAuthority(
-        dataRoot,
-        {
+    // Revoked Token, and one that is active and past its end
+    for (const lost of [
+      { status: 'revoked' as const, revokedAt: '2026-12-25T14:00:00.000Z' },
+      { expiresAt: '2026-12-25T14:59:59.000Z' },
+    ])
+      expect(
+        await withAuthority(
           dataRoot,
-          mode: 'none',
-          workspaces: {},
-          workspacesComplete: false,
-          actor: { kind: 'token', userId, tokenId },
-          users: { [userId]: { active: true, kind: 'human' } },
-          tokensById: {
-            [tokenId]: makeToken({
-              tokenId,
-              status: 'revoked',
-              revokedAt: '2026-12-25T14:00:00.000Z',
-            }),
-          },
-          queriedTokenIds: [tokenId],
-        },
-        () =>
-          turnDecisionSubject(
-            owner,
-            {
-              ...baseSession,
-              credentialRef: { kind: 'token', id: tokenId },
+          {
+            dataRoot,
+            mode: 'none',
+            workspaces: {},
+            workspacesComplete: false,
+            actor: { kind: 'token', userId, tokenId },
+            users: { [userId]: { active: true, kind: 'human' } },
+            tokensById: {
+              [tokenId]: makeToken({ tokenId, ...lost }),
             },
-            agentId,
-            { goalTask: false, isAgentCurrent: () => true, now: NOW }
-          )
-      )
-    ).toBeNull();
+            queriedTokenIds: [tokenId],
+          },
+          () =>
+            turnDecisionSubject(
+              owner,
+              {
+                ...baseSession,
+                credentialRef: { kind: 'token', id: tokenId },
+              },
+              agentId,
+              { goalTask: false, isAgentCurrent: () => true, now: NOW }
+            )
+        )
+      ).toBeNull();
   });
 });
 

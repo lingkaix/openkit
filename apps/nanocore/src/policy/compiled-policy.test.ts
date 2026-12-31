@@ -3,6 +3,7 @@ import {
   parseWorkspacePolicyDocument,
 } from '@openkit/config-schema';
 import { allocateEntityId, type PolicyDocumentV1, PolicyDocumentV1Schema } from '@openkit/protocol';
+import { policyDigest } from '@openkit/protocol/digest';
 import { describe, expect, it, vi } from 'vitest';
 import {
   compiledPolicyDigest,
@@ -134,7 +135,12 @@ describe('once-per-revision Policy validation and compilation cache (policy-vali
       const compiled = compiledPolicyDocument(frozen);
       expect(compiled.serverUserProhibitionsByOperation.get('thread.list')).toBeUndefined();
       expect(compiled.serverUserProhibitionsByOperation.get('action.discover')).toHaveLength(10);
-      expect(compiledPolicyDigest(frozen)).toBe(compiledPolicyDigest(frozen));
+      // The kept digest is the one of the content, on the first and on every later read.
+      const digest = policyDigest(structuredClone(frozen));
+      expect([compiledPolicyDigest(frozen), compiledPolicyDigest(frozen)]).toEqual([
+        digest,
+        digest,
+      ]);
 
       // A new revision closing the route-group switch detects closure immediately (requiring admission).
       const closed = validatePolicyDocument({

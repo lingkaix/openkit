@@ -1115,6 +1115,8 @@ describe('Policy groups in restrictions contract (sprint-access 4.2)', () => {
 
     const fakeUser = (index: number) =>
       `usr_00000000-0000-7000-8000-${index.toString(16).padStart(12, '0')}`;
+    // The limits that an administrator can use in full.
+    expect([POLICY_GROUP_MAX_MEMBERS, POLICY_DOCUMENT_MAX_GROUP_MEMBERSHIPS]).toEqual([1024, 4096]);
     // 4 groups x 1,024 members = 4,096 memberships, placing `member` at the very end (index 4095).
     const groups = Array.from({ length: 4 }, (_, groupIdx) => ({
       id: `bulk-group-${groupIdx}`,

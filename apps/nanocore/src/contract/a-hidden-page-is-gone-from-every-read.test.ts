@@ -65,6 +65,17 @@ afterAll(async () => {
 
 const refusal = ({ status, body }: Reply) => ({ status, code: body?.error?.code ?? body?.code });
 
+type Notebook = (typeof THREE_NOTEBOOKS)[number];
+
+/** Core takes nothing back, and it says why. A Memory says of a forgotten page only that it is not there. */
+function expectHidden(name: Notebook, reply: Reply, pageId: string): void {
+  const memory = { status: 404, body: { code: 'memory_unavailable' } };
+  const details = { reason: 'suppressed_page_conflict', pageIds: [pageId] };
+  expect(reply, reply.raw).toMatchObject(
+    name === 'Memory' ? memory : { status: 409, body: { code: 'conflict', details } }
+  );
+}
+
 /**
  * The Knowledge in the export of a Workspace. The export has the conversations and the records of their
  * runs too, and those keep what they quoted (A-KNW-30).
@@ -81,11 +92,15 @@ async function knowledgeIn(archive: Buffer): Promise<string> {
   return text;
 }
 
-/** Every public read that can show a page of this notebook, as text, for a page that `before` held. */
+/**
+ * Every public read that can show a page of this notebook, as text, for a page that `before` held.
+ * A read that is `gone` says only that there is nothing to read.
+ */
 async function readEverything(
-  name: (typeof THREE_NOTEBOOKS)[number],
+  name: Notebook,
   revisions: { readonly before: string; readonly empty: string },
-  query: string
+  query: string,
+  gone: readonly string[] = []
 ): Promise<Map<string, string>> {
   const { workspaceId, owner, administrator } = team;
   const { person } = notebooks[name];
@@ -116,7 +131,7 @@ async function readEverything(
   const texts = new Map<string, string>();
   for (const [operation, input] of Object.entries({ ...reads, 'app.search': { query } })) {
     const reply = await core.call(operation, { ...input }, person.session);
-    expect(reply.status, reply.raw).not.toBe(400);
+    expect(reply.status, `${operation}: ${reply.raw}`).toBe(gone.includes(operation) ? 404 : 200);
     texts.set(operation, reply.raw);
   }
   if (name !== 'Workspace Knowledge') return texts;
@@ -154,6 +169,13 @@ const SHOWN_BEFORE = {
   'Server Knowledge': ['knowledge.retrieval'],
 };
 
+/** What a person gets who opens a Proposal about a hidden page. */
+const CLOSED = {
+  'Workspace Knowledge': { status: 403, code: 'workspace_access_denied' },
+  Memory: { status: 404, code: 'memory_unavailable' },
+  'Server Knowledge': { status: 404, code: 'not_found' },
+};
+
 const showing = (texts: ReadonlyMap<string, string>, id: string, word: string): string[] =>
   [...texts]
     .filter(([, text]) =>
@@ -163,12 +185,49 @@ const showing = (texts: ReadonlyMap<string, string>, id: string, word: string): 
     )
     .map(([operation]) => operation);
 
+it('is gone from every read, also after a crash, and an old revision does not bring it back', async () => {
+  // A-KNW-12, A-STO-98
+  const seen = new Map<Notebook, { before: string; empty: string }>();
+  for (const name of THREE_NOTEBOOKS) {
+    const notebook = notebooks[name];
+    const empty = await notebook.publish({ stable: 'The common stable is open.' });
+    const before = await notebook.publish(
+      { pond: 'The common pond belongs to the siskin.' },
+      'Add the pond of the plover'
+    );
+    seen.set(name, { before, empty });
+    const reads = await readEverything(name, { before, empty }, 'common');
+    expect(showing(reads, 'pond', 'siskin')).toEqual(expect.arrayContaining(SHOWN_BEFORE[name]));
+    // The history shows what somebody said about the change.
+    for (const [operation, text] of reads)
+      if (operation.endsWith('.history')) expect(text).toContain('plover');
+    await notebook.hide(before, 'pond');
+  }
+
+  await core.kill();
+  core = await start(core.dataRoot);
+  for (const [name, revisions] of seen) {
+    const notebook = notebooks[name];
+    const restored = await notebook.call(
+      ...notebook.restoreOf(await notebook.revision(), revisions.before, 'pond')
+    );
+    expectHidden(name, restored, 'pond');
+    const gone = name === 'Memory' ? ['memory.notebook.diff'] : [];
+    const later = await readEverything(name, revisions, 'common', gone);
+    expect(showing(later, 'pond', 'siskin'), name).toEqual([]);
+    expect([...later.values()].filter((text) => text.includes('plover'))).toEqual([]);
+    expect(await notebook.holding('common')).toEqual(['stable']);
+  }
+});
+
 describe.each(THREE_NOTEBOOKS)('%s', (name) => {
   it('hides nothing before the person saw which pages name it, and that conversations keep their quotes', async () => {
     // A-KNW-30
     const notebook = notebooks[name];
-    await notebook.publish({ quarry: 'The quarry gives slate.' });
-    const base = await notebook.publish({ track: 'The track ends at the [quarry](quarry.md).' });
+    const base = await notebook.publish({
+      quarry: 'The quarry gives slate.',
+      track: 'The track ends at the [quarry](quarry.md).',
+    });
 
     const asked = await notebook.call(...notebook.hidingOf(base, 'quarry'), notebook.hider.session);
     expect(refusal(asked)).toEqual({ status: 409, code: 'cascade_confirmation_required' });
@@ -176,36 +235,6 @@ describe.each(THREE_NOTEBOOKS)('%s', (name) => {
     expect(asked.body.details.notice).toMatch(/conversations.*keep/i);
     expect(asked.raw).not.toContain('slate');
     expect(await notebook.holding('slate')).toEqual(['quarry']);
-  });
-
-  it('is gone from every read, also after a crash, and an old revision does not bring it back', async () => {
-    // A-KNW-12, A-STO-98
-    const notebook = notebooks[name];
-    const empty = await notebook.publish({ stable: 'The common stable is open.' });
-    const before = await notebook.publish(
-      { pond: 'The common pond belongs to the siskin.' },
-      'Add the pond of the plover'
-    );
-    const revisions = { before, empty };
-    const reads = await readEverything(name, revisions, 'common');
-    expect(showing(reads, 'pond', 'siskin')).toEqual(expect.arrayContaining(SHOWN_BEFORE[name]));
-    // The history shows what somebody said about the change.
-    for (const [operation, text] of reads)
-      if (operation.endsWith('.history')) expect(text).toContain('plover');
-
-    await notebook.hide(before, 'pond');
-    await core.kill();
-    core = await start(core.dataRoot);
-    const later = await readEverything(name, revisions, 'common');
-    expect(showing(later, 'pond', 'siskin')).toEqual([]);
-    expect([...later.values()].filter((text) => text.includes('plover'))).toEqual([]);
-    expect(await notebook.holding('common')).toEqual(['stable']);
-
-    const restored = await notebook.call(
-      ...notebook.restoreOf(await notebook.revision(), before, 'pond')
-    );
-    expect(restored.status, restored.raw).toBeGreaterThanOrEqual(400);
-    expect(showing(await readEverything(name, revisions, 'common'), 'pond', 'siskin')).toEqual([]);
   });
 
   it('is not hidden when it changed after the person looked', async () => {
@@ -253,7 +282,7 @@ describe.each(THREE_NOTEBOOKS)('%s', (name) => {
     const restored = await notebook.call(
       ...notebook.restoreOf(await notebook.revision(), held, 'kiln')
     );
-    expect(restored.status, restored.raw).toBeGreaterThanOrEqual(400);
+    expectHidden(name, restored, 'kiln');
     expect(await notebook.holding('sixty')).toEqual([]);
     // A hidden page does not stop the removal of another one.
     await notebook.publish({ barn: null });
@@ -268,21 +297,27 @@ describe.each(THREE_NOTEBOOKS)('%s', (name) => {
       { lantern: 'The lantern hangs by the fieldfare.' },
       'Say where the fieldfare is'
     );
-    await notebook.hide(base, 'lantern');
-
     const [operation, { decision: _, candidateRevision: __, ...named }] = notebook.decisionOn(
       open,
       'rejected'
     );
-    const shown = await notebook.call(operation.replace(/decide$/, 'read'), named);
-    expect(shown.raw).not.toContain('fieldfare');
+    const read = (page: { path?: string }) =>
+      notebook.call(operation.replace(/decide$/, 'read'), { ...named, ...page });
+    expect(ok(await read({})).paths).toEqual(['lantern.md']);
+    expect(ok(await read({ path: 'lantern.md' })).after).toContain('fieldfare');
+
+    await notebook.hide(base, 'lantern');
+    for (const page of [{}, { path: 'lantern.md' }]) {
+      const shown = await read(page);
+      expect(refusal(shown), shown.raw).toEqual(CLOSED[name]);
+      expect(shown.raw).not.toContain('fieldfare');
+    }
     const waiting = await notebook.call('attention.list', {
       workspaceId: await workspaceOf(core, notebook.person),
     });
     expect(ok(waiting) && waiting.raw).not.toContain('fieldfare');
 
-    const accepted = await notebook.decide(open, 'accepted');
-    expect(accepted.status, accepted.raw).toBeGreaterThanOrEqual(400);
+    expectHidden(name, await notebook.decide(open, 'accepted'), 'lantern');
     expect(await notebook.holding('fieldfare')).toEqual([]);
     ok(await notebook.decide(open, 'rejected'));
   });
@@ -290,9 +325,8 @@ describe.each(THREE_NOTEBOOKS)('%s', (name) => {
   it('is not described by an open Proposal that changes the overview', async () => {
     // A-KNW-27
     const notebook = notebooks[name];
-    await notebook.publish({ weir: 'The weir is closed.' });
     const listed = '# Overview\n\n- [Weir](weir.md) - where the dipper nests';
-    const base = await notebook.publish({ index: listed });
+    const base = await notebook.publish({ weir: 'The weir is closed.', index: listed });
     const open = await notebook.propose({ index: '# Overview\n\nNothing is listed.' });
     const [operation, { decision: _, candidateRevision: __, ...named }] = notebook.decisionOn(
       open,
@@ -303,21 +337,48 @@ describe.each(THREE_NOTEBOOKS)('%s', (name) => {
     expect(ok(await read()).before).toContain('dipper');
 
     await notebook.hide(base, 'weir');
-    expect((await read()).raw).not.toContain('dipper');
+    // The Proposal can still be read without the line, except in a Memory.
+    const shown = await read();
+    if (name === 'Memory') expect(refusal(shown), shown.raw).toEqual(CLOSED.Memory);
+    else expect(ok(shown).after).toContain('Nothing is listed.');
+    expect(shown.raw).not.toContain('dipper');
 
-    // The next version is made without it too, when there can be one.
+    // The next version is made without it too. A Memory has no next version of this Proposal.
     provider.requests.length = 0;
-    await notebook
-      .maintain({ index: '# Overview\n\nNothing is listed now.' }, 'Say it anew', open.proposalId)
-      .catch((error: Error) => expect(error.message).toMatch(/not[ _]found|unavailable|40[349]/));
+    const next = notebook.maintain(
+      { index: '# Overview\n\nNothing is listed now.' },
+      'Say it anew',
+      open.proposalId
+    );
+    if (name === 'Memory') await expect(next).rejects.toThrow('memory_unavailable');
+    else {
+      const { outcome, proposalId } = await next;
+      expect({ outcome, proposalId }).toEqual({
+        outcome: 'review-required',
+        proposalId: open.proposalId,
+      });
+      expect(provider.requests.length).toBeGreaterThan(0);
+    }
     expect(JSON.stringify(provider.requests)).not.toContain('dipper');
-    expect((await read()).raw).not.toContain('dipper');
+
+    // That version also shows the overview that the first one started from.
+    const last = await read();
+    if (name === 'Memory') expect(refusal(last), last.raw).toEqual(CLOSED.Memory);
+    else {
+      const { versionNumber, after, previousBase } = ok(last);
+      expect(versionNumber).toBe(open.versionNumber + 1);
+      expect(after).toContain('Nothing is listed now.');
+      expect(previousBase).toContain('# Overview');
+    }
+    expect(last.raw).not.toContain('dipper');
   });
 
   it('does not stop the work on a page that has a link to it', async () => {
     const notebook = notebooks[name];
-    await notebook.publish({ cellar: 'The cellar is dry.' });
-    const base = await notebook.publish({ stairs: 'Twelve steps to the [cellar](cellar.md).' });
+    const base = await notebook.publish({
+      cellar: 'The cellar is dry.',
+      stairs: 'Twelve steps to the [cellar](cellar.md).',
+    });
     await notebook.hide(base, 'cellar');
 
     await notebook.publish({ stairs: 'Thirteen steps to the [cellar](cellar.md).' });
@@ -369,7 +430,11 @@ describe('a mask', () => {
       // A-KNW-6
       const notebook = notebooks[name];
       const { operations, where } = MASKED[name];
-      const base = await notebook.publish({ forge: 'The forge is cold.' });
+      const base = await notebook.publish({
+        forge: 'The forge is cold.',
+        anvil: 'The anvil is hidden.',
+      });
+      await notebook.hide(base, 'anvil');
       const { token } = await issueToken(core, team.administrator, team.administrator, {
         scope: 'server-admin',
         workspaceIds: [],
@@ -382,7 +447,7 @@ describe('a mask', () => {
       ])
         for (const [operation, sent] of [
           [mask, input],
-          [`${operations}.unmask`, { ...where(), pageIds: ['forge'] }],
+          [`${operations}.unmask`, { ...where(), pageIds: ['anvil'] }],
         ] as const) {
           const reply = await core.call(operation, { ...sent }, caller);
           expect(reply.status, `${operation}: ${reply.raw}`).toBe(403);
@@ -390,6 +455,10 @@ describe('a mask', () => {
       for (const { session } of [team.owner, team.member])
         expect((await core.call(`${operations}.masks`, where(), session)).status).toBe(403);
       expect(await notebook.holding('forge')).toEqual(['forge']);
+      const { masks } = ok(
+        await core.call(`${operations}.masks`, where(), team.administrator.session)
+      );
+      expect(masks).toContainEqual(expect.objectContaining({ pageId: 'anvil' }));
     }
   );
 

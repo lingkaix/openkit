@@ -134,6 +134,7 @@ it('marks preview, ordinary withdrawal, and emergency withdrawal incomplete whil
   expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');
   expect(await openSandboxes(core)).toBe(0);
   expect(emergency.stillMayHave.turns).toEqual([]);
+  expect(emergency.stoppedTurns.complete).toBe(false);
   await expect
     .poll(
       async () =>

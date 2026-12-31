@@ -704,18 +704,19 @@ describe('worker-tools required-gate decision proof linking (wave2-followups-122
           "SELECT call_id FROM capability_calls WHERE operation = 'tools/call' ORDER BY started_at"
         )[1]!.call_id
     );
-    const denyCallDecisions = (
-      await listWorkspacePermissionDecisionsOffMain(
-        harness.fixture.dataRoot,
-        harness.fixture.workspaceId,
-        CORE_CALLER
-      )
-    ).filter(
-      (d) =>
-        typeof d.contextSummary === 'object' &&
-        d.contextSummary !== null &&
-        (d.contextSummary as { capabilityCallId?: string }).capabilityCallId === denyCallId
-    );
+    const decisionsOfDeniedCall = async () =>
+      (
+        await listWorkspacePermissionDecisionsOffMain(
+          harness.fixture.dataRoot,
+          harness.fixture.workspaceId,
+          CORE_CALLER
+        )
+      ).filter(
+        (d) =>
+          (d.contextSummary as { capabilityCallId?: string } | null)?.capabilityCallId ===
+          denyCallId
+      );
+    const denyCallDecisions = await decisionsOfDeniedCall();
     expect(denyCallDecisions.filter((d) => d.enforcementPoint === 'worker.tool-call')).toHaveLength(
       0
     );
@@ -730,7 +731,8 @@ describe('worker-tools required-gate decision proof linking (wave2-followups-122
       policySnapshotId: revActive,
     });
     const gateDenyId = denyDecisions[0]!.decisionId;
-    expect(await readCapabilityAdmissionProofOffMain(owner, denyCallId)).toMatchObject({
+    const denyProof = await readCapabilityAdmissionProofOffMain(owner, denyCallId);
+    expect(denyProof).toMatchObject({
       kind: 'decision',
       callId: denyCallId,
       admissionDecisionId: gateDenyId,
@@ -757,6 +759,8 @@ describe('worker-tools required-gate decision proof linking (wave2-followups-122
     });
     expect(gateCalls).toBe(2);
     expect(runCount).toBe(1);
+    expect(await decisionsOfDeniedCall()).toEqual(denyCallDecisions);
+    expect(await readCapabilityAdmissionProofOffMain(owner, denyCallId)).toEqual(denyProof);
   });
 
   it('keeps a post-gate Policy withdrawal refusal distinct and verified, handles withdrawn gate bindings cleanly, and fails closed with linked refusal when the gate participant is withdrawn', async () => {

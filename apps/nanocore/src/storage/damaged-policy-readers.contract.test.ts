@@ -564,6 +564,38 @@ describe('Server Policy restricts named Users across credentials and contexts', 
     );
     expect(interruptOther.status, interruptOther.raw).toBe(503);
     expect(interruptOther.body.code).toBe('policy_admission_unavailable');
+
+    // Each accepted request had its effect, and each refused one had none.
+    expect((await core.call('credential.list', {}, memberExtraSession.session)).status).toBe(401);
+    const tokensOf = async (person: typeof member) =>
+      (
+        ok(await core.call('credential.list', {}, person.session)) as {
+          items: { kind: string; id: string; record: { status: string } }[];
+        }
+      ).items.filter(({ kind }) => kind === 'access-token');
+    expect(await tokensOf(member)).toEqual([
+      expect.objectContaining({
+        id: memberOwnToken.tokenId,
+        record: expect.objectContaining({ status: 'revoked' }),
+      }),
+    ]);
+    expect(await tokensOf(owner)).toEqual([
+      expect.objectContaining({
+        id: otherToken.tokenId,
+        record: expect.objectContaining({ status: 'active' }),
+      }),
+    ]);
+    const turns = new Database(workspaceDbPath(dataRoot, workspaceId), { readonly: true });
+    try {
+      const statusOf = (turnId: string) =>
+        turns.prepare('SELECT status FROM control_turns WHERE id = ?').pluck().get(turnId);
+      expect([statusOf(memberTurn.turnId), statusOf(ownerTurn.turnId)]).toEqual([
+        'Cancelled',
+        'Queued',
+      ]);
+    } finally {
+      turns.close();
+    }
   });
 });
 

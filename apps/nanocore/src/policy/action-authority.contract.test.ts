@@ -941,6 +941,29 @@ describe('One authority decision at use across direct, Worker, delegated, schedu
     };
     expect((await evalWrite(makeTarget(), {}, bobCaller)).decision).toBe('ask');
 
+    // Two people stand behind one call: the exception must name both of them.
+    const bothCaller: ActionAuthorityCaller = {
+      kind: 'worker',
+      actorRef: { kind: 'agent', id: 'worker-analyst', responsibleUserId: aliceId },
+      starterUserId: aliceId,
+      issuerUserIds: [aliceId, bobId],
+      agentId: 'worker-analyst',
+      processId: 'proc:two-people',
+      workerGrantAllowed: true,
+    };
+    const named = (...ids: string[]): PolicyDocumentV1 => ({
+      schemaVersion: 1,
+      statements: [
+        makeWriteExceptionStatement({ subjects: ids.map((id) => ({ kind: 'human', id })) }),
+      ],
+    });
+    for (const [policy, decision] of [
+      [named(aliceId), 'ask'],
+      [named(bobId), 'ask'],
+      [named(aliceId, bobId), 'allow'],
+    ] as const)
+      expect((await evalWrite(makeTarget(), { policy }, bothCaller)).decision).toBe(decision);
+
     // Vary 2: different Action origin (mcp vs connector) -> ask.
     expect((await evalWrite(makeTarget({ origin: 'connector' }))).decision).toBe('ask');
 

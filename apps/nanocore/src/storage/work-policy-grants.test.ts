@@ -567,7 +567,11 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
             copyAuditRow,
             copyDecisionRow,
           })
-        ).toThrow();
+        ).toThrow(
+          expect.objectContaining({
+            diagnostic: expect.objectContaining({ check: 'restore-consumption-prefix-fork' }),
+          })
+        );
       } finally {
         forkedBackup.db.close();
       }
@@ -999,7 +1003,11 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
             delegation: finiteDelegation,
           })
         )
-      ).toThrow();
+      ).toThrow(
+        expect.objectContaining({
+          diagnostic: expect.objectContaining({ check: 'goal-delegation-binding' }),
+        })
+      );
       const externalActionDelegation: PolicyDelegationV1 = {
         ...validCommitted,
         scope: {
@@ -1030,7 +1038,13 @@ describe('work-policy-grants (S3 §4.3, §5.2, A-POL-8/83-85/91-96)', () => {
             delegation: externalActionDelegation,
           })
         )
-      ).toThrow();
+      ).toThrow(
+        expect.objectContaining({
+          diagnostic: expect.objectContaining({
+            check: 'goal-delegation-external-action-forbidden',
+          }),
+        })
+      );
       store.read((tx) => verifyPolicyConsumptionIntegrityInTx(tx));
     } finally {
       vi.useRealTimers();

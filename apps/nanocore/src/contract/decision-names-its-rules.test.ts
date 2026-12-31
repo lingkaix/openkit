@@ -1,11 +1,7 @@
 // openkit-test-platform: posix
 
 import { randomUUID } from 'node:crypto';
-import {
-  POLICY_EVALUATED_RULES_MAX_ENTRIES,
-  type PolicyDocumentV1,
-  RequestIdSchema,
-} from '@openkit/protocol';
+import { type PolicyDocumentV1, RequestIdSchema } from '@openkit/protocol';
 import { effectivePolicyStatementDigest, policyDigest } from '@openkit/protocol/digest';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { loadBootPolicyKernel } from '../bootstrap/policy.js';
@@ -447,9 +443,10 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
     expect(serializedRules).not.toContain(owner.userId);
 
     // 6. Server Policy write, boot self-check, and gateway policy all record evaluated_rules_json.
+    const bootId = `boot-${randomUUID()}`;
     await recordBootPolicySelfCheckDecisions({
       coreDb: { dataRoot: core.dataRoot },
-      bootId: `boot-${randomUUID()}`,
+      bootId,
       kernel: loadBootPolicyKernel(),
     });
     await recordGatewayPolicyDecision({
@@ -467,12 +464,12 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
       entries: [],
       truncated: false,
     });
-    const bootRow = serverStored.find((row) => row.enforcementPoint === 'boot.policy.self_check');
-    expect(bootRow?.evaluatedRules).toEqual({
-      schemaVersion: 1,
-      entries: [],
-      truncated: false,
-    });
+    const bootRows = serverStored.filter(
+      ({ contextSummary }) => (contextSummary as { bootId?: string }).bootId === bootId
+    );
+    expect(bootRows).toHaveLength(2);
+    for (const { evaluatedRules } of bootRows)
+      expect(evaluatedRules).toEqual({ schemaVersion: 1, entries: [], truncated: false });
     const gatewayRow = serverStored.find((row) => row.enforcementPoint === 'llm.gateway.policy');
     expect(gatewayRow?.evaluatedRules).toEqual({
       schemaVersion: 1,
@@ -729,17 +726,15 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
     });
 
     // 2. More than 64 deciding rules in one real evaluation -> truncated to 64 with truncated: true.
-    const manyStatements = Array.from(
-      { length: POLICY_EVALUATED_RULES_MAX_ENTRIES + 4 },
-      (_, index) =>
-        makeProhibitionStatement({
-          id: `bulk-rule-${String(index).padStart(2, '0')}`,
-          authorId: administrator.userId,
-          subjectUserId: owner.userId,
-          workspaceId,
-          action: 'vault.use',
-          owner: 'server',
-        })
+    const manyStatements = Array.from({ length: 68 }, (_, index) =>
+      makeProhibitionStatement({
+        id: `bulk-rule-${String(index).padStart(2, '0')}`,
+        authorId: administrator.userId,
+        subjectUserId: owner.userId,
+        workspaceId,
+        action: 'vault.use',
+        owner: 'server',
+      })
     );
     const largeServerDoc: PolicyDocumentV1 = { schemaVersion: 1, statements: manyStatements };
     const largeDecision = await interception.decide({
@@ -793,12 +788,12 @@ describe('PermissionDecision evaluated rules contract (sprint-access 4.1)', () =
     );
     const largeStored = afterLarge.find((row) => row.decisionId === largeDecision.decisionId)!;
     expect(largeStored.evaluatedRules?.truncated).toBe(true);
-    expect(largeStored.evaluatedRules?.entries).toHaveLength(POLICY_EVALUATED_RULES_MAX_ENTRIES);
+    expect(largeStored.evaluatedRules?.entries).toHaveLength(64);
     const comparedLarge = comparePermissionDecisionRules(largeStored, {
       server: largeServerDoc,
       workspace: null,
     });
     expect(comparedLarge.rulesTruncated).toBe(true);
-    expect(comparedLarge.rules).toHaveLength(POLICY_EVALUATED_RULES_MAX_ENTRIES);
+    expect(comparedLarge.rules).toHaveLength(64);
   });
 });
