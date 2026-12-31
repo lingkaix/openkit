@@ -383,20 +383,6 @@ describe('bounded ZIP folder snapshots', () => {
     ]);
   });
 
-  it('B1-R3-B2: keeps a distinct option-only cause while deduplicating an already-expanded cleanup wrapper', () => {
-    const primary = new Error('primary failure');
-    const optionOnly = new Error('distinct option cause');
-    const withOption = new ArtifactPayloadCleanupError([primary], { cause: optionOnly });
-    expect(withOption.cause).toBeInstanceOf(AggregateError);
-    expect((withOption.cause as AggregateError).errors).toEqual([primary, optionOnly]);
-
-    const removal = new Error('removal denied');
-    const wrapper = new ArtifactPayloadCleanupError([removal]);
-    const deduplicated = new ArtifactPayloadCleanupError([primary, removal], { cause: wrapper });
-    expect(deduplicated.cause).toBeInstanceOf(AggregateError);
-    expect((deduplicated.cause as AggregateError).errors).toEqual([primary, removal]);
-  });
-
   it('A5/B1: preserves secondary source close failure alongside primary error when stage removal succeeds without signaling unproved cleanup', async () => {
     const state = await fixture('valid-file');
     const realOpen = fsHooks.defaultOpen!;

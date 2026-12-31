@@ -5,7 +5,7 @@ import { workerPlaceStorageOperations } from '../runtime/worker-work-place.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { nanohostTarget } from '../storage/workspace-target.js';
-import { type Core, type CoreStart, ok, startCore } from './core-process.js';
+import { type Core, type CoreStart, ok } from './core-process.js';
 import { declareShutdownRejection, finishDeclaredShutdown } from './declared-shutdown.js';
 import {
   completeTurn,
@@ -23,13 +23,6 @@ export const ARCHIVE = Buffer.from(
   'OPENKIT_ARCHIVE_V1\nfile:report.md\ncontent:what the person asked for\n'
 );
 export const PATIENCE = { timeout: 45_000, interval: 100 };
-
-/** Starts Core again on the Data Root of one that ended. */
-export const restart = (core: Core, daysLater?: number) =>
-  startCore({
-    ...{ dataRoot: core.dataRoot, mode: 'server', identified: true },
-    ...(daysLater ? { daysLater } : {}),
-  });
 
 /** The Sandboxes that still hold a place, as an administrator reads them. */
 export async function heldSandboxes(core: Core, { team }: WorkerSeed) {

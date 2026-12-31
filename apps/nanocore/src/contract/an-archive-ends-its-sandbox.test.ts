@@ -16,6 +16,7 @@ import {
   openBeforeTheHost,
   openWorkers,
   readTask,
+  restart,
   seedWorkers,
   startTask,
   type WorkerSeed,
@@ -28,7 +29,6 @@ import {
   heldSandboxes,
   PATIENCE,
   released,
-  restart,
 } from '../test-support/worker-files.js';
 
 /*

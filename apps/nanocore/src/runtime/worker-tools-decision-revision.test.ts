@@ -35,7 +35,7 @@ import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { publishServerPolicy } from '../test-support/conversation-policy.js';
-import { supplyAdministrator } from '../test-support/stored-credentials.js';
+import { supplyAdministrator } from '../test-support/supply-administrator.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
 import { recordAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';

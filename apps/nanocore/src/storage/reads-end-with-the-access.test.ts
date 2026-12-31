@@ -13,7 +13,7 @@ import { createOperationEngine } from '../operation-invocation.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { admitPolicy } from '../test-support/conversation-policy.js';
-import { supplyAdministrator } from '../test-support/stored-credentials.js';
+import { supplyAdministrator } from '../test-support/supply-administrator.js';
 import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
 import { controlStoreFor } from './control-store.js';
 import { CORE_CALLER } from './storage-caller.js';

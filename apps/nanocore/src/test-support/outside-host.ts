@@ -2208,6 +2208,26 @@ export async function openWorkers(
 }
 
 /**
+ * Starts Core again on the Data Root of one that ended.
+ *
+ * After a crash with a Worker, Core waits 20 s for its Host before it says that it is healthy. A case that
+ * is not about an absent Host gives the Host here, which then connects as soon as Core listens.
+ */
+export async function restart(
+  { dataRoot }: Core,
+  { host, ...start }: Pick<CoreStart, 'daysLater' | 'shorterWaits'> & { host?: OutsideHost } = {}
+): Promise<Core> {
+  const again = { ...start, dataRoot, mode: 'server', identified: true } as const;
+  if (!host) return startCore(again);
+  const core = await startCore({ ...again, waitFor: 'listening' });
+  await host.connect();
+  await eventually('Core to become healthy', async () =>
+    (await core.send('/api/health', { method: 'GET' })).ok ? true : undefined
+  );
+  return core;
+}
+
+/**
  * Gives the deployment another Host, as an administrator does: a new identity in the configuration, and a
  * restart of Core. The new Host has its own machine and no credential yet.
  */

@@ -41,7 +41,7 @@ import {
   startCore,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
-import { supplyAdministrator } from '../test-support/stored-credentials.js';
+import { supplyAdministrator } from '../test-support/supply-administrator.js';
 
 let team: Awaited<ReturnType<typeof seedActionRequesters>>;
 beforeAll(async () => {

@@ -22,12 +22,13 @@ import {
   endOfTask,
   type OutsideHost,
   openWorkers,
+  restart,
   seedWorkers,
   startTask,
   type WorkerSeed,
   type WorkerTask,
 } from '../test-support/outside-host.js';
-import { PATIENCE, released, restart } from '../test-support/worker-files.js';
+import { PATIENCE, released } from '../test-support/worker-files.js';
 
 /*
  * After a Workspace restore, a person may choose the earlier directory of a Thread even when the
@@ -688,7 +689,7 @@ describe('a restored Thread continues in its earlier directory', () => {
 
       // Restart Core past COLLECT_MS (10 minutes later, well inside the 24h Host token lifetime)
       // so collectionBound grants requestsLeft === 1.
-      const lateCore = await restart(core, 10 / 1_440);
+      const lateCore = await restart(core, { daysLater: 10 / 1_440 });
       host.collected = (mode, spec) =>
         mode === 'capture' &&
         spec?.acceptedBase &&

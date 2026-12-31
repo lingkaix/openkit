@@ -14,11 +14,12 @@ import {
   completeTurn,
   endOfTask,
   openWorkers,
+  restart,
   seedWorkers,
   startTask,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
-import { PATIENCE, released, restart } from '../test-support/worker-files.js';
+import { PATIENCE, released } from '../test-support/worker-files.js';
 import { parseWorkspaceCandidateDiff } from './workspace-candidate-parser.js';
 
 /*
@@ -317,7 +318,7 @@ describe('#1114 Worker file changes and non-Git review contract', () => {
     // Restart Core and verify the refusal persists and cannot be reopened.
     await core.kill();
     await host.disconnect();
-    const again = await restart(core);
+    const again = await restart(core, { host });
 
     const afterRestart = ok(
       await again.call(

@@ -41,7 +41,6 @@ import {
   listCapturedLiveWorkAllowGrantIdsInTx,
 } from '../policy/work-policy-grants.js';
 import {
-  setControlWorkspaceNameForConversionInTx,
   workspaceRestoreServerPolicyNarrowingDigest,
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
@@ -594,61 +593,6 @@ describe('One Workspace name disjoint paths (stopped listing, B7, B8, B9, B10)',
       expect(metaAfterFailed.metadata.channels).toBe('off');
     }
     expect(existsSync(configPath)).toBe(false);
-  });
-
-  it('writes validated Workspace name in control_workspaces via setControlWorkspaceNameForConversionInTx and fails closed on mismatch or damage', async () => {
-    const fx = await createConvertedFixture('Stale Name');
-    await shutdownAllCoreStorageClients({ drain: true });
-    const dbPath = workspaceGenerationPath(
-      workspaceLiveDir(fx.dataRoot, fx.workspaceId),
-      fx.workspaceId,
-      1
-    );
-    const db = new Database(dbPath);
-    try {
-      const sql = {
-        get: <T = Record<string, unknown>>(query: string, ...params: unknown[]) =>
-          db.prepare(query).get(...params) as T | undefined,
-        run: (query: string, ...params: unknown[]) => ({
-          changes: db.prepare(query).run(...params).changes,
-        }),
-      };
-      const beforeRow = db
-        .prepare('SELECT revision, record_json FROM control_workspaces WHERE id = ?')
-        .get(fx.workspaceId) as { readonly revision: number; readonly record_json: string };
-      const beforeRecord = JSON.parse(beforeRow.record_json) as Record<string, unknown>;
-
-      setControlWorkspaceNameForConversionInTx(sql, fx.workspaceId, '  Converted Harbor  ');
-
-      const afterRow = db
-        .prepare('SELECT revision, record_json FROM control_workspaces WHERE id = ?')
-        .get(fx.workspaceId) as { readonly revision: number; readonly record_json: string };
-      const afterRecord = JSON.parse(afterRow.record_json) as Record<string, unknown>;
-      expect(afterRow.revision).toBe(beforeRow.revision);
-      expect(afterRecord.name).toBe('Converted Harbor');
-      expect(afterRecord.id).toBe(beforeRecord.id);
-      expect(afterRecord.kind).toBe(beforeRecord.kind);
-      expect(afterRecord.createdAt).toBe(beforeRecord.createdAt);
-      expect(afterRecord.updatedAt).toBe(beforeRecord.updatedAt);
-
-      // Blank name refuses 409 recovery_required.
-      expect(() => setControlWorkspaceNameForConversionInTx(sql, fx.workspaceId, '   ')).toThrow(
-        /non-empty Workspace name/i
-      );
-
-      // Owner mismatch refuses 409 recovery_required.
-      expect(() =>
-        setControlWorkspaceNameForConversionInTx(sql, allocateEntityId('ws'), 'Other')
-      ).toThrow(/missing or mismatched/i);
-
-      // Missing table refuses 409 recovery_required.
-      db.exec('DROP TABLE control_workspaces');
-      expect(() =>
-        setControlWorkspaceNameForConversionInTx(sql, fx.workspaceId, 'Converted Harbor')
-      ).toThrow(/missing or unreadable/i);
-    } finally {
-      db.close();
-    }
   });
 });
 

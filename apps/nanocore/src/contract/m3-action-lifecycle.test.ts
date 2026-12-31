@@ -60,7 +60,7 @@ import {
   publishStoppedServerCatalog,
   readStoppedServerCatalog,
 } from '../test-support/stopped-supply-catalog.js';
-import { supplyAdministrator } from '../test-support/stored-credentials.js';
+import { supplyAdministrator } from '../test-support/supply-administrator.js';
 import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-unlock-state.js';
 
 /**

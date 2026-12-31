@@ -31,13 +31,14 @@ import {
   type OutsideHost,
   openBeforeTheHost,
   openWorkers,
+  restart,
   seedWorkers,
   startTask,
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
 import * as files from '../test-support/worker-files.js';
-import { crash, PATIENCE, restart, type WorkWithFiles } from '../test-support/worker-files.js';
+import { crash, PATIENCE, type WorkWithFiles } from '../test-support/worker-files.js';
 import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,

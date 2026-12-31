@@ -35,7 +35,7 @@ import {
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
-import { supplyAdministrator } from '../test-support/stored-credentials.js';
+import { supplyAdministrator } from '../test-support/supply-administrator.js';
 
 let seed: WorkerSeed;
 let provider: ModelProvider;

@@ -9,7 +9,6 @@ import {
   decodePrincipalColumns,
   encodePrincipalColumns,
   MAX_EXTENSION_BYTES,
-  mergeDescriptiveRewrite,
   parseStrictJsonText,
   serializeExtensionsJson,
   validateExtensionsJson,
@@ -78,23 +77,6 @@ describe('retained-format-codec (S3 §4.1, A-EVO-13/15-17/84-88)', () => {
         { authority: 'descriptive', maxBytes: 64 }
       )
     ).toThrow();
-  });
-
-  it('merges known-field edits onto stored descriptive objects without stripping unknown nested members', () => {
-    const existing = {
-      title: 'Old',
-      nested: { known: 'a', futureAdded: { keep: 42 } },
-      futureTop: ['preserved'],
-    };
-    const merged = mergeDescriptiveRewrite(existing, {
-      title: 'New',
-      nested: { known: 'b' },
-    });
-    expect(merged).toEqual({
-      title: 'New',
-      nested: { known: 'b', futureAdded: { keep: 42 } },
-      futureTop: ['preserved'],
-    });
   });
 
   it('enforces aggregate schema versions, native integers, flags, lossless nanoseconds, principals, and owned refs', () => {

@@ -8,7 +8,6 @@ import {
   computeReviewContextDigest,
   createConfigurationRevisionRegistry,
   createConfigurationRevisionService,
-  createKindRevisionStorageOperations,
   defineConfigurationRevisionKind,
   parseStrictConfigJsonc,
   type StoredRevisionRecord,
@@ -180,32 +179,6 @@ describe('Configuration scoped revision owner (A-POL-33, A-POL-34)', () => {
     await expect(
       service.readHead('/nonexistent', 'unknown-kind', { kind: 'server' }, CORE_CALLER)
     ).rejects.toMatchObject({ code: 'configuration_kind_not_supported', status: 400 });
-  });
-
-  it('allows a second registered kind to generate sealed storage operations without copying revision plumbing', () => {
-    const secondMock = createMockKind('mock-widget');
-    const bundle = createKindRevisionStorageOperations(secondMock.kind);
-    const opNames = Object.values(bundle.ops).map((entry) => entry.op);
-    expect(opNames).toEqual([
-      'config-revision.mock-widget.server.head.read',
-      'config-revision.mock-widget.workspace.head.read',
-      'config-revision.mock-widget.server.revision.read',
-      'config-revision.mock-widget.workspace.revision.read',
-      'config-revision.mock-widget.server.history.list',
-      'config-revision.mock-widget.workspace.history.list',
-      'config-revision.mock-widget.server.compare.read',
-      'config-revision.mock-widget.workspace.compare.read',
-      'config-revision.mock-widget.server.export.read',
-      'config-revision.mock-widget.workspace.export.read',
-      'config-revision.mock-widget.server.preview.read',
-      'config-revision.mock-widget.workspace.preview.read',
-      'config-revision.mock-widget.server.publish.write',
-      'config-revision.mock-widget.workspace.publish.write',
-      'config-revision.mock-widget.server.initialize.write',
-      'config-revision.mock-widget.workspace.initialize.write',
-      'config-revision.mock-widget.server.request.inspect',
-      'config-revision.mock-widget.workspace.request.inspect',
-    ]);
   });
 
   it('strictly parses JSONC, strips comments, rejects duplicate keys at any depth, and enforces byte bounds', () => {

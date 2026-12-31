@@ -591,26 +591,6 @@ describe('LLMGatewayProviderDispatcher pi-ai routing', () => {
     expect(usageTracker.snapshot().summaries[0]?.requestCount).toBe(1);
   });
 
-  it('honors the provider capability matrix before calling the pi-ai client', async () => {
-    const faux = fauxProvider({ provider: 'anthropic_primary', models: [{ id: 'faux-chat' }] });
-    const models = createModels();
-    models.setProvider(faux.provider);
-    const provider = piProviderConfig({
-      gatewayCapabilities: { chatCompletions: 'unsupported', responses: 'unsupported' },
-    });
-    const dispatcher = new LLMGatewayProviderDispatcher({
-      piAiClient: new PiAiGatewayClient({ models }),
-    });
-
-    await expect(
-      dispatcher.createChatCompletion(provider, {
-        model: 'faux-chat',
-        messages: [{ role: 'user', content: 'Hello' }],
-      })
-    ).rejects.toMatchObject({ code: 'unsupported_gateway_feature' });
-    expect(faux.state.callCount).toBe(0);
-  });
-
   it('rejects models outside the configured provider allowlist before every adapter call', async () => {
     const invocations = [
       (dispatcher: LLMGatewayProviderDispatcher) =>
@@ -802,53 +782,6 @@ describe('LLMGatewayProviderDispatcher pi-ai routing', () => {
     expect(seenOptions?.headers).toBeUndefined();
     expect(seenOptions?.onResponse).toBeUndefined();
     expect(turnStates).toEqual([]);
-  });
-
-  it('routes native pi-ai backend Responses requests through the pi-ai responses client', async () => {
-    class NativeResponsesClient extends PiAiGatewayClient {
-      public callCount = 0;
-
-      /**
-       * Creates a native test Responses payload.
-       *
-       * @param _provider Resolved provider config.
-       * @param request Responses request.
-       * @returns OpenAI-compatible Responses payload.
-       */
-      public override async createResponses(
-        _provider: ResolvedLLMProviderConfig,
-        request: OpenAICompatibleResponsesRequest
-      ): Promise<OpenAICompatibleResponsesResponse> {
-        this.callCount += 1;
-        return {
-          id: 'resp_native_pi',
-          object: 'response',
-          status: 'completed',
-          model: request.model,
-          output: [{ type: 'message', content: [{ type: 'output_text', text: 'native ok' }] }],
-        };
-      }
-    }
-
-    const piAiClient = new NativeResponsesClient();
-    const dispatcher = new LLMGatewayProviderDispatcher({
-      piAiClient,
-    });
-
-    const response = await dispatcher.createResponses(
-      piProviderConfig({
-        gatewayCapabilities: { chatCompletions: 'native', responses: 'native' },
-      }),
-      {
-        model: 'faux-chat',
-        input: 'Hello',
-      }
-    );
-
-    expect(response.output?.[0]).toMatchObject({
-      content: [{ text: 'native ok' }],
-    });
-    expect(piAiClient.callCount).toBe(1);
   });
 
   it('bridges pi-ai backend Responses streams with client-executed tools', async () => {

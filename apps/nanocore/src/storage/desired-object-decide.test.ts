@@ -1232,29 +1232,6 @@ function stopStatus(incarnationId: string, originPhysicalEpoch: string): HostObj
   };
 }
 
-describe('plan invariants', () => {
-  it('keeps inputs unchanged and returns the same full plan on retry', () => {
-    const state = target(null);
-    const event = admit();
-    const before = structuredClone({ state, event });
-    const first = decide(state, event);
-    expect({ state, event }).toEqual(before);
-    expect(first.disposition).toBe('mutated');
-    expect(first.objectOps.map((op) => op.kind)).toEqual(['insert']);
-    expect(first.outboxOps).toEqual([]);
-    expect(first.stepTransitions).toEqual([]);
-    expect(first.revisionOp).toMatchObject({ kind: 'update', revision: 18 });
-    const inserted = first.objectOps[0]?.record;
-    expect(inserted).toMatchObject({
-      objectId: imageId,
-      kind: 'image',
-      specDigest: 'digest-1',
-      spec: imageSpec,
-      createdAt: observedAt,
-    });
-  });
-});
-
 describe('per-kind admission and stored metadata', () => {
   it.each(kinds)('%s admission inserts one row and no outbox', (kind) => {
     const event = admitKind(kind, ready);

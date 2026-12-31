@@ -10,6 +10,7 @@ import {
   type OutsideHost,
   openWorkers,
   readTask,
+  restart,
   seedWorkers,
   startTask,
   type WorkerScript,
@@ -18,12 +19,7 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import * as files from '../test-support/worker-files.js';
-import {
-  crash,
-  killWithConversationOnRecord,
-  PATIENCE,
-  restart,
-} from '../test-support/worker-files.js';
+import { crash, killWithConversationOnRecord, PATIENCE } from '../test-support/worker-files.js';
 
 /*
  * A Turn and its Sandbox end separately, and each Worker that may have changed files ends with one
@@ -69,7 +65,7 @@ it('records at the stored deadline that a ready Host did not prove the end of a 
   const { core, host } = work;
   await crash(work);
   // The time that the Host has for its proof passes while Core is away.
-  let again = await restart(core, MINUTES * 5);
+  let again = await restart(core, { daysLater: MINUTES * 5 });
   await host.connect();
   const isLost = async () =>
     expect
@@ -81,7 +77,7 @@ it('records at the stored deadline that a ready Host did not prove the end of a 
   await isLost();
   await again.kill();
   await host.disconnect();
-  again = await restart(core, MINUTES * 5);
+  again = await restart(core, { daysLater: MINUTES * 5 });
   await host.connect();
   await isLost();
 
@@ -319,7 +315,7 @@ it('asks the Host for the files only once more when Core starts again after the 
   await core.kill();
   await host.disconnect();
   // Core repeats a collection for five minutes after the end of the Worker.
-  const again = await restart(core, MINUTES * 6);
+  const again = await restart(core, { daysLater: MINUTES * 6 });
   expect(await fileRecords(again)).toEqual([]);
   let requests = 0;
   host.collected = (mode) => {

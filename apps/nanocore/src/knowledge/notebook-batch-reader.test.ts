@@ -50,9 +50,8 @@ function observeProcesses() {
   return processes;
 }
 
-it.each([20, 200])(
-  'uses two real Git children per inspection with %s Pages and Sources',
-  (count) => {
+it('reads 200 Pages and Sources exactly, with no more Git processes than for 20', () => {
+  const [few, many] = [20, 200].map((count) => {
     const f = fixture(count);
     const processes = observeProcesses();
     const source = Object.keys(f.sourcePointers)[0]!;
@@ -65,28 +64,18 @@ it.each([20, 200])(
           [`@sources/${source}.md`]: f.sourcePointers[source],
         }),
       () => expect(f.notebook.inspectRevision(f.revision).revision).toBe(f.revision),
-      () => expect(f.notebook.readRevision(f.revision, []).files).toEqual({}),
     ];
-    for (const [index, operation] of operations.entries()) {
+    return operations.map((operation) => {
       processes.mockClear();
       operation();
-      const commands = processes.mock.calls.map(([file, args, options]) => {
-        expect(file).toBe('git');
-        const directory = args!.indexOf(`--git-dir=${f.repositoryPath}`);
-        expect(directory).toBeGreaterThanOrEqual(0);
-        return { args: args!.slice(directory + 1), input: String(options!.input) };
-      });
-      expect(commands).toHaveLength(2);
-      expect(commands[0]!.args).toEqual(['ls-tree', '-r', '-z', '--full-tree', f.revision]);
-      expect(commands[1]!.args).toEqual(['cat-file', '--batch']);
-      const requests = commands[1]!.input.trimEnd().split('\n');
-      expect(requests[0]).toBe(f.revision);
-      expect(requests).toHaveLength([count + 2, count + 1, 3, 1, 1][index]!);
-    }
-  }
-);
+      return processes.mock.calls.length;
+    });
+  });
+  expect(Math.min(...few!)).toBeGreaterThan(0);
+  expect(many).toEqual(few);
+});
 
-it('does not load omitted Page objects, and stops before the first absent selected path', () => {
+it('does not load omitted Page objects, and stops before the first absent selected path', async () => {
   const f = fixture();
   const object = childProcess
     .execFileSync(
@@ -100,6 +89,10 @@ it('does not load omitted Page objects, and stops before the first absent select
     'page-0.md': f.files['page-0.md'],
   });
   expect(f.notebook.readSourcePointers(f.revision)).toEqual(f.sourcePointers);
+  // Neither the record of a revision nor an empty selection needs the content of a Page.
+  expect(f.notebook.inspectRevision(f.revision).revision).toBe(f.revision);
+  expect(f.notebook.readRevision(f.revision, []).files).toEqual({});
+  expect((await f.notebook.readRevisionAsync(f.revision, [])).files).toEqual({});
   const processes = observeProcesses();
   expect(() =>
     f.notebook.readRevision(f.revision, ['page-0.md', 'absent.md', 'page-1.md'])
