@@ -279,19 +279,25 @@ const wantsOf = (
   sandboxRuntimeId: string
 ) => objects.filter(({ id }) => id === sandboxRuntimeId).map(({ want }) => want);
 
-/** What Core has on record as sent about one Sandbox. */
-async function sentRecord(core: Core, sandbox: OpenExecutionSandboxSummary) {
-  const { runtimeTargetId, sandboxRuntimeId } = sandbox;
+/** The first revision in which the Host could have seen the order to run this Sandbox. */
+async function firstRunRevision(core: Core, sandbox: OpenExecutionSandboxSummary) {
   const stored = await readNanoHostDesiredObjectOffMain(
     core.dataRoot,
-    runtimeTargetId,
-    sandboxRuntimeId
+    sandbox.runtimeTargetId,
+    sandbox.sandboxRuntimeId
   );
-  const { runSentRevision = null, absentSentRevision = null } = stored!.settlementMeta as {
+  const { runSentRevision } = stored!.settlementMeta as {
     readonly runSentRevision?: number | null;
-    readonly absentSentRevision?: number | null;
   };
-  return { runSentRevision, absentSentRevision };
+  if (runSentRevision == null) throw new Error('The Host has no order to run the Sandbox.');
+  return runSentRevision;
+}
+
+/** A-FLT-53. Wait for more answers than the former limit, with one request identity throughout. */
+async function expectStopOrders(host: OutsideHost, id: string, request: string, from: number) {
+  const orders = () => host.stopOrders.slice(from).filter((order) => order.id === id);
+  await expect.poll(() => orders().length, PATIENCE).toBeGreaterThan(8);
+  expect(new Set(orders().map((order) => order.deleteRequestId))).toEqual(new Set([request]));
 }
 
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
@@ -423,39 +429,36 @@ async function exchanging(
   };
   const connection = {};
   let seq = 2_000_000;
+  const report = (appliedRevision: number, phase?: keyof typeof statuses) => {
+    seq += 1;
+    const objects = [
+      ...(phase ? [statuses[phase]] : []),
+      ...(sibling ? [{ ...statuses.running, id: sibling.sandboxRuntimeId }] : []),
+    ];
+    const health = { status: 'healthy', ownerReviewLagMs: 0 };
+    const inventory = { schemaVersion: 1, session, seq, appliedRevision, health, objects };
+    return exchange.exchange(connection, Buffer.from(JSON.stringify(inventory)));
+  };
   return {
-    /** Sends one new report. The Host has the answer `appliedRevision`, and leaves the Sandbox out without a phase. */
-    report: (appliedRevision: number, phase?: keyof typeof statuses) => {
-      seq += 1;
-      const objects = [
-        ...(phase ? [statuses[phase]] : []),
-        ...(sibling ? [{ ...statuses.running, id: sibling.sandboxRuntimeId }] : []),
-      ];
-      const health = { status: 'healthy', ownerReviewLagMs: 0 };
-      const inventory = { schemaVersion: 1, session, seq, appliedRevision, health, objects };
-      return exchange.exchange(connection, Buffer.from(JSON.stringify(inventory)));
-    },
-    /**
-     * Storage takes everything but the record that this Sandbox is lost, and fails once at the answer
-     * with a repeated order for `failsAt`. Gives the way to end that.
-     */
-    keepsNoLoss: (failsAt?: string) => {
+    report,
+    /** Refuse the answer write while the Host sends this report. */
+    failAnswer: async (appliedRevision: number) => {
       const client = getCoreStorageClient(dataRoot);
       const write = client.write.bind(client);
-      let hasFailed = false;
       const spy = vi.spyOn(client, 'write').mockImplementation((async (
         ...args: Parameters<typeof write>
       ) => {
-        const input = JSON.stringify(args[2]);
-        if (input.includes('"mark-lost"') && input.includes(sandboxRuntimeId))
-          throw new Error('Storage gave no answer.');
-        if (failsAt && !hasFailed && input.includes(`"repeatedStopIds":["${failsAt}"]`)) {
-          hasFailed = true;
+        if (args[1].op === 'hosts.desired-objects.mutate')
           throw new Error('Storage did not take this answer.');
-        }
         return write(...args);
       }) as typeof client.write);
-      return () => spy.mockRestore();
+      try {
+        await expect(report(appliedRevision, 'running')).rejects.toThrow(
+          'Storage did not take this answer.'
+        );
+      } finally {
+        spy.mockRestore();
+      }
     },
   };
 }
@@ -700,48 +703,32 @@ describe('the end of a Sandbox', () => {
     ['decided to stop it', 'closing'],
     ['lost it', 'lost'],
   ] as const)(
-    'gets no order that Core does not have on record as sent when Core %s and the Host repeats its last report',
+    'gets the same stop when Core %s and the Host repeats a report after a lost answer',
     async (_, state) => {
-      // [C-S11] A-FLT-53
-      const work = await files.taskWithFiles(seed, (turn) => turn.start());
-      const { core, begin } = work;
-      begin();
-      await expect
-        .poll(async () => (await heldSandboxes(core))[0]?.state.lifecycleState, PATIENCE)
-        .toBe('open');
-      await crash(work);
+      // A-FLT-53, A-FLT-54
+      const work = await openSandbox();
+      const { core } = work;
       const sandbox = await heldBy(work);
-      const { sandboxRuntimeId } = sandbox;
       const { report } = await reporting(core, sandbox);
       await report();
       await stopWithoutHost(core, sandbox, state);
 
-      // The same report is no new observation, and Core may end again right after its answer.
-      const answer = await report();
-      const isLost = state === 'lost';
-      expect({
-        wants: wantsOf(answer, sandboxRuntimeId),
-        isOnRecordAsSent: (await sentRecord(core, sandbox)).absentSentRevision !== null,
-      }).toEqual(
-        isLost
-          ? { wants: [], isOnRecordAsSent: false }
-          : { wants: ['absent'], isOnRecordAsSent: true }
-      );
-      // An order that Core repeats needs its own record first, also in the answer to the same report.
-      expect(wantsOf(await report(), sandboxRuntimeId)).toEqual([]);
+      // The answer does not reach the Host. The sequence and report stay the same.
+      expect(wantsOf(await report(), sandbox.sandboxRuntimeId)).toEqual(['absent']);
+      expect(wantsOf(await report(), sandbox.sandboxRuntimeId)).toEqual(['absent']);
       expect(await heldBy(work)).toMatchObject({ lifecycleState: state });
       await closeAfterCrash(core.dataRoot);
     }
   );
 
   it.each(['closing', 'lost'] as const)(
-    'can be missing in a report only when its Host does not yet have the order to run it, or has the answer without it (%s)',
+    'can be missing in a report only when its Host does not yet have the order to run it (%s)',
     async (state) => {
-      // [C-S11] A-FLT-50, A-FLT-54
+      // A-FLT-53, A-FLT-54
       const { core, sandbox } = await neverReported();
       const { report } = await reporting(core, sandbox);
       const { sandboxRuntimeId } = sandbox;
-      const running = (await sentRecord(core, sandbox)).runSentRevision!;
+      const running = await firstRunRevision(core, sandbox);
       const isRefused = { code: 'nanohost_object_protocol_fault' };
       const missing = (seq: number, appliedRevision: number) =>
         report({ seq: 1_000_000 + seq, appliedRevision, isThere: false });
@@ -749,13 +736,12 @@ describe('the end of a Sandbox', () => {
       await stopWithoutHost(core, sandbox, state);
       await expect(missing(1, running)).rejects.toMatchObject(isRefused);
       const answer = await missing(2, 0);
-      expect(wantsOf(answer, sandboxRuntimeId)).toEqual(state === 'lost' ? [] : ['absent']);
-      expect(wantsOf(await missing(3, running - 1), sandboxRuntimeId)).toEqual([]);
-      // The Host has the order to run it by now, and does not have this answer.
+      expect(wantsOf(answer, sandboxRuntimeId)).toEqual(['absent']);
+      const latest = await missing(3, running - 1);
+      expect(wantsOf(latest, sandboxRuntimeId)).toEqual(['absent']);
       await expect(missing(4, running)).rejects.toMatchObject(isRefused);
-      const last = missing(5, answer.revision);
-      if (state === 'lost') expect(wantsOf(await last, sandboxRuntimeId)).toEqual([]);
-      else await expect(last).rejects.toMatchObject(isRefused);
+      await expect(missing(5, latest.revision)).rejects.toMatchObject(isRefused);
+      await expectHeld(core, sandbox);
       await closeAfterCrash(core.dataRoot);
     }
   );
@@ -763,7 +749,7 @@ describe('the end of a Sandbox', () => {
   it.each(['closing', 'lost'] as const)(
     'cannot be missing in a report once its Host reported it, whatever answer the Host has (%s)',
     async (state) => {
-      // [C-S11] A-FLT-50, A-FLT-54
+      // A-FLT-53, A-FLT-54
       const work = await openSandbox();
       const { core } = work;
       const sandbox = await heldBy(work);
@@ -773,74 +759,61 @@ describe('the end of a Sandbox', () => {
       await stopWithoutHost(core, sandbox, state, async () => {
         expect(wantsOf(await report({ seq: 1_000_001 }), sandboxRuntimeId)).toEqual(['absent']);
       });
-      const withheld = await report({ seq: 1_000_002 });
-      expect(wantsOf(withheld, sandboxRuntimeId)).toEqual([]);
+      const latest = await report({ seq: 1_000_002 });
+      expect(wantsOf(latest, sandboxRuntimeId)).toEqual(['absent']);
       const before = stopRecord(core, sandboxRuntimeId);
 
-      const next = { seq: 1_000_003, appliedRevision: withheld.revision };
+      const next = { seq: 1_000_003, appliedRevision: latest.revision };
       // The earlier report proves that this process had it, and the answer that it has now changes nothing about that.
-      for (const appliedRevision of [withheld.revision, 0])
+      for (const appliedRevision of [latest.revision, 0])
         await expect(report({ ...next, appliedRevision, isThere: false })).rejects.toMatchObject({
           code: 'nanohost_object_protocol_fault',
         });
       expect(stopRecord(core, sandboxRuntimeId)).toEqual(before);
       expect(await heldBy(work)).toMatchObject({ sandboxRuntimeId, lifecycleState: state });
       // Only the missing Sandbox was wrong with that report.
-      expect(wantsOf(await report(next), sandboxRuntimeId)).toEqual([]);
+      expect(wantsOf(await report(next), sandboxRuntimeId)).toEqual(['absent']);
       await closeAfterCrash(core.dataRoot);
     }
   );
 
   it.each(['stopping', 'lost'] as const)(
-    'gets no order after its time while Core cannot record that it is lost, and the other Sandbox of the Host keeps its answer: it was %s',
+    'keeps its stop and its running sibling across failed answer writes while %s',
     async (state) => {
-      // [C-S10] [C-S11] A-FLT-53, A-FLT-95
+      // A-FLT-53, A-FLT-54
       const { core, sandbox, sibling } = await twoSandboxes();
-      const { sandboxRuntimeId } = sandbox;
-      const { report, keepsNoLoss } = await exchanging(core, sandbox, { sibling });
-      let applied = (await report(0, 'running')).revision;
-      await beginStop(core, sandbox, Date.now() + 50);
+      const { sandboxRuntimeId, desiredDeleteRequestId } = sandbox;
+      const { report, failAnswer } = await exchanging(core, sandbox, { sibling });
+      const old = (await report(0, 'running')).revision;
+      const deadline = Date.now() + 500;
+      await beginStop(core, sandbox, deadline);
       if (state === 'lost') await loseHost(core, sandbox);
-      await pause(200);
       const before = stopRecord(core, sandboxRuntimeId);
       const siblingBefore = stopRecord(core, sibling.sandboxRuntimeId);
+      expect(before).toEqual({
+        lifecycleState: state === 'lost' ? 'lost' : 'closing',
+        stopRequestId: desiredDeleteRequestId,
+        stopDeadlineAt: new Date(deadline).toISOString(),
+      });
 
-      const next = async () => {
+      let latest = old;
+      for (let i = 0; i < 12; i += 1) {
+        if (i === 5) await pause(deadline - Date.now() + 1);
+        const applied = i % 2 === 0 ? old : latest;
+        if (i === 2 || i === 9) await failAnswer(applied);
         const answer = await report(applied, 'running');
-        applied = answer.revision;
+        latest = answer.revision;
+        expect(answer.objects.filter(({ id }) => id === sandboxRuntimeId)).toMatchObject([
+          { want: 'absent', spec: { deleteRequestId: desiredDeleteRequestId } },
+        ]);
         expect(wantsOf(answer, sibling.sandboxRuntimeId)).toEqual(['run']);
+        expect(stopRecord(core, sandboxRuntimeId)).toEqual(before);
         expect(stopRecord(core, sibling.sandboxRuntimeId)).toEqual(siblingBefore);
-        return {
-          wants: wantsOf(answer, sandboxRuntimeId),
-          record: stopRecord(core, sandboxRuntimeId),
-        };
-      };
-      const keepsLoss = keepsNoLoss();
-      for (let look = 0; look < 2; look += 1)
-        expect(await next()).toEqual({
-          wants: [],
-          record: { ...before, lifecycleState: 'closing' },
-        });
-
-      // The loss is on record before the order goes out, which Core still owes the Host.
-      keepsLoss();
-      const lost = { ...before, lifecycleState: 'lost' };
-      let after = await next();
-      expect(after.record).toEqual(lost);
-      if (after.wants.length === 0) {
-        inPlaces(
-          core,
-          (db) =>
-            db
-              .prepare(
-                `UPDATE sandbox_runtime_records SET delete_next_repeat_at = updated_at
-                 WHERE sandbox_runtime_id = ? AND delete_next_repeat_at IS NOT NULL`
-              )
-              .run(sandboxRuntimeId) // write-time-exception: the pause before a repeat has passed
-        );
-        after = await next();
       }
-      expect(after).toEqual({ wants: ['absent'], record: lost });
+      const held = await listOpenExecutionSandboxesOffMain(core.dataRoot);
+      expect(held.map((entry) => entry.sandboxRuntimeId).sort()).toEqual(
+        [sandboxRuntimeId, sibling.sandboxRuntimeId].sort()
+      );
       await closeAfterCrash(core.dataRoot);
     }
   );
@@ -1182,7 +1155,7 @@ describe('the end of a Sandbox', () => {
     180_000
   );
 
-  it('repeats the original stop on its own period without a second stop identity, physical effect, or deadline', async () => {
+  it('keeps the original stop across a restart until the Host obeys it once', async () => {
     // A-FLT-53
     const work = await files.filesWithoutStop(seed);
     const { core, host, task } = work;
@@ -1204,9 +1177,7 @@ describe('the end of a Sandbox', () => {
     const again = await restart(core);
     const sent = host.stopOrders.length;
     await host.connect();
-    await expect
-      .poll(() => host.stopOrders.slice(sent).find(({ id }) => id === priorSandboxId), PATIENCE)
-      .toEqual({ id: priorSandboxId, deleteRequestId: beforeRestart.stopRequestId });
+    await expectStopOrders(host, priorSandboxId, beforeRestart.stopRequestId!, sent);
     const afterRestart = readStopRecord(again);
     expect(afterRestart).toEqual(beforeRestart);
 
@@ -1344,53 +1315,54 @@ describe('the end of a Sandbox', () => {
       return { core, host, sandboxId, order, decided };
     }
 
-    it('is stopping on record, with one request and a deadline, before the Host gets the first order to end it', async () => {
-      // [C-S11] A-FLT-50, A-FLT-53, A-FLT-54
+    it('gets its original order without a new deadline when Core lost it before deciding to stop it', async () => {
+      // A-FLT-53, A-FLT-54
       const { core, host, sandboxId, order } = await workingSandbox();
       await host.disconnect();
       const lost = await giveUpAndReturn(core, host, sandboxId);
       expect(lost).toMatchObject({ stopRequestId: null, stopDeadlineAt: null });
-
-      const stopping = await recordAtOrder(core, host, sandboxId);
-      expect(stopping).toEqual({
-        lifecycleState: 'closing',
-        stopRequestId: order,
-        stopDeadlineAt: expect.any(String),
-      });
-      expect(Date.parse(stopping.stopDeadlineAt!)).toBeGreaterThan(Date.now());
+      expect(await recordAtOrder(core, host, sandboxId)).toEqual(lost);
       expect(ordersFor(host, sandboxId)).toEqual([order]);
       expect(await heldSandboxes(core)).toMatchObject([
-        { state: { lifecycleState: 'closing', physicalEpochRelation: 'same' } },
+        {
+          target: { sandboxRuntimeId: sandboxId },
+          state: { lifecycleState: 'lost', physicalEpochRelation: 'same' },
+        },
       ]);
 
       host.stops = true;
       await released(core);
-      expect(stopRecord(core, sandboxId)).toEqual({ ...stopping, lifecycleState: 'stopped' });
+      expect(stopRecord(core, sandboxId)).toMatchObject({
+        lifecycleState: 'stopped',
+        stopDeadlineAt: null,
+      });
       expect(host.failure).toBeUndefined();
     }, 240_000);
 
-    it('gets the stored order also after its deadline, and stays lost without a new deadline until the proof', async () => {
-      // A-FLT-50, A-FLT-53
+    it('gets the original stop after its deadline and after another restart until the Host proves its end', async () => {
+      // [C-S10] A-FLT-53, A-FLT-54
       const { core, host, sandboxId, order, decided } = await decidedStop(1_000);
       const lost = { ...decided, lifecycleState: 'lost' };
       const again = await restart(core);
       await expect.poll(() => stopRecord(again, sandboxId), PATIENCE).toEqual(lost);
-      const atArrival: unknown[] = [];
-      host.onStopOrder = () => atArrival.push(stopRecord(again, sandboxId));
-      await host.connect();
-      await expect.poll(() => ordersFor(host, sandboxId), PATIENCE).toEqual([order]);
-      // Its time is over, so it is lost again before the order leaves Core.
-      expect(atArrival[0]).toEqual(lost);
-
-      for (let look = 0; look < 50; look += 1) {
-        expect(stopRecord(again, sandboxId)).toEqual(lost);
-        await pause(100);
-      }
-      expect(await heldSandboxes(again)).toHaveLength(1);
+      const checkDelivery = async (running: Core) => {
+        const sent = host.stopOrders.length;
+        await host.connect();
+        await expectStopOrders(host, sandboxId, order, sent);
+        expect(stopRecord(running, sandboxId)).toEqual(lost);
+        expect(await heldSandboxes(running)).toMatchObject([
+          { target: { sandboxRuntimeId: sandboxId }, state: { lifecycleState: 'lost' } },
+        ]);
+      };
+      await checkDelivery(again);
+      await host.disconnect();
+      await again.stop();
+      const recovered = await restart(again);
+      await checkDelivery(recovered);
 
       host.stops = true;
-      await released(again);
-      expect(stopRecord(again, sandboxId)).toEqual({ ...decided, lifecycleState: 'stopped' });
+      await released(recovered);
+      expect(stopRecord(recovered, sandboxId)).toEqual({ ...decided, lifecycleState: 'stopped' });
       expect(host.failure).toBeUndefined();
     }, 120_000);
 
@@ -1408,7 +1380,7 @@ describe('the end of a Sandbox', () => {
       const lost = await giveUpAndReturn(core, host, sandboxId);
       expect(lost).toEqual({ ...stopping, lifecycleState: 'lost' });
 
-      // Core may repeat this one order. No time gives the place back or brings another request or deadline.
+      // No time gives the place back or brings another request or deadline.
       const isPastDeadline = () => Date.now() > Date.parse(stopping.stopDeadlineAt!) + 3_000;
       for (;;) {
         expect(stopRecord(core, sandboxId)).toEqual(lost);
@@ -1426,7 +1398,7 @@ describe('the end of a Sandbox', () => {
       expect(host.failure).toBeUndefined();
     }, 300_000);
 
-    it('keeps its place when it still waited for room, gets no order, and never starts', async () => {
+    it('gives back its place with proof that it never started while it waited for room', async () => {
       // A-FLT-50, A-FLT-54: that it waits proves neither that it is there nor that it is gone.
       const { core, host } = await openWorkers(seed);
       const { workspaceId, owner } = seed.team;
@@ -1435,17 +1407,19 @@ describe('the end of a Sandbox', () => {
       await expect.poll(() => host.waiting, PATIENCE).toBe(1);
       const [held] = await heldSandboxes(core);
       const { sandboxRuntimeId } = held!.target;
+      const proofs: string[] = [];
+      host.beforeReport = async (status) => {
+        if (status.id === sandboxRuntimeId && status.phase === 'absent')
+          proofs.push(status.proof.kind);
+      };
       await host.disconnect();
       const lost = await giveUpAndReturn(core, host, sandboxRuntimeId);
       expect(lost).toMatchObject({ stopRequestId: null, stopDeadlineAt: null });
 
       host.room = 'free';
-      for (let look = 0; look < 50; look += 1) {
-        expect(host.stopOrders).toEqual([]);
-        expect(stopRecord(core, sandboxRuntimeId)).toEqual(lost);
-        await pause(100);
-      }
-      expect(await heldSandboxes(core)).toHaveLength(1);
+      await expect.poll(() => ordersFor(host, sandboxRuntimeId), PATIENCE).toHaveLength(1);
+      await released(core);
+      expect(proofs).toContain('never_started');
       expect(host.reported).not.toContain('sandbox attempting');
       expect(host.failure).toBeUndefined();
     }, 180_000);

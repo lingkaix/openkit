@@ -519,8 +519,6 @@ export class OutsideHost {
   room: 'free' | 'full' | 'full for too long' = 'free';
   /** Whether the Host proves the end of a Sandbox that Core no longer wants. */
   stops = true;
-  /** What happens at the moment when an order to end a Sandbox arrives. */
-  onStopOrder: (sandboxId: string) => void = () => {};
   /** Whether the Host reads the files of a Worker when Core asks for them. Otherwise it gives no answer. */
   reads = true;
   /** Whether the Host answers after it wrote a secret file. Otherwise it writes only a part, and says nothing. */
@@ -963,7 +961,6 @@ export class OutsideHost {
         this.#ofThisProcess.add(id);
         if (want === 'absent') {
           this.stopOrders.push({ id, deleteRequestId: spec.deleteRequestId });
-          this.onStopOrder(id);
           if (this.#sandboxes.has(id)) this.#openStops.set(id, object);
         }
       }
