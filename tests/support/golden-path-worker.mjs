@@ -419,6 +419,96 @@ async function runFirstCommand(ends) {
   }
 }
 
+/** Shows that the proof takes the files that Core accepted once and shows in full, and nothing else. */
+async function checkAcceptedFiles(proof, texts) {
+  const owner = { cookie: 'session=golden-self-check' };
+  const place = { workspaceId: 'golden-workspace', threadId: 'golden-thread' };
+  const published = (collectionId, outcome = 'candidate') => ({
+    action: 'files.capture.published',
+    outcome: 'succeeded',
+    resource: collectionId,
+    summary: `Published the files of a Worker (${outcome}, sha256:${sha256(collectionId)}).`,
+  });
+  /** What Core holds of both Turns. A collection without files is in the Audit too, and does not count. */
+  const kept = () =>
+    Object.fromEntries(
+      Object.entries(texts).map(([turnId, text]) => [
+        turnId,
+        {
+          auditPages: [
+            [published(`${turnId}-files`)],
+            [published(`${turnId}-nothing-new`, 'no_new_head')],
+          ],
+          shown: { collectionId: `${turnId}-files`, patchPayload: { text } },
+          changeSets: [
+            {
+              evidenceRefs: [{ kind: 'workspace-collection', ref: `${turnId}-files` }],
+              bundle: { digest: `sha256:${sha256(text)}` },
+            },
+          ],
+        },
+      ])
+    );
+  const data = await fs.mkdtemp(path.join(tmpdir(), 'golden-worker-data-'));
+  const prove = (turns) =>
+    proof.prove({
+      ...place,
+      data,
+      turnIds: Object.keys(turns),
+      logs: [],
+      ownerCredentials: owner,
+      operation: async (id, input, _retain, credentials) => {
+        assert.equal(credentials, owner, 'Only the owner reads the files');
+        assert.equal(input.workspaceId, place.workspaceId);
+        if (id === 'sync.change-set-list')
+          return { items: Object.values(turns).flatMap(({ changeSets }) => changeSets) };
+        const turn = turns[input.turnId];
+        if (id === 'sync.turn-changes') return turn.shown;
+        assert.equal(id, 'audit.workspace-list');
+        const page = Number(input.cursor ?? 0);
+        return {
+          auditEvents: turn.auditPages[page],
+          nextCursor: page + 1 < turn.auditPages.length ? String(page + 1) : null,
+        };
+      },
+    });
+  try {
+    const { changes } = await prove(kept());
+    assert.deepEqual(
+      changes.map(({ digest }) => digest),
+      Object.values(texts).map(sha256)
+    );
+    const once = /accepted the files of the Turn once/;
+    for (const [name, spoil, reason] of [
+      ['two accepted, one change set', (t) => t.auditPages[0].push(published('again')), once],
+      ['a second one on a later page', (t) => t.auditPages[1].push(published('again')), once],
+      ['nothing accepted', (t) => t.auditPages[0].pop(), once],
+      [
+        'other files shown',
+        (t) => {
+          t.shown.collectionId = 'other-files';
+          t.changeSets[0].evidenceRefs[0].ref = 'other-files';
+        },
+        /must be the files that it accepted/,
+      ],
+      [
+        'another digest',
+        (t) => {
+          t.changeSets[0].bundle.digest = `sha256:${sha256('other')}`;
+        },
+        /must be all that it accepted/,
+      ],
+    ])
+      for (const turnId of Object.keys(texts)) {
+        const turns = kept();
+        spoil(turns[turnId]);
+        await assert.rejects(prove(turns), reason, `${name} in the ${turnId} Turn must stop`);
+      }
+  } finally {
+    await fs.rm(data, { recursive: true, force: true });
+  }
+}
+
 /** Shows that the script goes on after each true result, and stops at each result that is not. */
 export async function checkWorkerProof() {
   const proof = createWorkerProof();
@@ -509,6 +599,11 @@ export async function checkWorkerProof() {
   ])
     assert.throws(() => checkChange(wrong, [FIRST_CHANGE]), assert.AssertionError);
 
+  await checkAcceptedFiles(proof, {
+    first: change(kept, `+${FIRST_CHANGE}`),
+    second: change(kept, `+${FIRST_CHANGE}`, `+${SECOND_CHANGE}`),
+  });
+
   assert.throws(() => proof.answer('worker-first', 0, { messages: [] }), /name the Skill/);
   assert.throws(() => proof.answer('worker-first', 1, told('no rule')), /Skill must be readable/);
   assert.throws(() => proof.answer('worker-first', 1, told(proof.secret)), /never see the secret/);
@@ -523,6 +618,6 @@ export async function checkWorkerProof() {
     /works on the changed file/
   );
   console.log(
-    'Golden path Worker self-check PASS: Skill, repository, secret, network, change, second message, leaks'
+    'Golden path Worker self-check PASS: Skill, repository, secret, network, change, accepted files, second message, leaks'
   );
 }
