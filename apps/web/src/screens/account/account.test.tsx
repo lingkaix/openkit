@@ -177,6 +177,7 @@ const JOINED_PENDING_INVITATION = {
   inviteeUserId: 'usr_00000000-0000-7f3d-84cb-611d8086f626',
   revision: 41,
   workspaceId: 'ws_00000000-0000-7174-8fab-67fae8e1decb',
+  workspaceName: 'Team Seven',
 };
 const UNKNOWN_PENDING_INVITATION = {
   ...PENDING_INVITATION,
@@ -184,6 +185,7 @@ const UNKNOWN_PENDING_INVITATION = {
   inviteeUserId: 'usr_00000000-0000-7b01-8ae8-2880c9773487',
   revision: 42,
   workspaceId: 'ws_00000000-0000-7744-93d6-d2f551c62efa',
+  workspaceName: null,
 };
 const JOINED_WORKSPACES = {
   items: [
