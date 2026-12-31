@@ -480,7 +480,9 @@ export interface HostTransferAdmitRequest {
   readonly importPayload?: HostTransferImportPayload | undefined;
   readonly collectChecks?: HostTransferCollectChecks | undefined;
   readonly beforeDelivery?:
-    | (() => void | TransferDeliveryCheck | Promise<void | TransferDeliveryCheck>)
+    | ((
+        onHandoff?: (mark: () => void) => void
+      ) => void | TransferDeliveryCheck | Promise<void | TransferDeliveryCheck>)
     | undefined;
   readonly consumeResult?:
     | ((value: Readonly<Record<string, unknown>>) => Promise<void>)
@@ -2330,7 +2332,13 @@ export function createNanoHostObjectExchange(
       async (write) => {
         deps.requireExchangeReadiness(physicalConnection);
         recheckAdmission();
-        const postCheck = live.beforeDelivery ? await live.beforeDelivery() : undefined;
+        // Only the byte writer can mark a possible handoff. Admission checks the same permission.
+        let handoff: (() => void) | undefined;
+        const postCheck = live.beforeDelivery
+          ? await live.beforeDelivery((mark) => {
+              handoff = mark;
+            })
+          : undefined;
         if (typeof postCheck === 'function') {
           const checked = postCheck();
           if (checked) await checked;
@@ -2339,6 +2347,7 @@ export function createNanoHostObjectExchange(
         live.signal?.throwIfAborted();
         recheckAdmission();
         assertTransferDelivery(physicalConnection, readiness, objectId, live);
+        handoff?.();
         write();
         return true;
       },

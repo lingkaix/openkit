@@ -142,7 +142,11 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
         ),
       extensionKeys: channels.keys,
     }),
-    createWorkspaceModule(services, channels.readWorkspaceConnectedChannels),
+    createWorkspaceModule(
+      services,
+      channels.readWorkspaceConnectedChannels,
+      execution.workspaceArchive
+    ),
     createPolicyModule(services, configurationRevisions),
     gateway,
     createVaultModule(services, gateway, execution),

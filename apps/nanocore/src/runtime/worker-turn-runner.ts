@@ -234,8 +234,10 @@ import {
 import { acceptFirstFiles } from './worker-first-files.js';
 import {
   type ArrivedHarnessResult,
+  type BrokerHarnessResult,
   type BrokerWorkerFinalStatus,
   HarnessCommandUnsentError,
+  type HarnessDeliveryDecision,
   type WorkerHarnessBroker,
 } from './worker-harness-broker.js';
 import { planWorkerLogin, type WorkerLoginPorts } from './worker-login.js';
@@ -502,7 +504,9 @@ interface ActiveWorkerRun {
   isStarted: boolean;
   /** Whether the Worker is done and Core collects what it left. */
   readonly hasReported: () => boolean;
-  interruptSent: boolean;
+  /** A request alone does not prove that the Worker ended. */
+  interrupt: Promise<BrokerHarnessResult | null> | null;
+  readonly mayDeliver: HarnessDeliveryDecision;
   interruptedByStop: boolean;
   /** Whether the Worker can take instructions: not yet, now, or no more. */
   instructions: 'starting' | 'open' | 'closed';
@@ -716,6 +720,13 @@ export function canReleaseCredentialHolder(
 /** Public Execution runtime controls wired into `composition/execution.ts`. */
 export interface WorkerTurnRunner {
   readonly turnExecution: TurnExecution;
+  /** Hold delivery during the decision. Stop only on a confirmed archive. */
+  workspaceArchive(
+    workspaceId: string,
+    generation: number,
+    state: 'pending' | 'active' | 'archiving',
+    registryRevision: number
+  ): void;
   readonly waitingResults: () => WaitingResults;
   /** Current limit of each attempt this runner owns. A queued Turn has no placement limit yet. */
   readonly attemptDeadlines: () => ReadonlyMap<string, number | null>;
@@ -1428,7 +1439,7 @@ export function createWorkerTurnRunner(deps: {
         interruptRun(run);
       } else if (!runHostGone && needsInterruptRetry.has(launchId) && run.isStarted) {
         needsInterruptRetry.delete(launchId);
-        run.interruptSent = false;
+        run.interrupt = null;
         interruptRun(run);
       }
     }
@@ -1865,6 +1876,7 @@ export function createWorkerTurnRunner(deps: {
     {
       readonly sandboxRuntimeId: string;
       readonly launchId: string;
+      readonly selection: { workspaceId: string; generation: number | undefined };
       /** Ends everything that the job does before it sends the start of the Turn. */
       readonly placement: AbortController;
       readonly progress: { readonly attemptId: string; readonly deadlineAt: number | null };
@@ -1883,21 +1895,71 @@ export function createWorkerTurnRunner(deps: {
     return [...sandboxOfJob.values()].some((job) => job.sandboxRuntimeId === sandboxRuntimeId);
   }
 
-  function interruptLiveSandboxActiveTurns(live: LiveSharedSandbox): void {
-    for (const tid of live.activeTurnIds) {
-      const run = activeRuns.get(tid);
-      if (run) {
-        if (run.instructions !== 'closed') {
-          run.interruptedByStop = true;
-          run.armInterruptDeadline?.();
-          interruptRun(run);
-        }
-      } else {
-        interruptRequested.add(tid);
-        sandboxOfJob.get(tid)?.placement.abort();
-      }
-    }
+  function interruptJob(turnId: string): void {
+    const run = activeRuns.get(turnId);
+    if (run?.hasReported() || run?.credentialsClosed) return;
+    interruptRequested.add(turnId);
+    if (!run?.turnStartSubmitted) sandboxOfJob.get(turnId)?.placement.abort();
+    if (run) interruptRun(run);
   }
+
+  function interruptLiveSandboxActiveTurns(live: LiveSharedSandbox): void {
+    for (const turnId of live.activeTurnIds) interruptJob(turnId);
+  }
+
+  // The publisher serializes decisions. A missing answer can outlast the storage freeze.
+  const pendingArchives = new Map<
+    string,
+    {
+      generation: number;
+      registryRevision: number;
+      decision: ReturnType<typeof createDeferred<void>>;
+    }
+  >();
+
+  const workspaceArchive: WorkerTurnRunner['workspaceArchive'] = (
+    workspaceId,
+    generation,
+    state,
+    registryRevision
+  ) => {
+    const pending = pendingArchives.get(workspaceId);
+    if (state === 'pending') {
+      if (pending?.generation === generation && pending.registryRevision === registryRevision)
+        return;
+      pendingArchives.set(workspaceId, {
+        generation,
+        registryRevision,
+        decision: createDeferred<void>(),
+      });
+      pending?.decision.resolve();
+      return;
+    }
+    if (
+      pending &&
+      pending.generation === generation &&
+      registryRevision >= pending.registryRevision
+    ) {
+      pendingArchives.delete(workspaceId);
+      pending.decision.resolve();
+    }
+    if (state !== 'archiving') return;
+    for (const live of liveSandboxes.values()) {
+      if (live.workspaceId !== workspaceId || live.staticManifest.dbGeneration !== generation)
+        continue;
+      live.draining = true;
+      live.ready = false;
+    }
+    // A reservation can still be on its way. Its job owns cleanup even after a late answer.
+    for (const [turnId, job] of sandboxOfJob) {
+      if (
+        job.selection.workspaceId === workspaceId &&
+        (job.selection.generation === undefined || job.selection.generation === generation)
+      )
+        interruptJob(turnId);
+    }
+    scheduleReconcileRetry();
+  };
 
   /**
    * Enforces the bounded drain-commit retry budget across live Sandboxes that still hold an
@@ -2462,10 +2524,15 @@ export function createWorkerTurnRunner(deps: {
     run.withdrawStart.abort();
     // The Harness works on one command at a time. The run itself interrupts a start that the
     // Harness already got, as soon as it is confirmed.
-    if (!run.isStarted || run.interruptSent) return;
-    run.interruptSent = true;
-    // Deliver turn.interrupt to the Harness; Turn stays open until Worker confirms via final-status or grace expiry.
-    void broker
+    if (run.isStarted) void sendInterrupt(run, shutdown);
+  }
+
+  /** Teardown uses the answer of the interrupt already sent for this run. */
+  function sendInterrupt(
+    run: ActiveWorkerRun,
+    signal: AbortSignal
+  ): Promise<BrokerHarnessResult | null> {
+    run.interrupt ??= broker
       .sendHarnessCommand(
         run.sandboxBindingRef,
         'turn.interrupt',
@@ -2476,10 +2543,11 @@ export function createWorkerTurnRunner(deps: {
           purpose: 'interrupt',
           turnId: run.turn.turnId,
         },
-        shutdown,
+        signal,
         { harnessInstanceId: run.harnessInstanceId }
       )
-      .catch(() => {});
+      .catch(() => null);
+    return run.interrupt;
   }
 
   function holderEndProofQueryForUse(
@@ -2824,6 +2892,7 @@ export function createWorkerTurnRunner(deps: {
         {
           harnessInstanceId: run.harnessInstanceId,
           operationId,
+          mayDeliver: () => (run.instructions === 'open' ? run.mayDeliver() : 'stopped'),
           whileQueued: AbortSignal.any([takeBack, AbortSignal.timeout(STEER_SEND_MS)]),
           record: recordReport,
         }
@@ -3674,7 +3743,21 @@ export function createWorkerTurnRunner(deps: {
     let incarnationId: string = nanoHostIncarnationIdFromBackendSessionId(backendSessionId);
     const placementController = new AbortController();
     const progress = { attemptId, deadlineAt: null as number | null };
+    const selection = { workspaceId, generation: undefined as number | undefined };
+    const pendingArchive = () => {
+      const pending = pendingArchives.get(workspaceId);
+      return pending &&
+        (selection.generation === undefined || pending.generation === selection.generation)
+        ? pending.decision.promise
+        : undefined;
+    };
+    async function waitForArchive(signal: AbortSignal) {
+      for (let pending = pendingArchive(); pending; pending = pendingArchive())
+        await waitForRead(pending, signal);
+      signal.throwIfAborted();
+    }
     sandboxOfJob.set(turnId, {
+      selection,
       sandboxRuntimeId: incarnationId,
       launchId,
       placement: placementController,
@@ -4705,7 +4788,7 @@ export function createWorkerTurnRunner(deps: {
 
     // 4b. Enter Workspace exclusion (B1), resolve target inside it, and durably persist what the Worker
     //     gets to read and the redacted AEP snapshot off-Main inside the file worker (A4). Fail closed before launch on error (A3).
-    let workspaceDbGeneration = 1;
+
     const savePackage = (createdAt: string) =>
       inWorkspace(
         dataRoot,
@@ -4715,7 +4798,7 @@ export function createWorkerTurnRunner(deps: {
             access: 'write',
             signal: preparationSignal,
           });
-          workspaceDbGeneration = wsTarget.generation;
+          selection.generation = wsTarget.generation;
           await workerContext.keep();
           await recordAgentEnvironmentPackageSnapshotOffMain(
             { workspaceId, databasePath: wsTarget.dbPath },
@@ -4727,6 +4810,8 @@ export function createWorkerTurnRunner(deps: {
       );
     try {
       await savePackage(now);
+      if (selection.generation === undefined)
+        throw new Error('Worker package has no selected Workspace.');
     } catch (error) {
       if (expired()) return failPreparation(error);
       if (shutdown.aborted || (await closeIfTurnAlreadyEnded())) return;
@@ -4822,7 +4907,7 @@ export function createWorkerTurnRunner(deps: {
     };
     const candidateManifest: SandboxStaticManifest = {
       workspaceId,
-      dbGeneration: workspaceDbGeneration,
+      dbGeneration: selection.generation,
       imageDigest,
       environmentClass: 'default',
       layoutDigest: workerStorageLayoutDigest(storageLayout),
@@ -5097,6 +5182,7 @@ export function createWorkerTurnRunner(deps: {
           environmentPackage,
         };
         sandboxOfJob.set(turnId, {
+          selection,
           sandboxRuntimeId: incarnationId,
           launchId,
           placement: placementController,
@@ -5265,7 +5351,16 @@ export function createWorkerTurnRunner(deps: {
             });
             if (!admission) break;
             if (admission.decision !== 'admit') continue;
-            if (!currentSession(slot) || preparationSignal.aborted || expired()) break;
+            await waitForArchive(preparationSignal).catch(() => undefined);
+            if (
+              !currentSession(slot) ||
+              preparationSignal.aborted ||
+              expired() ||
+              !candidate.ready ||
+              candidate.draining ||
+              candidate.wholeStopping
+            )
+              break;
 
             // Commit atomic join-participant FIRST (without writing worker_backend_sessions or
             // worker_storage_contributors yet) so any refusal falls back cleanly with zero residue.
@@ -5552,6 +5647,7 @@ export function createWorkerTurnRunner(deps: {
             sandboxPlaced = true;
             participantJoined = true;
             sandboxOfJob.set(turnId, {
+              selection,
               sandboxRuntimeId: incarnationId,
               launchId,
               placement: placementController,
@@ -5622,7 +5718,7 @@ export function createWorkerTurnRunner(deps: {
       for (;;) {
         creatorManifest = {
           workspaceId,
-          dbGeneration: workspaceDbGeneration,
+          dbGeneration: selection.generation,
           imageDigest,
           environmentClass: 'default',
           layoutDigest: workerStorageLayoutDigest(storageLayout),
@@ -5675,6 +5771,8 @@ export function createWorkerTurnRunner(deps: {
           });
 
         try {
+          // An archive of one Workspace must not hold the reservation lock of every Workspace.
+          await waitForArchive(preparationSignal);
           const reservation = {
             preparation,
             runtimeTargetId: slot.targetId,
@@ -5848,6 +5946,7 @@ export function createWorkerTurnRunner(deps: {
         pendingDrain: null,
         drainFlushInFlight: null,
       };
+      if (interruptRequested.has(turnId)) liveSandbox.draining = true;
       liveSandboxes.set(incarnationId, liveSandbox);
       liveSandboxByBindingRef.set(sandboxBindingRef, liveSandbox);
     }
@@ -5898,6 +5997,21 @@ export function createWorkerTurnRunner(deps: {
       policyDigest: admittedPolicyDigest(environmentPackage),
     };
     let activeRunRecord: ActiveWorkerRun | null = null;
+    const mayDeliver: HarnessDeliveryDecision = () => {
+      if (
+        shutdown.aborted ||
+        interruptRequested.has(turnId) ||
+        activeRunRecord?.interruptedByStop ||
+        activeRunRecord?.credentialsClosed ||
+        sandboxOfJob.get(turnId)?.placement !== placementController
+      )
+        return 'stopped';
+      return !pendingArchive();
+    };
+    const requireDelivery = () => {
+      if (mayDeliver() !== true)
+        throw new OperationError('turn_interrupted', 'Turn was interrupted before delivery.', 409);
+    };
     const runDone = createDeferred<void>();
     const workSlot = place.workSlotRef;
     let checkValues: WorkerCheckValues | null = null;
@@ -6060,6 +6174,8 @@ export function createWorkerTurnRunner(deps: {
           const storage = workerStorageCarriage(binding);
           let createResult: Record<string, unknown>;
           for (;;) {
+            await waitForArchive(placementController.signal);
+            requireDelivery();
             // Mark admitted BEFORE executeTurnSandboxObject so an unknown creation outcome ALWAYS requires
             // an authenticated exact_stop proof before releasing the Sandbox or Volume (A1). If admission
             // proves no desired-object row was enqueued (NanoHostEffectNotEnqueuedError), reset the flag so
@@ -6164,6 +6280,8 @@ export function createWorkerTurnRunner(deps: {
           backendSessionState = 'materialized';
 
           // 7. Open Sandbox bridge.
+          await waitForArchive(placementController.signal);
+          requireDelivery();
           await executeTurnSandboxObject(hosts.objectExchange, 'bridge.open', {
             identity,
             attemptId,
@@ -6208,6 +6326,10 @@ export function createWorkerTurnRunner(deps: {
                       ? { sha256: sha256Text(body), body }
                       : { sha256: body.contentDigest, source: { open: body.open } }),
                   }),
+            },
+            beforeDelivery: async () => {
+              await waitForArchive(placementController.signal);
+              return requireDelivery;
             },
             deliveryDeadlineUnixMs: placementDeadlineAt,
             signal: placementController.signal,
@@ -6303,7 +6425,16 @@ export function createWorkerTurnRunner(deps: {
                   sha256: sha256Text(body),
                   body,
                 },
-                beforeDelivery,
+                beforeDelivery: async (onHandoff) => {
+                  for (;;) {
+                    await waitForArchive(signal);
+                    const mark = await beforeDelivery();
+                    // A freeze can start during the version check. Check again after it ends.
+                    if (pendingArchive()) continue;
+                    if (mark) onHandoff?.(mark);
+                    return requireDelivery;
+                  }
+                },
                 deliveryDeadlineUnixMs,
                 signal,
               }
@@ -6328,7 +6459,8 @@ export function createWorkerTurnRunner(deps: {
           withdrawStart: new AbortController(),
           isStarted: false,
           hasReported,
-          interruptSent: false,
+          interrupt: null,
+          mayDeliver,
           interruptedByStop: interruptRequested.has(turnId) || credentialEnd() !== undefined,
           instructions: 'starting',
           credentialsClosed: false,
@@ -6358,20 +6490,20 @@ export function createWorkerTurnRunner(deps: {
         };
         activeRuns.set(turnId, activeRunRecord);
 
-        if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
-          throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
-        }
+        await waitForArchive(placementController.signal);
+        requireDelivery();
 
         await broker.waitForCompatiblePoll(sandboxBindingRef, placementController.signal, {
           harnessInstanceId,
         });
-        if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
-          throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
-        }
+        await waitForArchive(placementController.signal);
+        requireDelivery();
 
         // 10. Open Harness session. It makes the directory of the Worker and checks out its repository,
         //     so the configuration must still name that repository.
         assertSameSource(source, await readSource());
+        await waitForArchive(placementController.signal);
+        requireDelivery();
         // The secret files are there before the program starts. Opening the session gives the Worker its
         // other secrets and starts its program.
         requireNoPause();
@@ -6379,6 +6511,8 @@ export function createWorkerTurnRunner(deps: {
           sendSecretFile(placementController.signal, placementDeadlineAt)
         );
         requireNoPause();
+        await waitForArchive(placementController.signal);
+        requireDelivery();
         const openAllowanceMs = Math.max(1, placementDeadlineAt - Date.now());
         // Once `session.open` is sent, a Worker process may already be running inside the Sandbox;
         // only an explicit pre-open refusal clears this requirement, otherwise individual disposal
@@ -6414,7 +6548,7 @@ export function createWorkerTurnRunner(deps: {
                   : {}),
               },
               placementController.signal,
-              { harnessInstanceId }
+              { harnessInstanceId, mayDeliver }
             ),
           ({ disposition }) => outcomeOf(disposition),
           'unknown'
@@ -6452,9 +6586,8 @@ export function createWorkerTurnRunner(deps: {
         }
 
         // Recheck interrupt BEFORE durable handoff, participant join, or native turn.start (B1).
-        if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
-          throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
-        }
+        await waitForArchive(placementController.signal);
+        requireDelivery();
 
         // 10a. Know the files with which the directory begins, before the Worker can change any.
         const baselineCollectionId = allocateEntityId('col');
@@ -6696,9 +6829,8 @@ export function createWorkerTurnRunner(deps: {
         requireNoPause();
 
         // Final pre-submission stop and shared-Sandbox parity check right before crossing the Harness boundary (B1).
-        if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
-          throw new OperationError('turn_interrupted', 'Turn was interrupted before launch.', 409);
-        }
+        await waitForArchive(placementController.signal);
+        requireDelivery();
         if (
           liveSandbox.storedOpenParticipants.size > 1 ||
           liveSandbox.disposedParticipantCount > 0 ||
@@ -6726,6 +6858,8 @@ export function createWorkerTurnRunner(deps: {
           }
         }
 
+        await waitForArchive(placementController.signal);
+        requireDelivery();
         // 12. Start the Turn on the Worker Harness (delivers the 3 live bearer tokens).
         // Mark dispatched and submitted BEFORE crossing the Harness boundary so a lost acknowledgement
         // or timeout never assumes the Worker did not write, and stop() knows turn.start was submitted (B1).
@@ -6761,7 +6895,7 @@ export function createWorkerTurnRunner(deps: {
                 inferenceToken: registration.workerInferenceToken,
               },
               startWaitSignal,
-              { harnessInstanceId, whileQueued: run.withdrawStart.signal }
+              { harnessInstanceId, whileQueued: run.withdrawStart.signal, mayDeliver }
             ),
           ({ disposition }) => outcomeOf(disposition),
           'unknown'
@@ -6792,6 +6926,8 @@ export function createWorkerTurnRunner(deps: {
         // Core records acceptance before delivery. Only the Harness reply ends the placement wait.
         progress.deadlineAt = executionDeadlineAt;
         activeRunRecord.isStarted = true;
+        if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop)
+          interruptRun(activeRunRecord);
         // First, because a Worker that is lost before this leaves nothing that the next one can go on with.
         // A failure here is repeated, and reported, when the Worker is done.
         await keepConversation(
@@ -6817,32 +6953,6 @@ export function createWorkerTurnRunner(deps: {
       }
 
       // 13. Carry the SAME remaining execution allowance across final-status wait, transcript export, and capture (A3).
-      // If turn.interrupt arrived right during launch or during the turn.start reply wait,
-      // ALWAYS arm the interrupt grace deadline (even if stop() already sent turn.interrupt),
-      // and send turn.interrupt if not yet sent (B1).
-      if (interruptRequested.has(turnId) || activeRunRecord.interruptedByStop) {
-        activeRunRecord.interruptedByStop = true;
-        activeRunRecord.armInterruptDeadline?.();
-        if (!activeRunRecord.interruptSent) {
-          activeRunRecord.interruptSent = true;
-          void broker
-            .sendHarnessCommand(
-              sandboxBindingRef,
-              'turn.interrupt',
-              {
-                launchId,
-                harnessHandleId,
-                leaseId: attemptId,
-                purpose: 'interrupt',
-                turnId,
-              },
-              shutdown,
-              { harnessInstanceId }
-            )
-            .catch(() => {});
-        }
-      }
-
       let finalStatus: BrokerWorkerFinalStatus;
       let collectionFailure: { readonly code: string; readonly message: string } | null = null;
       let transcriptProblem: { readonly code: string; readonly message: string } | null = null;
@@ -7128,36 +7238,13 @@ export function createWorkerTurnRunner(deps: {
     // BEFORE unmount (without file.export!). If uncontrollable or silent, proceed immediately to Draining / whole stop.
     let noFinalQuiescedCleanly = false;
     if (turnStartDispatched && !finalStatusAccepted && !hostEnd) {
-      let interruptProvedStopped = Boolean(activeRunRecord?.interruptSent);
-      let harnessResponsive = true;
-      if (activeRunRecord && !activeRunRecord.interruptSent) {
-        activeRunRecord.interruptSent = true;
-        const interruptSignal = AbortSignal.any([
-          shutdown,
-          AbortSignal.timeout(HARNESS_END_MAX_MS),
-        ]);
-        const interruptRes = await broker
-          .sendHarnessCommand(
-            sandboxBindingRef,
-            'turn.interrupt',
-            {
-              launchId,
-              harnessHandleId,
-              leaseId: attemptId,
-              purpose: 'interrupt',
-              turnId,
-            },
-            interruptSignal,
-            { harnessInstanceId }
+      const interruptSignal = AbortSignal.any([shutdown, AbortSignal.timeout(HARNESS_END_MAX_MS)]);
+      const answer = activeRunRecord
+        ? await waitForRead(sendInterrupt(activeRunRecord, interruptSignal), interruptSignal).catch(
+            () => null
           )
-          .catch(() => {
-            harnessResponsive = false;
-            return null;
-          });
-        interruptProvedStopped =
-          interruptRes?.disposition === 'succeeded' && interruptRes.body.childState === 'absent';
-      }
-      if (sessionNeedsClose && harnessResponsive) {
+        : null;
+      if (sessionNeedsClose && answer) {
         const closeTimeout = AbortSignal.any([shutdown, AbortSignal.timeout(HARNESS_END_MAX_MS)]);
         const closeRes = await broker
           .sendHarnessCommand(
@@ -7170,7 +7257,8 @@ export function createWorkerTurnRunner(deps: {
           .catch(() => null);
         if (
           turnStartAcknowledged &&
-          interruptProvedStopped &&
+          answer.disposition === 'succeeded' &&
+          answer.body.childState === 'absent' &&
           closeRes?.disposition === 'succeeded' &&
           closeRes.body.childState === 'absent' &&
           closeRes.body.privateState === 'absent'
@@ -8391,6 +8479,7 @@ export function createWorkerTurnRunner(deps: {
     },
 
     stopWorkersOf,
+    workspaceArchive,
     replaceSecretFile,
     checkSharedSandboxParity,
 

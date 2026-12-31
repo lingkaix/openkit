@@ -163,7 +163,11 @@ export interface ArrivedHarnessResult extends BrokerHarnessResult, HarnessComman
  */
 export type RecordHarnessResult = (result: ArrivedHarnessResult) => Promise<string | null>;
 
+/** False holds the command for a later poll. A stopped command cannot go out again. */
+export type HarnessDeliveryDecision = () => boolean | 'stopped';
+
 interface PendingHarnessCommand {
+  readonly mayDeliver?: HarnessDeliveryDecision | undefined;
   readonly operationId: string;
   readonly operation: HarnessOperation;
   /** Validated static body when caller passed a plain object (immediately dispatchable). */
@@ -299,6 +303,8 @@ export interface WorkerHarnessBroker {
       readonly operationId?: string | undefined;
       /** Takes the command back while it is still queued. It changes nothing after that. */
       readonly whileQueued?: AbortSignal | undefined;
+      /** Rechecked at the poll that hands over the command, also on a repeated poll. */
+      readonly mayDeliver?: HarnessDeliveryDecision | undefined;
       /**
        * Records the result before the Harness is told that it may forget it, also when the caller no
        * longer waits. While this has not succeeded, the Harness sends the same result again and works
@@ -715,6 +721,12 @@ export function createWorkerHarnessBroker(deps: {
     };
   }
 
+  function abandonRepeat(command: PendingHarnessCommand, refusal?: ErrorOptions): void {
+    // It went out once already, so this is not proof that it had no effect.
+    command.abandoned = true;
+    command.reject(new Error(`Harness ${command.operation} may not be sent again.`, refusal));
+  }
+
   /**
    * Starts per-session async body preparation. Positive answers that settle with no waiting poll
    * are dropped so the next poll re-evaluates live; refusals end the command immediately without
@@ -740,11 +752,7 @@ export function createWorkerHarnessBroker(deps: {
       if (result.kind === 'failed' && sandbox.sessions.get(harnessInstanceId) === session) {
         if (forLost) {
           if (session.inflight?.command === command && !command.abandoned) {
-            // It went out once already, so this is not a proof that it had no effect.
-            command.abandoned = true;
-            command.reject(
-              new Error(`Harness ${command.operation} may not be sent again.`, result.refusal)
-            );
+            abandonRepeat(command, result.refusal);
           }
         } else if (session.queue[0] === command) {
           session.queue.shift();
@@ -962,6 +970,7 @@ export function createWorkerHarnessBroker(deps: {
           whileQueued?.removeEventListener('abort', takeBack);
         };
         const command: PendingHarnessCommand = {
+          mayDeliver: options.mayDeliver,
           operationId,
           operation,
           staticBody,
@@ -1203,6 +1212,13 @@ export function createWorkerHarnessBroker(deps: {
             harnesses !== undefined &&
             (advertised === undefined ? sequence === 0 : advertised.nextSequence === sequence);
           const lost = session.inflight;
+          if (lost && !lost.command.abandoned) {
+            // Only this numbered retry can give the place of a stopped command to the interrupt.
+            if (!expects(lost.envelope.sequence)) continue;
+            const decision = lost.command.mayDeliver?.();
+            if (decision === false) continue;
+            if (decision === 'stopped') abandonRepeat(lost.command);
+          }
           if (lost?.command.abandoned) {
             // Nobody waits for this command any more, so it never goes out again. A Harness that still
             // expects its number did not get it, and the next command takes the number: otherwise no
@@ -1215,13 +1231,9 @@ export function createWorkerHarnessBroker(deps: {
             session.inflight = null;
           } else if (lost) {
             // A command that did not arrive goes out again exactly as it was, never as another one.
-            if (!expects(lost.envelope.sequence)) continue;
             if (lost.command.staticBody !== undefined) {
-              if (!lost.command.abandoned) {
-                sandbox.pollCursor = (index + 1) % sessions.length;
-                return c.json(lost.envelope, 200);
-              }
-              continue;
+              sandbox.pollCursor = (index + 1) % sessions.length;
+              return c.json(lost.envelope, 200);
             }
             dynamicCandidates.push({
               session,
@@ -1233,7 +1245,12 @@ export function createWorkerHarnessBroker(deps: {
           }
           const sequence = session.nextSequence;
           const command = session.queue[0];
-          if (!command || (harnesses !== undefined && !expects(sequence))) continue;
+          if (
+            !command ||
+            (harnesses !== undefined && !expects(sequence)) ||
+            (command.mayDeliver?.() ?? true) !== true
+          )
+            continue;
           if (command.staticBody !== undefined) {
             session.queue.shift();
             const envelope = HarnessCommandEnvelopeSchema.parse({
@@ -1311,7 +1328,8 @@ export function createWorkerHarnessBroker(deps: {
           session.incompatibleError ||
           session.resultRefused ||
           session.inflight?.result ||
-          command.abandoned
+          command.abandoned ||
+          (command.mayDeliver?.() ?? true) !== true
         ) {
           return nothing();
         }

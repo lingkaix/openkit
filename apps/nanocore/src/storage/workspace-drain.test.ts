@@ -31,6 +31,7 @@ import {
 } from '../runtime/worker-storage-binding-records.js';
 import { mutateWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import {
+  type CoreWorkspaceRegistryReadResult,
   readCoreWorkspaceRegistryOffMain,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
@@ -54,6 +55,7 @@ import {
 import { prepareDatabases } from './boot-preparation.js';
 import { contentMount } from './content-body.js';
 import { controlStoreFor } from './control-store.js';
+import { ControlStoreBusyError } from './control-store-errors.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
@@ -723,14 +725,186 @@ it('boot carries the W4 command from the W5 cut through W8', async () => {
   ).toBe('deleted');
 });
 
-async function lifecycleState() {
+async function lifecycleRecord() {
   const registry = await readCoreWorkspaceRegistryOffMain(dataRoot, {
     kind: 'registry',
     workspaceId,
   });
   if (registry.kind !== 'registry' || !registry.record) throw Error('Missing Workspace registry');
-  return registry.record.lifecycleState;
+  return registry.record;
 }
+
+async function lifecycleState() {
+  return (await lifecycleRecord()).lifecycleState;
+}
+
+async function observeArchive() {
+  const workspaceArchive =
+    vi.fn<
+      (
+        id: string,
+        generation: number,
+        state: 'pending' | 'active' | 'archiving',
+        revision: number
+      ) => void
+    >();
+  const shutdown = new AbortController();
+  await recoverWorkspaceLifecyclesOffMain(dataRoot, shutdown.signal, { workspaceArchive });
+  return {
+    workspaceArchive,
+    async stop() {
+      shutdown.abort();
+      await stopWorkspaceLifecycles(dataRoot);
+    },
+  };
+}
+
+it('holds work after a lost archive answer until the registry confirms which generation must stop', async () => {
+  await openCall();
+  // W9 requires a physical stop that Core cannot prove while the Host is away.
+  await shutdownAllCoreStorageClients();
+  await prepareDatabases(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
+  await seedSandbox(dataRoot, workspaceId, caller.userId, 'lost');
+  const before = await lifecycleRecord();
+  const { workspaceArchive, stop } = await observeArchive();
+  const client = getCoreStorageClient(dataRoot);
+  const write = client.write.bind(client);
+  const read = client.read.bind(client);
+  let lost = false;
+  let atWrite: typeof workspaceArchive.mock.calls | undefined;
+  let beforeRead: typeof workspaceArchive.mock.calls | undefined;
+  const writes = vi.spyOn(client, 'write').mockImplementation(async (...args) => {
+    if (args[1].op !== workspaceStorageOperations.ops.lifecycleArchiveCommit.op)
+      return write(...args);
+    atWrite = workspaceArchive.mock.calls.slice();
+    await write(...args);
+    lost = true;
+    throw new ControlStoreWorkerError('unavailable', 'unknown');
+  });
+  const reads = vi.spyOn(client, 'read').mockImplementation(async (...args) => {
+    const answer = await read(...args);
+    if (lost && args[1].op === workspaceStorageOperations.ops.coreRegistryRead.op) {
+      const fresh = answer as CoreWorkspaceRegistryReadResult;
+      if (
+        fresh.kind === 'registry' &&
+        fresh.record?.workspaceId === workspaceId &&
+        fresh.record.lifecycleState === 'archiving'
+      ) {
+        beforeRead ??= workspaceArchive.mock.calls.slice();
+      }
+    }
+    return answer;
+  });
+  try {
+    await expect(archive()).rejects.toMatchObject({ code: 'recovery_required' });
+    expect(lost).toBe(true);
+    const pending = [workspaceId, before.activeDbGeneration, 'pending', before.registryRevision];
+    expect(atWrite).toEqual([pending]);
+    await expect
+      .poll(() => workspaceArchive.mock.calls.map((call) => call[2]), { timeout: 5000 })
+      .toEqual(['pending', 'archiving']);
+    expect(beforeRead).toEqual([pending]);
+    const committed = await lifecycleRecord();
+    expect(committed.lifecycleState).toBe('archiving');
+    const stopping = [
+      workspaceId,
+      committed.activeDbGeneration,
+      'archiving',
+      committed.registryRevision,
+    ];
+    expect(workspaceArchive.mock.calls).toEqual([pending, stopping]);
+    await unarchiveWorkspaceOffMain(dataRoot, { workspaceId, caller, requestId: randomUUID() });
+    const active = await lifecycleRecord();
+    expect(active.lifecycleState).toBe('active');
+    expect(active.registryRevision).toBeGreaterThan(committed.registryRevision);
+    // W9 may also observe the old archive. Its stop never applies to the reopened Workspace.
+    for (const notice of workspaceArchive.mock.calls) {
+      if (notice[2] === 'archiving') expect(notice).toEqual(stopping);
+    }
+  } finally {
+    reads.mockRestore();
+    writes.mockRestore();
+    await stop();
+  }
+}, 10000);
+
+it('resumes held work at the same revision when an archive lacks confirmation', async () => {
+  await openCall();
+  const before = await lifecycleRecord();
+  const { workspaceArchive, stop } = await observeArchive();
+  try {
+    await expect(
+      archiveWorkspaceOffMain(dataRoot, {
+        workspaceId,
+        caller,
+        requestId: randomUUID(),
+        modelRole: null,
+      })
+    ).rejects.toMatchObject({ code: 'cascade_confirmation_required' });
+    expect(await lifecycleRecord()).toEqual(before);
+    expect(workspaceArchive.mock.calls).toEqual([
+      [workspaceId, before.activeDbGeneration, 'pending', before.registryRevision],
+      [workspaceId, before.activeDbGeneration, 'active', before.registryRevision],
+    ]);
+  } finally {
+    await stop();
+  }
+});
+
+it.each(['busy', 'unknown'] as const)(
+  'resumes the same Workspace generation after an archive write without a commit (%s answer)',
+  async (answer) => {
+    await openCall();
+    const before = await lifecycleRecord();
+    const { workspaceArchive, stop } = await observeArchive();
+    const pending = [workspaceId, before.activeDbGeneration, 'pending', before.registryRevision];
+    const active = [workspaceId, before.activeDbGeneration, 'active', before.registryRevision];
+    const client = getCoreStorageClient(dataRoot);
+    const write = client.write.bind(client);
+    const read = client.read.bind(client);
+    let atWrite: typeof workspaceArchive.mock.calls | undefined;
+    let beforeRead: typeof workspaceArchive.mock.calls | undefined;
+    const writes = vi.spyOn(client, 'write').mockImplementation(async (...args) => {
+      if (args[1].op !== workspaceStorageOperations.ops.lifecycleArchiveCommit.op)
+        return write(...args);
+      atWrite = workspaceArchive.mock.calls.slice();
+      // Neither write reaches storage. Only the busy answer proves that to Core.
+      if (answer === 'busy') throw new ControlStoreBusyError();
+      throw new ControlStoreWorkerError('unavailable', 'unknown');
+    });
+    const reads = vi.spyOn(client, 'read').mockImplementation(async (...args) => {
+      const result = await read(...args);
+      if (atWrite && args[1].op === workspaceStorageOperations.ops.coreRegistryRead.op) {
+        const fresh = result as CoreWorkspaceRegistryReadResult;
+        if (
+          fresh.kind === 'registry' &&
+          fresh.record?.workspaceId === workspaceId &&
+          fresh.record.lifecycleState === 'active'
+        ) {
+          beforeRead ??= workspaceArchive.mock.calls.slice();
+        }
+      }
+      return result;
+    });
+    try {
+      await expect(archive()).rejects.toThrow();
+      expect(atWrite).toEqual([pending]);
+      await expect
+        .poll(() => workspaceArchive.mock.calls, { timeout: 5000 })
+        .toContainEqual(active);
+      if (answer === 'unknown') expect(beforeRead).toEqual([pending]);
+      expect(workspaceArchive.mock.calls).toEqual([pending, active]);
+      expect(await lifecycleRecord()).toEqual(before);
+    } finally {
+      reads.mockRestore();
+      writes.mockRestore();
+      await stop();
+    }
+  }
+);
 
 it('W5 resumes after boot before the T13 deadline without a new archive command', async () => {
   const { turnId, item } = await openCall();

@@ -458,6 +458,8 @@ export class OutsideHost {
   beforeChecks: (mode: 'baseline' | 'capture') => Promise<void> = async () => {};
   /** The commands that Core gave to the Harness, in their order. */
   readonly commands: HarnessCommand[] = [];
+  /** Whether this command is lost on its way to the Harness, which then asks for the same number again. */
+  loses: (command: HarnessCommand) => boolean = () => false;
   /** The commands whose result Core took, by their operation. */
   readonly settled: string[] = [];
   /** An answer in place of the ordinary one, which `ordinary` gives; `undefined` keeps the ordinary one. */
@@ -1655,6 +1657,7 @@ export class OutsideHost {
     if (poll.status !== 200)
       throw new Error(`Core refused the Harness: ${poll.status} ${poll.text}`);
     const command = HarnessCommandEnvelopeReaderSchema.parse(JSON.parse(poll.text));
+    if (this.loses(command)) return;
     this.commands.push(command);
     let slot = sandbox.harnesses.get(command.harnessInstanceId);
     if (!slot) {

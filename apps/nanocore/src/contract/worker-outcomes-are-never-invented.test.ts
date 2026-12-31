@@ -1,5 +1,5 @@
 // openkit-test-platform: posix
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   type Core,
   disposeCores,
@@ -13,6 +13,7 @@ import {
   completeTurn,
   endOfTask,
   eventually,
+  type HarnessCommand,
   holdAnswer,
   openWorkers,
   readTask,
@@ -206,6 +207,68 @@ describe('the end that a person sees of a Worker Turn', () => {
         letGo();
       }
       await released(core, seed);
+    }
+  );
+
+  it.each([
+    ['its start', 'turn.start'],
+    ['an instruction', 'turn.steer'],
+  ])(
+    'comes soon after a person stops a Worker, also when %s was lost on its way to it',
+    async (_, operation) => {
+      // A-FLT-59
+      const { host } = opened();
+      host.worker = running;
+      let isStopped = false;
+      const lost = new Promise<HarnessCommand & { before: number }>((resolve) => {
+        host.loses = (command) => {
+          if (isStopped || command.operation !== operation) return false;
+          resolve({ ...command, before: host.commands.length });
+          return true;
+        };
+      });
+      const { core, task, owner } = await startHere();
+      try {
+        if (operation === 'turn.steer') {
+          await workerTurn(host, task);
+          const instruction = { ...task, input: 'Look at the tests.' };
+          // A Worker that is not ready yet refuses. The call for the lost instruction waits for its result.
+          await eventually('the lost instruction', () => {
+            const refused = core.call('task.steer', instruction, owner.session);
+            return Promise.race([lost.then(() => true), refused.then(() => undefined)]);
+          });
+        }
+        const { before, harnessInstanceId, sequence, body } = await lost;
+        ok(await core.call('turn.interrupt', { ...task }, owner.session));
+        isStopped = true;
+        // A Harness takes a stop only for its own session, and an interrupt only for the Turn that it runs.
+        const { launchId, harnessHandleId, leaseId } = body;
+        const session = { launchId, harnessHandleId };
+        // A Turn that never began has nothing to interrupt, so Core may close its session at once.
+        const stops: Record<string, object> = {
+          'turn.interrupt': { ...session, leaseId, turnId: task.turnId },
+          'session.close': session,
+        };
+        const later = () => host.commands.slice(before);
+        // A stop has 30 seconds, and the clock does not move here. A stop that waits for that end is too late.
+        const stop = await vi.waitUntil(() => later().find((command) => stops[command.operation]), {
+          timeout: 20_000,
+          interval: 50,
+        });
+        expect(stop).toMatchObject({ harnessInstanceId, body: stops[stop.operation] });
+        for (const turn of host.turns) await turn.finish(CANCELLED);
+        // A lost start may count as never begun or as unknown. Neither is a failure or a success.
+        const { status } = await endOfTask(core, host, task, owner);
+        expect(['cancelled', 'interrupted']).toContain(status);
+        await released(core, seed);
+        // A Harness takes only the next number, and the lost command used none.
+        expect(later().map((command) => [command.harnessInstanceId, command.sequence])).toEqual(
+          later().map((_command, index) => [harnessInstanceId, sequence + index])
+        );
+        expect(later().map((command) => command.operation)).not.toContain(operation);
+      } finally {
+        isStopped = true;
+      }
     }
   );
 

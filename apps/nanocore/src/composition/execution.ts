@@ -148,6 +148,7 @@ export interface ExecutionCoreModule extends CoreModule {
   readonly workerControlGateway: WorkerControlGateway;
   /** Stops the Workers that got a withdrawn credential. */
   readonly stopWorkersOf: StopWorkersOf;
+  readonly workspaceArchive: WorkerTurnRunner['workspaceArchive'];
   /** Gives a running Worker a newer version of a secret in the file that it has. */
   readonly replaceSecretFile: ReplaceSecretFile;
   readonly inspectWorkerImage: WorkerEnvironmentRuntimeEffects['inspectImage'];
@@ -1407,6 +1408,7 @@ export function createExecutionModule(
       turnInterruptAdmissionRef = admitInterrupt;
     },
     stopWorkersOf: turnRunner.stopWorkersOf,
+    workspaceArchive: turnRunner.workspaceArchive,
     replaceSecretFile: turnRunner.replaceSecretFile,
     owner: 'Execution',
     facts: { waitingTurnResults: turnRunner.waitingResults },

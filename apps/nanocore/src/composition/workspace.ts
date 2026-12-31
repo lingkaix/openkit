@@ -6,6 +6,7 @@ import { createDataRootAdminOperationImplementations } from '../workspace/data-r
 import {
   recoverWorkspaceLifecyclesOffMain,
   stopWorkspaceLifecycles,
+  type WorkspaceArchive,
 } from '../workspace/workspace-lifecycle-service.js';
 import {
   createWorkspaceOperations,
@@ -21,7 +22,8 @@ import type { CoreModule, CoreServices } from './core-module.js';
 /** Workspace: personal and shared Workspace lifecycle, projections, membership, sharing, and backups. */
 export function createWorkspaceModule(
   services: CoreServices,
-  readWorkspaceConnectedChannels?: (workspaceId: string) => Promise<readonly string[] | null>
+  readWorkspaceConnectedChannels?: (workspaceId: string) => Promise<readonly string[] | null>,
+  workspaceArchive?: WorkspaceArchive
 ): CoreModule {
   const { admission, dataRoot, fileAdmission, runtimeConfig } = services;
   const publishActiveWorkspace = (workspaceId: string) =>
@@ -55,7 +57,10 @@ export function createWorkspaceModule(
           });
         },
       });
-      await recoverWorkspaceLifecyclesOffMain(dataRoot, services.shutdown, { fileAdmission });
+      await recoverWorkspaceLifecyclesOffMain(dataRoot, services.shutdown, {
+        fileAdmission,
+        workspaceArchive,
+      });
       await blockOpenChannelRefusals(dataRoot, runtimeConfig.blockChannels);
     },
     start: dailyBackups.start,

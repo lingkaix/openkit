@@ -13,6 +13,8 @@ import {
   CANCELLED,
   completeTurn,
   endOfTask,
+  holdAnswer,
+  type OutsideHost,
   openBeforeTheHost,
   openWorkers,
   readTask,
@@ -21,6 +23,7 @@ import {
   startTask,
   type WorkerSeed,
   type WorkerTask,
+  type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
 import {
@@ -32,9 +35,11 @@ import {
 } from '../test-support/worker-files.js';
 
 /*
- * Archiving a Workspace with a live Worker ends collection at once instead of retrying writes that an
- * Archiving Workspace refuses, stops the Sandbox, commits W5, keeps the files on the Host, and lets the
- * next Task after unarchive bring them. Anchors: A-STO-26, A-STO-57 (docs/core/storage.md),
+ * Archiving a Workspace asks each Worker that runs there to end, and no other Worker. It ends collection
+ * at once instead of retrying writes that an Archiving Workspace refuses, stops the Sandbox, commits W5,
+ * keeps the files on the Host, and lets the next Task after unarchive bring them.
+ * Anchors: W4 and A2 (docs/core/lifecycle-contract.json), A-SBX-32 (docs/core/sandbox.md),
+ * A-STO-26, A-STO-57 (docs/core/storage.md),
  * A-RUN-21 (docs/core/runtime-model.md), A-FLT-50, A-FLT-57 (docs/core/fault-tolerance.md).
  */
 
@@ -126,6 +131,38 @@ async function waitArchivedAndReleased(
   );
 }
 
+type Asked = Pick<WorkerTurn['lineage'], 'launchId' | 'turnId'>;
+const byTurn = (asked: readonly Asked[]) =>
+  asked
+    .map(({ launchId, turnId }) => ({ launchId, turnId }))
+    .sort((left, right) => left.turnId.localeCompare(right.turnId));
+
+const commandsOf = (host: OutsideHost, wanted: string) =>
+  byTurn(
+    host.commands
+      .filter(({ operation }) => operation === wanted)
+      .map(({ body: { launchId, turnId } }) => ({
+        launchId: String(launchId),
+        turnId: String(turnId),
+      }))
+  );
+
+/** The Workers that Core asked to end, each with its Turn. */
+const askedToEnd = (host: OutsideHost) => commandsOf(host, 'turn.interrupt');
+
+const these = (...workers: readonly WorkerTurn[]) => byTurn(workers.map(({ lineage }) => lineage));
+
+/** Shorter than the 30 seconds after which Core ends a cancelled Turn without its Worker. */
+const ASKED = { timeout: ARCHIVE_FINISH_LIMIT_MS, interval: 100 };
+
+/** A Worker that works until Core asks it to end. */
+const worksUntilAsked =
+  (host: OutsideHost) =>
+  async (turn: WorkerTurn): Promise<void> => {
+    await expect.poll(() => askedToEnd(host), ASKED).toContainEqual(these(turn)[0]);
+    expect((await turn.finish(CANCELLED)).status).toBe(200);
+  };
+
 const notTaken = ({ turnId }: WorkerTask) => ({
   action: 'files.capture.unavailable',
   outcome: 'failed',
@@ -158,7 +195,7 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
     };
 
     const first = await startTask(core, workspaceId, owner);
-    await workerTurn(host, first);
+    const worker = await workerTurn(host, first);
 
     let captureAttemptsAfterArchive = 0;
     host.collected = (mode) => {
@@ -166,8 +203,20 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
       return undefined;
     };
 
+    expect(askedToEnd(host)).toEqual([]);
+    host.stops = false;
     await confirmArchiveStart(core, workspaceId, owner.session);
+    // This Worker works until Core asks it to end.
+    await expect.poll(() => askedToEnd(host), ASKED).toEqual(these(worker));
+    expect(await workspaceStatusOf(core, workspaceId, owner.session)).not.toBe('archived');
     finishWorker();
+
+    // The end of the Worker is not yet the proof that its Sandbox stopped.
+    await expect
+      .poll(async () => (await heldSandboxes(core, seed))[0]?.state.lifecycleState, PATIENCE)
+      .toBe('closing');
+    expect(await workspaceStatusOf(core, workspaceId, owner.session)).not.toBe('archived');
+    host.stops = true;
 
     // Must stop the Sandbox and commit W5 well below COLLECT_MS (300s) with zero capture retries.
     await waitArchivedAndReleased(core, workspaceId, owner.session);
@@ -568,10 +617,72 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
     }
   }, 120_000);
 
+  it('opens no session for a Worker when the archive is confirmed while its Sandbox opens', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const { promise: asked, resolve: ask } = Promise.withResolvers<void>();
+    let opens = false;
+    host.mayOpenSandbox = () => {
+      ask();
+      return opens;
+    };
+    const task = await startTask(core, workspaceId, owner);
+    await asked;
+
+    await confirmArchiveStart(core, workspaceId, owner.session);
+    opens = true;
+    await waitArchivedAndReleased(core, workspaceId, owner.session);
+    expect(host.commands.map(({ operation }) => operation)).toEqual([]);
+    expect((await readTask(core, task, owner)).status).toBe('cancelled');
+  }, 120_000);
+
+  it('asks a Worker to end as soon as it answered its start, when the archive was confirmed before that answer', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    const start = holdAnswer(host, 'turn.start');
+    host.worker = worksUntilAsked(host);
+    const task = await startTask(core, workspaceId, owner);
+    await start.asked;
+
+    await confirmArchiveStart(core, workspaceId, owner.session);
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    expect(await workspaceStatusOf(core, workspaceId, owner.session)).not.toBe('archived');
+    expect(await heldSandboxes(core, seed)).toHaveLength(1);
+    start.letGo();
+
+    const worker = await workerTurn(host, task);
+    await expect.poll(() => askedToEnd(host), ASKED).toEqual(these(worker));
+    await waitArchivedAndReleased(core, workspaceId, owner.session);
+    expect((await readTask(core, task, owner)).status).toBe('cancelled');
+  }, 120_000);
+
+  it('still ends the earlier Worker when the archive is taken back while the Host is away, and leaves a later Task alone', async () => {
+    const { core, host } = await openWorkers(seed);
+    const { workspaceId, owner } = seed.team;
+    host.worker = worksUntilAsked(host);
+    const earlier = await startTask(core, workspaceId, owner);
+    const worker = await workerTurn(host, earlier);
+    host.worker = completeTurn;
+
+    await host.disconnect();
+    await confirmArchiveStart(core, workspaceId, owner.session);
+    expect(
+      ok(await core.call('workspace.unarchive', { workspaceId }, owner.session, randomUUID())).state
+    ).toBe('active');
+    const later = await startTask(core, workspaceId, owner);
+
+    await host.connect();
+    await expect.poll(() => askedToEnd(host), ASKED).toEqual(these(worker));
+    expect((await endOfTask(core, host, later, owner)).status).toBe('completed');
+    expect((await readTask(core, earlier, owner)).status).toBe('cancelled');
+    expect(askedToEnd(host)).toEqual(these(worker));
+    await released(core, seed);
+  }, 120_000);
+
   it('keeps normal turn.interrupt collection and another Workspace on the same Host untouched', async () => {
     seed.needHost();
     const { core, host } = await openBeforeTheHost(seed);
-    host.capacity = 2;
+    host.capacity = 3;
     await host.connect();
     const { workspaceId, owner, member } = seed.team;
     const cancelPatch = simpleDiff('normal-cancel.txt', 'collected on normal cancel');
@@ -589,7 +700,7 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
       expect((await turn.finish(CANCELLED)).status).toBe(200);
     };
     const cancelled = await startTask(core, workspaceId, owner);
-    await workerTurn(host, cancelled);
+    const cancelledWorker = await workerTurn(host, cancelled);
     ok(
       await core.call(
         'turn.interrupt',
@@ -647,16 +758,33 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
     const otherTask = await startTask(core, otherWsId, member);
     await workerTurn(host, otherTask);
     const firstWsTask = await startTask(core, workspaceId, owner);
-    await workerTurn(host, firstWsTask);
+    const firstWsWorker = await workerTurn(host, firstWsTask);
+    const secondTask = await startTask(core, workspaceId, owner);
+    const secondWorker = await workerTurn(host, secondTask);
+
+    // For the other Workspace, one request has no confirmation and one confirms something else. Both are refused.
+    for (const confirmation of [{}, { confirmCascadeDigest: `sha256:${'0'.repeat(64)}` }])
+      expect(
+        await core.call(
+          'workspace.archive',
+          { workspaceId: otherWsId, ...confirmation },
+          member.session,
+          randomUUID()
+        )
+      ).toMatchObject({ status: 409, body: { code: 'cascade_confirmation_required' } });
 
     await confirmArchiveStart(core, workspaceId, owner.session);
+    const onlyTheirs = these(cancelledWorker, firstWsWorker, secondWorker);
+    await expect.poll(() => askedToEnd(host), ASKED).toEqual(onlyTheirs);
     finishFirstWs();
     await waitArchivedAndReleased(core, workspaceId, owner.session);
+    expect(askedToEnd(host)).toEqual(onlyTheirs);
 
     // Sibling Workspace is still active and its Worker finishes and collects its files cleanly.
     expect(await workspaceStatusOf(core, otherWsId, member.session)).toBe('active');
     finishOtherWs();
     expect((await endOfTask(core, host, otherTask, member)).status).toBe('completed');
+    expect(askedToEnd(host)).toEqual(onlyTheirs);
     const otherChanges = ok(
       await core.call(
         'sync.turn-changes',
