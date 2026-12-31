@@ -16,6 +16,7 @@ import {
   useCurrentWorkspaceId,
   useMemberWorkspaces,
   useWorkspaceSummaries,
+  useWorkspaces,
   workspaceBelongsToCaller,
 } from '../screens/chat/data';
 import { useHumanAttentionCount } from '../screens/workspace/data';
@@ -334,6 +335,10 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
   const setWorkspaceId = useWorkspaceStore((state) => state.setCurrentWorkspaceId);
   const workspace =
     summaries.data?.find((candidate) => candidate.workspace.id === workspaceId)?.workspace ?? null;
+  const discovery = useWorkspaces();
+  // Resolve the first group before placing targets below it. A failed refresh keeps the admitted list.
+  const settingsReady = !discovery.isPending && (summaries.isSuccess || discovery.isError);
+  const workspaceChoices = (summaries.data ?? []).filter(workspaceBelongsToCaller);
   const inSettings = pathname === '/workspace' || pathname.startsWith('/settings');
   const identity = useAccountIdentity();
   const caller = identity.isSuccess && identity.fetchStatus === 'idle' ? identity.data : undefined;
@@ -427,7 +432,7 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
           ) : null}
         </div>
         {inSettings ? (
-          <div className="flex min-h-0 flex-col gap-0.5 overflow-y-auto">
+          <div className="flex min-h-0 flex-col gap-0.5 overflow-y-auto *:shrink-0">
             <NavRow icon="chevron-right" label="Back to app" onPress={() => go('/')} />
             <div className="my-2">
               <Menu
@@ -440,18 +445,16 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
                     : 'Select workspace'
                 }
                 selectedKey={workspaceId}
-                items={(summaries.data ?? [])
-                  .filter((item) => workspaceBelongsToCaller(item))
-                  .map(({ workspace: { id, name, status } }) => ({
-                    id,
-                    label:
-                      workspaceOfferText(name, id) + (status === 'archived' ? ' (archived)' : ''),
-                  }))}
+                items={workspaceChoices.map(({ workspace: { id, name, status } }) => ({
+                  id,
+                  label:
+                    workspaceOfferText(name, id) + (status === 'archived' ? ' (archived)' : ''),
+                }))}
                 onAction={(key) => setWorkspaceId(String(key))}
               />
             </div>
             {createWorkspace}
-            {workspace ? (
+            {workspace || workspaceChoices.length > 0 ? (
               <NavSection
                 group="settings-workspace"
                 heading="Workspace"
@@ -459,8 +462,10 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
                 go={go}
               />
             ) : null}
-            <NavSection group="settings-user" heading="User" pathname={pathname} go={go} />
-            {showAdministration ? (
+            {settingsReady ? (
+              <NavSection group="settings-user" heading="User" pathname={pathname} go={go} />
+            ) : null}
+            {settingsReady && showAdministration ? (
               <>
                 <NavSection group="settings-server" heading="Server" pathname={pathname} go={go} />
                 <NavSection
