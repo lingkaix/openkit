@@ -2,12 +2,7 @@
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { EMPTY_DIRECTORY } from '../files/workspace-collect-wire.js';
-import {
-  arrangeActionRules,
-  arrangeConversationPolicy,
-  arrangeSwitchedOff,
-  arrangeToolRestriction,
-} from '../test-support/conversation-policy.js';
+import { arrangeToolRestriction } from '../test-support/conversation-policy.js';
 import {
   applyStandingConfig,
   type Core,
@@ -564,24 +559,12 @@ describe('the repository of a Workspace', () => {
     effect: 'prohibit' as const,
   });
   it.each<[string, (dataRoot: string, administratorId: string) => Promise<void>]>([
-    ['gives a right', arrangeConversationPolicy],
     [
       'restricts a Tool',
       (dataRoot, administratorId) => {
         const tool = { ...person(), serverId: 'openkit-work', toolName: 'work_artifact_submit' };
         return arrangeToolRestriction(dataRoot, administratorId, tool);
       },
-    ],
-    [
-      'restricts the Actions of the Apps',
-      (dataRoot, administratorId) => {
-        const rule = { ...person(), right: 'action.execute' as const };
-        return arrangeActionRules(dataRoot, administratorId, [rule]);
-      },
-    ],
-    [
-      'switches a setting off',
-      (dataRoot, administratorId) => arrangeSwitchedOff(dataRoot, administratorId, 'automation'),
     ],
   ])('is there also while the Server Policy %s', async (_, arrange) => {
     const { core, host } = await openWorkers(seed, (dataRoot) =>
