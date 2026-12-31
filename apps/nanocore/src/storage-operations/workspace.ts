@@ -142,6 +142,7 @@ import {
 import { readWorkerCheckpointInTx } from '../runtime/worker-checkpoint-storage-ops.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import { CONTENT_BODY_LIMITS, contentMount } from '../storage/content-body.js';
+import { isTemporaryStorageRefusal } from '../storage/control-store-errors.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -6870,6 +6871,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           requireCleanAtRest: true,
         });
       } catch (error) {
+        if (isTemporaryStorageRefusal(error)) throw error;
         logRedactedErrorCause('workspace-activate-migration-failed', error, {
           workspaceId: activate.workspaceId,
           generation: activate.generation,
@@ -7200,6 +7202,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           requireCleanAtRest: row.lifecycle_state !== 'active',
         });
       } catch (error) {
+        if (isTemporaryStorageRefusal(error)) throw error;
         logRedactedErrorCause('workspace-returned-migration-failed', error, {
           workspaceId: prepare.workspaceId,
           generation: row.active_db_generation,

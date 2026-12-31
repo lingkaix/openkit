@@ -76,6 +76,7 @@ import type {
   InspectedRestoreCopy,
   RestoreCopyInput,
 } from '../workspace/workspace-restore-inventory.js';
+import { ControlStoreBusyError } from './control-store-errors.js';
 import { storageFiles } from './file-operations.js';
 import type {
   FileInput,
@@ -171,7 +172,13 @@ class SharedFileWorkerClient {
       if (reply.ok) {
         entry.settle({ ok: true, value: reply.value });
       } else {
-        entry.settle({ ok: false, error: new FileWorkerError(reply.code, reply.message) });
+        entry.settle({
+          ok: false,
+          error:
+            reply.code === 'storage_busy'
+              ? new ControlStoreBusyError()
+              : new FileWorkerError(reply.code, reply.message),
+        });
       }
     });
     const failOwnPending = (cause?: unknown) => {

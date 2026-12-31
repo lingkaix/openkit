@@ -713,11 +713,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         );
         expect(readiness.subsystems.storage.state).toBe('degraded');
 
-        for (const [candidate, expectedCategory] of [
-          [unreadableDb, 'unreadable'],
-          [busyDb, 'unreadable'],
-          [journalDb, 'unreadable'],
-          [newerDb, 'unsupported'],
+        for (const [candidate, expectedCategory, expectedCode] of [
+          [unreadableDb, 'unreadable', 'storage.scope-quarantined'],
+          [busyDb, 'unavailable', 'storage.scope-unavailable'],
+          [journalDb, 'unreadable', 'storage.scope-quarantined'],
+          [newerDb, 'unsupported', 'storage.scope-quarantined'],
         ] as const) {
           const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
             kind: 'registry',
@@ -733,7 +733,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           expect(failure?.reasonCategory).toBe(expectedCategory);
           const reason = readiness.subsystems.storage.reasons.find(
             (entry) =>
-              entry.code === 'storage.scope-quarantined' &&
+              entry.code === expectedCode &&
               entry.blocks.includes(`workspace:${candidate.workspaceId}`)
           );
           expect(reason).toBeDefined();

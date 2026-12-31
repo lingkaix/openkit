@@ -60,4 +60,6 @@ export type FileWorkerReply =
       readonly ok: false;
       readonly code: FileWorkerErrorCode;
       readonly message: string;
-    };
+    }
+  /** Nothing changed: the database is in use. The asking thread gets the typed error again. */
+  | { readonly id: number; readonly ok: false; readonly code: 'storage_busy' };

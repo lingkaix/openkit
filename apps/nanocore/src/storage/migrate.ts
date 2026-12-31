@@ -40,6 +40,7 @@ import {
   type SyncValue,
 } from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
+import { isTemporaryStorageRefusal } from './control-store-errors.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 import type { StorageOwner, StorageUnavailable } from './storage-owner.js';
@@ -678,6 +679,10 @@ export function applyNativeScopeMigrations(
       throw new ServerOwnerAdmissionError('full');
     if (error instanceof BootConfigError && error.code === `migration_unsupported_${scope}`)
       throw error;
+    // A lock with nothing left behind says that the database is in use, not that the migration failed.
+    // Core has no scope that could stay closed alone, so its start stops with the migration named.
+    if (scope !== 'core' && rollbackCode === undefined && isTemporaryStorageRefusal(error))
+      throw error;
     const message = error instanceof Error ? error.message : '';
     if (
       (error instanceof BootConfigError && error.code === 'migration_missing') ||
@@ -1242,6 +1247,7 @@ export function inspectExistingWorkspaceGeneration(
       { exclusive: options?.exclusive ?? true }
     );
   } catch (error) {
+    if (isTemporaryStorageRefusal(error)) throw error;
     if (isProvenIncompleteWorkspaceDbError(error)) return { status: 'incomplete' };
     if (
       error instanceof BootConfigError &&

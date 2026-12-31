@@ -6,6 +6,7 @@ import { runtimeFileHandlers } from '../runtime/file-handlers.js';
 import { vaultFileHandlers } from '../vault/file-handlers.js';
 import type { VaultStepAnswer } from '../vault/vault-steps.js';
 import { workspaceFileHandlers } from '../workspace/file-handlers.js';
+import { ControlStoreBusyError } from './control-store-errors.js';
 import { storageFileHandlers } from './file-handlers.js';
 import { WorkerTaskError } from './file-worker-error.js';
 import type {
@@ -73,12 +74,14 @@ if (parentPort) {
           ? { id: message.id, ok: false, code: 'io_error', message: 'File operation aborted.' }
           : error instanceof WorkerTaskError
             ? { id: message.id, ok: false, code: error.code, message: error.message }
-            : {
-                id: message.id,
-                ok: false,
-                code: 'io_error',
-                message: messageOf(error),
-              };
+            : error instanceof ControlStoreBusyError
+              ? { id: message.id, ok: false, code: 'storage_busy' }
+              : {
+                  id: message.id,
+                  ok: false,
+                  code: 'io_error',
+                  message: messageOf(error),
+                };
         port.postMessage(reply);
       })
       .finally(() => {
