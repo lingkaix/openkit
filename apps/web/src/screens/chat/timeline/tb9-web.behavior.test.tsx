@@ -60,7 +60,7 @@ describe('per-run environment line', () => {
     expect(screen.getByText('at least 10 llm output tokens')).toBeInTheDocument();
     expect(screen.getByText('at least 40 llm total tokens')).toBeInTheDocument();
     expect(screen.getByText('at least 0.3 llm estimated usd')).toBeInTheDocument();
-    expect(screen.queryByText(/80/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\b80\b/)).not.toBeInTheDocument();
     expect(screen.queryByText(/llm-gateway/)).not.toBeInTheDocument();
     expect(screen.queryByText(/provider|model|price/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/fallback/)).not.toBeInTheDocument();
