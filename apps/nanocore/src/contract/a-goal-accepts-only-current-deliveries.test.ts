@@ -42,6 +42,20 @@ const result = 'goal.completion.accept';
 type Card = { cardId: string; revision: number; requirementRevision: number; description: string };
 type Delivery = { cardId: string; deliveryItemId: string; digest: string };
 
+async function waitForRelease(goal: OpenGoal, worker: WorkerTurn) {
+  await expect
+    .poll(async () => {
+      const { items } = ok(
+        await goal.core().call('administration.cleanup-read', {}, seed.team.administrator.session)
+      );
+      return items.some(
+        ({ target }: { target: { launchId?: string } }) =>
+          target.launchId === worker.lineage.launchId
+      );
+    }, patient)
+    .toBe(false);
+}
+
 /** Use one directed wake, not a dispatch loop that could retry a refused attempt. */
 async function ask(
   goal: OpenGoal,
@@ -703,16 +717,7 @@ it('archives an accepted leaf card with an idle reusable Task (directly and via 
     expect.arrayContaining([expect.objectContaining({ threadId: idleTaskThreadId })])
   );
 
-  // Wait for the completed Worker's Sandbox cleanup to settle (so no live Execution claim remains).
-  await expect
-    .poll(
-      async () =>
-        ok(
-          await goal.core().call('administration.cleanup-read', {}, seed.team.administrator.session)
-        ).items.length,
-      patient
-    )
-    .toBe(0);
+  await waitForRelease(goal, worker);
 
   // Direct card.archive succeeds (200) even though the accepted leaf retains its idle reusable Task.
   const archivedView = ok(
@@ -827,23 +832,13 @@ it('archives an accepted leaf card with an idle reusable Task (directly and via 
   // Goal completion acceptance.
   const finishGoal = await openGoal(seed, provider, idle);
   const finishCard = await select(finishGoal, 'Compile final sounding sheet');
-  const { delivery: finishDelivery } = await deliver(
+  const { worker: finishWorker, delivery: finishDelivery } = await deliver(
     finishGoal,
     finishCard,
     'Final sounding sheet.'
   );
   ok(await review(finishGoal, finishCard, finishDelivery, 'accept'));
-  await expect
-    .poll(
-      async () =>
-        ok(
-          await finishGoal
-            .core()
-            .call('administration.cleanup-read', {}, seed.team.administrator.session)
-        ).items.length,
-      patient
-    )
-    .toBe(0);
+  await waitForRelease(finishGoal, finishWorker);
   const beforeFinishArchive = await finishGoal.read();
   const acceptedFinishCard = beforeFinishArchive.cards.find(
     (c: Card) => c.cardId === finishCard.cardId

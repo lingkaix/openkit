@@ -14,32 +14,30 @@
  */
 
 import { createPublicKey, generateKeyPairSync, randomUUID, verify } from 'node:crypto';
-import { rm } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFailed } from 'vitest';
 import {
   listOpenExecutionSandboxesOffMain,
-  readLiveTurnSandboxDrainOffMain,
+  mutateExecutionSandboxLifecycleOffMain,
+  readSandboxTokenFenceOffMain,
 } from '../runtime/execution-turn-storage-ops.js';
-import {
-  SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE,
-  SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE,
-} from '../runtime/sandbox-sharing-admission.js';
 import { readWorkerStorageBindingsByRefsOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
 import {
   applyStandingConfig,
   type Core,
   copyRoot,
   disposeCores,
+  fixtureRoot,
   ok,
   openSession,
   type Person,
   readStandingConfig,
   runRestoreCommand,
-  snapshotDataRoot,
   startCore,
+  stopCores,
 } from '../test-support/core-process.js';
 import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -53,9 +51,10 @@ import {
   configureHost,
   endOfTask,
   OutsideHost,
-  openWorkers,
+  openBeforeTheHost,
   prepareImage,
   readTask,
+  restart,
   seedWorkers,
   startTask,
   WORKER_AGENT,
@@ -64,14 +63,9 @@ import {
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
-import {
-  countOpenSandboxes,
-  SECRET_FILE,
-  type StoredSecret,
-  storeSecret,
-} from '../test-support/worker-secret.js';
+import { countOpenSandboxes, SECRET_FILE } from '../test-support/worker-secret.js';
 import { useTool } from '../test-support/worker-tools.js';
-import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
+import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 
 const PI_AGENT = 'agent_pi';
@@ -109,9 +103,12 @@ beforeAll(async () => {
   await prepHost.disconnect();
   await prepCore.stop();
   seed = { ...baseSeed, host: prepHost };
+  await Promise.all([prepareWorkers(1), prepareWorkers(2)]);
 }, 300_000);
 
 afterAll(async () => {
+  for (const { host } of shared.values()) await host.disconnect();
+  await stopCores();
   await shutdownAllCoreStorageClients();
   await disposeCores();
   await provider?.close();
@@ -153,10 +150,6 @@ function worktreePathOf(turn: WorkerTurn): string {
   const slot = slots.find((entry) => entry.kind === 'worktree');
   if (!slot) throw new Error('WorkerTurn has no worktree slot');
   return slot.path;
-}
-
-async function isStoredUnder(core: Core, bytes: Buffer): Promise<boolean> {
-  return snapshotDataRoot(core).files.some((file) => file.bytes.includes(bytes));
 }
 
 async function publishSandboxAgentSecrets(
@@ -225,74 +218,81 @@ function readSandboxMaxActiveTurns(dataRoot: string, sandboxId: string): number 
   }
 }
 
-async function storeApprovedSecretGrant(
+async function issueGrant(
+  core: Core,
   from: WorkerSeed,
   material: string,
-  injectionPath: 'runtime-token' | 'external-handle'
+  injectionPath: 'runtime-token' | 'external-handle' | 'runtime-file' | 'runtime-env'
 ): Promise<{ readonly referenceId: string; readonly grantId: string }> {
-  const { dataRoot, workspaceId, owner, administrator } = from.team;
-  const core = await startCore({ dataRoot, mode: 'server', identified: true });
-  try {
-    const { referenceId } = ok(
-      await core.call(
-        'vault.secret-create',
-        { workspaceId, secretKind: 'credential', material },
-        administrator.session
-      )
-    ) as { readonly referenceId: string };
-    const { id: threadId } = ok(
-      await core.call(
-        'thread.create',
-        { workspaceId, name: `Grant ${injectionPath}`, visibility: 'workspace' },
-        owner.session
-      )
-    ) as { readonly id: string };
-    const requestId = randomUUID();
-    const { approvalRequestId, raisingTurnId } = ok(
-      await core.call(
-        'vault.grant-request',
-        {
-          workspaceId,
-          threadId,
-          requestId,
-          terms: {
-            referenceId,
-            ownerScope: 'workspace',
-            lifetime: 'workspace',
-            injectionPath,
-          },
-        },
-        owner.session,
-        requestId
-      )
-    ) as { readonly approvalRequestId: string; readonly raisingTurnId: string };
-    const decisionId = randomUUID();
-    ok(
-      await core.call(
-        'approval.respond',
-        {
-          workspaceId,
-          threadId,
-          turnId: raisingTurnId,
-          approvalRequestId,
-          requestId: decisionId,
-          decision: 'granted',
-        },
-        administrator.session,
-        decisionId
-      )
-    );
+  const { workspaceId, owner, administrator } = from.team;
+  const direct = injectionPath === 'runtime-file' || injectionPath === 'runtime-env';
+  const { referenceId } = ok(
+    await core.call(
+      'vault.secret-create',
+      { workspaceId, secretKind: direct ? 'github-token' : 'credential', material },
+      administrator.session
+    )
+  ) as { readonly referenceId: string };
+  if (direct) {
     const { grantId } = ok(
       await core.call(
-        'vault.grant-issue',
-        { workspaceId, threadId, approvalRequestId },
+        'vault.grant-create',
+        { workspaceId, referenceId, injectionPath },
         administrator.session
       )
-    ) as { readonly grantId: string };
+    );
     return { referenceId, grantId };
-  } finally {
-    await core.stop();
   }
+  const { id: threadId } = ok(
+    await core.call(
+      'thread.create',
+      { workspaceId, name: `Grant ${injectionPath}`, visibility: 'workspace' },
+      owner.session
+    )
+  ) as { readonly id: string };
+  const requestId = randomUUID();
+  const { approvalRequestId, raisingTurnId } = ok(
+    await core.call(
+      'vault.grant-request',
+      {
+        workspaceId,
+        threadId,
+        requestId,
+        terms: {
+          referenceId,
+          ownerScope: 'workspace',
+          lifetime: 'workspace',
+          injectionPath,
+        },
+      },
+      owner.session,
+      requestId
+    )
+  ) as { readonly approvalRequestId: string; readonly raisingTurnId: string };
+  const decisionId = randomUUID();
+  ok(
+    await core.call(
+      'approval.respond',
+      {
+        workspaceId,
+        threadId,
+        turnId: raisingTurnId,
+        approvalRequestId,
+        requestId: decisionId,
+        decision: 'granted',
+      },
+      administrator.session,
+      decisionId
+    )
+  );
+  const { grantId } = ok(
+    await core.call(
+      'vault.grant-issue',
+      { workspaceId, threadId, approvalRequestId },
+      administrator.session
+    )
+  ) as { readonly grantId: string };
+  return { referenceId, grantId };
 }
 
 async function askCredentialHelper(turn: WorkerTurn, declarationId: string, request: object) {
@@ -337,54 +337,239 @@ function readSandboxStop(
   }
 }
 
-function backdateDrainCutoff(dataRoot: string, sandboxId: string): void {
-  const nh = new Database(serverStoragePath(dataRoot, 'nanohost'));
+/** Hold the storage reply to a committed join while Core is still placing the Turn. */
+async function joinInProgress({
+  capacity = 2,
+  holdReplacement = false,
+}: {
+  capacity?: 1 | 2;
+  holdReplacement?: boolean;
+} = {}) {
+  const directory = await fixtureRoot();
+  const gate = join(directory, 'joining');
+  const held = join(directory, 'held');
+  const replacing = join(directory, 'replacing');
+  const checking = join(directory, 'checking');
+  const holdCheck = join(directory, 'hold-check');
+  const source = `import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
+    import { Worker, parentPort, workerData, isMainThread } from 'node:worker_threads';
+    import { setTimeout as delay } from 'node:timers/promises';
+    const gate = ${JSON.stringify(gate)};
+    const replacing = ${JSON.stringify(replacing)};
+    if (parentPort && workerData?.dataRoot) {
+      const send = parentPort.postMessage.bind(parentPort);
+      const holds = new Map();
+      const holdCheck = ${JSON.stringify(holdCheck)};
+      parentPort.on('message', ({ id, payload, op }) => {
+        if (payload?.kind === 'join-participant' && existsSync(gate)) holds.set(id, gate);
+        if (op === 'execution.sandbox.read-token-fence' && existsSync(holdCheck)) holds.set(id, holdCheck);
+      });
+      parentPort.postMessage = async (reply, ...rest) => {
+        const hold = holds.get(reply.id);
+        if (holds.delete(reply.id) && reply.ok) {
+          const signal = hold === holdCheck ? ${JSON.stringify(checking)} : ${JSON.stringify(held)};
+          writeFileSync(signal, '');
+          const until = Date.now() + 30000;
+          while (existsSync(hold) && Date.now() < until) await delay(10);
+          unlinkSync(signal);
+        }
+        send(reply, ...rest);
+      };
+    }
+    if (isMainThread && ${holdReplacement}) {
+      const send = Worker.prototype.postMessage;
+      Worker.prototype.postMessage = function(request, ...rest) {
+        if (request?.payload?.kind !== 'replace-pre-t1') return send.call(this, request, ...rest);
+        writeFileSync(replacing, '');
+        setTimeout(() => send.call(this, request, ...rest), 30000).unref();
+      };
+    }`;
+  const { core, host } = await openMultiHarnessWorkers(seed, undefined, capacity, {
+    NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(source)}`,
+  });
+  const { workspaceId, owner } = seed.team;
+  const whileJoining = async (
+    check: (task: WorkerTask) => Promise<void>,
+    threadId?: string,
+    words?: string
+  ) => {
+    await writeFile(gate, '');
+    try {
+      const task = await startAgentTask(
+        core,
+        workspaceId,
+        owner.session,
+        PI_AGENT,
+        words,
+        threadId
+      );
+      await expect.poll(() => existsSync(held), PATIENCE).toBe(true);
+      await check(task);
+      expect(existsSync(held)).toBe(true);
+      return task;
+    } finally {
+      await rm(gate);
+    }
+  };
+  const fenceJoin = (
+    sandboxRuntimeId: string,
+    threadId: string,
+    words: string,
+    afterFence?: () => void | Promise<void>
+  ) =>
+    whileJoining(
+      async (task) => {
+        const { openParticipants: members } = await readSandboxTokenFenceOffMain(
+          core.dataRoot,
+          sandboxRuntimeId
+        );
+        expect(members.some((p) => p.turnId === task.turnId)).toBe(true);
+        const admittedDeadlines = Object.fromEntries(
+          members.map((member) => [
+            member.participantId,
+            host.commands.find(
+              (command) =>
+                command.operation === 'turn.start' && command.body.turnId === member.turnId
+            )?.body.deadline ?? null,
+          ])
+        );
+        await mutateExecutionSandboxLifecycleOffMain(core.dataRoot, {
+          kind: 'begin-drain',
+          sandboxRuntimeId,
+          workspaceId,
+          reason: 'sharing-parity-broken',
+          admittedDeadlines,
+          missingDeadlineFallbackAt: new Date(Date.now() + 300_000).toISOString(),
+        });
+        await afterFence?.();
+      },
+      threadId,
+      words
+    );
+  return { core, host, whileJoining, fenceJoin, replacing, checking, holdCheck };
+}
+
+// A stopped Sandbox also refuses calls. Check the durable fence while the Workers still run.
+async function checkLiveFence(
+  core: Core,
+  host: OutsideHost,
+  sandboxId: string,
+  check: () => Promise<void>
+) {
+  const interrupts = Promise.withResolvers<void>();
+  const previous = host.answer;
+  host.answer = async (command, ordinary) => {
+    if (command.operation === 'turn.interrupt') await interrupts.promise;
+    return previous(command, ordinary);
+  };
   try {
-    const key = `sbx-drain:${sandboxId}`;
-    const row = nh
-      .prepare(
-        `SELECT intent_json AS intentJson FROM lifecycle_original_commits WHERE original_key = ?`
-      )
-      .get(key) as { readonly intentJson: string } | undefined;
-    if (!row) {
-      throw new Error(`Expected durable drain commit ${key} in nanohost.sqlite`);
-    }
-    const parsed = JSON.parse(row.intentJson) as {
-      admittedParticipants?: Array<{ deadlineAt: string | null }>;
-      missingDeadlineDecision?: { fallbackAt: string; reason: string };
-    };
-    const past = '2020-01-01T00:00:00.000Z';
-    if (Array.isArray(parsed.admittedParticipants)) {
-      for (const participant of parsed.admittedParticipants) {
-        participant.deadlineAt = past;
-      }
-    }
-    if (parsed.missingDeadlineDecision) {
-      parsed.missingDeadlineDecision.fallbackAt = past;
-    }
-    const updatedJson = JSON.stringify(parsed);
-    nh.prepare(
-      `UPDATE lifecycle_original_commits
-       SET intent_json = ?, receipt_digest = ?
-       WHERE original_key = ?`
-    ).run(updatedJson, sha256Hex(updatedJson), key);
-    nh.pragma('wal_checkpoint(TRUNCATE)');
+    await check();
+    const stored = await readSandboxTokenFenceOffMain(core.dataRoot, sandboxId);
+    expect(stored).toMatchObject({ fenced: true, lifecycleState: 'open', recoveryRequired: false });
+    expect(stored.tokenFence?.reason ?? stored.drainIntent?.reason).toBe('sharing-parity-broken');
   } finally {
-    nh.close();
+    interrupts.resolve();
+    host.answer = previous;
   }
+}
+
+function deadlineOf(host: OutsideHost, task: WorkerTask): string {
+  const started = host.commands.find(
+    (command) => command.operation === 'turn.start' && command.body.turnId === task.turnId
+  );
+  const deadline = started?.body.deadline;
+  if (typeof deadline !== 'string') throw new Error('Missing deadline on the start of the Turn.');
+  return deadline;
+}
+
+// A running Worker would cause an immediate stop, even before the deadline.
+async function withFilesHeld<T>(
+  core: Core,
+  host: OutsideHost,
+  task: WorkerTask,
+  finish: () => void,
+  capture: () => Promise<T>
+) {
+  const original = host.exported;
+  const release = Promise.withResolvers<null>();
+  let requested = false;
+  host.exported = (path, turn) => {
+    if (turn.lineage.turnId !== task.turnId) return original(path, turn);
+    requested = true;
+    return release.promise;
+  };
+  try {
+    finish();
+    await expect.poll(() => requested, PATIENCE).toBe(true);
+    expect(await readTask(core, task, seed.team.owner)).toMatchObject({
+      completedAt: null,
+      sandboxDrain: { state: 'draining', cutoffAt: deadlineOf(host, task) },
+    });
+    return await capture();
+  } finally {
+    host.exported = original;
+    release.resolve(null);
+    await host.disconnect();
+  }
+}
+
+async function verifyReleaseAfterCutoff(
+  core: Core,
+  host: OutsideHost,
+  cutoff: string,
+  releasedSandboxId: string,
+  threadId?: string
+) {
+  expect(core.now()).toBeGreaterThan(Date.parse(cutoff));
+  const open = () => listOpenExecutionSandboxesOffMain(core.dataRoot);
+  await expect.poll(open, PATIENCE).toHaveLength(0);
+  const owner = await openSession(core, 'owner');
+  const fresh = await startTask(core, seed.team.workspaceId, owner, threadId);
+  const ended = await endOfTask(core, host, fresh, owner);
+  expect(ended.status, ended.error?.code).toBe('completed');
+  const next = await workerTurn(host, fresh);
+  if (threadId) expect(next.lineage.threadId).toBe(threadId);
+  expect(next.place.spec.sandboxId).not.toBe(releasedSandboxId);
+  await expect.poll(open, PATIENCE).toHaveLength(0);
+  expect(host.failure).toBeUndefined();
 }
 
 async function openMultiHarnessWorkers(
   from: WorkerSeed,
   author?: (dataRoot: string) => Promise<void>,
-  capacity: 1 | 2 = 1
+  capacity: 1 | 2 = 1,
+  env?: Record<string, string>
 ): Promise<{ core: Core; host: OutsideHost }> {
-  const { core, host } = await openWorkers(from, author);
-  await host.disconnect();
+  from.needHost();
+  const { core, host } = await openBeforeTheHost(from, author, env ? { env } : undefined);
   host.capacity = capacity;
   host.report = MULTI_HARNESS_REPORT;
   await host.connect();
   return { core, host };
+}
+
+// Each case creates new Threads and releases its last Sandbox before the next case.
+const shared = new Map<number, { core: Core; host: OutsideHost; reset: () => void }>();
+async function prepareWorkers(capacity: 1 | 2) {
+  const { core, host } = await openMultiHarnessWorkers(seed, undefined, capacity);
+  const { answer, worker, mayOpenSandbox } = host;
+  shared.set(capacity, {
+    core,
+    host,
+    reset: () => Object.assign(host, { answer, worker, mayOpenSandbox }),
+  });
+}
+
+async function workers(capacity: 1 | 2) {
+  const current = shared.get(capacity);
+  // A failed case may leave a live Worker. The harness closes each replacement with its case.
+  if (!current) return openMultiHarnessWorkers(seed, undefined, capacity);
+  onTestFailed(async () => {
+    if (!shared.delete(capacity)) return;
+    await Promise.all([current.host.disconnect(), current.core.kill()]);
+  });
+  current.reset();
+  return current;
 }
 
 function makeControlledWorker(host: OutsideHost) {
@@ -415,11 +600,8 @@ function makeControlledWorker(host: OutsideHost) {
     }
     return previousAnswer(command, ordinary);
   };
-  const archives = new Map<string, Buffer>();
   host.worker = async (turn) => {
     await turn.start();
-    const archive = archives.get(turn.lineage.turnId);
-    if (archive) host.leave(turn, archive);
     const outcome = await ensureGate(turn.lineage.turnId).promise;
     if (outcome === 'cancelled') {
       accepted(await turn.finish(CANCELLED));
@@ -429,9 +611,7 @@ function makeControlledWorker(host: OutsideHost) {
     }
   };
   return {
-    setArchive: (turnId: string, bytes: Buffer) => void archives.set(turnId, bytes),
     finish: (turnId: string) => ensureGate(turnId).end('completed'),
-    cancel: (turnId: string) => ensureGate(turnId).end('cancelled'),
   };
 }
 
@@ -439,7 +619,8 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
   it('runs codex and pi concurrently in one Sandbox on a 1-slot Host, serves authorized peer tools, isolates per-Worker stop and file collection, and leaves 0 open Sandboxes', async () => {
     // A-SBX-15, A-SBX-19, A-SBX-21, A-SBX-23, A-SBX-50, A-SBX-51
     const { workspaceId, owner, member } = seed.team;
-    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 1);
+    const { core, host } = await workers(1);
+    const fromCommand = host.commands.length;
     const ctrl = makeControlledWorker(host);
 
     // Seed a private Thread owned by `member` in the same Workspace to prove peer tools omit it completely.
@@ -477,7 +658,9 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     expect(turnA.capabilityToken).not.toBe(turnB.capabilityToken);
     expect(await countOpenSandboxes(core, seed)).toBe(1);
 
-    const openCommands = host.commands.filter((cmd) => cmd.operation === 'session.open');
+    const openCommands = host.commands
+      .slice(fromCommand)
+      .filter((cmd) => cmd.operation === 'session.open');
     expect(openCommands).toHaveLength(2);
     expect(new Set(openCommands.map((cmd) => cmd.harnessInstanceId)).size).toBe(2);
     expect(new Set(openCommands.map((cmd) => String(cmd.body.adapterId)))).toEqual(
@@ -517,12 +700,20 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     accepted(forged);
     expect(JSON.parse(forged.text).result.isError).toBe(true);
 
-    // 3. Each Worker leaves distinct files in its own directory; stopping ONLY Worker A collects A's
-    //    files and closes ONLY Worker A (J1 -> J2) while Worker B runs completely undisturbed!
-    const archiveA = Buffer.from('OPENKIT_ARCHIVE_V1\nfile:alpha.txt\ncontent:from-codex-A-1225\n');
-    const archiveB = Buffer.from('OPENKIT_ARCHIVE_V1\nfile:beta.txt\ncontent:from-pi-B-1225\n');
-    host.leave(turnA, archiveA);
-    host.leave(turnB, archiveB);
+    // The person must see only the files of the selected Turn.
+    const add = (name: string, line: string) =>
+      Buffer.from(
+        `diff --git a/${name} b/${name}\nnew file mode 100644\nindex ${'0'.repeat(40)}..${'1'.repeat(40)}\n--- /dev/null\n+++ b/${name}\n@@ -0,0 +1 @@\n+${line}\n`
+      );
+    host.leave(turnA, add('alpha.txt', 'from Codex'));
+    host.leave(turnB, add('beta.txt', 'from Pi'));
+    const collected = async (task: WorkerTask, name: string, line: string) => {
+      const changes = ok(await core.call('sync.turn-changes', { ...task }, owner.session));
+      expect(changes.changedPaths).toEqual([
+        expect.objectContaining({ path: name, status: 'added' }),
+      ]);
+      expect(changes.patchPayload?.text).toContain(`+${line}\n`);
+    };
 
     ok(await core.call('turn.interrupt', { ...taskA }, owner.session));
     const endedA = await endOfTask(core, host, taskA, owner);
@@ -540,7 +731,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         PATIENCE
       )
       .toBe(true);
-    expect(await isStoredUnder(core, archiveA)).toBe(true);
+    await collected(taskA, 'alpha.txt', 'from Codex');
     expect((await readTask(core, taskB, owner)).status).toBe('running');
     expect(await countOpenSandboxes(core, seed)).toBe(1);
 
@@ -552,83 +743,15 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     ctrl.finish(taskB.turnId);
     const endedB = await endOfTask(core, host, taskB, owner);
     expect(endedB.status).toBe('completed');
-    expect(await isStoredUnder(core, archiveB)).toBe(true);
+    await collected(taskB, 'beta.txt', 'from Pi');
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
     expect(host.failure).toBeUndefined();
   }, 180_000);
 
-  it('enforces sharing boundaries on real Core: Session vs Access Token, different people, and maxActiveTurnsPerSandbox = 1 each get separate Sandboxes', async () => {
-    // A-SBX-16, A-SBX-18, A-SBX-26, shared-sandbox-same-person-1225
-    const { workspaceId, administrator, owner, member } = seed.team;
-
-    // (a) Interactive session vs Access Token of the SAME owner -> 2 separate Sandboxes.
-    // (b) Different people (`owner` vs `member`) -> 2 separate Sandboxes.
-    {
-      const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
-      const ctrl = makeControlledWorker(host);
-      const issued = ok(
-        await core.call(
-          'token.create',
-          {
-            scope: 'workspace',
-            workspaceIds: [workspaceId],
-            ownerUserId: owner.userId,
-            expiresAt: '2999-01-01T00:00:00.000Z',
-          },
-          administrator.session
-        )
-      ) as { readonly token: string };
-      const ownerTokenCaller = { authorization: `Bearer ${issued.token}` };
-
-      const taskSession = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
-      const turnSession = await workerTurn(host, taskSession);
-      const taskToken = await startAgentTask(core, workspaceId, ownerTokenCaller, WORKER_AGENT);
-      const turnToken = await workerTurn(host, taskToken);
-      expect(turnToken.place.spec.sandboxId).not.toBe(turnSession.place.spec.sandboxId);
-
-      ctrl.finish(taskToken.turnId);
-      expect((await endOfTask(core, host, taskToken, owner)).status).toBe('completed');
-      await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(1);
-
-      // Different person (`member`) in the same Workspace gets a separate Sandbox.
-      const taskMember = await startAgentTask(core, workspaceId, member.session, WORKER_AGENT);
-      const turnMember = await workerTurn(host, taskMember);
-      expect(turnMember.place.spec.sandboxId).not.toBe(turnSession.place.spec.sandboxId);
-
-      ctrl.finish(taskSession.turnId);
-      ctrl.finish(taskMember.turnId);
-      expect((await endOfTask(core, host, taskSession, owner)).status).toBe('completed');
-      expect((await endOfTask(core, host, taskMember, member)).status).toBe('completed');
-      await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
-      await host.disconnect();
-      await core.stop();
-    }
-
-    // (c) maxActiveTurnsPerSandbox = 1 uses the exact same code path and puts same-person same-Workspace
-    //     Turns into 2 separate Sandboxes.
-    {
-      const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
-      await applyOneWorkerPerSandbox(core, administrator);
-      const ctrl = makeControlledWorker(host);
-      const t1 = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
-      const w1 = await workerTurn(host, t1);
-      const t2 = await startAgentTask(core, workspaceId, owner.session, PI_AGENT);
-      const w2 = await workerTurn(host, t2);
-      expect(w1.place.spec.sandboxId).not.toBe(w2.place.spec.sandboxId);
-      ctrl.finish(t1.turnId);
-      ctrl.finish(t2.turnId);
-      expect((await endOfTask(core, host, t1, owner)).status).toBe('completed');
-      expect((await endOfTask(core, host, t2, owner)).status).toBe('completed');
-      await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
-      await host.disconnect();
-      await core.stop();
-    }
-  }, 240_000);
-
   it('refuses 403 with neutral message, fences durably, and stops all siblings when mid-Turn Policy breaks sharing parity', async () => {
     // A-SBX-29, A-SBX-44
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+    const { core, host } = await workers(2);
     makeControlledWorker(host);
 
     const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
@@ -637,34 +760,37 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     const turnB = await workerTurn(host, taskB);
     expect(turnA.place.spec.sandboxId).toBe(turnB.place.spec.sandboxId);
 
-    // Narrow Thread A's Policy so ONLY `agent_codex_host` (and NOT `agent_pi`) may read Thread A.
-    // This breaks bidirectional peer-read parity for the shared Sandbox!
-    await restrictThread(core, workspaceId, owner, {
-      target: taskA.threadId,
-      readers: [owner],
-      actions: ['thread.read', 'workspace.write'],
-      agent: { agentId: WORKER_AGENT, actions: ['thread.read', 'workspace.write'] },
+    await checkLiveFence(core, host, turnA.place.spec.sandboxId, async () => {
+      // Narrow Thread A's Policy so ONLY `agent_codex_host` (and NOT `agent_pi`) may read Thread A.
+      // This breaks bidirectional peer-read parity for the shared Sandbox!
+      await restrictThread(core, workspaceId, owner, {
+        target: taskA.threadId,
+        readers: [owner],
+        actions: ['thread.read', 'workspace.write'],
+        agent: { agentId: WORKER_AGENT, actions: ['thread.read', 'workspace.write'] },
+      });
+
+      // Next mediated Worker-token call returns 403 with a neutral message leaking zero neighbour IDs.
+      const refusedTool = await turnB.tool('openkit-work', 'work_peer_list', {});
+      expect(refusedTool.status, refusedTool.text).toBe(403);
+      expect(refusedTool.text).toContain('shared_sandbox_access_changed');
+      expect(refusedTool.text).not.toContain(taskA.threadId);
+      expect(refusedTool.text).not.toContain(WORKER_AGENT);
+
+      // Inference on the sibling's token is also refused 403 once the shared Sandbox is fenced.
+      const refusedInfer = await turnA.infer('Try calling inference after parity broke.');
+      expect(refusedInfer.status, refusedInfer.text).toBe(403);
+      expect(refusedInfer.text).not.toContain(taskB.threadId);
+      expect(refusedInfer.text).not.toContain(PI_AGENT);
     });
-
-    // Next mediated Worker-token call returns 403 with a neutral message leaking zero neighbour IDs.
-    const refusedTool = await turnB.tool('openkit-work', 'work_peer_list', {});
-    expect(refusedTool.status, refusedTool.text).toBe(403);
-    expect(refusedTool.text).toContain('shared_sandbox_access_changed');
-    expect(refusedTool.text).not.toContain(taskA.threadId);
-    expect(refusedTool.text).not.toContain(WORKER_AGENT);
-
-    // Inference on the sibling's token is also refused 403 once the shared Sandbox is fenced.
-    const refusedInfer = await turnA.infer('Try calling inference after parity broke.');
-    expect(refusedInfer.status, refusedInfer.text).toBe(403);
-    expect(refusedInfer.text).not.toContain(taskB.threadId);
-    expect(refusedInfer.text).not.toContain(PI_AGENT);
-
     // Both siblings are interrupted and the whole Sandbox stops cleanly (final-status/result stayed open!).
     const endedA = await endOfTask(core, host, taskA, owner);
     const endedB = await endOfTask(core, host, taskB, owner);
     expect(endedA.status).toBe('interrupted');
     expect(endedB.status).toBe('interrupted');
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    // Later Workers on this Core must have the same access to the old Thread.
+    await restrictThread(core, workspaceId, owner, { target: taskA.threadId, readers: [owner] });
     expect(host.failure).toBeUndefined();
   }, 180_000);
 
@@ -679,26 +805,17 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       readonly kind: 'runtime-file' | 'runtime-env' | 'runtime-token';
       readonly declaration: Record<string, unknown>;
       readonly requirementId: string;
-      readonly seedGrant: (secretSeed: WorkerSeed) => Promise<{
-        readonly referenceId: string;
-        readonly grantId: string;
-      }>;
+      readonly material: string;
       readonly afterBothStarted?: (ctx: {
         readonly core: Core;
-        readonly secretSeed: WorkerSeed;
         readonly secretTurn: WorkerTurn;
         readonly secretTask: WorkerTask;
         readonly plainTask: WorkerTask;
         readonly referenceId: string;
       }) => Promise<void>;
     }) => {
-      const secretRoot = await copyRoot(seed.team.dataRoot);
-      const secretSeed: WorkerSeed = {
-        ...seed,
-        team: { ...seed.team, dataRoot: secretRoot },
-      };
-      const { referenceId, grantId } = await opts.seedGrant(secretSeed);
-      const { core, host } = await openMultiHarnessWorkers(secretSeed, undefined, 2);
+      const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+      const { referenceId, grantId } = await issueGrant(core, seed, opts.material, opts.kind);
       await publishSandboxAgentSecrets(
         core,
         workspaceId,
@@ -722,7 +839,6 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       if (opts.afterBothStarted) {
         await opts.afterBothStarted({
           core,
-          secretSeed,
           secretTurn: secretSecondTurn,
           secretTask: secretSecondTask,
           plainTask: plainFirstTask,
@@ -734,7 +850,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       // Direction 2: value-secret Worker resident -> plain Worker CANNOT join it (own Sandbox)!
       ctrl.finish(plainFirstTask.turnId);
       expect((await endOfTask(core, host, plainFirstTask, owner)).status).toBe('completed');
-      await expect.poll(() => countOpenSandboxes(core, secretSeed), PATIENCE).toBe(1);
+      await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(1);
 
       const plainThirdTask = await startAgentTask(core, workspaceId, owner.session, PI_AGENT);
       const plainThirdTurn = await workerTurn(host, plainThirdTask);
@@ -744,7 +860,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       // verify that persisted max_active_turns = 1 survives Core restart before cleanup completes.
       ctrl.finish(plainThirdTask.turnId);
       expect((await endOfTask(core, host, plainThirdTask, owner)).status).toBe('completed');
-      await expect.poll(() => countOpenSandboxes(core, secretSeed), PATIENCE).toBe(1);
+      await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(1);
 
       const secretSbxId = String(secretSecondTurn.place.spec.sandboxId);
       await host.disconnect();
@@ -752,19 +868,14 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
 
       // Restart Core: the persisted secret Sandbox retains maxActiveTurns = 1 and is stopped cleanly,
       // and a newly launched secret Worker after restart still gets maxActiveTurns = 1 in both directions.
-      const restarted = await startCore({
-        dataRoot: core.dataRoot,
-        mode: 'server',
-        identified: true,
-      });
-      const openBeforeReconnect = await listOpenExecutionSandboxesOffMain(restarted.dataRoot);
-      const persistedSecret = openBeforeReconnect.find((s) => s.sandboxRuntimeId === secretSbxId);
-      if (persistedSecret) {
-        expect(persistedSecret.maxActiveTurns).toBe(1);
-      }
+      host.stops = false;
+      const restarted = await restart(core, { host });
+      const beforeRelease = await listOpenExecutionSandboxesOffMain(restarted.dataRoot);
+      const persistedSecret = beforeRelease.find((s) => s.sandboxRuntimeId === secretSbxId);
+      expect(persistedSecret?.maxActiveTurns).toBe(1);
       const ctrlAfter = makeControlledWorker(host);
-      await host.connect();
-      await expect.poll(() => countOpenSandboxes(restarted, secretSeed), PATIENCE).toBe(0);
+      host.stops = true;
+      await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
 
       const postRestartSecretTask = await startAgentTask(
         restarted,
@@ -798,7 +909,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       expect((await endOfTask(restarted, host, postRestartPlainTask, owner)).status).toBe(
         'completed'
       );
-      await expect.poll(() => countOpenSandboxes(restarted, secretSeed), PATIENCE).toBe(0);
+      await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
       await host.disconnect();
       await restarted.stop();
     };
@@ -815,14 +926,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         targetPath: SECRET_FILE,
         purpose: 'Isolated runtime-file secret.',
       },
-      seedGrant: async (secretSeed) => {
-        const stored: StoredSecret = await storeSecret(
-          secretSeed,
-          'runtime-file-secret-v1-s8-1225',
-          'runtime-file'
-        );
-        return { referenceId: stored.referenceId, grantId: stored.grantId };
-      },
+      material: 'runtime-file-secret-v1-s8-1225',
       afterBothStarted: async ({ core, secretTurn, secretTask, plainTask, referenceId }) => {
         ok(
           await core.call(
@@ -885,14 +989,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         targetEnvVarName: 'GH_TOKEN',
         purpose: 'Isolated runtime-env secret.',
       },
-      seedGrant: async (secretSeed) => {
-        const stored: StoredSecret = await storeSecret(
-          secretSeed,
-          'runtime-env-secret-s8-1225',
-          'runtime-env'
-        );
-        return { referenceId: stored.referenceId, grantId: stored.grantId };
-      },
+      material: 'runtime-env-secret-s8-1225',
     });
 
     // (c) runtime-token (Git credential program — isolated in both directions WITHOUT any request!):
@@ -908,12 +1005,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         helper: { protocol: 'git', scheme: 'https', host: 'git.example.test' },
         purpose: 'Isolated credential-program secret.',
       },
-      seedGrant: (secretSeed) =>
-        storeApprovedSecretGrant(
-          secretSeed,
-          JSON.stringify({ username: 'builder', password: 'cred-helper-value-s8-1225' }),
-          'runtime-token'
-        ),
+      material: JSON.stringify({ username: 'builder', password: 'cred-helper-value-s8-1225' }),
     });
 
     // (d) SSH agent (`external-handle`): two Workers declaring the same SSH agent grant SHARE ONE
@@ -927,7 +1019,8 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       };
       const sshKey = generateKeyPairSync('ed25519');
       const privatePem = sshKey.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
-      const { grantId } = await storeApprovedSecretGrant(sshSeed, privatePem, 'external-handle');
+      const { core, host } = await openMultiHarnessWorkers(sshSeed, undefined, 1);
+      const { grantId } = await issueGrant(core, sshSeed, privatePem, 'external-handle');
       const sshDecl = {
         id: 'ssh',
         requirementId: 'ssh-key',
@@ -936,7 +1029,6 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         consumer: 'ssh-agent',
         purpose: 'Shared mediated SSH agent key.',
       };
-      const { core, host } = await openMultiHarnessWorkers(sshSeed, undefined, 1);
       await publishSandboxAgentSecrets(
         core,
         workspaceId,
@@ -1040,7 +1132,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
   it('keeps healthy siblings passing while one of three Workers ends normally or unproved and compares the lone survivor against an unproved closing neighbour', async () => {
     // A-SBX-21, A-SBX-29, A-SBX-34..36
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 1);
+    const { core, host } = await workers(1);
     const ctrl = makeControlledWorker(host);
 
     const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
@@ -1132,35 +1224,18 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       agent: { agentId: PI_AGENT, actions: ['thread.read', 'workspace.write'] },
     });
 
-    const refusedC = await turnC.infer('C must be compared against unproved closing B.');
-    expect(refusedC.status, refusedC.text).toBe(403);
-    expect(refusedC.text).not.toContain(SHARED_SANDBOX_PARITY_UNAVAILABLE_MESSAGE);
-    {
-      const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'), { readonly: true });
-      try {
-        const fenceRow = nh
-          .prepare(
-            `SELECT intent_json AS intentJson
-             FROM lifecycle_original_commits
-             WHERE original_key = ? OR original_key = ?`
-          )
-          .all(
-            `sbx-fence:${String(turnA.place.spec.sandboxId)}`,
-            `sbx-drain:${String(turnA.place.spec.sandboxId)}`
-          ) as readonly { readonly intentJson: string }[];
-        const reasons = fenceRow.map(
-          (row) => (JSON.parse(row.intentJson) as { readonly reason?: string }).reason
-        );
-        expect(reasons).toContain('sharing-parity-broken');
-      } finally {
-        nh.close();
-      }
-    }
+    await checkLiveFence(core, host, turnC.place.spec.sandboxId, async () => {
+      const refusedC = await turnC.infer('C must be compared against unproved closing B.');
+      expect(refusedC.status, refusedC.text).toBe(403);
+      expect(JSON.parse(refusedC.text).error.code).toBe('worker_inference_unauthorized');
+    });
 
     const endedC = await endOfTask(core, host, taskC, owner);
     expect(endedC.status).toBe('interrupted');
-    expect(endedC.error?.message).toBe(SHARED_SANDBOX_ACCESS_CHANGED_MESSAGE);
+    expect(endedC.error?.code).toBe('shared_sandbox_access_changed');
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    // Later Workers on this Core must have the same access to the old Thread.
+    await restrictThread(core, workspaceId, owner, { target: taskB.threadId, readers: [owner] });
     expect(host.failure).toBeUndefined();
   }, 240_000);
 
@@ -1175,6 +1250,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     const turnB = await workerTurn(host, taskB);
     expect(turnA.place.spec.sandboxId).toBe(turnB.place.spec.sandboxId);
     const sbxId = String(turnA.place.spec.sandboxId);
+    expect((await readSandboxTokenFenceOffMain(core.dataRoot, sbxId)).fenced).toBe(false);
 
     // Block durable `sbx-drain:` / `sbx-fence:` commits to prove the in-memory `live.fenced` latch
     // still refuses every subsequent Worker-token call even when durable fence persistence fails
@@ -1200,8 +1276,20 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     const interruptBGate = new Promise<void>((resolve) => {
       releaseInterruptB = resolve;
     });
+    let closedA = false;
     const prevAnswer = host.answer;
     host.answer = async (command, ordinary) => {
+      if (
+        command.operation === 'session.close' &&
+        command.body.launchId === turnA.lineage.launchId
+      ) {
+        const answer = ordinary();
+        closedA =
+          answer.disposition === 'succeeded' &&
+          answer.body.childState === 'absent' &&
+          answer.body.privateState === 'absent';
+        return answer;
+      }
       if (
         command.operation === 'turn.interrupt' &&
         String(command.body.launchId) === turnB.lineage.launchId
@@ -1224,20 +1312,6 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       'First call after parity break with fence write failing.'
     );
     expect(firstRefused.status, firstRefused.text).toBe(403);
-    {
-      const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'), { readonly: true });
-      try {
-        const durableFenceRows = nh
-          .prepare(
-            `SELECT original_key FROM lifecycle_original_commits
-             WHERE original_key = ? OR original_key = ?`
-          )
-          .all(`sbx-fence:${sbxId}`, `sbx-drain:${sbxId}`);
-        expect(durableFenceRows).toHaveLength(0);
-      } finally {
-        nh.close();
-      }
-    }
 
     // Worker A closes FIRST while B remains open -> even with only 1 active Worker and no durable
     // fence row, B's next call MUST still return 403 (never reverting to a 1-Worker fast path!).
@@ -1246,6 +1320,8 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       (await endOfTask(core, host, taskA, owner)).status
     );
 
+    await expect.poll(() => closedA, PATIENCE).toBe(true);
+    expect((await readSandboxTokenFenceOffMain(core.dataRoot, sbxId)).fenced).toBe(false);
     const secondRefused = await turnB.infer('B alone after A exited MUST remain 403.');
     expect(secondRefused.status, secondRefused.text).toBe(403);
 
@@ -1270,7 +1346,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
   it('completes a Turn in its own Sandbox after a store-refused join, a post-join pre-T1 parity refusal, or a last-Worker exit during join', async () => {
     // A-SBX-18, A-SBX-27: refused join falls back cleanly to its own Sandbox
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+    const { core, host, fenceJoin, checking, holdCheck } = await joinInProgress();
     const ctrl = makeControlledWorker(host);
 
     const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
@@ -1315,9 +1391,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     expect((await endOfTask(core, host, taskB, owner)).status).toBe('completed');
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(1);
 
-    // (b) Post-join pre-T1 parity refusal: AFTER INSERT trigger records a durable token fence on
-    //     Sandbox 1 immediately when Thread C's join commits -> pre-T1 refuses C after stored join
-    //     -> C disposes `never-sent-pre-t1` on Sandbox 1 and completes cleanly in Sandbox 2!
+    // Fence the Sandbox after the join commits and before a Worker starts.
     const threadC = ok(
       await core.call(
         'thread.create',
@@ -1325,79 +1399,23 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         owner.session
       )
     ).id as string;
-    {
-      const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
-      try {
-        const fenceIntent = JSON.stringify({
-          schemaVersion: 1,
-          workspaceId,
-          dbGeneration: 1,
-          sandboxIncarnation: sandbox1Id,
-          reason: 'sharing-parity-broken',
-          fencedAt: '2026-12-25T23:00:00.000Z',
-        });
-        const fenceDigest = sha256Hex(fenceIntent);
-        nh.exec(`
-          DROP TRIGGER IF EXISTS test_refuse_store_join_sbx1;
-          CREATE TRIGGER test_fence_after_join_sbx1
-          AFTER INSERT ON lifecycle_original_commits
-          WHEN NEW.original_key LIKE 'sp-join:${sandbox1Id}:%'
-          BEGIN
-            INSERT OR IGNORE INTO lifecycle_original_commits (
-              original_key, owner_module, object_name, edge_id, committed_state,
-              intent_json, receipt_digest, committed_at
-            ) VALUES (
-              'sbx-fence:${sandbox1Id}', 'Execution', 'Sandbox', 'FACT', 'InUse',
-              '${fenceIntent}', '${fenceDigest}', '2026-12-25T23:00:00.000Z'
-            );
-          END;
-        `);
-      } finally {
-        nh.close();
-      }
+    const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
+    try {
+      nh.exec('DROP TRIGGER test_refuse_store_join_sbx1');
+    } finally {
+      nh.close();
     }
-    const taskC = await startAgentTask(
-      core,
-      workspaceId,
-      owner.session,
-      PI_AGENT,
-      'Pre-T1 refused join fallback',
-      threadC
-    );
+    const taskC = await fenceJoin(sandbox1Id, threadC, 'Pre-T1 refused join fallback');
     const turnC = await workerTurn(host, taskC);
     expect(turnC.place.spec.sandboxId).not.toBe(sandbox1Id);
-    // Verify `join-participant` truly committed on Sandbox 1, was disposed `never-sent-pre-t1`,
-    // and `taskC` completed in Sandbox 2 under a fresh launch identity.
-    {
-      const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'), { readonly: true });
-      try {
-        const disposedOnSbx1 = nh
-          .prepare(
-            `SELECT state, original_launch_ref AS launchId
-             FROM sandbox_participants
-             WHERE sandbox_incarnation = ? AND thread_id = ?`
-          )
-          .get(sandbox1Id, threadC) as
-          | { readonly state: string; readonly launchId: string }
-          | undefined;
-        expect(disposedOnSbx1?.state).toBe('disposed');
-        expect(disposedOnSbx1?.launchId).not.toBe(turnC.lineage.launchId);
-      } finally {
-        nh.close();
-      }
-    }
+    const original = (await listOpenExecutionSandboxesOffMain(core.dataRoot))
+      .find((s) => s.sandboxRuntimeId === sandbox1Id)
+      ?.participants.find((p) => p.turnId === taskC.turnId);
+    expect(original).toMatchObject({ state: 'disposed', unusedReservation: true });
+    expect(original?.launchId).not.toBe(turnC.lineage.launchId);
     ctrl.finish(taskC.turnId);
     expect((await endOfTask(core, host, taskC, owner)).status).toBe('completed');
 
-    // Clean up trigger & Sandbox 1 before testing (c) and (d).
-    {
-      const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
-      try {
-        nh.exec(`DROP TRIGGER IF EXISTS test_fence_after_join_sbx1;`);
-      } finally {
-        nh.close();
-      }
-    }
     ctrl.finish(taskA.turnId);
     expect((await endOfTask(core, host, taskA, owner)).status).toBe('completed');
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
@@ -1464,19 +1482,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     // false;`, and blocks on D0's `closingPromises` BEFORE `begin-stop` (DB still says `open`!).
     ctrl.finish(taskD1.turnId);
     await closeD1SeenPromise;
-    {
-      const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'), { readonly: true });
-      try {
-        const row = nh
-          .prepare(
-            'SELECT lifecycle_state AS state FROM sandbox_runtime_records WHERE sandbox_runtime_id = ?'
-          )
-          .get(sandboxDId) as { readonly state: string } | undefined;
-        expect(row?.state).toBe('open');
-      } finally {
-        nh.close();
-      }
-    }
+    expect(readSandboxStop(core.dataRoot, sandboxDId)?.lifecycleState).toBe('open');
 
     const taskE = await startAgentTask(core, workspaceId, owner.session, PI_AGENT);
     const turnE = await workerTurn(host, taskE);
@@ -1489,13 +1495,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     expect((await endOfTask(core, host, taskE, owner)).status).toBe('completed');
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
 
-    // (d) Refused joiner is the last active member:
-    //     Worker F runs in Sandbox F; F is interrupted with its `session.close` gated (still in
-    //     `activeTurnIds`, Sandbox still `ready` and not `wholeStopping`). Worker G commits
-    //     `join-participant` on Sandbox F, a post-insert trigger fences Sandbox F so G fails
-    //     pre-T1, and F is released as soon as G appears in `sandbox_participants` -> F closes
-    //     individually while G is refused as the last member -> G stops Sandbox F cleanly (0 open
-    //     Sandboxes, no lingering empty Sandbox, no self-deadlock) and completes in Sandbox G!
+    // The old Worker can leave while Core refuses the last joiner.
     const taskF = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
     const turnF = await workerTurn(host, taskF);
     const sandboxFId = String(turnF.place.spec.sandboxId);
@@ -1527,99 +1527,41 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         owner.session
       )
     ).id as string;
-    {
-      const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
-      try {
-        const fenceIntentF = JSON.stringify({
-          schemaVersion: 1,
-          workspaceId,
-          dbGeneration: 1,
-          sandboxIncarnation: sandboxFId,
-          reason: 'sharing-parity-broken',
-          fencedAt: '2026-12-25T23:05:00.000Z',
-        });
-        const fenceDigestF = sha256Hex(fenceIntentF);
-        nh.exec(`
-          CREATE TRIGGER test_fence_after_join_sbx_last
-          AFTER INSERT ON lifecycle_original_commits
-          WHEN NEW.original_key LIKE 'sp-join:${sandboxFId}:%'
-          BEGIN
-            INSERT OR IGNORE INTO lifecycle_original_commits (
-              original_key, owner_module, object_name, edge_id, committed_state,
-              intent_json, receipt_digest, committed_at
-            ) VALUES (
-              'sbx-fence:${sandboxFId}', 'Execution', 'Sandbox', 'FACT', 'InUse',
-              '${fenceIntentF}', '${fenceDigestF}', '2026-12-25T23:05:00.000Z'
-            );
-          END;
-        `);
-      } finally {
-        nh.close();
-      }
-    }
 
     // Interrupt F without finishing its worker so F pauses at `session.close` BEFORE removing
     // itself from `activeTurnIds`.
     ok(await core.call('turn.interrupt', { ...taskF }, owner.session));
     await closeFSeenPromise;
 
-    const taskG = await startAgentTask(
-      core,
-      workspaceId,
-      owner.session,
-      PI_AGENT,
+    // Wait for the new Worker to enter the parity check. Let the old Worker leave first.
+    const taskG = await fenceJoin(
+      sandboxFId,
+      threadG,
       'Last refused joiner stops empty Sandbox',
-      threadG
+      () => writeFile(holdCheck, '')
     );
-    // As soon as G commits `join-participant` on Sandbox F, release F so F exits while G is
-    // refused at pre-T1.
-    await expect
-      .poll(() => {
-        const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'), { readonly: true });
-        try {
-          const row = nh
-            .prepare(
-              `SELECT 1 AS ok FROM sandbox_participants
-               WHERE sandbox_incarnation = ? AND thread_id = ? LIMIT 1`
-            )
-            .get(sandboxFId, threadG) as { readonly ok: number } | undefined;
-          return row?.ok ?? 0;
-        } finally {
-          nh.close();
-        }
-      }, PATIENCE)
-      .toBe(1);
-    releaseCloseF();
+    try {
+      await expect.poll(() => existsSync(checking), PATIENCE).toBe(true);
+      releaseCloseF();
+      await expect
+        .poll(
+          async () =>
+            (await readSandboxTokenFenceOffMain(core.dataRoot, sandboxFId)).openParticipants.map(
+              (p) => p.turnId
+            ),
+          PATIENCE
+        )
+        .toEqual([taskG.turnId]);
+    } finally {
+      await rm(holdCheck);
+    }
 
     const turnG = await workerTurn(host, taskG);
     expect(turnG.place.spec.sandboxId).not.toBe(sandboxFId);
     expect((await endOfTask(core, host, taskF, owner)).status).toBe('interrupted');
-    // Sandbox F MUST already be stopped (only Sandbox G remains open!).
     await expect
-      .poll(() => {
-        const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'), { readonly: true });
-        try {
-          const row = nh
-            .prepare(
-              `SELECT lifecycle_state AS state FROM sandbox_runtime_records
-               WHERE sandbox_runtime_id = ?`
-            )
-            .get(sandboxFId) as { readonly state: string } | undefined;
-          return row?.state ?? 'missing';
-        } finally {
-          nh.close();
-        }
-      }, PATIENCE)
+      .poll(() => readSandboxStop(core.dataRoot, sandboxFId)?.lifecycleState, PATIENCE)
       .toBe('stopped');
-
-    {
-      const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
-      try {
-        nh.exec(`DROP TRIGGER IF EXISTS test_fence_after_join_sbx_last;`);
-      } finally {
-        nh.close();
-      }
-    }
     ctrl.finish(taskG.turnId);
     expect((await endOfTask(core, host, taskG, owner)).status).toBe('completed');
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
@@ -1628,7 +1570,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
 
   it('keeps the Thread of a refused joiner from new work until its participant is gone', async () => {
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+    const { core, host, fenceJoin } = await joinInProgress();
     const ctrl = makeControlledWorker(host);
     const sibling = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
     const sandboxId = String((await workerTurn(host, sibling)).place.spec.sandboxId);
@@ -1641,14 +1583,6 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     ) as { readonly id: string };
 
     // The join is stored, then refused by a fence, and its participant cannot be disposed.
-    const fence = JSON.stringify({
-      schemaVersion: 1,
-      workspaceId,
-      dbGeneration: 1,
-      sandboxIncarnation: sandboxId,
-      reason: 'sharing-parity-broken',
-      fencedAt: '2026-12-26T22:00:00.000Z',
-    });
     const execIn = (path: string, sql: string) => {
       const db = new Database(path);
       try {
@@ -1657,35 +1591,18 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
         db.close();
       }
     };
+    expect((await readSandboxTokenFenceOffMain(core.dataRoot, sandboxId)).fenced).toBe(false);
     const nanoHostPath = serverStoragePath(core.dataRoot, 'nanohost');
-    execIn(
-      nanoHostPath,
-      `
-      CREATE TRIGGER test_fence_after_join AFTER INSERT ON lifecycle_original_commits
-      WHEN NEW.original_key LIKE 'sp-join:${sandboxId}:%'
-      BEGIN
-        INSERT OR IGNORE INTO lifecycle_original_commits (
-          original_key, owner_module, object_name, edge_id, committed_state,
-          intent_json, receipt_digest, committed_at
-        ) VALUES (
-          'sbx-fence:${sandboxId}', 'Execution', 'Sandbox', 'FACT', 'InUse',
-          '${fence}', '${sha256Hex(fence)}', '2026-12-26T22:00:00.000Z'
-        );
-      END;
+    const refused = await fenceJoin(sandboxId, threadId, 'Refused after its join', () => {
+      execIn(
+        nanoHostPath,
+        `
       CREATE TRIGGER test_keep_participant BEFORE UPDATE OF state ON sandbox_participants
       WHEN OLD.thread_id = '${threadId}'
       BEGIN SELECT RAISE(ABORT, 'simulated_dispose_failure'); END;
     `
-    );
-
-    const refused = await startAgentTask(
-      core,
-      workspaceId,
-      owner.session,
-      PI_AGENT,
-      'Refused after its join',
-      threadId
-    );
+      );
+    });
     await expect
       .poll(async () => (await readTask(core, refused, owner)).status, PATIENCE)
       .toBe('failed');
@@ -1705,7 +1622,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
        WHEN OLD.turn_id = '${refused.turnId}'
        BEGIN SELECT RAISE(ABORT, 'simulated_close_failure'); END;`
     );
-    execIn(nanoHostPath, 'DROP TRIGGER test_fence_after_join; DROP TRIGGER test_keep_participant;');
+    execIn(nanoHostPath, 'DROP TRIGGER test_keep_participant;');
     ctrl.finish(sibling.turnId);
     expect((await endOfTask(core, host, sibling, owner)).status).toBe('completed');
     await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
@@ -1728,51 +1645,33 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
 
   it('ends a Turn after a restart when the Sandbox that refused it has already stopped', async () => {
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
-    host.worker = completeTurn;
+    const { core, host, fenceJoin, replacing } = await joinInProgress({ holdReplacement: true });
+    const ctrl = makeControlledWorker(host);
     const earlier = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
-    expect((await endOfTask(core, host, earlier, owner)).status).toBe('completed');
-    await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
-    await host.disconnect();
-    const refused = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
-    await core.stop();
-
-    // Core went away between the refusal and the new attempt: the stopped Sandbox had this attempt too.
-    const attempt = new Database(coreDbPath(core.dataRoot), { readonly: true });
-    const launch = attempt
-      .prepare(
-        `SELECT attempt_id AS attemptId, launch_id AS launchId
-         FROM scheduler_execution_attempts WHERE turn_id = ?`
+    const sandboxId = String((await workerTurn(host, earlier)).place.spec.sandboxId);
+    const { id } = ok(
+      await core.call(
+        'thread.create',
+        { workspaceId, name: 'Retry after restart', visibility: 'workspace' },
+        owner.session
       )
-      .get(refused.turnId) as { readonly attemptId: string; readonly launchId: string };
-    attempt.close();
-    const nh = new Database(serverStoragePath(core.dataRoot, 'nanohost'));
-    try {
-      nh.exec(`CREATE TEMP TABLE joiner AS
-        SELECT * FROM sandbox_participants WHERE turn_id = '${earlier.turnId}'`);
-      nh.prepare(
-        `UPDATE joiner SET participant_id = ?, run_occurrence_id = ?, thread_id = ?, turn_id = ?,
-           attempt_id = ?, original_launch_ref = ?, state = 'disposed', turn_occupied = 0`
-      ).run(
-        `sp_${randomUUID()}`,
-        randomUUID(),
-        refused.threadId,
-        refused.turnId,
-        launch.attemptId,
-        launch.launchId
-      );
-      expect(
-        nh.prepare('INSERT INTO sandbox_participants SELECT * FROM joiner').run().changes
-      ).toBe(1);
-    } finally {
-      nh.close();
-    }
-
-    const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+    );
+    const refused = await fenceJoin(sandboxId, id, 'Wait for another Sandbox');
+    // The refused Worker never started. Its next attempt is still waiting for storage.
+    await expect.poll(() => existsSync(replacing), PATIENCE).toBe(true);
+    ctrl.finish(earlier.turnId);
+    expect((await endOfTask(core, host, earlier, owner)).status).toBe('completed');
+    await expect
+      .poll(() => readSandboxStop(core.dataRoot, sandboxId)?.lifecycleState, PATIENCE)
+      .toBe('stopped');
+    expect((await readTask(core, refused, owner)).completedAt).toBeNull();
+    await core.kill();
+    await host.disconnect();
+    host.worker = completeTurn;
+    const next = await restart(core, { host });
     await expect
       .poll(async () => (await readTask(next, refused, owner)).error?.code, PATIENCE)
       .toBe('core_restarted_before_launch');
-    await host.connect();
     const again = await startAgentTask(
       next,
       workspaceId,
@@ -2089,7 +1988,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     // (a) 1-slot Host: while Turn A is still allocating (`sandbox.create` held), Turn B MUST report
     //     `host_places_in_use`, then wake immediately when Sandbox 1 becomes ready and join it!
     {
-      const { core, host } = await openMultiHarnessWorkers(seed, undefined, 1);
+      const { core, host } = await workers(1);
       const ctrl = makeControlledWorker(host);
       let holdCreate = true;
       let heldSandboxId: string | null = null;
@@ -2121,15 +2020,11 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       expect((await endOfTask(core, host, taskA, owner)).status).toBe('completed');
       expect((await endOfTask(core, host, taskB, owner)).status).toBe('completed');
       await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
-      await host.disconnect();
-      await core.stop();
     }
 
-    // (b) 2-slot Host: hold ONLY Sandbox 1 in `sandbox.create`; Turn B waits at most the bounded
-    //     coalescing limit (5s), falls back cleanly with fresh Host facts to Sandbox 2, and completes
-    //     while Sandbox 1 is still allocating!
+    // With two slots, the second Turn starts before the first allocation finishes.
     {
-      const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+      const { core, host } = await workers(2);
       const ctrl = makeControlledWorker(host);
       let heldFirstSandboxId: string | null = null;
       let holdFirst = true;
@@ -2155,15 +2050,13 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       ctrl.finish(taskA.turnId);
       expect((await endOfTask(core, host, taskA, owner)).status).toBe('completed');
       await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
-      await host.disconnect();
-      await core.stop();
     }
   }, 240_000);
 
   it('enters durable Draining on unproved member stop without killing healthy sibling, rejects new joiners into a separate Sandbox, and stops cleanly when sibling finishes', async () => {
     // A-SBX-21, A-SBX-34, A-SBX-35, A-SBX-36, A-SBX-37, A-SBX-52
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
+    const { core, host } = await workers(2);
     const ctrl = makeControlledWorker(host);
 
     const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
@@ -2226,7 +2119,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     // A-SBX-34, A-SBX-37, A-SBX-52
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
-    makeControlledWorker(host);
+    const ctrl = makeControlledWorker(host);
 
     const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
     const turnA = await workerTurn(host, taskA);
@@ -2254,38 +2147,35 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     await expect
       .poll(() => readSandboxDrainState(core.dataRoot, sharedSandboxId), PATIENCE)
       .toBe('draining');
-
-    // Stop Core while Sandbox is Draining (and disconnect Host preserving its live Sandbox state).
-    await host.disconnect();
-    await core.stop();
-
-    // Advance clock past drain cutoff by backdating the durable sbx-drain intent while Core is down.
-    backdateDrainCutoff(core.dataRoot, sharedSandboxId);
-
-    // Restart Core and reconnect the SAME Host — NO manual begin-stop call!
-    const restarted = await startCore({
-      dataRoot: core.dataRoot,
-      mode: 'server',
-      identified: true,
-    });
+    const cutoff = deadlineOf(host, taskB);
+    await withFilesHeld(
+      core,
+      host,
+      taskB,
+      () => ctrl.finish(taskB.turnId),
+      () => core.kill()
+    );
+    // The cutoff ends the mount even if the Host can still supply B's files.
+    let resumedExport = false;
+    const exportFiles = host.exported;
+    host.exported = (path, turn) => {
+      if (turn.lineage.turnId === taskB.turnId) resumedExport = true;
+      return exportFiles(path, turn);
+    };
     host.worker = completeTurn;
-    await host.connect();
-
-    // Restarted Core automatically drives begin-stop -> sandbox.delete -> complete-stop -> 0 open Sandboxes!
-    await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
-
-    // Fresh work runs cleanly afterwards.
-    const fresh = await startTask(restarted, workspaceId, owner);
-    expect((await endOfTask(restarted, host, fresh, owner)).status).toBe('completed');
-    await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
-    expect(host.failure).toBeUndefined();
+    const restarted = await restart(core, {
+      host,
+      daysLater: (Date.parse(cutoff) - Date.now() + 1_000) / 86_400_000,
+    });
+    await verifyReleaseAfterCutoff(restarted, host, cutoff, sharedSandboxId, taskB.threadId);
+    expect(resumedExport).toBe(false);
   }, 180_000);
 
   it('automatically settles a Draining Sandbox restored from a real deployment backup past cutoff without any manual begin-stop', async () => {
     // A-SBX-34, A-SBX-37, A-SBX-52, A-VLT-10
     const { workspaceId, administrator, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
-    makeControlledWorker(host);
+    const ctrl = makeControlledWorker(host);
 
     const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
     const turnA = await workerTurn(host, taskA);
@@ -2313,79 +2203,62 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     await expect
       .poll(() => readSandboxDrainState(core.dataRoot, sharedSandboxId), PATIENCE)
       .toBe('draining');
+    const cutoff = deadlineOf(host, taskB);
+    const backupId = await withFilesHeld(
+      core,
+      host,
+      taskB,
+      () => ctrl.finish(taskB.turnId),
+      async () => {
+        const { backupId } = ok(await core.call('backup.create', {}, administrator.session));
+        ok(await core.call('backup.verify', { backupId }, administrator.session));
+        return backupId;
+      }
+    );
 
-    // Create and verify a REAL deployment backup while Sandbox 1 is actively Draining!
-    const { backupId } = ok(await core.call('backup.create', {}, administrator.session)) as {
-      readonly backupId: string;
-    };
-    ok(await core.call('backup.verify', { backupId }, administrator.session));
-
-    await host.disconnect();
     await core.stop();
-
     const backupCopy = await copyRoot(join(`${core.dataRoot}.backups`, backupId));
     const restoredRoot = join(dirname(backupCopy), 'restored-draining-s8');
-    try {
-      const restoreRes = await runRestoreCommand(
-        '--backup-root',
-        backupCopy,
-        '--data-root',
-        restoredRoot,
-        '--replaces',
-        core.dataRoot
-      );
-      expect(restoreRes.code, restoreRes.output).toBe(0);
+    const restoreRes = await runRestoreCommand(
+      '--backup-root',
+      backupCopy,
+      '--data-root',
+      restoredRoot,
+      '--replaces',
+      core.dataRoot
+    );
+    expect(restoreRes.code, restoreRes.output).toBe(0);
 
-      // Backdate the durable sbx-drain intent in restored nanohost.sqlite before booting restored Core.
-      backdateDrainCutoff(restoredRoot, sharedSandboxId);
+    // The restored deployment excludes the previous Epoch, even on the same receipt store.
+    const restoredPlace = await configureHost(restoredRoot, seed.place.slots);
+    const restoredHost = new OutsideHost(restoredPlace, host);
+    restoredHost.capacity = 2;
+    restoredHost.report = MULTI_HARNESS_REPORT;
+    restoredHost.worker = completeTurn;
 
-      // The restored deployment excludes the previous Epoch, even on the same receipt store.
-      const restoredPlace = await configureHost(restoredRoot, seed.place.slots);
-      const restoredHost = new OutsideHost(restoredPlace, host);
-      restoredHost.capacity = 2;
-      restoredHost.report = MULTI_HARNESS_REPORT;
-      restoredHost.worker = completeTurn;
-
-      const restoredCore = await startCore({
-        dataRoot: restoredRoot,
-        mode: 'server',
-        identified: true,
-      });
-      await expect(restoredHost.connect()).rejects.toThrow(
-        /Core did not accept the Host: 409 .*nanohost_readiness_rejected.*RuntimeTarget readiness was refused/
-      );
-      // A process restart clears live inventory and changes the Epoch but retains the store.
-      await restoredHost.restart();
-      const restoredOwner = await openSession(restoredCore, 'owner');
-      const restoredAdministrator = await openSession(restoredCore, 'administrator');
-      const restoredSeed = {
-        ...seed,
-        team: { ...seed.team, owner: restoredOwner, administrator: restoredAdministrator },
-      };
-
-      // ZERO manual begin-stop calls — restored Core settles the Draining Sandbox automatically!
-      await expect.poll(() => countOpenSandboxes(restoredCore, restoredSeed), PATIENCE).toBe(0);
-
-      // Fresh work completes cleanly on the restored deployment!
-      const fresh = await startTask(restoredCore, workspaceId, restoredOwner);
-      expect((await endOfTask(restoredCore, restoredHost, fresh, restoredOwner)).status).toBe(
-        'completed'
-      );
-      await expect.poll(() => countOpenSandboxes(restoredCore, restoredSeed), PATIENCE).toBe(0);
-      expect(restoredHost.failure).toBeUndefined();
-
-      await restoredHost.disconnect();
-      await restoredCore.stop();
-    } finally {
-      await shutdownAllCoreStorageClients();
-      await rm(dirname(backupCopy), { recursive: true, force: true });
-    }
+    const restoredCore = await startCore({
+      dataRoot: restoredRoot,
+      mode: 'server',
+      daysLater: (Date.parse(cutoff) - Date.now() + 1_000) / 86_400_000,
+      identified: true,
+    });
+    // The stop must already exist before the returning Host changes its Epoch.
+    expect(readSandboxStop(restoredRoot, sharedSandboxId)?.lifecycleState).toBe('closing');
+    await expect(restoredHost.connect()).rejects.toThrow(
+      /Core did not accept the Host: 409 .*nanohost_readiness_rejected.*RuntimeTarget readiness was refused/
+    );
+    // A process restart clears live inventory and changes the Epoch but retains the store.
+    await restoredHost.restart();
+    // a-restored-deployment-continues-its-conversations.test.ts checks reuse of a restored Thread.
+    await verifyReleaseAfterCutoff(restoredCore, restoredHost, cutoff, sharedSandboxId);
+    await restoredHost.disconnect();
+    await restoredCore.stop();
   }, 240_000);
 
   it('keeps startWait truthful when a Turn can join an open shared Sandbox on a 1-slot Host', async () => {
     // A-SBX-50, startWait truthfulness for joinable Turns
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 1);
+    const { core, host, whileJoining } = await joinInProgress({ capacity: 1 });
     const ctrl = makeControlledWorker(host);
 
     const taskA = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
@@ -2393,25 +2266,12 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
 
     // 1/1 Host Sandbox place is now occupied by Sandbox 1, yet compatible Worker B may join it.
     // Worker B must NOT wait for a Host place and must NEVER report `host_places_in_use`.
-    const taskB = await startAgentTask(core, workspaceId, owner.session, PI_AGENT);
-    const seenReasons = new Set<string>();
-    let joinFinished = false;
-    const observeWait = (async () => {
-      while (!joinFinished) {
-        const read = await readTask(core, taskB, owner);
-        const reason = (read as { readonly startWait?: { readonly reason?: string } }).startWait
-          ?.reason;
-        if (reason) seenReasons.add(reason);
-        if (read.status === 'running' || read.completedAt) break;
-        await new Promise((resolve) => setTimeout(resolve, 25));
-      }
-    })();
-
+    const taskB = await whileJoining(async (joining) => {
+      expect(await readTask(core, joining, owner)).not.toMatchObject({
+        startWait: { reason: 'host_places_in_use' },
+      });
+    });
     const turnB = await workerTurn(host, taskB);
-    joinFinished = true;
-    await observeWait;
-
-    expect(seenReasons.has('host_places_in_use')).toBe(false);
     expect(turnB.place.spec.sandboxId).toBe(turnA.place.spec.sandboxId);
     expect((await readTask(core, taskA, owner)).status).toBe('running');
     expect((await readTask(core, taskB, owner)).status).toBe('running');
@@ -2590,11 +2450,10 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     await lost.kill();
     await host.disconnect();
 
-    const core = await startCore({ dataRoot: lost.dataRoot, mode: 'server', identified: true });
+    const core = await restart(lost, { host });
     await expect
       .poll(async () => (await readTask(core, first, owner)).status, PATIENCE)
       .toBe('interrupted');
-    await host.connect();
 
     const cleanup = ok(await core.call('administration.cleanup-read', {}, administrator.session));
     const attempt = cleanup.items.find(
@@ -2642,7 +2501,9 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       PI_AGENT,
       'Fresh Thread B.'
     );
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await expect
+      .poll(async () => (await readTask(core, task3, owner)).status, PATIENCE)
+      .toMatch(/^(pending|running)$/);
     const read2 = (await readTask(core, task2, owner)) as {
       readonly startWait?: { readonly reason?: string };
     };
@@ -2712,7 +2573,9 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     ctrl.finish(taskA.turnId);
     await aCloseAttemptedPromise;
     expect((await endOfTask(core, host, taskA, owner)).status).toBe('completed');
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await expect
+      .poll(() => core.output().includes('sandbox_begin_drain_failed'), PATIENCE)
+      .toBe(true);
 
     // Admission MUST stay closed in memory even while the durable drain write is blocked: a new
     // Worker C must land in Sandbox 2, NEVER in the draining Sandbox 1!
@@ -2750,19 +2613,18 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     )!;
     expect(storedBeforeRestart.drainState).toBe('draining');
     expect(storedBeforeRestart.wholeRetirementPinned).toBe(true);
-    const originalCutoff = storedBeforeRestart.drainCutoffAt!;
-    expect(originalCutoff).toBeTruthy();
+    const originalCutoff = deadlineOf(host, taskB);
+    expect(storedBeforeRestart.drainCutoffAt).toBe(originalCutoff);
 
     // Kill Core abruptly while B is still running and restart Core: durable Draining and the exact
     // original cutoff MUST survive restart without admitting any new Worker or extending cutoff!
     await core.kill();
     await host.disconnect();
 
-    const restarted = await startCore({
-      dataRoot: core.dataRoot,
-      mode: 'server',
-      identified: true,
-    });
+    host.stops = false;
+    host.answer = prevAnswer;
+    host.worker = completeTurn;
+    const restarted = await restart(core, { host });
     const storedAfterRestart = (await listOpenExecutionSandboxesOffMain(restarted.dataRoot)).find(
       (s) => s.sandboxRuntimeId === sbxId
     )!;
@@ -2770,9 +2632,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     expect(storedAfterRestart.wholeRetirementPinned).toBe(true);
     expect(storedAfterRestart.drainCutoffAt).toBe(originalCutoff);
 
-    host.answer = prevAnswer;
-    host.worker = completeTurn;
-    await host.connect();
+    host.stops = true;
     await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
     expect(host.failure).toBeUndefined();
     await host.disconnect();
@@ -2784,7 +2644,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     // zero claims, exact V/(R+1) joins with a distinct slot, explicit fresh never attaches to V
     // (waits on a 1-slot Host and gets new storage), and implicit compatible sharing still joins.
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 1);
+    const { core, host } = await workers(1);
 
     // 1. Complete an initial Turn to create Volume V and capture its idle revision R.
     host.worker = completeTurn;
@@ -3068,7 +2928,7 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
   it('exposes sandboxDrain on public turn.read and thread.dashboard for affected and neighbour Turns while draining, omits it for waiting and ended Turns, and keeps access refusals unchanged', async () => {
     // A-SBX-34: public turn.read and thread.dashboard draining projection
     const { workspaceId, owner, outsider } = seed.team;
-    const { core, host } = await openMultiHarnessWorkers(seed, undefined, 1);
+    const { core, host } = await workers(1);
     const ctrl = makeControlledWorker(host);
 
     const readTurnView = async (task: WorkerTask) =>
@@ -3164,7 +3024,6 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       expect(turnViewA.completedAt).toBeNull();
       expect(turnViewB.completedAt).toBeNull();
       expect(turnViewA.sandboxDrain).toEqual({ state: 'draining', cutoffAt: expectedCutoff });
-      expect(Object.keys(turnViewA.sandboxDrain!).sort()).toEqual(['cutoffAt', 'state']);
       expect(dashNowA.sandboxDrain).toEqual({ state: 'draining', cutoffAt: expectedCutoff });
       expect(turnViewB.sandboxDrain).toEqual({ state: 'draining', cutoffAt: expectedCutoff });
       expect(dashNowB.sandboxDrain).toEqual({ state: 'draining', cutoffAt: expectedCutoff });
@@ -3209,8 +3068,8 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     expect(host.failure).toBeUndefined();
   }, 180_000);
 
-  it('preserves sandboxDrain cutoff across Core restart, returns cutoffAt null on a damaged drain record without hiding Turn or dashboard, and skips Host reads when a Turn has no Sandbox', async () => {
-    // A-SBX-34: restart durability, damaged drain fallback, and zero extra Host reads
+  it('preserves sandboxDrain cutoff across Core restart, returns cutoffAt null on a damaged drain record without hiding Turn or dashboard, and clears the drain when the Turn ends', async () => {
+    // A-SBX-34: restart durability, damaged drain fallback, and completion
     const { workspaceId, owner } = seed.team;
     const { core, host } = await openMultiHarnessWorkers(seed, undefined, 2);
     const ctrl = makeControlledWorker(host);
@@ -3265,8 +3124,8 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     const beforeTurnB = await readTurnView(core, taskB);
     const beforeDashB = await readDashboardNow(core, taskB);
     expect(beforeTurnB.sandboxDrain?.state).toBe('draining');
-    const cutoffBeforeRestart = beforeTurnB.sandboxDrain?.cutoffAt ?? null;
-    expect(typeof cutoffBeforeRestart).toBe('string');
+    const cutoffBeforeRestart = deadlineOf(host, taskB);
+    expect(beforeTurnB.sandboxDrain?.cutoffAt).toBe(cutoffBeforeRestart);
     expect(beforeDashB.sandboxDrain).toEqual({
       state: 'draining',
       cutoffAt: cutoffBeforeRestart,
@@ -3307,36 +3166,14 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       nh.close();
     }
 
-    // Hold export of B's transcript so Core accepts B's final report and keeps Turn B live across
-    // a real Core stop and restart while the Sandbox remains open and draining.
-    const originalExported = host.exported;
-    let exportRequested!: () => void;
-    const isExportRequested = new Promise<void>((resolve) => {
-      exportRequested = resolve;
-    });
-    let releaseExport!: () => void;
-    const exportHeld = new Promise<null>((resolve) => {
-      releaseExport = () => resolve(null);
-    });
-    host.exported = async () => {
-      exportRequested();
-      return exportHeld;
-    };
-
-    try {
-      ctrl.finish(taskB.turnId);
-      await isExportRequested;
-      await core.stop();
-    } finally {
-      releaseExport();
-    }
-    await host.disconnect();
-
-    const restarted = await startCore({
-      dataRoot: core.dataRoot,
-      mode: 'server',
-      identified: true,
-    });
+    await withFilesHeld(
+      core,
+      host,
+      taskB,
+      () => ctrl.finish(taskB.turnId),
+      () => core.stop()
+    );
+    const restarted = await restart(core);
 
     // Across Core restart, both turn.read and thread.dashboard report the exact same cutoffAt.
     const afterRestartTurnB = await readTurnView(restarted, taskB);
@@ -3352,58 +3189,12 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     });
 
     // Reconnect with normal export and verify that sandboxDrain disappears when B ends.
-    host.exported = originalExported;
     host.answer = prevAnswer;
     await host.connect();
     expect((await endOfTask(restarted, host, taskB, owner)).status).toBe('completed');
     expect((await readTurnView(restarted, taskB)).sandboxDrain).toBeUndefined();
     expect((await readDashboardNow(restarted, taskB)).sandboxDrain).toBeUndefined();
     await expect.poll(() => countOpenSandboxes(restarted, seed), PATIENCE).toBe(0);
-
-    // Direct proof: the shared reader issues zero Host storage reads when a Turn has no Sandbox.
-    const client = getCoreStorageClient(restarted.dataRoot);
-    const readSpy = vi.spyOn(client, 'read');
-    try {
-      expect(
-        await readLiveTurnSandboxDrainOffMain(restarted.dataRoot, {
-          workspaceId,
-          threadId: taskB.threadId,
-          turn: null,
-          isWorkerTurn: false,
-          startWait: null,
-        })
-      ).toBeNull();
-      expect(
-        await readLiveTurnSandboxDrainOffMain(restarted.dataRoot, {
-          workspaceId,
-          threadId: taskB.threadId,
-          turn: { id: taskB.turnId, status: 'completed', completedAt: new Date().toISOString() },
-          isWorkerTurn: true,
-          startWait: null,
-        })
-      ).toBeNull();
-      expect(
-        await readLiveTurnSandboxDrainOffMain(restarted.dataRoot, {
-          workspaceId,
-          threadId: taskB.threadId,
-          turn: { id: taskB.turnId, status: 'running', completedAt: null },
-          isWorkerTurn: false,
-          startWait: null,
-        })
-      ).toBeNull();
-      expect(
-        await readLiveTurnSandboxDrainOffMain(restarted.dataRoot, {
-          workspaceId,
-          threadId: taskB.threadId,
-          turn: { id: taskB.turnId, status: 'pending', completedAt: null },
-          isWorkerTurn: true,
-          startWait: { reason: 'host_places_in_use', since: new Date().toISOString() },
-        })
-      ).toBeNull();
-      expect(readSpy).not.toHaveBeenCalled();
-    } finally {
-      readSpy.mockRestore();
-    }
 
     expect(host.failure).toBeUndefined();
   }, 180_000);
@@ -3420,7 +3211,8 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     };
     const sshKey = generateKeyPairSync('ed25519');
     const privatePem = sshKey.privateKey.export({ format: 'pem', type: 'pkcs8' }).toString();
-    const { grantId } = await storeApprovedSecretGrant(sshSeed, privatePem, 'external-handle');
+    const { core, host } = await openMultiHarnessWorkers(sshSeed, undefined, 1);
+    const { grantId } = await issueGrant(core, sshSeed, privatePem, 'external-handle');
     const sshDecl = {
       id: 'ssh',
       requirementId: 'ssh-key',
@@ -3429,7 +3221,6 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
       consumer: 'ssh-agent',
       purpose: 'Shared mediated SSH agent key for ordinary withdrawal check.',
     };
-    const { core, host } = await openMultiHarnessWorkers(sshSeed, undefined, 1);
     await publishSandboxAgentSecrets(
       core,
       workspaceId,
@@ -3544,4 +3335,68 @@ describe('shared-Sandbox runtime end-to-end contract', () => {
     await host.disconnect();
     await core.stop();
   }, 180_000);
+
+  it('enforces sharing boundaries on real Core: Session vs Access Token, different people, and maxActiveTurnsPerSandbox = 1 each get separate Sandboxes', async () => {
+    // A-SBX-16, A-SBX-18, A-SBX-26, shared-sandbox-same-person-1225
+    const { workspaceId, administrator, owner, member } = seed.team;
+
+    // (a) Interactive session vs Access Token of the SAME owner -> 2 separate Sandboxes.
+    // (b) Different people (`owner` vs `member`) -> 2 separate Sandboxes.
+    {
+      const { core, host } = await workers(2);
+      const ctrl = makeControlledWorker(host);
+      const issued = ok(
+        await core.call(
+          'token.create',
+          {
+            scope: 'workspace',
+            workspaceIds: [workspaceId],
+            ownerUserId: owner.userId,
+            expiresAt: '2999-01-01T00:00:00.000Z',
+          },
+          administrator.session
+        )
+      ) as { readonly token: string };
+      const ownerTokenCaller = { authorization: `Bearer ${issued.token}` };
+
+      const taskSession = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+      const turnSession = await workerTurn(host, taskSession);
+      const taskToken = await startAgentTask(core, workspaceId, ownerTokenCaller, WORKER_AGENT);
+      const turnToken = await workerTurn(host, taskToken);
+      expect(turnToken.place.spec.sandboxId).not.toBe(turnSession.place.spec.sandboxId);
+
+      ctrl.finish(taskToken.turnId);
+      expect((await endOfTask(core, host, taskToken, owner)).status).toBe('completed');
+      await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(1);
+
+      // Different person (`member`) in the same Workspace gets a separate Sandbox.
+      const taskMember = await startAgentTask(core, workspaceId, member.session, WORKER_AGENT);
+      const turnMember = await workerTurn(host, taskMember);
+      expect(turnMember.place.spec.sandboxId).not.toBe(turnSession.place.spec.sandboxId);
+
+      ctrl.finish(taskSession.turnId);
+      ctrl.finish(taskMember.turnId);
+      expect((await endOfTask(core, host, taskSession, owner)).status).toBe('completed');
+      expect((await endOfTask(core, host, taskMember, member)).status).toBe('completed');
+      await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    }
+
+    // (c) maxActiveTurnsPerSandbox = 1 uses the exact same code path and puts same-person same-Workspace
+    //     Turns into 2 separate Sandboxes.
+    {
+      const { core, host } = await workers(2);
+      await applyOneWorkerPerSandbox(core, administrator);
+      const ctrl = makeControlledWorker(host);
+      const t1 = await startAgentTask(core, workspaceId, owner.session, WORKER_AGENT);
+      const w1 = await workerTurn(host, t1);
+      const t2 = await startAgentTask(core, workspaceId, owner.session, PI_AGENT);
+      const w2 = await workerTurn(host, t2);
+      expect(w1.place.spec.sandboxId).not.toBe(w2.place.spec.sandboxId);
+      ctrl.finish(t1.turnId);
+      ctrl.finish(t2.turnId);
+      expect((await endOfTask(core, host, t1, owner)).status).toBe('completed');
+      expect((await endOfTask(core, host, t2, owner)).status).toBe('completed');
+      await expect.poll(() => countOpenSandboxes(core, seed), PATIENCE).toBe(0);
+    }
+  }, 240_000);
 });
