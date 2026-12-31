@@ -11,10 +11,13 @@ import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import ts from 'typescript6';
 import { changedFiles } from './changed-lines.mjs';
+import { rootNodeInventory } from './release-tests.mjs';
 
 const STORAGE_OWNER_TEST_ROOTS = ['apps/nanocore/src/storage/', 'packages/storage/'];
 const STORAGE_TEST_SUPPORT = 'apps/nanocore/src/storage/test-support/';
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
+const NODE_TEST_NAME = /\.[cm]?jsx?$/u;
+const NODE_TEST_IMPORT = /^import\b[^;]*?\bfrom\s*['"]node:test['"]/mu;
 const NANOCORE_ROOT = 'apps/nanocore';
 // Shared NanoCore test setup: test-support directories, fixtures and storage test-support modules.
 const NANOCORE_SUPPORT_FILE =
@@ -797,6 +800,19 @@ function testFiles(root) {
   return files.sort();
 }
 
+/** Refuses a Node test file that routine CI does not run exactly once. Vitest and Playwright select the other tests. */
+function nodeRunnerFindings(root) {
+  const { files, host } = rootNodeInventory(root);
+  const selected = [...files, ...host.map((entry) => entry.file)];
+  return relativeTestFiles(root)
+    .filter(
+      (file) =>
+        NODE_TEST_NAME.test(file) || NODE_TEST_IMPORT.test(readFileSync(join(root, file), 'utf8'))
+    )
+    .filter((file) => selected.filter((entry) => entry === file).length !== 1)
+    .map((file) => `${file}: routine CI must run this Node test file exactly once`);
+}
+
 /** Visits every syntax node in source order. */
 function visit(node, callback) {
   callback(node);
@@ -1267,6 +1283,7 @@ function main(argv) {
   if (!argv.length) {
     const accepts = (path) => TEST_FILE.test(path) || NANOCORE_SUPPORT_FILE.test(path);
     for (const file of changedFiles(root, accepts)) errors.push(...setupFindings(file));
+    errors.push(...nodeRunnerFindings(root));
   }
   const trend = testFileLineTrend(root);
   // Stdout is the convergence ratchet's one-JSON-object protocol, so the trend line goes to

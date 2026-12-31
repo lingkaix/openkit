@@ -452,33 +452,44 @@ export function prepareCoverage(owners, { root = process.cwd(), bundle = false }
     ]);
   if (bundle) command([process.execPath, 'scripts/check-generated-files.mjs', '--bundle']);
 }
-/** Derive every root and recursive script Node test owner from files and the existing full host lane. */
+/**
+ * Where the root suite takes Node test files, with everything below except in tests/. A file in another place
+ * may need Cargo or a container, so check:repo refuses it until somebody chooses its runner.
+ */
+const nestedNodeTestRoots = ['scripts', 'containers/workers', 'apps/nanocore/e2e'];
+
+/** Derive every root Node test owner from the selected places and the existing full host lane. */
 export function rootNodeInventory(root = process.cwd()) {
   // This projection admits the existing main/manual host gate. A changed expression needs a proved contract update.
   const fullHostCondition = `(github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && contains(fromJSON('["smoke","release-gate","full"]'), inputs.gate))`;
-  const testFile = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
+  // Vitest and Playwright own the TypeScript tests, also beside the Node tests of apps/nanocore/e2e.
+  const testFile = /\.(?:test|spec)\.[cm]?jsx?$/u;
   const ignored = new Set(['.git', '.turbo', 'coverage', 'dist', 'node_modules', 'temp']);
-  const files = readdirSync(join(root, 'tests'), { withFileTypes: true })
+  const top = join(root, 'tests');
+  const files = (existsSync(top) ? readdirSync(top, { withFileTypes: true }) : [])
     .filter((entry) => entry.isFile() && testFile.test(entry.name))
     .map((entry) => `tests/${entry.name}`);
-  const scripts = [];
+  const nested = [];
   const walk = (directory) => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name);
       if (entry.isDirectory() && !ignored.has(entry.name)) walk(path);
       else if (testFile.test(entry.name)) {
         if (!entry.isFile()) throw Error('Node test inventory requires regular files');
-        scripts.push(relative(root, path).split('\\').join('/'));
+        nested.push(relative(root, path).split('\\').join('/'));
       }
     }
   };
-  walk(join(root, 'scripts'));
-  const workflow = readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8');
+  for (const place of nestedNodeTestRoots)
+    if (existsSync(join(root, place))) walk(join(root, place));
+  // Without the workflow no file has a host job, and a container subject is refused below.
+  const workflowPath = join(root, '.github/workflows/ci.yml');
+  const workflow = existsSync(workflowPath) ? readFileSync(workflowPath, 'utf8') : '';
   const jobs = [
     ...workflow.matchAll(/^ {2}([a-z0-9-]+):\n(.*?)(?=^ {2}[a-z0-9-]+:\n|(?![\s\S]))/gms),
   ];
   const host = [];
-  for (const file of scripts.sort()) {
+  for (const file of nested.sort()) {
     const owners = jobs.flatMap((job) =>
       [
         ...job[2].matchAll(
@@ -499,7 +510,7 @@ export function rootNodeInventory(root = process.cwd()) {
       // A host subject must have one explicit full-gate invocation. Never run it again inside the root container.
       const condition = owners[0]?.[2].match(/^ {4}if: (.*)$/m)?.[1] ?? '';
       if (!containerSubject || owners.length !== 1 || condition !== fullHostCondition)
-        throw Error(`Missing or duplicate full-gate script test owner: ${file}`);
+        throw Error(`Missing or duplicate full-gate test owner: ${file}`);
       host.push({ file, job: owners[0][1] });
     } else files.push(file);
   }
