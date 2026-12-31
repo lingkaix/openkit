@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { allocateEntityId } from '@openkit/protocol';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
   copyRoot,
@@ -27,11 +27,7 @@ import {
   workerDelegation,
 } from '../test-support/goal-work.js';
 import { recordOf } from '../test-support/goals.js';
-import {
-  type ModelReply,
-  type ModelRequest,
-  startModelProvider,
-} from '../test-support/model-provider-stub.js';
+import { type ModelRequest, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
   CANCELLED,
@@ -1091,65 +1087,68 @@ describe('a Goal that a person cancels while a Worker works', () => {
     const callOwner = (op: string, input: object = {}, requestId = randomUUID()) =>
       core.call(op, { workspaceId, ...input }, owner.session, requestId);
 
-    const goalScripts = new Map<string, (rec: ReturnType<typeof recordOf>) => ModelReply>();
     const prevAnswer = provider.answer;
-    provider.answer = (request: ModelRequest) => {
-      try {
-        const rec = recordOf(request);
-        const fn = rec.goal ? goalScripts.get(rec.goal.goalId) : undefined;
-        if (fn) return fn(rec);
-      } catch {
-        // Delegate non-Coordinator requests.
-      }
-      return prevAnswer(request);
-    };
+    onTestFinished(() => {
+      provider.answer = prevAnswer;
+    });
 
     const launchCancelledLostGoal = async (title: string, reason: string) => {
-      const reqId = randomUUID();
-      const goalId = `g_${reqId}`;
-      goalScripts.set(goalId, (rec) => {
-        if (rec.cards.length === 0) return { text: 'No card yet.' };
-        if (rec.tasks.length === 0) return dispatchFor(rec, title);
-        return { text: 'Given.' };
-      });
-      const created = ok(
-        await callOwner(
-          'goal.create',
-          {
-            intent: title,
-            delegation: workerDelegation(workspaceId, goalId),
-            completionEvidence: ['Done'],
-          },
-          reqId
-        )
+      const replies: { threadId: string; turnId: string; code?: string }[] = [];
+      let asked = false;
+      const goal = await openGoal(
+        seed,
+        provider,
+        ({ record, results }) => {
+          if (results.length) {
+            replies.push(...results);
+            return { text: results[0].code ? 'Refused.' : 'Given.' };
+          }
+          if (!asked && record.tasks.length === 0) {
+            asked = true;
+            return dispatchFor(record, title);
+          }
+          return { text: 'Nothing new.' };
+        },
+        owner,
+        {},
+        { core, host }
       );
-      const address = { goalId, threadId: created.goal.threadId as string };
-      const seenTurns = [...host.turns];
-      ok(
-        await callOwner('goal.card.create', {
-          ...address,
-          description: title,
-          disposition: 'selected',
-        })
-      );
-      const worker = await eventually(
-        `Worker for ${title}`,
+      const { address } = goal;
+      const startsBefore = host.turns.length;
+      await goal.selectCard(title);
+      await expect.poll(() => replies.length, patient).toBeGreaterThan(0);
+      expect(replies[0]?.code).toBeUndefined();
+      const worker = await goal.worker();
+      // A later Turn can see the Task too. Only the Turn that handed it off can confirm it.
+      const items = await eventually(
+        'the answer after dispatch',
         async () => {
-          const view = ok(await callOwner('goal.read', address));
-          const threads = view.tasks.map(({ threadId }: { threadId: string }) => threadId);
-          return host.turns.find(
-            (turn) => threads.includes(turn.lineage.threadId) && !seenTurns.includes(turn)
-          );
+          const entries = await goal.items(address.threadId);
+          return entries.some(
+            (item: { type: string; status: string; text?: string }) =>
+              item.type === 'assistant-message' &&
+              item.status === 'completed' &&
+              item.text === 'Given.'
+          )
+            ? entries
+            : undefined;
         },
         host
       );
-      await expect
-        .poll(
-          async () =>
-            ok(await callOwner('thread.items', { threadId: address.threadId })).items.at(-1)?.text,
-          patient
-        )
-        .toBe('Given.');
+      const handoffs = items.filter(({ type }: { type: string }) => type === 'agent-handoff');
+      expect(handoffs).toHaveLength(1);
+      expect(items).toContainEqual(
+        expect.objectContaining({
+          type: 'assistant-message',
+          status: 'completed',
+          text: 'Given.',
+          turnId: handoffs[0].turnId,
+        })
+      );
+      expect(replies).toHaveLength(1);
+      const { threadId, turnId } = replies[0]!;
+      expect(worker.lineage).toMatchObject({ threadId, turnId });
+      expect(host.turns).toHaveLength(startsBefore + 1);
       const before = ok(await callOwner('goal.read', address)).goal;
       ok(
         await confirmCascade({
@@ -1244,6 +1243,5 @@ describe('a Goal that a person cancels while a Worker works', () => {
     expect(JSON.stringify(viewBAfter)).not.toMatch(/sbxi_|sp_|wst_/);
     await lateHost.disconnect();
     await core.stop();
-    provider.answer = prevAnswer;
   }, 240_000);
 });
