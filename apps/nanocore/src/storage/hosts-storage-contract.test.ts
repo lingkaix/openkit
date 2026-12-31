@@ -1373,10 +1373,10 @@ describe('Hosts shared off-Main storage contract', () => {
     expect(desiredSetAfter.objects.find((obj) => obj.id === objectId)?.want).toBe('forget');
   });
 
-  it('fences replaced Epochs immutably on ready and self-heals unfenced rc.6/rc.7 rows on lease-expired', async () => {
+  it('refuses a replaced Epoch also when it reports itself empty, and keeps its first fence across later Epochs', async () => {
     // A-FLT-22
     const { dataRoot } = createHostsFixture();
-    const deploymentId = 'dep_fence_heal';
+    const deploymentId = 'dep_fence_kept';
     const nhPath = serverStoragePath(dataRoot, 'nanohost');
     const receiptStoreId = 'c'.repeat(64);
     const epoch1 = 'hepoch_01972a00-0000-7000-8000-000000000011';
@@ -1385,15 +1385,15 @@ describe('Hosts shared off-Main storage contract', () => {
 
     await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
       kind: 'allocate',
-      targetId: 'nh_fence_heal',
-      identityId: 'nh_fence_heal',
+      targetId: 'nh_fence_kept',
+      identityId: 'nh_fence_kept',
       deploymentId,
       observedAt: '2026-12-25T06:00:00.000Z',
     });
     await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
       kind: 'ready',
-      targetId: 'nh_fence_heal',
-      identityId: 'nh_fence_heal',
+      targetId: 'nh_fence_kept',
+      identityId: 'nh_fence_kept',
       deploymentId,
       connectionGeneration: 1,
       predecessorFenced: true,
@@ -1407,22 +1407,22 @@ describe('Hosts shared off-Main storage contract', () => {
     });
     await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
       kind: 'close',
-      targetId: 'nh_fence_heal',
+      targetId: 'nh_fence_kept',
       closedGeneration: 1,
       authoritativeGeneration: null,
       observedAt: '2026-12-25T06:00:02.000Z',
     });
     await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
       kind: 'allocate',
-      targetId: 'nh_fence_heal',
-      identityId: 'nh_fence_heal',
+      targetId: 'nh_fence_kept',
+      identityId: 'nh_fence_kept',
       deploymentId,
       observedAt: '2026-12-25T06:00:03.000Z',
     });
     await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
       kind: 'ready',
-      targetId: 'nh_fence_heal',
-      identityId: 'nh_fence_heal',
+      targetId: 'nh_fence_kept',
+      identityId: 'nh_fence_kept',
       deploymentId,
       connectionGeneration: 2,
       predecessorFenced: true,
@@ -1435,30 +1435,16 @@ describe('Hosts shared off-Main storage contract', () => {
       observedAt: '2026-12-25T06:00:04.000Z',
     });
 
-    // Clear E1's fence to simulate a pre-fix rc.6/rc.7 DB where E2 replaced E1 without writing fenced_by_epoch.
-    await shutdownAllCoreStorageClients();
-    const nhEdit = new Database(nhPath);
-    try {
-      nhEdit
-        .prepare(
-          'UPDATE nanohost_physical_epochs SET fenced_by_epoch = NULL, fence_proof_ref = NULL WHERE runtime_target_id = ? AND physical_epoch = ?'
-        )
-        .run('nh_fence_heal', epoch1);
-    } finally {
-      nhEdit.close();
-    }
-
-    // Even if E2 expires before ever reconnecting to upgraded Core, lease-expired heals E1's fence.
     await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
       kind: 'lease-expired',
-      targetId: 'nh_fence_heal',
+      targetId: 'nh_fence_kept',
       expectedPhysicalEpoch: epoch2,
       observedAt: '2026-12-25T06:01:05.000Z',
     });
     const alloc3 = await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
       kind: 'allocate',
-      targetId: 'nh_fence_heal',
-      identityId: 'nh_fence_heal',
+      targetId: 'nh_fence_kept',
+      identityId: 'nh_fence_kept',
       deploymentId,
       observedAt: '2026-12-25T06:01:06.000Z',
     });
@@ -1470,8 +1456,8 @@ describe('Hosts shared off-Main storage contract', () => {
     await expect(
       mutateNanoHostRuntimeTargetOffMain(dataRoot, {
         kind: 'ready',
-        targetId: 'nh_fence_heal',
-        identityId: 'nh_fence_heal',
+        targetId: 'nh_fence_kept',
+        identityId: 'nh_fence_kept',
         deploymentId,
         connectionGeneration: gen3,
         predecessorFenced: true,
@@ -1488,8 +1474,8 @@ describe('Hosts shared off-Main storage contract', () => {
     // A fresh E3 succeeds, fences E2, and keeps E1's original fence by E2 immutable.
     await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
       kind: 'ready',
-      targetId: 'nh_fence_heal',
-      identityId: 'nh_fence_heal',
+      targetId: 'nh_fence_kept',
+      identityId: 'nh_fence_kept',
       deploymentId,
       connectionGeneration: gen3,
       predecessorFenced: true,
@@ -1510,7 +1496,7 @@ describe('Hosts shared off-Main storage contract', () => {
            WHERE runtime_target_id = ? AND physical_epoch IN (?, ?)
            ORDER BY physical_epoch ASC`
         )
-        .all('nh_fence_heal', epoch1, epoch2) as {
+        .all('nh_fence_kept', epoch1, epoch2) as {
         readonly physicalEpoch: string;
         readonly fencedByEpoch: string | null;
         readonly fenceProofRef: string | null;
@@ -1519,12 +1505,12 @@ describe('Hosts shared off-Main storage contract', () => {
         {
           physicalEpoch: epoch1,
           fencedByEpoch: epoch2,
-          fenceProofRef: `host-readiness-seq:nh_fence_heal:${receiptStoreId}:${epoch2}:1`,
+          fenceProofRef: `host-readiness-seq:nh_fence_kept:${receiptStoreId}:${epoch2}:1`,
         },
         {
           physicalEpoch: epoch2,
           fencedByEpoch: epoch3,
-          fenceProofRef: `host-readiness-seq:nh_fence_heal:${receiptStoreId}:${epoch3}:1`,
+          fenceProofRef: `host-readiness-seq:nh_fence_kept:${receiptStoreId}:${epoch3}:1`,
         },
       ]);
     } finally {

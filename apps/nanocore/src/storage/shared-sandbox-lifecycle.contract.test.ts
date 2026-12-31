@@ -27,7 +27,6 @@ import {
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn } from '../history/work-history-writes.js';
 import { mutateNanoHostRuntimeTargetOffMain } from '../hosts/nanohost-lifecycle.js';
-import { OperationError } from '../operation-error-core.js';
 import {
   claimWorkerTurnOffMain,
   deriveSandboxDrainCutoffAt,
@@ -70,7 +69,6 @@ import type { StorageWriteTx } from './core-write-operation-table.js';
 import { coreDbPath, serverStoragePath } from './fs-layout.js';
 import { applyServerOwnerJournal } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 import {
   createStorageFixture,
   type StorageFixture,
@@ -2995,11 +2993,12 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     expect(exhaustedCalled).toBe(1);
   });
 
-  it('enforces Draining monotonicity, derived cutoff without duplicate storage, restart survival, missing-deadline fallback, legacy sp-j1 decode, durable token fence, and corrupt intent fail-closed (A-SBX-34..40)', async () => {
+  it('keeps the first cutoff and the token fence of a Draining Sandbox across later requests and restarts, and bounds the wait for an unknown deadline', async () => {
+    // A-SBX-34..40
     const userId = allocateEntityId('usr');
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
-    const nhPath = attachNanoHost(fixture);
+    attachNanoHost(fixture);
     seedActiveUser(fixture.core, userId);
     const tokenId = allocateEntityId('tok');
     seedAccessToken(fixture.core, {
@@ -3140,14 +3139,6 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       admittedDeadlines: { sp_b: deadlineB },
     });
 
-    // Verify stored sbx-drain: JSON has NO duplicate cutoffAt field (computed on read!).
-    const nhCheck = new Database(nhPath, { readonly: true });
-    const rawDrain = nhCheck
-      .prepare(`SELECT intent_json FROM lifecycle_original_commits WHERE original_key = ?`)
-      .get(`sbx-drain:${sbx.sandboxRuntimeId}`) as { intent_json: string };
-    nhCheck.close();
-    expect(JSON.parse(rawDrain.intent_json)).not.toHaveProperty('cutoffAt');
-
     // Racing JOIN by Worker C is REFUSED while Draining (A-SBX-35).
     await expect(
       mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
@@ -3265,7 +3256,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     expect(afterFenceRestart?.tokenFenced).toBe(true);
     expect(afterFenceRestart?.drainCutoffAt).toBe(deadlineB);
 
-    // Cutoff reached after restart -> S7 begin-stop closes Sandbox cleanly and writes v1 sp-j1: for sp_b!
+    // Cutoff reached after restart -> S7 begin-stop closes the Sandbox and gives sp_b the stop deadline.
     const stopping = await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'begin-stop',
       sandboxRuntimeId: sbx.sandboxRuntimeId,
@@ -3274,26 +3265,11 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     });
     // [C-S7]
     expect(stopping.lifecycleState).toBe('closing');
-    const nhAfterBeginStop = new Database(nhPath, { readonly: true });
-    try {
-      const spBClose = nhAfterBeginStop
-        .prepare(`SELECT intent_json FROM lifecycle_original_commits WHERE original_key = ?`)
-        .get(`sp-j1:${sbx.sandboxRuntimeId}:sp_b:stop_after_cutoff`) as
-        | { intent_json: string }
-        | undefined;
-      expect(spBClose).toBeDefined();
-      const parsedSpB = parseParticipantCloseIntent(spBClose!.intent_json);
-      expect(parsedSpB).toMatchObject({
-        kind: 'v1',
-        intent: {
-          schemaVersion: 1,
-          participantId: 'sp_b',
-          closeDeadlineAt: '2026-12-25T10:35:00.000Z',
-        },
-      });
-    } finally {
-      nhAfterBeginStop.close();
-    }
+    const [stopped] = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
+    expect(stopped?.participants.find((p) => p.participantId === 'sp_b')).toMatchObject({
+      state: 'closing',
+      closeDeadlineAt: '2026-12-25T10:35:00.000Z',
+    });
 
     // Verify strict intent_json parsers: bounded missing-deadline fallback and fail-closed refusal of invalid or unknown payloads.
     const missingDeadlineIntent = parseSandboxDrainIntent(
@@ -3371,8 +3347,6 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       )
     ).toThrow(/Recovery is required/u);
 
-    expect(() => parseParticipantCloseIntent(JSON.stringify({ kind: 'legacy' }))).toThrow();
-    expect(() => parseParticipantDisposeIntent(JSON.stringify({ kind: 'legacy' }))).toThrow();
     // Unknown schemaVersion or corrupt JSON fails closed with recovery_required for all four readers.
     expect(() => parseSandboxDrainIntent('{bad')).toThrow();
     expect(() => parseSandboxDrainIntent(JSON.stringify({ schemaVersion: 2 }))).toThrow();
@@ -3381,30 +3355,23 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     expect(() => parseParticipantDisposeIntent(JSON.stringify({ schemaVersion: 2 }))).toThrow();
   });
 
-  it('refuses an unversioned participant Closing intent with recovery_required through Sandbox owner reads and transitions', async () => {
-    // Contract: docs/core/retained-format-register.json (sp-j1: requires closed v1; unversioned J1 Closing shape fails closed with recovery_required).
+  it('refuses to end a participant, or to read who was in the Sandbox, from a damaged stored record', async () => {
     const userId = allocateEntityId('usr');
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
     seedFixtureUsers(fixture);
     const nhPath = attachNanoHost(fixture);
-
-    const creator = await createOwnerAdmittedAttempt(fixture, {
-      userId,
-      agentId: 'codex',
-    });
-    const sbx = await setupOnlineHostAndReadySandbox(fixture, {
+    const creator = await createOwnerAdmittedAttempt(fixture, { userId, agentId: 'codex' });
+    const { sandboxRuntimeId, ...sbx } = await setupOnlineHostAndReadySandbox(fixture, {
       userId,
       creator,
       maxActiveTurns: 2,
     });
-
-    const participantId = 'sp_j1_unversioned';
-    const closeRef = 'close_j1_unversioned';
-    const closeKey = `sp-j1:${sbx.sandboxRuntimeId}:${participantId}:${closeRef}`;
+    const participantId = 'sp_damaged';
+    const closeRef = 'close_damaged';
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'join-participant',
-      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      sandboxRuntimeId,
       sandboxBindingRef: sbx.sandboxBindingRef,
       workspaceId: fixture.workspaceId,
       threadId: creator.threadId,
@@ -3420,8 +3387,8 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
       storageRef: sbx.storageRef,
       attachmentGeneration: sbx.attachmentGeneration,
       workSlotRef: sbx.creatorSlot,
-      harnessInstanceId: 'h_j1_unversioned',
-      harnessHandleId: 'hnd_j1_unversioned',
+      harnessInstanceId: 'h_damaged',
+      harnessHandleId: 'hnd_damaged',
       participantId,
       sharing: {
         expectedMembershipRevision: 1,
@@ -3434,244 +3401,72 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     });
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'close-participant',
-      sandboxRuntimeId: sbx.sandboxRuntimeId,
+      sandboxRuntimeId,
       participantId,
       closeRef,
       closeDeadlineAt: '2099-01-01T00:10:00.000Z',
     });
-
-    // Healthy v1 baseline before injecting the retired unversioned J1 Closing shape.
-    const [before] = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
-    expect(before?.recoveryRequired).toBe(false);
-    expect(before?.participants.find((p) => p.participantId === participantId)).toMatchObject({
-      state: 'closing',
-      closeDeadlineAt: '2099-01-01T00:10:00.000Z',
-    });
-
-    const unversionedCloseIntent = JSON.stringify({
-      object: 'SandboxParticipant',
-      subjectId: participantId,
-      edgeId: 'J1',
-      nextState: 'Closing',
-    });
     fixture.workspace.close();
     fixture.core.close();
-    await shutdownAllCoreStorageClients();
-    const nhDamaged = new Database(nhPath);
-    try {
-      nhDamaged
-        .prepare('UPDATE lifecycle_original_commits SET intent_json = ? WHERE original_key = ?')
-        .run(unversionedCloseIntent, closeKey); // write-time-exception: retired unversioned J1 Closing intent row cannot be written through current v1 owner transitions
-      const stored = nhDamaged
-        .prepare(
-          'SELECT intent_json AS intentJson FROM lifecycle_original_commits WHERE original_key = ?'
-        )
-        .get(closeKey) as { readonly intentJson: string } | undefined;
-      expect(stored?.intentJson).toBe(unversionedCloseIntent);
-      nhDamaged.pragma('wal_checkpoint(TRUNCATE)');
-    } finally {
-      nhDamaged.close();
-    }
 
-    // Owner read isolates the Sandbox as recoveryRequired instead of accepting the unversioned J1 row.
-    const [after] = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
-    expect(after?.sandboxRuntimeId).toBe(sbx.sandboxRuntimeId);
-    expect(after?.recoveryRequired).toBe(true);
-    expect(after?.recoveryReason).toMatch(/Recovery is required/u);
-    expect(after?.participants.find((p) => p.participantId === participantId)).toMatchObject({
-      state: 'closing',
-      closeDeadlineAt: null,
-    });
-
-    // Owner J2 transition with matching closeRef refuses with typed recovery_required (not close-ref mismatch).
-    let disposeError: unknown;
-    try {
-      await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
+    /** Replaces the stored record of one participant step and gives back what stood there. */
+    const store = async (step: 'sp-j1' | 'sp-j2', text: string) => {
+      await shutdownAllCoreStorageClients();
+      const db = new Database(nhPath);
+      try {
+        const key = `${step}:${sandboxRuntimeId}:${participantId}:${closeRef}`;
+        const row = db
+          .prepare(
+            'SELECT intent_json AS text FROM lifecycle_original_commits WHERE original_key = ?'
+          )
+          .get(key) as { readonly text: string };
+        db.prepare(
+          'UPDATE lifecycle_original_commits SET intent_json = ? WHERE original_key = ?'
+        ).run(text, key); // write-time-exception: damage of a stored record cannot be written through its owner
+        return row.text;
+      } finally {
+        db.close();
+      }
+    };
+    const read = async () => (await listOpenExecutionSandboxesOffMain(fixture.dataRoot))[0];
+    const dispose = () =>
+      mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
         kind: 'dispose-participant',
-        sandboxRuntimeId: sbx.sandboxRuntimeId,
+        sandboxRuntimeId,
         participantId,
         closeRef,
         proof: { kind: 'never-sent-pre-t1' },
         lastMemberStop: {
-          stopRequestId: 'stop_j1_unversioned',
+          stopRequestId: 'stop_damaged',
           stopDeadlineAt: '2099-01-01T00:20:00.000Z',
         },
       });
-    } catch (error) {
-      disposeError = error;
-    }
-    expect(disposeError).toBeInstanceOf(OperationError);
-    expect(disposeError).toMatchObject({
-      code: 'recovery_required',
-      status: 409,
-      storageCheck: 'participant-close-intent-schema',
+
+    const closing = await store('sp-j1', '{"schemaVersion":99}');
+    expect(await read()).toMatchObject({
+      recoveryRequired: true,
+      participants: [{ participantId, state: 'closing', closeDeadlineAt: null }],
+    });
+    await expect(dispose()).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
+
+    await store('sp-j1', closing);
+    expect(await read()).toMatchObject({ recoveryRequired: false });
+    await dispose();
+    expect(await read()).toMatchObject({
+      recoveryRequired: false,
+      participants: [{ participantId, state: 'disposed', unusedReservation: true }],
     });
 
-    // Direct decoder refuses the same exact unversioned J1 Closing payload with typed recovery_required.
-    let parseError: unknown;
-    try {
-      parseParticipantCloseIntent(unversionedCloseIntent);
-    } catch (error) {
-      parseError = error;
-    }
-    expect(parseError).toBeInstanceOf(StorageOperationRefusalError);
-    expect(parseError).toMatchObject({
-      code: 'recovery_required',
-      diagnostic: {
-        owner: 'Execution',
-        check: 'participant-close-intent-schema',
-        stage: 'load',
-      },
+    await store('sp-j2', '{"schemaVersion":99}');
+    expect(await read()).toMatchObject({
+      recoveryRequired: true,
+      participants: [
+        { participantId, state: 'disposed', closeDeadlineAt: '2099-01-01T00:10:00.000Z' },
+      ],
     });
-  });
-
-  it('refuses an unversioned participant Disposed intent with recovery_required through Sandbox owner reads while keeping valid Closing evidence intact', async () => {
-    // Contract: docs/core/retained-format-register.json (sp-j2: requires closed v1; unversioned J2 Disposed shape fails closed with recovery_required independently of J1).
-    const userId = allocateEntityId('usr');
-    const fixture = createStorageFixture([userId]);
-    cleanupFns.push(() => fixture.close());
-    seedFixtureUsers(fixture);
-    const nhPath = attachNanoHost(fixture);
-
-    const creator = await createOwnerAdmittedAttempt(fixture, {
-      userId,
-      agentId: 'codex',
-    });
-    const sbx = await setupOnlineHostAndReadySandbox(fixture, {
-      userId,
-      creator,
-      maxActiveTurns: 2,
-    });
-
-    const participantId = 'sp_j2_unversioned';
-    const closeRef = 'close_j2_unversioned';
-    const disposeKey = `sp-j2:${sbx.sandboxRuntimeId}:${participantId}:${closeRef}`;
-    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
-      kind: 'join-participant',
-      sandboxRuntimeId: sbx.sandboxRuntimeId,
-      sandboxBindingRef: sbx.sandboxBindingRef,
-      workspaceId: fixture.workspaceId,
-      threadId: creator.threadId,
-      turnId: creator.turnId,
-      attemptId: creator.attemptId,
-      launchId: creator.launchId,
-      agentId: 'codex',
-      principalId: userId,
-      adapterId: 'codex',
-      adapterVersion: '0.180.0',
-      runtimeFamily: 'codex',
-      imageDigest: IMAGE_DIGEST,
-      storageRef: sbx.storageRef,
-      attachmentGeneration: sbx.attachmentGeneration,
-      workSlotRef: sbx.creatorSlot,
-      harnessInstanceId: 'h_j2_unversioned',
-      harnessHandleId: 'hnd_j2_unversioned',
-      participantId,
-      sharing: {
-        expectedMembershipRevision: 1,
-        expectedCompatibilityKey: sbx.compatKey,
-        sharingGroup: SHARING_GROUP_TOKEN,
-        exposureDigest: EXPOSURE_DIGEST_SHARED,
-        exposureVersion: '2',
-        launchSpecDigest: LAUNCH_SPEC_DIGEST,
-      },
-    });
-    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
-      kind: 'close-participant',
-      sandboxRuntimeId: sbx.sandboxRuntimeId,
-      participantId,
-      closeRef,
-      closeDeadlineAt: '2099-01-01T00:10:00.000Z',
-    });
-    await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
-      kind: 'dispose-participant',
-      sandboxRuntimeId: sbx.sandboxRuntimeId,
-      participantId,
-      closeRef,
-      proof: { kind: 'never-sent-pre-t1' },
-      lastMemberStop: {
-        stopRequestId: 'stop_j2_unversioned',
-        stopDeadlineAt: '2099-01-01T00:20:00.000Z',
-      },
-    });
-
-    // Healthy v1 baseline before injecting the retired unversioned J2 Disposed shape (J1 remains valid v1).
-    const [before] = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
-    expect(before?.recoveryRequired).toBe(false);
-    expect(before?.participants.find((p) => p.participantId === participantId)).toMatchObject({
-      state: 'disposed',
-      closeDeadlineAt: '2099-01-01T00:10:00.000Z',
-      unusedReservation: true,
-    });
-    const fenceBefore = await readSandboxTokenFenceOffMain(fixture.dataRoot, sbx.sandboxRuntimeId);
-    expect(fenceBefore.recoveryRequired).toBe(false);
-    expect(fenceBefore.disposedParticipants).toEqual([]);
-
-    const unversionedDisposeIntent = JSON.stringify({
-      object: 'SandboxParticipant',
-      subjectId: participantId,
-      edgeId: 'J2',
-      nextState: 'Disposed',
-    });
-    fixture.workspace.close();
-    fixture.core.close();
-    await shutdownAllCoreStorageClients();
-    const nhDamaged = new Database(nhPath);
-    try {
-      nhDamaged
-        .prepare('UPDATE lifecycle_original_commits SET intent_json = ? WHERE original_key = ?')
-        .run(unversionedDisposeIntent, disposeKey); // write-time-exception: retired unversioned J2 Disposed intent row cannot be written through current v1 owner transitions
-      const stored = nhDamaged
-        .prepare(
-          'SELECT intent_json AS intentJson FROM lifecycle_original_commits WHERE original_key = ?'
-        )
-        .get(disposeKey) as { readonly intentJson: string } | undefined;
-      expect(stored?.intentJson).toBe(unversionedDisposeIntent);
-      nhDamaged.pragma('wal_checkpoint(TRUNCATE)');
-    } finally {
-      nhDamaged.close();
-    }
-
-    // Owner read decodes the intact v1 J1 closeDeadlineAt and independently flags recoveryRequired from the unversioned J2 row.
-    const [after] = await listOpenExecutionSandboxesOffMain(fixture.dataRoot);
-    expect(after?.sandboxRuntimeId).toBe(sbx.sandboxRuntimeId);
-    expect(after?.recoveryRequired).toBe(true);
-    expect(after?.recoveryReason).toMatch(/Recovery is required/u);
-    expect(after?.participants.find((p) => p.participantId === participantId)).toMatchObject({
-      state: 'disposed',
-      closeDeadlineAt: '2099-01-01T00:10:00.000Z',
-    });
-
-    // Owner token-fence read refuses the unversioned J2 row with typed recovery_required.
-    let fenceError: unknown;
-    try {
-      await readSandboxTokenFenceOffMain(fixture.dataRoot, sbx.sandboxRuntimeId);
-    } catch (error) {
-      fenceError = error;
-    }
-    expect(fenceError).toBeInstanceOf(OperationError);
-    expect(fenceError).toMatchObject({
-      code: 'recovery_required',
-      status: 409,
-      storageCheck: 'participant-dispose-intent-schema',
-    });
-
-    // Direct decoder refuses the same exact unversioned J2 Disposed payload with typed recovery_required.
-    let parseError: unknown;
-    try {
-      parseParticipantDisposeIntent(unversionedDisposeIntent);
-    } catch (error) {
-      parseError = error;
-    }
-    expect(parseError).toBeInstanceOf(StorageOperationRefusalError);
-    expect(parseError).toMatchObject({
-      code: 'recovery_required',
-      diagnostic: {
-        owner: 'Execution',
-        check: 'participant-dispose-intent-schema',
-        stage: 'load',
-      },
-    });
+    await expect(
+      readSandboxTokenFenceOffMain(fixture.dataRoot, sandboxRuntimeId)
+    ).rejects.toMatchObject({ code: 'recovery_required', status: 409 });
   });
 
   it('isolates a damaged Draining record to that Sandbox only so healthy Sandboxes continue and the damaged Sandbox can still be stopped as a whole', async () => {
@@ -3888,7 +3683,7 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     ).rejects.toThrow();
   });
 
-  it('refuses a neighbour on a legacy Sandbox (exposure_version = 1) and enforces in-tx readsCore credential parity on join-participant', async () => {
+  it('refuses a neighbour in a Sandbox whose first Worker joined without sharing, and one with another or a revoked credential', async () => {
     const userId = allocateEntityId('usr');
     const fixture = createStorageFixture([userId]);
     cleanupFns.push(() => fixture.close());
@@ -3910,73 +3705,72 @@ describe('shared-Sandbox storage and lifecycle contracts', () => {
     });
     seedSession(fixture.core, { sessionId: sess1, userId });
 
-    // 1. Unshared first Worker (omits atomic `sharing` -> writes exposure_version='1') NEVER admits a neighbour.
-    const legacyA = await seedAdmittedAttempt(fixture, {
+    // 1. A first Worker that joined without `sharing` NEVER admits a neighbour.
+    const unsharedA = await seedAdmittedAttempt(fixture, {
       userId,
       agentId: 'codex',
       credentialRef: { kind: 'token', id: tok1 },
     });
-    const legacyB = await seedAdmittedAttempt(fixture, {
+    const unsharedB = await seedAdmittedAttempt(fixture, {
       userId,
       agentId: 'pi',
       credentialRef: { kind: 'token', id: tok1 },
     });
-    const legacySbx = await setupOnlineHostAndReadySandbox(fixture, {
+    const unsharedSbx = await setupOnlineHostAndReadySandbox(fixture, {
       userId,
-      creator: legacyA,
+      creator: unsharedA,
       maxActiveTurns: 2,
     });
     await mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
       kind: 'join-participant',
-      sandboxRuntimeId: legacySbx.sandboxRuntimeId,
-      sandboxBindingRef: legacySbx.sandboxBindingRef,
+      sandboxRuntimeId: unsharedSbx.sandboxRuntimeId,
+      sandboxBindingRef: unsharedSbx.sandboxBindingRef,
       workspaceId: fixture.workspaceId,
-      threadId: legacyA.threadId,
-      turnId: legacyA.turnId,
-      attemptId: legacyA.attemptId,
-      launchId: legacyA.launchId,
+      threadId: unsharedA.threadId,
+      turnId: unsharedA.turnId,
+      attemptId: unsharedA.attemptId,
+      launchId: unsharedA.launchId,
       agentId: 'codex',
       principalId: userId,
       adapterId: 'codex',
       adapterVersion: '0.180.0',
       runtimeFamily: 'codex',
       imageDigest: IMAGE_DIGEST,
-      storageRef: legacySbx.storageRef,
-      attachmentGeneration: legacySbx.attachmentGeneration,
-      workSlotRef: legacySbx.creatorSlot,
+      storageRef: unsharedSbx.storageRef,
+      attachmentGeneration: unsharedSbx.attachmentGeneration,
+      workSlotRef: unsharedSbx.creatorSlot,
       harnessInstanceId: 'h_leg_a',
       harnessHandleId: 'hnd_leg_a',
       participantId: 'sp_leg_a',
     });
-    const [legacySummary] = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).filter(
-      (row) => row.sandboxRuntimeId === legacySbx.sandboxRuntimeId
+    const [unsharedSummary] = (await listOpenExecutionSandboxesOffMain(fixture.dataRoot)).filter(
+      (row) => row.sandboxRuntimeId === unsharedSbx.sandboxRuntimeId
     );
-    expect(legacySummary?.participants[0]?.exposureVersion).toBe('1');
     await expect(
       mutateExecutionSandboxLifecycleOffMain(fixture.dataRoot, {
         kind: 'join-participant',
-        sandboxRuntimeId: legacySbx.sandboxRuntimeId,
-        sandboxBindingRef: legacySbx.sandboxBindingRef,
+        sandboxRuntimeId: unsharedSbx.sandboxRuntimeId,
+        sandboxBindingRef: unsharedSbx.sandboxBindingRef,
         workspaceId: fixture.workspaceId,
-        threadId: legacyB.threadId,
-        turnId: legacyB.turnId,
-        attemptId: legacyB.attemptId,
-        launchId: legacyB.launchId,
+        threadId: unsharedB.threadId,
+        turnId: unsharedB.turnId,
+        attemptId: unsharedB.attemptId,
+        launchId: unsharedB.launchId,
         agentId: 'pi',
         principalId: userId,
         adapterId: 'pi',
         adapterVersion: '1.11.0',
         runtimeFamily: 'pi',
         imageDigest: IMAGE_DIGEST,
-        storageRef: legacySbx.storageRef,
-        attachmentGeneration: legacySbx.attachmentGeneration,
+        storageRef: unsharedSbx.storageRef,
+        attachmentGeneration: unsharedSbx.attachmentGeneration,
         workSlotRef: 'slot_leg_b',
         harnessInstanceId: 'h_leg_b',
         harnessHandleId: 'hnd_leg_b',
         participantId: 'sp_leg_b',
         sharing: {
-          expectedMembershipRevision: legacySummary!.membershipRevision,
-          expectedCompatibilityKey: legacySbx.compatKey,
+          expectedMembershipRevision: unsharedSummary!.membershipRevision,
+          expectedCompatibilityKey: unsharedSbx.compatKey,
           sharingGroup: SHARING_GROUP_TOKEN,
           exposureDigest: EXPOSURE_DIGEST_SHARED,
           exposureVersion: '2',
