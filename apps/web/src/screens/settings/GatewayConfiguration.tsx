@@ -574,6 +574,7 @@ export function KeyProviderCard({
   onChanged: () => void;
   retained?: boolean;
 }) {
+  const queryClient = useQueryClient();
   const [key, setKey] = useState('');
   const [refChangeNotice, setRefChangeNotice] = useState<string | null>(null);
   const feedback = useContext(ProviderWriteFeedback);
@@ -581,8 +582,14 @@ export function KeyProviderCard({
   const { store, state: changeState, commitCount } = useSettingsChange(client, changeId);
 
   const acceptsKey = API_KEY_PROVIDER_KINDS.has(profile.kind);
+  const sourceQueryKey = [
+    ...settingsKeys.aiInterface,
+    'provider-source',
+    profile.id,
+    commitCount,
+  ] as const;
   const sourceQuery = useQuery({
-    queryKey: [...settingsKeys.aiInterface, 'provider-source', profile.id, commitCount],
+    queryKey: sourceQueryKey,
     queryFn: () => readProviderConfigSource(client, profile.id),
     enabled: acceptsKey && !disconnected,
     staleTime: Infinity,
@@ -772,7 +779,11 @@ export function KeyProviderCard({
                 size="sm"
                 variant="secondary"
                 isDisabled={disconnected}
-                onPress={() => void sourceQuery.refetch({ cancelRefetch: true })}
+                onPress={() => {
+                  void queryClient
+                    .cancelQueries({ queryKey: sourceQueryKey, exact: true })
+                    .then(() => sourceQuery.refetch());
+                }}
               >
                 Reload provider
               </Button>

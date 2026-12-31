@@ -949,10 +949,6 @@ export class SettingsChangeStore {
     return this.states.get(changeId) ?? INITIAL_SETTINGS_CHANGE_STATE;
   }
 
-  getCommitCount(changeId: string): number {
-    return this.commitCounts.get(changeId) ?? 0;
-  }
-
   getNotices(scope?: SettingsChangeNoticeScope): readonly SettingsChangeNotice[] {
     return scope ? this.notices.filter((notice) => notice.scope === scope) : this.notices;
   }

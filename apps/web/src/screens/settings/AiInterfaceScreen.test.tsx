@@ -2342,7 +2342,11 @@ describe('Gateway deployment-admin workflow', () => {
         scenario === 'confirmed repeat from notice finishes only after post-commit read';
       let releaseOlderRead: (() => void) | null = null;
       let holdNextPreCommitRead = false;
-      let postCommitResolvers: Array<(outcome: 'ok' | 'fail') => void> = [];
+      let postCommitReadCount = 0;
+      const postCommitHandles: Array<{
+        readonly id: number;
+        readonly resolve: (outcome: 'ok' | 'fail') => void;
+      }> = [];
 
       const keylessRead = (key: ConfigEntityKey) =>
         configRead(key, REV_PROVIDER, { ...baseDoc, credentialSource: { kind: 'none' } });
@@ -2366,9 +2370,11 @@ describe('Gateway deployment-admin workflow', () => {
           skipRepeatHeadVerifyRead = false;
           return keyBackedRead(key);
         }
+        postCommitReadCount += 1;
+        const readId = postCommitReadCount;
         if (holdPostCommitReads) {
           const outcome = await new Promise<'ok' | 'fail'>((resolve) => {
-            postCommitResolvers.push(resolve);
+            postCommitHandles.push({ id: readId, resolve });
           });
           if (outcome === 'fail') throw new Error('Provider read failed after commit');
           return keyBackedRead(key);
@@ -2434,7 +2440,7 @@ describe('Gateway deployment-admin workflow', () => {
       expect(committedSecretRef).toBeTruthy();
 
       // Until a read started after commit succeeds, field and Save button are closed and Reload provider is present.
-      await waitFor(() => expect(postCommitResolvers.length).toBeGreaterThan(0));
+      await waitFor(() => expect(postCommitHandles.length).toBeGreaterThan(0));
       expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
       expect(
         within(demoCard).queryByRole('button', { name: 'Save or Replace API key' })
@@ -2445,9 +2451,8 @@ describe('Gateway deployment-admin workflow', () => {
 
       if (scenario === 'slow then failed then reloaded read after first commit') {
         await act(async () => {
-          const resolvers = postCommitResolvers;
-          postCommitResolvers = [];
-          for (const resolve of resolvers) resolve('fail');
+          const handles = postCommitHandles.splice(0, postCommitHandles.length);
+          for (const handle of handles) handle.resolve('fail');
         });
         expect(
           await within(demoCard).findByText(/Could not read the updated provider configuration/i)
@@ -2463,18 +2468,42 @@ describe('Gateway deployment-admin workflow', () => {
       } else if (
         scenario === 'cancelled post-commit read returning late cannot open card when reload fails'
       ) {
-        // Read A is pending; press Reload provider to start read B in the same commit epoch.
-        const resolveA = postCommitResolvers.shift()!;
-        await user.click(within(demoCard).getByRole('button', { name: 'Reload provider' }));
-        await waitFor(() => expect(postCommitResolvers.length).toBeGreaterThan(0));
-        const resolveB = postCommitResolvers.shift()!;
-
-        // Let cancelled read A return keyed R2 while B is pending, then fail B.
+        // Settle any extra pre-click invalidation read from the previous query key, leaving only named read A pending.
         await act(async () => {
-          resolveA('ok');
+          await Promise.resolve();
         });
+        const readA = postCommitHandles.at(-1)!;
+        const preClickExtras = postCommitHandles.filter((h) => h.id !== readA.id);
+        if (preClickExtras.length > 0) {
+          await act(async () => {
+            for (const extra of preClickExtras) extra.resolve('ok');
+          });
+        }
+        expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(within(demoCard).getByText(/Loading updated provider configuration/i)).toBeVisible();
+
+        // Record count at the Reload press and require a fresh read B strictly after the press.
+        const countBeforeReloadB = postCommitReadCount;
+        await user.click(within(demoCard).getByRole('button', { name: 'Reload provider' }));
+        await waitFor(() => expect(postCommitReadCount).toBe(countBeforeReloadB + 1));
+        const readB = postCommitHandles.at(-1)!;
+        expect(readB.id).toBeGreaterThan(readA.id);
+
+        // Resolve A by its own handle with keyed R2 while B is still pending: card must stay closed.
         await act(async () => {
-          resolveB('fail');
+          readA.resolve('ok');
+        });
+        expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(
+          within(demoCard).queryByRole('button', { name: 'Save or Replace API key' })
+        ).not.toBeInTheDocument();
+        expect(within(demoCard).getByText(/Loading updated provider configuration/i)).toBeVisible();
+        expect(configApply).toHaveBeenCalledTimes(1);
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+
+        // Fail B by its own handle: failure and Reload shown, card still closed.
+        await act(async () => {
+          readB.resolve('fail');
         });
         expect(
           await within(demoCard).findByText(/Could not read the updated provider configuration/i)
@@ -2486,9 +2515,15 @@ describe('Gateway deployment-admin workflow', () => {
         expect(configApply).toHaveBeenCalledTimes(1);
         expect(providerApiKeySet).not.toHaveBeenCalled();
 
-        // Explicit Reload succeeds with R2 and opens vault-key replacement.
-        holdPostCommitReads = false;
+        // Further Reload starts fresh read C (count rises again) and succeeds with R2.
+        const countBeforeReloadC = postCommitReadCount;
         await user.click(within(demoCard).getByRole('button', { name: 'Reload provider' }));
+        await waitFor(() => expect(postCommitReadCount).toBe(countBeforeReloadC + 1));
+        const readC = postCommitHandles.at(-1)!;
+        expect(readC.id).toBeGreaterThan(readB.id);
+        await act(async () => {
+          readC.resolve('ok');
+        });
       } else if (scenario === 'older keyless read started before commit ignored after commit') {
         // Resolve the older keyless read that started before commit; it must be ignored.
         await act(async () => {
@@ -2503,16 +2538,14 @@ describe('Gateway deployment-admin workflow', () => {
         // Now resolve the read started after commit with the new vault-key reference.
         holdPostCommitReads = false;
         await act(async () => {
-          const resolvers = postCommitResolvers;
-          postCommitResolvers = [];
-          for (const resolve of resolvers) resolve('ok');
+          const handles = postCommitHandles.splice(0, postCommitHandles.length);
+          for (const handle of handles) handle.resolve('ok');
         });
       } else {
         holdPostCommitReads = false;
         await act(async () => {
-          const resolvers = postCommitResolvers;
-          postCommitResolvers = [];
-          for (const resolve of resolvers) resolve('ok');
+          const handles = postCommitHandles.splice(0, postCommitHandles.length);
+          for (const handle of handles) handle.resolve('ok');
         });
       }
 
