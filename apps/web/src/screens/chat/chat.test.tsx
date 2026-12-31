@@ -7227,6 +7227,38 @@ describe('Worker environment Advanced choice', () => {
     expect(screen.queryByLabelText(/token/i)).not.toBeInTheDocument();
     expect(document.body).not.toHaveTextContent('deployment_admin_required');
   });
+
+  it('offers no listed Sandbox any more after a refused refresh', async () => {
+    const user = userEvent.setup();
+    const list = vi.fn().mockResolvedValue({ items: [WORKER_ENVIRONMENT], nextCursor: null });
+    renderApp(
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      makeClient(
+        {
+          'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
+          'thread.list': vi.fn().mockResolvedValue({ items: [THREAD] }),
+        },
+        { 'worker-environment.list': list }
+      ),
+      undefined,
+      threadRouteState('task')
+    );
+    await chooseNewTaskWorker(user);
+    await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
+    await user.click(screen.getByText('Advanced settings'));
+    await user.click(sandboxButton());
+    expect(await screen.findByRole('option', { name: /^Competitive teardown/ })).toBeVisible();
+    await user.keyboard('{Escape}');
+
+    list.mockRejectedValue(new ApiCallError(403, 'Refused.', { code: 'workspace_access_denied' }));
+    const settings = screen.getByText('Advanced settings');
+    await user.click(settings);
+    await user.click(settings);
+    expect(await screen.findByText('Access denied')).toBeVisible();
+    await user.click(sandboxButton());
+    expect(await screen.findByRole('option', { name: 'Fresh' })).toBeVisible();
+    expect(screen.queryByRole('option', { name: /^Competitive teardown/ })).toBeNull();
+  });
 });
 
 describe('exact Review candidate draft handoff', () => {

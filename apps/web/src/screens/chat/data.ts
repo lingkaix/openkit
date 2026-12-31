@@ -169,6 +169,30 @@ export function projectWorkerEnvironmentOptions(
   });
 }
 
+/** The Workspace Sandbox page shared by Administration and the composer. */
+export function useWorkerEnvironments(workspaceId: string | null) {
+  const client = useCoreClient();
+  return useQuery({
+    queryKey: chatKeys.workerEnvironments(workspaceId ?? ''),
+    enabled: Boolean(workspaceId),
+    retry: false,
+    queryFn: () =>
+      client.operations['worker-environment.list']({
+        workspaceId: workspaceId as string,
+        ...{ limit: 100 },
+      }),
+  });
+}
+
+/** Discard the old page and its pending read. Only an open list fetches again immediately. */
+export function resetWorkerEnvironments(queryClient: QueryClient, workspaceId: string | null) {
+  if (!workspaceId) return;
+  void queryClient.resetQueries({
+    queryKey: chatKeys.workerEnvironments(workspaceId),
+    exact: true,
+  });
+}
+
 /** Loads retained environments for Composer Advanced settings after the operator opens them. */
 export function useComposerWorkerEnvironments(
   workspaceId: string | null,
@@ -176,21 +200,9 @@ export function useComposerWorkerEnvironments(
 ): ComposerWorkerEnvironments {
   const client = useCoreClient();
   const [browse, setBrowse] = useState(false);
-  const query = useQuery({
-    queryKey: chatKeys.workerEnvironments(workspaceId ?? ''),
-    enabled: Boolean(workspaceId) && browse,
-    retry: false,
-    queryFn: async () => {
-      const [environments, threads] = await Promise.all([
-        client.operations['worker-environment.list']({
-          workspaceId: workspaceId as string,
-          ...{ limit: 100 },
-        }),
-        client.operations['thread.list']({ workspaceId: workspaceId as string }),
-      ]);
-      return projectWorkerEnvironmentOptions(environments.items, threads.items);
-    },
-  });
+  const selectedWorkspace = browse ? workspaceId : null;
+  const query = useWorkerEnvironments(selectedWorkspace);
+  const threads = useThreads(selectedWorkspace);
   const check = useMutation({
     mutationFn: async (environment: ComposerWorkerEnvironmentOption) =>
       client.operations['worker-environment.select']({
@@ -199,10 +211,14 @@ export function useComposerWorkerEnvironments(
       }),
   });
   return {
-    items: query.data ?? [],
+    items:
+      query.isSuccess && threads.isSuccess
+        ? projectWorkerEnvironmentOptions(query.data.items, threads.data)
+        : [],
     onBrowse: () => {
       if (browse) {
         void query.refetch();
+        void threads.refetch();
         return;
       }
       setBrowse(true);
@@ -226,12 +242,13 @@ export function useComposerWorkerEnvironments(
         : null,
     status: !browse
       ? 'idle'
-      : query.isPending
-        ? 'loading'
-        : query.isError
-          ? isWorkerEnvironmentAccessDenied(query.error)
-            ? 'denied'
-            : 'error'
+      : query.isError || threads.isError
+        ? isWorkerEnvironmentAccessDenied(query.error) ||
+          isWorkerEnvironmentAccessDenied(threads.error)
+          ? 'denied'
+          : 'error'
+        : query.isPending || threads.isPending
+          ? 'loading'
           : 'ready',
     threadId,
   };
@@ -1478,6 +1495,7 @@ export function useSendTurn() {
       void queryClient.invalidateQueries({
         queryKey: chatKeys.dashboard(response.receivingWorkspaceId, response.receivingThreadId),
       });
+      resetWorkerEnvironments(queryClient, response.receivingWorkspaceId);
       void queryClient.invalidateQueries({
         queryKey: chatKeys.threads(response.receivingWorkspaceId),
       });

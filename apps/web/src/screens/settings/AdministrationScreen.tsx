@@ -47,10 +47,12 @@ import { workspaceOfferText } from '../account/workspace-offer-label';
 import {
   callerQuickChatWorkspace,
   chatKeys,
+  resetWorkerEnvironments,
   useCurrentWorkspaceId,
   useThreadDashboard,
   useThreadItems,
   useThreads,
+  useWorkerEnvironments,
   useWorkspaceSummaries,
   useWorkspaces,
 } from '../chat/data';
@@ -78,8 +80,6 @@ const administrationKeys = {
       candidate.artifactVersion,
       candidate.contentDigest,
     ] as const,
-  environments: (workspaceId: string) =>
-    ['settings', 'administration', 'worker-environments', workspaceId] as const,
 };
 
 interface PreparedCandidate {
@@ -524,15 +524,7 @@ function WorkerEnvironmentSection({
 }) {
   const client = useCoreClient();
   const queryClient = useQueryClient();
-  const environments = useQuery({
-    queryKey: administrationKeys.environments(workspaceId ?? ''),
-    queryFn: () =>
-      client.operations['worker-environment.list']({
-        workspaceId: workspaceId as string,
-        ...{ limit: 100 },
-      }),
-    enabled: Boolean(workspaceId),
-  });
+  const environments = useWorkerEnvironments(workspaceId);
   const purge = useMutation({
     mutationKey: ['settings', 'administration', 'purge-worker-environment', workspaceId],
     mutationFn: (input: { environment: WorkerEnvironmentSummary; requestId: string }) =>
@@ -561,9 +553,7 @@ function WorkerEnvironmentSection({
         });
         setInspectedStorageRef(null);
       }
-      void queryClient.invalidateQueries({
-        queryKey: administrationKeys.environments(workspaceId ?? ''),
-      });
+      resetWorkerEnvironments(queryClient, workspaceId);
     },
   });
   const [inspectedStorageRef, setInspectedStorageRef] = useState<string | null>(null);
@@ -593,7 +583,7 @@ function WorkerEnvironmentSection({
   useEffect(() => {
     if (!shownStatus || statusRetained || !inspectedStorageRef) return;
     void queryClient.invalidateQueries({
-      queryKey: administrationKeys.environments(workspaceId ?? ''),
+      queryKey: chatKeys.workerEnvironments(workspaceId ?? ''),
     });
     if (
       shownStatus.storage.state !== 'unknown' &&
@@ -1322,9 +1312,7 @@ function PreparedCandidateReview({
         queryKey: ['settings', 'administration', 'agent-config'],
       });
       if (result.replaceNow) {
-        void queryClient.invalidateQueries({
-          queryKey: administrationKeys.environments(result.replaceNow.workspaceId),
-        });
+        resetWorkerEnvironments(queryClient, result.replaceNow.workspaceId);
       }
     },
   });
