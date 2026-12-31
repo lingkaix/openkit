@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { BootV1Schema } from '@openkit/config-schema';
@@ -13,6 +13,7 @@ import { shutdownCoreStorageClient } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { applyMigrations } from './migrate.js';
 import { ensureLocalUser } from './test-support/local-user.js';
+import { workspaceTarget } from './workspace-target.js';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..', '..');
 const smokeScript = join(repoRoot, 'scripts', 'docker', 'app-persistence-smoke.sh');
@@ -21,11 +22,13 @@ const smokeScript = join(repoRoot, 'scripts', 'docker', 'app-persistence-smoke.s
  * Creates a host-mounted data-root fixture that matches the target persistence contract.
  *
  * @param workspaceId Workspace id to create under the canonical Workspace root.
- * @returns Temporary data-root path.
+ * @returns Temporary data root, and the owners' answers that the assertion-only mode needs.
  */
 async function createMountedDataRootFixture(): Promise<{
   readonly dataRoot: string;
   readonly workspaceId: string;
+  readonly localUserId: string;
+  readonly workspaceDb: string;
 }> {
   const dataRoot = await mkdtemp(join(tmpdir(), 'openkit-app-smoke-'));
 
@@ -59,9 +62,10 @@ async function createMountedDataRootFixture(): Promise<{
     name: 'App Smoke',
     requestId: randomUUID(),
   });
+  const workspaceId = workspace.id;
+  const { dbPath } = await workspaceTarget(dataRoot, workspaceId);
   await shutdownCoreStorageClient(dataRoot, { drain: true });
 
-  const workspaceId = workspace.id;
   const workspaceRoot = join(dataRoot, 'workspaces', workspaceId);
   for (const directory of [
     join(dataRoot, 'users', localUserId, 'files'),
@@ -96,17 +100,21 @@ async function createMountedDataRootFixture(): Promise<{
   writeFileSync(join(dataRoot, 'server', 'logs', 'app-smoke.log'), 'ok\n');
   writeFileSync(join(workspaceRoot, 'logs', 'app-smoke.log'), 'ok\n');
 
-  return { dataRoot, workspaceId };
+  return { dataRoot, workspaceId, localUserId, workspaceDb: relative(dataRoot, dbPath) };
 }
 
 /**
  * Runs the app persistence smoke in assertion-only mode.
  *
- * @param dataRoot Data root for the assertion run.
- * @param workspaceId Workspace id expected under the canonical Workspace root.
+ * @param fixture Data root and the identities that its layout has to hold.
  * @returns Completed child process result.
  */
-function runAssertOnlySmoke(dataRoot: string, workspaceId: string): ReturnType<typeof spawnSync> {
+function runAssertOnlySmoke({
+  dataRoot,
+  workspaceId,
+  localUserId,
+  workspaceDb,
+}: Awaited<ReturnType<typeof createMountedDataRootFixture>>): ReturnType<typeof spawnSync> {
   return spawnSync('bash', [smokeScript], {
     encoding: 'utf8',
     env: {
@@ -114,6 +122,8 @@ function runAssertOnlySmoke(dataRoot: string, workspaceId: string): ReturnType<t
       OPENKIT_APP_SMOKE_ASSERT_ONLY: '1',
       OPENKIT_APP_SMOKE_DATA_ROOT: dataRoot,
       OPENKIT_APP_SMOKE_WORKSPACE_ID: workspaceId,
+      OPENKIT_APP_SMOKE_USER_ID: localUserId,
+      OPENKIT_APP_SMOKE_WORKSPACE_DB: workspaceDb,
     },
   });
 }
@@ -128,9 +138,10 @@ describe('app persistence smoke script', () => {
   });
 
   it('passes with the canonical layout and no obsolete Workspace record projection', async () => {
-    const { dataRoot, workspaceId } = await createMountedDataRootFixture();
+    const fixture = await createMountedDataRootFixture();
+    const { dataRoot, workspaceId } = fixture;
 
-    const result = runAssertOnlySmoke(dataRoot, workspaceId);
+    const result = runAssertOnlySmoke(fixture);
 
     expect(existsSync(join(dataRoot, 'workspaces', workspaceId, 'workspace-record.json'))).toBe(
       false
@@ -146,10 +157,10 @@ describe('app persistence smoke script', () => {
   });
 
   it('fails when a required canonical subtree is missing', async () => {
-    const { dataRoot, workspaceId } = await createMountedDataRootFixture();
-    rmSync(join(dataRoot, 'server', 'runtime'), { recursive: true });
+    const fixture = await createMountedDataRootFixture();
+    rmSync(join(fixture.dataRoot, 'server', 'runtime'), { recursive: true });
 
-    const result = runAssertOnlySmoke(dataRoot, workspaceId);
+    const result = runAssertOnlySmoke(fixture);
     const output = `${result.stdout}\n${result.stderr}`;
 
     expect(result.status).toBe(1);

@@ -167,12 +167,14 @@ seed_boot_config() {
 JSON
 }
 
-# Verifies the mounted target data-root layout and persistence markers.
+# Verifies the mounted target data-root layout and persistence markers for one User and the selected
+# Workspace database, whose path is relative to the data root.
 assert_data_root_layout() {
   local data_root="$1"
   local workspace_id="$2"
   local workspace_root="${data_root}/workspaces/${workspace_id}"
   local local_user_id="$3"
+  local workspace_db="$4"
 
   assert_file_exists "${data_root}/server/db/core.sqlite" "data-root server/db/core.sqlite"
   assert_file_exists "${data_root}/config/boot.jsonc" "data-root config/boot.jsonc"
@@ -199,6 +201,11 @@ assert_data_root_layout() {
   assert_directory_exists "${data_root}/workspaces" "data-root workspaces"
   assert_directory_exists "${workspace_root}" "data-root workspaces/${workspace_id}"
   assert_directory_exists "${workspace_root}/config" "data-root workspaces/${workspace_id}/config"
+  if [[ "${workspace_db}" == "workspaces/${workspace_id}/db/"* ]]; then
+    assert_file_exists "${data_root}/${workspace_db}" "mounted file ${workspace_db}"
+  else
+    record_failure "mounted file ${workspace_db}" "expected a database of Workspace ${workspace_id}"
+  fi
   assert_directory_exists "${workspace_root}/files" "data-root workspaces/${workspace_id}/files"
   assert_directory_exists "${workspace_root}/data" "data-root workspaces/${workspace_id}/data"
   assert_directory_exists "${workspace_root}/db" "data-root workspaces/${workspace_id}/db"
@@ -274,8 +281,91 @@ read_workspace_id() {
   node -e "const data = JSON.parse(process.argv[1]); if (!data.id) process.exit(1); process.stdout.write(data.id);" "$1"
 }
 
+# Prints one fact about the Workspace from an answer of Core, and fails when the answer lacks it.
+read_fact() {
+  node -e '
+    const [fact, text, workspaceId] = process.argv.slice(1);
+    const answer = JSON.parse(text);
+    const only = (found) => (found.length === 1 ? found[0] : undefined);
+    const facts = {
+      user: () => (answer.workspace?.workspaceId === workspaceId ? answer.userId : undefined),
+      workspace: () => {
+        const item = only(answer.items.filter((item) => item.workspace.id === workspaceId));
+        const kept = [
+          item?.workspace.id,
+          item?.workspace.name,
+          item?.ownerUserId,
+          item?.registryRevision,
+        ];
+        return kept.includes(undefined) ? undefined : JSON.stringify(kept);
+      },
+      database: () => {
+        const report = only(answer.workspaces.filter((item) => item.workspaceId === workspaceId));
+        return report?.workspaceDb.exists === true ? report.workspaceDb.path : undefined;
+      },
+    };
+    const value = facts[fact]();
+    if (!value) process.exit(1);
+    process.stdout.write(value);
+  ' "$@" 2>/dev/null
+}
+
+# Asks the serving Core for the User, the Workspace record and the selected Workspace database.
+# The layout report names generation 1 for a Workspace that is not recorded, so caller.read has to
+# admit the Workspace as well.
+observe_core() {
+  local workspace_id="$1"
+  local moment="$2"
+  local operations="${BASE_URL}/api/app/operations"
+  local answer
+
+  observed_user="" observed_workspace="" observed_database=""
+
+  if answer="$(app_request "${operations}/caller.read" "{\"workspaceId\":\"${workspace_id}\"}")" \
+    && observed_user="$(read_fact user "${answer}" "${workspace_id}")"; then
+    record_pass "User ${moment}"
+  else
+    record_failure "User ${moment}" "caller.read did not admit the User to Workspace ${workspace_id}"
+  fi
+
+  if answer="$(app_request "${operations}/workspace.list" '{}')" \
+    && observed_workspace="$(read_fact workspace "${answer}" "${workspace_id}")"; then
+    record_pass "Workspace record ${moment}"
+  else
+    record_failure "Workspace record ${moment}" "workspace.list did not return Workspace ${workspace_id}"
+  fi
+
+  if answer="$(app_request "${operations}/storage.layout-report" '{}')" \
+    && observed_database="$(read_fact database "${answer}" "${workspace_id}")"; then
+    record_pass "selected database ${moment}"
+  else
+    record_failure "selected database ${moment}" "storage.layout-report did not name an existing database"
+  fi
+}
+
+# Asserts that Core gives the same answer after the restart.
+assert_unchanged() {
+  local label="$1"
+  local before="$2"
+  local after="$3"
+
+  if [[ -n "${before}" && "${before}" == "${after}" ]]; then
+    record_pass "${label} unchanged across restart"
+  else
+    record_failure "${label} unchanged across restart" "expected ${before:-an answer}, got ${after:-none}"
+  fi
+}
+
 if [[ "${OPENKIT_APP_SMOKE_ASSERT_ONLY:-0}" == "1" ]]; then
-  assert_data_root_layout "${DATA_ROOT}" "${OPENKIT_APP_SMOKE_WORKSPACE_ID:-}"
+  # No Core serves here, so the caller names what the layout has to hold.
+  for input in OPENKIT_APP_SMOKE_WORKSPACE_ID OPENKIT_APP_SMOKE_USER_ID OPENKIT_APP_SMOKE_WORKSPACE_DB; do
+    if [[ -z "${!input:-}" ]]; then
+      echo "Refusing assertion-only smoke: ${input} is required." >&2
+      exit 1
+    fi
+  done
+  assert_data_root_layout "${DATA_ROOT}" "${OPENKIT_APP_SMOKE_WORKSPACE_ID}" \
+    "${OPENKIT_APP_SMOKE_USER_ID}" "${OPENKIT_APP_SMOKE_WORKSPACE_DB}"
   finish_checks
   exit $?
 fi
@@ -302,14 +392,24 @@ workspace_response="$(create_workspace)"
 workspace_id="$(read_workspace_id "${workspace_response}")"
 record_pass "api workspace created"
 
+observe_core "${workspace_id}" "before restart"
+user_before="${observed_user}"
+workspace_before="${observed_workspace}"
+database_before="${observed_database}"
+
 write_persistence_markers "${DATA_ROOT}" "${workspace_id}"
-assert_data_root_layout "${DATA_ROOT}" "${workspace_id}" "${smoke_local_user_id}"
+assert_data_root_layout "${DATA_ROOT}" "${workspace_id}" "${user_before}" "${database_before}"
 
 docker rm -f "${CONTAINER_NAME}" >/dev/null
 
 start_container
 wait_for_url "${BASE_URL}/api/health"
 
-assert_data_root_layout "${DATA_ROOT}" "${workspace_id}" "${smoke_local_user_id}"
+observe_core "${workspace_id}" "after restart"
+assert_unchanged "User" "${user_before}" "${observed_user}"
+assert_unchanged "Workspace record" "${workspace_before}" "${observed_workspace}"
+assert_unchanged "selected database" "${database_before}" "${observed_database}"
+
+assert_data_root_layout "${DATA_ROOT}" "${workspace_id}" "${observed_user}" "${observed_database}"
 
 finish_checks
