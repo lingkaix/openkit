@@ -373,20 +373,6 @@ export function createInternalAgentGatewayProvider(
           executionStarted = true;
           failurePhase = 'output-projection';
           const message = fromResponses(response, aliasToCanonical, canonicalToAlias);
-          if (call)
-            await execution.addUsageRecordIds(
-              await recordInternalLlmGatewayUsage({
-                workspaceDb,
-                ...serverLedger(),
-                call,
-                ...(options.auditLineage ? { auditLineage: options.auditLineage } : {}),
-                logicalModelId: options.logicalModel.id,
-                providerId: provider.id,
-                providerModel,
-                usage: response.usage,
-                succeeded: true,
-              })
-            );
           execution.observeUsage(response.usage);
           execution.commit();
           await execution.assertAuthority?.();
