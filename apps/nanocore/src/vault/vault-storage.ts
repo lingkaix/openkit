@@ -720,7 +720,6 @@ const ConnectionStoreInputSchema = z.discriminatedUnion('mode', [
     grantIdsByField: z.record(z.string().min(1), z.string().min(1)),
     expiresAt: z.string().min(1).nullable().optional(),
     sealed: StoredMaterialSchema,
-    now: z.string().min(1).optional(),
   }).strict(),
   VaultOwnerTargetSchema.extend({
     mode: z.literal('replace'),
@@ -733,7 +732,6 @@ const ConnectionStoreInputSchema = z.discriminatedUnion('mode', [
     destinationsByField: z.record(z.string().min(1), z.string().min(1)),
     expiresAt: z.string().min(1).nullable().optional(),
     sealed: StoredMaterialSchema,
-    now: z.string().min(1).optional(),
   }).strict(),
 ]);
 
@@ -4817,7 +4815,7 @@ const vaultOperations = {
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: z.infer<typeof ConnectionStoreInputSchema>) => {
       const scope = ctx.scope as 'core' | 'workspace' | 'user';
-      const timestamp = payload.now ?? new Date().toISOString();
+      const timestamp = ctx.now;
       const actorJson = JSON.stringify(payload.actor);
       const normalizedByField: Record<string, string> = {};
       const uniqueDestinations: string[] = [];
@@ -4839,11 +4837,7 @@ const vaultOperations = {
         if (existing.currentVersion !== payload.expectedVersion) {
           refuse('vault_reference_conflict', 'connection-replace-version');
         }
-        if (
-          existing.expiresAt != null &&
-          Number.isFinite(Date.parse(existing.expiresAt)) &&
-          Date.parse(existing.expiresAt) <= Date.parse(timestamp)
-        ) {
+        if (!liveExpiry(existing.expiresAt, Date.parse(timestamp))) {
           refuse('vault_reference_inactive', 'connection-replace-expired');
         }
         const activeGrants = ctx.tx.all<{
@@ -4941,6 +4935,11 @@ const vaultOperations = {
           payload.connectionId
         );
         for (const priorRefId of priorRefIds) {
+          const prior = readVaultReferenceInTx(ctx.tx, payload, priorRefId);
+          if (prior && !liveExpiry(prior.expiresAt, Date.parse(timestamp))) {
+            revokeVaultReferenceInTx(ctx, { ...payload, referenceId: priorRefId, now: timestamp });
+            continue;
+          }
           const remaining = ctx.tx.get<{ readonly count: number }>(
             `SELECT COUNT(*) AS count FROM vault_grants
              WHERE vault_reference_id = ? AND status = 'active'`,
