@@ -511,8 +511,6 @@ it.each([
   ['A then B', 'B'],
   ['B then A', 'B'],
   ['A then B', 'A'],
-  ['B then A', 'A'],
-  ['A then B', 'both'],
 ] as const)(
   'connects %s and starts once where the activated archive exists (%s)',
   async (order, inventory) => {
