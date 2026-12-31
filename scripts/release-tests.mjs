@@ -466,17 +466,16 @@ export function rootNodeInventory(root = process.cwd()) {
   const testFile = /\.(?:test|spec)\.[cm]?jsx?$/u;
   const ignored = new Set(['.git', '.turbo', 'coverage', 'dist', 'node_modules', 'temp']);
   const top = join(root, 'tests');
-  const files = (existsSync(top) ? readdirSync(top, { withFileTypes: true }) : [])
+  const candidates = (existsSync(top) ? readdirSync(top, { withFileTypes: true }) : [])
     .filter((entry) => entry.isFile() && testFile.test(entry.name))
     .map((entry) => `tests/${entry.name}`);
-  const nested = [];
   const walk = (directory) => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const path = join(directory, entry.name);
       if (entry.isDirectory() && !ignored.has(entry.name)) walk(path);
       else if (testFile.test(entry.name)) {
         if (!entry.isFile()) throw Error('Node test inventory requires regular files');
-        nested.push(relative(root, path).split('\\').join('/'));
+        candidates.push(relative(root, path).split('\\').join('/'));
       }
     }
   };
@@ -488,8 +487,9 @@ export function rootNodeInventory(root = process.cwd()) {
   const jobs = [
     ...workflow.matchAll(/^ {2}([a-z0-9-]+):\n(.*?)(?=^ {2}[a-z0-9-]+:\n|(?![\s\S]))/gms),
   ];
+  const files = [];
   const host = [];
-  for (const file of nested.sort()) {
+  for (const file of candidates.sort()) {
     const owners = jobs.flatMap((job) =>
       [
         ...job[2].matchAll(

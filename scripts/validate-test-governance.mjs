@@ -17,7 +17,6 @@ const STORAGE_OWNER_TEST_ROOTS = ['apps/nanocore/src/storage/', 'packages/storag
 const STORAGE_TEST_SUPPORT = 'apps/nanocore/src/storage/test-support/';
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const NODE_TEST_NAME = /\.[cm]?jsx?$/u;
-const NODE_TEST_IMPORT = /^import\b[^;]*?\bfrom\s*['"]node:test['"]/mu;
 const NANOCORE_ROOT = 'apps/nanocore';
 // Shared NanoCore test setup: test-support directories, fixtures and storage test-support modules.
 const NANOCORE_SUPPORT_FILE =
@@ -800,14 +799,20 @@ function testFiles(root) {
   return files.sort();
 }
 
+/** Whether a source loads the Node test runner by a literal import, dynamic import or require. */
+function loadsNodeTest(source) {
+  return ts
+    .preProcessFile(source, true, true)
+    .importedFiles.some(({ fileName }) => fileName === 'node:test');
+}
+
 /** Refuses a Node test file that routine CI does not run exactly once. Vitest and Playwright select the other tests. */
 function nodeRunnerFindings(root) {
   const { files, host } = rootNodeInventory(root);
   const selected = [...files, ...host.map((entry) => entry.file)];
   return relativeTestFiles(root)
     .filter(
-      (file) =>
-        NODE_TEST_NAME.test(file) || NODE_TEST_IMPORT.test(readFileSync(join(root, file), 'utf8'))
+      (file) => NODE_TEST_NAME.test(file) || loadsNodeTest(readFileSync(join(root, file), 'utf8'))
     )
     .filter((file) => selected.filter((entry) => entry === file).length !== 1)
     .map((file) => `${file}: routine CI must run this Node test file exactly once`);
