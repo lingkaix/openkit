@@ -16,12 +16,13 @@ import {
 import { type AbsoluteMonotonicDeadline, remainingTimeMs } from '../storage/core-write-time.js';
 import {
   countNonStoppedSandboxesOnHost,
+  type HostReport,
   type OnlineHostSubject,
   onlineHostSubject,
   readReservedSandboxIdsForBudget,
   type SandboxParticipantSubjectKey,
+  VOLUME_BINDING,
 } from '../storage/lifecycle-bindings-execution.js';
-import { isAdmittedPhysicalEpoch } from '../storage/lifecycle-bindings-hosts.js';
 import {
   type LifecycleEffect,
   runLifecycleTransition,
@@ -345,35 +346,6 @@ function requireOnlineHostForVolumeInTx(
     throw new WorkerStorageBindingError(
       'storage_fenced',
       'Host is not Online on the requested physical Epoch and store for Volume transition.'
-    );
-  }
-  return host;
-}
-
-function assertOnlineHostForPurgeProofInTx(
-  readTx: StorageReadTx,
-  binding: WorkerStorageBinding,
-  proofPhysicalEpoch: string | undefined
-): OnlineHostSubject {
-  if (typeof proofPhysicalEpoch !== 'string' || proofPhysicalEpoch.trim().length === 0) {
-    throw new WorkerStorageBindingError(
-      'storage_fenced',
-      'Worker storage transition requires the Host physical Epoch.'
-    );
-  }
-  const host = onlineHostSubject(readTx, binding.runtimeTargetId, binding.deploymentId);
-  if (
-    !host ||
-    !isAdmittedPhysicalEpoch(
-      readTx,
-      binding.deploymentId,
-      binding.runtimeTargetId,
-      proofPhysicalEpoch
-    )
-  ) {
-    throw new WorkerStorageBindingError(
-      'storage_fenced',
-      'Host is not Online or physical Epoch is not recognized for Volume erasure.'
     );
   }
   return host;
@@ -791,7 +763,12 @@ function volumeMutationEffects(
         {
           object: 'Volume',
           subjectKey: { storageRef: input.storageRef },
-          endsIn: input.outcome === 'purged' ? ['Deleted'] : ['Deleting', 'Lost'],
+          endsIn:
+            input.outcome === 'purged'
+              ? ['Deleted']
+              : input.outcome === 'unknown'
+                ? ['Deleting', 'Deleted', 'Lost']
+                : ['Deleting', 'Lost'],
           expectedVersion: input.expectedRevision,
           optional: input.outcome === 'unknown',
         },
@@ -1483,84 +1460,7 @@ function mutateVolumeInTx(
   if (binding.revision !== input.expectedRevision || binding.state !== 'purge-pending') {
     throw workerStorageRevisionConflict();
   }
-  if (input.outcome === 'purged') {
-    const proof = input.erasureProof;
-    const observedMs =
-      proof && typeof proof.observedAt === 'string' ? Date.parse(proof.observedAt) : Number.NaN;
-    if (
-      !proof ||
-      (proof.kind !== 'storage_purge_ack' && proof.kind !== 'erasure_tombstone') ||
-      typeof proof.storageRef !== 'string' ||
-      proof.storageRef.length === 0 ||
-      typeof proof.physicalEpoch !== 'string' ||
-      proof.physicalEpoch.length === 0 ||
-      typeof proof.receiptStoreId !== 'string' ||
-      proof.receiptStoreId.length === 0 ||
-      typeof proof.deleteRequestId !== 'string' ||
-      proof.deleteRequestId.length === 0 ||
-      typeof proof.observedAt !== 'string' ||
-      !Number.isFinite(observedMs) ||
-      !Number.isSafeInteger(proof.attachmentGeneration) ||
-      proof.attachmentGeneration < 0
-    ) {
-      throw new WorkerStorageBindingError(
-        'storage_fenced',
-        'Volume erasure requires an authenticated erasure acknowledgement or verified tombstone with a valid observation timestamp.'
-      );
-    }
-    const deadlineMs =
-      typeof binding.deleteDeadlineAt === 'string'
-        ? Date.parse(binding.deleteDeadlineAt)
-        : Number.NaN;
-    if (!Number.isFinite(deadlineMs) || observedMs > deadlineMs) {
-      throw new WorkerStorageBindingError(
-        'storage_fenced',
-        'Volume erasure proof arrived after the original delete deadline expired.'
-      );
-    }
-    const liveHost = assertOnlineHostForPurgeProofInTx(readTx, binding, proof.physicalEpoch);
-    if (
-      !binding.hostStoreId ||
-      binding.hostStoreId !== liveHost.receiptStoreId ||
-      proof.storageRef !== binding.storageRef ||
-      proof.receiptStoreId !== binding.hostStoreId ||
-      proof.attachmentGeneration !== binding.attachmentGeneration ||
-      !binding.deleteRequestId ||
-      proof.deleteRequestId !== binding.deleteRequestId
-    ) {
-      throw new WorkerStorageBindingError(
-        'storage_fenced',
-        'Volume erasure requires matching pinned Host store, Epoch, generation, and original delete request.'
-      );
-    }
-    runLifecycleTransition(tx, {
-      object: 'Volume',
-      ownerModule: 'Execution',
-      edgeId: 'V7',
-      subjectKey: { storageRef: binding.storageRef },
-      expectedVersion: input.expectedRevision,
-      originalKey: `vol-v7:${binding.storageRef}:${input.expectedRevision}:${proof.deleteRequestId}`,
-      requestId: input.settlementRequestId ?? proof.deleteRequestId,
-      evidence: {
-        kind: 'volume-erased',
-        proofKind: proof.kind,
-        storageRef: proof.storageRef,
-        physicalEpoch: proof.physicalEpoch,
-        receiptStoreId: proof.receiptStoreId,
-        attachmentGeneration: proof.attachmentGeneration,
-        deleteRequestId: proof.deleteRequestId,
-        observedAt: proof.observedAt,
-      },
-      committedAt: now,
-      decide: () => ({
-        authorized: true,
-        patch: {
-          purgedAt: now,
-          updatedAt: now,
-        },
-      }),
-    });
-  } else if (input.outcome === 'retained') {
+  if (input.outcome === 'retained') {
     const liveHost = assertRequiredCreateStorageEpochInTx(readTx, binding, input.physicalEpoch);
     const v8RequestId = input.settlementRequestId ?? binding.deleteRequestId ?? undefined;
     runLifecycleTransition(tx, {
@@ -1588,51 +1488,10 @@ function mutateVolumeInTx(
         },
       }),
     });
-  } else {
-    // outcome === 'unknown': only transition Deleting -> Lost when Host is Fenced or delete deadline elapsed.
-    const hostRow = readTx.get<{ readonly lifecycle_state: string }>(
-      `SELECT lifecycle_state FROM nanohost_runtime_targets WHERE target_id = ?`,
-      binding.runtimeTargetId
-    );
-    const hostIsFenced = hostRow?.lifecycle_state === 'Fenced';
-    const deadlineElapsed =
-      binding.deleteDeadlineAt != null && Date.parse(now) >= Date.parse(binding.deleteDeadlineAt);
-    if (!hostIsFenced && !deadlineElapsed) {
-      // Transient uncertainty within delete bound keeps Deleting unchanged (no write).
-      return;
-    }
-    const v8RequestId = input.settlementRequestId ?? binding.deleteRequestId ?? undefined;
-    runLifecycleTransition(tx, {
-      object: 'Volume',
-      ownerModule: 'Execution',
-      edgeId: 'V8',
-      subjectKey: { storageRef: binding.storageRef },
-      expectedVersion: input.expectedRevision,
-      originalKey: `vol-v8:${binding.storageRef}:${input.expectedRevision}:${v8RequestId ?? 'v8'}`,
-      ...(v8RequestId ? { requestId: v8RequestId } : {}),
-      evidence: hostIsFenced
-        ? {
-            kind: 'volume-delete-loss',
-            cause: 'host-fenced',
-            storageRef: binding.storageRef,
-          }
-        : {
-            kind: 'volume-delete-loss',
-            cause: 'deadline-expired',
-            storageRef: binding.storageRef,
-            deleteRequestId: binding.deleteRequestId ?? '',
-          },
-      committedAt: now,
-      decide: () => ({
-        authorized: true,
-        patch: {
-          purgedAt: null,
-          deleteLossReason: hostIsFenced ? 'host_fenced' : 'unresolved_cleanup',
-          updatedAt: now,
-        },
-      }),
-    });
+    return;
   }
+  const candidate = decidePurgeSettlement(readTx, coreTx, binding, now, input);
+  if (candidate) commitPurgeSettlement(tx, candidate, now, input.settlementRequestId);
 }
 
 function listRemainingVolumesInTx(tx: StorageReadTx, workspaceId: string): WorkerStorageBinding[] {
@@ -2272,71 +2131,7 @@ export const workerStorageBindingStorageOperations = defineOwnerStorageOperation
     handler: (ctx, input: SettleExpiredPurgesInput): void => {
       const candidates = selectPurgeSettlementCandidates(ctx.readTx, ctx.coreTx, input);
       for (const candidate of candidates) {
-        const { binding } = candidate;
-        if (candidate.action === 'v7') {
-          const { proof } = candidate;
-          runLifecycleTransition(ctx.tx, {
-            object: 'Volume',
-            ownerModule: 'Execution',
-            edgeId: 'V7',
-            subjectKey: { storageRef: binding.storageRef },
-            expectedVersion: binding.revision,
-            originalKey: `vol-v7:${binding.storageRef}:${binding.revision}:${proof.deleteRequestId}`,
-            requestId: proof.deleteRequestId,
-            evidence: {
-              kind: 'volume-erased',
-              proofKind: proof.kind,
-              storageRef: proof.storageRef,
-              physicalEpoch: proof.physicalEpoch,
-              receiptStoreId: proof.receiptStoreId,
-              attachmentGeneration: proof.attachmentGeneration,
-              deleteRequestId: proof.deleteRequestId,
-              observedAt: proof.observedAt,
-            },
-            committedAt: input.now,
-            decide: () => ({
-              authorized: true,
-              patch: {
-                purgedAt: input.now,
-                updatedAt: input.now,
-              },
-            }),
-          });
-        } else {
-          const v8RequestId = binding.deleteRequestId ?? undefined;
-          runLifecycleTransition(ctx.tx, {
-            object: 'Volume',
-            ownerModule: 'Execution',
-            edgeId: 'V8',
-            subjectKey: { storageRef: binding.storageRef },
-            expectedVersion: binding.revision,
-            originalKey: `vol-v8:${binding.storageRef}:${binding.revision}:${v8RequestId ?? 'v8'}`,
-            ...(v8RequestId ? { requestId: v8RequestId } : {}),
-            evidence:
-              candidate.lossCause === 'host-fenced'
-                ? {
-                    kind: 'volume-delete-loss',
-                    cause: 'host-fenced',
-                    storageRef: binding.storageRef,
-                  }
-                : {
-                    kind: 'volume-delete-loss',
-                    cause: 'deadline-expired',
-                    storageRef: binding.storageRef,
-                    deleteRequestId: binding.deleteRequestId ?? '',
-                  },
-            committedAt: input.now,
-            decide: () => ({
-              authorized: true,
-              patch: {
-                purgedAt: null,
-                deleteLossReason:
-                  candidate.lossCause === 'host-fenced' ? 'host_fenced' : 'unresolved_cleanup',
-                updatedAt: input.now,
-              },
-            }),
-          });
-        }
+        commitPurgeSettlement(ctx.tx, candidate, input.now);
       }
     },
   },
@@ -2352,7 +2147,7 @@ type PurgeSettlementCandidate =
   | {
       readonly action: 'v7';
       readonly binding: WorkerStorageBinding;
-      readonly proof: VolumeErasureProofInput;
+      readonly proof: Extract<HostReport, { kind: 'volume-erased' }>;
     }
   | {
       readonly action: 'v8';
@@ -2360,8 +2155,51 @@ type PurgeSettlementCandidate =
       readonly lossCause: 'host-fenced' | 'deadline-expired';
     };
 
-function readTimelyDurablePurgeProofInTx(
-  readTx: StorageReadTx,
+function commitPurgeSettlement(
+  tx: StorageWriteTx,
+  candidate: PurgeSettlementCandidate,
+  now: string,
+  settlementRequestId?: string
+): void {
+  const { storageRef, revision, deleteRequestId } = candidate.binding;
+  const requestId = settlementRequestId ?? deleteRequestId;
+  const erased = candidate.action === 'v7';
+  runLifecycleTransition(tx, {
+    object: 'Volume',
+    ownerModule: 'Execution',
+    edgeId: erased ? 'V7' : 'V8',
+    subjectKey: { storageRef },
+    expectedVersion: revision,
+    originalKey: erased
+      ? `vol-v7:${storageRef}:${revision}:${deleteRequestId}`
+      : `vol-v8:${storageRef}:${revision}:${requestId ?? 'v8'}`,
+    ...(requestId ? { requestId } : {}),
+    evidence: erased
+      ? candidate.proof
+      : candidate.lossCause === 'host-fenced'
+        ? { kind: 'volume-delete-loss', cause: 'host-fenced', storageRef }
+        : {
+            kind: 'volume-delete-loss',
+            cause: 'deadline-expired',
+            storageRef,
+            deleteRequestId: deleteRequestId ?? '',
+          },
+    committedAt: now,
+    decide: () => ({
+      authorized: true,
+      patch: erased
+        ? { purgedAt: now, updatedAt: now }
+        : {
+            purgedAt: null,
+            deleteLossReason:
+              candidate.lossCause === 'host-fenced' ? 'host_fenced' : 'unresolved_cleanup',
+            updatedAt: now,
+          },
+    }),
+  });
+}
+
+function readDurablePurgeProofInTx(
   coreTx: StorageReadTx | undefined,
   binding: WorkerStorageBinding
 ): VolumeErasureProofInput | null {
@@ -2374,10 +2212,6 @@ function readTimelyDurablePurgeProofInTx(
   ) {
     return null;
   }
-  const deadlineMs = Date.parse(binding.deleteDeadlineAt);
-  if (!Number.isFinite(deadlineMs)) return null;
-  const host = onlineHostSubject(readTx, binding.runtimeTargetId, binding.deploymentId);
-  if (!host || host.receiptStoreId !== binding.hostStoreId) return null;
   const objectId = workerEnvironmentEffectRequestId(binding.deleteRequestId, 'storage.purge');
   const desired = coreTx.get<{
     readonly spec_json: string;
@@ -2392,22 +2226,8 @@ function readTimelyDurablePurgeProofInTx(
     binding.runtimeTargetId,
     objectId
   );
-  if (
-    !desired ||
-    !desired.last_status_json ||
-    !desired.last_observed_epoch ||
-    !isAdmittedPhysicalEpoch(
-      readTx,
-      binding.deploymentId,
-      binding.runtimeTargetId,
-      desired.last_observed_epoch
-    )
-  ) {
-    return null;
-  }
+  if (!desired?.last_status_json || !desired.last_observed_epoch) return null;
   const observedAt = desired.settled_at ?? desired.updated_at;
-  const observedMs = Date.parse(observedAt);
-  if (!Number.isFinite(observedMs) || observedMs > deadlineMs) return null;
   let spec: Record<string, unknown>;
   let status: Record<string, unknown>;
   try {
@@ -2444,12 +2264,65 @@ function readTimelyDurablePurgeProofInTx(
   };
 }
 
+function decidePurgeSettlement(
+  tx: StorageReadTx,
+  coreTx: StorageReadTx | undefined,
+  binding: WorkerStorageBinding,
+  now: string,
+  input: SettleExpiredPurgesInput | Extract<WorkerStorageBindingCommand, { kind: 'purge-settle' }>
+): PurgeSettlementCandidate | null {
+  const expired =
+    binding.deleteDeadlineAt != null && Date.parse(now) >= Date.parse(binding.deleteDeadlineAt);
+  const verified = (
+    proof: VolumeErasureProofInput | null | undefined
+  ): PurgeSettlementCandidate | null => {
+    if (!proof || typeof proof.observedAt !== 'string' || typeof proof.physicalEpoch !== 'string')
+      return null;
+    const current = VOLUME_BINDING.loadCurrent(tx, binding, 'V7');
+    if (!current) return null;
+    const evidence = {
+      kind: 'volume-erased' as const,
+      proofKind: proof.kind,
+      storageRef: proof.storageRef,
+      physicalEpoch: proof.physicalEpoch,
+      receiptStoreId: proof.receiptStoreId,
+      attachmentGeneration: proof.attachmentGeneration,
+      deleteRequestId: proof.deleteRequestId,
+      observedAt: proof.observedAt,
+    };
+    const patch = { purgedAt: now, updatedAt: now };
+    return VOLUME_BINDING.guards.V7({ tx, current, evidence, patch, at: now }) === null
+      ? { action: 'v7', binding, proof: evidence }
+      : null;
+  };
+  if ('kind' in input) {
+    const supplied = verified(input.erasureProof);
+    if (supplied) return supplied;
+    if (input.outcome === 'purged') {
+      throw new WorkerStorageBindingError(
+        'storage_fenced',
+        'Volume erasure requires a valid V7 proof.'
+      );
+    }
+  }
+  if (expired || 'kind' in input || input.settleTimelyBeforeDeadline) {
+    const stored = verified(readDurablePurgeProofInTx(coreTx, binding));
+    if (stored) return stored;
+  }
+  const host = tx.get<{ readonly lifecycle_state: string }>(
+    `SELECT lifecycle_state FROM nanohost_runtime_targets WHERE target_id = ?`,
+    binding.runtimeTargetId
+  );
+  if (host?.lifecycle_state === 'Fenced')
+    return { action: 'v8', binding, lossCause: 'host-fenced' };
+  return expired ? { action: 'v8', binding, lossCause: 'deadline-expired' } : null;
+}
+
 function selectPurgeSettlementCandidates(
   readTx: StorageReadTx,
   coreTx: StorageReadTx | undefined,
   input: SettleExpiredPurgesInput
 ): PurgeSettlementCandidate[] {
-  const nowMs = Date.parse(input.now);
   const rows = input.storageRef
     ? readTx.all<WorkerStorageBindingRow>(
         `SELECT *, schema_version AS schemaVersion FROM worker_storage_bindings
@@ -2465,28 +2338,8 @@ function selectPurgeSettlementCandidates(
   for (const row of rows) {
     const binding = readVolumeBindingInTx(readTx, row.storage_ref);
     if (!binding || binding.state !== 'purge-pending') continue;
-    const hostRow = readTx.get<{ readonly lifecycle_state: string }>(
-      `SELECT lifecycle_state FROM nanohost_runtime_targets WHERE target_id = ?`,
-      binding.runtimeTargetId
-    );
-    const hostIsFenced = hostRow?.lifecycle_state === 'Fenced';
-    const deadlineMs =
-      typeof binding.deleteDeadlineAt === 'string'
-        ? Date.parse(binding.deleteDeadlineAt)
-        : Number.NaN;
-    const deadlineElapsed = Number.isFinite(deadlineMs) && deadlineMs <= nowMs;
-    const timelyProof = readTimelyDurablePurgeProofInTx(readTx, coreTx, binding);
-    if (timelyProof && (deadlineElapsed || input.settleTimelyBeforeDeadline)) {
-      candidates.push({ action: 'v7', binding, proof: timelyProof });
-      continue;
-    }
-    if (hostIsFenced) {
-      candidates.push({ action: 'v8', binding, lossCause: 'host-fenced' });
-      continue;
-    }
-    if (deadlineElapsed) {
-      candidates.push({ action: 'v8', binding, lossCause: 'deadline-expired' });
-    }
+    const candidate = decidePurgeSettlement(readTx, coreTx, binding, input.now, input);
+    if (candidate) candidates.push(candidate);
   }
   return candidates;
 }
