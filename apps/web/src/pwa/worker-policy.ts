@@ -59,15 +59,6 @@ export function isBypassedRequest(request: BypassRequest): boolean {
 }
 
 /**
- * Navigation uses the network, then the cached shell document only if that fetch throws.
- *
- * @returns The constant network-first policy.
- */
-export function navigationUsesNetworkFirst(): true {
-  return true;
-}
-
-/**
  * A waiting worker may call `skipWaiting` only after an explicit reload acceptance.
  *
  * @param input - Whether the person accepted the prompt, and whether a draft is unsent.

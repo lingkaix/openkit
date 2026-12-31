@@ -61,7 +61,8 @@ import {
   IDLE_POLL_MS,
   level2Input,
   openingInput,
-  type TimelineAnchorRequest,
+  timelineAnchorFromKey,
+  timelineKey,
   windowPollMs,
 } from './timeline/window';
 
@@ -997,23 +998,6 @@ function foldTurnEvent(items: ThreadItem[], event: SseEventEnvelope): ThreadItem
   return items;
 }
 
-function timelineAnchor(value: unknown): TimelineAnchorRequest | null {
-  if (!value || typeof value !== 'object') return null;
-  const record = value as Record<string, unknown>;
-  const kind = record.kind;
-  if (kind === 'latest' || kind === 'catch-up') return { kind };
-  if (kind === 'turn' && typeof record.turnId === 'string') {
-    return { kind, turnId: record.turnId };
-  }
-  if (kind === 'item' && typeof record.itemId === 'string') {
-    return { kind, itemId: record.itemId };
-  }
-  if (kind === 'attention' && typeof record.rowId === 'string') {
-    return { kind, rowId: record.rowId };
-  }
-  return null;
-}
-
 /**
  * Replaces active timeline and open Item-window snapshots from `thread.timeline`.
  * Resync does not consult dashboard-embedded Items: that list is empty under TB4,
@@ -1027,14 +1011,14 @@ async function replaceTimelineSnapshots(
 ): Promise<void> {
   const generation = accountGeneration();
   const timelines = queryClient.getQueryCache().findAll({
-    queryKey: ['thread-timeline', workspaceId, threadId],
+    queryKey: timelineKey(workspaceId, threadId),
   });
   const windows = queryClient.getQueryCache().findAll({
     queryKey: ['thread-timeline-items', workspaceId, threadId],
   });
   await Promise.all([
     ...timelines.map(async (query) => {
-      const anchor = timelineAnchor(query.queryKey[3]);
+      const anchor = timelineAnchorFromKey(query.queryKey);
       if (!anchor) return;
       try {
         const fresh = await client.operations['thread.timeline'](
@@ -1473,7 +1457,7 @@ export function useSendTurn() {
         queryKey: chatKeys.items(response.receivingWorkspaceId, response.receivingThreadId),
       });
       void queryClient.invalidateQueries({
-        queryKey: ['thread-timeline', response.receivingWorkspaceId, response.receivingThreadId],
+        queryKey: timelineKey(response.receivingWorkspaceId, response.receivingThreadId),
       });
       void queryClient.invalidateQueries({
         queryKey: chatKeys.dashboard(response.receivingWorkspaceId, response.receivingThreadId),
@@ -1824,7 +1808,7 @@ export function usePendingRequestDecision(
           chatKeys.navigation(workspaceId),
           ['settings', 'vault-grant-requests', workspaceId, threadId],
           chatKeys.items(workspaceId, threadId),
-          ['thread-timeline', workspaceId, threadId],
+          timelineKey(workspaceId, threadId),
           ['thread-timeline-items', workspaceId, threadId],
         ].map((queryKey) => cache.invalidateQueries({ queryKey })),
       ]);
@@ -1980,16 +1964,6 @@ export function usePendingRequestDecision(
     };
   }
   return { controls, statusFor };
-}
-
-/** Steps fold into the run. Commands join tool calls, file changes, and reasoning. */
-export function isTimelineDetail(item: ThreadItem): boolean {
-  return (
-    item.type === 'tool-call' ||
-    item.type === 'command-execution' ||
-    item.type === 'file-change' ||
-    item.type === 'reasoning'
-  );
 }
 
 /** Group a flat item stream by turn, preserving order (Thread → Turn → Item). */

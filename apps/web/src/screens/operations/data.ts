@@ -126,21 +126,6 @@ export function schedulerActionMessage(error: unknown): string {
 }
 
 /**
- * Returns the candidate Workspace id only when authorized discovery already admitted it.
- *
- * @param workspaces Authorized Workspace records, or undefined before discovery settles.
- * @param candidateId Search-hit Workspace identity.
- * @returns The authorized id, or undefined when discovery has not admitted it.
- */
-export function authorizedWorkspaceId(
-  workspaces: readonly { id: string }[] | undefined,
-  candidateId: string | undefined
-): string | undefined {
-  if (!candidateId || !workspaces) return undefined;
-  return workspaces.find((workspace) => workspace.id === candidateId)?.id;
-}
-
-/**
  * Builds an Artifacts inventory deep link that retains Workspace and Artifact identity.
  *
  * @param workspaceId Workspace that owns the Artifact.

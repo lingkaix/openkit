@@ -46,11 +46,6 @@ export function turnIdFromSearch(params: URLSearchParams): string | null {
   return params.get('turn') || params.get('turnId');
 }
 
-/** Spec row anchor, with the shipped attention name. */
-export function rowIdFromSearch(params: URLSearchParams): string | null {
-  return params.get('row') || params.get('attention');
-}
-
 function usrOf(state: unknown): Record<string, unknown> | null {
   if (!state || typeof state !== 'object') return null;
   const record = state as { usr?: unknown };

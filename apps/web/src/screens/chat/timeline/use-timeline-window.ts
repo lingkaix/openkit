@@ -19,6 +19,7 @@ import {
   retainWindowWhileAnchorLoads,
   TEXT_RENDER_INTERVAL_MS,
   type TimelineAnchorRequest,
+  timelineKey,
   windowPollMs,
 } from './window';
 
@@ -81,10 +82,6 @@ async function admitCurrentThread(
 /** The real client exposes the window read. Test doubles that omit it keep today's item path. */
 export function timelineReadAvailable(client: CoreClient): boolean {
   return typeof client.operations['thread.timeline'] === 'function';
-}
-
-function timelineKey(workspaceId: string, threadId: string, anchor: TimelineAnchorRequest) {
-  return ['thread-timeline', workspaceId, threadId, anchor] as const;
 }
 
 /**

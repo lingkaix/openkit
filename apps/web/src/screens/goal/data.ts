@@ -112,14 +112,6 @@ export function useGoalViewerAuthority(
   };
 }
 
-/**
- * Resolves the signed-in user ID for Goal authority gating. Fails closed (`null`) whenever identity
- * is pending, errored, or unverified so non-responsible readers never see permission controls.
- */
-export function useGoalViewerUserId(enabled: boolean): string | null {
-  return useGoalViewerAuthority(enabled, false).userId;
-}
-
 /** Reads only current owner projections; reading never proposes or admits work. */
 export function useGoalView(workspaceId: string | null, threadId: string) {
   const client = useCoreClient();

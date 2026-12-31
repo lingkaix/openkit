@@ -2,40 +2,10 @@ import type { EntryKind } from './registry';
 import { registryRow } from './registry';
 import type { Disclosure, LensName, RenderDecision, VoiceCategory } from './types';
 
-/**
- * Least revealed to most revealed.
- * Full contains Work when its rank is greater than or equal.
- */
-const DISCLOSURE_RANK: Record<Disclosure, number> = {
-  hidden: 0,
-  inspector: 1,
-  conditional: 2,
-  counted: 3,
-  folded: 4,
-  marker: 5,
-  grouped: 6,
-  badge: 7,
-  row: 8,
-  card: 9,
-  shown: 10,
-};
-
 /** Disclosure column for one lens. Work and Full read the row; they do not branch further. */
 export function resolveDisclosure(kind: EntryKind, lens: LensName): Disclosure {
   const row = registryRow(kind);
   return lens === 'work' ? row.work : row.full;
-}
-
-export function disclosureRank(disclosure: Disclosure): number {
-  return DISCLOSURE_RANK[disclosure];
-}
-
-/** Full's rendering contains Work's. Equal disclosure counts as contained. */
-export function fullContainsWork(kind: EntryKind): boolean {
-  return (
-    disclosureRank(resolveDisclosure(kind, 'full')) >=
-    disclosureRank(resolveDisclosure(kind, 'work'))
-  );
 }
 
 /**

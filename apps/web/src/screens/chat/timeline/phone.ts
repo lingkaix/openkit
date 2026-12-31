@@ -49,15 +49,6 @@ export function sheetDepthOf(state: unknown): number {
   return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 0;
 }
 
-/**
- * Sheets stack at most two deep. The third replaces the second.
- * The query keeps a single sheet; depth is the history stack.
- */
-export function nextSheetDepth(depth: number): { mode: 'push' | 'replace'; depth: number } {
-  if (depth >= 2) return { mode: 'replace', depth: 2 };
-  return { mode: 'push', depth: depth + 1 };
-}
-
 export interface SheetLayer {
   kind: SheetKind;
   id: string;

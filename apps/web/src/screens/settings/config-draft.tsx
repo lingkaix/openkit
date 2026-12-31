@@ -62,14 +62,6 @@ export function workspaceConfigKey(
   return { scopeKind: 'workspace', ownerId: workspaceId, kind, instanceId };
 }
 
-export function userConfigKey(
-  userId: string,
-  kind: ConfigKindId,
-  instanceId = 'default'
-): ConfigEntityKey {
-  return { scopeKind: 'user', ownerId: userId, kind, instanceId };
-}
-
 export function configKeyId(key: ConfigEntityKey): string {
   return `${key.scopeKind}:${key.ownerId}:${key.kind}:${key.instanceId}`;
 }
@@ -86,10 +78,6 @@ export function sameConfigKey(
       left.kind === right.kind &&
       left.instanceId === right.instanceId
   );
-}
-
-export function configBundleMemberKey(key: Pick<ConfigEntityKey, 'kind' | 'instanceId'>): string {
-  return `${key.kind}/${key.instanceId}`;
 }
 
 export function configKindLabel(kind: ConfigKindId): string {

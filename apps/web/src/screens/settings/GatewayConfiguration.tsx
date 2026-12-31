@@ -74,19 +74,6 @@ function isConcreteGatewayRoute(
   return 'providerProfileId' in route && typeof route.providerProfileId === 'string';
 }
 
-/** Computes disclosure from active ordered routes, without changing their eligibility or order. */
-export function affectedLogicalModels(gateway: Gateway | null, providerIds: string[]): string[] {
-  return (
-    gateway?.models
-      .filter((model) =>
-        model.routes?.some(
-          (route) => isConcreteGatewayRoute(route) && providerIds.includes(route.providerProfileId)
-        )
-      )
-      .map((model) => model.displayName) ?? []
-  );
-}
-
 type GatewayModel = NonNullable<Gateway>['models'][number];
 
 /** Closed admin reason classes. Unknown or inconsistent payloads stay unknown. */

@@ -57,6 +57,7 @@ import { ThreadStream } from '../chat/ThreadStream';
 import { timelineCopy } from '../chat/timeline/copy';
 import { OwnerRunError, recordedFailureText } from '../chat/timeline/owner-error';
 import { selectAgentProfile } from '../chat/timeline/profiles';
+import { timelineKey } from '../chat/timeline/window';
 import { useWorkspaceStore } from '../workspace-store';
 import {
   AdministrationConfigurationReview,
@@ -301,7 +302,7 @@ export function AdministrationScreen() {
       setInput('');
       const receiver = [response.receivingWorkspaceId, response.receivingThreadId] as const;
       void queryClient.invalidateQueries({ queryKey: chatKeys.items(...receiver) });
-      void queryClient.invalidateQueries({ queryKey: ['thread-timeline', ...receiver] });
+      void queryClient.invalidateQueries({ queryKey: timelineKey(...receiver) });
       void queryClient.invalidateQueries({ queryKey: chatKeys.threads(receiver[0]) });
       // The request stays pending until the page knows whether its Turn still runs.
       return queryClient.invalidateQueries({ queryKey: chatKeys.dashboard(...receiver) });

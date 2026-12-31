@@ -382,12 +382,6 @@ export function workspaceDashboardQuery(client: CoreClient, workspaceId: string 
   };
 }
 
-/** Read the existing Workspace dashboard projection while the Home screen is in the foreground. */
-export function useWorkspaceDashboard(workspaceId: string | null) {
-  const client = useCoreClient();
-  return useQuery(workspaceDashboardQuery(client, workspaceId));
-}
-
 /** One attention, navigation, and dashboard observer, built from the shared option factories. */
 function createOverviewObservers(queryClient: QueryClient, core: CoreClient, workspaceId: string) {
   return {

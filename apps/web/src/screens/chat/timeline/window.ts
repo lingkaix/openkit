@@ -1,8 +1,9 @@
-import type {
-  ThreadTimelineInput,
-  ThreadTimelineResponse,
-  TimelineItem,
-  TimelineRunEntry,
+import {
+  ThreadTimelineAnchorSchema,
+  type ThreadTimelineInput,
+  type ThreadTimelineResponse,
+  type TimelineItem,
+  type TimelineRunEntry,
 } from '@openkit/app-api-schemas';
 import type { ThreadItem } from '../data';
 import { noteAdmittedArgumentDigest } from './argument-digest';
@@ -21,21 +22,23 @@ export const LEVEL2_PAGE_SIZE = 50;
 export const OPEN_ALL_STEPS_THRESHOLD = 500;
 /** Text deltas render at most ten times a second. */
 export const TEXT_RENDER_INTERVAL_MS = 100;
-/** Now moves at most twice a second. */
-export const NOW_MAX_INTERVAL_MS = 500;
 /** Idle window refresh. Hidden tabs do not poll. */
 export const IDLE_POLL_MS = 15_000;
 /** Running or waiting window refresh, plus the live stream. */
 export const RUNNING_POLL_MS = 5_000;
 
-export type TimelineAnchorRequest =
-  | { kind: 'latest' }
-  | { kind: 'turn'; turnId: string }
-  | { kind: 'item'; itemId: string }
-  | { kind: 'approval-request'; approvalRequestId: string }
-  | { kind: 'user-input-request'; userInputRequestId: string }
-  | { kind: 'attention'; rowId: string }
-  | { kind: 'catch-up' };
+export type TimelineAnchorRequest = NonNullable<ThreadTimelineInput['anchor']>;
+
+/** Omitting the anchor addresses all open windows of this thread. */
+export function timelineKey(workspaceId: string, threadId: string, anchor?: TimelineAnchorRequest) {
+  const thread = ['thread-timeline', workspaceId, threadId] as const;
+  return anchor ? ([...thread, anchor] as const) : thread;
+}
+
+/** Recovery uses the same anchor contract as the opening read. */
+export function timelineAnchorFromKey(key: readonly unknown[]): TimelineAnchorRequest | null {
+  return ThreadTimelineAnchorSchema.safeParse(key[3]).data ?? null;
+}
 
 export interface HeldTimeline {
   runs: TimelineRunEntry[];
@@ -377,10 +380,6 @@ export function completeThreadItems(runs: readonly TimelineRunEntry[]): ThreadIt
   return items;
 }
 
-export function previewItems(run: TimelineRunEntry): TimelineItem[] {
-  return run.narrative.filter((item) => item.detail.kind === 'preview');
-}
-
 /** A preview drawn at its narrative position. `afterItemId` null means it is first. */
 export interface NarrativePreview {
   id: string;
@@ -612,30 +611,6 @@ export function runStaysNew(input: {
   if (!ENDED_RUN.has(input.status)) return false;
   if (input.messages !== 0) return false;
   return input.admissionOrder > input.catchUpOrder;
-}
-
-/**
- * Loaded Item named by a request address.
- * The request card wins over a later decision that repeats the same id.
- * Null when that Item is not in the loaded window.
- */
-export function itemIdForRequest(
-  items: readonly {
-    id: string;
-    type: string;
-    approvalRequestId?: string;
-    userInputRequestId?: string;
-  }[],
-  requestId: string
-): string | null {
-  let fallback: string | null = null;
-  for (const item of items) {
-    const named = item.approvalRequestId === requestId || item.userInputRequestId === requestId;
-    if (!named) continue;
-    if (item.type === 'approval-request' || item.type === 'user-input-request') return item.id;
-    fallback ??= item.id;
-  }
-  return fallback;
 }
 
 /** Jumps inside the timeline replace history, so Back leaves the thread. */

@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DisconnectedBanner } from '../../../app/DisconnectedBanner';
 import { deferred } from '../../../test/deferred';
 import { useLiveThreadItems } from '../data';
-import { client, Harness, page, queryOwner, THREAD, TURN, WS } from './__fixtures__/tw57fix';
+import { client, Harness, ITEM, page, queryOwner, THREAD, TURN, WS } from './__fixtures__/tw57fix';
 import { useRunItemWindow, useTimelineWindow } from './use-timeline-window';
+import type { TimelineAnchorRequest } from './window';
 
 const owners: ReturnType<typeof queryOwner>[] = [];
 beforeEach(() => {
@@ -24,11 +25,23 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function ResyncReader() {
+/** Every place at which a reader can open the Timeline. */
+const anchors: { [Kind in TimelineAnchorRequest['kind']]: TimelineAnchorRequest & { kind: Kind } } =
+  {
+    latest: { kind: 'latest' },
+    turn: { kind: 'turn', turnId: TURN },
+    item: { kind: 'item', itemId: ITEM },
+    'approval-request': { kind: 'approval-request', approvalRequestId: 'approval-one' },
+    'user-input-request': { kind: 'user-input-request', userInputRequestId: 'question-one' },
+    attention: { kind: 'attention', rowId: 'row-one' },
+    'catch-up': { kind: 'catch-up' },
+  };
+
+function ResyncReader({ anchor }: { anchor: TimelineAnchorRequest }) {
   const runs = useTimelineWindow({
     workspaceId: WS,
     threadId: THREAD,
-    anchor: { kind: 'latest' },
+    anchor,
     enabled: true,
     running: true,
     pending: false,
@@ -58,9 +71,12 @@ function ResyncReader() {
 // Reconnect: cursor expiry requires authoritative snapshots, including in-place
 // edits. TB4's dashboard fixture deliberately has items: [], as the contract requires.
 describe('TW57FIX bounded resync', () => {
-  it.each(['run', 'open Item window'] as const)(
-    'recovers a lost edit in the active %s after cursor expiry',
-    async (target) => {
+  it.each([
+    ...Object.values(anchors).map((anchor) => ['run', anchor.kind] as const),
+    ['open Item window', 'latest'] as const,
+  ])(
+    'recovers a lost edit in the active %s after cursor expiry when the reader came by %s',
+    async (target, kind) => {
       const cache = queryOwner();
       owners.push(cache);
       let edited = false;
@@ -89,7 +105,7 @@ describe('TW57FIX bounded resync', () => {
       render(
         <Harness api={api} cache={cache}>
           <DisconnectedBanner />
-          <ResyncReader />
+          <ResyncReader anchor={anchors[kind]} />
         </Harness>
       );
       await screen.findByText('Run old text');

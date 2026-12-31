@@ -3,15 +3,6 @@ import { threadPath } from '../data';
 import { fillCopy } from './copy';
 import { timelineNotices } from './notices';
 
-/**
- * Fields the timeline spec asks the Web to open that the current reads do not provide.
- * The resolver renders the documented fallback and does not invent the anchor.
- */
-export const RESOLVE_READ_GAPS = [
-  'No connection read lists one connection by connectionRef. Shared MCP selects a server id and Vault lists credential references, so the reference stays text.',
-  'Attention rows do not say whether the viewer sent the latest message.',
-] as const;
-
 export type ConversationActivity = 'chat' | 'task' | 'goal' | 'unknown';
 
 /** One thread the navigation read says this viewer can open. */

@@ -1,4 +1,4 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { hashKey, useMutation, useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useCallback, useMemo, useSyncExternalStore } from 'react';
 import { useLocation, useParams } from 'react-router-dom';
 import { useCoreClient } from '../../../app/core-client';
@@ -24,7 +24,7 @@ import {
   steerReceiptsFromWindows,
 } from './steer';
 import { timelineReadAvailable, useTimelineWindow } from './use-timeline-window';
-import { anchorFromSearch } from './window';
+import { anchorFromSearch, timelineKey } from './window';
 
 /**
  * Supplies steer mode and receipt state for the open thread.
@@ -42,7 +42,8 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
   const runningTurn = dashboard.data?.turns.findLast((turn) => turn.status === 'running') ?? null;
   const waiting = dashboard.data?.turns.some((turn) => turn.status === 'pending') ?? false;
   const anchor = anchorFromSearch(location.search);
-  const anchorKey = JSON.stringify(anchor);
+  const key = timelineKey(routeWorkspaceId, threadId, anchor);
+  const keyHash = hashKey(key);
   const timeline = useTimelineWindow({
     workspaceId: ownerId,
     threadId,
@@ -70,20 +71,11 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
           if (event.type !== 'added' && event.type !== 'updated' && event.type !== 'removed') {
             return;
           }
-          const key = event.query.queryKey;
-          if (
-            key[0] !== 'thread-timeline' ||
-            key[1] !== routeWorkspaceId ||
-            key[2] !== threadId ||
-            JSON.stringify(key[3]) !== anchorKey
-          ) {
-            return;
-          }
-          onChange();
+          if (event.query.queryHash === keyHash) onChange();
         }),
-      [anchorKey, queryClient, routeWorkspaceId, threadId]
+      [keyHash, queryClient]
     ),
-    () => queryClient.getQueryData(['thread-timeline', routeWorkspaceId, threadId, anchor]) ?? null,
+    () => queryClient.getQueryData(key) ?? null,
     () => null
   );
   const current =
@@ -109,7 +101,7 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
     onSettled: () => {
       if (!ownerId) return;
       void queryClient.invalidateQueries({
-        queryKey: ['thread-timeline', ownerId, threadId],
+        queryKey: timelineKey(ownerId, threadId),
       });
       void queryClient.invalidateQueries({ queryKey: chatKeys.items(ownerId, threadId) });
       void queryClient.invalidateQueries({ queryKey: chatKeys.dashboard(ownerId, threadId) });
