@@ -7,7 +7,6 @@ import type {
 import {
   ApiCallError,
   type CoreClient,
-  createRequestId,
   type SseEventEnvelope,
   type Thread,
 } from '@openkit/core-client';
@@ -26,11 +25,10 @@ import {
   type UseQueryOptions,
   useInfiniteQuery,
   useMutation,
-  useMutationState,
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
   useConnectionFailure,
@@ -38,6 +36,14 @@ import {
   useOptionalCoreClient,
   useWorkspaceCheck,
 } from '../../app/core-client';
+import {
+  type ChangeSnapshot,
+  changeKey,
+  threadActionKey,
+  threadHome,
+  useChangeResult,
+  useSentChanges,
+} from '../../app/sent-change';
 import {
   type ComposerWorkerEnvironmentOption,
   type ComposerWorkerEnvironments,
@@ -50,7 +56,6 @@ import { admitWorkspaceReads } from '../account/leave-scope';
 import { reuseAdmissionList } from '../account/session';
 import { useWorkspaceStore } from '../workspace-store';
 import { availableApprovalEffect, settledRequestText } from './approval-effect';
-import { submitConversationDraft } from './file-drafts';
 import { watchPageVisibility } from './stream-visibility';
 import { publishDashboardClockSample } from './timeline/clock-offset';
 import {
@@ -61,6 +66,7 @@ import {
   readRetryAfterSeconds,
   retryAfterDelayMs,
 } from './timeline/degraded';
+import { composerDraftKey } from './timeline/draft-undo';
 import {
   cursorInput,
   type HeldTimeline,
@@ -102,14 +108,9 @@ export const chatKeys = {
   workerEnvironments: (workspaceId: string) => ['worker-environments', workspaceId] as const,
   turnChanges: (workspaceId: string, threadId: string, turnId: string) =>
     ['turn-changes', workspaceId, threadId, turnId] as const,
-  submitMutation: ['conversation', 'submit'] as const,
-  renameMutation: ['thread-lifecycle', 'rename'] as const,
-  archiveMutation: ['thread-lifecycle', 'archive'] as const,
-  interruptMutation: ['thread-lifecycle', 'interrupt'] as const,
 };
 
 export interface ConversationDraft {
-  /** Original client selections retained in TanStack mutation variables for exact retry. */
   files?: File[];
   /** Payload-bound consent from the existing Worker handoff confirmation. */
   fileHandoffConfirmed?: true;
@@ -119,39 +120,12 @@ export interface ConversationDraft {
   /** Optional explicit effort retained with the command's exact retry identity. */
   reasoningEffort?: ReasoningEffort;
   artifactRefs: Array<{ artifactId: string; artifactVersion: number }>;
-  requestId: string;
   workerStorageChoice?: {
     expectedRevision: number;
     kind: 'selected';
     purpose: 'work';
     storageRef: string;
   };
-}
-
-/** Exact owner and draft retained by the shared conversation submission mutation. */
-interface ConversationSubmission {
-  /** A refused check cannot settle the message whose response was lost. Never sent to Core. */
-  checking?: boolean;
-  workspaceId: string;
-  threadId: string;
-  draft: ConversationDraft;
-}
-
-/** Observes a Thread's submission across the starter-to-Thread route transition. */
-export function useConversationSubmission(workspaceId: string | null, threadId: string) {
-  return useMutationState({
-    filters: { exact: true, mutationKey: chatKeys.submitMutation },
-    select: (mutation) => ({
-      status: mutation.state.status,
-      error: mutation.state.error,
-      variables: mutation.state.variables as ConversationSubmission | undefined,
-      data: mutation.state.data as
-        | Awaited<ReturnType<CoreClient['operations']['conversation.submit']>>
-        | undefined,
-    }),
-  }).findLast(
-    (state) => state.variables?.workspaceId === workspaceId && state.variables.threadId === threadId
-  );
 }
 
 /** Maps one retained-environment list page onto Composer Advanced options. */
@@ -1469,179 +1443,288 @@ function handoffToast(
     activity: 'task',
   };
 }
+interface Address {
+  workspaceId: string;
+  threadId: string;
+}
+interface ConversationSubmission extends Address {
+  draft: ConversationDraft;
+}
+type Destination = Pick<
+  OperationOutput<'conversation.submit'>,
+  'receivingWorkspaceId' | 'receivingThreadId'
+>;
 
-/**
- * Enter the route-selected Chat or Task mode, then refresh its projections.
- *
- * A handoff to another thread queues a toast whose View action opens that thread.
- *
- * @returns A mutation whose variables retain the original route owner and input.
- */
+export function conversationDraft(state?: ChangeSnapshot) {
+  return (state?.context as { draft?: ConversationDraft } | undefined)?.draft;
+}
+
+/** The displayed catch-up window can differ from the anchor in the address. */
+export function refreshActiveTimeline(cache: QueryClient, workspaceId: string, threadId: string) {
+  return cache.refetchQueries(
+    { queryKey: timelineKey(workspaceId, threadId), type: 'active' },
+    { throwOnError: true }
+  );
+}
+
 export function useSendTurn() {
-  const generation = accountGeneration();
-  const client = useCoreClient();
+  const changes = useSentChanges(useCoreClient());
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-  return useMutation({
-    mutationKey: chatKeys.submitMutation,
-    mutationFn: async (input: ConversationSubmission) =>
-      submitConversationDraft(client, input.workspaceId, input.threadId, input.draft),
-    onSuccess: (response, input) => {
-      if (generation !== accountGeneration()) return;
-      const toast = handoffToast(input, response);
-      if (toast) {
-        const { path, activity } = toast;
-        toastQueue.add(
-          {
-            message: toast.message,
-            onAction: () => navigate(path, { state: threadRouteState(activity) }),
-          },
-          { timeout: 15_000 }
-        );
-      }
-      void queryClient.invalidateQueries({
-        queryKey: chatKeys.items(response.receivingWorkspaceId, response.receivingThreadId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: timelineKey(response.receivingWorkspaceId, response.receivingThreadId),
-      });
-      void queryClient.invalidateQueries({
-        queryKey: chatKeys.dashboard(response.receivingWorkspaceId, response.receivingThreadId),
-      });
-      resetWorkerEnvironments(queryClient, response.receivingWorkspaceId);
-      void queryClient.invalidateQueries({
-        queryKey: chatKeys.threads(response.receivingWorkspaceId),
-      });
-    },
-  });
+  async function mutateAsync(
+    input: ConversationSubmission,
+    options?: {
+      source?: string;
+      open?: (destination: Destination) => Promise<Destination & { activity: ThreadActivity }>;
+    }
+  ) {
+    const { workspaceId, threadId, draft } = input;
+    const key = composerDraftKey(workspaceId, threadId);
+    const open = options?.open;
+    const state = await changes.send({
+      operation: 'conversation.submit',
+      key: options?.source ?? key,
+      targets: options?.source ? [key] : [],
+      words: 'your message arrived',
+      input: { workspaceId, threadId, ...draft },
+      context: input,
+      followUp: open
+        ? ({ receivingWorkspaceId, receivingThreadId }) =>
+            () =>
+              open({ receivingWorkspaceId, receivingThreadId })
+        : undefined,
+      confirmed: (response) => {
+        const toast = handoffToast(input, response);
+        if (toast) {
+          const { path, activity } = toast;
+          toastQueue.add(
+            {
+              message: toast.message,
+              onAction: () => navigate(path, { state: threadRouteState(activity) }),
+            },
+            { timeout: 15_000 }
+          );
+        }
+        void queryClient.invalidateQueries({
+          queryKey: chatKeys.items(response.receivingWorkspaceId, response.receivingThreadId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: timelineKey(response.receivingWorkspaceId, response.receivingThreadId),
+        });
+        void queryClient.invalidateQueries({
+          queryKey: chatKeys.dashboard(response.receivingWorkspaceId, response.receivingThreadId),
+        });
+        resetWorkerEnvironments(queryClient, response.receivingWorkspaceId);
+        void queryClient.invalidateQueries({
+          queryKey: chatKeys.threads(response.receivingWorkspaceId),
+        });
+      },
+    });
+    if (state?.phase !== 'confirmed') throw new Error('Message not confirmed.');
+  }
+  return {
+    changes,
+    mutateAsync,
+    mutate: (input: ConversationSubmission) => void mutateAsync(input).catch(() => {}),
+  };
 }
 
-/**
- * Rename a thread and cache only the authoritative Thread returned by Core.
- *
- * @returns A mutation whose variable is the complete requested Thread update.
- */
-export function useRenameThread() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationKey: chatKeys.renameMutation,
-    mutationFn: (input: { workspaceId: string; threadId: string; name: string }) =>
-      client.operations['thread.update'](input),
-    onSuccess: (thread) => {
-      const workspaceId = workspaceIdForOwner(thread.owner);
-      queryClient.setQueryData(chatKeys.thread(workspaceId, thread.id), thread);
-      queryClient.setQueryData<Thread[]>(chatKeys.threads(workspaceId), (threads) =>
-        threads?.map((candidate) => (candidate.id === thread.id ? thread : candidate))
-      );
-      void queryClient.invalidateQueries({ queryKey: chatKeys.navigation(workspaceId) });
-    },
-  });
-}
-
-/**
- * Archive a thread and cache only the authoritative Thread returned by Core.
- *
- * @returns A mutation whose variable identifies the Thread to archive.
- */
-export function useArchiveThread() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationKey: chatKeys.archiveMutation,
-    mutationFn: (input: { workspaceId: string; threadId: string }) =>
-      client.operations['thread.archive'](input),
-    onSuccess: (thread) => {
-      const workspaceId = workspaceIdForOwner(thread.owner);
-      queryClient.setQueryData(chatKeys.thread(workspaceId, thread.id), thread);
-      queryClient.setQueryData<Thread[]>(chatKeys.threads(workspaceId), (threads) =>
-        threads?.map((candidate) => (candidate.id === thread.id ? thread : candidate))
-      );
-      void queryClient.invalidateQueries({ queryKey: chatKeys.navigation(workspaceId) });
-    },
-  });
-}
-
-/**
- * Restore an archived thread to active through the existing Thread update.
- *
- * @returns A mutation whose variable identifies the Thread to restore.
- */
-export function useRestoreThread() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: { workspaceId: string; threadId: string }) =>
-      client.operations['thread.update']({ ...input, status: 'active' }),
-    onSuccess: (thread) => {
-      const workspaceId = workspaceIdForOwner(thread.owner);
-      queryClient.setQueryData(chatKeys.thread(workspaceId, thread.id), thread);
-      queryClient.setQueryData<Thread[]>(chatKeys.threads(workspaceId), (threads) =>
-        threads?.map((candidate) => (candidate.id === thread.id ? thread : candidate))
-      );
-      void queryClient.invalidateQueries({ queryKey: chatKeys.navigation(workspaceId) });
-    },
-  });
-}
-
-/**
- * Interrupt a running turn and cache only the authoritative Turn returned by Core.
- *
- * @returns A mutation whose variable identifies the running Turn to interrupt.
- */
-export function useInterruptTurn() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationKey: chatKeys.interruptMutation,
-    mutationFn: (input: { workspaceId: string; threadId: string; turnId: string }) =>
-      client.operations['turn.interrupt'](input),
-    onSuccess: (turn) => {
-      const workspaceId = workspaceIdForOwner(turn.owner);
-      queryClient.setQueryData<Awaited<ReturnType<CoreClient['operations']['thread.dashboard']>>>(
-        chatKeys.dashboard(workspaceId, turn.threadId),
-        (dashboard) =>
-          dashboard
-            ? {
-                ...dashboard,
-                turns: dashboard.turns.map((candidate) =>
-                  candidate.id === turn.id ? turn : candidate
-                ),
-              }
-            : dashboard
-      );
-    },
-  });
-}
-
-/**
- * Create the ordinary Thread before submitting its first conversation message.
- * Omitted visibility stays the private Assistant default from `thread.create`.
- * New Task passes the public `workspace` value for its new empty provisional Thread.
- *
- * @returns A mutation whose variables retain the original Workspace identity.
- */
+type Origin = { workspaceId: string; draft: ConversationDraft; visibility?: 'workspace' };
 export function useCreateThread() {
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  const [data, setData] = useState<Thread>();
+  const [status, setStatus] = useState('idle');
+  function mutate(
+    input: Origin,
+    source = composerDraftKey(input.workspaceId, 'starter'),
+    created?: (id: string) => void
+  ) {
+    const { workspaceId, draft, visibility } = input;
+    const name = draft.input.trim().split('\n', 1)[0]?.trim().slice(0, 60) || 'Task';
+    setStatus('pending');
+    void changes.send({
+      key: source,
+      words: visibility ? 'the Task was created' : 'the chat was created',
+      refusal: visibility ? "Couldn't create this Task." : "Couldn't start this conversation.",
+      operation: 'thread.create',
+      input: { workspaceId, name, ...(visibility ? { visibility } : {}) },
+      context: input,
+      confirmed: (thread) => {
+        setData(thread);
+        created?.(thread.id);
+      },
+      settled: (state) => {
+        setStatus(state.phase);
+        void cache.invalidateQueries({ queryKey: chatKeys.threads(workspaceId) });
+      },
+    });
+  }
+  return { data, status, mutate };
+}
+
+/** Creation and the first message are independent. A known origin survives a refused message. */
+export function useFirstMessage(
+  workspaceId: string,
+  surface:
+    | { task: true; open: boolean; close: () => void }
+    | { task: false; listed?: readonly { thread: { id: string } }[] }
+) {
+  const { task } = surface;
   const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: async (input: {
-      workspaceId: string;
-      draft: ConversationDraft;
-      visibility?: Parameters<CoreClient['operations']['thread.create']>[0]['visibility'];
-    }) => {
-      const name = input.draft.input.trim().split('\n', 1)[0]?.trim().slice(0, 60) || 'Task';
-      return client.operations['thread.create']({
-        workspaceId: input.workspaceId,
-        name,
-        requestId: input.draft.requestId,
-        ...(input.visibility === undefined ? {} : { visibility: input.visibility }),
+  const navigate = useNavigate();
+  const source = composerDraftKey(workspaceId, task ? 'new-task' : 'starter');
+  const create = useCreateThread();
+  const send = useSendTurn();
+  const { changes } = send;
+  const state = changes.get(source);
+  const active = useRef(source);
+  useLayoutEffect(() => {
+    active.current = source;
+    return () => {
+      active.current = '';
+    };
+  }, [source]);
+  const origin = useRef<{ source: string; threadId: string } | null>(null);
+  useLayoutEffect(() => {
+    if (state?.operation !== 'conversation.submit') return;
+    const submission = state.context as ConversationSubmission | undefined;
+    origin.current = submission ? { source, threadId: submission.threadId } : null;
+  }, [source, state]);
+  useChangeResult(
+    changes,
+    !surface.task || surface.open ? source : undefined,
+    'conversation.submit',
+    ({ destination }) => {
+      if (!destination?.activity) return;
+      if (surface.task) surface.close();
+      navigate(threadPath(destination.receivingWorkspaceId, destination.receivingThreadId), {
+        state: threadRouteState(destination.activity),
       });
-    },
-    onSettled: (_thread, _error, input) => {
-      void queryClient.invalidateQueries({ queryKey: chatKeys.threads(input.workspaceId) });
-    },
-  });
+    }
+  );
+  function start(draft: ConversationDraft) {
+    const first = (threadId: string) => {
+      const immediate =
+        active.current === source &&
+        !surface.task &&
+        !surface.listed?.some((row) => row.thread.id === threadId);
+      const pending = send.mutateAsync(
+        { workspaceId, threadId, draft },
+        {
+          source,
+          open: immediate
+            ? undefined
+            : async ({ receivingWorkspaceId, receivingThreadId }) => {
+                const response = await client.operations['conversation.navigation']({
+                  workspaceId: receivingWorkspaceId,
+                });
+                const row = response.items.find((item) => item.thread.id === receivingThreadId);
+                if (!row) throw new Error('Conversation not listed.');
+                return { receivingWorkspaceId, receivingThreadId, activity: row.activity };
+              },
+        }
+      );
+      if (immediate)
+        navigate(threadPath(workspaceId, threadId), {
+          state: {
+            submissionRequestId: changes.get(composerDraftKey(workspaceId, threadId))?.requestId,
+            threadActivity: 'chat',
+          },
+        });
+      void pending.catch(() => {});
+    };
+    const id = origin.current?.source === source ? origin.current.threadId : undefined;
+    if (id) first(id);
+    else
+      create.mutate(
+        { workspaceId, draft, ...(task ? { visibility: 'workspace' as const } : {}) },
+        source,
+        first
+      );
+  }
+  return { state, changes, start, source };
+}
+
+function useThreadAction(action: 'rename' | 'restore' | 'archive') {
+  const changes = useSentChanges(useCoreClient());
+  const queryClient = useQueryClient();
+  const key = (workspaceId: string, threadId: string) =>
+    threadActionKey(action, workspaceId, threadId);
+  function mutate(input: Address & { name?: string }) {
+    const { workspaceId, threadId } = input;
+    void changes.send({
+      key: key(workspaceId, threadId),
+      words:
+        action === 'archive'
+          ? 'the thread was archived'
+          : action === 'restore'
+            ? 'the thread was restored'
+            : 'the thread was renamed',
+      refusal: `Couldn't ${action} this thread.`,
+      operation: action === 'archive' ? 'thread.archive' : 'thread.update',
+      input: action === 'restore' ? { ...input, status: 'active' as const } : input,
+      confirmed: (thread) => {
+        const id = workspaceIdForOwner(thread.owner);
+        queryClient.setQueryData(chatKeys.thread(id, thread.id), thread);
+        queryClient.setQueryData<Thread[]>(chatKeys.threads(id), (threads) =>
+          threads?.map((row) => (row.id === thread.id ? thread : row))
+        );
+        void queryClient.invalidateQueries({ queryKey: chatKeys.navigation(id) });
+      },
+    });
+  }
+  return {
+    mutate,
+    changes,
+    state: (workspaceId: string, threadId: string) => changes.get(key(workspaceId, threadId)),
+  };
+}
+export function useRenameThread() {
+  return useThreadAction('rename');
+}
+export function useRestoreThread() {
+  return useThreadAction('restore');
+}
+export function useArchiveThread() {
+  return useThreadAction('archive');
+}
+
+export function useInterruptTurn() {
+  const changes = useSentChanges(useCoreClient());
+  const queryClient = useQueryClient();
+  const key = (workspaceId: string, threadId: string, turnId: string) =>
+    changeKey('stop', workspaceId, threadId, turnId);
+  function mutate(input: Address & { turnId: string }) {
+    void changes.send({
+      key: key(input.workspaceId, input.threadId, input.turnId),
+      home: threadHome(input.workspaceId, input.threadId),
+      words: 'the run was stopped',
+      operation: 'turn.interrupt',
+      input,
+      confirmed: (turn) => {
+        const workspaceId = workspaceIdForOwner(turn.owner);
+        queryClient.setQueryData<Awaited<ReturnType<CoreClient['operations']['thread.dashboard']>>>(
+          chatKeys.dashboard(workspaceId, turn.threadId),
+          (dashboard) =>
+            dashboard
+              ? {
+                  ...dashboard,
+                  turns: dashboard.turns.map((candidate) =>
+                    candidate.id === turn.id ? turn : candidate
+                  ),
+                }
+              : dashboard
+        );
+      },
+    });
+  }
+  return {
+    mutate,
+    changes,
+    state: (workspaceId: string, threadId: string, turnId: string) =>
+      changes.get(key(workspaceId, threadId, turnId)),
+  };
 }
 
 export type DecisionItem = Extract<ThreadItem, { type: 'approval-request' | 'user-input-request' }>;
@@ -1748,7 +1831,10 @@ export function useDecisionItem(
   };
 }
 
-type DecisionCommand = { id: string; requestId: string; itemId: string; rowId?: string } & (
+export function decisionKey(workspaceId: string, threadId: string, id: string) {
+  return changeKey('decision', workspaceId, threadId, id);
+}
+type DecisionCommand = { id: string; itemId: string; rowId?: string } & (
   | {
       operation: 'approval.respond';
       turnId: string;
@@ -1759,8 +1845,8 @@ type DecisionCommand = { id: string; requestId: string; itemId: string; rowId?: 
   | { operation: 'pending-request.withdraw' }
 );
 
-function recordedDecision(command: DecisionCommand) {
-  switch (command.operation) {
+function recordedDecision(operation: ChangeSnapshot['operation']) {
+  switch (operation) {
     case 'question.answer':
       return 'Answers submitted.';
     case 'approval.respond':
@@ -1791,99 +1877,39 @@ export function usePendingRequestDecision(
   const client = useCoreClient();
   const cache = useQueryClient();
   const scope = { workspaceId, threadId };
-  const generation = accountGeneration();
-  const mutationKey = ['pending-request', workspaceId, threadId, generation];
-  const commands = useMutationState({
-    filters: { mutationKey, exact: true },
-    select: ({ state }) => ({
-      command: state.variables as DecisionCommand,
-      status: state.status,
-      error: state.error,
-    }),
-  });
-  const refresh = async () => {
-    if (generation !== accountGeneration()) return;
+  const changes = useSentChanges(client);
+  async function refresh() {
     await Promise.all(
-      [chatKeys.dashboard(workspaceId, threadId), ['attention', workspaceId]].map((queryKey) =>
-        cache.invalidateQueries({ queryKey })
-      )
+      [
+        chatKeys.dashboard(workspaceId, threadId),
+        ['attention', workspaceId],
+        ['settings', 'vault-grant-requests', workspaceId, threadId],
+      ].map((queryKey) => cache.invalidateQueries({ queryKey }, { throwOnError: true }))
     );
-  };
-  const mutation = useMutation({
-    mutationKey,
-    retry: false,
-    mutationFn: async (command: DecisionCommand) => {
-      const { operation, id, requestId } = command;
-      switch (operation) {
-        case 'approval.respond':
-          return client.operations[operation]({
-            ...scope,
-            requestId,
-            approvalRequestId: id,
-            turnId: command.turnId,
-            decision: command.decision,
-          });
-        case 'question.answer':
-          return client.operations[operation]({
-            ...scope,
-            requestId,
-            userInputRequestId: id,
-            answers: command.answers,
-          });
-        case 'pending-request.withdraw':
-          return client.operations[operation]({ ...scope, requestId, pendingRequestId: id });
-      }
-    },
-    onSettled: async (_, error, command) => {
-      if (generation !== accountGeneration()) return;
-      if (!error) onResult?.({ kind: 'recorded', message: recordedDecision(command) });
-      else if (error instanceof ApiCallError && [401, 403].includes(error.status))
-        onResult?.({ kind: 'denied', message: 'Access denied.' });
-      else if (error instanceof ApiCallError && error.status === 409)
-        onResult?.({
-          kind: 'stale',
-          message: 'This request is no longer current. Refresh to check its status.',
-        });
-      else
-        onResult?.({
-          kind: 'unknown',
-          message: 'Could not confirm the decision. Check its status before trying again.',
-        });
-      await Promise.all([
-        refresh(),
-        ...[
-          chatKeys.navigation(workspaceId),
-          ['settings', 'vault-grant-requests', workspaceId, threadId],
-          chatKeys.items(workspaceId, threadId),
-          timelineKey(workspaceId, threadId),
-          ['thread-timeline-items', workspaceId, threadId],
-        ].map((queryKey) => cache.invalidateQueries({ queryKey })),
-      ]);
-    },
-  });
+  }
   function statusFor(selection: string) {
-    const last = commands.findLast(
-      ({ command }) => command?.itemId === selection || command?.rowId === selection
-    );
-    if (last?.status === 'success') return recordedDecision(last.command);
-    if (last?.status === 'pending') return 'Checking request status…';
+    const last = changes
+      .read()
+      .findLast(
+        (entry) =>
+          entry.reference === changeKey(workspaceId, threadId, selection) ||
+          (entry.context as DecisionCommand | undefined)?.itemId === selection
+      );
+    if (last?.phase === 'confirmed') return recordedDecision(last.operation);
+    if (last?.phase === 'sending' || last?.phase === 'checking') return 'Checking request status…';
     return undefined;
   }
   function controls(item: DecisionItem, row?: HumanAttentionRow) {
     const id = decisionRequestId(item);
-    const latest = commands.findLast(({ command }) => command?.id === id);
-    const pending = latest?.status === 'pending';
-    const failed = latest?.status === 'error';
-    const refused =
-      failed &&
-      latest.error instanceof ApiCallError &&
-      latest.error.status >= 400 &&
-      latest.error.status < 500 &&
-      latest.error.status !== 408;
+    const key = decisionKey(workspaceId, threadId, id);
+    const latest = changes.get(key);
+    const pending = latest?.phase === 'sending' || latest?.phase === 'checking';
+    const failed = latest?.phase === 'unknown' || latest?.phase === 'checking';
+    const refused = latest?.phase === 'refused' && !latest.notSent;
     const approval = item.type === 'approval-request';
     const state = dashboard?.pendingRequests?.find((entry) => entry.requestId === id);
     const effect = state?.approvalEffect;
-    const command = latest?.command;
+    const command = latest?.context as DecisionCommand | undefined;
     const action =
       command?.operation === 'approval.respond'
         ? command.decision
@@ -1929,7 +1955,7 @@ export function usePendingRequestDecision(
           : approval
             ? 'This decision was refused.'
             : 'Your answer was refused.';
-      if (latest?.status === 'success') return recordedDecision(latest.command);
+      if (latest?.phase === 'confirmed') return recordedDecision(latest.operation);
       if (
         approval &&
         (state.canRespond !== true || (!offered('grant_approval') && !offered('deny_approval')))
@@ -1960,23 +1986,81 @@ export function usePendingRequestDecision(
           : action === 'denied'
             ? offered('deny_approval')
             : !secret && offered('answer_question'));
-    const send = (next: DecisionCommand) => {
+    const identity = () => ({ id, itemId: item.id, rowId: row?.id });
+    function send(next: DecisionCommand) {
       if (
-        generation !== accountGeneration() ||
         unavailable ||
         holdReason ||
-        (failed && (!mayRetry || next !== command))
+        pending ||
+        failed ||
+        (secret && next.operation === 'question.answer')
       )
         return;
-      if (
-        !cache.isMutating({
-          mutationKey,
-          predicate: ({ state }) => (state.variables as DecisionCommand)?.id === id,
-        })
-      )
-        mutation.mutate(next);
-    };
-    const identity = () => ({ id, itemId: item.id, rowId: row?.id, requestId: createRequestId() });
+      const settled = (result: ChangeSnapshot) => {
+        if (result.notSent) return;
+        if (result.phase === 'confirmed')
+          onResult?.({
+            kind: 'recorded',
+            message: recordedDecision(next.operation) ?? 'Decision recorded.',
+          });
+        else if (result.phase === 'refused' && (result.status === 401 || result.status === 403))
+          onResult?.({ kind: 'denied', message: 'Access denied.' });
+        else if (result.phase === 'refused' && result.status === 409)
+          onResult?.({
+            kind: 'stale',
+            message: 'This request is no longer current. Refresh to check its status.',
+          });
+        void refresh().catch(() => {});
+        for (const queryKey of [
+          chatKeys.navigation(workspaceId),
+          chatKeys.items(workspaceId, threadId),
+          timelineKey(workspaceId, threadId),
+          ['thread-timeline-items', workspaceId, threadId],
+        ])
+          void cache.invalidateQueries({ queryKey });
+      };
+      const spec = {
+        key,
+        home: threadHome(workspaceId, threadId),
+        settled,
+        context:
+          next.operation === 'question.answer'
+            ? { ...identity(), operation: next.operation }
+            : next,
+        reference: changeKey(workspaceId, threadId, row?.id ?? item.id),
+      };
+      switch (next.operation) {
+        case 'approval.respond':
+          void changes.send({
+            ...spec,
+            words: 'your decision was recorded',
+            operation: next.operation,
+            input: {
+              ...scope,
+              turnId: next.turnId,
+              approvalRequestId: id,
+              decision: next.decision,
+            },
+          });
+          break;
+        case 'question.answer':
+          void changes.send({
+            ...spec,
+            words: 'your answers arrived',
+            operation: next.operation,
+            input: { ...scope, userInputRequestId: id, answers: next.answers },
+          });
+          break;
+        case 'pending-request.withdraw':
+          void changes.send({
+            ...spec,
+            words: 'the request was withdrawn',
+            operation: next.operation,
+            input: { ...scope, pendingRequestId: id },
+          });
+          break;
+      }
+    }
     const respond = (decision: 'granted' | 'denied') => {
       if (decision === 'granted' && !availableApprovalEffect(effect).effect) return;
       send({
@@ -1994,8 +2078,11 @@ export function usePendingRequestDecision(
       effect,
       unavailable,
       hold,
-      refresh: unavailable || failed ? refresh : undefined,
-      retry: mayRetry && command ? () => send(command) : undefined,
+      refresh: unavailable ? refresh : undefined,
+      outcome:
+        failed || (latest?.phase === 'refused' && latest.notSent)
+          ? { changes, state: latest, refresh, allowRepeat: mayRetry }
+          : undefined,
       approve: approval && offered('grant_approval') ? () => respond('granted') : undefined,
       deny: approval && offered('deny_approval') ? () => respond('denied') : undefined,
       onWithdraw:

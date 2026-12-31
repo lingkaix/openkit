@@ -1,15 +1,26 @@
 import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { deferred } from '../../test/deferred';
 import { boardDefaults } from '../../test/goal-fixtures';
 import { coreFailure } from '../../test/operation-failure';
+import {
+  leaveChange,
+  leaveLabel,
+  lookLabel,
+  repeatChange,
+  repeatLabel,
+  unknownOutcome,
+} from '../../test/sent-change';
+import { advanceAccountGeneration } from '../account/generation';
 import { useWorkspaceStore } from '../workspace-store';
 import { chatKeys } from './data';
+import { timelineFixture } from './timeline/tw4fix2-fixture';
 
 const PERSISTENT_NAV_QUERY = '(min-width: 800px)';
 const WORKSPACE_ID = 'ws_019a0000-0000-7000-8000-000000000101';
@@ -408,12 +419,14 @@ async function openDesktopNewTask(user: User) {
 }
 
 /** Opens New Goal from the current Workspace group's ⋯ menu. */
-async function openDesktopNewGoal(user: User) {
+async function openDesktopNewGoal(user: User, workspace?: string) {
   const navigation = await screen.findByRole('navigation', {
     name: 'Primary workspace navigation',
   });
   // B2: New Goal lives in the current Workspace group's ⋯ menu until the B3 Composer.
-  const [options] = await within(navigation).findAllByRole('button', { name: / options$/ });
+  const options = workspace
+    ? await within(navigation).findByRole('button', { name: `${workspace} options` })
+    : (await within(navigation).findAllByRole('button', { name: / options$/ }))[0];
   await user.click(options!);
   await user.click(await screen.findByRole('menuitem', { name: 'New Goal' }));
   return await screen.findByRole('dialog', { name: 'New Goal' });
@@ -480,7 +493,7 @@ describe('P3 Assistant composer', () => {
     expect(screen.queryByRole('combobox', { name: /Sandbox/ })).not.toBeInTheDocument();
   });
 
-  it('freezes an uncertain Thread send and checks it with the same request after reconnect', async () => {
+  it('freezes an uncertain Thread send and repeats the same request after reconnect', async () => {
     const user = userEvent.setup();
     const submitConversation = vi
       .fn()
@@ -500,9 +513,7 @@ describe('P3 Assistant composer', () => {
     await user.type(input, 'Check this after reconnecting');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      "We couldn't confirm OpenKit received this. Check."
-    );
+    expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.message);
     expect(input).toBeDisabled();
     // Discard draft is in this menu.
     expect(
@@ -510,23 +521,16 @@ describe('P3 Assistant composer', () => {
     ).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Check' }));
+    const original = structuredClone(submitConversation.mock.calls[0]!);
+    await repeatChange(user);
 
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
-    const first = submitConversation.mock.calls[0]?.[0];
-    const retry = submitConversation.mock.calls[1]?.[0];
-    expect(retry).toEqual(
-      expect.objectContaining({
-        input: first.input,
-        targetRef: first.targetRef,
-        requestId: first.requestId,
-      })
-    );
+    expect(submitConversation.mock.calls[1]).toEqual(original);
     await waitFor(() => expect(input).toHaveValue(''));
   });
 
   it.each([1024, 390])(
-    'keeps dictated text out of a Thread draft while Check is still pending at %dpx',
+    'keeps dictated text out of a Thread draft during a repeat at %dpx',
     async (width) => {
       setViewportWidth(width);
       const savedMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
@@ -587,17 +591,14 @@ describe('P3 Assistant composer', () => {
         expect(await screen.findByRole('button', { name: 'Voice input' })).toBeEnabled();
         await user.type(input, 'Original send');
         await user.click(screen.getByRole('button', { name: 'Send message' }));
-        expect(await screen.findByRole('alert')).toHaveTextContent(
-          "We couldn't confirm OpenKit received this. Check."
-        );
+        expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.message);
         expect(screen.queryByRole('button', { name: 'Voice input' })).not.toBeInTheDocument();
         expect(input).toBeDisabled();
 
-        await user.click(screen.getByRole('button', { name: 'Check' }));
+        const original = structuredClone(submitConversation.mock.calls[0]!);
+        await repeatChange(user);
         await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
-        expect(submitConversation.mock.calls[1]?.[0]).toEqual(
-          submitConversation.mock.calls[0]?.[0]
-        );
+        expect(submitConversation.mock.calls[1]).toEqual(original);
         expect(submitConversation.mock.calls[0]?.[0]).toEqual(
           expect.objectContaining({ input: 'Original send' })
         );
@@ -610,8 +611,8 @@ describe('P3 Assistant composer', () => {
           await waitFor(() => expect(transcribe).toHaveBeenCalledTimes(1));
           await screen.findByRole('button', { name: 'Voice input' });
         }
-        const duringCheck = (input as HTMLTextAreaElement).value;
-        expect(duringCheck).toBe('Original send');
+        const duringRepeat = (input as HTMLTextAreaElement).value;
+        expect(duringRepeat).toBe('Original send');
         expect(transcribe).not.toHaveBeenCalled();
 
         await act(async () => resolveRetry(response));
@@ -629,7 +630,7 @@ describe('P3 Assistant composer', () => {
     }
   );
 
-  it('shows an uncertain starter send and checks it with the same request after reconnect', async () => {
+  it('shows an uncertain starter send and repeats the same request after reconnect', async () => {
     const user = userEvent.setup();
     const createThread = vi.fn().mockResolvedValue(threadRecord(ASSISTANT_THREAD_ID, 'Assistant'));
     const submitConversation = vi
@@ -651,9 +652,7 @@ describe('P3 Assistant composer', () => {
     await user.type(input, 'Start this after reconnecting');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      "We couldn't confirm OpenKit received this. Check."
-    );
+    expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.message);
     expect(input).toBeDisabled();
     // Discard draft is in this menu.
     expect(
@@ -661,22 +660,15 @@ describe('P3 Assistant composer', () => {
     ).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Check' }));
+    const original = structuredClone(submitConversation.mock.calls[0]!);
+    await repeatChange(user);
 
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
-    const first = submitConversation.mock.calls[0]?.[0];
-    const retry = submitConversation.mock.calls[1]?.[0];
-    expect(retry).toEqual(
-      expect.objectContaining({
-        input: first.input,
-        targetRef: first.targetRef,
-        requestId: first.requestId,
-      })
-    );
-    expect(createThread.mock.calls.length).toBeGreaterThan(0);
-    for (const call of createThread.mock.calls) {
-      expect(call[0].requestId).toBe(first.requestId);
-    }
+    expect(submitConversation.mock.calls[1]).toEqual(original);
+    expect(createThread).toHaveBeenCalledTimes(1);
+    expect(createThread.mock.calls[0]![0].requestId).toEqual(expect.any(String));
+    expect(createThread.mock.calls[0]![0].requestId).not.toBe(original[0].requestId);
+    expect(original[0].threadId).toBe(ASSISTANT_THREAD_ID);
     await waitFor(() =>
       expect(screen.getByLabelText('Location')).toHaveTextContent(
         `/w/${WORKSPACE_ID}/t/${ASSISTANT_THREAD_ID}`
@@ -684,64 +676,58 @@ describe('P3 Assistant composer', () => {
     );
   });
 
-  it.each([1024, 390])(
-    'keeps the starter draft locked while its exact Check is pending at %dpx',
-    async (width) => {
-      setViewportWidth(width);
-      const user = userEvent.setup();
-      let resolveRetry!: (value: ReturnType<typeof chatResponse>) => void;
-      const createThread = vi
-        .fn()
-        .mockResolvedValue(threadRecord(ASSISTANT_THREAD_ID, 'Assistant'));
-      const submitConversation = vi
-        .fn()
-        .mockRejectedValueOnce(new TypeError('fetch failed'))
-        .mockImplementationOnce(
-          () =>
-            new Promise<ReturnType<typeof chatResponse>>((resolve) => {
-              resolveRetry = resolve;
-            })
-        );
-      renderAt(
-        '/new',
-        makeClient({
-          navigation: [navigationRow(ASSISTANT_THREAD_ID, 'Assistant', 'chat')],
-          createThread,
-          submitConversation,
-        })
+  it.each([1024, 390])('keeps the starter draft locked during a repeat at %dpx', async (width) => {
+    setViewportWidth(width);
+    const user = userEvent.setup();
+    let resolveRetry!: (value: ReturnType<typeof chatResponse>) => void;
+    const createThread = vi.fn().mockResolvedValue(threadRecord(ASSISTANT_THREAD_ID, 'Assistant'));
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockImplementationOnce(
+        () =>
+          new Promise<ReturnType<typeof chatResponse>>((resolve) => {
+            resolveRetry = resolve;
+          })
       );
+    renderAt(
+      '/new',
+      makeClient({
+        navigation: [navigationRow(ASSISTANT_THREAD_ID, 'Assistant', 'chat')],
+        createThread,
+        submitConversation,
+      })
+    );
 
-      const input = await screen.findByRole('textbox', { name: 'Message' });
-      await user.type(input, 'Original send');
-      await user.click(screen.getByRole('button', { name: 'Send message' }));
-      expect(await screen.findByRole('alert')).toHaveTextContent(
-        "We couldn't confirm OpenKit received this. Check."
-      );
+    const input = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(input, 'Original send');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.message);
 
-      await user.click(screen.getByRole('button', { name: 'Check' }));
-      await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+    const original = structuredClone(submitConversation.mock.calls[0]!);
+    await repeatChange(user);
+    await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+    expect(submitConversation.mock.calls[1]).toEqual(original);
+    await user.type(input, ' additional unsent text');
+    expect(input).toHaveValue('Original send');
+    // Discard draft is in this menu.
+    expect(
+      screen.getByRole('button', { name: 'Add artifact or upload attachment' })
+    ).toBeDisabled();
 
-      await user.type(input, ' additional unsent text');
-      expect(input).toHaveValue('Original send');
-      // Discard draft is in this menu.
-      expect(
-        screen.getByRole('button', { name: 'Add artifact or upload attachment' })
-      ).toBeDisabled();
-
-      resolveRetry(
-        chatResponse(ASSISTANT_THREAD_ID, ASSISTANT_THREAD_ID, ASSISTANT_TARGET.targetRef)
-      );
-      await waitFor(() =>
-        expect(screen.getByLabelText('Location')).toHaveTextContent(
-          `/w/${WORKSPACE_ID}/t/${ASSISTANT_THREAD_ID}`
-        )
-      );
-      expect(await screen.findByRole('textbox', { name: 'Message' })).toHaveValue('');
-    }
-  );
+    resolveRetry(
+      chatResponse(ASSISTANT_THREAD_ID, ASSISTANT_THREAD_ID, ASSISTANT_TARGET.targetRef)
+    );
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location')).toHaveTextContent(
+        `/w/${WORKSPACE_ID}/t/${ASSISTANT_THREAD_ID}`
+      )
+    );
+    expect(await screen.findByRole('textbox', { name: 'Message' })).toHaveValue('');
+  });
 
   it.each([1024, 390])(
-    'keeps dictated text out of the frozen starter draft during Check at %dpx',
+    'keeps dictated text out of the frozen starter draft during a repeat at %dpx',
     async (width) => {
       setViewportWidth(width);
       const savedMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
@@ -803,15 +789,12 @@ describe('P3 Assistant composer', () => {
         expect(await screen.findByRole('button', { name: 'Voice input' })).toBeEnabled();
         await user.type(input, 'Original send');
         await user.click(screen.getByRole('button', { name: 'Send message' }));
-        expect(await screen.findByRole('alert')).toHaveTextContent(
-          "We couldn't confirm OpenKit received this. Check."
-        );
+        expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.message);
         expect(screen.queryByRole('button', { name: 'Voice input' })).not.toBeInTheDocument();
-        await user.click(screen.getByRole('button', { name: 'Check' }));
+        const original = structuredClone(submitConversation.mock.calls[0]!);
+        await repeatChange(user);
         await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
-        expect(submitConversation.mock.calls[1]?.[0]).toEqual(
-          submitConversation.mock.calls[0]?.[0]
-        );
+        expect(submitConversation.mock.calls[1]).toEqual(original);
         const voice = screen.queryByRole<HTMLButtonElement>('button', { name: 'Voice input' });
         if (voice && !voice.disabled) {
           await user.click(voice);
@@ -819,7 +802,7 @@ describe('P3 Assistant composer', () => {
           await waitFor(() => expect(transcribe).toHaveBeenCalledTimes(1));
           await screen.findByRole('button', { name: 'Voice input' });
         }
-        const duringCheck = (input as HTMLTextAreaElement).value;
+        const duringRepeat = (input as HTMLTextAreaElement).value;
         await act(async () => resolveRetry(response));
         await waitFor(() =>
           expect(screen.getByLabelText('Location')).toHaveTextContent(
@@ -827,7 +810,7 @@ describe('P3 Assistant composer', () => {
           )
         );
         expect(await screen.findByRole('textbox', { name: 'Message' })).toHaveValue('');
-        expect(duringCheck).toBe('Original send');
+        expect(duringRepeat).toBe('Original send');
       } finally {
         await act(async () => resolveRetry(response));
         if (savedMediaDevices) Object.defineProperty(navigator, 'mediaDevices', savedMediaDevices);
@@ -836,6 +819,34 @@ describe('P3 Assistant composer', () => {
       }
     }
   );
+
+  it('keeps the draft editable when starting the conversation is refused', async () => {
+    const user = userEvent.setup();
+    const createThread = vi
+      .fn()
+      .mockRejectedValue(await coreFailure(409, 'stale', 'Private refusal'));
+    const submitConversation = vi.fn();
+    renderAt('/new', makeClient({ navigation: [], createThread, submitConversation }));
+    const input = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(input, 'Start a conversation');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    const alert = await screen.findByRole('alert');
+    expect.soft(alert).toHaveTextContent("Couldn't start this conversation.");
+    expect.soft(document.body).not.toHaveTextContent('Check the recipient and model');
+    await user.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(input).toHaveValue('Start a conversation');
+    await user.type(input, ' today');
+    expect(input).toHaveValue('Start a conversation today');
+    expect(createThread).toHaveBeenCalledOnce();
+    const first = createThread.mock.calls[0]![0].requestId;
+    expect(first).toEqual(expect.any(String));
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    await waitFor(() => expect(createThread).toHaveBeenCalledTimes(2));
+    const next = createThread.mock.calls[1]![0].requestId;
+    expect(next).toEqual(expect.any(String));
+    expect(next).not.toBe(first);
+    expect(submitConversation).not.toHaveBeenCalled();
+  });
 
   it('sends the edited starter draft after a definite refusal', async () => {
     const user = userEvent.setup();
@@ -894,6 +905,131 @@ describe('P3 Assistant composer', () => {
     );
     expect(await screen.findByRole('textbox', { name: 'Message' })).toHaveValue('');
   });
+
+  it.each(['confirmed', 'lost answer', 'Look again finds the note', 'the catch-up read fails'])(
+    'trying an earlier note again leaves the message that the person is writing: %s',
+    async (outcome) => {
+      const user = userEvent.setup();
+      const fixture = timelineFixture(WORKSPACE_ID, DRAFT_THREAD_ID);
+      const note = fixture.detail(fixture.message(RUNNING_TURN_ID, 'Earlier note'));
+      note.steer = { state: 'not-delivered', requestId: 'original-note', reason: 'steer_busy' };
+      const run = fixture.run(1, RUNNING_TURN_ID, [note], 0, {
+        status: 'running',
+        completedAt: null,
+        durationMs: null,
+      });
+      const check =
+        outcome === 'Look again finds the note' || outcome === 'the catch-up read fails';
+      // With no anchor in the URL a long unread tail keeps the Task on its catch-up window.
+      const opening = check
+        ? { catchUpAnchor: { turnId: RUNNING_TURN_ID, itemId: note.id }, afterCursor: 'more' }
+        : {};
+      const timeline = vi.fn().mockResolvedValue(fixture.page([run], opening));
+      const steer = vi.fn();
+      if (outcome === 'confirmed') steer.mockResolvedValue({ delivery: 'accepted' });
+      else steer.mockRejectedValue(new TypeError('Failed to fetch'));
+      const submitConversation = vi.fn();
+      const target = {
+        ...NEW_TASK_TARGET,
+        targetRef: 'running-worker',
+        kind: 'running-worker',
+        threadId: DRAFT_THREAD_ID,
+        activeTurnId: RUNNING_TURN_ID,
+        steerAvailability: 'available',
+        steerUnavailableReason: null,
+      };
+      const client = makeClient({
+        navigation: [navigationRow(DRAFT_THREAD_ID, 'Task draft', 'task')],
+        dashboard: vi.fn().mockResolvedValue(fixture.dashboard([run])),
+        targetsRead: vi.fn().mockResolvedValue({
+          workspaceId: WORKSPACE_ID,
+          threadId: DRAFT_THREAD_ID,
+          defaultTargetRef: target.targetRef,
+          targets: [target],
+        }),
+        steer,
+        submitConversation,
+      });
+      renderAt(`/w/${WORKSPACE_ID}/t/${DRAFT_THREAD_ID}`, {
+        ...client,
+        operations: { ...client.operations, 'thread.timeline': timeline },
+      });
+      await screen.findByRole('button', { name: 'Retry' });
+      await user.type(screen.getByRole('textbox', { name: 'Message' }), 'My next message');
+      const file = new File(['notes'], 'notes.txt', { type: 'text/plain' });
+      Object.defineProperty(file, 'slice', {
+        value: () => ({ arrayBuffer: async () => new TextEncoder().encode('notes').buffer }),
+      });
+      await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
+      await user.upload(screen.getByLabelText('Attach files'), file);
+      function expectDraft() {
+        const box = screen.getByRole('textbox', { name: 'Message' });
+        expect(box).toHaveValue('My next message');
+        expect(box).toBeEnabled();
+        expect(box).not.toHaveAttribute('readonly');
+        expect(screen.getByRole('button', { name: 'Remove file notes.txt' })).toBeEnabled();
+      }
+      expectDraft();
+      const reads = timeline.mock.calls.length;
+      await user.click(screen.getByRole('button', { name: 'Retry' }));
+      await waitFor(() =>
+        expect(steer).toHaveBeenCalledWith(
+          expect.objectContaining({
+            turnId: RUNNING_TURN_ID,
+            threadId: DRAFT_THREAD_ID,
+            input: 'Earlier note',
+            requestId: expect.any(String),
+          })
+        )
+      );
+      const unknown = "We don't know if the Worker received your note.";
+      if (check) {
+        expect(await screen.findByText(unknown)).toBeVisible();
+        expectDraft();
+        const displayed = {
+          workspaceId: WORKSPACE_ID,
+          threadId: DRAFT_THREAD_ID,
+          anchor: { kind: 'catch-up' },
+        };
+        expect(timeline).toHaveBeenCalledWith(expect.objectContaining(displayed));
+        const requestId = steer.mock.calls[0]![0].requestId;
+        const accepted = fixture.detail(fixture.message(RUNNING_TURN_ID, 'Earlier note'));
+        accepted.steer = { state: 'accepted', requestId, reason: null };
+        const updated = fixture.page([{ ...run, narrative: [note, accepted] }], opening);
+        const look = screen.getByRole('button', { name: lookLabel });
+        const before = timeline.mock.calls.length;
+        timeline.mockImplementation(async (input) => {
+          if (input.anchor?.kind !== 'catch-up') return fixture.page([run]);
+          if (outcome === 'the catch-up read fails') throw new TypeError('Failed to fetch');
+          return updated;
+        });
+        fireEvent.click(look);
+        await waitFor(() =>
+          expect(timeline.mock.calls.slice(before).map(([input]) => input)).toContainEqual(
+            expect.objectContaining(displayed)
+          )
+        );
+        if (outcome === 'the catch-up read fails') {
+          expect(await screen.findByText(/Couldn't check just now/)).toBeVisible();
+          expect(screen.getByText(unknown)).toBeVisible();
+          expect(screen.getByRole('button', { name: repeatLabel })).toBeEnabled();
+          expect(screen.getByRole('button', { name: leaveLabel })).toBeEnabled();
+        } else {
+          await waitFor(() => expect(screen.queryByText(unknown)).toBeNull());
+        }
+      } else if (outcome === 'lost answer') {
+        expect(await screen.findByText(unknown)).toBeVisible();
+        expectDraft();
+        await leaveChange(user);
+        expect(screen.queryByText(unknown)).toBeNull();
+      } else {
+        await waitFor(() => expect(timeline.mock.calls.length).toBeGreaterThan(reads));
+      }
+      expectDraft();
+      expect(steer).toHaveBeenCalledOnce();
+      expect(submitConversation).not.toHaveBeenCalled();
+    }
+  );
 
   it('delivers a refused new-Turn message to a running Task only when the person presses Steer', async () => {
     const user = userEvent.setup();
@@ -1404,7 +1540,7 @@ describe('P3 New Task dialog', () => {
     expect(submitConversation.mock.calls[0]![0]).not.toHaveProperty('reasoningEffort');
   });
 
-  it('does not retarget a picked warm Worker when it disappears on refresh, preserves uncertain Check identity, and requires deliberate reselection', async () => {
+  it('does not retarget a picked warm Worker when it disappears on refresh, and requires deliberate reselection', async () => {
     const user = userEvent.setup();
     const warmWorker = {
       ...NEW_TASK_TARGET,
@@ -1471,7 +1607,7 @@ describe('P3 New Task dialog', () => {
     );
   });
 
-  it('preserves the uncertain Check targetRef and requestId even if the picked warm Worker vanishes on refresh', async () => {
+  it('preserves the target and request on repeat even if the picked warm Worker vanishes on refresh', async () => {
     const user = userEvent.setup();
     const warmWorker = {
       ...NEW_TASK_TARGET,
@@ -1512,23 +1648,54 @@ describe('P3 New Task dialog', () => {
     await user.click(within(dialog).getByRole('button', { name: 'Codex Agent' }));
     await user.click(within(dialog).getByRole('button', { name: 'Start Task' }));
 
-    const checkButton = await within(dialog).findByRole('button', { name: 'Check' });
+    await within(dialog).findByText(unknownOutcome.message);
+    const original = structuredClone(submitConversation.mock.calls[0]!);
     catalog = {
       ...catalog,
       targets: [ASSISTANT_TARGET, NEW_TASK_TARGET],
     };
     await queryClient.invalidateQueries();
 
-    await user.click(checkButton);
+    await repeatChange(user, within(dialog));
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
-    expect(submitConversation.mock.calls[0]![0]).toEqual(submitConversation.mock.calls[1]![0]);
+    expect(submitConversation.mock.calls[1]).toEqual(original);
     expect(submitConversation.mock.calls[1]![0]).toMatchObject({
       input: 'Run nightly check',
       targetRef: warmWorker.targetRef,
     });
   });
 
-  it('freezes an uncertain New Task start and checks it with the same request after reconnect', async () => {
+  it('a started Task opens from the dialog that was opened again', async () => {
+    const user = userEvent.setup();
+    const createThread = vi.fn().mockResolvedValue(threadRecord(DRAFT_THREAD_ID, 'Task draft'));
+    const submitConversation = vi
+      .fn()
+      .mockResolvedValue(
+        chatResponse(DRAFT_THREAD_ID, RECEIVING_THREAD_ID, NEW_TASK_TARGET.targetRef)
+      );
+    let listed = false;
+    const navigationOperation = vi.fn(async () => ({
+      items: listed ? [navigationRow(RECEIVING_THREAD_ID, 'Receiving task', 'task')] : [],
+    }));
+    renderAt('/needs-you', makeClient({ navigationOperation, createThread, submitConversation }));
+    const dialog = within(await openDesktopNewTask(user));
+    await user.type(dialog.getByRole('textbox', { name: 'Brief' }), 'Prepare launch');
+    await user.click(dialog.getByRole('button', { name: 'Start Task' }));
+    await dialog.findByText(/The task started, but OpenKit couldn't open it/);
+    await user.click(dialog.getByRole('button', { name: 'Close New Task' }));
+    const reopened = within(await openDesktopNewTask(user));
+    listed = true;
+    await user.click(await reopened.findByRole('button', { name: 'Try again' }));
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location').textContent).toBe(
+        `/w/${WORKSPACE_ID}/t/${RECEIVING_THREAD_ID}`
+      )
+    );
+    expect(createThread).toHaveBeenCalledOnce();
+    expect(submitConversation).toHaveBeenCalledOnce();
+  });
+
+  it('freezes an uncertain New Task start and repeats the same request after reconnect', async () => {
     const user = userEvent.setup();
     const createThread = vi.fn().mockResolvedValue(threadRecord(DRAFT_THREAD_ID, 'Task draft'));
     const submitConversation = vi
@@ -1551,24 +1718,16 @@ describe('P3 New Task dialog', () => {
     await user.type(brief, 'Start this after reconnecting');
     await user.click(within(dialog).getByRole('button', { name: 'Start Task' }));
 
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
-      "We couldn't confirm OpenKit received this. Check."
-    );
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(unknownOutcome.message);
+    expect(within(dialog).queryByRole('button', { name: 'Look again' })).toBeNull();
     expect(brief).toBeDisabled();
     expect(within(dialog).getByRole('button', { name: 'Start Task' })).toBeDisabled();
 
-    await user.click(within(dialog).getByRole('button', { name: 'Check' }));
+    const original = structuredClone(submitConversation.mock.calls[0]!);
+    await repeatChange(user, within(dialog));
 
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
-    const first = submitConversation.mock.calls[0]?.[0];
-    const retry = submitConversation.mock.calls[1]?.[0];
-    expect(retry).toEqual(
-      expect.objectContaining({
-        input: first.input,
-        targetRef: first.targetRef,
-        requestId: first.requestId,
-      })
-    );
+    expect(submitConversation.mock.calls[1]).toEqual(original);
     expect(createThread).toHaveBeenCalledTimes(1);
     await waitFor(() =>
       expect(screen.getByLabelText('Location')).toHaveTextContent(
@@ -1577,7 +1736,7 @@ describe('P3 New Task dialog', () => {
     );
   });
 
-  it('checks an uncertain New Task with the original Sandbox revision after reconnect refresh', async () => {
+  it('repeats an uncertain New Task with the original Sandbox revision after reconnect refresh', async () => {
     const user = userEvent.setup();
     const shared = sharedEnvironment();
     const environmentItems = [shared];
@@ -1619,9 +1778,7 @@ describe('P3 New Task dialog', () => {
     );
     await user.click(within(dialog).getByRole('button', { name: 'Start Task' }));
 
-    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
-      "We couldn't confirm OpenKit received this. Check."
-    );
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(unknownOutcome.message);
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(1));
     const first = submitConversation.mock.calls[0]?.[0];
     expect(first.workerStorageChoice).toMatchObject({ expectedRevision: 4 });
@@ -1631,11 +1788,12 @@ describe('P3 New Task dialog', () => {
     window.dispatchEvent(new Event('online'));
     await waitFor(() => expect(workerEnvironmentList).toHaveBeenCalledTimes(2));
 
-    await user.click(within(dialog).getByRole('button', { name: 'Check' }));
+    const original = structuredClone(submitConversation.mock.calls[0]!);
+    await repeatChange(user, within(dialog));
 
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
     const retry = submitConversation.mock.calls[1]?.[0];
-    expect(retry).toEqual(first);
+    expect(submitConversation.mock.calls[1]).toEqual(original);
     expect(retry.workerStorageChoice).toMatchObject({ expectedRevision: 4 });
   });
 
@@ -1704,6 +1862,62 @@ describe('P3 New Goal dialog', () => {
     await waitFor(() =>
       expect(goalCreate).toHaveBeenCalledWith(expect.objectContaining({ intent }))
     );
+  });
+
+  it('a Goal whose answer was lost opens after the dialog was closed and opened again', async () => {
+    const user = userEvent.setup();
+    const created = goalView('Plan the launch');
+    const goalCreate = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValue(created);
+    renderAt('/needs-you', makeClient({ goalCreate, goal: created }));
+    const dialog = within(await openDesktopNewGoal(user));
+    await user.type(dialog.getByRole('textbox', { name: 'Goal intent' }), 'Plan the launch');
+    await user.click(dialog.getByRole('button', { name: 'Create Goal' }));
+    await dialog.findByText(unknownOutcome.goal);
+    const first = structuredClone(goalCreate.mock.calls[0]!);
+    expect(first[0]).toMatchObject({ intent: 'Plan the launch', requestId: expect.any(String) });
+    await user.click(dialog.getByRole('button', { name: 'Close New Goal' }));
+    const reopened = within(await openDesktopNewGoal(user));
+    expect(await reopened.findByText(unknownOutcome.goal)).toBeVisible();
+    expect(reopened.getByRole('textbox', { name: 'Goal intent' })).toHaveValue('Plan the launch');
+    expect(goalCreate).toHaveBeenCalledOnce();
+    await repeatChange(user, reopened);
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location').textContent).toBe(
+        `/w/${WORKSPACE_ID}/t/${GOAL_THREAD_ID}`
+      )
+    );
+    expect(goalCreate).toHaveBeenCalledTimes(2);
+    expect(goalCreate.mock.calls[1]).toEqual(first);
+    const fresh = within(await openDesktopNewGoal(user));
+    expect(fresh.getByRole('textbox', { name: 'Goal intent' })).toHaveValue('');
+    expect(fresh.getByRole('button', { name: 'Create Goal' })).toBeDisabled();
+  });
+
+  it('a late answer does not take a person to the new Goal', async () => {
+    const user = userEvent.setup();
+    const created = goalView('Plan the launch');
+    advanceAccountGeneration();
+    const pending = deferred<typeof created>();
+    const goalCreate = vi.fn().mockReturnValue(pending.promise);
+    renderAt('/needs-you', makeClient({ goalCreate, goal: created }));
+    const dialog = within(await openDesktopNewGoal(user));
+    await user.type(dialog.getByRole('textbox', { name: 'Goal intent' }), 'Plan the launch');
+    await user.click(dialog.getByRole('button', { name: 'Create Goal' }));
+    await waitFor(() => expect(goalCreate).toHaveBeenCalledOnce());
+    await user.click(dialog.getByRole('button', { name: 'Close New Goal' }));
+    await user.click(screen.getByRole('button', { name: 'Knowledge' }));
+    const canLeave = () => window.dispatchEvent(new Event('beforeunload', { cancelable: true }));
+    expect(screen.getByLabelText('Location').textContent).toBe('/knowledge');
+    expect(canLeave()).toBe(false);
+    await act(async () => pending.resolve(created));
+    await waitFor(() => expect(canLeave()).toBe(true));
+    const fresh = within(await openDesktopNewGoal(user));
+    expect(fresh.getByRole('textbox', { name: 'Goal intent' })).toHaveValue('');
+    expect(screen.getByLabelText('Location').textContent).toBe('/knowledge');
+    expect(goalCreate).toHaveBeenCalledOnce();
   });
 
   it('creates a Goal from the Goals list and opens the new Goal', async () => {
@@ -1927,7 +2141,7 @@ describe('P3 review: Assistant admission', () => {
     expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
   });
 
-  it('keeps the Assistant brief when classification is missing and retries that read', async () => {
+  it('opens the accepted Assistant message by retrying only the missing classification read', async () => {
     const user = userEvent.setup();
     const rows = {
       current: [navigationRow(ASSISTANT_THREAD_ID, 'Assistant', 'chat')],
@@ -1951,8 +2165,8 @@ describe('P3 review: Assistant admission', () => {
     await user.click(screen.getByRole('button', { name: 'Send message' }));
 
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('The server did not classify that thread.');
-    expect(input).toHaveValue('Hand off this work');
+    expect(alert).toHaveTextContent("OpenKit couldn't open that conversation. Try again.");
+    expect(input).toHaveValue('');
     expect(submitConversation).toHaveBeenCalledTimes(1);
     expect(createThread).toHaveBeenCalledTimes(1);
     const requestId = submitConversation.mock.calls[0]?.[0]?.requestId;
@@ -2033,8 +2247,7 @@ describe('P3 review: New Task admission and Workspace scope', () => {
     );
     expect(within(dialog).getByRole('textbox', { name: 'Brief' })).toHaveValue('Ship the notes');
 
-    const alert = await screen.findByRole('alert');
-    await user.click(within(alert).getByRole('button', { name: 'Check' }));
+    await repeatChange(user, within(dialog));
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
     expect(
       screen.queryByRole('dialog', { name: 'Share selected files with Worker' })
@@ -2205,7 +2418,7 @@ describe('P3 review: New Task admission and Workspace scope', () => {
 });
 
 describe('P3 review: New Goal Workspace scope', () => {
-  it('drops a failed Goal intent when the Workspace changes', async () => {
+  it('keeps the uncertain Goal in its own Workspace when the person switches back', async () => {
     const user = userEvent.setup();
     const goalCreate = vi
       .fn()
@@ -2236,6 +2449,12 @@ describe('P3 review: New Goal Workspace scope', () => {
     expect(goalCreate.mock.calls[1]?.[0]?.requestId).not.toBe(
       goalCreate.mock.calls[0]?.[0]?.requestId
     );
+    const original = await openDesktopNewGoal(user, 'Alpha');
+    expect(await within(original).findByText(unknownOutcome.goal)).toBeVisible();
+    expect(within(original).getByRole('textbox', { name: 'Goal intent' })).toHaveValue(
+      'Keep Alpha'
+    );
+    expect(goalCreate).toHaveBeenCalledTimes(2);
   });
 
   it('does not open a Goal after the Workspace changes during create', async () => {

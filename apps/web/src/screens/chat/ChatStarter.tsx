@@ -1,34 +1,26 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
-import { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { ConversationLoadMore } from '../../app/Sidebar';
-import {
-  Composer,
-  type ComposerDraft,
-  EmptyState,
-  InlineAlert,
-  ListRow,
-  Skeleton,
-} from '../../primitives';
+import { held } from '../../app/sent-change';
+import { Composer, EmptyState, InlineAlert, ListRow, Skeleton } from '../../primitives';
 import { useAccountCredentials, useAccountIdentity } from '../account/session';
 import { useArtifacts } from '../artifacts/data';
 import {
+  conversationDraft,
   threadPath,
   threadRouteState,
   useComposerWorkerEnvironments,
   useConversationNavigation,
   useConversationTargets,
-  useCreateThread,
   useCurrentWorkspaceId,
-  useSendTurn,
+  useFirstMessage,
   useWorkspaceAcceptsChanges,
   useWorkspaces,
 } from './data';
-import { sendFailure } from './timeline/degraded';
-import { composerDraftKey } from './timeline/draft-undo';
 import { SendFailure } from './timeline/SendState';
-import { composerVoice } from './voice';
+import { composerVoice, voiceKey } from './voice';
 
 /**
  * Chat starter (WP-4, board 01) — the usable workbench first screen.
@@ -48,208 +40,18 @@ export function ChatStarter() {
   const navigation = useConversationNavigation(workspaceId);
   const targets = useConversationTargets(workspaceId);
   const artifacts = useArtifacts(workspaceId);
-  const create = useCreateThread();
-  const send = useSendTurn();
-  const currentWorkspace = useRef(workspaceId);
-  currentWorkspace.current = workspaceId;
-  const mounted = useRef(true);
   const workerEnvironments = useComposerWorkerEnvironments(workspaceId, null);
   const client = useCoreClient();
-  const [startPending, setStartPending] = useState(false);
-  const [retryRequestId, setRetryRequestId] = useState<string | null>(null);
-  const startInFlight = useRef(false);
-  const [routeFailure, setRouteFailure] = useState<{
-    workspaceId: string;
-    requestId: string;
-    receivingWorkspaceId: string;
-    receivingThreadId: string;
-    message: string;
-  } | null>(null);
-  const [commandFailure, setCommandFailure] = useState<{
-    workspaceId: string;
-    draft: ComposerDraft;
-    error: unknown;
-    checking: boolean;
-    threadId?: string;
-  } | null>(null);
   const { failed: disconnected, retry: retryConnection } = useConnection();
-  const failureKind =
-    commandFailure?.workspaceId === workspaceId
-      ? sendFailure(
-          commandFailure.error,
-          commandFailure.threadId ? commandFailure.draft.targetRef : undefined,
-          commandFailure.checking
-        ).kind
-      : null;
   const conversations = navigation.data ?? [];
   // Retry the read that prevented authorized Workspace resolution, never navigation with a null ID.
   const recentRead = workspaces.isError ? workspaces : navigation;
   const workspaceUnavailable = !workspaceId && workspaces.isSuccess;
-  useEffect(() => {
-    mounted.current = true;
-    return () => {
-      mounted.current = false;
-    };
-  }, []);
-
-  /**
-   * Starts a chat in the current workspace.
-   *
-   * @param draft - The exact first-message request retained for visible retry.
-   */
-  async function openReceivingThread(
-    receivingWorkspaceId: string,
-    receivingThreadId: string,
-    requestId: string,
-    originWorkspaceId: string
-  ) {
-    let listed: Awaited<ReturnType<(typeof client.operations)['conversation.navigation']>>;
-    try {
-      listed = await client.operations['conversation.navigation']({
-        workspaceId: receivingWorkspaceId,
-      });
-    } catch (error) {
-      if (!mounted.current || currentWorkspace.current !== originWorkspaceId) return false;
-      setRouteFailure({
-        workspaceId: originWorkspaceId,
-        requestId,
-        receivingWorkspaceId,
-        receivingThreadId,
-        message: "OpenKit couldn't open that conversation. Try again.",
-      });
-      throw error;
-    }
-    if (!mounted.current || currentWorkspace.current !== originWorkspaceId) return false;
-    const item = listed.items.find((row) => row.thread.id === receivingThreadId);
-    if (!item) {
-      setRouteFailure({
-        workspaceId: originWorkspaceId,
-        requestId,
-        receivingWorkspaceId,
-        receivingThreadId,
-        message: 'The server did not classify that thread.',
-      });
-      throw new Error('The server did not classify that thread.');
-    }
-    setRouteFailure(null);
-    navigate(threadPath(receivingWorkspaceId, receivingThreadId), {
-      state: threadRouteState(item.activity),
-    });
-    return true;
-  }
-
-  async function retryClassification() {
-    const pending = routeFailure;
-    if (!pending || pending.workspaceId !== workspaceId) return;
-    try {
-      await openReceivingThread(
-        pending.receivingWorkspaceId,
-        pending.receivingThreadId,
-        pending.requestId,
-        pending.workspaceId
-      );
-    } catch {
-      // The classification error stays visible. This retry does not submit again.
-    }
-  }
-
-  const createdThreadId =
-    commandFailure?.workspaceId === workspaceId ? commandFailure.threadId : undefined;
-  const checkingSubmission = failureKind === 'unknown' && !!createdThreadId;
-
-  function recordCommandFailure(
-    origin: string,
-    draft: ComposerDraft,
-    error: unknown,
-    threadId?: string
-  ) {
-    if (!mounted.current || currentWorkspace.current !== origin) return;
-    setCommandFailure({
-      workspaceId: origin,
-      draft,
-      error,
-      threadId,
-      checking: failureKind === 'unknown' && threadId === createdThreadId,
-    });
-  }
-
-  async function startAdmitted(draft: ComposerDraft) {
-    if (!workspaceId) return;
-    const original = commandFailure?.draft;
-    const exactDraft =
-      failureKind === 'unknown' && original?.requestId === draft.requestId ? original : draft;
-    const origin = workspaceId;
-    // A missing or failed navigation read is not proof that the Workspace has no Assistant.
-    if (!navigation.isSuccess) {
-      throw new Error('Assistant navigation is not ready.');
-    }
-    setCommandFailure(null);
-    // The origin always comes from Core: a private thread.create opens the caller's Assistant
-    // Timeline (the existing one, or a new one). Navigation rows never pick it. A shared chat row
-    // is refused (assistant_timeline_required), and a newer private Knowledge Manager Thread is
-    // also a private chat row but another entry path (thread_entry_path_mismatch).
-    const threadId =
-      createdThreadId ??
-      (
-        await create.mutateAsync({ workspaceId: origin, draft: exactDraft }).catch((error) => {
-          recordCommandFailure(origin, exactDraft, error);
-          throw error;
-        })
-      ).id;
-    if ((navigation.data ?? []).some((row) => row.thread.id === threadId)) {
-      // A listed Timeline: follow wherever Core accepted the request.
-      const response = await send
-        .mutateAsync({
-          workspaceId: origin,
-          threadId,
-          draft: exactDraft,
-          checking: checkingSubmission,
-        })
-        .catch((error) => {
-          recordCommandFailure(origin, exactDraft, error, threadId);
-          throw error;
-        });
-      if (!mounted.current || currentWorkspace.current !== origin) return;
-      await openReceivingThread(
-        response.receivingWorkspaceId,
-        response.receivingThreadId,
-        exactDraft.requestId,
-        origin
-      );
-      return;
-    }
-    // A Timeline that is not listed yet: open it now and show the submission there.
-    const submission = send.mutateAsync({
-      workspaceId: origin,
-      threadId,
-      draft: exactDraft,
-      checking: checkingSubmission,
-    });
-    if (mounted.current && currentWorkspace.current === origin) {
-      navigate(threadPath(origin, threadId), {
-        state: { submissionRequestId: exactDraft.requestId, threadActivity: 'chat' },
-      });
-    }
-    // Keep failure observable through the mutation cache after this Composer unmounts.
-    await submission;
-  }
-
-  async function start(draft: ComposerDraft) {
-    if (!acceptsChanges || startInFlight.current) return;
-    startInFlight.current = true;
-    const unknownRetry =
-      failureKind === 'unknown' && commandFailure?.draft.requestId === draft.requestId;
-    if (unknownRetry) setRetryRequestId(draft.requestId);
-    setStartPending(true);
-    try {
-      await startAdmitted(draft);
-    } finally {
-      startInFlight.current = false;
-      if (unknownRetry) setRetryRequestId(null);
-      if (mounted.current) setStartPending(false);
-    }
-  }
-
+  const { state, changes, start, source } = useFirstMessage(workspaceId ?? '', {
+    task: false,
+    listed: navigation.data,
+  });
+  const draft = conversationDraft(state);
   return (
     <div className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-6 py-10">
       <div>
@@ -259,71 +61,70 @@ export function ChatStarter() {
         </p>
       </div>
 
-      {commandFailure?.workspaceId === workspaceId ? (
-        <SendFailure
-          error={commandFailure.error}
-          targetRef={commandFailure.threadId ? commandFailure.draft.targetRef : undefined}
-          checking={commandFailure.checking}
-          requestId={commandFailure.draft.requestId}
-          onRetry={() =>
-            void start(commandFailure.draft).catch(() => {
-              /* The command owns its error. */
-            })
-          }
-          onEdit={() => document.querySelector<HTMLTextAreaElement>('textarea')?.focus()}
-        />
-      ) : null}
-      {routeFailure?.workspaceId === workspaceId ? (
-        <InlineAlert message={routeFailure.message} onRetry={() => void retryClassification()} />
-      ) : null}
-
-      {acceptsChanges ? <AssistantGuidance catalog={targets.data} /> : null}
-      <Composer
-        draftKey={composerDraftKey(workspaceId ?? '', 'starter')}
-        variant="assistant"
-        holdSubmit={
-          !acceptsChanges || !workspaceId || disconnected || targets.isError
-            ? undefined
-            : navigation.isSuccess
-              ? undefined
-              : navigation.isError
-                ? "Couldn't load the Assistant."
-                : 'Checking the Assistant.'
+      <ChangeStatus changes={changes} state={changes.get(voiceKey(workspaceId))} refused={null} />
+      <SendFailure
+        state={state}
+        changes={changes}
+        onEdit={() =>
+          document.querySelector<HTMLTextAreaElement>('textarea[name="message"],textarea')?.focus()
         }
-        fileWorkspaceLabel={
-          workspaces.data?.find((workspace) => workspace.id === workspaceId)?.name
-        }
-        targetCatalog={targets.data ?? null}
-        artifacts={(artifacts.data ?? []).map((artifact) => ({
-          id: artifact.id,
-          version: artifact.version,
-          label: artifact.title,
-        }))}
-        workerEnvironments={workerEnvironments}
-        disabledReason={
-          !acceptsChanges
-            ? 'This Workspace is archived, read only.'
-            : disconnected
-              ? 'OpenKit needs a connection.'
-              : targets.isError
-                ? "Couldn't load conversation agents."
-                : undefined
-        }
-        cancelledRequestId={failureKind === 'stopped' ? commandFailure?.draft.requestId : undefined}
-        frozenRequestId={
-          failureKind === 'unknown'
-            ? commandFailure?.draft.requestId
-            : (retryRequestId ??
-              (routeFailure?.workspaceId === workspaceId ? routeFailure.requestId : undefined))
-        }
-        isSubmitting={startPending}
-        voice={composerVoice({
-          client,
-          workspaceId,
-          catalog: targets.data,
-        })}
-        onSubmit={start}
+        openingError="OpenKit couldn't open that conversation. Try again."
       />
+      {acceptsChanges ? <AssistantGuidance catalog={targets.data} /> : null}
+      {!workspaceId && !workspaces.isError ? (
+        <Skeleton lines={3} />
+      ) : (
+        <Composer
+          key={source}
+          draftKey={source}
+          variant="assistant"
+          holdSubmit={
+            !acceptsChanges || !workspaceId || disconnected || targets.isError
+              ? undefined
+              : navigation.isSuccess
+                ? undefined
+                : navigation.isError
+                  ? "Couldn't load the Assistant."
+                  : 'Checking the Assistant.'
+          }
+          fileWorkspaceLabel={
+            workspaces.data?.find((workspace) => workspace.id === workspaceId)?.name
+          }
+          targetCatalog={targets.data ?? null}
+          artifacts={(artifacts.data ?? []).map((artifact) => ({
+            id: artifact.id,
+            version: artifact.version,
+            label: artifact.title,
+          }))}
+          workerEnvironments={workerEnvironments}
+          disabledReason={
+            !acceptsChanges
+              ? 'This Workspace is archived, read only.'
+              : disconnected
+                ? 'OpenKit needs a connection.'
+                : targets.isError
+                  ? "Couldn't load conversation agents."
+                  : undefined
+          }
+          initialDraft={draft}
+          frozen={held(state) || !!state?.opening}
+          completedRequestId={
+            state?.phase === 'confirmed' && state.operation === 'conversation.submit'
+              ? state.requestId
+              : undefined
+          }
+          onDiscard={() => changes.dismiss(source)}
+          voice={composerVoice({
+            client,
+            workspaceId,
+            catalog: targets.data,
+          })}
+          onSubmit={(draft) => {
+            if (workspaceId && navigation.isSuccess) start(draft);
+            return false;
+          }}
+        />
+      )}
 
       <section className="flex flex-col gap-2">
         <p className="text-eyebrow font-bold tracking-eyebrow text-fg-muted">Recent</p>

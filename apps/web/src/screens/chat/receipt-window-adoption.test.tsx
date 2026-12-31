@@ -422,8 +422,9 @@ describe('thread-level banner truth and bounded mutations', () => {
       expect(input.itemIds!.length).toBeLessThanOrEqual(200);
       expect(input.itemIds!.every((id) => displayed.has(id))).toBe(true);
     }
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['thread-read-state', WS, THREAD, USER] });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: chatKeys.navigation(WS) });
+    const reads = invalidate.mock.calls.map(([filters]) => filters);
+    expect(reads).toContainEqual({ queryKey: ['thread-read-state', WS, THREAD, USER] });
+    expect(reads).toContainEqual({ queryKey: chatKeys.navigation(WS) });
     // The transport's next read still says unread. Acknowledgement is not optimistic membership.
     expect(observed.ids().has(items[204]!.id)).toBe(true);
   });
@@ -450,11 +451,15 @@ describe('thread-level banner truth and bounded mutations', () => {
     await screen.findByRole('button', { name: /Mark read/i });
     await userEvent.setup().click(screen.getByRole('button', { name: /Mark read/i }));
     await waitFor(() => expect(f.mark).toHaveBeenCalledTimes(1));
-    expect(f.mark.mock.calls[0]![0]).toEqual({ workspaceId: WS, threadId: THREAD });
-    expect(f.mark.mock.calls[0]![0]).not.toHaveProperty('itemIds');
-    await waitFor(() =>
-      expect(invalidate).toHaveBeenCalledWith({ queryKey: ['thread-read-state', WS, THREAD, USER] })
+    expect(f.mark).toHaveBeenCalledWith(
+      { workspaceId: WS, threadId: THREAD },
+      { requestId: expect.any(String) }
     );
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: chatKeys.navigation(WS) });
+    expect(f.mark.mock.calls[0]![0]).not.toHaveProperty('itemIds');
+    await waitFor(() => {
+      const reads = invalidate.mock.calls.map(([filters]) => filters);
+      expect(reads).toContainEqual({ queryKey: ['thread-read-state', WS, THREAD, USER] });
+      expect(reads).toContainEqual({ queryKey: chatKeys.navigation(WS) });
+    });
   });
 });

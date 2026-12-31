@@ -13,6 +13,8 @@ import {
   useSendTurn,
 } from '../screens/chat/data';
 import { useWorkspaceStore } from '../screens/workspace-store';
+import { deferred } from '../test/deferred';
+import { repeatChange, unknownOutcome } from '../test/sent-change';
 import { AppShell } from './AppShell';
 import { AssistantRoute } from './AssistantRoute';
 import { CoreClientProvider } from './core-client';
@@ -272,7 +274,7 @@ describe('B2 sidebar structure (DESIGN.md §3.1)', () => {
   });
 });
 
-/** Sends one pending Chat reply through the shared submit mutation. */
+/** Send a Chat reply and keep its answer pending. */
 function Submit() {
   const send = useSendTurn();
   return (
@@ -283,7 +285,6 @@ function Submit() {
           workspaceId: WS,
           threadId: CHAT,
           draft: {
-            requestId: 'nav',
             input: 'Hi',
             targetRef: 'internal-role:assistant',
             artifactRefs: [],
@@ -295,7 +296,7 @@ function Submit() {
     </button>
   );
 }
-/** Renames, archives and restores one Task through the shared lifecycle mutations. */
+/** Start each pending Task operation through its own hook. */
 function Lifecycle() {
   const rename = useRenameThread();
   const archive = useArchiveThread();
@@ -625,20 +626,21 @@ describe('B2 group ⋯ menu', () => {
 });
 
 describe('B2 top block, account and settings', () => {
+  const assistant = {
+    id: CHAT,
+    owner: { kind: 'workspace', workspaceId: PERSONAL },
+    name: 'Assistant',
+    preview: 'History',
+    status: 'active',
+    visibility: 'private',
+    privateOwnerUserId: OWNER,
+    entryPath: 'conversation',
+    createdAt: '2026-10-16T00:00:00.000Z',
+    updatedAt: '2026-10-16T00:00:00.000Z',
+  } as const;
+
   it('opens the Personal Assistant without a message', async () => {
-    const thread = {
-      id: CHAT,
-      owner: { kind: 'workspace', workspaceId: PERSONAL },
-      name: 'Assistant',
-      preview: 'History',
-      status: 'active',
-      visibility: 'private',
-      privateOwnerUserId: OWNER,
-      entryPath: 'conversation',
-      createdAt: '2026-10-16T00:00:00.000Z',
-      updatedAt: '2026-10-16T00:00:00.000Z',
-    };
-    const create = vi.fn().mockResolvedValue(thread);
+    const create = vi.fn().mockResolvedValue(assistant);
     const { client } = renderSidebar({ operations: { 'thread.create': create } });
     const user = userEvent.setup();
     await user.click(
@@ -654,6 +656,60 @@ describe('B2 top block, account and settings', () => {
     });
     expect(client.operations['conversation.submit']).not.toHaveBeenCalled();
     expect(client.operations['turn.start']).not.toHaveBeenCalled();
+  });
+
+  it('opens the Personal Assistant when the person returns to a lost answer and sends the same request again', async () => {
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValue(assistant);
+    const { client } = renderSidebar({ operations: { 'thread.create': create } });
+    const user = userEvent.setup();
+    const nav = within(await primaryNavigation());
+    await user.click(await nav.findByRole('button', { name: 'Personal Assistant' }));
+    await screen.findByText(unknownOutcome.assistant);
+    expect(screen.queryByRole('button', { name: 'Look again' })).toBeNull();
+    const first = structuredClone(create.mock.calls[0]!);
+    expect(first[0]).toEqual({
+      workspaceId: PERSONAL,
+      name: 'Assistant',
+      requestId: expect.any(String),
+    });
+    await user.click(nav.getByRole('button', { name: 'Knowledge' }));
+    expect(screen.getByLabelText('Location').textContent).toBe('/knowledge');
+    await user.click(nav.getByRole('button', { name: 'Personal Assistant' }));
+    await screen.findByText(unknownOutcome.assistant);
+    expect(create).toHaveBeenCalledOnce();
+    await repeatChange(user);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[1]).toEqual(first);
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location').textContent).toBe(`/w/${PERSONAL}/t/${CHAT}`)
+    );
+    expect(client.operations['conversation.submit']).not.toHaveBeenCalled();
+    expect(client.operations['turn.start']).not.toHaveBeenCalled();
+  });
+
+  it('keeps Knowledge open when the Personal Assistant answers after the person has left', async () => {
+    const pending = deferred<typeof assistant>();
+    const create = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(assistant);
+    const personal: Row[] = [];
+    renderSidebar({ rows: { [PERSONAL]: personal }, operations: { 'thread.create': create } });
+    const user = userEvent.setup();
+    const nav = within(await primaryNavigation());
+    await user.click(await nav.findByRole('button', { name: 'Personal' }));
+    await user.click(nav.getByRole('button', { name: 'Personal Assistant' }));
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    await user.click(nav.getByRole('button', { name: 'Knowledge' }));
+    expect(screen.getByLabelText('Location').textContent).toBe('/knowledge');
+    personal.push(threadRow(CHAT, 'Assistant', 'chat', { thread: assistant }));
+    await act(async () => pending.resolve(assistant));
+    expect(await threadLink('Assistant')).toBeVisible();
+    expect(screen.getByLabelText('Location').textContent).toBe('/knowledge');
+    await user.click(nav.getByRole('button', { name: 'Personal Assistant' }));
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location').textContent).toBe(`/w/${PERSONAL}/t/${CHAT}`)
+    );
   });
 
   it('opens New from its button and from ⌃N', async () => {

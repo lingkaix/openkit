@@ -4,6 +4,7 @@ import {
   ProtocolValidationError,
   parseWorkspaceSharingError,
 } from '@openkit/core-client';
+import { allocateEntityId } from '@openkit/protocol';
 import {
   focusManager,
   QueryClient,
@@ -24,11 +25,11 @@ import {
   writeNotifyOnCompletion,
 } from '../../app/notification-prefs';
 import { AppRoutes } from '../../app/routes';
+import { sentChanges } from '../../app/sent-change';
 import { useThemeStore } from '../../app/theme-store';
 import { Composer } from '../../primitives';
 import { deferred } from '../../test/deferred';
 import { coreFailure } from '../../test/operation-failure';
-import { sendFailure } from '../chat/timeline/degraded';
 import { claimCrossTabToast } from '../chat/timeline/toast-broadcast';
 import { isConfigUnknownOutcome } from '../settings/config-draft';
 import { useWorkspaceStore } from '../workspace-store';
@@ -3113,9 +3114,10 @@ function DraftPage({
   );
 }
 
-function pageWithDraft(browser = true) {
+function pageWithDraft(browser = true, operations: ClientOverrides['operations'] = {}) {
   let visit!: AccountVisit;
   const { client, listAuthorizedWorkspaces } = makeClient({
+    operations,
     signOut: vi.fn().mockResolvedValue({ success: true }),
   });
   render(
@@ -3280,7 +3282,8 @@ describe('one account per visit', () => {
   });
 
   it('distinguishes a local refusal from a write that left the browser', async () => {
-    const page = pageWithDraft(false);
+    const submit = vi.fn();
+    const page = pageWithDraft(false, { 'conversation.submit': submit });
     await screen.findByRole('button', { name: 'signOut' });
     const visit = page.visit;
     const reply = deferred<Response>();
@@ -3296,15 +3299,43 @@ describe('one account per visit', () => {
     await screen.findByRole('form', { name: /account access/i });
     const refused = await write();
     expect(send).toHaveBeenCalledTimes(1);
-    expect(sendFailure(refused)).toEqual({
-      kind: 'refused',
-      message: 'Request not sent. Check which account is signed in and try again.',
+    const changes = sentChanges(page.client);
+    const press = (threadId: string) =>
+      changes.send({
+        key: threadId,
+        operation: 'conversation.submit',
+        words: 'Send',
+        input: {
+          workspaceId: PRODUCT_WORKSPACES.items[0].workspace.id,
+          threadId,
+          targetRef: 'internal-role:assistant',
+          input: 'First message',
+          artifactRefs: [],
+        },
+      });
+    submit.mockRejectedValueOnce(refused);
+    expect(await press(allocateEntityId('th'))).toMatchObject({
+      phase: 'refused',
+      reason: 'Request not sent. Check which account is signed in and try again.',
     });
-    expect(sendFailure(refused, undefined, true).kind).toBe('unknown');
     expect(isConfigUnknownOutcome(refused)).toBe(false);
+
+    const threadId = allocateEntityId('th');
+    submit.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockRejectedValueOnce(refused);
+    expect((await press(threadId))?.phase).toBe('unknown');
+    const pending = structuredClone(submit.mock.calls[1]!);
+    expect(pending[0].requestId).toEqual(expect.any(String));
+    expect(await changes.repeat(threadId)).toMatchObject({
+      phase: 'unknown',
+      requestId: pending[0].requestId,
+    });
+    expect(submit.mock.calls[2]).toEqual(pending);
+
     reply.resolve(Response.json({}));
     const sent = await first;
-    expect(sendFailure(sent).kind).toBe('unknown');
+    submit.mockRejectedValueOnce(sent);
+    expect((await press(allocateEntityId('th')))?.phase).toBe('unknown');
+    expect(send).toHaveBeenCalledTimes(1);
     expect(isConfigUnknownOutcome(sent)).toBe(true);
   });
 

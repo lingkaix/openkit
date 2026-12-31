@@ -1,6 +1,7 @@
 import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
+import { changeKey, threadHome, useSentChanges } from '../../app/sent-change';
 import { useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 
 /** Query keys for the selected-Workspace Workspace changes projection. */
@@ -85,25 +86,30 @@ export function useReviewComparisonScope(workspaceId: string | null, reviewId: s
   });
 }
 
-/** @returns Mutation that records one Workspace Sync review decision. */
-export function useSubmitWorkspaceSyncReviewDecision() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: (input: {
-      workspaceId: string;
-      reviewId: string;
-      decision: WorkspaceSyncReviewDecision;
-    }) =>
-      client.operations['sync.review-decide']({
-        workspaceId: input.workspaceId,
-        reviewId: input.reviewId,
-        ...{
-          decision: input.decision,
-          requestId: createRequestId(),
-        },
-      }),
-    retry: false,
-  });
+/** The same review can be decided from either the Turn or Workspace changes. */
+export function useReviewDecision(workspaceId: string, threadId?: string) {
+  const home = threadId ? threadHome(workspaceId, threadId) : changeKey('reviews', workspaceId);
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  const key = (id: string) => changeKey('review', workspaceId, id);
+  function decide(reviewId: string, decision: WorkspaceSyncReviewDecision) {
+    void changes.send({
+      key: key(reviewId),
+      home,
+      operation: 'sync.review-decide',
+      words: 'your review was recorded',
+      input: { workspaceId, reviewId, decision },
+      confirmed: () => {
+        for (const queryKey of [
+          workspaceSyncKeys.projection(workspaceId),
+          ['turn-changes', workspaceId],
+          ['attention', workspaceId],
+        ])
+          void cache.invalidateQueries({ queryKey });
+      },
+    });
+  }
+  return { home, changes, decide, state: (id: string) => changes.get(key(id)) };
 }
 
 /** @returns Mutation that records one Workspace recovery decision. */

@@ -3,11 +3,20 @@ import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
 import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useCoreClient } from '../../app/core-client';
 import { operationFailure } from '../../app/operation-failure';
+import {
+  changeKey,
+  held,
+  threadHome,
+  useChangeResult,
+  useSentChanges,
+} from '../../app/sent-change';
 import { useAccountVisit } from '../account/AccountScope';
 import { accountGeneration } from '../account/generation';
 import { useAccountCredentials, useAccountIdentity } from '../account/session';
+import { decisionKey, threadPath, threadRouteState } from '../chat/data';
 import { workspaceKeys } from '../workspace/data';
 import {
   type GoalAgentChoice,
@@ -136,107 +145,128 @@ export function useGoalView(workspaceId: string | null, threadId: string) {
     refetchIntervalInBackground: false,
   });
 }
-export interface CreateGoalResult {
-  readonly view: GoalView;
-  readonly permissionGrantFailed: boolean;
+type Intent = Omit<OperationInput<'goal.intent.revise'>, 'requestId'>;
+type NewGoal = { intent: string; delegation?: GoalDelegationProposal };
+function intentKey(workspaceId: string, goalId: string) {
+  return changeKey('goal.intent.revise', workspaceId, goalId);
 }
 
-/**
- * Creates a Goal without delegation first so Core assigns the authoritative Goal ID, then applies
- * any explicitly chosen Coordinator permission via `goal.intent.revise` using Core's returned ID.
- * If the permission step fails, returns the created Goal view with `permissionGrantFailed: true`
- * so the caller opens the Goal and directs the person to grant permission on the page.
- */
-export async function createGoalWithOptionalPermission(
-  client: CoreClient,
-  input: {
-    readonly workspaceId: string;
-    readonly intent: string;
-    readonly originThreadId?: string;
-    readonly createRequestId: string;
-    readonly reviseRequestId: string;
-    readonly delegation?: GoalDelegationProposal;
-  }
-): Promise<CreateGoalResult> {
-  const created = await client.operations['goal.create']({
-    workspaceId: input.workspaceId,
-    requestId: input.createRequestId,
-    intent: input.intent,
-    ...(input.originThreadId ? { originThreadId: input.originThreadId } : {}),
-  });
-  const goal = created.goal;
-  if (!goal || !input.delegation) {
-    return { view: created, permissionGrantFailed: false };
-  }
-  if (!goal.goalId) {
-    return { view: created, permissionGrantFailed: true };
-  }
-  try {
-    const revised = await client.operations['goal.intent.revise']({
-      workspaceId: input.workspaceId,
-      threadId: goal.threadId,
-      goalId: goal.goalId,
-      intent: goal.intent,
-      expectedRevision: goal.intentRevision,
-      delegation: withGoalContainer(input.delegation, input.workspaceId, goal.goalId),
-      requestId: input.reviseRequestId,
-    });
-    return { view: revised, permissionGrantFailed: false };
-  } catch {
-    return { view: created, permissionGrantFailed: true };
-  }
-}
-
-/** Two-step Goal creation with stable retry identity so repeats never create a second Goal. */
-export function useCreateGoal(workspaceId: string, originThreadId?: string) {
-  const client = useCoreClient();
+export function useGoalChanges(workspaceId: string, threadId: string, goalId: string) {
+  const changes = useSentChanges(useCoreClient());
   const cache = useQueryClient();
-  const createSlot = useRef<{ signature: string; id: string } | null>(null);
-  const reviseSlot = useRef<{ signature: string; id: string } | null>(null);
-  return useMutation({
-    mutationFn: async (input: {
-      readonly intent: string;
-      readonly delegation?: GoalDelegationProposal;
-    }): Promise<CreateGoalResult> => {
-      const createSignature = JSON.stringify({
-        workspaceId,
-        intent: input.intent,
-        originThreadId,
-      });
-      if (createSlot.current?.signature !== createSignature) {
-        createSlot.current = { signature: createSignature, id: createRequestId() };
-      }
-      const reviseSignature = JSON.stringify({
-        workspaceId,
-        intent: input.intent,
-        originThreadId,
-        delegation: input.delegation,
-      });
-      if (reviseSlot.current?.signature !== reviseSignature) {
-        reviseSlot.current = { signature: reviseSignature, id: createRequestId() };
-      }
-      return createGoalWithOptionalPermission(client, {
-        workspaceId,
-        intent: input.intent,
-        ...(originThreadId ? { originThreadId } : {}),
-        createRequestId: createSlot.current.id,
-        reviseRequestId: reviseSlot.current.id,
-        ...(input.delegation ? { delegation: input.delegation } : {}),
-      });
-    },
-    onSuccess: (result) => {
-      createSlot.current = null;
-      reviseSlot.current = null;
-      if (result.view.goal) {
-        cache.setQueryData(goalKeys.view(workspaceId, result.view.goal.threadId), result.view);
-      }
-    },
-  });
+  const view = goalKeys.view(workspaceId, threadId);
+  const refresh = () => cache.invalidateQueries({ queryKey: view });
+  const state = changes.get(intentKey(workspaceId, goalId));
+  function revise(input: Intent, onSuccess: () => void, onConflict: () => void) {
+    void changes.send({
+      operation: 'goal.intent.revise',
+      key: intentKey(input.workspaceId, input.goalId),
+      words: input.delegation ? 'the Coordinator received the permission' : 'the Goal was changed',
+      input,
+      confirmed: (result) => {
+        cache.setQueryData(view, result);
+        onSuccess();
+        void refresh();
+      },
+      settled: (result) => {
+        if (result.phase === 'refused' && result.code === 'revision_conflict') onConflict();
+      },
+    });
+  }
+  function approval(id: string, turnId: string) {
+    const key = decisionKey(workspaceId, threadId, id);
+    return {
+      state: changes.get(key),
+      decide: (decision: 'granted' | 'denied') =>
+        void changes.send({
+          key,
+          home: threadHome(workspaceId, threadId),
+          operation: 'approval.respond',
+          words: 'your decision was recorded',
+          input: { workspaceId, threadId, approvalRequestId: id, turnId, decision },
+          confirmed: refresh,
+        }),
+    };
+  }
+  const creationPermissionRefused = state?.phase === 'refused' && state.reference === 'goal.create';
+  return { changes, state, revise, approval, creationPermissionRefused };
 }
 
-type Command =
-  | Exclude<keyof typeof GOAL_OPERATION_DEFINITIONS, 'goal.read' | 'goal.graph' | 'goal.create'>
-  | 'approval.respond';
+export function useCreateGoal(
+  workspaceId: string,
+  surface: { originThreadId: string } | { open: boolean; close: () => void }
+) {
+  const originThreadId = 'originThreadId' in surface ? surface.originThreadId : undefined;
+  const active = !('open' in surface) || surface.open;
+  const navigate = useNavigate();
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  const key = changeKey('goal.create', workspaceId, originThreadId);
+  const state = changes.get(key);
+  useChangeResult(changes, active ? key : undefined, 'goal.create', ({ destination }) => {
+    if (!destination) return;
+    if ('close' in surface) surface.close();
+    navigate(threadPath(destination.receivingWorkspaceId, destination.receivingThreadId), {
+      state: threadRouteState('goal'),
+    });
+  });
+  function mutate(input: NewGoal) {
+    const { intent, delegation } = input;
+    void changes.send({
+      key,
+      words: 'the Goal was created',
+      operation: 'goal.create',
+      input: { workspaceId, intent, ...(originThreadId ? { originThreadId } : {}) },
+      context: input,
+      followUp: (created) => {
+        const opening = finishCreation(created);
+        return () => opening;
+      },
+    });
+    async function finishCreation(created: GoalView) {
+      const goal = created.goal;
+      let view: GoalView = created;
+      if (goal?.goalId && delegation) {
+        await changes.send({
+          key: intentKey(workspaceId, goal.goalId),
+          reference: 'goal.create',
+          words: 'the Coordinator received the permission',
+          operation: 'goal.intent.revise',
+          input: {
+            workspaceId,
+            threadId: goal.threadId,
+            goalId: goal.goalId,
+            intent: goal.intent,
+            expectedRevision: goal.intentRevision,
+            delegation: withGoalContainer(delegation, workspaceId, goal.goalId),
+          },
+          confirmed: (revised) => {
+            view = revised;
+          },
+        });
+        if (changes.ended) return;
+      }
+      if (goal) cache.setQueryData(goalKeys.view(workspaceId, goal.threadId), view);
+      if (goal)
+        return {
+          receivingWorkspaceId: workspaceId,
+          receivingThreadId: goal.threadId,
+        };
+    }
+  }
+  return {
+    changes,
+    state,
+    mutate,
+    draft: state?.context as NewGoal | undefined,
+    isPending: held(state) || !!state?.opening,
+  };
+}
+
+type Command = Exclude<
+  keyof typeof GOAL_OPERATION_DEFINITIONS,
+  'goal.read' | 'goal.graph' | 'goal.create' | 'goal.intent.revise'
+>;
 type GoalCommandInput = {
   [K in Command]: { operation: K; input: Omit<OperationInput<K>, 'requestId'> };
 }[Command];
@@ -260,7 +290,7 @@ export function useGoalCommand(workspaceId: string, threadId: string) {
         ...command.input,
         requestId: pending.current.requestId,
       } as never);
-      return command.operation === 'approval.respond' ? null : (result as GoalView);
+      return result as GoalView;
     },
     onError: (error) => {
       setUnconfirmedAt(

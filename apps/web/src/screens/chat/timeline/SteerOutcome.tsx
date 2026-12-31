@@ -1,15 +1,17 @@
-import type { SteerReceiptView, SteerReplay } from './steer';
-import { steerCopy, steerOutcomeCopy, steerReplayFrom } from './steer';
+import type { SteerNote } from '../../../primitives/steer-context';
+import type { SteerReceiptView } from './steer';
+import { steerCopy, steerOutcomeCopy } from './steer';
 
-/** Outcome line for one retained steer receipt. Check and Retry reuse that receipt. */
 export function SteerOutcome({
   receipt,
-  onReplay,
+  onRetry,
+  onLook,
 }: {
   receipt: SteerReceiptView;
-  onReplay?: (replay: SteerReplay) => void;
+  onRetry?: (note: SteerNote) => void;
+  onLook?: () => void;
 }) {
-  const replay = onReplay ? steerReplayFrom(receipt) : null;
+  const { text, turnId } = receipt;
   const copy = steerOutcomeCopy(receipt.state, receipt.reason, receipt.lateReport);
   return (
     <div
@@ -21,13 +23,13 @@ export function SteerOutcome({
     >
       <p role="status">{copy.title}</p>
       {copy.detail ? <p>{copy.detail}</p> : null}
-      {replay && receipt.state === 'unknown' ? (
-        <button type="button" className="underline" onClick={() => onReplay?.(replay)}>
+      {receipt.state === 'unknown' && onLook ? (
+        <button type="button" className="underline" onClick={onLook}>
           {steerCopy.check}
         </button>
       ) : null}
-      {replay && receipt.state === 'not-delivered' ? (
-        <button type="button" className="underline" onClick={() => onReplay?.(replay)}>
+      {receipt.state === 'not-delivered' && text && onRetry ? (
+        <button type="button" className="underline" onClick={() => onRetry({ text, turnId })}>
           {steerCopy.retry}
         </button>
       ) : null}

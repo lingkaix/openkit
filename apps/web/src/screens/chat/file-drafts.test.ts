@@ -1,9 +1,11 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { describe, expect, it, vi } from 'vitest';
+import { sentChanges } from '../../app/sent-change';
+import { coreFailure } from '../../test/operation-failure';
 import { sha256ArtifactFile } from '../artifacts/file-digest';
 import type { ConversationDraft } from './data';
-import { assertDraftFiles, submitConversationDraft } from './file-drafts';
+import { assertDraftFiles } from './file-drafts';
 
 vi.mock('../artifacts/file-digest', () => ({
   sha256ArtifactFile: vi.fn().mockResolvedValue(`sha256:${'a'.repeat(64)}`),
@@ -13,41 +15,52 @@ const workspaceId = allocateEntityId('ws');
 const threadId = allocateEntityId('th');
 
 describe('client file drafts', () => {
-  it('reconciles an uncertain command using cached inventory without reading or uploading originals again', async () => {
+  it('reads without sending files and repeats the original inventory until Core confirms it', async () => {
     const file = new File([new Uint8Array([0xff, 0])], 'binary.bin', {
       type: 'application/octet-stream',
     });
     const draft: ConversationDraft = {
       input: '',
       targetRef: 'internal-role:assistant',
-      requestId: 'retained-request',
       artifactRefs: [],
       files: [file],
     };
     const submit = vi
       .fn()
-      .mockRejectedValueOnce(
-        new ApiCallError(400, 'Bytes required.', { code: 'file_input_bytes_required' })
-      )
+      .mockRejectedValueOnce(await coreFailure(400, 'file_input_bytes_required', 'Bytes required.'))
+      .mockRejectedValueOnce(await coreFailure(409, 'idempotency_key_conflict', 'Conflict'))
       .mockResolvedValueOnce({ accepted: true });
-    const transfer = vi.fn().mockRejectedValueOnce(new Error('Acknowledgement lost.'));
+    const transfer = vi.fn().mockRejectedValueOnce(new TypeError('Acknowledgement lost.'));
     const client = {
       operations: { 'conversation.submit': submit },
       conversationFiles: { submit: transfer },
     } as unknown as CoreClient;
-    await expect(submitConversationDraft(client, workspaceId, threadId, draft)).rejects.toThrow(
-      'Acknowledgement lost.'
-    );
-    const hashCalls = vi.mocked(sha256ArtifactFile).mock.calls.length;
-    await expect(submitConversationDraft(client, workspaceId, threadId, draft)).resolves.toEqual({
-      accepted: true,
+    const changes = sentChanges(client);
+    const state = await changes.send({
+      operation: 'conversation.submit',
+      key: 'draft',
+      words: 'Send',
+      input: { workspaceId, threadId, ...draft },
     });
-    expect(sha256ArtifactFile).toHaveBeenCalledTimes(hashCalls);
-    expect(transfer).toHaveBeenCalledTimes(1);
-    expect(submit.mock.calls[0]).toEqual(submit.mock.calls[1]);
-    expect(submit.mock.calls[1]![0]).not.toHaveProperty('files');
+    expect(state?.phase).toBe('unknown');
+    expect(sha256ArtifactFile).toHaveBeenCalledExactlyOnceWith(file);
+    const first = structuredClone(submit.mock.calls[0]!);
+    expect(first[0].requestId).toEqual(expect.any(String));
+    expect(first[0]).not.toHaveProperty('files');
+    expect(transfer.mock.calls[0]![0]).toEqual(first[0]);
+    expect(transfer.mock.calls[0]![1][0]).toBe(file);
+    const refresh = vi.fn();
+    await changes.look('draft', refresh);
+    expect(refresh).toHaveBeenCalledOnce();
+    expect(submit).toHaveBeenCalledOnce();
+    expect(transfer).toHaveBeenCalledOnce();
+    expect((await changes.repeat('draft'))?.phase).toBe('unknown');
+    expect(submit.mock.calls[1]).toEqual(first);
+    expect((await changes.repeat('draft'))?.phase).toBe('confirmed');
+    expect(submit.mock.calls[2]).toEqual(first);
+    expect(sha256ArtifactFile).toHaveBeenCalledOnce();
+    expect(transfer).toHaveBeenCalledOnce();
     expect(draft.files).toEqual([file]);
-    expect(draft.requestId).toBe('retained-request');
   });
 
   it('admits exactly the combined decimal limit and rejects one more byte before reading files', () => {

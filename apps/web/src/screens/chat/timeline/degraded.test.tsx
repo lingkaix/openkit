@@ -15,11 +15,13 @@ import {
 import { DisconnectedBanner } from '../../../app/DisconnectedBanner';
 import { ToastProvider, toastQueue } from '../../../primitives';
 import { coreFailure } from '../../../test/operation-failure';
+import { lookLabel, repeatLabel, unknownOutcome } from '../../../test/sent-change';
 import { advanceAccountGeneration } from '../../account/generation';
 import { useSendTurn, useThreadItems } from '../data';
 import { ItemView } from '../ItemView';
 import { ThreadStream } from '../ThreadStream';
 import { readRetryAfterSeconds } from './degraded';
+import { composerDraftKey } from './draft-undo';
 import { SendFailure, SendPending } from './SendState';
 
 const APPROVAL = ItemSchema.parse({
@@ -191,19 +193,6 @@ describe('send states', () => {
     expect(screen.queryByText('Sent')).not.toBeInTheDocument();
   });
 
-  it('asks for a check that replays the same request id', async () => {
-    const user = userEvent.setup();
-    const submit = vi.fn().mockRejectedValue(new Error('Response lost.'));
-    renderSend(submit);
-    await user.click(screen.getByRole('button', { name: 'Send' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      "We couldn't confirm OpenKit received this. Check."
-    );
-    await user.click(screen.getByRole('button', { name: 'Check' }));
-    await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
-    expect(submit.mock.calls[1]?.[0].requestId).toBe('req-original');
-  });
-
   const ASSISTANT = 'internal-role:assistant';
   const refusedByPolicy = coreFailure(
     403,
@@ -228,48 +217,25 @@ describe('send states', () => {
       "OpenKit can't answer because the Policy of this server can't be used right now. Sending the message again won't help. An administrator has to check the Policy in Settings, Administration.",
     ],
   ])('says who can help and offers no repeat when %s', async (_reason, error, text) => {
-    render(
-      <SendFailure
-        error={await error}
-        targetRef={ASSISTANT}
-        requestId="req-original"
-        onRetry={() => {}}
-        onEdit={() => {}}
-      />
-    );
+    await renderFailure(await error, ASSISTANT);
     expect(screen.getByRole('alert').textContent).toBe(text);
-    expect(screen.getAllByRole('button').map((button) => button.textContent)).toEqual(['Edit']);
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeVisible();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
   });
 
   it('keeps an unusable Policy unknown for a Worker, whose message can be stored by then', async () => {
-    render(
-      <SendFailure
-        error={await policyUnusable}
-        targetRef="workspace-worker:codex"
-        requestId="req-original"
-        onRetry={() => {}}
-        onEdit={() => {}}
-      />
-    );
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      "We couldn't confirm OpenKit received this. Check."
-    );
-    expect(screen.getByRole('button', { name: 'Check' })).toBeInTheDocument();
+    await renderFailure(await policyUnusable, 'workspace-worker:codex');
+    expect(screen.getByRole('alert')).toHaveTextContent(unknownOutcome.message);
+    expect(screen.getByRole('button', { name: lookLabel })).toBeEnabled();
+    expect(screen.getByRole('button', { name: repeatLabel })).toBeEnabled();
   });
 
   it('keeps the draft when the task is busy', async () => {
-    render(
-      <SendFailure
-        error={await coreFailure(409, 'thread_busy', 'busy')}
-        requestId="req-original"
-        onRetry={() => {}}
-        onEdit={() => {}}
-      />
-    );
+    await renderFailure(await coreFailure(409, 'thread_busy', 'busy'));
     expect(screen.getByRole('alert')).toHaveTextContent(
       'Your message stays here. You can send it when this run ends.'
     );
-    expect(screen.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: repeatLabel })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
   });
 
@@ -292,15 +258,7 @@ describe('send states', () => {
   ])(
     'shows Core setup refusal reason for %s without exposing arbitrary errors',
     async (code, status, reason) => {
-      render(
-        <SendFailure
-          error={await coreFailure(status, code, reason)}
-          targetRef="new-task-worker"
-          requestId="req-original"
-          onRetry={() => {}}
-          onEdit={() => {}}
-        />
-      );
+      await renderFailure(await coreFailure(status, code, reason), 'new-task-worker');
       expect(screen.getByRole('alert')).toHaveTextContent(reason);
     }
   );
@@ -606,13 +564,12 @@ function streamClient(
   } as unknown as CoreClient;
 }
 
-function SendHarness() {
+function SendHarness({ targetRef }: { targetRef: string }) {
   const send = useSendTurn();
   const draft = {
     input: 'Hello',
-    targetRef: 'target',
+    targetRef,
     artifactRefs: [],
-    requestId: 'req-original',
   };
   return (
     <>
@@ -622,14 +579,12 @@ function SendHarness() {
       >
         Send
       </button>
-      {send.isError ? (
-        <SendFailure
-          error={send.error}
-          requestId={draft.requestId}
-          onRetry={() => void send.mutate({ workspaceId: 'ws', threadId: 'th', draft })}
-          onEdit={() => {}}
-        />
-      ) : null}
+      <SendFailure
+        changes={send.changes}
+        state={send.changes.get(composerDraftKey('ws', 'th'))}
+        refresh={() => {}}
+        onEdit={() => {}}
+      />
     </>
   );
 }
@@ -640,19 +595,22 @@ function AccountReader() {
   return <p>{first && 'text' in first ? String(first.text) : 'none'}</p>;
 }
 
-function renderSend(submit: ReturnType<typeof vi.fn>) {
+async function renderFailure(error: ApiCallError, targetRef = 'target') {
+  const submit = vi.fn().mockRejectedValue(error);
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const core = {
     core: { meta: async () => ({}) },
     operations: { 'conversation.submit': submit },
   } as unknown as CoreClient;
-  return render(
+  render(
     <QueryClientProvider client={queryClient}>
       <CoreClientProvider client={core}>
         <MemoryRouter>
-          <SendHarness />
+          <SendHarness targetRef={targetRef} />
         </MemoryRouter>
       </CoreClientProvider>
     </QueryClientProvider>
   );
+  await userEvent.click(screen.getByRole('button', { name: 'Send' }));
+  await screen.findByRole('alert');
 }

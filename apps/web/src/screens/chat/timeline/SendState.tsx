@@ -1,5 +1,4 @@
 import { timelineCopy } from './copy';
-import { sendFailure } from './degraded';
 
 /** Sending is its own state and is never styled as a sent message. */
 export function SendPending() {
@@ -10,40 +9,53 @@ export function SendPending() {
   );
 }
 
-/** A refused send keeps the draft editable. A check reuses the caller's request id. */
+import { ChangeStatus } from '../../../app/ChangeStatus';
+import type { ChangeSnapshot, sentChanges } from '../../../app/sent-change';
+import { messageFailure } from './degraded';
+
 export function SendFailure({
-  error,
-  targetRef,
-  checking,
-  requestId,
-  onRetry,
+  changes,
+  state,
+  refresh,
   onEdit,
+  openingError,
 }: {
-  error: unknown;
-  targetRef?: string;
-  checking?: boolean;
-  requestId?: string;
-  onRetry?: () => void;
-  onEdit: () => void;
+  changes: ReturnType<typeof sentChanges>;
+  state?: ChangeSnapshot;
+  refresh?: () => unknown;
+  onEdit?: () => void;
+  openingError?: string;
 }) {
-  const { kind, message } = sendFailure(error, targetRef, checking);
+  if (!state) return null;
+  const message = state.stopped
+    ? timelineCopy.runStopped
+    : state.operation === 'task.steer'
+      ? (state.reason ?? 'Not delivered')
+      : messageFailure(state.code, state.reason);
   return (
-    <div className="mb-2 flex flex-col gap-2" data-send-state={kind} data-request-id={requestId}>
-      <p role="alert" className="text-xs font-medium text-negative-fg">
-        {message}
-      </p>
-      <div className="flex gap-2">
-        {kind === 'unknown' && onRetry ? (
-          <button type="button" className="underline" onClick={onRetry}>
-            {timelineCopy.checkSend}
-          </button>
-        ) : null}
-        {kind !== 'unknown' ? (
-          <button type="button" className="underline" onClick={onEdit}>
-            {timelineCopy.editDraft}
-          </button>
-        ) : null}
-      </div>
-    </div>
+    <ChangeStatus
+      changes={changes}
+      state={state}
+      refresh={refresh}
+      openingError={openingError}
+      refused={
+        <div
+          className="mb-2 flex flex-col gap-2"
+          data-send-state={
+            state.stopped ? 'stopped' : state.code === 'thread_busy' ? 'kept' : 'refused'
+          }
+          data-request-id={state.requestId}
+        >
+          <p role="alert" className="text-xs font-medium text-negative-fg">
+            {message}
+          </p>
+          {onEdit && !state.stopped ? (
+            <button type="button" className="underline" onClick={onEdit}>
+              {timelineCopy.editDraft}
+            </button>
+          ) : null}
+        </div>
+      }
+    />
   );
 }

@@ -1,8 +1,10 @@
-import { ApiCallError } from '@openkit/core-client';
 import { cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { deferred } from '../../../test/deferred';
+import { coreFailure } from '../../../test/operation-failure';
+import { repeatChange, unknownOutcome } from '../../../test/sent-change';
+import { RequestNotSentError } from '../../account/account-visit';
 import { ThreadStream } from '../ThreadStream';
 import {
   approval,
@@ -296,7 +298,9 @@ describe('Pending Request authority in the Thread decision sheet', () => {
   });
 
   it('stops a refused answer without offering another write', async () => {
-    const answer = vi.fn().mockRejectedValue(new ApiCallError(403, 'Denied'));
+    const answer = vi
+      .fn()
+      .mockRejectedValue(await coreFailure(403, 'workspace_access_denied', 'Denied'));
     openRequest({ operations: { 'question.answer': answer } });
     const dialog = await decision();
     await userEvent.type(await dialog.findByRole('textbox', { name: 'Value' }), 'Friday');
@@ -305,6 +309,38 @@ describe('Pending Request authority in the Thread decision sheet', () => {
     expect(dialog.queryByRole('button', { name: 'Retry' })).not.toBeInTheDocument();
     expect(dialog.queryByRole('button', { name: 'Submit answers' })).not.toBeInTheDocument();
     expect(answer).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the answers when the request was not sent', async () => {
+    const answer = vi
+      .fn()
+      .mockRejectedValueOnce(new RequestNotSentError())
+      .mockResolvedValue({ state: 'resolved' });
+    openRequest({ operations: { 'question.answer': answer } });
+    const dialog = await decision();
+    await userEvent.type(await dialog.findByRole('textbox', { name: 'Value' }), 'Friday');
+    await userEvent.click(dialog.getByRole('button', { name: 'Submit answers' }));
+    expect(
+      await dialog.findByText('Request not sent. Check which account is signed in and try again.')
+    ).toBeVisible();
+    expect(dialog.queryByText(/refused/i)).toBeNull();
+    const field = dialog.getByRole('textbox', { name: 'Value' });
+    expect(field).toHaveValue('Friday');
+    expect(field).toBeEnabled();
+    expect(field).not.toHaveAttribute('readonly');
+    expect(answer).toHaveBeenCalledOnce();
+    const first = structuredClone(answer.mock.calls[0]![0]);
+    expect(first).toMatchObject({
+      userInputRequestId: 'question-one',
+      requestId: expect.any(String),
+      answers: { value: ['Friday'] },
+    });
+    await userEvent.click(dialog.getByRole('button', { name: 'Submit answers' }));
+    await waitFor(() => expect(answer).toHaveBeenCalledTimes(2));
+    const second = answer.mock.calls[1]![0];
+    expect(second).toEqual({ ...first, requestId: expect.any(String) });
+    expect(second.requestId).not.toBe(first.requestId);
+    expect(second.requestId).not.toBe(first.userInputRequestId);
   });
 
   it('shows a lost answer response and retries only the original map and command identity', async () => {
@@ -316,11 +352,18 @@ describe('Pending Request authority in the Thread decision sheet', () => {
     const dialog = await decision();
     await userEvent.type(await dialog.findByRole('textbox', { name: 'Value' }), 'Friday');
     await userEvent.click(dialog.getByRole('button', { name: 'Submit answers' }));
-    expect(await dialog.findByRole('alert')).toHaveTextContent(/confirm/i);
+    expect(await dialog.findByText(unknownOutcome.answers)).toBeVisible();
     expect(dialog.getByRole('textbox', { name: 'Value' })).toHaveValue('Friday');
-    await userEvent.click(dialog.getByRole('button', { name: 'Retry' }));
+    const first = structuredClone(answer.mock.calls[0]!);
+    expect(first[0]).toMatchObject({
+      userInputRequestId: 'question-one',
+      requestId: expect.any(String),
+      answers: { value: ['Friday'] },
+    });
+    expect(first[0].requestId).not.toBe(first[0].userInputRequestId);
+    await repeatChange(userEvent, dialog);
     await waitFor(() => expect(answer).toHaveBeenCalledTimes(2));
-    expect(answer.mock.calls[1]).toEqual(answer.mock.calls[0]);
+    expect(answer.mock.calls[1]).toEqual(first);
   });
 
   it('does not use an approval flag to override a disabled answer action', async () => {

@@ -1468,3 +1468,37 @@ test('refuses retired preview opener forms and direct Vault claim use outside th
     });
   }
 });
+
+test('Web changes and their request identities go through the visit owner', () => {
+  const read = "client.operations['workspace.list']({});";
+  const write = "client.operations['thread.archive']({workspaceId, threadId});";
+  const calls = [
+    write,
+    "client.operations['thread.archive']({workspaceId, threadId, requestId});",
+    'const send = client.operations[operation]; send(input);',
+    'client.conversationFiles.submit(input, files);',
+    'client.artifactFiles.import(input, file);',
+    'client.auth.email.updateDisplayName(input);',
+    'const ops = client.operations; ops[key](input);',
+    'createRequestId();',
+  ];
+  const screen = 'apps/web/src/app/page.tsx';
+  const files = {
+    'packages/protocol/src/operations.ts': `export const OPERATION_METADATA = deepFreeze({
+      'workspace.list': { mutating: false }, 'thread.archive': { mutating: true }
+    });`,
+    'apps/web/src/app/sent-change.ts': calls.join('\n'),
+    [screen]: read,
+  };
+  const inspect = (body) =>
+    withTree({ ...files, [screen]: body }, (root) => analyzeStructure(root).findings);
+  const clean = inspect(read);
+  assert.deepEqual(clean.D1, {});
+  for (const call of calls) {
+    const findings = inspect(call);
+    assert.equal(evaluateBaseline(findings, emptyBaseline()).violations.length, 1, call);
+    const previous = snapshotBaseline(findings);
+    assert.equal(evaluateBaseline(inspect(call + call), previous).violations.length, 1);
+    assert.deepEqual(shrinkBaseline(previous, clean), emptyBaseline());
+  }
+});

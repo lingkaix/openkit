@@ -11,6 +11,7 @@ import type { ReactElement } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { DisconnectedBanner } from '../../app/DisconnectedBanner';
+import { readSentChanges, sentChanges } from '../../app/sent-change';
 import { deferred } from '../../test/deferred';
 import { AccountScope } from '../account/AccountScope';
 import { AccountBoundary } from '../account/SignInScreen';
@@ -21,7 +22,6 @@ import {
   useAccountMutation,
 } from '../account/session';
 import { useComposerWorkerEnvironments } from '../chat/data';
-import { discardComposerSeed, seededComposerDraft } from '../chat/timeline/draft-undo';
 import { claimCrossTabToast } from '../chat/timeline/toast-broadcast';
 import { useAppSearch } from '../operations/data';
 import { MyAdminAccessScreen } from './MyAdminAccessScreen';
@@ -79,6 +79,7 @@ function accountPage(view: ReactElement, operations: Partial<CoreClient['operati
   );
   const page = render(tree(true));
   return {
+    client,
     auth,
     /** Opens the view again. */
     reopen: () => {
@@ -480,16 +481,34 @@ it('a new sign-in starts with fresh data before the next protected answer', asyn
 
 it('signs out while a caller read is outstanding and starts with fresh notices and drafts', async () => {
   const caller = vi.fn().mockReturnValue(deferred<unknown>().promise);
-  const { auth } = accountPage(<CurrentPerson />, { 'caller.read': caller });
+  const submit = vi.fn().mockRejectedValue(new TypeError('Lost answer'));
+  const { auth, client } = accountPage(<CurrentPerson />, {
+    'caller.read': caller,
+    'conversation.submit': submit,
+  });
   await waitFor(() => expect(caller).toHaveBeenCalled());
-  const draft = { input: 'New message', requestId: 'turn-1' };
-  discardComposerSeed(THREAD, draft.requestId);
-  expect(seededComposerDraft(draft, THREAD)?.input).toBe('');
+  const draft = {
+    input: 'Outline the field trip',
+    targetRef: 'internal-role:assistant',
+    artifactRefs: [],
+  };
+  const state = await sentChanges(client).send({
+    operation: 'conversation.submit',
+    key: 'draft',
+    words: 'Send',
+    input: { workspaceId: WORKSPACE, threadId: THREAD, ...draft },
+    context: { draft },
+  });
+  expect(state?.phase).toBe('unknown');
+  expect(submit).toHaveBeenCalledOnce();
+  expect(JSON.stringify(readSentChanges(client))).toContain(draft.input);
   expect(claimCrossTabToast('notice-1')).toBe(true);
   expect(claimCrossTabToast('notice-1')).toBe(false);
   await userEvent.click(screen.getByRole('button', { name: 'signOut' }));
   await waitFor(() => expect(auth.signOut).toHaveBeenCalledTimes(1));
-  await waitFor(() => expect(seededComposerDraft(draft, THREAD)?.input).toBe('New message'));
+  await waitFor(() => expect(readSentChanges(client)).toHaveLength(0));
+  expect(JSON.stringify(localStorage)).not.toContain(draft.input);
+  expect(JSON.stringify(sessionStorage)).not.toContain(draft.input);
   expect(JSON.stringify(localStorage)).not.toContain('notice-1');
   expect(claimCrossTabToast('notice-1')).toBe(true);
 });

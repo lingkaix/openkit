@@ -9,7 +9,7 @@ import { lintCopyText, timelineCopy } from './copy';
 export const steerCopy = {
   sending: 'Sending',
   steer: 'Steer',
-  check: 'Check',
+  check: 'Look again',
   retry: 'Retry',
   clearExtras: 'Remove extra choices',
   consequence:
@@ -30,20 +30,6 @@ export const steerCopy = {
 } as const;
 
 export type SteerDeliveryState = 'sending' | 'accepted' | 'not-delivered' | 'unknown';
-
-/** A command result that has no timeline receipt yet. */
-export interface SteerFailureView {
-  kind: 'not-delivered' | 'unknown';
-  reason: string | null;
-  replay: SteerReplay;
-}
-
-/** Exact target, text, and request identifier for Check or Retry. */
-export interface SteerReplay {
-  turnId: string;
-  requestId: string;
-  text: string;
-}
 
 /** Receipt joined onto one user message by the timeline read. */
 export interface SteerReceiptView {
@@ -158,13 +144,6 @@ export function composerLiveMode(input: {
   };
 }
 
-/** Check and Retry only when the exact text is still in the read. */
-export function steerReplayFrom(receipt: SteerReceiptView): SteerReplay | null {
-  if (!receipt.text) return null;
-  if (receipt.state !== 'not-delivered' && receipt.state !== 'unknown') return null;
-  return { turnId: receipt.turnId, requestId: receipt.requestId, text: receipt.text };
-}
-
 function messageText(item: TimelineItem): string | null {
   if (item.detail.kind !== 'complete') return null;
   const value = item.detail.value;
@@ -218,16 +197,4 @@ export function steerReceiptsFromWindows(
     }
   }
   return map;
-}
-
-/** True when this request already has a timeline receipt, so the banner is not a second source. */
-export function receiptCoversRequest(
-  receipts: ReadonlyMap<string, SteerReceiptView>,
-  requestId: string | undefined
-): boolean {
-  if (!requestId) return false;
-  for (const receipt of receipts.values()) {
-    if (receipt.requestId === requestId) return true;
-  }
-  return false;
 }

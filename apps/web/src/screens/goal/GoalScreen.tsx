@@ -2,9 +2,11 @@ import { ApiCallError } from '@openkit/core-client';
 import { GOAL_ATTACHMENT_UNAVAILABLE_MESSAGE } from '@openkit/protocol/retained';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
 import { useConnection, useOptionalCoreClient } from '../../app/core-client';
 import { operationFailure } from '../../app/operation-failure';
 import { useSurfaceParams } from '../../app/route-params';
+import { held, threadHome } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -41,6 +43,7 @@ import {
   isConfirmedGoalCommandRefusal,
   useCreateGoal,
   useCurrentWorkspaceId,
+  useGoalChanges,
   useGoalCommand,
   useGoalView,
   useGoalViewerAuthority,
@@ -989,9 +992,9 @@ function GoalScreenContent({
   const [searchParams, setSearchParams] = useSearchParams();
   const view = useGoalView(workspaceId, threadId);
   const command = useGoalCommand(workspaceId ?? '', threadId);
-  const createGoal = useCreateGoal(workspaceId ?? '', threadId);
+  const createGoal = useCreateGoal(workspaceId ?? '', { originThreadId: threadId });
   const connection = useConnection();
-  const [intent, setIntent] = useState('');
+  const [intent, setIntent] = useState(createGoal.draft?.intent ?? '');
   const [intentBaseRevision, setIntentBaseRevision] = useState<number | null>(null);
   const [intentConflict, setIntentConflict] = useState<ConflictPhase>('none');
   const [description, setDescription] = useState('');
@@ -1032,6 +1035,7 @@ function GoalScreenContent({
       ? view.data
       : undefined;
   const currentGoal = matchedData?.goal ?? null;
+  const revision = useGoalChanges(workspaceId ?? '', threadId, currentGoal?.goalId ?? '');
   const attention = useTimelineAttention(currentGoal ? workspaceId : null).data ?? [];
   const acceptedHeading = useRef<HTMLHeadingElement>(null);
   const acceptedHere =
@@ -1175,9 +1179,11 @@ function GoalScreenContent({
   const goal = data.goal;
   const closed = Boolean(goal?.disposition);
   const stopping = Boolean(goal?.stopping);
-  const goalClosedError = isGoalClosedError(command.error);
+  const revisionClosed =
+    revision.state?.phase === 'refused' && revision.state.code === 'goal_closed';
+  const goalClosedError = revisionClosed || isGoalClosedError(command.error);
   const cannotSubmit = disabled || closed || stopping || goalClosedError;
-  const writesDisabled = cannotSubmit || command.isUnconfirmed;
+  const writesDisabled = cannotSubmit || command.isUnconfirmed || held(revision.state);
   const refreshed = command.unconfirmedAt !== null && view.dataUpdatedAt > command.unconfirmedAt;
   const retryConversation = refreshed && command.variables?.operation === 'goal.conversation.link';
   const intentConflictStatus: DraftConflictStatus | null =
@@ -1254,41 +1260,10 @@ function GoalScreenContent({
     />
   ) : null;
   if (!goal) {
-    const createClosed = isGoalClosedError(createGoal.error);
-    const createOutcomeUnknown = Boolean(
-      createGoal.error && !isConfirmedGoalCommandRefusal(createGoal.error)
+    const createLocked = disabled || createGoal.state?.phase === 'confirmed';
+    const createError = (
+      <ChangeStatus changes={createGoal.changes} state={createGoal.state} refresh={view.refetch} />
     );
-    const createLocked = disabled || createOutcomeUnknown || createGoal.isSuccess;
-    const submitCreateGoal = (variables: Parameters<typeof createGoal.mutate>[0]) =>
-      createGoal.mutate(variables, {
-        onSuccess: (result) => {
-          if (result.view.goal) {
-            void navigate(threadPath(workspaceId, result.view.goal.threadId), {
-              state: result.permissionGrantFailed
-                ? { ...threadRouteState('goal'), permissionGrantFailed: true }
-                : threadRouteState('goal'),
-            });
-          }
-        },
-      });
-    const createError = createGoal.error ? (
-      <InlineAlert
-        message={
-          createOutcomeUnknown
-            ? 'Could not confirm whether this Goal was created. Try again to check or finish with the same request.'
-            : formatGoalCommandError(createGoal.error, createClosed)
-        }
-        onRetry={
-          isRevisionConflictError(createGoal.error) || createClosed
-            ? disabled
-              ? undefined
-              : () => void view.refetch()
-            : disabled || !createGoal.variables
-              ? undefined
-              : () => submitCreateGoal(createGoal.variables!)
-        }
-      />
-    ) : null;
     return (
       <main className="mx-auto max-w-3xl space-y-4 px-6 py-8">
         <h1>Create Goal</h1>
@@ -1299,6 +1274,7 @@ function GoalScreenContent({
           isDisabled={createLocked}
         />
         <GoalCreatePermissionPicker
+          initial={createGoal.draft?.delegation}
           workspaceId={workspaceId}
           agents={workspaceAgents.agents}
           agentsLoading={workspaceAgents.isLoading}
@@ -1311,7 +1287,7 @@ function GoalScreenContent({
         <Button
           isDisabled={createLocked || !intent.trim() || !createPermission.valid}
           onPress={() =>
-            submitCreateGoal({
+            createGoal.mutate({
               intent,
               ...(createPermission.enabled && createPermission.delegation
                 ? { delegation: createPermission.delegation }
@@ -1390,13 +1366,6 @@ function GoalScreenContent({
         : String(activeGoal.settings.reviewCadenceSeconds)
     );
   }
-  const routePermissionGrantFailed =
-    (location.state as { readonly permissionGrantFailed?: boolean } | null)
-      ?.permissionGrantFailed === true;
-  const permissionInitialNotice =
-    routePermissionGrantFailed && !activeCoordinatorPermission(goal) && !permissionFeedback
-      ? GOAL_CREATED_WITHOUT_PERMISSION_NOTICE
-      : null;
   const mentionDeliveries = (
     data as GoalView & { readonly mentionDeliveries?: readonly GoalMentionDelivery[] }
   ).mentionDeliveries;
@@ -1543,6 +1512,7 @@ function GoalScreenContent({
       className="mx-auto max-w-3xl space-y-6 px-6 py-8 pb-24"
       data-agent-profile={profile.state === 'ready' ? profile.profile.id : 'error'}
     >
+      <EarlierChanges changes={revision.changes} home={threadHome(workspaceId, threadId)} />
       <header className="space-y-2">
         <h1>{goal.intent}</h1>
         <div className="flex flex-wrap items-center gap-2">
@@ -1694,6 +1664,20 @@ function GoalScreenContent({
 
       {refreshError}
       {error}
+      <ChangeStatus
+        changes={revision.changes}
+        state={revision.state}
+        refused={
+          revisionClosed ? (
+            <InlineAlert
+              message={formatGoalCommandError(undefined, true)}
+              onRetry={() => void view.refetch()}
+            />
+          ) : undefined
+        }
+        refresh={view.refetch}
+        current={<p>Current intent: {goal.intent}</p>}
+      />
 
       {data.board && data.board.issues.length > 0 ? (
         <section aria-label="Board issues" className="space-y-2">
@@ -1759,27 +1743,14 @@ function GoalScreenContent({
                   isDisabled={writesDisabled || !intent.trim() || intentConflictStatus !== null}
                   onPress={() => {
                     const expectedRevision = intentBaseRevision ?? goal.intentRevision;
-                    command.mutate(
-                      {
-                        operation: 'goal.intent.revise',
-                        input: {
-                          ...scope,
-                          expectedRevision,
-                          intent,
-                        },
+                    revision.revise(
+                      { ...scope, expectedRevision, intent },
+                      () => {
+                        setIntent('');
+                        setIntentBaseRevision(null);
+                        setIntentConflict('none');
                       },
-                      {
-                        onSuccess: () => {
-                          setIntent('');
-                          setIntentBaseRevision(null);
-                          setIntentConflict('none');
-                        },
-                        onError: (err) => {
-                          if (isRevisionConflictError(err)) {
-                            refreshIntentConflict(expectedRevision);
-                          }
-                        },
-                      }
+                      () => refreshIntentConflict(expectedRevision)
                     );
                   }}
                 >
@@ -1948,7 +1919,13 @@ function GoalScreenContent({
           canManage={isResponsible && !closed && !stopping && !goalClosedError}
           disabled={writesDisabled}
           feedback={permissionFeedback}
-          initialNotice={permissionInitialNotice}
+          initialNotice={
+            revision.creationPermissionRefused &&
+            !activeCoordinatorPermission(goal) &&
+            !permissionFeedback
+              ? GOAL_CREATED_WITHOUT_PERMISSION_NOTICE
+              : null
+          }
           conflictNotice={permissionConflict}
           onClearFeedback={() => {
             setPermissionFeedback(null);
@@ -1961,35 +1938,23 @@ function GoalScreenContent({
           onSubmitDelegation={({ expectedRevision, delegation, mode }, callbacks) => {
             setPermissionFeedback(null);
             setPermissionConflict(null);
-            command.mutate(
-              {
-                operation: 'goal.intent.revise',
-                input: {
-                  ...scope,
-                  expectedRevision,
-                  intent: goal.intent,
-                  delegation,
-                },
+            revision.revise(
+              { ...scope, expectedRevision, intent: goal.intent, delegation },
+              () => {
+                callbacks?.onSuccess?.();
+                setPermissionFeedback(
+                  mode === 'withdraw'
+                    ? 'Coordinator permission taken back. No new Worker runs can start under it.'
+                    : mode === 'grant'
+                      ? 'Coordinator permission granted.'
+                      : 'Coordinator permission updated.'
+                );
               },
-              {
-                onSuccess: () => {
-                  callbacks?.onSuccess?.();
-                  setPermissionFeedback(
-                    mode === 'withdraw'
-                      ? 'Coordinator permission taken back. No new Worker runs can start under it.'
-                      : mode === 'grant'
-                        ? 'Coordinator permission granted.'
-                        : 'Coordinator permission updated.'
-                  );
-                },
-                onError: (err) => {
-                  if (isRevisionConflictError(err)) {
-                    setPermissionConflict(
-                      'This Goal changed meanwhile. The page was refreshed — review the current state before trying again.'
-                    );
-                    void view.refetch();
-                  }
-                },
+              () => {
+                setPermissionConflict(
+                  'This Goal changed meanwhile. The page was refreshed — review the current state before trying again.'
+                );
+                void view.refetch();
               }
             );
           }}
@@ -2223,12 +2188,35 @@ function GoalScreenContent({
                       false)
                 )
               : hasAnyUnknownWorkState;
+            const board = revision.approval(request.requestId, request.turnId);
+            function decide(decision: 'granted' | 'denied') {
+              if (isBoardChange) board.decide(decision);
+              else
+                command.mutate({
+                  operation: 'goal.completion.accept',
+                  input: { ...scope, pendingRequestId: request.requestId, decision },
+                });
+            }
             return (
               <article
                 key={request.requestId}
                 className="space-y-2 rounded-ok border border-border p-4"
               >
                 <h3>{isBoardChange ? 'Board change proposal' : 'Completion acceptance'}</h3>
+                {isBoardChange ? (
+                  <ChangeStatus
+                    changes={revision.changes}
+                    state={board.state}
+                    refresh={view.refetch}
+                    allowRepeat={
+                      isResponsible &&
+                      request.state === 'pending' &&
+                      !writesDisabled &&
+                      canApprove &&
+                      !blocksOnUnknownWork
+                    }
+                  />
+                ) : null}
                 {request.state === 'pending' ? <p>{timelineCopy.awaitingDecision}</p> : null}
                 {!closed &&
                 request.resolution === 'granted' &&
@@ -2261,60 +2249,18 @@ function GoalScreenContent({
                     <div className="flex flex-wrap gap-2">
                       <Button
                         aria-describedby={isBoardChange ? APPROVE_CONSEQUENCE : ACCEPT_CONSEQUENCE}
-                        isDisabled={writesDisabled || !canApprove || blocksOnUnknownWork}
-                        onPress={() =>
-                          command.mutate(
-                            isBoardChange
-                              ? {
-                                  operation: 'approval.respond',
-                                  input: {
-                                    workspaceId: scope.workspaceId,
-                                    threadId: scope.threadId,
-                                    turnId: request.turnId,
-                                    approvalRequestId: request.requestId,
-                                    decision: 'granted',
-                                  },
-                                }
-                              : {
-                                  operation: 'goal.completion.accept',
-                                  input: {
-                                    ...scope,
-                                    pendingRequestId: request.requestId,
-                                    decision: 'granted',
-                                  },
-                                }
-                          )
+                        isDisabled={
+                          writesDisabled || held(board.state) || !canApprove || blocksOnUnknownWork
                         }
+                        onPress={() => decide('granted')}
                       >
                         {isBoardChange ? 'Approve' : 'Accept completion'}
                       </Button>
                       <Button
                         variant="secondary"
                         aria-describedby={DENY_CONSEQUENCE}
-                        isDisabled={writesDisabled}
-                        onPress={() =>
-                          command.mutate(
-                            isBoardChange
-                              ? {
-                                  operation: 'approval.respond',
-                                  input: {
-                                    workspaceId: scope.workspaceId,
-                                    threadId: scope.threadId,
-                                    turnId: request.turnId,
-                                    approvalRequestId: request.requestId,
-                                    decision: 'denied',
-                                  },
-                                }
-                              : {
-                                  operation: 'goal.completion.accept',
-                                  input: {
-                                    ...scope,
-                                    pendingRequestId: request.requestId,
-                                    decision: 'denied',
-                                  },
-                                }
-                          )
-                        }
+                        isDisabled={writesDisabled || held(board.state)}
+                        onPress={() => decide('denied')}
                       >
                         {isBoardChange ? 'Reject' : 'Decline'}
                       </Button>

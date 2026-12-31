@@ -15,6 +15,7 @@ import {
 import { Focusable } from 'react-aria-components';
 import { createPortal } from 'react-dom';
 import { usePersistentNavigation } from '../../app/AppShell';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { useGenerativeSourceGroups } from '../../generative/source-groups';
 import {
@@ -1973,7 +1974,7 @@ export function ThreadStream({
         failed={control.failed}
         unavailable={control.unavailable}
         holdReason={control.hold}
-        onRetry={control.retry}
+        outcome={control.outcome && <ChangeStatus {...control.outcome} />}
         onSubmitAnswers={control.onAnswer}
         onApprove={control.approve}
         onDeny={control.deny}
@@ -2120,8 +2121,14 @@ export function ThreadStream({
         pendingDecision={control?.action}
         holdReason={control?.hold ?? holdReason}
         approvalPending={control?.pending}
-        approvalError={control?.failed}
-        onRetryApproval={control?.retry}
+        decisionOutcome={
+          control?.outcome && (
+            <ChangeStatus
+              {...control.outcome}
+              allowRepeat={control.outcome.allowRepeat && !controlsReadOnly}
+            />
+          )
+        }
         canApprove={!!control?.approve}
         canDeny={!!control?.deny}
         onApprovalDecision={
@@ -2131,10 +2138,8 @@ export function ThreadStream({
         }
         onSubmitAnswers={control?.onAnswer}
         answerPending={control?.pending}
-        answerError={control?.failed}
         answerMessage={control?.unavailable}
         onWithdrawQuestion={control?.onWithdraw}
-        onRetryAnswers={control?.retry}
         onRefreshRequest={control?.refresh}
         emphasizePrimary={emphasized.has(item.id)}
         onFollowUp={onFollowUp}

@@ -3,10 +3,12 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { leaveChange, lookAgain, repeatLabel, unknownOutcome } from '../../test/sent-change';
+import { chatKeys } from './data';
 import { READ_STATE_CHUNK, readThreadWindowState } from './ThreadReadReceipts';
 import { ThreadStream } from './ThreadStream';
 import {
@@ -255,12 +257,100 @@ describe('displayed conversation receipts', () => {
     expect(markRead.className).toContain('self-start');
     await userEvent.setup().click(markRead);
     await waitFor(() =>
-      expect(mark).toHaveBeenCalledWith({ workspaceId: 'workspace', threadId: 'thread' })
+      expect(mark).toHaveBeenCalledWith(
+        { workspaceId: 'workspace', threadId: 'thread' },
+        { requestId: expect.any(String) }
+      )
     );
     await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull());
     queryClient.clear();
   });
-
+  it('keeps a later reply unread when the answer to Mark read was lost', async () => {
+    const user = userEvent.setup();
+    const replies = ['first'];
+    const unread = new Set(replies);
+    const read = vi.fn(async () => ({
+      scope: 'window',
+      readItemIds: replies.filter((id) => !unread.has(id)),
+      unreadItemIds: [...unread],
+    }));
+    const navigation = vi.fn(async () => ({
+      items: [
+        {
+          thread: { id: THREAD },
+          activity: 'chat',
+          state: 'idle',
+          lastActivityAt: '2026-01-01T00:00:00.000Z',
+          unreadCount: unread.size,
+        },
+      ],
+      nextCursor: null,
+    }));
+    const mark = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        unread.clear();
+        throw new TypeError('No response');
+      })
+      .mockImplementationOnce(async () => {
+        unread.clear();
+        return { scope: 'thread', acknowledgedCount: 1 };
+      });
+    const client = {
+      core: { meta: async () => ({}) },
+      operations: {
+        'thread.items': async () => ({
+          items: replies.map((id) => ({ ...message(`${id} reply`), id, turnId: `turn-${id}` })),
+          nextCursor: null,
+        }),
+        'thread.dashboard': async () => ({ viewerUserId: 'viewer', turns: [], participants: [] }),
+        'conversation.navigation': navigation,
+        'thread.read-state': read,
+        'thread.mark-read': mark,
+      },
+    } as unknown as CoreClient;
+    const cache = queryOwner();
+    render(
+      <QueryClientProvider client={cache}>
+        <CoreClientProvider client={client}>
+          <ThreadStream workspaceId={WS} threadId={THREAD} />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    await screen.findByText('first reply');
+    await user.click(await screen.findByRole('button', { name: 'Mark read' }));
+    await screen.findByText(unknownOutcome.read);
+    expect(mark).toHaveBeenCalledExactlyOnceWith(
+      { workspaceId: WS, threadId: THREAD },
+      { requestId: expect.any(String) }
+    );
+    const first = mark.mock.calls[0][1].requestId;
+    replies.push('later');
+    unread.add('later');
+    await act(async () => {
+      await cache.invalidateQueries({ queryKey: chatKeys.items(WS, THREAD) });
+    });
+    await screen.findByText('later reply');
+    const reads = read.mock.calls.length;
+    const lists = navigation.mock.calls.length;
+    const notice = within(screen.getByRole('alert'));
+    expect(notice.queryByRole('button', { name: repeatLabel })).toBeNull();
+    await lookAgain(user, notice);
+    await waitFor(() => {
+      expect(read.mock.calls.length).toBeGreaterThan(reads);
+      expect(navigation.mock.calls.length).toBeGreaterThan(lists);
+    });
+    expect(await notice.findByText('1 new reply')).toBeVisible();
+    expect(screen.getByText('later reply')).toBeVisible();
+    expect(mark).toHaveBeenCalledOnce();
+    expect(screen.getByRole('button', { name: 'Mark read' })).toBeDisabled();
+    await leaveChange(user, notice);
+    expect(mark).toHaveBeenCalledOnce();
+    await user.click(screen.getByRole('button', { name: 'Mark read' }));
+    await waitFor(() => expect(mark).toHaveBeenCalledTimes(2));
+    expect(mark.mock.calls[1][1].requestId).toEqual(expect.any(String));
+    expect(mark.mock.calls[1][1].requestId).not.toBe(first);
+  });
   it.each([
     {
       label: 'server-owned dashboard',

@@ -11,6 +11,7 @@ import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
 import { coreFailure } from '../../test/operation-failure';
+import { repeatChange, unknownOutcome } from '../../test/sent-change';
 import { useWorkspaceStore } from '../workspace-store';
 import { chatKeys } from './data';
 
@@ -461,7 +462,10 @@ describe.each([
         ],
         requestId: expect.any(String),
       });
-      expect(await screen.findByRole('button', { name: 'Send message' })).toBeDisabled();
+      await waitFor(() => {
+        expect(screen.queryByRole('heading', { name: 'What can we get done?' })).toBeNull();
+        expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
+      });
       catalog = effortCatalog();
       catalog.targets.forEach((target) => {
         target.logicalModels = target.logicalModels.map((model) =>
@@ -473,23 +477,29 @@ describe.each([
       });
       await act(async () => pending.reject(error));
       expect(
-        await screen.findByText(
-          kind === 'uncertainty'
-            ? "We couldn't confirm OpenKit received this. Check."
-            : 'Work is paused.'
-        )
+        await screen.findByText(kind === 'uncertainty' ? unknownOutcome.message : 'Work is paused.')
       ).toBeInTheDocument();
       if (kind === 'refusal') {
         expect(screen.getByRole('button', { name: 'Edit' })).toBeVisible();
         expect(screen.queryByRole('button', { name: 'Check' })).toBeNull();
       }
       expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Exact draft  ');
-      expect(screen.getByRole('button', { name: 'Remove Brief' })).toBeInTheDocument();
-      await user.click(screen.getByRole('button', { name: /Thinking/ }));
-      expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual(['Low']);
-      await user.keyboard('{Escape}');
+      if (kind === 'uncertainty') {
+        expect(screen.getByText('Brief')).toBeVisible();
+        expect(screen.queryByRole('button', { name: 'Remove Brief' })).toBeNull();
+        for (const name of [/Thinking/, /Conversation agent/, /Model$/]) {
+          const picker = screen.queryByRole('button', { name });
+          if (picker) expect(picker).toBeDisabled();
+        }
+      } else {
+        expect(screen.getByRole('button', { name: 'Remove Brief' })).toBeInTheDocument();
+        await user.click(screen.getByRole('button', { name: /Thinking/ }));
+        expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual(['Low']);
+        await user.keyboard('{Escape}');
+      }
       expect(submitConversation).toHaveBeenCalledTimes(1);
-      await user.click(screen.getByRole('button', { name: 'Send message' }));
+      if (kind === 'uncertainty') await repeatChange(user);
+      else await user.click(screen.getByRole('button', { name: 'Send message' }));
       await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
       if (kind === 'uncertainty') expect(submitConversation.mock.calls[1]).toEqual(first);
       else
@@ -516,10 +526,8 @@ describe.each([
     );
     await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Keep omission');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
-    expect(
-      await screen.findByText("We couldn't confirm OpenKit received this. Check.")
-    ).toBeInTheDocument();
-    const first = submitConversation.mock.calls[0];
+    expect(await screen.findByText(unknownOutcome.message)).toBeInTheDocument();
+    const first = structuredClone(submitConversation.mock.calls[0]);
     expect(first?.[0]).not.toHaveProperty('reasoningEffort');
     await act(async () => {
       cache.setQueryData(
@@ -535,7 +543,7 @@ describe.each([
       );
       await cache.invalidateQueries({ queryKey: ['conversation-targets'] });
     });
-    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    await repeatChange(user);
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
     expect(submitConversation.mock.calls[1]).toEqual(first);
   });

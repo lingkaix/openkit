@@ -4,6 +4,7 @@ import { act, cleanup, render, screen, waitFor, within } from '@testing-library/
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DisconnectedBanner } from '../../../app/DisconnectedBanner';
+import { repeatChange } from '../../../test/sent-change';
 import { plainApprovalEffect } from '../approval-effect';
 import { ThreadStream } from '../ThreadStream';
 import {
@@ -291,9 +292,10 @@ describe('TW57FIX sheet retry identity', () => {
     expect(respond).not.toHaveBeenCalled();
     await userEvent.click(within(dialog).getByRole('button', { name: 'Confirm approval' }));
     await waitFor(() => expect(respond).toHaveBeenCalledTimes(1));
-    const check = await within(dialog).findByRole('button', { name: /^(Check|Retry)$/ });
-    await userEvent.click(check);
+    const first = structuredClone(respond.mock.calls[0]!);
+    expect(first[0].requestId).toEqual(expect.any(String));
+    await repeatChange(userEvent, within(dialog));
     await waitFor(() => expect(respond).toHaveBeenCalledTimes(2));
-    expect(respond.mock.calls[1]![0]).toEqual(respond.mock.calls[0]![0]);
+    expect(respond.mock.calls[1]).toEqual(first);
   });
 });

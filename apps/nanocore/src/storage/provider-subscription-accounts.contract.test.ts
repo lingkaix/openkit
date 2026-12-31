@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { setTimeout } from 'node:timers/promises';
 import { allocateEntityId } from '@openkit/protocol';
@@ -36,7 +37,10 @@ interface ProviderCall {
   readonly path: string;
   readonly account: string;
   readonly redeemRequestId?: string;
+  readonly creditId?: string;
   readonly answer: () => void;
+  /** The provider worked on the call, and its answer never arrives. */
+  readonly loseAnswer: () => void;
 }
 
 /**
@@ -105,9 +109,13 @@ describe('the use of limit resets that expire soon', () => {
           path,
           account: new Headers(init.headers).get('ChatGPT-Account-ID') ?? '',
           ...(init.body
-            ? { redeemRequestId: JSON.parse(String(init.body)).redeem_request_id }
+            ? {
+                redeemRequestId: JSON.parse(String(init.body)).redeem_request_id,
+                creditId: JSON.parse(String(init.body)).credit_id,
+              }
             : {}),
           answer: () => resolve(Response.json(answers[path])),
+          loseAnswer: () => reject(new TypeError('fetch failed')),
         });
       });
     });
@@ -216,6 +224,51 @@ describe('the use of limit resets that expire soon', () => {
     } finally {
       restore();
     }
+  });
+
+  it('uses one limit reset for a request that a person repeats, and gives its recorded outcome', async () => {
+    const accounts = gateway.providerSubscriptionAccountManager;
+    const pair = { subscriptionProviderId: PROVIDER, accountSlotId: 'b-first' } as const;
+    const redeemRequestId = randomUUID();
+    const CONSUME = 'rate-limit-reset-credits/consume';
+    const used = () => calls.filter(({ path }) => path === CONSUME);
+    const nextUse = async (count: number) => {
+      await vi.waitFor(() => expect(used()).toHaveLength(count), { timeout: 10_000 });
+      return used()[count - 1]!;
+    };
+
+    const first = accounts.useCodexReset(pair, redeemRequestId);
+    (await nextCall('usage', 'b-first')).answer();
+    (await nextCall('rate-limit-reset-credits', 'b-first')).answer();
+    (await nextUse(1)).loseAnswer();
+    expect(await first).toMatchObject({ redeemRequestId, outcome: 'unknown' });
+
+    // Another request cannot use a second reset while nobody knows the end of the first.
+    await expect(accounts.useCodexReset(pair, randomUUID())).rejects.toMatchObject({
+      code: 'provider_subscription_reset_conflict',
+    });
+    expect(used()).toHaveLength(1);
+
+    // The repeat asks the provider for the same reset under the same request.
+    const repeated = accounts.useCodexReset(pair, redeemRequestId);
+    (await nextUse(2)).answer();
+    const outcome = await repeated;
+    expect(outcome).toEqual({
+      ...pair,
+      redeemRequestId,
+      creditId: 'credit',
+      outcome: 'reset',
+      windowsReset: true,
+    });
+    expect(used().map(({ creditId, redeemRequestId: id }) => ({ creditId, id }))).toEqual([
+      { creditId: 'credit', id: redeemRequestId },
+      { creditId: 'credit', id: redeemRequestId },
+    ]);
+
+    // The answer to the person was lost. The outcome is recorded, so the provider gets no call.
+    const before = calls.length;
+    expect(await accounts.useCodexReset(pair, redeemRequestId)).toEqual(outcome);
+    expect(calls).toHaveLength(before);
   });
 
   /** The storage makes the next write of this kind. Its answer is lost, and Core cannot read the end. */

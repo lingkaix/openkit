@@ -18,7 +18,7 @@ In Vault, My secrets manages personal items, Workspace shares, and withdrawal. A
 - Secret input stays in component state until it is sent. It never enters a query cache, a mutation cache, browser storage or a URL.
 - Web uses `createRequestId()` from `@openkit/core-client` for fresh request IDs, including when the browser lacks `crypto.randomUUID`.
 - Use [CopyText](src/app/CopyText.tsx) for clipboard actions. If copying fails or is unavailable, it explains how to copy manually and keeps hidden values behind their reveal controls. Use [content-digest](src/app/content-digest.ts) for hashing in browsers without Web Crypto.
-- An unknown result of a command is shown as unknown. A retry repeats the same request identity; the app never repeats a command on its own to refresh a view.
+- The [sent change owner](src/app/sent-change.ts) keeps a change with the account visit until its outcome is known or the person leaves it. An unanswered change holds its draft and target. If the original control disappears, the Thread, Goal or page still offers **Leave it**. **Look again** reads current state. **Send the same again** uses the original content and request ID for [operations that support exact repeats](../../packages/protocol/src/operations.ts). It may carry out a change that never arrived. **Back to draft** returns the text and files for a new send. Only the open page that owns the draft uses the confirmed destination. Trying to open an accepted message again repeats only the read.
 
 The Thread feed shows who a Goal entry addresses, using “To you” for the current viewer. This label makes no claim about delivery or reading.
 

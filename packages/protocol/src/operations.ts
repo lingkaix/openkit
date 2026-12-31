@@ -145,6 +145,8 @@ export type OperationExposure =
 
 /** Schema-free static metadata for one API operation. */
 export interface ApiOperationMetadata {
+  /** The owner recognizes an identical repeat by its original identity. Omission grants no repeat. */
+  readonly exactRepeat?: true;
   readonly binding: 'json' | 'streaming';
   readonly scope: OperationScope;
   readonly mutating: boolean;
@@ -436,6 +438,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'provider-subscription.account-use-reset': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'server',
@@ -1703,6 +1706,7 @@ export const OPERATION_METADATA = deepFreeze({
     exposure: { kind: 'independent', owner: 'workspace' },
   },
   'workspace.archive': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -2113,6 +2117,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'thread.archive': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -2141,6 +2146,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'thread.create': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -2281,6 +2287,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'turn.interrupt': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -3173,6 +3180,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'goal.create': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -3621,6 +3629,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'conversation.submit': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -3649,6 +3658,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'task.steer': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -3691,6 +3701,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'approval.respond': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'opaque-child-workspace',
@@ -3706,6 +3717,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'question.answer': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'body-workspace',
@@ -5243,6 +5255,7 @@ export const OPERATION_METADATA = deepFreeze({
     },
   },
   'administration.configuration-apply': {
+    exactRepeat: true,
     binding: 'json',
     scope: {
       kind: 'actor-quick-chat-workspace',

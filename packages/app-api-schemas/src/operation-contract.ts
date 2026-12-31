@@ -95,7 +95,8 @@ type ApiImplementation = Omit<OperationDefinition, keyof ApiOperationMetadata> &
 };
 
 type ApiFamily<T> = {
-  readonly [Id in keyof T]: T[Id] & (typeof OPERATION_METADATA)[Id & ApiOperationId];
+  readonly [Id in keyof T]: T[Id] &
+    Omit<(typeof OPERATION_METADATA)[Id & ApiOperationId], 'exactRepeat'>;
 };
 
 /** Join each transport declaration to its own Protocol facts before any family reader sees it. */
@@ -107,7 +108,10 @@ export function defineApiOperations<const T extends Record<string, ApiImplementa
       if (!Object.hasOwn(OPERATION_METADATA, id)) {
         throw new Error(`Missing static operation metadata for ${id}.`);
       }
-      return [id, { ...implementation, ...OPERATION_METADATA[id as ApiOperationId] }];
+      // Exact repeat guides the caller only. It does not change the published operation.
+      const { exactRepeat: _exactRepeat, ...metadata }: ApiOperationMetadata =
+        OPERATION_METADATA[id as ApiOperationId];
+      return [id, { ...implementation, ...metadata }];
     })
   ) as ApiFamily<T>;
 }

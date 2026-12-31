@@ -1,5 +1,5 @@
 import type { CoreClient } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   createContext,
   type ReactNode,
@@ -10,7 +10,9 @@ import {
   useRef,
   useState,
 } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useCoreClient } from '../../app/core-client';
+import { changeKey, held, threadHome, useSentChanges } from '../../app/sent-change';
 import { ActionButton, InlineAlert } from '../../primitives';
 import { chatKeys, type ThreadItem, useConversationNavigation } from './data';
 /** Server window for one thread.read-state call. Larger loaded sets are chunked. */
@@ -21,8 +23,6 @@ type WindowReadState = {
   readItemIds: string[];
   unreadItemIds: string[];
 };
-
-type MarkReadResult = Awaited<ReturnType<CoreClient['operations']['thread.mark-read']>>;
 
 /**
  * Read membership for the loaded completed messages.
@@ -175,17 +175,49 @@ export function ThreadReadReceipts({
       mounted.current = false;
     };
   }, []);
-  const mark = useMutation({
-    mutationFn: (input: { itemIds?: string[] }): Promise<MarkReadResult> =>
-      client.operations['thread.mark-read']({ workspaceId: workspaceId!, threadId, ...input }),
-    onSuccess: async () => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryPrefix }),
-        queryClient.invalidateQueries({ queryKey: chatKeys.navigation(workspaceId!) }),
-      ]);
+  const changes = useSentChanges(client);
+  const key = changeKey('read', workspaceId, threadId);
+  const all = changes.get(key);
+  const refresh = useCallback(async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: queryPrefix }, { throwOnError: true }),
+      queryClient.invalidateQueries(
+        { queryKey: chatKeys.navigation(workspaceId!) },
+        { throwOnError: true }
+      ),
+    ]);
+  }, [queryClient, queryPrefix, workspaceId]);
+  const [displayFailed, setDisplayFailed] = useState(false);
+  const mutateAsync = useCallback(
+    async ({ itemIds }: { itemIds: string[] }) => {
+      try {
+        await changes.markDisplayed(workspaceId!, threadId, itemIds);
+        setDisplayFailed(false);
+        void refresh().catch(() => {});
+      } catch (error) {
+        setDisplayFailed(true);
+        throw error;
+      }
     },
-  });
-  const { mutateAsync } = mark;
+    [changes, workspaceId, threadId, refresh]
+  );
+  function markAll() {
+    if (!workspaceId) return;
+    void changes.send({
+      operation: 'thread.mark-read',
+      home: threadHome(workspaceId, threadId),
+      key,
+      words: 'the messages were marked as read',
+      input: { workspaceId, threadId },
+      confirmed: () => {
+        pending.current.clear();
+        failed.current = false;
+        setDisplayFailed(false);
+        onMarkAll?.();
+        void refresh().catch(() => {});
+      },
+    });
+  }
   const flush = useCallback(
     async function flushDisplayed() {
       if (!mounted.current || running.current || failed.current || pending.current.size === 0)
@@ -231,36 +263,29 @@ export function ThreadReadReceipts({
     viewerUserId &&
     !disabled &&
     (unreadIds.size > 0 || countLabel || (!threadMenu && exactUnread == null));
-  function markAll() {
-    mark.mutate(
-      {},
-      {
-        onSuccess: () => {
-          pending.current.clear();
-          failed.current = false;
-          onMarkAll?.();
-        },
-      }
-    );
-  }
   const below = belowView.size
     ? items
         .filter((item) => belowView.has(item.id) && unreadIds.has(item.id))
         .map((item) => item.id)
     : [];
   const feedback =
-    viewerUserId && !disabled && (state.isError || mark.isError) ? (
+    viewerUserId && !disabled && (state.isError || displayFailed || all) ? (
       <>
         {state.isError ? (
           <InlineAlert message="Read state is unavailable." onRetry={() => void state.refetch()} />
         ) : null}
-        {mark.isError ? (
+        <ChangeStatus
+          changes={changes}
+          state={all}
+          refresh={refresh}
+          current={<p>{countLabel ?? 'No new replies shown.'}</p>}
+        />
+        {displayFailed ? (
           <InlineAlert
             message="Read state was not saved."
             onRetry={() => {
               failed.current = false;
               if (pending.current.size > 0) void flush();
-              else if (mark.variables) mark.mutate(mark.variables);
             }}
           />
         ) : null}
@@ -274,7 +299,7 @@ export function ThreadReadReceipts({
         below,
         feedback: threadMenu ? feedback : null,
         trackBelow: threadMenu ? track : undefined,
-        markAll: canMark ? { run: markAll, pending: mark.isPending } : undefined,
+        markAll: canMark ? { run: markAll, pending: held(all) } : undefined,
       }}
     >
       {!threadMenu ? feedback : null}
@@ -284,7 +309,7 @@ export function ThreadReadReceipts({
             isQuiet
             size="sm"
             className="self-start"
-            isDisabled={mark.isPending}
+            isDisabled={held(all)}
             onPress={markAll}
           >
             Mark read

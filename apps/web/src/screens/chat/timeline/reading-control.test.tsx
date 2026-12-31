@@ -185,7 +185,12 @@ it('marks the whole Thread read from its menu, which offers this only while a re
   const item = await menuItem(user);
   expect(item).toBeVisible();
   await user.click(item!);
-  await waitFor(() => expect(mark).toHaveBeenCalledWith({ workspaceId: WS, threadId: THREAD }));
+  await waitFor(() =>
+    expect(mark).toHaveBeenCalledWith(
+      { workspaceId: WS, threadId: THREAD },
+      { requestId: expect.any(String) }
+    )
+  );
   await waitFor(async () => {
     expect(await menuItem(user)).toBeNull();
     await user.keyboard('{Escape}');

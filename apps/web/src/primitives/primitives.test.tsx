@@ -675,7 +675,6 @@ describe('primitive tier — behavior', () => {
     const initialDraft = {
       input: 'Keep this draft',
       targetRef: '',
-      requestId: '00000000-0000-4000-8000-000000000217',
     };
     const { rerender } = render(
       <Composer targetCatalog={null} initialDraft={initialDraft} onSubmit={onSubmit} />
@@ -834,7 +833,6 @@ describe('primitive tier — behavior', () => {
     expect(onSubmit).toHaveBeenCalledWith({
       artifactRefs: [],
       input: '  hello  ',
-      requestId: expect.any(String),
       targetRef: 'internal-role:assistant',
       logicalModelId: 'reasoning',
     });

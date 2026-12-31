@@ -49,7 +49,7 @@ export function DecisionSheet({
   onWithdraw,
   onRefresh,
   pendingDecision,
-  onRetry,
+  outcome,
 }: {
   inline?: boolean;
   onOpen?: () => void;
@@ -76,13 +76,13 @@ export function DecisionSheet({
   onSubmitAnswers?: (userInputRequestId: string, answers: Record<string, [string]>) => void;
   onNext?: () => void;
   onClose: () => void;
-  /** The last command failed. Retry replays its retained variables. */
+
   failed?: boolean;
   unavailable?: string;
   onRefresh?: () => void;
   onWithdraw?: () => void;
   pendingDecision?: 'granted' | 'denied' | 'withdraw';
-  onRetry?: () => void;
+  outcome?: ReactNode;
 }) {
   const question = item?.type === 'user-input-request';
   const form = useQuestionForm({
@@ -118,11 +118,6 @@ export function DecisionSheet({
           Withdraw
         </Button>
       ) : null}
-      {failed && onRetry ? (
-        <Button variant="secondary" onPress={onRetry}>
-          Retry
-        </Button>
-      ) : null}
       {onRefresh && (unavailable || failed || (!question && missing) || holdReason) ? (
         <Button variant="secondary" onPress={onRefresh}>
           Refresh
@@ -143,15 +138,7 @@ export function DecisionSheet({
       <p className="ok-meta">
         {blocking ? timelineCopy.workIsWaiting : timelineCopy.workContinues}
       </p>
-      {failed && onRetry ? (
-        <InlineAlert
-          message={
-            question
-              ? "We couldn't confirm your answer. Check the request before retrying."
-              : "We couldn't confirm your decision. Check the request before retrying."
-          }
-        />
-      ) : null}
+      {outcome}
       {unavailable ? <p role="status">{unavailable}</p> : null}
       {form?.body}
       {!question && !app && (missing || unavailable || effectSummary !== item.title) ? (

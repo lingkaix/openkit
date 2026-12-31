@@ -1,6 +1,4 @@
 import { ApiCallError } from '@openkit/core-client';
-import { operationFailure } from '../../../app/operation-failure';
-import { DraftFileError } from '../file-drafts';
 import { fillCopy, timelineCopy } from './copy';
 import { formatRelativeAge } from './time';
 
@@ -13,11 +11,6 @@ export type ConnectionPosture =
   | 'busy'
   | 'out-of-date'
   | 'unreachable';
-
-/** How a failed send is shown. The client does not queue it. A repeat cannot help one that is refused. */
-export type SendFailureKind = 'stopped' | 'unknown' | 'kept' | 'refused';
-
-const ASSISTANT_TARGET_REF = 'internal-role:assistant';
 
 const HTTP_MONTHS: Record<string, number> = {
   Jan: 0,
@@ -243,34 +236,11 @@ export function isDeniedRead(error: unknown): boolean {
   return error instanceof ApiCallError && (error.status === 401 || error.status === 403);
 }
 
-export function sendFailure(
-  error: unknown,
-  targetRef?: string,
-  checking = false
-): {
-  kind: SendFailureKind;
-  message: string;
-} {
-  if (error instanceof DraftFileError && !checking)
-    return { kind: 'refused', message: error.message };
-  const result = operationFailure(error, targetRef === ASSISTANT_TARGET_REF);
-  if (result.kind === 'stopped') return { kind: 'stopped', message: timelineCopy.runStopped };
-  if (result.kind === 'unknown') return { kind: 'unknown', message: timelineCopy.sendUnknown };
-  if (checking)
-    return {
-      kind: 'unknown',
-      message: `We couldn't check the original message. ${result.reason ?? 'Check your access and connection.'} Delivery is still unknown.`,
-    };
-  const code = error instanceof ApiCallError ? error.code : null;
-  if (code === 'thread_busy')
-    return { kind: 'kept', message: result.reason ?? timelineCopy.keepDraft };
-  const fallback =
-    code === 'context_permission_denied'
-      ? timelineCopy.policyRefuses
-      : code === 'policy_admission_unavailable'
-        ? timelineCopy.policyUnusable
-        : 'The message was not sent. Check the recipient and model.';
-  return { kind: 'refused', message: result.reason ?? fallback };
+export function messageFailure(code?: string | null, reason?: string | null) {
+  if (code === 'thread_busy') return reason ?? timelineCopy.keepDraft;
+  if (code === 'context_permission_denied') return reason ?? timelineCopy.policyRefuses;
+  if (code === 'policy_admission_unavailable') return reason ?? timelineCopy.policyUnusable;
+  return reason ?? 'The message was not sent. Check the recipient and model.';
 }
 
 /** "Updated N min ago" after three missed refreshes. Otherwise nothing. */

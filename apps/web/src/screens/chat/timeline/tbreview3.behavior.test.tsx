@@ -510,7 +510,6 @@ describe('TB-REVIEW-3 independent behavior regressions', () => {
           initialDraft={{
             input: draft,
             targetRef: '',
-            requestId: '77777777-7777-4777-8777-777777777777',
           }}
           onSubmit={vi.fn()}
         />

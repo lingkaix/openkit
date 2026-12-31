@@ -1,12 +1,12 @@
-import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { workspaceSyncReviewPatchBytes } from '@openkit/protocol/retained';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
+import { ChangeStatus } from '../../../app/ChangeStatus';
 import { useConnection, useOptionalCoreClient } from '../../../app/core-client';
+import { type ChangeSnapshot, held } from '../../../app/sent-change';
 import { Badge, Button, InlineAlert, StatusLight, type StatusTone } from '../../../primitives';
 import { capInlineOutput, utf8ByteLength } from '../../../primitives/inline-output';
-import { workspaceSyncKeys, workspaceSyncStatusLabel } from '../../workspace-sync/data';
+import { useReviewDecision, workspaceSyncStatusLabel } from '../../workspace-sync/data';
 import {
   ComparisonNote,
   FilesHereNow,
@@ -14,7 +14,7 @@ import {
   filesHereNowLabel,
   PATCH_WORDS,
 } from '../../workspace-sync/files-comparison';
-import { chatKeys, type TurnWorkspaceChanges, useTurnWorkspaceChanges } from '../data';
+import { type TurnWorkspaceChanges, useTurnWorkspaceChanges } from '../data';
 
 function reviewStatusTone(status: string): StatusTone {
   switch (status) {
@@ -31,23 +31,21 @@ function reviewStatusTone(status: string): StatusTone {
   }
 }
 
-function decisionErrorCopy(error: unknown): string {
-  if (error instanceof ApiCallError) {
-    if (error.code === 'review_superseded') {
-      return 'This review was replaced by a newer change. Open the latest change to decide.';
-    }
-    if (error.code === 'slot_collection_active') {
-      return error.message || 'Cannot accept while another run still has uncollected files.';
-    }
-    if (error.code === 'base_changed') {
-      return 'These files changed since the review was collected. Reload to check the latest state.';
-    }
-    if (error.code === 'workspace_access_denied' || error.status === 403) {
-      return 'You do not have permission to decide on these changes.';
-    }
-    if (error.code === 'recovery_required') {
-      return 'Workspace changes need recovery before a decision can be recorded.';
-    }
+function decisionErrorCopy(error: ChangeSnapshot): string {
+  if (error.code === 'review_superseded') {
+    return 'This review was replaced by a newer change. Open the latest change to decide.';
+  }
+  if (error.code === 'slot_collection_active') {
+    return error.reason || 'Cannot accept while another run still has uncollected files.';
+  }
+  if (error.code === 'base_changed') {
+    return 'These files changed since the review was collected. Reload to check the latest state.';
+  }
+  if (error.code === 'workspace_access_denied' || error.status === 403) {
+    return 'You do not have permission to decide on these changes.';
+  }
+  if (error.code === 'recovery_required') {
+    return 'Workspace changes need recovery before a decision can be recorded.';
   }
   return "Couldn't record that decision. Try again.";
 }
@@ -130,37 +128,10 @@ function TurnChangesPanelConnected({
   turnId: string;
   hideWhenEmpty: boolean;
 }) {
-  const client = useOptionalCoreClient();
-  const queryClient = useQueryClient();
+  const decision = useReviewDecision(workspaceId, threadId);
   const { failed: disconnected } = useConnection();
   const query = useTurnWorkspaceChanges(workspaceId, threadId, turnId, true);
   const [diffOpen, setDiffOpen] = useState(false);
-
-  const decide = useMutation({
-    mutationFn: async (input: { reviewId: string; decision: 'accepted' | 'rejected' }) => {
-      if (!client) throw new Error('Client unavailable');
-      return client.operations['sync.review-decide']({
-        workspaceId,
-        reviewId: input.reviewId,
-        decision: input.decision,
-        requestId: createRequestId(),
-      });
-    },
-    onSuccess: async () => {
-      await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: chatKeys.turnChanges(workspaceId, threadId, turnId),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: workspaceSyncKeys.projection(workspaceId),
-        }),
-        queryClient.invalidateQueries({
-          queryKey: ['attention', workspaceId],
-        }),
-      ]);
-    },
-    retry: false,
-  });
 
   if (query.isPending) {
     return hideWhenEmpty ? null : (
@@ -206,8 +177,9 @@ function TurnChangesPanelConnected({
     );
   }
 
-  const busy = decide.isPending || query.isFetching || disconnected;
   const review = data.review;
+  const action = review && decision.state(review.reviewId);
+  const busy = held(action ?? undefined) || query.isFetching || disconnected;
   const isSuperseded = review?.status === 'pending' && Boolean(review.superseded);
   const patchText = decodePatchText(data.patchPayload);
   const comparison = filesComparison(data.comparisonScope);
@@ -408,16 +380,17 @@ function TurnChangesPanelConnected({
         <p className="text-xs text-fg-muted">{PATCH_WORDS[view].none}</p>
       ) : null}
 
-      {decide.isError ? (
-        <InlineAlert
-          message={decisionErrorCopy(decide.error)}
-          onRetry={() => {
-            decide.reset();
-            void query.refetch();
-          }}
+      {action && (
+        <ChangeStatus
+          changes={decision.changes}
+          state={action}
+          refresh={query.refetch}
+          current={review && <p>Current review: {workspaceSyncStatusLabel(review.status)}</p>}
+          refused={
+            <InlineAlert message={decisionErrorCopy(action)} onRetry={() => void query.refetch()} />
+          }
         />
-      ) : null}
-
+      )}
       {data.sourceKind === 'non_git' && review ? (
         <div className="flex min-w-0 flex-wrap items-center gap-2 pt-1">
           {review.status === 'pending' && !isSuperseded && review.canDecide ? (
@@ -426,7 +399,7 @@ function TurnChangesPanelConnected({
                 size="sm"
                 variant="accent"
                 isDisabled={busy}
-                onPress={() => decide.mutate({ reviewId: review.reviewId, decision: 'accepted' })}
+                onPress={() => decision.decide(review.reviewId, 'accepted')}
               >
                 Accept changes
               </Button>
@@ -434,7 +407,7 @@ function TurnChangesPanelConnected({
                 size="sm"
                 variant="secondary"
                 isDisabled={busy}
-                onPress={() => decide.mutate({ reviewId: review.reviewId, decision: 'rejected' })}
+                onPress={() => decision.decide(review.reviewId, 'rejected')}
               >
                 Reject changes
               </Button>

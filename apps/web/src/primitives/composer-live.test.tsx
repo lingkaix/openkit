@@ -76,7 +76,6 @@ it('announces a sandbox admission check', async () => {
         input: '',
         targetRef: 'new-task-worker',
         artifactRefs: [],
-        requestId: 'req-1',
         workerStorageChoice: {
           expectedRevision: 1,
           kind: 'selected',

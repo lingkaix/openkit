@@ -284,7 +284,6 @@ function MutationAndReadProbe() {
             draft: {
               artifactRefs: [],
               input: 'Keep my thread',
-              requestId: '00000000-0000-4000-8000-000000000099',
               targetRef: 'assistant',
             },
             visibility: 'workspace',

@@ -24,6 +24,8 @@ import {
   knowledgeNotebookPageFixture,
   knowledgeNotebookPageWithEdits,
 } from '../../test/knowledge-fixtures';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveChange, repeatChange, unknownOutcome } from '../../test/sent-change';
 import { credentialsKey } from '../account/session';
 import { chatKeys } from '../chat/data';
 import { anchorFromSearch } from '../chat/timeline/window';
@@ -2374,7 +2376,7 @@ describe('Needs you (board 07)', () => {
     );
   });
 
-  it('retries a failed approval with the same request identity', async () => {
+  it('repeats an unanswered approval as the same request', async () => {
     const user = userEvent.setup();
     const respondApproval = vi
       .fn()
@@ -2395,21 +2397,21 @@ describe('Needs you (board 07)', () => {
       await screen.findByText('Scout asks to sign in to the vendor portal')
     ).toBeInTheDocument();
     await grantApproval(user);
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/couldn't confirm your decision/i);
-    expect(alert).not.toHaveTextContent('private-approval-failure');
-    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText(unknownOutcome.approval);
+    expect(document.body).not.toHaveTextContent('private-approval-failure');
+    expect(respondApproval).toHaveBeenCalledOnce();
+    const first = structuredClone(respondApproval.mock.calls[0]!);
+    expect(requestIdFromCall(first)).toEqual(expect.any(String));
+    await repeatChange(user);
     await waitFor(() => expect(respondApproval).toHaveBeenCalledTimes(2));
-    expect(requestIdFromCall(respondApproval.mock.calls[0])).toEqual(
-      requestIdFromCall(respondApproval.mock.calls[1])
-    );
+    expect(respondApproval.mock.calls[1]).toEqual(first);
   });
 
   it('refreshes after a stale denial without sending a second request', async () => {
     const user = userEvent.setup();
     const respondApproval = vi
       .fn()
-      .mockRejectedValue(new ApiCallError(409, 'stale-private-denial', { code: 'stale' }));
+      .mockRejectedValue(await coreFailure(409, 'stale', 'stale-private-denial'));
     // The request is gone once the decision was refused, however often the list was read before.
     const listHumanAttention = vi.fn(async () => ({
       items: respondApproval.mock.calls.length === 0 ? [APPROVAL_ROW] : [],
@@ -2525,9 +2527,7 @@ describe('Needs you (board 07)', () => {
     const user = userEvent.setup();
     const respondApproval = vi
       .fn()
-      .mockRejectedValue(
-        new ApiCallError(403, 'private-denial', { code: 'workspace_access_denied' })
-      );
+      .mockRejectedValue(await coreFailure(403, 'workspace_access_denied', 'private-denial'));
     const other = {
       ...APPROVAL_ROW,
       id: 'other-approval',
@@ -8012,6 +8012,103 @@ describe('First run (board 18)', () => {
 });
 
 describe('Archived threads', () => {
+  it('a refused restore is not shown as a failed archive', async () => {
+    const user = userEvent.setup();
+    const thread = {
+      id: 'th_00000000-0000-70d8-aa77-6b797e35dbcf',
+      owner: { kind: 'workspace', workspaceId: WORKSPACE_A.id },
+      name: 'Launch notes',
+      preview: 'Earlier plans',
+      status: 'archived',
+      createdAt: TIMESTAMP_OLD,
+      updatedAt: TIMESTAMP_OLD,
+    };
+    const update = vi.fn().mockRejectedValue(await coreFailure(409, 'stale', 'Private refusal'));
+    const client = makeClient({
+      operations: {
+        'thread.read': vi.fn().mockResolvedValue(thread),
+        'thread.list': vi.fn().mockResolvedValue({ items: [thread] }),
+        'thread.items': vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+        'thread.update': update,
+      },
+    });
+    renderApp('/workspace/archived', client);
+    await user.click(await screen.findByRole('button', { name: 'Restore' }));
+    const refusal = await screen.findByRole('alert');
+    expect.soft(refusal).toHaveTextContent("Couldn't restore this thread.");
+    expect(screen.getByRole('button', { name: 'Restore' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: thread.name }));
+    await screen.findByRole('heading', { name: thread.name });
+    expect(screen.queryByText("Couldn't archive this thread.")).toBeNull();
+    expect(update).toHaveBeenCalledOnce();
+  });
+
+  it('a Thread whose archiving has no answer cannot be restored at the same time', async () => {
+    const user = userEvent.setup();
+    const thread = {
+      id: 'th_00000000-0000-70d8-aa77-6b797e35dbcf',
+      owner: { kind: 'workspace', workspaceId: WORKSPACE_A.id },
+      name: 'Launch notes',
+      preview: 'Launch notes',
+      status: 'active',
+      createdAt: TIMESTAMP_OLD,
+      updatedAt: TIMESTAMP_OLD,
+    };
+    const other = {
+      ...thread,
+      id: 'th_00000000-0000-7784-9997-974e92b22f7c',
+      name: 'Past conversation',
+      status: 'archived',
+    };
+    const archive = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+    const update = vi.fn().mockResolvedValue(thread);
+    const list = vi.fn(async () => ({
+      items: [archive.mock.calls.length ? { ...thread, status: 'archived' } : thread, other],
+    }));
+    const client = makeClient({
+      operations: {
+        'thread.read': vi.fn().mockResolvedValue(thread),
+        'thread.list': list,
+        'thread.items': vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+        'thread.archive': archive,
+        'thread.update': update,
+      },
+    });
+    renderApp(`/w/${WORKSPACE_A.id}/t/${thread.id}`, client);
+    await user.click(await screen.findByRole('button', { name: 'More' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Archive thread' }));
+    expect(await screen.findByText(unknownOutcome.archive)).toBeVisible();
+    const first = structuredClone(archive.mock.calls[0]![0]);
+    expect(first).toMatchObject({
+      workspaceId: WORKSPACE_A.id,
+      threadId: thread.id,
+      requestId: expect.any(String),
+    });
+    await user.click(screen.getByRole('button', { name: 'Market research options' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Archived threads' }));
+    await screen.findByRole('heading', { name: 'Archived threads' });
+    await screen.findByRole('button', { name: thread.name });
+    await screen.findByRole('button', { name: other.name });
+    const buttons = screen.getAllByRole('button', { name: 'Restore' });
+    expect(buttons).toHaveLength(2);
+    expect(buttons[0]).toBeDisabled();
+    expect(buttons[1]).toBeEnabled();
+    expect(update).not.toHaveBeenCalled();
+    await leaveChange(user);
+    const restore = screen.getAllByRole('button', { name: 'Restore' })[0]!;
+    expect(restore).toBeEnabled();
+    await user.click(restore);
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0]![0]).toMatchObject({
+      workspaceId: WORKSPACE_A.id,
+      threadId: thread.id,
+      status: 'active',
+      requestId: expect.any(String),
+    });
+    expect(update.mock.calls[0]![0].requestId).not.toBe(first.requestId);
+    expect(archive).toHaveBeenCalledOnce();
+  });
+
   it('lists selected-Workspace archived Threads and restores through updateThread', async () => {
     const user = userEvent.setup();
     const archivedThread = {
@@ -8056,6 +8153,7 @@ describe('Archived threads', () => {
       expect(updateThread).toHaveBeenCalledWith({
         workspaceId: WORKSPACE_A.id,
         threadId: archivedThread.id,
+        requestId: expect.any(String),
         status: 'active',
       })
     );

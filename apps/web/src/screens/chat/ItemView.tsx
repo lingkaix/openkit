@@ -2,14 +2,7 @@ import type { ApprovalEffectPreview } from '@openkit/app-api-schemas';
 import { responsibleUserIdForActor } from '@openkit/protocol';
 import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import {
-  ActionButton,
-  AssistantMessage,
-  Button,
-  InlineAlert,
-  ItemCard,
-  UserMessage,
-} from '../../primitives';
+import { ActionButton, AssistantMessage, Button, ItemCard, UserMessage } from '../../primitives';
 import {
   capInlineOutput,
   outputExceedsInlineOutputCap,
@@ -129,23 +122,17 @@ export interface ItemViewProps {
   onWithdrawApproval?: (requestId: string) => void;
   /** Whether this request's decision is being submitted or refreshed. */
   approvalPending?: boolean;
-  /** Whether this request's decision failed. */
-  approvalError?: boolean;
-  /** Retry the retained decision command with the same request id. */
-  onRetryApproval?: () => void;
+  decisionOutcome?: ReactNode;
   /** When true, decision actions are hidden (e.g. runtime disconnected). */
   readOnly?: boolean;
   /** Submit one complete non-secret answer map for the pending user-input request. */
   onSubmitAnswers?: (userInputRequestId: string, answers: Record<string, [string]>) => void;
   /** Whether this item's answer command is awaiting settlement. */
   answerPending?: boolean;
-  /** Whether this item's latest answer command failed. */
-  answerError?: boolean;
+
   answerMessage?: string;
   onWithdrawQuestion?: () => void;
   onRefreshRequest?: () => void;
-  /** Retry the exact answer command retained by its mutation owner. */
-  onRetryAnswers?: () => void;
   /** Dashboard initiating-request objective for this Item id, when the verified trace supplied one. */
   requestObjective?: string;
   /**
@@ -175,12 +162,9 @@ interface UserInputRequestViewProps {
   readOnly: boolean;
   /** Whether the current answer submission is pending. */
   pending: boolean;
-  /** Whether the current answer submission failed. */
-  failed: boolean;
+  outcome?: ReactNode;
   /** Submit the complete answer map. */
   onSubmit?: (userInputRequestId: string, answers: Record<string, [string]>) => void;
-  /** Retry the exact previously submitted answer map. */
-  onRetry?: () => void;
   /** Whether Submit may take an emphasis slot. */
   emphasizePrimary?: boolean;
 }
@@ -195,13 +179,13 @@ function UserInputRequestView({
   item,
   readOnly,
   pending,
-  failed,
+  outcome,
   onSubmit,
   holdReason,
   message,
   onRefresh,
   onWithdraw,
-  onRetry,
+
   emphasizePrimary,
 }: UserInputRequestViewProps) {
   const form = useQuestionForm({
@@ -217,12 +201,7 @@ function UserInputRequestView({
         <div className="flex flex-col gap-4">
           <div className="flex min-w-0 flex-col gap-3 [overflow-wrap:anywhere]">{form?.body}</div>
           {message ? <p>{message}</p> : null}
-          {failed && !message ? (
-            <InlineAlert
-              message="Couldn't submit answers. Check the request before retrying."
-              onRetry={readOnly ? undefined : onRetry}
-            />
-          ) : null}
+          {outcome}
           <div className="flex flex-col items-start gap-2">
             {form?.submit}
             {onRefresh ? (
@@ -349,16 +328,15 @@ export function ItemView({
   approvalEffect,
   onWithdrawApproval,
   approvalPending,
-  approvalError,
-  onRetryApproval,
+  decisionOutcome,
   readOnly,
   onSubmitAnswers,
   answerPending,
-  answerError,
+
   answerMessage,
   onWithdrawQuestion,
   onRefreshRequest,
-  onRetryAnswers,
+
   requestObjective,
   emphasizePrimary,
   pendingDecision,
@@ -370,6 +348,8 @@ export function ItemView({
   const withholdReceipt = (text: string) => outputExceedsInlineOutputCap(utf8ByteLength(text));
   const steer = useSteerController();
   const steerReceipt = steer?.receipt(item.id) ?? null;
+  const earlier =
+    steerReceipt?.state === 'not-delivered' ? steer?.retryFor(steerReceipt) : undefined;
   switch (item.type) {
     case 'user-message': {
       // Core retains exact outcome input for S39 verification; S59 publishes its human decision separately.
@@ -391,7 +371,10 @@ export function ItemView({
           >
             {body}
           </UserMessage>
-          {steerReceipt ? <SteerOutcome onReplay={steer?.replay} receipt={steerReceipt} /> : null}
+          {steerReceipt ? (
+            <SteerOutcome onLook={steer?.look} onRetry={earlier?.send} receipt={steerReceipt} />
+          ) : null}
+          {earlier?.status}
         </>
       ) : (
         <AssistantMessage
@@ -591,12 +574,7 @@ export function ItemView({
                 Refresh
               </Button>
             ) : null}
-            {approvalError && open && !approvalUnavailableReason ? (
-              <InlineAlert
-                message="Couldn't submit this decision. Check the request before retrying."
-                onRetry={readOnly || approvalUnavailableReason ? undefined : onRetryApproval}
-              />
-            ) : null}
+            {decisionOutcome}
           </ItemCard>
         </div>
       );
@@ -622,9 +600,8 @@ export function ItemView({
           onRefresh={onRefreshRequest}
           onWithdraw={onWithdrawQuestion}
           pending={Boolean(answerPending)}
-          failed={Boolean(answerError)}
+          outcome={decisionOutcome}
           onSubmit={onSubmitAnswers}
-          onRetry={onRetryAnswers}
           emphasizePrimary={emphasizePrimary}
         />
       );

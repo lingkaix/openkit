@@ -1,4 +1,3 @@
-import { useMutationState } from '@tanstack/react-query';
 import { useId, useState } from 'react';
 import {
   Button as AriaButton,
@@ -11,12 +10,9 @@ import {
 } from 'react-aria-components';
 import { useLocation } from 'react-router-dom';
 import { ActionButton, CountBadge, Icon, Tooltip, useFullWidthRows } from '../../primitives';
-import {
-  chatKeys,
-  threadPath,
-  threadRouteState,
-  useConversationNavigation,
-} from '../../screens/chat/data';
+import { threadPath, threadRouteState, useConversationNavigation } from '../../screens/chat/data';
+import { useCoreClient } from '../core-client';
+import { useSentChanges } from '../sent-change';
 import {
   filterThreadRows,
   GROUP_PAGE_ROWS,
@@ -95,12 +91,13 @@ export function WorkspaceThreadTree({
   const navigation = useConversationNavigation(workspaceId);
   const descriptionPrefix = useId();
   const wide = !useFullWidthRows();
-  const submissions = useMutationState({
-    filters: { mutationKey: chatKeys.submitMutation, status: 'pending' },
-    select: (mutation) => mutation.state.variables as { workspaceId: string; threadId: string },
-  });
+  const submissions = useSentChanges(useCoreClient()).read();
   const waiting = new Set(
-    submissions.filter((input) => input.workspaceId === workspaceId).map((input) => input.threadId)
+    submissions.flatMap((entry) => {
+      if (entry.operation !== 'conversation.submit' || entry.phase !== 'sending') return [];
+      const sent = entry.context as { workspaceId: string; threadId: string };
+      return sent.workspaceId === workspaceId ? [sent.threadId] : [];
+    })
   );
   const rows = (navigation.data ?? []).toSorted(
     (a, b) => Number(waiting.has(b.thread.id)) - Number(waiting.has(a.thread.id))

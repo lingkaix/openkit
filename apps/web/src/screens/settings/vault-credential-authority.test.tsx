@@ -4,6 +4,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { lookAgain, repeatLabel } from '../../test/sent-change';
 import {
   AT,
   approval,
@@ -38,6 +39,7 @@ function open({
   canIssue = true,
   changed = false,
   loseAuthority = false,
+  readFails = false,
   canRespond = true,
 } = {}) {
   const cache = queryOwner();
@@ -82,17 +84,21 @@ function open({
   const catalog = vi.fn().mockResolvedValue({
     items: [{ name: 'Outside this Workspace', id: 'agent_outside', status: 'enabled' }],
   });
+  const listRequests = vi.fn(async () => {
+    if (readFails && respond.mock.calls.length) throw new TypeError('Failed to fetch');
+    return {
+      items: [
+        loseAuthority && respond.mock.calls.length ? { ...record, canApprove: false } : record,
+      ],
+    };
+  });
   const api = client({
     'agent.list': catalog,
     'workspace.resources': resources,
     'thread.list': async () => ({ items: [{ id: THREAD, name: 'Release', status: 'active' }] }),
     'vault.reference-list': async () => ({ items: references }),
     'vault.grant-list': async () => ({ items: [] }),
-    'vault.grant-request-list': async () => ({
-      items: [
-        loseAuthority && respond.mock.calls.length ? { ...record, canApprove: false } : record,
-      ],
-    }),
+    'vault.grant-request-list': listRequests,
     'attention.list': async () => ({
       items: [
         {
@@ -141,6 +147,7 @@ function open({
     cache,
     unmount,
     respond,
+    listRequests,
     issue,
     create,
     request,
@@ -242,20 +249,39 @@ describe('Vault credential authority', () => {
     );
     expect(issue).not.toHaveBeenCalled();
   });
-  it('withholds an uncertain approval retry when the refreshed grant request loses authority', async () => {
-    const { user, respond } = open({ loseAuthority: true });
-    respond.mockRejectedValueOnce(new Error('Lost response'));
-    await user.click(await screen.findByRole('button', { name: 'Review exact effect' }));
-    const approve = await screen.findByRole('button', { name: 'Approve' });
-    await waitFor(() => expect(approve).toBeEnabled());
-    await user.click(approve);
-    await user.click(await screen.findByRole('button', { name: 'Confirm approval' }));
-    await screen.findByText(/Current administrator authority/);
-    await screen.findByRole('button', { name: 'Deny' });
-    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
-    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
-    expect(respond).toHaveBeenCalledTimes(1);
-  });
+  it.each(['authority lost', 'read failed'])(
+    'withholds an uncertain approval retry after a fresh read: %s',
+    async (result) => {
+      const { user, respond, listRequests } = open({
+        loseAuthority: result === 'authority lost',
+        readFails: result === 'read failed',
+      });
+      respond.mockRejectedValueOnce(new TypeError('Lost response'));
+      await user.click(await screen.findByRole('button', { name: 'Review exact effect' }));
+      const approve = await screen.findByRole('button', { name: 'Approve' });
+      await waitFor(() => expect(approve).toBeEnabled());
+      await user.click(approve);
+      const before = listRequests.mock.calls.length;
+      await user.click(await screen.findByRole('button', { name: 'Confirm approval' }));
+      await waitFor(() => expect(listRequests.mock.calls.length).toBeGreaterThan(before));
+      if (result === 'authority lost') {
+        await screen.findByText(/Current administrator authority/);
+        await screen.findByRole('button', { name: 'Deny' });
+        expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+      }
+      function expectHeld() {
+        const button = screen.queryByRole('button', { name: 'Approve' });
+        if (button) expect(button).toBeDisabled();
+        expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+        expect(respond).toHaveBeenCalledTimes(1);
+      }
+      await waitFor(expectHeld);
+      const refreshed = listRequests.mock.calls.length;
+      await lookAgain(user);
+      await waitFor(() => expect(listRequests).toHaveBeenCalledTimes(refreshed + 1));
+      expectHeld();
+    }
+  );
   it('withholds issue without separate authority', async () => {
     open({ approved: true, canIssue: false });
     await screen.findByText('Approved, awaiting issue');

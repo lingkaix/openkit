@@ -23,6 +23,9 @@ import { isSurfaceLive } from '../../app/flags';
 import { AppRoutes } from '../../app/routes';
 import { SURFACES } from '../../app/surfaces';
 import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveChange, lookAgain, repeatLabel, unknownOutcome } from '../../test/sent-change';
+import { TurnChangesPanel } from '../chat/timeline/TurnChangesPanel';
 import { useWorkspaceStore } from '../workspace-store';
 import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from './__fixtures__/ordinary-diff';
 
@@ -908,14 +911,110 @@ describe('Workspace changes', () => {
     expectNoRecoveryDecisionActions(recovery);
     expect(client.operations['sync.review-decide']).not.toHaveBeenCalled();
   });
-
-  it('preserves authoritative rows and offers safe retry after a typed review failure', async () => {
+  it('holds a file review in the Turn and Workspace until the person leaves the unanswered decision', async () => {
     const user = userEvent.setup();
-    const submitWorkspaceSyncReviewDecision = vi.fn().mockRejectedValue(
-      new ApiCallError(409, 'ws_00000000-0000-7d13-8697-d4a979b4c6e2 failure', {
-        code: 'recovery_required',
-      })
+    const decide = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Lost answer'))
+      .mockResolvedValueOnce({ review: { ...PENDING_STAGED_REVIEW_B, status: 'accepted' } });
+    const address = {
+      workspaceId: WORKSPACE.id,
+      threadId: 'th_00000000-0000-763e-8d63-562643449819',
+      turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
+    };
+    let accepted = false;
+    const read = vi.fn().mockImplementation(async () => ({
+      ...address,
+      status: 'changed',
+      sourceKind: 'non_git',
+      comparisonScope: 'since_last_accepted',
+      turnAttribution: 'exact',
+      unavailableCause: null,
+      collectionId: 'col_fs_1',
+      turnChangedPaths: CHANGE_SET.changedPaths,
+      changedPaths: CHANGE_SET.changedPaths,
+      diffSummary: PENDING_STAGED_REVIEW.diffSummary,
+      patchPayload: PENDING_REVIEW.patchPayload,
+      review: {
+        reviewId: PENDING_STAGED_REVIEW.id,
+        changeSetId: CHANGE_SET.id,
+        artifactId: PENDING_REVIEW.artifactId,
+        status: accepted ? 'accepted' : 'pending',
+        superseded: false,
+        canDecide: !accepted,
+        previouslyRefused: { paths: [], reviewIds: [] },
+        updatedAt: TIMESTAMP,
+      },
+    }));
+    const client = makeClient({
+      'sync.review-decide': decide,
+      'sync.turn-changes': read,
+      'sync.review-list': vi.fn().mockImplementation(async () => ({
+        items: [accepted ? ACCEPTED_REVIEW : PENDING_REVIEW, PENDING_REVIEW_B],
+      })),
+      'sync.staged-review-list': vi
+        .fn()
+        .mockResolvedValue({ items: [PENDING_STAGED_REVIEW, PENDING_STAGED_REVIEW_B] }),
+    });
+    const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const page = (child: ReactNode) => (
+      <QueryClientProvider client={cache}>
+        <CoreClientProvider client={client}>
+          <MemoryRouter initialEntries={['/workspace-changes']}>{child}</MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
     );
+    const ui = render(page(<AppRoutes />));
+    const other = () =>
+      screen.getByRole('button', { name: `Accept ${PENDING_STAGED_REVIEW_B.id}` });
+    await user.click(
+      await screen.findByRole('button', { name: `Accept ${PENDING_STAGED_REVIEW.id}` })
+    );
+    await screen.findByText(unknownOutcome.review);
+    expect(other()).toBeEnabled();
+    expect(decide).toHaveBeenCalledExactlyOnceWith({
+      workspaceId: WORKSPACE.id,
+      reviewId: PENDING_STAGED_REVIEW.id,
+      decision: 'accepted',
+      requestId: expect.any(String),
+    });
+    const first = decide.mock.calls[0][0].requestId;
+    ui.rerender(page(<TurnChangesPanel {...address} />));
+    await screen.findByText(unknownOutcome.review);
+    expect(screen.getByRole('button', { name: 'Accept changes' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Reject changes' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    const before = read.mock.calls.length;
+    accepted = true;
+    await lookAgain(user);
+    expect(await screen.findByText(/Accepted. Later runs/)).toBeVisible();
+    expect(read).toHaveBeenCalledTimes(before + 1);
+    expect(decide).toHaveBeenCalledOnce();
+    await leaveChange(user);
+    ui.rerender(page(<AppRoutes />));
+    await screen.findByRole('region', { name: 'Reviews' });
+    await waitFor(() => expect(other()).toBeEnabled());
+    expect(decide).toHaveBeenCalledOnce();
+    await user.click(other());
+    await waitFor(() => expect(decide).toHaveBeenCalledTimes(2));
+    expect(decide.mock.calls[1][0]).toMatchObject({
+      reviewId: PENDING_STAGED_REVIEW_B.id,
+      decision: 'accepted',
+      requestId: expect.any(String),
+    });
+    expect(decide.mock.calls[1][0].requestId).not.toBe(first);
+  });
+  it('retains the review and reads it again without repeating a decision that needs recovery', async () => {
+    const user = userEvent.setup();
+    const submitWorkspaceSyncReviewDecision = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(
+          409,
+          'recovery_required',
+          'ws_00000000-0000-7d13-8697-d4a979b4c6e2 failure'
+        )
+      );
     const client = makeClient({ 'sync.review-decide': submitWorkspaceSyncReviewDecision });
     renderApp('/workspace-changes', client);
 
@@ -931,11 +1030,15 @@ describe('Workspace changes', () => {
     expect(reviews).toHaveTextContent(PENDING_STAGED_REVIEW.riskSummary);
     expect(
       within(reviews).getByRole('button', { name: `Accept ${PENDING_STAGED_REVIEW.id}` })
-    ).toBeInTheDocument();
+    ).toBeDisabled();
+    expect(
+      within(reviews).getByRole('button', { name: `Reject ${PENDING_STAGED_REVIEW.id}` })
+    ).toBeDisabled();
+    expect(within(alert).queryByRole('button', { name: repeatLabel })).toBeNull();
     expect(submitWorkspaceSyncReviewDecision).toHaveBeenCalledTimes(1);
 
     const readsBeforeRetry = vi.mocked(client.operations['sync.review-list']).mock.calls.length;
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await lookAgain(user, within(alert));
     await waitFor(() =>
       expect(vi.mocked(client.operations['sync.review-list'])).toHaveBeenCalledTimes(
         readsBeforeRetry + 1

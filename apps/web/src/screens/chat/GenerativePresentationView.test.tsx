@@ -2,10 +2,13 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { GenerativeUiReferenceItemSchema, ToolCallItemSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { type ReactNode, StrictMode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { deniedCommands } from '../../test/observed-commands';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveChange, repeatLabel, unknownOutcome } from '../../test/sent-change';
 import { GenerativePresentationView } from './GenerativePresentationView';
 
 const ITEM = GenerativeUiReferenceItemSchema.parse({
@@ -175,9 +178,8 @@ describe('GenerativePresentationView', () => {
     return { action, refresh, result, modelMessage, queryClient };
   }
 
-  it('passes complete refresh and action selectors and retains the request id after a failed submit', async () => {
+  it('passes complete refresh and action selectors and preserves the unsaved draft during refresh', async () => {
     const { action, refresh, modelMessage } = renderDraft();
-    action.mockRejectedValueOnce(new Error('Retry this write'));
     const note = await screen.findByRole('textbox', { name: 'Draft note' });
     fireEvent.change(note, { target: { value: 'Unsaved draft' } });
     expect(modelMessage.updateDataModel.value.records[0]!.data.note).toBe('Saved');
@@ -197,9 +199,7 @@ describe('GenerativePresentationView', () => {
       },
     });
     fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
-    expect(await screen.findByText('Retry this write')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
-    await waitFor(() => expect(action).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(action).toHaveBeenCalledTimes(1));
     expect(action.mock.calls[0][0]).toMatchObject({
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       presentationId: ITEM.presentationId,
@@ -212,12 +212,10 @@ describe('GenerativePresentationView', () => {
         context: { expectedRecordRevision: 1, values: { note: 'Unsaved draft' } },
       },
     });
-    expect(action.mock.calls[1][0].requestId).toBe(action.mock.calls[0][0].requestId);
-    await waitFor(() => expect(screen.queryByText('Retry this write')).not.toBeInTheDocument());
   });
 
   it('uses the committed revision for the next edit after overlapping Refresh and Save', async () => {
-    const { action, refresh, result, modelMessage, queryClient } = renderDraft();
+    const { action, refresh, result, modelMessage } = renderDraft();
     let finishRefresh!: (reply: typeof result) => void;
     let finishSave!: (reply: typeof result) => void;
     refresh.mockImplementation(
@@ -245,9 +243,6 @@ describe('GenerativePresentationView', () => {
     await act(async () => {
       finishRefresh(result);
     });
-    await waitFor(() =>
-      expect(queryClient.getMutationCache().findAll({ status: 'success' })).toHaveLength(1)
-    );
     const updated = structuredClone(result);
     updated.messages[0].updateDataModel.value.records[0] = {
       revision: 2,
@@ -257,9 +252,9 @@ describe('GenerativePresentationView', () => {
     await act(async () => {
       finishSave(updated);
     });
-    await waitFor(() =>
-      expect(queryClient.getMutationCache().findAll({ status: 'success' })).toHaveLength(2)
-    );
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save proof' })).toBeEnabled());
+    expect(screen.getByRole('textbox', { name: 'Draft note' })).toHaveValue('Unsaved draft');
+    expect(screen.queryByText('Unsaved changes')).not.toBeInTheDocument();
     const current = screen.getByRole('textbox', { name: 'Draft note' });
     fireEvent.change(current, { target: { value: 'Next edit' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
@@ -285,9 +280,7 @@ describe('GenerativePresentationView', () => {
     };
     const action = vi
       .fn()
-      .mockRejectedValueOnce(
-        new ApiCallError(409, 'Revision conflict', { code: 'revision_conflict' })
-      )
+      .mockRejectedValueOnce(await coreFailure(409, 'revision_conflict', 'Revision conflict'))
       .mockResolvedValue(result);
     const client = {
       operations: {
@@ -348,7 +341,8 @@ describe('GenerativePresentationView', () => {
     const note = await screen.findByRole('textbox', { name: 'Draft note' });
     fireEvent.change(note, { target: { value: 'Corrected draft' } });
     fireEvent.click(await screen.findByRole('button', { name: 'Save proof' }));
-    expect(await screen.findByText('Revision conflict')).toBeInTheDocument();
+    expect(await screen.findByText('This record changed. Check the latest version.')).toBeVisible();
+    expect(screen.queryByText(/Revision conflict/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
     await waitFor(() => expect(action).toHaveBeenCalledTimes(2));
     expect(action.mock.calls[0][0].requestId).toBeTruthy();
@@ -358,9 +352,10 @@ describe('GenerativePresentationView', () => {
     // The command starts verification; deny that read so the owner remains denied.
     getPresentation.mockRejectedValueOnce(new ApiCallError(403, 'private read denial'));
     action.mockImplementationOnce(
-      deniedCommands(queryClient, new ApiCallError(403, 'private submit denial'))[
-        'generative-ui.action'
-      ]
+      deniedCommands(
+        queryClient,
+        coreFailure(403, 'workspace_access_denied', 'private submit denial')
+      )['generative-ui.action']
     );
     fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
     await waitFor(() =>
@@ -371,7 +366,7 @@ describe('GenerativePresentationView', () => {
     expect(within(rendered.container).queryByText(/private submit denial/)).not.toBeInTheDocument();
   });
 
-  it('reuses the same request id after a network failure and a user retry', async () => {
+  it('holds an unanswered Save until the person leaves it and makes a new change', async () => {
     const modelMessage = {
       version: 'v0.9',
       updateDataModel: {
@@ -444,10 +439,24 @@ describe('GenerativePresentationView', () => {
       </Providers>
     );
     fireEvent.click(await screen.findByRole('button', { name: 'Save proof' }));
-    expect(await screen.findByText('Failed to fetch')).toBeInTheDocument();
+    expect(await screen.findByText(unknownOutcome.save)).toBeVisible();
+    expect(screen.queryByText(/Failed to fetch/)).toBeNull();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    const save = screen.getByRole('button', { name: 'Save proof' });
+    expect(save).toBeDisabled();
+    fireEvent.click(save);
+    expect(action).toHaveBeenCalledTimes(1);
+    const first = action.mock.calls[0][0].requestId;
+    expect(first).toEqual(expect.any(String));
+    await leaveChange(userEvent);
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Save proof' })).toBeEnabled());
     fireEvent.click(screen.getByRole('button', { name: 'Save proof' }));
     await waitFor(() => expect(action).toHaveBeenCalledTimes(2));
-    expect(action.mock.calls[1][0].requestId).toBe(action.mock.calls[0][0].requestId);
+    expect(action.mock.calls[1][0]).toMatchObject({
+      requestId: expect.any(String),
+      action: { context: { expectedRecordRevision: 1 } },
+    });
+    expect(action.mock.calls[1][0].requestId).not.toBe(first);
   });
 
   it('keeps exact grouped Tool text visible when native rendering fails', async () => {

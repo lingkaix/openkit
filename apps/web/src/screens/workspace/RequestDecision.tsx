@@ -1,4 +1,5 @@
 import { useNavigate } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { availableApprovalEffect } from '../chat/approval-effect';
 import {
   type DecisionResult,
@@ -89,7 +90,7 @@ export function RequestDecision({
       failed={control?.failed}
       unavailable={control?.unavailable}
       holdReason={control?.hold}
-      onRetry={control?.retry}
+      outcome={control?.outcome && <ChangeStatus {...control.outcome} />}
       onSubmitAnswers={control?.onAnswer}
       onApprove={control?.approve}
       onDeny={control?.deny}

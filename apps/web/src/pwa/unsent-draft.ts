@@ -18,7 +18,7 @@ export function setUnsentDraft(next: boolean): void {
  * @returns Whether an unsent composer draft is present.
  */
 export function readUnsentDraft(): boolean {
-  return unsent;
+  return unsent || holds.size > 0;
 }
 
 /**
@@ -35,4 +35,19 @@ export function useUnsentDraft(): boolean {
     readUnsentDraft,
     () => false
   );
+}
+
+const holds = new Set<object>();
+function warn(event: BeforeUnloadEvent) {
+  event.preventDefault();
+  event.returnValue = true;
+}
+
+/** Include unresolved actions in the update prompt and native tab-close warning. */
+export function setChangeWarning(owner: object, active: boolean) {
+  if (active) holds.add(owner);
+  else holds.delete(owner);
+  if (holds.size) window.addEventListener('beforeunload', warn);
+  else window.removeEventListener('beforeunload', warn);
+  for (const listener of listeners) listener();
 }

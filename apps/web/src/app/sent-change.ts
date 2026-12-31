@@ -1,0 +1,659 @@
+import { OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
+import { workspaceIdForOwner } from '@openkit/protocol';
+import { OPERATION_METADATA } from '@openkit/protocol/operations';
+import { useEffectEvent, useLayoutEffect, useSyncExternalStore } from 'react';
+import { setChangeWarning } from '../pwa/unsent-draft';
+import { notSentMessage } from '../screens/account/account-visit';
+import { defineAccountState } from '../screens/account/generation';
+import { DraftFileError, fileInventory } from '../screens/chat/file-drafts';
+import { operationFailure } from './operation-failure';
+
+type Calls = CoreClient['operations'];
+type Operation = {
+  [K in keyof Calls]: (typeof OPERATION_METADATA)[K] extends { mutating: true } ? K : never;
+}[keyof Calls];
+type MaterialOperation = `vault.${'server-mcp-' | ''}secret-${'create' | 'rotate'}`;
+type Input<K extends Operation> = K extends Operation
+  ? Omit<
+      Parameters<Calls[K]>[0],
+      | 'requestId'
+      | 'redeemRequestId'
+      | 'initialProviderApiKey'
+      | 'apiKey'
+      | (K extends MaterialOperation ? 'material' | 'fields' : never)
+    > &
+      (K extends 'conversation.submit' ? { files?: File[] } : unknown)
+  : never;
+type Output<K extends keyof Calls> = Awaited<ReturnType<Calls[K]>>;
+type Phase = 'sending' | 'checking' | 'unknown' | 'confirmed' | 'refused';
+
+export interface ChangeSnapshot {
+  readonly key: string;
+  readonly home?: string;
+  readonly notSent?: boolean;
+  readonly turnId?: string;
+  readonly operation: Operation;
+  readonly requestId: string;
+  readonly words: string;
+  readonly phase: Phase;
+  readonly repeatable: boolean;
+  readonly opening?: 'pending' | 'failed';
+  readonly checkFailed?: boolean;
+  readonly looked?: boolean;
+  readonly reason?: string;
+  readonly status?: number;
+  readonly code?: string;
+  readonly stopped?: boolean;
+  readonly context?: unknown;
+  readonly reference?: string;
+  readonly revisions?: readonly { key: Output<'config.apply'>['key']; revisionId: string | null }[];
+  readonly selection?: { targetRef: string; logicalModelId?: string };
+  readonly destination?: Destination;
+}
+
+interface Destination {
+  receivingWorkspaceId: string;
+  receivingThreadId: string;
+  activity?: Output<'conversation.navigation'>['items'][number]['activity'];
+}
+
+type Open = () => Promise<void | Destination>;
+type Preview = (input: Input<'config.bundle-apply'>) => Promise<Output<'config.bundle-apply'>>;
+type Prepare<K extends Operation> = (requestId: string, preview: Preview) => Promise<Input<K>>;
+type Press<K extends Operation> = {
+  fixedId?: K extends 'administration.configuration-apply' ? () => Promise<string> : never;
+  key: string;
+  targets?: readonly string[];
+  home?: string;
+  words: string;
+  /** Shown only for a definite refusal with no public reason. */
+  refusal?: string;
+  operation: K;
+  /** View data needed when the person returns to an unfinished action. */
+  context?: unknown;
+  reference?: string;
+  confirmed?: (value: Output<K>, requestId: string) => void;
+  settled?: (state: ChangeSnapshot) => void;
+  followUp?: (value: Output<K>) => Open;
+} & (
+  | { input: Input<K>; prepare?: (id: string) => Promise<void> }
+  | { input?: never; prepare: Prepare<K> }
+);
+
+interface Entry {
+  state: ChangeSnapshot;
+  refusal?: string;
+  keys: readonly string[];
+  run?: (stillCurrent: () => boolean, dispatch: () => void, secret?: string) => Promise<unknown>;
+  confirmed?: (value: never, requestId: string) => void;
+  settled?: (state: ChangeSnapshot) => void;
+  followUp?: (value: never) => Open;
+  open?: Open;
+  assistant: boolean;
+  finish?: () => void;
+}
+
+export function changeKey(...parts: (string | null | undefined)[]) {
+  return JSON.stringify(parts);
+}
+
+export function threadActionKey(
+  action: 'archive' | 'restore' | 'rename',
+  workspaceId: string,
+  threadId: string
+) {
+  return changeKey(action === 'rename' ? action : 'thread.status', workspaceId, threadId);
+}
+
+export function threadHome(workspaceId: string, threadId: string) {
+  return changeKey('thread', workspaceId, threadId);
+}
+
+export function held(state?: ChangeSnapshot) {
+  return state?.phase === 'sending' || state?.phase === 'checking' || state?.phase === 'unknown';
+}
+
+// Command inputs are plain records, arrays and immutable browser file selections.
+function freeze<T>(value: T): T {
+  if (!value || typeof value !== 'object' || value instanceof Blob) return value;
+  if (Array.isArray(value)) return Object.freeze(value.map(freeze)) as T;
+  return Object.freeze(
+    Object.fromEntries(Object.entries(value).map(([key, item]) => [key, freeze(item)]))
+  ) as T;
+}
+
+function repeatable(operation: Operation) {
+  const definition = OPERATION_METADATA[operation];
+  return 'exactRepeat' in definition && definition.exactRepeat;
+}
+
+const deadline = 30_000;
+
+const visits = defineAccountState((signal) => {
+  const clients = new WeakMap<CoreClient, SentChanges>();
+  return (client: CoreClient) => {
+    let owner = clients.get(client);
+    if (!owner) {
+      owner = new SentChanges(client, signal);
+      clients.set(client, owner);
+    }
+    return owner;
+  };
+});
+
+export function sentChanges(client: CoreClient) {
+  return visits()(client);
+}
+
+/** Read the same public snapshots the screens observe, including during dispatch. */
+export function readSentChanges(client: CoreClient) {
+  return sentChanges(client).read();
+}
+
+export function useSentChanges(client: CoreClient) {
+  const owner = sentChanges(client);
+  useSyncExternalStore(owner.subscribe, owner.read);
+  return owner;
+}
+
+/** Only a mounted source can open a result. A target may share its hold, never its navigation. */
+export function useChangeResult(
+  changes: SentChanges,
+  source: string | undefined,
+  operation: Operation,
+  consume: (state: ChangeSnapshot) => void
+) {
+  const receive = useEffectEvent(consume);
+  useLayoutEffect(() => {
+    if (!source) return;
+    return changes.onResult(source, operation, (state) => receive(state));
+  }, [changes, source, operation]);
+}
+
+class SentChanges {
+  private results = new Map<string, (state: ChangeSnapshot) => void>();
+  private visible = new Map<string, number>();
+  private entries = new Map<string, Entry>();
+  private commits = new Map<string, number>();
+  private listeners = new Set<() => void>();
+  private snapshots: readonly ChangeSnapshot[] = [];
+  private warning = false;
+  private readonly client: CoreClient;
+  private readonly signal: AbortSignal;
+  constructor(client: CoreClient, signal: AbortSignal) {
+    this.client = client;
+    this.signal = signal;
+    signal.addEventListener(
+      'abort',
+      () => {
+        for (const entry of this.entries.values()) entry.finish?.();
+        this.entries.clear();
+        this.results.clear();
+        this.visible.clear();
+        this.commits.clear();
+        this.listeners.clear();
+        this.publish();
+      },
+      { once: true }
+    );
+  }
+  get ended() {
+    return this.signal.aborted;
+  }
+  read = () => this.snapshots;
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  };
+  private publish() {
+    this.snapshots = Object.freeze(
+      Array.from(this.entries.values(), (entry) => Object.freeze(entry.state))
+    );
+    const warning = this.snapshots.some(held);
+    if (warning !== this.warning) {
+      this.warning = warning;
+      setChangeWarning(this, warning);
+    }
+    for (const listener of this.listeners) listener();
+  }
+  private current(entry: Entry) {
+    return !this.signal.aborted && this.entries.get(entry.state.key) === entry;
+  }
+  private find(key: string) {
+    return (
+      Array.from(this.entries.values()).find(
+        (entry) => held(entry.state) && entry.keys.includes(key)
+      ) ?? Array.from(this.entries.values()).findLast((entry) => entry.keys.includes(key))
+    );
+  }
+  dismiss(key: string) {
+    const entry = this.find(key);
+    if (!entry || held(entry.state) || entry.state.opening) return;
+    this.entries.delete(entry.state.key);
+    this.publish();
+  }
+  get(key: string) {
+    return this.find(key)?.state;
+  }
+  onResult(source: string, operation: Operation, consume: (state: ChangeSnapshot) => void) {
+    const key = changeKey(source, operation);
+    this.results.set(key, consume);
+    return () => {
+      if (this.results.get(key) === consume) this.results.delete(key);
+    };
+  }
+
+  private deliver(entry: Entry) {
+    const { key, operation, phase, opening } = entry.state;
+    if (this.current(entry) && phase === 'confirmed' && !opening)
+      this.results.get(changeKey(key, operation))?.(entry.state);
+  }
+
+  represent(state: ChangeSnapshot) {
+    const id = state.requestId;
+    this.visible.set(id, (this.visible.get(id) ?? 0) + 1);
+    this.publish();
+    return () => {
+      const remaining = (this.visible.get(id) ?? 0) - 1;
+      if (remaining > 0) this.visible.set(id, remaining);
+      else this.visible.delete(id);
+      this.publish();
+    };
+  }
+  unshown(home: string) {
+    return this.snapshots.filter(
+      (state) => state.home === home && held(state) && !this.visible.has(state.requestId)
+    );
+  }
+  commitCount(key: string) {
+    return this.commits.get(key) ?? 0;
+  }
+
+  // A read-only Action reports its identity to Usage before the result is available.
+  readAction(
+    input: Omit<Parameters<Calls['action.read']>[0], 'requestId'>,
+    onStart: (id: string) => void
+  ) {
+    const requestId = createRequestId();
+    onStart(requestId);
+    return this.client.operations['action.read']({ ...input, requestId });
+  }
+
+  async send<K extends Operation>(
+    press: Press<K>,
+    secret?: K extends 'config.apply' | 'vault.provider-api-key-set' | MaterialOperation
+      ? string
+      : never
+  ): Promise<ChangeSnapshot | undefined> {
+    const { key, operation, words, targets = [], confirmed, settled, followUp } = press;
+    const keys = [key, ...targets];
+    if (
+      this.signal.aborted ||
+      keys.some((k) => {
+        const s = this.get(k);
+        return held(s) || s?.opening;
+      })
+    )
+      return;
+    const requestId = press.fixedId ? '' : createRequestId();
+    const sensitive =
+      operation === 'composer.transcribe' ||
+      secret !== undefined ||
+      operation === 'vault.provider-api-key-set';
+    const entry: Entry = {
+      keys,
+      refusal: press.refusal,
+      confirmed: sensitive ? undefined : confirmed,
+      settled: sensitive ? undefined : settled,
+      followUp: sensitive ? undefined : followUp,
+      assistant:
+        operation === 'conversation.submit' &&
+        !!press.input &&
+        'targetRef' in press.input &&
+        press.input.targetRef === 'internal-role:assistant',
+      state: {
+        key,
+        operation,
+        home: press.home,
+        turnId:
+          operation === 'task.steer' && press.input && 'turnId' in press.input
+            ? press.input.turnId
+            : undefined,
+        words,
+        requestId,
+        phase: 'sending',
+        repeatable: !sensitive && repeatable(operation),
+        reference: press.reference,
+        selection:
+          operation === 'conversation.submit' && press.input && 'targetRef' in press.input
+            ? Object.freeze({
+                targetRef: press.input.targetRef,
+                logicalModelId: press.input.logicalModelId,
+              })
+            : undefined,
+        context: operation === 'composer.transcribe' ? undefined : freeze(press.context),
+      },
+    };
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    this.publish();
+    // A private value belongs only to the live call. Never put it or the
+    // caller's handlers in an entry that survives the call.
+    const run = this.command(entry, operation, press.input, press.prepare, press.fixedId);
+    if (entry.state.repeatable) entry.run = run;
+    return this.attempt(entry, run, false, secret, sensitive ? confirmed : undefined);
+  }
+
+  private command<K extends Operation>(
+    entry: Entry,
+    operation: K,
+    value: Input<K> | undefined,
+    prepare: Press<K>['prepare'],
+    fixedId: Press<K>['fixedId']
+  ): NonNullable<Entry['run']> {
+    let input = operation === 'composer.transcribe' ? value : freeze(value);
+    const schema = OPERATION_DEFINITIONS[operation].inputSchema;
+    const bodyId = 'shape' in schema && 'requestId' in schema.shape;
+    const invoke = this.client.operations[operation] as (
+      body: unknown,
+      options?: { requestId: string }
+    ) => Promise<unknown>;
+    return async (current, dispatch, secret) => {
+      if (fixedId) {
+        const id = await fixedId();
+        if (!current()) return;
+        entry.state = { ...entry.state, requestId: id };
+        fixedId = undefined;
+        this.publish();
+      }
+      const { requestId } = entry.state;
+      if (prepare) {
+        const prepared = await prepare(requestId, (bundle) => {
+          if (!current()) throw new Error('Preparation ended.');
+          return this.client.operations['config.bundle-apply']({
+            ...bundle,
+            requestId,
+            dryRun: true,
+          });
+        });
+        if (prepared) input = freeze(prepared);
+        prepare = undefined;
+      }
+      if (!current() || !input) return;
+      if (operation === 'conversation.submit' && 'files' in input) {
+        const { files = [], ...rest } = input as unknown as Input<'conversation.submit'>;
+        const fileInputs = await fileInventory(files);
+        if (!current()) return;
+        const body = {
+          ...rest,
+          artifactRefs: rest.artifactRefs ?? [],
+          requestId,
+          ...(fileInputs.length ? { fileInputs } : {}),
+        };
+        dispatch();
+        try {
+          return await this.client.operations['conversation.submit'](body);
+        } catch (error) {
+          if (
+            !current() ||
+            !files.length ||
+            !(error instanceof ApiCallError) ||
+            error.code !== 'file_input_bytes_required'
+          )
+            throw error;
+          return this.client.conversationFiles.submit(body, files);
+        }
+      }
+      dispatch();
+      if (operation === 'provider-subscription.account-use-reset')
+        return invoke({ ...input, redeemRequestId: requestId }, { requestId });
+      if (operation === 'vault.provider-api-key-set')
+        return invoke({ ...input, apiKey: secret }, { requestId });
+      if (operation === 'config.apply' && secret !== undefined)
+        return invoke({ ...input, requestId, initialProviderApiKey: secret });
+      const body = secret === undefined ? input : { ...input, material: secret };
+      return bodyId ? invoke({ ...body, requestId }) : invoke(body, { requestId });
+    };
+  }
+
+  /** Automatic marks are always limited to the specific displayed items. */
+  markDisplayed(workspaceId: string, threadId: string, itemIds: string[]) {
+    if (this.signal.aborted || !itemIds.length) return Promise.resolve();
+    return this.client.operations['thread.mark-read']({ workspaceId, threadId, itemIds });
+  }
+
+  repeat(key: string) {
+    const entry = this.find(key);
+    if (!entry?.run || entry.state.phase !== 'unknown') return;
+    return this.attempt(entry, entry.run);
+  }
+  look(key: string, refresh: () => unknown) {
+    const entry = this.find(key);
+    if (!entry || entry.state.phase !== 'unknown') return;
+    return this.attempt(
+      entry,
+      async () => {
+        const result = await refresh();
+        if (result && typeof result === 'object' && 'isError' in result && result.isError)
+          throw 'error' in result ? result.error : new Error();
+      },
+      true
+    );
+  }
+  leave(state: ChangeSnapshot) {
+    if (state.phase !== 'unknown' || this.entries.get(state.key)?.state !== state) return false;
+    this.entries.delete(state.key);
+    this.publish();
+    return true;
+  }
+
+  /** Only the receipt for this exact command can pre-empt its current attempt. */
+  receipt(
+    key: string,
+    requestId: string,
+    delivery: 'unknown' | 'sending' | 'accepted' | 'not-delivered',
+    turnId: string,
+    reason?: string
+  ) {
+    const entry = this.entries.get(key);
+    if (
+      entry?.state.operation !== 'task.steer' ||
+      entry.state.turnId !== turnId ||
+      !held(entry.state) ||
+      entry.state.requestId !== requestId
+    )
+      return;
+    if (delivery === 'sending' || delivery === 'unknown') {
+      if (!entry.state.repeatable) return;
+      entry.run = undefined;
+      entry.state = { ...entry.state, repeatable: false };
+      this.publish();
+    } else if (delivery === 'not-delivered') this.terminal(entry, 'refused', undefined, reason);
+    else this.terminal(entry, 'confirmed');
+  }
+
+  private terminal(entry: Entry, phase: 'confirmed' | 'refused', value?: unknown, reason?: string) {
+    if (!this.current(entry) || !held(entry.state)) return;
+    const { confirmed, settled, followUp } = entry;
+    entry.run = entry.confirmed = entry.settled = entry.followUp = undefined;
+    entry.state = {
+      ...entry.state,
+      phase,
+      reason: phase === 'refused' ? (reason ?? entry.refusal) : undefined,
+      checkFailed: false,
+      repeatable: false,
+      context: phase === 'confirmed' ? undefined : entry.state.context,
+    };
+    if (phase === 'confirmed' && entry.state.operation === 'thread.create' && value) {
+      const thread = value as Output<'thread.create'>;
+      entry.state = {
+        ...entry.state,
+        destination: {
+          receivingWorkspaceId: workspaceIdForOwner(thread.owner),
+          receivingThreadId: thread.id,
+        },
+      };
+    }
+    if (phase === 'confirmed' && entry.state.operation === 'conversation.submit' && value) {
+      const { receivingWorkspaceId, receivingThreadId } = value as Output<'conversation.submit'>;
+      entry.state = { ...entry.state, destination: { receivingWorkspaceId, receivingThreadId } };
+    }
+    if (
+      phase === 'confirmed' &&
+      (entry.state.operation === 'config.apply' ||
+        entry.state.operation === 'config.bundle-apply' ||
+        entry.state.operation === 'vault.provider-api-key-set')
+    ) {
+      const applied =
+        entry.state.operation === 'config.apply'
+          ? [value as Output<'config.apply'>]
+          : entry.state.operation === 'config.bundle-apply'
+            ? (value as Output<'config.bundle-apply'>).results
+            : [];
+      entry.state = {
+        ...entry.state,
+        revisions: freeze(applied.map(({ key, revisionId }) => ({ key, revisionId }))),
+      };
+      for (const key of new Set(entry.keys)) this.commits.set(key, this.commitCount(key) + 1);
+    }
+    if (phase === 'confirmed') entry.open = followUp?.(value as never);
+    if (entry.open) void this.open(entry.state.key);
+    else this.publish();
+    if (this.current(entry)) settled?.(entry.state);
+    if (this.current(entry) && phase === 'confirmed')
+      confirmed?.(value as never, entry.state.requestId);
+    if (!entry.open) {
+      entry.finish?.();
+      this.deliver(entry);
+    }
+  }
+
+  async open(key: string) {
+    const entry = this.entries.get(key);
+    if (!entry?.open || entry.state.opening === 'pending') return;
+    entry.state = { ...entry.state, opening: 'pending' };
+    this.publish();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const token = entry.state;
+    const current = () => this.current(entry) && entry.state === token;
+    try {
+      const destination = await Promise.race([
+        entry.open(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(reject, deadline);
+        }),
+      ]);
+      if (!current()) return;
+      entry.open = undefined;
+      entry.state = {
+        ...entry.state,
+        opening: undefined,
+        destination: destination ?? entry.state.destination,
+      };
+    } catch {
+      if (!current()) return;
+      entry.state = { ...entry.state, opening: 'failed' };
+    } finally {
+      clearTimeout(timer);
+      if (this.current(entry)) this.publish();
+      entry.finish?.();
+      if (!entry.open) this.deliver(entry);
+    }
+  }
+
+  private attempt(
+    entry: Entry,
+    run: NonNullable<Entry['run']>,
+    reading = false,
+    secret?: string,
+    liveConfirmed?: Entry['confirmed']
+  ) {
+    const checking = entry.state.phase === 'unknown';
+    if (checking) {
+      entry.state = { ...entry.state, phase: 'checking', checkFailed: false, reason: undefined };
+      this.publish();
+    }
+    let sent = false;
+    return new Promise<ChangeSnapshot>((resolve) => {
+      const current = () => this.current(entry) && entry.finish === finish;
+      const finish = () => {
+        clearTimeout(timer);
+        if (entry.finish === finish) entry.finish = undefined;
+        resolve(entry.state);
+      };
+      const uncertain = (reason?: string, failed = checking) => {
+        entry.state = {
+          ...entry.state,
+          phase: 'unknown',
+          checkFailed: failed,
+          looked: reading && !failed,
+          reason,
+        };
+        if (!reading) entry.settled?.(entry.state);
+        this.publish();
+        finish();
+      };
+      const timer = setTimeout(() => {
+        if (!current() || !held(entry.state)) return;
+        if (checking || sent) uncertain();
+        else this.terminal(entry, 'refused', undefined, 'Preparation took too long. Try again.');
+      }, deadline);
+      entry.finish = finish;
+      void run(
+        current,
+        () => {
+          sent = true;
+        },
+        secret
+      ).then(
+        (value) => {
+          if (reading) {
+            if (current()) uncertain(undefined, false);
+          } else if (sent) {
+            if (
+              entry.state.operation === 'provider-subscription.account-use-reset' &&
+              (value as Output<'provider-subscription.account-use-reset'>).outcome === 'unknown'
+            ) {
+              if (current()) uncertain();
+              return;
+            }
+            const notify = current() && held(entry.state);
+            this.terminal(entry, 'confirmed', value);
+            if (notify && this.current(entry))
+              liveConfirmed?.(value as never, entry.state.requestId);
+          }
+        },
+        (error) => {
+          if (!this.current(entry) || !held(entry.state)) return;
+          const outcome = operationFailure(error, entry.assistant);
+          if (outcome.kind === 'stopped') {
+            entry.state = { ...entry.state, stopped: true };
+            this.terminal(entry, 'refused');
+            return;
+          }
+          if (!current()) return;
+          if (error instanceof ApiCallError)
+            entry.state = {
+              ...entry.state,
+              status: error.status,
+              code: error.code ?? undefined,
+              notSent: !checking && !!notSentMessage(error),
+            };
+          const reason = outcome.kind === 'refused' ? (outcome.reason ?? undefined) : undefined;
+          if (checking) uncertain(reason);
+          else if (!sent || outcome.kind === 'refused')
+            this.terminal(
+              entry,
+              'refused',
+              undefined,
+              error instanceof DraftFileError ? error.message : reason
+            );
+          else uncertain();
+        }
+      );
+    });
+  }
+}

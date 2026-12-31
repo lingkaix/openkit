@@ -12,6 +12,13 @@ import { CoreClientProvider } from '../../app/core-client';
 import { NewGoalDialog } from '../../app/StartWorkDialogs';
 import { boardDefaults, firstAssignment, selectedCard } from '../../test/goal-fixtures';
 import { coreFailure } from '../../test/operation-failure';
+import {
+  leaveChange,
+  leaveLabel,
+  lookAgain,
+  repeatChange,
+  unknownOutcome,
+} from '../../test/sent-change';
 import type { GoalMentionDelivery } from '../chat/ItemView';
 import { ThreadScreen } from '../chat/ThreadScreen';
 import type { GoalCard, GoalView } from './data';
@@ -26,13 +33,24 @@ vi.mock('../chat/data', async (original) => ({
   useCurrentWorkspaceId: (id: string) => id,
 }));
 
-function GoalRouteNavWrapper({ targetPath }: { readonly targetPath: string }) {
+function GoalRouteNavWrapper({
+  targetPath,
+  allowBack,
+}: {
+  readonly targetPath: string;
+  readonly allowBack?: boolean;
+}) {
   const navigate = useNavigate();
   return (
     <>
       <button type="button" onClick={() => void navigate(targetPath)}>
         Go to Goal B
       </button>
+      {allowBack && (
+        <button type="button" onClick={() => void navigate(-1)}>
+          Back to the first Goal
+        </button>
+      )}
       <GoalScreen key="goal" />
     </>
   );
@@ -179,6 +197,7 @@ function baseView(overrides: Partial<GoalView> = {}): GoalView {
 function mountGoal(
   initialView: GoalView,
   options: {
+    readonly otherThread?: string;
     readonly callerUserId?: string | null;
     readonly callerKind?: 'local' | 'session' | 'token';
     readonly canManageServerCredentials?: boolean;
@@ -315,7 +334,16 @@ function mountGoal(
       <CoreClientProvider client={client}>
         <MemoryRouter initialEntries={[`/w/${WS}/t/${GOAL_THREAD}`]}>
           <Routes>
-            <Route path="/w/:workspaceId/t/:threadId" element={<GoalScreen />} />
+            <Route
+              path="/w/:workspaceId/t/:threadId"
+              element={
+                options.otherThread ? (
+                  <GoalRouteNavWrapper targetPath={`/w/${WS}/t/${options.otherThread}`} allowBack />
+                ) : (
+                  <GoalScreen />
+                )
+              }
+            />
           </Routes>
         </MemoryRouter>
       </CoreClientProvider>
@@ -451,7 +479,94 @@ describe('Goal Web — Coordinator permission (#6)', () => {
     expect(await screen.findByText('Goal created route')).toBeVisible();
   });
 
-  it('reuses the exact create requestId on repeat and opens the created Goal with a notice when the second permission step fails', async () => {
+  function withGrantedPermission(currentView: GoalView): GoalView {
+    const granted = makeDelegation({
+      rootCardId: null,
+      actions: ['turn.run'],
+      agentIds: ['agent_pi'],
+      revision: 1,
+    });
+    return {
+      ...currentView,
+      goal: {
+        ...currentView.goal!,
+        intentRevision: 1,
+        delegationRevision: 1,
+        intentHistory: [
+          ...currentView.goal!.intentHistory,
+          {
+            revision: 1,
+            intent: currentView.goal!.intent,
+            actorId: OWNER,
+            at: AT,
+            commandRequestId: '00000000-0000-7000-8000-000000000099',
+            delegation: granted,
+          },
+        ],
+      },
+    };
+  }
+
+  async function grantPermission(
+    user: ReturnType<typeof userEvent.setup>,
+    permSection: HTMLElement
+  ) {
+    await user.click(within(permSection).getByRole('button', { name: 'Grant permission' }));
+    await user.click(within(permSection).getByRole('radio', { name: 'Whole Goal' }));
+    await user.click(await within(permSection).findByRole('checkbox', { name: /Pi Worker/ }));
+    await user.click(
+      within(permSection).getByRole('checkbox', { name: /Start and continue Worker runs/ })
+    );
+    await user.click(within(permSection).getByRole('button', { name: 'Save permission' }));
+
+    expect(await within(permSection).findByText('Coordinator permission granted.')).toBeVisible();
+  }
+
+  it('a Goal whose permission was refused says so and offers Grant permission', async () => {
+    const user = userEvent.setup();
+    const empty = baseView({ goal: null, cards: [], board: { cardStates: {}, issues: [] } });
+    let created = baseView({
+      goal: { ...baseView().goal!, threadId: 'th_00000000-0000-7000-8000-000000000099' },
+      cards: [],
+      board: { cardStates: {}, issues: [] },
+    });
+    const { operations } = mountGoal(empty);
+    operations['goal.read'].mockImplementation(async (input?: { readonly threadId?: string }) =>
+      input?.threadId === created.goal!.threadId ? created : empty
+    );
+    const create = vi.fn().mockResolvedValue(created);
+    const revise = vi
+      .fn()
+      .mockRejectedValueOnce(await coreFailure(403, 'forbidden', 'Forbidden'))
+      .mockImplementationOnce(async () => {
+        created = withGrantedPermission(created);
+        return created;
+      });
+    operations['goal.create'] = create;
+    operations['goal.intent.revise'] = revise;
+    await user.type(await screen.findByLabelText('Goal intent'), 'Publish the field guide');
+    await user.click(
+      screen.getByRole('checkbox', { name: 'Give the Coordinator permission to start Workers now' })
+    );
+    await user.click(await screen.findByRole('checkbox', { name: /Pi Worker/ }));
+    await user.click(screen.getByRole('checkbox', { name: /Start and continue Worker runs/ }));
+    await user.click(screen.getByRole('button', { name: 'Create Goal' }));
+    await screen.findByRole('heading', { name: 'Publish the field guide' });
+    expect(
+      await screen.findByText(/The Goal was created without Coordinator permission/)
+    ).toBeVisible();
+    expect(screen.queryByText(unknownOutcome.permission)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Grant permission' })).toBeEnabled();
+    expect(create).toHaveBeenCalledOnce();
+    expect(revise).toHaveBeenCalledOnce();
+
+    await grantPermission(user, screen.getByRole('region', { name: 'Coordinator permission' }));
+    expect(screen.queryByText(/The Goal was created without Coordinator permission/)).toBeNull();
+    expect(revise).toHaveBeenCalledTimes(2);
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it('repeats an unanswered Goal creation with the same request id, and opens the Goal while its permission has no answer', async () => {
     const user = userEvent.setup();
     let currentView = baseView({
       goal: {
@@ -465,37 +580,13 @@ describe('Goal Web — Coordinator permission (#6)', () => {
     });
     const goalCreate = vi
       .fn()
-      .mockRejectedValueOnce(new Error('Network error'))
+      .mockRejectedValueOnce(new TypeError('Network error'))
       .mockResolvedValueOnce(currentView);
     const goalRevise = vi
       .fn()
       .mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'))
       .mockImplementationOnce(async () => {
-        const granted = makeDelegation({
-          rootCardId: null,
-          actions: ['turn.run'],
-          agentIds: ['agent_pi'],
-          revision: 1,
-        });
-        currentView = {
-          ...currentView,
-          goal: {
-            ...currentView.goal!,
-            intentRevision: 1,
-            delegationRevision: 1,
-            intentHistory: [
-              ...currentView.goal!.intentHistory,
-              {
-                revision: 1,
-                intent: 'Build field guide',
-                actorId: OWNER,
-                at: AT,
-                commandRequestId: '00000000-0000-7000-8000-000000000099',
-                delegation: granted,
-              },
-            ],
-          },
-        };
+        currentView = withGrantedPermission(currentView);
         return currentView;
       });
     const client = {
@@ -586,39 +677,31 @@ describe('Goal Web — Coordinator permission (#6)', () => {
 
     // First attempt fails at goal.create; retrying sends the exact same requestId (no second Goal).
     await user.click(within(dialog).getByRole('button', { name: 'Create Goal' }));
-    expect(await within(dialog).findByText("Couldn't create that Goal. Try again.")).toBeVisible();
-    await user.click(within(dialog).getByRole('button', { name: 'Create Goal' }));
+    await within(dialog).findByText(unknownOutcome.goal);
+    expect(within(dialog).queryByRole('button', { name: 'Look again' })).toBeNull();
+    const first = structuredClone(goalCreate.mock.calls[0]);
+    await repeatChange(user, within(dialog));
 
-    // Goal opens even though step 2 (goal.intent.revise) failed, and explains how to grant on page.
     const permSection = await screen.findByRole('region', { name: 'Coordinator permission' });
     expect(goalCreate).toHaveBeenCalledTimes(2);
-    expect(goalCreate.mock.calls[0]![0]).toEqual(goalCreate.mock.calls[1]![0]);
+    expect(goalCreate.mock.calls[1]).toEqual(first);
     expect(goalCreate.mock.calls[0]![0]).not.toHaveProperty('delegation');
     expect(goalRevise).toHaveBeenCalledOnce();
     expect(screen.getByText('No active permission')).toBeVisible();
-    expect(
-      within(permSection).getByText(
-        'The Goal was created without Coordinator permission because saving the permission did not finish. Use Grant permission here to grant it now.'
-      )
-    ).toBeVisible();
+    await screen.findByText(unknownOutcome.permission);
+    expect(screen.queryByText(/without Coordinator permission/)).toBeNull();
+    expect(within(permSection).getByRole('button', { name: 'Grant permission' })).toBeDisabled();
+    await lookAgain(user);
+    await waitFor(() => expect(screen.getByRole('button', { name: leaveLabel })).toBeEnabled());
+    expect(goalRevise).toHaveBeenCalledOnce();
+    await leaveChange(user);
+    expect(screen.queryByText(/without Coordinator permission/)).toBeNull();
 
-    // Person can grant permission directly on the opened Goal page and the notice clears.
-    await user.click(within(permSection).getByRole('button', { name: 'Grant permission' }));
-    await user.click(within(permSection).getByRole('radio', { name: 'Whole Goal' }));
-    await user.click(await within(permSection).findByRole('checkbox', { name: /Pi Worker/ }));
-    await user.click(
-      within(permSection).getByRole('checkbox', { name: /Start and continue Worker runs/ })
-    );
-    await user.click(within(permSection).getByRole('button', { name: 'Save permission' }));
-
-    expect(await within(permSection).findByText('Coordinator permission granted.')).toBeVisible();
-    expect(
-      within(permSection).queryByText(/The Goal was created without Coordinator permission/)
-    ).toBeNull();
+    await grantPermission(user, permSection);
     expect(goalCreate).toHaveBeenCalledTimes(2);
   });
 
-  it('replays a lost empty-GoalScreen create with the same requestId, opens the returned Thread with partial permission notice, and blocks a second write while unknown', async () => {
+  it('repeats an unanswered creation from the empty Goal page, and holds a second change while the permission has no answer', async () => {
     const user = userEvent.setup();
     const CREATED_THREAD = 'th_00000000-0000-7000-8000-000000000099';
     const createdView = baseView({
@@ -650,7 +733,7 @@ describe('Goal Web — Coordinator permission (#6)', () => {
     };
     const goalCreate = vi
       .fn()
-      .mockRejectedValueOnce(new Error('Network error'))
+      .mockRejectedValueOnce(new TypeError('Network error'))
       .mockResolvedValueOnce(createdView);
     const goalRevise = vi.fn().mockRejectedValueOnce(new ApiCallError(503, 'Policy busy'));
     const { operations } = mountGoal(emptyView);
@@ -672,35 +755,136 @@ describe('Goal Web — Coordinator permission (#6)', () => {
 
     await user.click(screen.getByRole('button', { name: 'Create Goal' }));
     const alert = await screen.findByRole('alert');
-    expect(
-      within(alert).getByText(
-        'Could not confirm whether this Goal was created. Try again to check or finish with the same request.'
-      )
-    ).toBeVisible();
+    expect(alert).toHaveTextContent(unknownOutcome.goal);
+    const first = structuredClone(goalCreate.mock.calls[0]);
     // While the first create outcome is unknown, the original form cannot submit a second write with a fresh requestId.
     expect(screen.getByLabelText('Goal intent')).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Create Goal' })).toBeDisabled();
     expect(goalCreate).toHaveBeenCalledTimes(1);
 
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    await repeatChange(user, within(alert));
 
     await screen.findByRole('heading', { name: 'Build trail guide' });
     const permSection = screen.getByRole('region', { name: 'Coordinator permission' });
     expect(goalCreate).toHaveBeenCalledTimes(2);
-    expect(goalCreate.mock.calls[0]![0]).toEqual(goalCreate.mock.calls[1]![0]);
+    expect(goalCreate.mock.calls[1]).toEqual(first);
     expect(goalRevise).toHaveBeenCalledOnce();
     expect(operations['goal.read']).toHaveBeenCalledWith({
       workspaceId: WS,
       threadId: CREATED_THREAD,
     });
     expect(screen.queryByRole('heading', { name: 'Create Goal' })).toBeNull();
-    expect(
-      within(permSection).getByText(
-        'The Goal was created without Coordinator permission because saving the permission did not finish. Use Grant permission here to grant it now.'
-      )
-    ).toBeVisible();
+    await screen.findByText(unknownOutcome.permission);
+    expect(screen.queryByText(/without Coordinator permission/)).toBeNull();
+    expect(within(permSection).getByRole('button', { name: 'Grant permission' })).toBeDisabled();
+    await lookAgain(user);
+    await waitFor(() => expect(screen.getByRole('button', { name: leaveLabel })).toBeEnabled());
+    expect(goalRevise).toHaveBeenCalledOnce();
+    await leaveChange(user);
+    expect(screen.queryByText(/without Coordinator permission/)).toBeNull();
+    expect(goalCreate).toHaveBeenCalledTimes(2);
+    expect(within(permSection).getByRole('button', { name: 'Grant permission' })).toBeEnabled();
   });
-
+  it('holds intent and permission only for the Goal whose first permission has no answer', async () => {
+    const user = userEvent.setup();
+    const createdThread = 'th_00000000-0000-7000-8000-000000000099';
+    const otherThread = 'th_00000000-0000-7000-8000-000000000098';
+    const empty = baseView({ goal: null, cards: [], board: { cardStates: {}, issues: [] } });
+    const created = baseView({ ...empty, goal: { ...baseView().goal!, threadId: createdThread } });
+    const other = baseView({
+      goal: {
+        ...baseView().goal!,
+        threadId: otherThread,
+        goalId: 'g_other',
+        intent: 'Write the school guide',
+      },
+    });
+    let current = created;
+    const create = vi.fn().mockResolvedValue(created);
+    const revise = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Lost answer'))
+      .mockRejectedValueOnce(await coreFailure(409, 'agent_work_paused', 'Work is paused.'));
+    const { operations } = mountGoal(empty, { otherThread });
+    operations['goal.read'].mockImplementation(async (input?: { threadId?: string }) =>
+      input?.threadId === createdThread ? current : input?.threadId === otherThread ? other : empty
+    );
+    operations['goal.create'] = create;
+    operations['goal.intent.revise'] = revise;
+    await user.type(await screen.findByLabelText('Goal intent'), 'Publish the field guide');
+    await user.click(
+      screen.getByRole('checkbox', { name: 'Give the Coordinator permission to start Workers now' })
+    );
+    await user.click(await screen.findByRole('checkbox', { name: /Pi Worker/ }));
+    await user.click(screen.getByRole('checkbox', { name: /Start and continue Worker runs/ }));
+    await user.click(screen.getByRole('button', { name: 'Create Goal' }));
+    await screen.findByRole('heading', { name: 'Publish the field guide' });
+    await screen.findByText(unknownOutcome.permission);
+    const editor = () => screen.getByRole('textbox', { name: 'Revised intent' });
+    const grant = () => screen.getByRole('button', { name: 'Grant permission' });
+    expect(editor()).toBeDisabled();
+    expect(grant()).toBeDisabled();
+    expect(create).toHaveBeenCalledOnce();
+    expect(revise).toHaveBeenCalledOnce();
+    const first = structuredClone(revise.mock.calls[0]![0]);
+    expect(first).toMatchObject({
+      threadId: createdThread,
+      expectedRevision: 0,
+      delegation: expect.any(Object),
+      requestId: expect.any(String),
+    });
+    await user.click(screen.getByRole('button', { name: 'Go to Goal B' }));
+    await screen.findByRole('heading', { name: 'Write the school guide' });
+    expect(editor()).toBeEnabled();
+    expect(grant()).toBeEnabled();
+    expect(screen.queryByText(unknownOutcome.permission)).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Back to the first Goal' }));
+    await screen.findByText(unknownOutcome.permission);
+    expect(editor()).toBeDisabled();
+    expect(grant()).toBeDisabled();
+    const goal = created.goal!;
+    const intent = 'Publish a guide for summer';
+    current = {
+      ...created,
+      goal: {
+        ...goal,
+        intent,
+        intentRevision: 1,
+        intentHistory: [
+          ...goal.intentHistory,
+          {
+            ...goal.intentHistory[0]!,
+            revision: 1,
+            intent,
+            commandRequestId: '00000000-0000-7000-8000-000000000002',
+          },
+        ],
+      },
+    };
+    const reads = operations['goal.read'].mock.calls.length;
+    await lookAgain(user);
+    await screen.findByRole('heading', { name: intent });
+    expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(reads);
+    expect(create).toHaveBeenCalledOnce();
+    expect(revise).toHaveBeenCalledOnce();
+    expect(editor()).toBeDisabled();
+    await leaveChange(user);
+    await user.type(editor(), 'Include the coast');
+    await user.click(screen.getByRole('button', { name: 'Save intent' }));
+    await waitFor(() => expect(revise).toHaveBeenCalledTimes(2));
+    const next = revise.mock.calls[1]![0];
+    expect(next).toMatchObject({
+      threadId: createdThread,
+      expectedRevision: 1,
+      intent: 'Include the coast',
+      requestId: expect.any(String),
+    });
+    expect(next.requestId).not.toBe(first.requestId);
+    await waitFor(() => expect(editor()).toBeEnabled());
+    expect(grant()).toBeEnabled();
+    expect(screen.queryByText(unknownOutcome.permission)).toBeNull();
+    expect(create).toHaveBeenCalledOnce();
+  });
   it('grants permission for one card by title, shows plain-English scope, detects concurrent changes without overwriting, and takes back in one step', async () => {
     const user = userEvent.setup();
     const initial = baseView();
