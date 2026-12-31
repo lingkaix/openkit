@@ -47,6 +47,7 @@ import { workspaceOfferText } from '../account/workspace-offer-label';
 import {
   callerQuickChatWorkspace,
   chatKeys,
+  resetWorkerEnvironments,
   useCurrentWorkspaceId,
   useThreadDashboard,
   useThreadItems,
@@ -552,9 +553,7 @@ function WorkerEnvironmentSection({
         });
         setInspectedStorageRef(null);
       }
-      void queryClient.invalidateQueries({
-        queryKey: chatKeys.workerEnvironments(workspaceId ?? ''),
-      });
+      resetWorkerEnvironments(queryClient, workspaceId);
     },
   });
   const [inspectedStorageRef, setInspectedStorageRef] = useState<string | null>(null);
@@ -1313,9 +1312,7 @@ function PreparedCandidateReview({
         queryKey: ['settings', 'administration', 'agent-config'],
       });
       if (result.replaceNow) {
-        void queryClient.invalidateQueries({
-          queryKey: chatKeys.workerEnvironments(result.replaceNow.workspaceId),
-        });
+        resetWorkerEnvironments(queryClient, result.replaceNow.workspaceId);
       }
     },
   });

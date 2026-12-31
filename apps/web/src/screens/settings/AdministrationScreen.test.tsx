@@ -9,6 +9,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
 import { chatKeys, useComposerWorkerEnvironments } from '../chat/data';
 import { timelineFixture } from '../chat/timeline/tw4fix2-fixture';
 import { useWorkspaceStore } from '../workspace-store';
@@ -926,6 +927,62 @@ describe('Administration', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled());
     expect(getWorkerEnvironmentStatus).toHaveBeenCalledTimes(1);
     expect(purgeWorkerEnvironment).toHaveBeenCalledTimes(1);
+  });
+
+  it('offers the current Sandboxes after leaving Administration during deletion', async () => {
+    const user = userEvent.setup();
+    const reading = deferred<void>();
+    const deleting = deferred<void>();
+    const page = { items: [ENVIRONMENT], nextCursor: null };
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(page)
+      .mockImplementationOnce(async () => {
+        await reading.promise;
+        return page;
+      })
+      .mockResolvedValue({ items: [], nextCursor: null });
+    const purge = vi.fn(async () => {
+      await deleting.promise;
+      return {
+        environment: null,
+        outcome: 'purged' as const,
+        requestId: 'req_purge',
+        storageRef: STORAGE_REF,
+      };
+    });
+    const client = makeClient({
+      'worker-environment.list': list,
+      'worker-environment.purge': purge,
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { staleTime: 5_000, retry: false } },
+    });
+    const administration = renderScreen(client, queryClient);
+    await screen.findByRole('button', { name: 'Delete' });
+    const refresh = queryClient.refetchQueries({
+      queryKey: chatKeys.workerEnvironments(PROJECT.id),
+      exact: true,
+    });
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete environment' }));
+    await waitFor(() => expect(purge).toHaveBeenCalledOnce());
+    administration.unmount();
+    await act(async () => deleting.resolve());
+    await act(async () => {
+      reading.resolve();
+      await refresh;
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <SandboxesOfTheComposer />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    await user.click(screen.getByRole('button', { name: 'Sandboxes' }));
+    expect(await screen.findByText('Offered: none')).toBeVisible();
   });
 
   it('does not offer a deleted Sandbox to the next message', async () => {

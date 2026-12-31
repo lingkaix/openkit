@@ -184,6 +184,15 @@ export function useWorkerEnvironments(workspaceId: string | null) {
   });
 }
 
+/** Discard the old page and its pending read. Only an open list fetches again immediately. */
+export function resetWorkerEnvironments(queryClient: QueryClient, workspaceId: string | null) {
+  if (!workspaceId) return;
+  void queryClient.resetQueries({
+    queryKey: chatKeys.workerEnvironments(workspaceId),
+    exact: true,
+  });
+}
+
 /** Loads retained environments for Composer Advanced settings after the operator opens them. */
 export function useComposerWorkerEnvironments(
   workspaceId: string | null,
@@ -1486,10 +1495,7 @@ export function useSendTurn() {
       void queryClient.invalidateQueries({
         queryKey: chatKeys.dashboard(response.receivingWorkspaceId, response.receivingThreadId),
       });
-      void queryClient.invalidateQueries({
-        queryKey: chatKeys.workerEnvironments(response.receivingWorkspaceId),
-        refetchType: 'none',
-      });
+      resetWorkerEnvironments(queryClient, response.receivingWorkspaceId);
       void queryClient.invalidateQueries({
         queryKey: chatKeys.threads(response.receivingWorkspaceId),
       });
