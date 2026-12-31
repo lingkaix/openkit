@@ -5,6 +5,7 @@ import {
 import Database from 'better-sqlite3';
 import { sql } from 'drizzle-orm';
 import { drizzle } from 'drizzle-orm/better-sqlite3';
+import { BootConfigError } from '../config/mode.js';
 import { ControlStoreBusyError, ControlStoreNoSpaceError } from './control-store-errors.js';
 
 export {
@@ -45,7 +46,8 @@ registerOperatorCauseProjector(Database.SqliteError, (error) => {
 });
 
 /** Keep driver failures out of domain refusals. A wrapper's own application code
- * cannot hide the first SQLite code, including an unrecognized extended code. */
+ * cannot hide the first SQLite code, including an unrecognized extended code. A failed migration
+ * already has its outcome: the code under it can come from the rollback, and decides nothing. */
 export function controlStoreDriverFailure(
   error: unknown
 ): ControlStoreBusyError | ControlStoreNoSpaceError | string | undefined {
@@ -53,6 +55,7 @@ export function controlStoreDriverFailure(
   let cause = error;
   while (cause !== null && typeof cause === 'object' && seen.size < 8 && !seen.has(cause)) {
     seen.add(cause);
+    if (cause instanceof BootConfigError) return undefined;
     if (cause instanceof ControlStoreBusyError || cause instanceof ControlStoreNoSpaceError)
       return cause;
     const code = 'code' in cause ? cause.code : undefined;

@@ -8,7 +8,6 @@ import type { WaitingResults } from '../runtime/turn-execution.js';
 import {
   ControlStoreNoSpaceError,
   isControlStoreUnavailableError,
-  isTemporaryStorageRefusal,
 } from '../storage/control-store-errors.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 
@@ -185,9 +184,10 @@ export function refuseScope(dataRoot: string, failure: ScopeAdmissionFailure): v
   if (failure.check === 'retired' || !failures.has(key)) {
     let reasonCategory = failure.reasonCategory;
     if (failure.check !== 'index' && failure.check !== 'retired') {
-      // A database in use says nothing about the data, whatever the failed step would conclude.
-      if (isTemporaryStorageRefusal(failure.cause)) reasonCategory = 'unavailable';
-      else reasonCategory ??= deriveScopeFailureCategory(failure.cause);
+      // Storage that was busy, or that gave no certain result, says nothing about the data. No
+      // category of the failed step turns that into damage.
+      const derived = deriveScopeFailureCategory(failure.cause);
+      reasonCategory = derived === 'unavailable' ? derived : (reasonCategory ?? derived);
     }
     failures.set(key, reasonCategory === undefined ? failure : { ...failure, reasonCategory });
   }
@@ -344,7 +344,7 @@ export function withScopeAdmissionReadiness(
             ? failure.reasonCategory === 'unsupported'
               ? ' A Workspace that was being created could not be checked because it uses a newer storage format; its files are kept.'
               : failure.reasonCategory === 'unavailable'
-                ? ' A Workspace that was being created could not be checked because its database is in use by another process; its files are kept. End that use, then start Core again.'
+                ? ' A Workspace that was being created could not be checked because storage was busy or gave no certain result; its files are kept. Start Core again.'
                 : ' A Workspace that was being created could not be checked because its files could not be read; its files are kept. Make the files readable, then start Core again.'
             : '';
         return {

@@ -92,9 +92,10 @@ export function isControlStoreUnavailableError(
 }
 
 /**
- * True when storage changed nothing and refused only because the database is in use. The condition
- * passes, so it is never evidence of damage. A code that translates failures passes this one on
- * instead of replacing it. An unknown result of a commit is not one of these.
+ * True when storage changed nothing and refused only because it was busy: another process used the
+ * database, or the work waited too long for its turn. The condition passes, so it is never evidence
+ * of damage. A code that translates failures passes this one on instead of replacing it. An unknown
+ * result of a commit is not one of these.
  */
 export function isTemporaryStorageRefusal(error: unknown): boolean {
   return (
