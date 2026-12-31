@@ -2,13 +2,14 @@
 // `validate-test-governance.mjs` skip authorization, platform, container, and storage-boundary rules.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 
+import { rootNodeInventory } from '../scripts/release-tests.mjs';
 import { repository } from './support/git-repository.mjs';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -1292,6 +1293,50 @@ write(file, '{}');
   assert.match(result.stderr, /boot.spec.tsx:\d+: W2.*config.apply/);
   assert.match(result.stderr, /upgrade-1225.test.mjs:1: W3.*filename/);
   assert.match(result.stderr, /upgrade-1225.test.mjs:2: W3.*title/);
+});
+
+test('the repository gate refuses a Node test file that no runner selects', (t) => {
+  const r = repository(t);
+  const put = (file, body = "import test from 'node:test';\ntest('works', () => {});\n") => {
+    mkdirSync(dirname(join(r.dir, file)), { recursive: true });
+    writeFileSync(join(r.dir, file), body);
+  };
+  const workflow = '.github/workflows/ci.yml';
+  put(workflow, readFileSync(join(repoRoot, workflow), 'utf8'));
+  const selected = [
+    'apps/nanocore/e2e/_lib/support.test.mjs',
+    'apps/nanocore/e2e/provider-subscription-real-lifecycle-runner.test.mjs',
+    'containers/workers/helper.test.mjs',
+    'scripts/tool/tool.test.mjs',
+    'tests/root.test.mjs',
+  ];
+  for (const file of selected) put(file);
+  // A CI job runs this one on the host, so the root suite must not run it again.
+  const onHost = 'scripts/docker/app-admin-recovery-smoke.test.mjs';
+  put(
+    onHost,
+    "// openkit-test-container-subject\nimport test from 'node:test';\ntest('works', () => {});\n"
+  );
+  const stray = 'apps/nanohost/tests/stray.test.mjs';
+  put(stray);
+  r.commit('tests with and without a runner');
+
+  const refused = changes(r);
+  assert.equal(refused.status, 1, refused.stderr);
+  assert.ok(refused.stderr.includes(stray), refused.stderr);
+  for (const file of [...selected, onHost])
+    assert.ok(!refused.stderr.includes(file), refused.stderr);
+
+  rmSync(join(r.dir, stray));
+  r.commit('no test without a runner');
+  const accepted = changes(r);
+  assert.equal(accepted.status, 0, accepted.stderr);
+  const { files, host } = rootNodeInventory(r.dir);
+  assert.deepEqual(files, selected);
+  assert.deepEqual(
+    host.map(({ file }) => file),
+    [onHost]
+  );
 });
 
 test('only edits to setup or titles count and a reason covers only its damage write', (t) => {
