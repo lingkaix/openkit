@@ -4931,19 +4931,19 @@
       "kind": "test-tag",
       "from": "apps/nanocore/src/contract/a-goal-gives-work-to-a-worker.test.ts",
       "to": "C-G5",
-      "source": "apps/nanocore/src/contract/a-goal-gives-work-to-a-worker.test.ts:979"
+      "source": "apps/nanocore/src/contract/a-goal-gives-work-to-a-worker.test.ts:1044"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/contract/a-goal-gives-work-to-a-worker.test.ts",
       "to": "C-G6_",
-      "source": "apps/nanocore/src/contract/a-goal-gives-work-to-a-worker.test.ts:979"
+      "source": "apps/nanocore/src/contract/a-goal-gives-work-to-a-worker.test.ts:1044"
     },
     {
       "kind": "test-tag",
       "from": "apps/nanocore/src/contract/a-goal-gives-work-to-a-worker.test.ts",
       "to": "C-G7_",
-      "source": "apps/nanocore/src/contract/a-goal-gives-work-to-a-worker.test.ts:1190"
+      "source": "apps/nanocore/src/contract/a-goal-gives-work-to-a-worker.test.ts:1131"
     },
     {
       "kind": "test-tag",

@@ -58,10 +58,36 @@ describe.each(THREE_NOTEBOOKS)('a Proposal for %s', (name) => {
     return ok(await notebook.decide(await notebook.propose(changes), 'accepted'));
   };
 
+  /** The text of these pages in a Proposal, as they are now or as it changes them. */
+  const textsOf = (
+    seen: Parameters<(typeof notebooks)[typeof name]['decisionOn']>[0],
+    side: 'before' | 'after',
+    ids: readonly string[]
+  ) => {
+    const notebook = notebooks[name];
+    const [operation, { decision: _, candidateRevision: __, ...named }] = notebook.decisionOn(
+      seen,
+      'rejected'
+    );
+    const read = operation.replace(/decide$/, 'read');
+    return Promise.all(
+      ids.map(async (id) => {
+        const path = `${id}.md`;
+        const preview = ok(await notebook.call(read, { ...named, path }));
+        // It is this page, and no part of the text is left out.
+        expect(preview).toMatchObject({ path, [side]: expect.any(String), nextOffset: null });
+        return preview[side] as string;
+      })
+    );
+  };
+
   it('is published as it was shown after other pages changed, with one decision', async () => {
     const notebook = notebooks[name];
     await publish({ ferry: 'Leaves at breakfast.' });
     const ferry = await notebook.propose({ ferry: 'Leaves at noon.', pier: 'Painted turquoise.' });
+    const shown = await textsOf(ferry, 'after', ['ferry', 'pier']);
+    expect(shown[0]).toContain('Leaves at noon.');
+    expect(shown[1]).toContain('Painted turquoise.');
     // Another page is new, and one that the person did not see is changed.
     await publish({ tram: 'Painted yellow.' });
     await publish({ tram: 'Painted purple.', bus: 'Painted orange.' });
@@ -76,6 +102,9 @@ describe.each(THREE_NOTEBOOKS)('a Proposal for %s', (name) => {
     await core.kill();
     core = await runningCore(core);
     expect(await now()).toEqual(expected);
+    // The next Proposal shows what the pages hold now: every byte that the person had seen.
+    const next = await notebook.propose({ ferry: 'Leaves at dusk.', pier: 'Painted black.' });
+    expect(await textsOf(next, 'before', ['ferry', 'pier'])).toEqual(shown);
   });
 
   it('is published once when the same decision comes again, also after a crash', async () => {
@@ -90,7 +119,7 @@ describe.each(THREE_NOTEBOOKS)('a Proposal for %s', (name) => {
     const published = await notebook.revision();
     expect(ok(await decide(requestId))).toEqual(first);
     // A person who decides again in another window changes nothing either.
-    expect((await decide()).status).toBeLessThan(500);
+    expect(await decide()).toMatchObject({ status: 409, body: { code: 'conflict' } });
     expect(await notebook.revision()).toBe(published);
     expect(await notebook.holding('bronze')).toEqual(['bell']);
   });
@@ -100,7 +129,13 @@ describe.each(THREE_NOTEBOOKS)('a Proposal for %s', (name) => {
     await publish({ gate: 'Opens in spring.', wall: 'Built of granite.' });
     const seen = await notebook.propose({ gate: 'Opens in autumn.', wall: 'Built of marble.' });
     await publish({ gate: 'Opens in winter.' });
-    expect(await notebook.decide(seen, 'accepted')).toMatchObject({ status: 409 });
+    expect(await notebook.decide(seen, 'accepted')).toMatchObject({
+      status: 409,
+      body: {
+        code: 'conflict',
+        details: { reason: 'changed_page_conflict', pageIds: ['gate'] },
+      },
+    });
     const words = ['winter', 'granite', 'autumn', 'marble'];
     const held = await Promise.all(words.map((word) => notebook.holding(word)));
     expect(held).toEqual([['gate'], ['wall'], [], []]);
@@ -114,9 +149,14 @@ describe.each(THREE_NOTEBOOKS)('a Proposal for %s', (name) => {
     await publish({ dock: 'Smells of seaweed.' });
     const map = await notebook.propose({ map: 'Lantern beside [the dock](dock.md).' });
     await publish({ dock: null });
-    const reply = await notebook.decide(map, 'accepted');
-    expect(reply.status, reply.raw).toBe(409);
-    expect(reply.raw).toMatch(/link/);
+    expect(await notebook.decide(map, 'accepted')).toMatchObject({
+      status: 409,
+      body: {
+        code: 'conflict',
+        message: expect.stringContaining('notebook.unresolved_page_link'),
+        details: { reason: 'head_check_failed' },
+      },
+    });
     expect(await notebook.holding('lantern')).toEqual([]);
     expect(await notebook.read(map.proposalId)).toEqual(map);
   });
@@ -125,8 +165,6 @@ describe.each(THREE_NOTEBOOKS)('a Proposal for %s', (name) => {
     // A-KNW-11
     const notebook = notebooks[name];
     const alone = await notebook.propose({ index: '# Overview\n\nThe harbour in short.' });
-    const { workspaceId, owner } = team;
-    ok(await core.call('attention.list', { workspaceId }, owner.session));
     const requestId = randomUUID();
     const first = await notebook.decide(alone, 'accepted', undefined, requestId);
     const isPublished = (await notebook.revision()) === alone.candidateRevision;
@@ -141,6 +179,7 @@ describe.each(THREE_NOTEBOOKS)('a Proposal for %s', (name) => {
       crane: 'Lifts nine tons.',
     });
     ok(await notebook.decide(withPage, 'accepted'));
+    expect(await notebook.revision()).toBe(withPage.candidateRevision);
     expect(await notebook.holding('nine')).toEqual(['crane']);
   });
 
@@ -181,11 +220,15 @@ it('is refused for everybody when the conversation that a Proposal cites is no l
   const seen = await notebook.readProposal(drafted, member);
   await restrictThread(core, workspaceId, owner, { target, readers: [owner] });
 
-  for (const person of [member, owner]) {
-    const reply = await notebook.accept(seen, person);
-    expect(reply.status, reply.raw).toBeGreaterThanOrEqual(400);
-    expect(reply.status, reply.raw).toBeLessThan(500);
-  }
+  // The member cannot see it any more. The owner can, and cannot publish it.
+  expect(await notebook.accept(seen, member)).toMatchObject({
+    status: 404,
+    body: { code: 'not_found' },
+  });
+  expect(await notebook.accept(seen, owner)).toMatchObject({
+    status: 403,
+    body: { code: 'workspace_access_denied' },
+  });
   expect(await notebook.ids()).not.toContain('sluice');
 });
 

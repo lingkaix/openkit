@@ -3,14 +3,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { allocateEntityId, type Item } from '@openkit/protocol';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { conversationAnswerId, conversationMessageId } from '../history/core-run-turns.js';
-import { workspaceHistory } from '../history/work-history.js';
-import { createTurn, endTurn } from '../history/work-history-writes.js';
-import { recordGivenPages } from '../knowledge/knowledge-given.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
-import { CORE_CALLER } from '../storage/storage-caller.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { arrangeConversationPolicy } from '../test-support/conversation-policy.js';
 import {
@@ -259,6 +252,7 @@ async function correctMemory(pageId: string, body: string) {
 
 const ANSWER = `The place is ${MARKER}.`;
 const LANTERN = `The violet lantern is ${MARKER}.`;
+const MOVED = 'The violet lantern was moved.';
 const FOUND = { cites: 'found', query: 'violet lantern' } as const;
 
 /** Has the Assistant answer a question from Knowledge. */
@@ -432,7 +426,11 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
     const seen: string[] = [];
     let step = 0;
     provider.answer = async (request) => {
-      if (isManager(request)) return manager(request, managed);
+      if (isManager(request)) {
+        // A read can give the Assistant the new words only if the Manager received them.
+        const page = lastToolResult(request) as Any;
+        return manager(request, page?.content ? { ...managed, answer: page.content } : managed);
+      }
       step += 1;
       if (step === 1) return use('knowledge_ask', { question: QUESTION });
       if (step === 2) await change();
@@ -455,12 +453,13 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
   it('has the model read again and answer in the same Turn', async () => {
     await addPage('lantern', LANTERN);
     const { response, seen } = await answerWhile(
-      () => editPage('lantern', 'The violet lantern was moved.'),
+      () => editPage('lantern', MOVED),
       [{ text: ANSWER }, use('knowledge_ask', { question: QUESTION }), { text: 'It was moved.' }]
     );
     ok(response);
     expect(seen).toHaveLength(3);
     expect(seen[1]).toMatch(/changed after you got them: .{0,4}lantern/);
+    expect(seen[2]).toContain(MOVED);
     expect(await publishedWith(MARKER)).toEqual([]);
     expect(await publishedWith('It was moved.')).toHaveLength(1);
     // The Turn was given both texts, so a later run is told about neither more nor less.
@@ -470,11 +469,14 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
   it('takes the answer of a model that had the new text already, once it is told', async () => {
     await addPage('lantern', LANTERN);
     const { response, seen } = await answerWhile(
-      () => editPage('lantern', 'The violet lantern was moved.'),
+      () => editPage('lantern', MOVED),
       [use('knowledge_ask', { question: QUESTION }), { text: 'Moved.' }, { text: 'It was moved.' }]
     );
     ok(response);
     expect(seen).toHaveLength(3);
+    expect(seen[1]).toContain(MOVED);
+    expect(seen[1]).not.toContain('changed after you got them');
+    expect(seen[2]).toMatch(/changed after you got them: .{0,4}lantern/);
     expect(await publishedWith('It was moved.')).toHaveLength(1);
   });
 
@@ -482,11 +484,12 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
     await addPage('lantern', LANTERN);
     const reads = Array.from({ length: 13 }, () => use('thread_history_read', { query: 'rope' }));
     const { response, seen } = await answerWhile(
-      () => editPage('lantern', 'The violet lantern was moved.'),
+      () => editPage('lantern', MOVED),
       [use('knowledge_ask', { question: QUESTION }), ...reads, { text: ANSWER }]
     );
     expect(response).toMatchObject(REFUSED);
     expect(seen).toHaveLength(15);
+    expect(seen[1]).toContain(MOVED);
     expect(await publishedWith(MARKER)).toEqual([]);
   });
 
@@ -505,20 +508,22 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
 
   it('refuses the answer when the second question got no answer', async () => {
     await addPage('lantern', LANTERN);
-    let asked = 0;
+    let read: string | undefined;
     const { response, seen } = await answerWhile(async () => {
-      await editPage('lantern', 'The violet lantern was moved.');
+      await editPage('lantern', MOVED);
       const answerOf = provider.answer;
       provider.answer = (request) => {
         if (!isManager(request)) return answerOf(request);
         // The Knowledge Manager reads the new page, and hands in nothing.
-        asked += 1;
-        return lastToolResult(request) === undefined
-          ? use('knowledge_retrieval', { query: 'violet lantern' })
-          : { text: 'I do not know.' };
+        const result = lastToolResult(request) as Any;
+        if (result === undefined) return use('knowledge_retrieval', { query: 'violet lantern' });
+        if (result.selected)
+          return use('knowledge_page_read', { pageId: result.selected[0].pageId });
+        if (result.content) read = result.content;
+        return { text: 'I do not know.' };
       };
     }, [{ text: ANSWER }, use('knowledge_ask', { question: QUESTION }), { text: ANSWER }]);
-    expect(asked).toBeGreaterThan(1);
+    expect(read).toContain(MOVED);
     expect(seen).toHaveLength(3);
     expect(response).toMatchObject(REFUSED);
     expect(await publishedWith(MARKER)).toEqual([]);
@@ -533,7 +538,18 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
     );
     expect(response).toMatchObject(REFUSED);
     expect(seen).toHaveLength(2);
+    expect(await publishedWith(MARKER)).toEqual([]);
   });
+
+  async function answersNextMessage() {
+    const reply = 'I have to look again.';
+    const { response } = await say('And now?', reply);
+    expect(ok(response)).toMatchObject({
+      outcome: 'answered',
+      item: { type: 'assistant-message', text: reply },
+    });
+    expect(await publishedWith(reply)).toHaveLength(1);
+  }
 
   it('refuses the answer at once when the page is gone, and answers the next message', async () => {
     await addPage('lantern', LANTERN);
@@ -541,7 +557,7 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
     expect(response).toMatchObject(REFUSED);
     expect(seen).toHaveLength(1);
     expect(await publishedWith(MARKER)).toEqual([]);
-    ok((await say('And now?', 'I have to look again.')).response);
+    await answersNextMessage();
   });
 
   it('refuses the answer at once when an administrator masks the page while the Turn still writes', async () => {
@@ -550,21 +566,28 @@ describe('A-POL-121, A-POL-122: a page that changes while a run uses it', () => 
     expect(response).toMatchObject(REFUSED);
     expect(seen).toHaveLength(1);
     expect(await publishedWith(MARKER)).toEqual([]);
-    ok((await say('And now?', 'I have to look again.')).response);
+    await answersNextMessage();
   });
 
   it('is no reason when the page stands only behind an earlier answer', async () => {
     await addPage('lantern', LANTERN);
     await answerFrom(FOUND);
-    let step = 0;
-    provider.answer = async () => {
-      step += 1;
-      if (step === 1) return use('thread_history_read', { query: 'place' });
+    let history: unknown;
+    provider.answer = async (request) => {
+      const result = lastToolResult(request);
+      if (result === undefined) return use('thread_history_read', { query: 'place' });
+      history = result;
       await deletePage('lantern');
       return { text: 'I read that.' };
     };
     const target = { threadId, targetRef: 'internal-role:assistant' };
-    ok(await call('conversation.submit', { ...target, input: 'What did you say?' }));
+    const reply = ok(await call('conversation.submit', { ...target, input: 'What did you say?' }));
+    expect(history).toMatchObject({ items: [{ text: ANSWER }] });
+    expect(reply).toMatchObject({
+      outcome: 'answered',
+      item: { type: 'assistant-message', text: 'I read that.' },
+    });
+    expect(await publishedWith('I read that.')).toHaveLength(1);
   });
 
   describe('by the run itself', () => {
@@ -622,10 +645,15 @@ describe('A-POL-59: the record of what a Turn was given', () => {
   const lose: Record<string, (records: string) => void> = {
     'is lost': (records) => renameSync(records, `${records}-lost`),
     'says something else': (records) => {
-      const [name] = readdirSync(records);
-      const path = join(records, name as string);
-      const text = readFileSync(path, 'utf8');
-      writeFileSync(path, JSON.stringify({ ...JSON.parse(text), selected: [] }));
+      const traces = readdirSync(records).map((name) => {
+        const path = join(records, name);
+        return { path, trace: JSON.parse(readFileSync(path, 'utf8')) };
+      });
+      const found = traces.find(({ trace }) =>
+        trace.selected.some((page: Any) => page.reference.objectId === 'index')
+      );
+      if (!found) throw new Error('The Turn has no record of the overview it used.');
+      writeFileSync(found.path, JSON.stringify({ ...found.trace, selected: [] }));
     },
   };
   const unchecked = {
@@ -708,7 +736,9 @@ describe('A-POL-123: a run is told nothing while the Knowledge behind the answer
     provider.answer = (request) => manager(request, { cites: 'overview' });
     const other = ok(await call('knowledge.ask', { question: QUESTION }));
     const records = recordsOf(other);
-    for (const name of readdirSync(records)) writeFileSync(join(records, name), 'damaged');
+    const names = readdirSync(records);
+    expect(names.length).toBeGreaterThan(0);
+    for (const name of names) writeFileSync(join(records, name), 'damaged');
     await holds();
   });
 
@@ -799,10 +829,21 @@ it('tells the model when a Server Knowledge page behind an earlier Turn changed 
   expect(selected).toHaveLength(1);
   const hit = selected[0]!;
 
-  const askAdmin = async (input: string, reply: string) => {
+  const askAdmin = async (input: string, reply: string, askKnowledge = false) => {
     const seen: string[] = [];
+    let page: Any;
+    let answer: Any;
     provider.answer = (request) => {
+      if (isManager(request)) {
+        const result = lastToolResult(request) as Any;
+        if (result?.content) page = result;
+        return manager(request, FOUND);
+      }
       seen.push(request.raw);
+      if (askKnowledge) {
+        answer = lastToolResult(request);
+        if (!answer) return use('knowledge_ask', { question: QUESTION });
+      }
       return { text: reply };
     };
     const response = ok(
@@ -817,85 +858,22 @@ it('tells the model when a Server Knowledge page behind an earlier Turn changed 
         admin.session
       )
     );
-    return { response, seen: seen.join('\n') };
+    expect(response).toMatchObject({
+      outcome: 'answered',
+      item: { type: 'assistant-message', text: reply },
+    });
+    return { page, answer, seen: seen.join('\n') };
   };
 
-  // Stop Core briefly to record a completed Turn with the real Server Knowledge page trace through
-  // the storage owner (`createTurn` -> `recordGivenPages` -> `endTurn`), then restart Core.
-  await core.stop();
-  try {
-    const scope = workspaceHistory(team.dataRoot, adminWorkspaceId, CORE_CALLER);
-    const turnId = allocateEntityId('tu');
-    const now = new Date().toISOString();
-    await createTurn(scope, {
-      turn: {
-        id: turnId,
-        owner: scope.owner,
-        threadId: adminThreadId,
-        triggerActor: { kind: 'user', id: admin.userId },
-        error: null,
-        configVersion: null,
-        startedAt: now,
-        completedAt: null,
-        durationMs: null,
-      },
-      preview: 'Note the server lantern.',
-      start: true,
-    });
-    await recordGivenPages(
-      {
-        scope,
-        actor: { kind: 'user', id: admin.userId },
-        caller: 'assistant',
-        serverId: 'dep_test',
-        work: { threadId: adminThreadId, turnId },
-      },
-      'violet lantern',
-      [
-        {
-          ownerKind: 'server',
-          pageScopeId: hit.reference.scopeId,
-          id: hit.reference.objectId,
-          revision: rev1,
-          contentDigest: hit.contentDigest,
-          sourceReferences: hit.sourceReferences,
-        },
-      ]
-    );
-    const userItem: Item = {
-      id: conversationMessageId(turnId),
-      owner: scope.owner,
-      threadId: adminThreadId,
-      turnId,
-      type: 'user-message',
-      status: 'completed',
-      ingress: 'api',
-      actor: { kind: 'user', id: admin.userId },
-      text: 'Note the server lantern.',
-      createdAt: now,
-      completedAt: now,
-    };
-    const answerItem: Item = {
-      id: conversationAnswerId(turnId),
-      owner: scope.owner,
-      threadId: adminThreadId,
-      turnId,
-      type: 'assistant-message',
-      status: 'completed',
-      ingress: 'provider',
-      text: ANSWER,
-      createdAt: now,
-      completedAt: now,
-    };
-    await endTurn(scope, turnId, {
-      outcome: 'completed',
-      completedAt: now,
-      items: [userItem, answerItem],
-    });
-  } finally {
-    await shutdownAllCoreStorageClients();
-  }
-  core = await start();
+  const first = await askAdmin(QUESTION, ANSWER, true);
+  expect(first.page).toMatchObject({
+    revision: rev1,
+    contentDigest: hit.contentDigest,
+    content: expect.stringContaining(LANTERN),
+  });
+  expect(first.answer).toMatchObject({
+    citations: [{ revision: rev1, contentDigest: hit.contentDigest }],
+  });
 
   // Changing the Server Knowledge page reports `changed` on the next administrator Turn.
   const rev2 = await publishServerPage('The server lantern was moved.');
