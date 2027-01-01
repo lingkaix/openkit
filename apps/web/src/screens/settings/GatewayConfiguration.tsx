@@ -19,7 +19,7 @@ import { useSearchParams } from 'react-router-dom';
 import { ChangeStatus } from '../../app/ChangeStatus';
 import { defineForm, readProjection } from '../../app/change-form';
 import { BlockedBy } from '../../app/DraftConflictNotice';
-import { held, useSentChanges } from '../../app/sent-change';
+import { type ChangeSnapshot, held, useSentChanges } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -820,6 +820,21 @@ const STEP_NAMES = [
   'Login observation',
 ] as const;
 
+// Only a settled refusal carries a public reason. A failed read still uses
+// the step's own fallback, never the exception text.
+class SetupRefusal extends Error {
+  constructor(state: ChangeSnapshot, step: number) {
+    super(
+      state.reason ??
+        (state.status === 401 || state.status === 403
+          ? 'Access denied.'
+          : step === 1
+            ? 'Profile creation was refused.'
+            : failureMessage(state, STEP_NAMES[step]!.toLowerCase()))
+    );
+  }
+}
+
 function buildSubscriptionProviderDocument(input: SetupRequest): Record<string, unknown> {
   return {
     schemaVersion: 2,
@@ -957,7 +972,7 @@ export function GuidedSubscriptionSetup({
             const result = await changes.forms
               .bind(createSlot, input.slotBase, baseFields, queryClient)
               .send?.();
-            if (result?.phase === 'refused') throw new Error();
+            if (result?.phase === 'refused') throw new SetupRefusal(result, step);
             if (result?.phase !== 'confirmed') {
               setEndedAtUnknown(true);
               return;
@@ -1015,7 +1030,7 @@ export function GuidedSubscriptionSetup({
           } else if (result.phase === 'refused') {
             profileOnlyAfterRefusalRef.current = true;
             setReviewedSource(undefined);
-            throw new Error();
+            throw new SetupRefusal(result, step);
           } else if (result.phase === 'unknown') {
             // Guided setup continues to device login only when the save answers directly in this run.
             setEndedAtUnknown(true);
@@ -1046,7 +1061,7 @@ export function GuidedSubscriptionSetup({
               queryClient
             )
             .send?.();
-          if (result?.phase === 'refused') throw new Error();
+          if (result?.phase === 'refused') throw new SetupRefusal(result, step);
           if (result?.phase !== 'confirmed') {
             setEndedAtUnknown(true);
             return;
@@ -1205,10 +1220,8 @@ export function GuidedSubscriptionSetup({
                   : failedStep === index && endedAtUnknown
                     ? 'outcome unknown — guided setup stopped here. Use the pending change notice above to retry this change or leave it unresolved. Once the provider is saved, check the account card and sign in if needed.'
                     : failedStep === index && setup.isError
-                      ? failedStep === 1 && profileChangeState?.phase === 'refused'
-                        ? [401, 403].includes(profileChangeState.status ?? 0)
-                          ? 'Access denied.'
-                          : (profileChangeState.reason ?? 'Profile creation was refused.')
+                      ? setup.error instanceof SetupRefusal
+                        ? setup.error.message
                         : failureMessage(setup.error, name.toLowerCase())
                       : failedStep === index
                         ? 'pending'

@@ -153,11 +153,6 @@ function WorkspaceMembers({
           state={state}
           refresh={() => management.refresh(state)}
           current={state.looked ? currentList : undefined}
-          refused={
-            management.failures[state.requestId] ? (
-              <InlineAlert message={management.failures[state.requestId]!} />
-            ) : undefined
-          }
         />
       ));
   const transferSuccess = management.attempts.findLast(

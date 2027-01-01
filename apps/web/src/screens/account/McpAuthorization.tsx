@@ -219,8 +219,11 @@ function Decision({
   if (unreachable || (!offer && connection.failed)) return connectionAlert;
   if (preview.isError) {
     const message =
-      error instanceof ApiCallError && error.code === 'mcp_sign_in_unavailable'
-        ? error.message
+      error instanceof ApiCallError &&
+      error.status === 503 &&
+      error.code === 'mcp_sign_in_unavailable' &&
+      error.coreMessage?.trim()
+        ? error.coreMessage
         : error instanceof ApiCallError && error.status === 403
           ? 'This connection isn’t available for your account or server.'
           : 'Couldn’t verify this request. Start the connection again in your client.';
@@ -308,7 +311,7 @@ function Decision({
         state={decision.state}
         current="Check Access Tokens before starting again."
       />
-      {!consent.current && !decision.locked && !completed ? (
+      {!consent.current && !decision.state && !completed ? (
         <p>Start the connection again in your client.</p>
       ) : null}
       <div className="flex justify-end gap-2">

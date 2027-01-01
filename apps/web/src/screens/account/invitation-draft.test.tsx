@@ -96,11 +96,7 @@ describe('workspace.invitation-create · full membership and a transient address
   it.each([
     ['invitee_unavailable', 409, /The invited user is unavailable/i],
     ['workspace_access_denied', 403, /access denied/i],
-    [
-      'idempotency_key_conflict',
-      409,
-      /OpenKit refused the change. Check the current Workspace records/i,
-    ],
+    ['idempotency_key_conflict', 409, "Couldn't create that invitation."],
     ['recovery_required', 500, "We don't know if the invitation was created."],
   ] as const)(
     'retains only the live field on %s and clears after a confirmed correction',

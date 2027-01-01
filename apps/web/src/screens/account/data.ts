@@ -1,15 +1,13 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import { type QueryClient, useIsFetching, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { defineForm, type FormDefinition } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { operationFailure } from '../../app/operation-failure';
 import { type ChangeSnapshot, held, useSentChanges } from '../../app/sent-change';
 import { chatKeys, useCurrentWorkspaceId } from '../chat/data';
-import { parseWorkspaceFreezeRefusal } from '../workspace-freeze';
 import { useWorkspaceStore } from '../workspace-store';
 import { useAccountVisit } from './AccountScope';
-import { notSentMessage, RequestNotSentError } from './account-visit';
+import { RequestNotSentError } from './account-visit';
 import {
   beginWorkspaceLeave,
   completeWorkspaceLeave,
@@ -43,14 +41,6 @@ export type AccountWorkspaceInvitation = Awaited<
 type MyInvitationCollection = Awaited<
   ReturnType<CoreClient['operations']['workspace.my-invitation-list']>
 >;
-
-/** Safe client projection of one failed sharing operation. */
-export interface WorkspaceSharingFailure {
-  /** Stable failure code used for bounded presentation. */
-  code: string;
-  /** Safe plain-language message containing no transient input. */
-  message: string;
-}
 
 /** Exact current member removal command. */
 export interface RemoveMemberVariables {
@@ -97,85 +87,22 @@ export const memberManagementKeys = {
   invitations: (workspaceId: string) => ['account', 'workspace-invitations', workspaceId] as const,
 };
 
-/** Keep only the public reason and the code needed to reload sharing or admission. */
-function safeSharingFailure(error: unknown): WorkspaceSharingFailure {
-  const local = notSentMessage(error);
-  if (local) return { code: 'not_sent', message: local };
-  const refusal = parseWorkspaceFreezeRefusal(error);
-  if (refusal?.retryable) {
+// A freeze has its own next step. All other refusals already carry the public
+// reason or the action's fallback, including when this page is reopened.
+function sharingStatus(state: ChangeSnapshot): ChangeSnapshot {
+  if (state.phase !== 'refused' || state.status !== 409) return state;
+  if (state.code === 'workspace_frozen')
     return {
-      code: 'workspace_frozen',
-      message: 'A backup is in progress. Retry this action shortly after the freeze clears.',
+      ...state,
+      reason:
+        'The Workspace is temporarily frozen. If a backup is in progress, retry after it finishes.',
     };
-  }
-  if (refusal)
+  if (state.code === 'workspace_blocked')
     return {
-      code: 'workspace_blocked',
-      message: 'Workspace sharing operation failed. Check the Workspace before trying again.',
+      ...state,
+      reason: 'Workspace sharing operation failed. Check the Workspace before trying again.',
     };
-  const result = operationFailure(error);
-  if (result.kind !== 'refused' || !(error instanceof ApiCallError)) {
-    return {
-      code: 'unknown',
-      message: "We couldn't confirm the change. Check the current records before trying again.",
-    };
-  }
-  const code =
-    error.status === 401
-      ? 'unauthenticated'
-      : error.status === 403
-        ? 'forbidden'
-        : (error.code ?? 'refused');
-  if (code === 'owner_transfer_required')
-    return { code, message: 'Transfer ownership before leaving this Workspace.' };
-  const fallback =
-    code === 'unauthenticated'
-      ? 'Please sign in again.'
-      : code === 'forbidden' || code === 'workspace_access_denied'
-        ? 'Workspace access denied.'
-        : 'OpenKit refused the change. Check the current Workspace records.';
-  return { code, message: result.reason ?? fallback };
-}
-
-/** Project only the public sharing message from the live refusal. A later
- * decision about the same invitation gets a different request ID. */
-function useSharingReplies(changes: ReturnType<typeof useSentChanges>, scope: string) {
-  const [failures, setFailures] = useState<Record<string, string>>({});
-  const target = useRef(new AbortController());
-  useLayoutEffect(() => {
-    if (!scope) return;
-    const controller = new AbortController();
-    target.current = controller;
-    return () => controller.abort();
-  }, [scope]);
-  return {
-    failures,
-    callbacks(
-      key: string,
-      confirmed?: () => void,
-      onRefusal?: (failure: WorkspaceSharingFailure) => void
-    ) {
-      return {
-        signal: target.current.signal,
-        confirmed,
-        refused(error: unknown) {
-          const state = changes.get(key);
-          if (state?.phase !== 'refused') return;
-          const failure = safeSharingFailure(error);
-          setFailures((prev) => ({ ...prev, [state.requestId]: failure.message }));
-          onRefusal?.(failure);
-        },
-      };
-    },
-  };
-}
-
-function needsAccessCheck(error: WorkspaceSharingFailure) {
-  return (
-    error.code === 'workspace_access_denied' ||
-    error.code === 'unauthenticated' ||
-    error.code === 'forbidden'
-  );
+  return state;
 }
 
 /** Preserves projected labels across pending/accepted mutation replies while clearing terminal ones. */
@@ -416,18 +343,6 @@ export function useWorkspaceMemberManagement() {
     }
   }, [actionRefusal, selectedWorkspaceId]);
 
-  function refreshAccess(error: WorkspaceSharingFailure) {
-    if (needsAccessCheck(error)) {
-      void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
-    }
-  }
-
-  function rememberAccessRefusal(error: WorkspaceSharingFailure, workspaceId: string) {
-    if (error.code === 'workspace_access_denied' || error.code === 'forbidden') {
-      setActionRefusal({ message: error.message, workspaceId });
-    }
-  }
-
   const members = useQuery({
     queryKey: memberManagementKeys.members(selectedWorkspaceId ?? ''),
     queryFn: () =>
@@ -444,8 +359,17 @@ export function useWorkspaceMemberManagement() {
   const changes = useSentChanges(client);
   const id = selectedWorkspaceId ?? '';
   const createInvitation = changes.forms.bind(addressInvitation, id, ready, queryClient);
-  const attempts = changes.read().filter((s) => s.home === memberHome(id));
-  const replies = useSharingReplies(changes, id);
+  const attempts = changes
+    .read()
+    .filter((s) => s.home === memberHome(id))
+    .map(sharingStatus);
+  const target = useRef(new AbortController());
+  useLayoutEffect(() => {
+    if (!id) return;
+    const controller = new AbortController();
+    target.current = controller;
+    return () => controller.abort();
+  }, [id]);
   function refresh(change: ChangeSnapshot) {
     const queryKey =
       change.operation === 'workspace.member-remove' ||
@@ -464,10 +388,21 @@ export function useWorkspaceMemberManagement() {
   }
   function callbacks(key: string, onSuccess?: () => void) {
     setActionRefusal(null);
-    return replies.callbacks(key, onSuccess, (failure) => {
-      rememberAccessRefusal(failure, id);
-      refreshAccess(failure);
-    });
+    return {
+      signal: target.current.signal,
+      confirmed: onSuccess,
+      refused() {
+        const state = changes.get(key);
+        if (state?.phase !== 'refused') return;
+        const denied =
+          state.status === 403 ||
+          state.code === 'workspace_access_denied' ||
+          state.code === 'forbidden';
+        if (denied && state.reason) setActionRefusal({ message: state.reason, workspaceId: id });
+        if (denied || state.status === 401 || state.code === 'unauthenticated')
+          void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+      },
+    };
   }
   async function check(result: Promise<ChangeSnapshot | undefined> | undefined) {
     const state = await result;
@@ -497,7 +432,6 @@ export function useWorkspaceMemberManagement() {
     createInvitation,
     changes,
     attempts,
-    failures: replies.failures,
     refresh,
     sendInvitation(inviteeEmail: string, onSuccess: () => void) {
       if (!canManage || !id || connection.failed || !inviteeEmail || !createInvitation.send) return;
@@ -568,13 +502,13 @@ export function useMyWorkspaceInvitations() {
   const client = useCoreClient();
   const queryClient = useQueryClient();
   const admissionIsFetching = useIsFetching({ queryKey: accountAdmissionKey, exact: true }) > 0;
-  const invitations = useQuery<MyInvitationCollection, WorkspaceSharingFailure>({
+  const invitations = useQuery<MyInvitationCollection>({
     queryKey: myInvitationsKey,
     queryFn: async () => {
       try {
         return await client.operations['workspace.my-invitation-list']({});
-      } catch (error) {
-        throw safeSharingFailure(error);
+      } catch {
+        throw new Error("Couldn't load My invitations.");
       }
     },
     enabled: !admissionIsFetching,
@@ -590,11 +524,10 @@ export function useMyWorkspaceInvitations() {
     .filter(
       (s) =>
         s.home === 'my-invitations' && (s.operation !== 'workspace.invitation-redeem' || held(s))
-    );
+    )
+    .map(sharingStatus);
   const state = attempts.at(-1);
-  const replies = useSharingReplies(changes, 'account');
   const decision = {
-    failures: replies.failures,
     changes,
     attempts,
     state,
@@ -617,7 +550,7 @@ export function useMyWorkspaceInvitations() {
         { revision: null, values: {} },
         queryClient
       );
-      const answer = await form.send?.(undefined, replies.callbacks(form.key));
+      const answer = await form.send?.();
       if (!answer || answer.phase === 'confirmed' || changes.ended) return;
       if (answer.status === 401 || answer.status === 403)
         void queryClient.invalidateQueries({ exact: true, queryKey: accountAdmissionKey });

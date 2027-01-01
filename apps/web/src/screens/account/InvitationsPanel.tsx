@@ -124,11 +124,6 @@ function CallerInvitations() {
             state={state}
             changes={decision.changes}
             refresh={decision.refresh}
-            refused={
-              decision.failures[state.requestId] ? (
-                <InlineAlert message={decision.failures[state.requestId]!} />
-              ) : undefined
-            }
             current={state.looked ? currentList : undefined}
           />
         ))}

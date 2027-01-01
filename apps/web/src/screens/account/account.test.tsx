@@ -2369,11 +2369,7 @@ describe('selected-Workspace member management', () => {
 
   it.each([
     ['workspace_access_denied', 403, /access denied/i],
-    [
-      'idempotency_key_conflict',
-      409,
-      /OpenKit refused the change. Check the current Workspace records/i,
-    ],
+    ['idempotency_key_conflict', 409, "Couldn't create that invitation."],
     ['recovery_required', 500, "We don't know if the invitation was created."],
   ] as const)(
     'keeps typed invite failure %s visible without automatic replay or email retention',
