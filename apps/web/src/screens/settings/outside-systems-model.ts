@@ -168,13 +168,7 @@ export const DEFAULT_AUDIENCES: SelectedAudiences = { people: true, workers: fal
 export type ActivationStepKey = 'stage' | 'secret' | 'grant' | 'grant-workers' | 'select';
 
 /** Observed state of one activation step. */
-export type ActivationStepStatus =
-  | 'pending'
-  | 'running'
-  | 'saved'
-  | 'not-needed'
-  | 'failed'
-  | 'unknown';
+export type ActivationStepStatus = 'pending' | 'saved' | 'not-needed' | 'failed';
 
 /** Explicit result of reading Server connector inspection state. */
 export type ServerInspectStatus = 'found' | 'not-found' | 'failed';
@@ -243,49 +237,43 @@ export interface ActivationRunState {
     readonly versionDigest: string;
     readonly connection: ReviewedConnectorConnection;
   } | null;
-  /**
-   * The unanswered write that may be sent once more, exactly as it was.
-   * Null when there is none, when it was already repeated, and always for a secret.
-   */
-  readonly sentRequest: StoredActivationRequest | null;
   readonly steps: Readonly<Record<ActivationStepKey, ActivationStepRecord>>;
 }
 
-/** A write that may be repeated, held with its request ID. A secret request is not one of them. */
-export type StoredActivationRequest =
+// The visit owner assigns request IDs. Secret material is supplied only at dispatch.
+export type ActivationRequest =
   | {
       readonly step: 'stage';
-      readonly body: OperationInput<'administration.connector-stage'>;
+      readonly body: Omit<OperationInput<'administration.connector-stage'>, 'requestId'>;
     }
   | {
       readonly step: 'grant' | 'grant-workers';
-      readonly body: OperationInput<'vault.server-mcp-grant-create'>;
+      readonly body: Omit<OperationInput<'vault.server-mcp-grant-create'>, 'requestId'>;
     }
   | {
       readonly step: 'select';
-      readonly body: OperationInput<'administration.connector-select'>;
-    };
-
-/** One write of a review. The secret value is never part of it. */
-export type ActivationRequest =
-  | StoredActivationRequest
+      readonly body: Omit<OperationInput<'administration.connector-select'>, 'requestId'>;
+    }
   | {
       readonly step: 'secret';
-      readonly body: Omit<OperationInput<'vault.server-mcp-secret-create'>, 'material'>;
+      readonly body: Omit<
+        OperationInput<'vault.server-mcp-secret-create'>,
+        'material' | 'requestId'
+      >;
     };
 
 /** The answer to one write, together with the request it answers. */
 export type ActivationAnswer =
-  | (Extract<StoredActivationRequest, { readonly step: 'stage' }> & {
+  | (Extract<ActivationRequest, { readonly step: 'stage' }> & {
       readonly output: OperationOutput<'administration.connector-stage'>;
     })
   | (Extract<ActivationRequest, { readonly step: 'secret' }> & {
       readonly output: OperationOutput<'vault.server-mcp-secret-create'>;
     })
-  | (Extract<StoredActivationRequest, { readonly step: 'grant' | 'grant-workers' }> & {
+  | (Extract<ActivationRequest, { readonly step: 'grant' | 'grant-workers' }> & {
       readonly output: OperationOutput<'vault.server-mcp-grant-create'>;
     })
-  | (Extract<StoredActivationRequest, { readonly step: 'select' }> & {
+  | (Extract<ActivationRequest, { readonly step: 'select' }> & {
       readonly output: OperationOutput<'administration.connector-select'>;
     });
 
@@ -332,6 +320,8 @@ const STEP_ORDER: readonly ActivationStepKey[] = [
 ];
 
 export { STEP_ORDER };
+
+export const SECRET_UNCONFIRMED = 'A secret may have been saved. Look under saved secrets.';
 
 export const STEP_LABELS: Readonly<Record<ActivationStepKey, string>> = {
   stage: '1. Save this definition',
@@ -977,7 +967,6 @@ export function createInitialActivationState(
       : null,
     reviewedEntry: options.inspect ? reviewedEntryFromInspect(options.inspect) : { found: false },
     pendingSelection: null,
-    sentRequest: null,
     steps: {
       stage: stageStep,
       secret: secretStep,
@@ -1007,33 +996,12 @@ export function refusedSecretVersion(error: unknown): number | null {
     : null;
 }
 
-/** Classifies a failed mutation so lost replies stay `unknown` and never look completed or safe to blindly repeat. */
-export function classifyActivationError(
-  error: unknown
-): 'denied' | 'stale' | 'invalid' | 'unknown' {
-  if (error instanceof ApiCallError) {
-    if (error.status === 401 || error.status === 403) return 'denied';
-    if (error.code === 'conflict') return 'stale';
-    if (error.code === 'recovery_required' || error.code === 'idempotency_key_conflict')
-      return 'unknown';
-    if (error.status === 400 || error.status === 422 || error.status === 404) return 'invalid';
-    return 'unknown';
-  }
-  return 'unknown';
-}
-
 /** Safe, redacted error message for UI surfaces. */
 export function safeOperationMessage(error: unknown, fallback: string): string {
   if (error instanceof ApiCallError && error.message.trim()) {
     return redactSecretShapedText(error.message.trim());
   }
   return fallback;
-}
-
-/** True when any step is waiting for state verification after a lost reply. */
-export function hasUnknownActivationStep(state: ActivationRunState | null): boolean {
-  if (!state) return false;
-  return STEP_ORDER.some((key) => state.steps[key].status === 'unknown');
 }
 
 /** True when every required activation step is saved or not needed. */
@@ -1289,7 +1257,8 @@ function catalogReason(
   live: ReviewedConnectorEntry,
   reviewed: ConfigReadSet,
   current: ConfigReadSet,
-  sentConnection: ReviewedConnectorConnection
+  sentConnection: ReviewedConnectorConnection,
+  pendingStep?: ActivationStepKey
 ): string | null {
   const revisionChanged = reviewed.expectedRevision !== current.expectedRevision;
   const liveIsBase = sameReviewedEntry(live, state.reviewedEntry);
@@ -1297,8 +1266,8 @@ function catalogReason(
     state.steps.select.status === 'saved' && state.steps.select.requestId !== null;
   if (selectAnswered) return liveIsBase ? null : CATALOG_CHANGED;
 
-  const stageUnknown = state.steps.stage.status === 'unknown';
-  const selectUnknown = state.steps.select.status === 'unknown';
+  const stageUnknown = pendingStep === 'stage';
+  const selectUnknown = pendingStep === 'select';
   if (stageUnknown || selectUnknown) {
     const effect = stageUnknown
       ? stageEffect(state.reviewedEntry, state.declarationDigest)
@@ -1315,11 +1284,7 @@ function catalogReason(
     return CATALOG_CHANGED;
   }
 
-  const secretOrGrantUnknown =
-    state.steps.secret.status === 'unknown' ||
-    state.steps.grant.status === 'unknown' ||
-    state.steps['grant-workers'].status === 'unknown';
-  if ((secretOrGrantUnknown && revisionChanged) || revisionChanged || !liveIsBase) {
+  if (revisionChanged || !liveIsBase) {
     return CATALOG_CHANGED;
   }
   return null;
@@ -1329,6 +1294,7 @@ function catalogReason(
 export function reconcileActivationFromLiveState(
   state: ActivationRunState,
   input: ChosenConnection & {
+    readonly pendingStep?: ActivationStepKey | undefined;
     readonly inspect: ConnectorInspectOutput | null;
     readonly inspectStatus: ServerInspectStatus;
     readonly serverReadSet: ConfigReadSet | null;
@@ -1405,7 +1371,8 @@ export function reconcileActivationFromLiveState(
       live,
       state.observedReadSet,
       current,
-      sentConnection
+      sentConnection,
+      input.pendingStep
     );
   }
   if (!computedStaleReason && preview.selectionHeld) {
@@ -1476,14 +1443,6 @@ export function proposalCheckResult(
   return sameConfigReadSet(live.serverReadSet, proposalReadSet) ? 'activation' : 'earlier';
 }
 
-const SENDING: Readonly<Record<ActivationStepKey, string>> = {
-  stage: 'Saving checked definition version…',
-  secret: 'Storing secret in the Server Vault…',
-  grant: 'Creating Server Vault permission for people and their agents in the chosen Workspaces…',
-  'grant-workers': 'Creating Server Vault permission for Workers in the chosen Workspaces…',
-  select: 'Turning on reviewed outside system…',
-};
-
 const REFUSED: Readonly<Record<ActivationStepKey, string>> = {
   stage: 'Could not save the definition version.',
   secret: 'Could not store the secret in the Server Vault.',
@@ -1508,11 +1467,9 @@ function withStep(
   };
 }
 
-/** The next write of this review, or null when no step can be sent. */
 export function nextActivationRequest(
   state: ActivationRunState,
-  chosen: ChosenConnection & { readonly declaration: ConnectorDeclaration },
-  requestId: string
+  chosen: ChosenConnection & { readonly declaration: ConnectorDeclaration }
 ): ActivationRequest | null {
   const { preview, declaration } = chosen;
   const step = STEP_ORDER.find((key) => state.steps[key].status === 'pending');
@@ -1524,13 +1481,12 @@ export function nextActivationRequest(
     entryId: preview.entryId,
     expectedReadSet: state.observedReadSet,
     expectedProposalDigest: preview.proposalDigest,
-    requestId,
   };
   switch (step) {
     case 'stage':
       return { step, body: { ...entry, proposedEndpoint: preview.endpoint, declaration } };
     case 'secret':
-      return { step, body: { requestId, destinations: [new URL(preview.endpoint).origin] } };
+      return { step, body: { destinations: [new URL(preview.endpoint).origin] } };
     case 'grant':
     case 'grant-workers': {
       if (
@@ -1543,7 +1499,6 @@ export function nextActivationRequest(
       return {
         step,
         body: {
-          requestId,
           referenceId: state.secretReferenceId,
           connectorTarget: {
             entryId: preview.entryId,
@@ -1578,49 +1533,56 @@ export function nextActivationRequest(
   }
 }
 
-/** State while one write waits for its answer. A repeat, and every secret, can be sent only once. */
-export function activationWhileSending(
+export function validateStage(
   state: ActivationRunState,
-  request: ActivationRequest,
-  repeat: boolean
-): ActivationRunState {
-  return withStep(
-    state,
-    request.step,
-    { status: 'running', requestId: request.body.requestId, detail: SENDING[request.step] },
-    {
-      sentRequest: repeat || request.step === 'secret' ? null : request,
-      ...(request.step === 'select' ? { pendingSelection: request.body } : {}),
-    }
-  );
+  { body, output }: Extract<ActivationAnswer, { step: 'stage' }>
+) {
+  if (
+    !body.expectedReadSet ||
+    output.versionDigest !== state.declarationDigest ||
+    !output.readSet.expectedRevision ||
+    output.readSet.expectedRevision === body.expectedReadSet.expectedRevision ||
+    !sameReadSetAsideFromRevision(body.expectedReadSet, output.readSet)
+  )
+    throw new Error('The Server result does not match the reviewed definition.');
 }
+export function activationAfterFailure(
+  state: ActivationRunState,
+  step: ActivationStepKey,
+  error: unknown
+) {
+  const secretVersion = refusedSecretVersion(error);
+  const message =
+    secretVersion !== null
+      ? `Someone else replaced this secret. The Server reported version ${secretVersion}. No permission was created by this request. Check the proposal again and review the secret.`
+      : error instanceof ApiCallError && [401, 403].includes(error.status)
+        ? 'OpenKit refused this change. Ask a Server administrator to check your access and Policy restrictions.'
+        : error instanceof ApiCallError && error.status === 409
+          ? CATALOG_CHANGED
+          : `${REFUSED[step]} Check the proposal again.`;
+  return withStep(state, step, { status: 'failed', detail: message }, { staleReason: message });
+}
+
+export type ConfirmedStep =
+  | ActivationAnswer
+  | Pick<Extract<ActivationAnswer, { step: 'stage' }>, 'step' | 'output'>
+  | {
+      step: 'select';
+      body: NonNullable<ActivationRunState['pendingSelection']>;
+      output: OperationOutput<'administration.connector-select'>;
+    };
 
 /** State after the Server confirmed one write. Only this advances what the review holds. */
 export function activationAfterAnswer(
   state: ActivationRunState,
-  answer: ActivationAnswer
+  answer: ConfirmedStep,
+  requestId: string
 ): ActivationRunState {
   const saved = (detail: string, patch: Partial<ActivationRunState>) =>
-    withStep(state, answer.step, { status: 'saved', detail }, { sentRequest: null, ...patch });
+    withStep(state, answer.step, { status: 'saved', detail, requestId }, patch);
   switch (answer.step) {
     case 'stage': {
-      const { body, output } = answer;
-      if (
-        !body.expectedReadSet ||
-        output.versionDigest !== state.declarationDigest ||
-        !output.readSet.expectedRevision ||
-        output.readSet.expectedRevision === body.expectedReadSet.expectedRevision ||
-        !sameReadSetAsideFromRevision(body.expectedReadSet, output.readSet)
-      )
-        return withStep(
-          state,
-          'stage',
-          {
-            status: 'unknown',
-            detail: 'The Server result does not match the reviewed definition.',
-          },
-          { sentRequest: null }
-        );
+      const { output } = answer;
       return saved(
         `Saved version ${shortDigest(output.versionDigest)} at catalog revision ${output.revision}.`,
         {
@@ -1659,46 +1621,6 @@ export function activationAfterAnswer(
   }
 }
 
-/**
- * State after a write failed. A refusal of a repeat proves nothing about the first delivery,
- * so only the refusal of a first delivery settles the step, and then the review is out of date.
- */
-export function activationAfterFailure(
-  state: ActivationRunState,
-  step: ActivationStepKey,
-  error: unknown,
-  repeat: boolean
-): ActivationRunState {
-  const kind = classifyActivationError(error);
-  const secretVersion = refusedSecretVersion(error);
-  if (repeat || (kind === 'unknown' && secretVersion === null)) {
-    // These two codes answer the delivery, so the same request cannot settle anything more.
-    const answered =
-      error instanceof ApiCallError &&
-      ['recovery_required', 'idempotency_key_conflict'].includes(error.code ?? '');
-    return withStep(
-      state,
-      step,
-      { status: 'unknown', detail: 'OpenKit cannot confirm whether this step finished.' },
-      answered ? { sentRequest: null } : {}
-    );
-  }
-  const message =
-    secretVersion !== null
-      ? `Someone else replaced this secret. The Server reported version ${secretVersion}. No permission was created by this request. Check the proposal again and review the secret.`
-      : kind === 'denied'
-        ? 'OpenKit refused this change. Ask a Server administrator to check your access and Policy restrictions.'
-        : kind === 'stale'
-          ? CATALOG_CHANGED
-          : `${REFUSED[step]} Check the proposal again.`;
-  return withStep(
-    state,
-    step,
-    { status: 'failed', detail: message },
-    { staleReason: message, sentRequest: null }
-  );
-}
-
 /** Human-readable blocker preventing activation, or `null` when ready to run the next step. */
 export function activationBlocker(input: {
   readonly preview: ProjectedConnectorPreview | null;
@@ -1731,14 +1653,8 @@ export function activationBlocker(input: {
   if (input.activation.staleReason) {
     return input.activation.staleReason;
   }
-  if (hasUnknownActivationStep(input.activation)) {
-    return 'A previous reply was lost. Select Check current state before continuing.';
-  }
   if (input.activation.observedReadSet === null) {
     return 'Only a Server administrator can turn on an outside system. Ask a Server administrator to review and turn on this proposal.';
-  }
-  if (STEP_ORDER.some((step) => input.activation?.steps[step].status === 'running')) {
-    return 'An activation step is currently running.';
   }
   if (isActivationComplete(input.activation)) {
     return 'This review is complete.';

@@ -269,3 +269,60 @@ test('keeps the chosen Workspace across reloads and tabs for the same person', a
     await stack.stop();
   }
 });
+
+test('a lost archive answer can be checked and repeated without archiving twice', async ({
+  page,
+}) => {
+  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  try {
+    const demo = stack.demo;
+    if (!demo) throw new Error('The local stack created no Demo Workspace.');
+    const attempts: { id: string | undefined; body: unknown; result: unknown }[] = [];
+    await page.route('**/api/app/operations/workspace.archive', async (route) => {
+      const request = route.request();
+      const response = await route.fetch({ maxRetries: 0 });
+      expect(response.status()).toBe(200);
+      attempts.push({
+        id: request.headers()['x-openkit-request-id'],
+        body: request.postDataJSON(),
+        result: await response.json(),
+      });
+      // Drop only the response. The real archive and receipt have already committed.
+      if (attempts.length === 1) await route.abort('failed');
+      else await route.fulfill({ response });
+    });
+    await page.goto(stack.webUrl);
+    await page.getByRole('button', { name: `${demo.workspaceName} options`, exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Workspace settings', exact: true }).click();
+    const lifecycle = page.getByRole('region', { name: 'Lifecycle' });
+    await lifecycle.getByRole('button', { name: 'Archive Workspace' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Archive Workspace' });
+    await dialog.getByRole('button', { name: 'Archive Workspace' }).click();
+    const unknown = page.getByText(`We don't know if ${demo.workspaceName} was archived.`, {
+      exact: true,
+    });
+    await expect(unknown).toBeVisible();
+    await page.getByRole('button', { name: 'Look again', exact: true }).click();
+    await expect(
+      page.getByText(`${demo.workspaceName} is archived now. You can leave it.`, { exact: true })
+    ).toBeVisible();
+    await expect(unknown).toBeVisible();
+    expect(attempts).toHaveLength(1);
+    const original = attempts[0]!;
+    expect(original.id).toBeTruthy();
+    expect(original.body).toMatchObject({
+      workspaceId: demo.workspaceId,
+      confirmCascadeDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+    });
+    expect(original.result).toHaveProperty('affected');
+    await page.getByRole('button', { name: 'Send the same again', exact: true }).click();
+    await expect(unknown).toHaveCount(0);
+    await expect(lifecycle.getByText('Archived, read only')).toBeVisible();
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]?.id).toBe(original.id);
+    expect(attempts[1]?.body).toEqual(original.body);
+    expect(attempts[1]?.result).not.toHaveProperty('affected');
+  } finally {
+    await stack.stop();
+  }
+});

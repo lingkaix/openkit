@@ -1,26 +1,15 @@
 import { useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { useConnection } from '../../app/core-client';
-import { Button, InlineAlert, Page, PageHeader } from '../../primitives';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { useConnection, useCoreClient } from '../../app/core-client';
+import { useSentChanges } from '../../app/sent-change';
+import { InlineAlert, Page, PageHeader } from '../../primitives';
 import { InstalledOutsideSystems } from './InstalledOutsideSystems';
 import { OutsideSystemReview } from './OutsideSystemReview';
-import { type ActivationStepKey, STEP_LABELS } from './outside-systems-model';
+import { type ActivationStepKey, SECRET_UNCONFIRMED, STEP_LABELS } from './outside-systems-model';
 
-/** A write that a person stopped waiting for. It is information only: nothing reads it. */
-interface EndedAttempt {
-  readonly id: number;
-  readonly systemName: string;
-  readonly step: ActivationStepKey;
-}
-
-/**
- * Check, review and turn on an outside system, and inspect the systems on the Server.
- *
- * Everything about a review lives in `OutsideSystemReview`. "Stop with outcome unknown" replaces
- * that component with a new one, so a stop is the same as closing the page and opening it again.
- * This component keeps the two exceptions: the proposal text and one line for each stop.
- */
 export function OutsideSystemsScreen() {
+  const changes = useSentChanges(useCoreClient());
   const connection = useConnection();
   const [searchParams] = useSearchParams();
   const address = searchParams.toString();
@@ -30,11 +19,9 @@ export function OutsideSystemsScreen() {
     /** The proposal link this page has already used. Loading it again would replace the kept text. */
     readonly usedAddress: string | null;
   }>({ review: 0, proposalText: '', usedAddress: null });
-  const [endedAttempts, setEndedAttempts] = useState<readonly EndedAttempt[]>([]);
   const [installedEntryId, setInstalledEntryId] = useState('');
 
-  function handleStop(proposalText: string, systemName: string, step: ActivationStepKey) {
-    setEndedAttempts((current) => [...current, { id: start.review, systemName, step }]);
+  function handleStop(proposalText: string) {
     setStart({ review: start.review + 1, proposalText, usedAddress: address });
   }
 
@@ -53,33 +40,19 @@ export function OutsideSystemsScreen() {
         />
       ) : null}
 
-      {endedAttempts.length > 0 ? (
-        <ul aria-label="Ended attempts" className="flex flex-col gap-2">
-          {endedAttempts.map((item) => (
-            <li
-              key={item.id}
-              className="flex flex-col gap-1 rounded-ok border border-separator px-3 py-2 text-sm text-fg"
-            >
-              <span className="font-bold text-fg-strong">{item.systemName}</span>
-              <span>{STEP_LABELS[item.step]}</span>
-              <span>We don't know whether this was carried out.</span>
-              {item.step === 'secret' ? (
-                <span>A secret may have been saved. Look under saved secrets.</span>
-              ) : null}
-              <Button
-                variant="secondary"
-                onPress={() =>
-                  setEndedAttempts((current) => current.filter((line) => line.id !== item.id))
-                }
-              >
-                I've checked
-              </Button>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-
       <div className="flex flex-col gap-6">
+        {changes.unshown('connector-review').map((state) => {
+          const { entryId, step } = state.context as { entryId: string; step: ActivationStepKey };
+          return (
+            <section key={state.requestId}>
+              <p>
+                {entryId} · {STEP_LABELS[step]}
+              </p>
+              {step === 'secret' ? <p>{SECRET_UNCONFIRMED}</p> : null}
+              <ChangeStatus fallback allowRepeat={false} changes={changes} state={state} />
+            </section>
+          );
+        })}
         <OutsideSystemReview
           key={start.review}
           initialProposalText={start.proposalText}

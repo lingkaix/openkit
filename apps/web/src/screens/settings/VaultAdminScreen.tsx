@@ -1,6 +1,9 @@
 import { ApiCallError } from '@openkit/core-client';
-import { useIsMutating, useMutation } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
+import { held, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -13,7 +16,7 @@ import {
   useObservedQuery,
 } from '../../primitives';
 import { useCurrentWorkspaceId } from './data';
-import { ServerVaultSecretsPanel } from './ServerVaultSecretsPanel';
+import { ServerVaultSecretsPanel, serverVaultHome } from './ServerVaultSecretsPanel';
 import { redactSecretShapedText } from './secret-safe';
 import { VaultSecretsPanel } from './VaultSecretsPanel';
 
@@ -25,10 +28,32 @@ function vaultRequestError(error: unknown) {
   );
 }
 
+function vaultAccess(operation: 'vault.lock' | 'vault.unlock') {
+  return defineForm<null, Record<never, never>, null>()({
+    id: operation,
+    operation,
+    labels: {},
+    words: operation === 'vault.lock' ? 'the Vault was locked' : 'the Vault was unlocked',
+    identity: () => [],
+    things: () => [['vault-access']],
+    home: () => 'vault-access',
+    input: () => ({}),
+    refresh: (cache) => cache.invalidateQueries({ queryKey: ['settings', 'vault-admin'] }),
+  });
+}
+const lockVault = vaultAccess('vault.lock');
+const unlockVault = vaultAccess('vault.unlock');
+
 /** Administer the deployment Vault with session-derived authority. */
 export function VaultAdminScreen() {
   const client = useCoreClient();
-  const secretWrites = useIsMutating({ mutationKey: ['vault-admin-secret'] });
+  const changes = useSentChanges(client);
+  const cache = useQueryClient();
+  const operation = changes.read().findLast((s) => s.home === 'vault-access');
+  const pending = operation?.phase === 'sending';
+  const base = { values: {}, revision: null };
+  const lock = changes.forms.bind(lockVault, null, base, cache);
+  const unlock = changes.forms.bind(unlockVault, null, base, cache);
   const status = useObservedQuery(
     {
       queryKey: ['settings', 'vault-admin'],
@@ -48,33 +73,15 @@ export function VaultAdminScreen() {
       staleAfterMs: 60_000,
     }
   );
-  const operation = useMutation({
-    mutationFn: async (action: 'unlock' | 'lock') => {
-      try {
-        if (action === 'unlock') {
-          await client.operations['vault.unlock']({});
-        } else {
-          await client.operations['vault.lock']({});
-        }
-      } catch (error) {
-        throw vaultRequestError(error);
-      }
-    },
-    retry: false,
-    onSuccess: async () => {
-      await status.refetch();
-    },
-  });
   const denied = status.kind === 'denied';
   const statusRetained = status.kind === 'observed' && status.retained;
-  const busy = status.isFetching || operation.isPending || secretWrites > 0;
+  const busy = status.isFetching || held(operation);
   const vault = status.kind === 'observed' ? status.data : undefined;
-  const canUnlock = !busy && !statusRetained && !operation.isError && vault?.state === 'locked';
-  const canLock = !busy && !statusRetained && !operation.isError && vault?.state === 'available';
+  const canUnlock = !busy && !statusRetained && vault?.state === 'locked';
+  const canLock = !busy && !statusRetained && vault?.state === 'available';
 
   /** Recheck current authority and state without replaying a prior mutation. */
   function retry() {
-    operation.reset();
     void status.refetch();
   }
 
@@ -85,7 +92,24 @@ export function VaultAdminScreen() {
         title="Vault administration"
         subtitle="Inspect and control the deployment Vault. Locking makes Vault-dependent operations unavailable until unlocked."
       />
-      {status.kind === 'loading' || (status.isFetching && !operation.isPending && !vault) ? (
+      <ChangeStatus
+        changes={changes}
+        state={operation}
+        refused={
+          operation?.operation === 'vault.unlock' && operation.code === 'vault_unlock_failed' ? (
+            <InlineAlert message="The Vault is still locked. Check the Vault key file on the server and try again." />
+          ) : operation?.operation === 'vault.unlock' &&
+            operation.code === 'vault_unlock_rate_limited' ? (
+            <InlineAlert message="Too many failed attempts. Wait a few minutes, then try again." />
+          ) : undefined
+        }
+        refresh={() => status.refetch()}
+        current={
+          operation?.looked && vault && !statusRetained ? <p>Vault status: {vault.state}.</p> : null
+        }
+      />
+      <EarlierChanges changes={changes} home={serverVaultHome} />
+      {status.kind === 'loading' || (status.isFetching && !pending && !vault) ? (
         <Skeleton lines={6} />
       ) : denied ? (
         <EmptyState
@@ -102,12 +126,6 @@ export function VaultAdminScreen() {
         <InlineAlert message="Couldn't load Vault status." onRetry={retry} />
       ) : (
         <>
-          {operation.isError ? (
-            <InlineAlert
-              message="Vault request failed. Its outcome may be unknown. Refresh status before explicitly trying again; rate-limited unlock attempts may require waiting."
-              onRetry={retry}
-            />
-          ) : null}
           {statusRetained ? (
             <InlineAlert
               message="Couldn't refresh Vault status. Retained values stay visible below."
@@ -139,7 +157,7 @@ export function VaultAdminScreen() {
               isDisabled={!canUnlock}
               onPress={() => {
                 if (!canUnlock) return;
-                operation.mutate('unlock');
+                void unlock.send?.();
               }}
             >
               Unlock
@@ -148,26 +166,28 @@ export function VaultAdminScreen() {
               variant="secondary"
               isDisabled={!canLock}
               onPress={() => {
-                if (canLock) operation.mutate('lock');
+                if (canLock) void lock.send?.();
               }}
             >
               Lock
             </Button>
-            <Button variant="secondary" isDisabled={busy} onPress={retry}>
+            <Button
+              variant="secondary"
+              isDisabled={busy && operation?.phase !== 'unknown'}
+              onPress={retry}
+            >
               Refresh status
             </Button>
           </Card>
           {(vault?.state === 'available' || vault?.state === 'locked') &&
           !status.isFetching &&
-          !statusRetained &&
-          !operation.isPending &&
-          !operation.isError ? (
+          !statusRetained ? (
             <>
               <SelectedWorkspaceSecrets vaultLocked={vault.state === 'locked'} />
               {vault.state === 'available' ? <ServerVaultSecretsPanel /> : null}
             </>
           ) : null}
-          {operation.isPending ? (
+          {pending ? (
             <p role="status" className="text-sm text-fg-muted">
               Updating Vault…
             </p>

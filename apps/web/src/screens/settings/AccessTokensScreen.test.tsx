@@ -1,85 +1,18 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { ApiCallError } from '@openkit/core-client';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { CoreClientProvider } from '../../app/core-client';
 import { coreFailure } from '../../test/operation-failure';
-import { accountAdmissionKey } from '../account/session';
-import { AccessTokensScreen } from './AccessTokensScreen';
+import { leaveChange, repeatLabel, unknownOutcome } from '../../test/sent-change';
 
-const TIMESTAMP = '2026-08-30T00:00:00.000Z';
-const RAW_TOKEN = 'okt_FAKE_3';
-const RECORD = {
-  tokenId: 'tok_00000000-0000-71d2-a336-a862021357ff',
-  ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-  scope: 'server-admin' as const,
-  workspaceIds: [],
-  status: 'active' as const,
-  issuedAt: TIMESTAMP,
-  expiresAt: '2099-08-30T00:00:00.000Z',
-  revokedAt: null,
-  predecessorTokenId: null,
-  rotatedGraceExpiresAt: null,
-  lastUsedAt: null,
-  lastUsedEntry: null,
-  lastUsedSource: null,
-};
-
-const NANOHOST_TOKEN = {
-  tokenId: 'nhtok_00000000-0000-7000-8000-000000000001',
-  ownerNanoHostIdentityId: 'nh_00000000-0000-7000-8000-000000000002',
-  tokenType: 'nanohost-transport' as const,
-  scope: 'nanohost-transport' as const,
-  deploymentId: 'dep_00000000-0000-7000-8000-000000000003',
-  status: 'active' as const,
-  issuedAt: TIMESTAMP,
-  expiresAt: '2099-08-30T00:00:00.000Z',
-  revokedAt: null,
-  predecessorTokenId: null,
-  rotationOverlapExpiresAt: null,
-  responsibleServerAdminActorId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-  lastUsedAt: null,
-  lastUsedEntry: null,
-  lastUsedSource: null,
-};
-
-function makeClient(app: Partial<CoreClient['operations']> = {}): CoreClient {
-  return {
-    core: { meta: async () => ({}) },
-    operations: {
-      'caller.read': async () => ({ userId: RECORD.ownerUserId, credential: { kind: 'local' } }),
-      'user.lookup': vi
-        .fn()
-        .mockResolvedValue({ displayName: 'Robin', userId: RECORD.ownerUserId, status: 'active' }),
-      'credential.list': vi.fn().mockResolvedValue({
-        canManageServerCredentials: true,
-        items: [{ kind: 'access-token', id: RECORD.tokenId, record: RECORD, integrationId: null }],
-      }),
-      'token.create': vi.fn().mockResolvedValue({ token: RAW_TOKEN, record: RECORD }),
-      'credential.revoke': vi.fn().mockResolvedValue({ status: 'revoked' }),
-      'token.rotate': vi.fn().mockResolvedValue({
-        token: RAW_TOKEN,
-        record: { ...RECORD, tokenId: 'tok_00000000-0000-7c9e-a136-86e094ee0dc9' },
-        rotatedRecord: { ...RECORD, status: 'rotated' },
-      }),
-      ...app,
-    },
-  } as unknown as CoreClient;
-}
-
-function renderScreen(client: CoreClient) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  queryClient.setQueryData(accountAdmissionKey, { items: [] });
-  const rendered = render(
-    <QueryClientProvider client={queryClient}>
-      <CoreClientProvider client={client}>
-        <AccessTokensScreen />
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
-  return { ...rendered, queryClient };
-}
+import {
+  makeClient,
+  NANOHOST_TOKEN,
+  RAW_TOKEN,
+  RECORD,
+  renderScreen,
+  TIMESTAMP,
+} from './access-tokens-test-support';
 
 describe('Access tokens administration', () => {
   it.each([0, 1])(
@@ -116,12 +49,47 @@ describe('Access tokens administration', () => {
       expect(client.operations['credential.revoke']).not.toHaveBeenCalled();
       await user.click(within(dialog).getByRole('button', { name: 'Confirm revocation' }));
       await screen.findByText('Token revoked.');
-      expect(client.operations['credential.revoke']).toHaveBeenCalledExactlyOnceWith({
-        kind: 'access-token',
-        id,
-      });
+      expect(client.operations['credential.revoke']).toHaveBeenCalledExactlyOnceWith(
+        {
+          kind: 'access-token',
+          id,
+        },
+        { requestId: expect.any(String) }
+      );
     }
   );
+
+  it('counts the token lifetime from the new press after leaving an unanswered creation', async () => {
+    const day = 86400000;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const user = userEvent.setup();
+      const create = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+      renderScreen(makeClient({ 'token.create': create }));
+      await user.click(await screen.findByRole('button', { name: 'Create token' }));
+      await user.click(screen.getByRole('radio', { name: 'Server administrator' }));
+      async function confirm() {
+        await user.click(await screen.findByRole('button', { name: 'Review access' }));
+        await user.click(await screen.findByRole('button', { name: 'Confirm creation' }));
+      }
+      const start = Date.now();
+      await confirm();
+      expect(create.mock.calls[0][1].requestId).toEqual(expect.any(String));
+      await screen.findByText("We don't know if the token was created.");
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(create.mock.calls[0][0].expiresAt).toBe(new Date(start + 30 * day).toISOString());
+      await leaveChange(user);
+      vi.setSystemTime(start + day);
+      expect(create).toHaveBeenCalledTimes(1);
+      await confirm();
+      await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+      expect(create.mock.calls[1][1].requestId).toEqual(expect.any(String));
+      expect(create.mock.calls[1][1].requestId).not.toBe(create.mock.calls[0][1].requestId);
+      expect(create.mock.calls[1][0].expiresAt).toBe(new Date(start + 31 * day).toISOString());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it('lists redacted tokens and issues one to an exact owner without caching the secret', async () => {
     const user = userEvent.setup();
@@ -144,7 +112,8 @@ describe('Access tokens administration', () => {
         expect.objectContaining({
           ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
           scope: 'server-admin',
-        })
+        }),
+        { requestId: expect.any(String) }
       )
     );
     await user.click(await screen.findByRole('switch', { name: 'Reveal token' }));
@@ -182,10 +151,13 @@ describe('Access tokens administration', () => {
     await user.click(screen.getByRole('button', { name: 'Revoke' }));
     await user.click(screen.getByRole('button', { name: 'Confirm revocation' }));
     await waitFor(() =>
-      expect(client.operations['credential.revoke']).toHaveBeenCalledWith({
-        kind: 'access-token',
-        id: 'tok_00000000-0000-71d2-a336-a862021357ff',
-      })
+      expect(client.operations['credential.revoke']).toHaveBeenCalledWith(
+        {
+          kind: 'access-token',
+          id: 'tok_00000000-0000-71d2-a336-a862021357ff',
+        },
+        { requestId: expect.any(String) }
+      )
     );
 
     await screen.findByText('Token revoked.');
@@ -195,10 +167,13 @@ describe('Access tokens administration', () => {
     await user.click(await screen.findByRole('button', { name: 'Rotate' }));
     await user.click(screen.getByRole('button', { name: 'Confirm rotation' }));
     await waitFor(() =>
-      expect(current.operations['token.rotate']).toHaveBeenCalledWith({
-        graceSeconds: 0,
-        tokenId: 'tok_00000000-0000-71d2-a336-a862021357ff',
-      })
+      expect(current.operations['token.rotate']).toHaveBeenCalledWith(
+        {
+          graceSeconds: 0,
+          tokenId: 'tok_00000000-0000-71d2-a336-a862021357ff',
+        },
+        { requestId: expect.any(String) }
+      )
     );
     await user.click(await screen.findByRole('switch', { name: 'Reveal token' }));
     expect(await screen.findByLabelText('Issued token')).toHaveValue(RAW_TOKEN);
@@ -255,10 +230,13 @@ describe('Access tokens administration', () => {
     expect(screen.queryByRole('button', { name: 'Create token' })).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'End run' }));
     await waitFor(() =>
-      expect(client.operations['credential.revoke']).toHaveBeenCalledWith({
-        kind: 'worker-run',
-        id: 'run_owned',
-      })
+      expect(client.operations['credential.revoke']).toHaveBeenCalledWith(
+        {
+          kind: 'worker-run',
+          id: 'run_owned',
+        },
+        { requestId: expect.any(String) }
+      )
     );
   });
 
@@ -281,10 +259,13 @@ describe('Access tokens administration', () => {
     expect(client.operations['credential.revoke']).not.toHaveBeenCalled();
     await user.click(within(section).getByRole('button', { name: 'Revoke transport token' }));
     await waitFor(() =>
-      expect(client.operations['credential.revoke']).toHaveBeenCalledWith({
-        kind: 'nanohost-transport',
-        id: 'nhtok_00000000-0000-7000-8000-000000000001',
-      })
+      expect(client.operations['credential.revoke']).toHaveBeenCalledWith(
+        {
+          kind: 'nanohost-transport',
+          id: 'nhtok_00000000-0000-7000-8000-000000000001',
+        },
+        { requestId: expect.any(String) }
+      )
     );
   });
 
@@ -317,10 +298,13 @@ describe('Access tokens administration', () => {
       expect(client.operations['credential.revoke']).not.toHaveBeenCalled();
       await user.click(screen.getByRole('button', { name: 'End key: Bridge, ID bbbbbbbb' }));
       await waitFor(() =>
-        expect(client.operations['credential.revoke']).toHaveBeenCalledExactlyOnceWith({
-          kind: 'extension-key',
-          id: key('b').id,
-        })
+        expect(client.operations['credential.revoke']).toHaveBeenCalledExactlyOnceWith(
+          {
+            kind: 'extension-key',
+            id: key('b').id,
+          },
+          { requestId: expect.any(String) }
+        )
       );
     });
 
@@ -360,20 +344,37 @@ describe('Access tokens administration', () => {
       await user.click(await screen.findByRole('button', { name: 'Records' }));
       await user.click(screen.getByRole('button', { name: /^Review ending/u }));
       await user.click(screen.getByRole('button', { name: /^End key/u }));
+      expect(client.operations['credential.revoke']).toHaveBeenCalledExactlyOnceWith(
+        { kind: 'extension-key', id: key('a').id },
+        { requestId: expect.any(String) }
+      );
+      return { user, client };
     }
-    const unanswered = () => Promise.reject(new ApiCallError(503, 'unconfirmed'));
+    const unanswered = () => Promise.reject(new TypeError('unconfirmed'));
+    async function leaveUnknownKey({ user, client }: Awaited<ReturnType<typeof endOnly>>) {
+      expect(screen.getByText(unknownOutcome.endKey)).toBeVisible();
+      expect(screen.getByText('Its program may still use it.')).toBeVisible();
+      expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+      await leaveChange(user);
+      expect(screen.queryByText(unknownOutcome.endKey)).toBeNull();
+      expect(screen.queryByText('Its program may still use it.')).toBeNull();
+      expect(client.operations['credential.revoke']).toHaveBeenCalledTimes(1);
+    }
 
     it('keeps the warning about an uncertain end when the keys are missing afterwards', async () => {
-      await endOnly(async () => list([run], { extensionKeysUnavailable: true }), unanswered);
+      const ended = await endOnly(
+        async () => list([run], { extensionKeysUnavailable: true }),
+        unanswered
+      );
       expect(await screen.findByText(/keys of external programs can't be read/u)).toBeVisible();
-      expect(screen.getByText(/Couldn't confirm that this key was ended: Bridge\./u)).toBeVisible();
+      await leaveUnknownKey(ended);
       expect(screen.getByText('Worker run')).toBeVisible();
     });
 
     it('keeps the warning when the whole list cannot be read afterwards', async () => {
-      await endOnly(() => Promise.reject(new Error('offline')), unanswered);
+      const ended = await endOnly(() => Promise.reject(new Error('offline')), unanswered);
       expect(await screen.findByText("Couldn't load access tokens.")).toBeVisible();
-      expect(screen.getByText(/Its program may still use it/u)).toBeVisible();
+      await leaveUnknownKey(ended);
     });
 
     it('says that the key was ended also when nothing else is left', async () => {
@@ -460,9 +461,7 @@ describe('Access tokens administration', () => {
         }),
         'credential.revoke': vi
           .fn()
-          .mockRejectedValue(
-            new ApiCallError(403, 'deployment admin required', { code: 'forbidden' })
-          ),
+          .mockRejectedValue(await coreFailure(403, 'forbidden', 'deployment admin required')),
       });
       renderScreen(client);
       const section = document.body;

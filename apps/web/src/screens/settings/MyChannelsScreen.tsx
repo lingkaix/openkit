@@ -1,8 +1,11 @@
 import { ApiCallError } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { CopyText } from '../../app/CopyText';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
+import { type ChangeSnapshot, currentList, held as isHeld } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -23,7 +26,12 @@ import {
 import { accountGeneration } from '../account/generation';
 import { useAccountAdmission, useAccountIdentity } from '../account/session';
 import { ChannelFacts, ConnectionFacts, MyChannelsDialog } from './MyChannelsDialogs';
-import { type CredentialsState, DesktopOfferRow, DesktopPairRow } from './MyChannelsPairs';
+import {
+  type CredentialsState,
+  DesktopOfferRow,
+  DesktopPairRow,
+  pairStatus,
+} from './MyChannelsPairs';
 import {
   basisOf,
   belongs,
@@ -34,7 +42,6 @@ import {
   connectionLabel,
   connectionOf,
   eligibleDesktopGrants,
-  initialEntered,
   isCloseAction,
   isListOf,
   type Secret,
@@ -45,7 +52,7 @@ import {
   type Workspace,
   when,
 } from './my-channels-model';
-import { isOffline, useMyChannelsSession, withoutCode } from './my-channels-session';
+import { isOffline, pairBlocked, pairId, useMyChannelsSession } from './my-channels-session';
 
 const STALE_AFTER_MS = 60_000;
 const WAITING_READ_MS = 5_000;
@@ -173,13 +180,13 @@ function MyChannels({
     [generation, user]
   );
 
-  const { session, held, running } = useMyChannelsSession(
+  const { session, held, changes, change, closingChanges, pairChanges } = useMyChannelsSession(
     generation,
     user,
     listKey,
     credentialsKey
   );
-  const { draft, secrets, notice } = held;
+  const { dialog, secrets, notice } = held;
   const page = useRef<HTMLDivElement>(null);
 
   const list = useObservedQuery<ChannelsSnapshot>(
@@ -245,7 +252,7 @@ function MyChannels({
   );
 
   // Focus goes back to the control that opened the dialog, or to the heading when it is gone.
-  const isOpen = draft !== null;
+  const isOpen = dialog !== null;
   useEffect(() => {
     if (!isOpen) return;
     return () => {
@@ -272,9 +279,18 @@ function MyChannels({
     );
   }
 
-  const changing = running.has('change');
-  const closing = running.has('close');
-  const locked = offline || changing || closing || invalid || list.retained;
+  const changing = isHeld(change);
+  const closing = (id: string) => closingChanges.some((s) => s.reference === id);
+  const binding = dialog && session.bind(dialog.target, view);
+  const form = binding?.form;
+  const draft =
+    dialog && form ? { ...dialog, entered: { ...form.values, code: dialog.code } } : null;
+  function review() {
+    const basis = dialog && view && basisOf(dialog.target, view);
+    if (basis && dialog) session?.update(() => ({ dialog: { ...dialog, basis, code: undefined } }));
+  }
+  const closingDraft = draft?.target.kind === 'close' && closing(draft.target.channel);
+  const locked = offline || changing || closingChanges.length > 0 || invalid || list.retained;
   const unseen = secrets.some(({ shown }) => !shown)
     ? ' Your new key or code is shown after that.'
     : '';
@@ -284,7 +300,7 @@ function MyChannels({
   };
   const blocked = offline ? (
     <InlineAlert variant="notice" message={OFFLINE} />
-  ) : changing || closing ? (
+  ) : change?.phase === 'sending' || closingChanges.some((s) => s.phase === 'sending') ? (
     <InlineAlert variant="informative" message="Sending your change. Waiting for the answer." />
   ) : list.retained && !list.isFetching ? (
     <InlineAlert
@@ -304,17 +320,8 @@ function MyChannels({
         target.kind
       )
     )
-      session.send({ target, basis, entered: {} });
-    else
-      session.update(() => ({
-        draft: {
-          target,
-          basis,
-          entered: initialEntered(target, view, credentialsState.status === 'ready'),
-          refusal: null,
-        },
-        notice: null,
-      }));
+      session.send({ target, basis });
+    else session.open(target, basis, view, credentialsState.status === 'ready');
   };
   const secretOf = (channel: string | undefined, connection: string) => {
     const secret = secrets.find(
@@ -335,6 +342,34 @@ function MyChannels({
     ) : null;
   };
   const { channels, connections, pairs, offers } = view.list;
+  const pendingPair = (id: string, closing = false) =>
+    pairChanges.some((state) => pairBlocked(state, id, closing));
+  const dialogPair = draft ? pairId(draft.target) : undefined;
+  const pairKeys = new Set([...pairs, ...offers].map((item) => item.id));
+  const status = (state?: ChangeSnapshot) => {
+    if (!state || !isHeld(state)) return null;
+    const pair = pairs.find((item) => item.id === state.context);
+    return (
+      <ChangeStatus
+        key={state.requestId}
+        changes={changes}
+        state={state}
+        refresh={() =>
+          queryClient.refetchQueries({ queryKey: listKey, exact: true }, { throwOnError: true })
+        }
+        current={
+          <>
+            {state.code === 'channel_text_removal_unknown' ? (
+              <p>The pair is closed. Some of its message text may still be stored.</p>
+            ) : null}
+            {state.looked ? (
+              <p>{pair ? `Pair status: ${pairStatus(pair)}.` : currentList}</p>
+            ) : null}
+          </>
+        }
+      />
+    );
+  };
   const canOpen = usableConnections(view).length > 0;
   const hasAnyChannel = channels.length > 0 || pairs.length > 0 || offers.length > 0;
 
@@ -377,6 +412,9 @@ function MyChannels({
             retained={list.retained}
           />
           {blocked}
+          {status(change)}
+          {closingChanges.map(status)}
+          {pairChanges.filter((state) => !pairKeys.has(state.context as string)).map(status)}
           {notice ? (
             <InlineAlert
               {...notice}
@@ -410,28 +448,38 @@ function MyChannels({
           ) : (
             <>
               {offers.map((offer) => (
-                <Card key={`offer:${offer.id}:${offer.binding}`}>
+                <Card key={`offer:${offer.id}:${offer.binding}`} className="flex flex-col gap-3">
                   <DesktopOfferRow
                     offer={offer}
                     view={view}
                     viewerName={viewerName}
                     credentials={credentialsState}
-                    locked={locked}
-                    offline={offline}
+                    locked={locked || pendingPair(offer.id)}
+                    offline={offline || pendingPair(offer.id, true)}
                     onStart={start}
                   />
+                  {!pairs.some((pair) => pair.id === offer.id) && pendingPair(offer.id) && (
+                    <div className="pt-2">
+                      {pairChanges.filter((s) => s.context === offer.id).map(status)}
+                    </div>
+                  )}
                 </Card>
               ))}
               {pairs.map((pair) => (
-                <Card key={`pair:${pair.id}`}>
+                <Card key={`pair:${pair.id}`} className="flex flex-col gap-3">
                   <DesktopPairRow
                     pair={pair}
                     view={view}
                     viewerName={viewerName}
-                    locked={locked}
-                    offline={offline}
+                    locked={locked || pendingPair(pair.id)}
+                    offline={offline || pendingPair(pair.id, true)}
                     onStart={start}
                   />
+                  {pendingPair(pair.id) && (
+                    <div className="pt-2">
+                      {pairChanges.filter((s) => s.context === pair.id).map(status)}
+                    </div>
+                  )}
                 </Card>
               ))}
               {channels.map((channel) => (
@@ -440,7 +488,7 @@ function MyChannels({
                     channel={channel}
                     view={view}
                     locked={locked}
-                    offline={offline}
+                    offline={offline || closing(channel.id)}
                     code={secretOf(channel.id, channel.connection)}
                     onStart={start}
                   />
@@ -503,34 +551,52 @@ function MyChannels({
           )}
         </section>
 
-        {draft ? (
+        {draft && dialog && form && binding ? (
           <MyChannelsDialog
             draft={draft}
             view={view}
             generation={generation}
             viewerName={viewerName}
             credentials={credentialsState}
-            sending={isCloseAction(draft.target.kind) ? closing : changing}
+            sending={
+              dialogPair
+                ? pendingPair(dialogPair, isCloseAction(draft.target.kind))
+                : draft.target.kind === 'close'
+                  ? closingDraft
+                  : changing
+            }
             offline={offline}
             blocked={isCloseAction(draft.target.kind) && !offline ? null : blocked}
-            onEnter={(entry) =>
-              session.update(({ draft: open }) => ({
-                draft: open && {
-                  ...open,
-                  entered: { ...open.entered, ...entry },
-                  refusal: null,
-                  pendingMessages: null,
-                },
-              }))
+            comparison={
+              form.phase === 'check' ? (
+                <DraftConflictNotice
+                  form={{
+                    ...form,
+                    continueFromCurrent() {
+                      form.continueFromCurrent();
+                      review();
+                    },
+                  }}
+                  label="Review channel changes"
+                  {...binding.comparison}
+                  onUseNewer={() => {
+                    form.discard();
+                    review();
+                  }}
+                  afterCancel={() => session.update(() => ({ dialog: null }))}
+                />
+              ) : null
             }
-            onReview={() =>
-              session.update(({ draft: open }) => {
-                const basis = open && basisOf(open.target, view);
-                return basis ? { draft: { ...withoutCode(open), basis } } : {};
-              })
-            }
+            blocker={form.by ? <BlockedBy change={form.by} /> : null}
+            onEnter={({ code, ...fields }) => {
+              if (Object.keys(fields).length) form.edit(fields);
+              session.update(({ dialog: open }) => ({
+                dialog: open && { ...open, code, refusal: null, pendingMessages: null },
+              }));
+            }}
+            onReview={review}
             onCloseAndReSetup={() =>
-              session.update(({ draft: open }) => {
+              session.update(({ dialog: open }) => {
                 if (!open || open.target.kind !== 'pair-confirm') return {};
                 const offerId = open.target.offer;
                 const offer = view.list.offers.find(({ id }) => id === offerId);
@@ -539,10 +605,9 @@ function MyChannels({
                 const closeBasis = basisOf(closeTarget, view);
                 if (!closeBasis) return {};
                 return {
-                  draft: {
+                  dialog: {
                     target: closeTarget,
                     basis: closeBasis,
-                    entered: {},
                     refusal: null,
                     pendingMessages: null,
                     reSetup: {
@@ -556,8 +621,11 @@ function MyChannels({
                 };
               })
             }
-            onCancel={() => session.update(() => ({ draft: null }))}
-            onSend={() => session.send()}
+            onCancel={() => {
+              form.discard();
+              session.update(() => ({ dialog: null }));
+            }}
+            onSend={() => session.send(dialog, form)}
           />
         ) : null}
       </Frame>

@@ -6,383 +6,51 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { readSentChanges } from '../../app/sent-change';
 import { deferred } from '../../test/deferred';
 import { coreFailure } from '../../test/operation-failure';
-import { chatKeys, useComposerWorkerEnvironments } from '../chat/data';
+import { leaveChange, lookAgain, repeatChange, unknownOutcome } from '../../test/sent-change';
+import { chatKeys } from '../chat/data';
 import { timelineFixture } from '../chat/timeline/tw4fix2-fixture';
 import { useWorkspaceStore } from '../workspace-store';
-import { AdministrationScreen } from './AdministrationScreen';
-
-const TIMESTAMP = '2026-09-10T00:00:00.000Z';
-const PROJECT = {
-  id: 'ws_00000000-0000-7d15-8bb9-5d57f3c7a053',
-  name: 'Project Atlas',
-  kind: 'general',
-  status: 'active',
-  counts: { threadCount: 1, artifactCount: 0, knowledgeEntryCount: 0 },
-  createdAt: TIMESTAMP,
-  updatedAt: TIMESTAMP,
-};
-const QUICK_CHAT = {
-  ...PROJECT,
-  id: 'ws_7d54f339-a119-5221-bbbf-bfbf3e8a3f28',
-  name: 'Quick Chat',
-  kind: 'personal',
-};
-const SECOND_PROJECT = {
-  ...PROJECT,
-  id: 'ws_00000000-0000-768f-80f6-8bbf108cc9a9',
-  name: 'Project Borealis',
-};
-const STORAGE_REF = 'wst_00000000-0000-7000-8000-000000000001';
-const CONFIG_REVISION = `sha256:${'c'.repeat(64)}`;
-const TARGET_GENERATION = `sha256:${'a'.repeat(64)}`;
-const OTHER_TARGET_GENERATION = `sha256:${'1'.repeat(64)}`;
-const ENVIRONMENT = {
-  attachmentGeneration: 1,
-  contributors: [],
-  createdAt: TIMESTAMP,
-  layout: {
-    family: 'openkit-worker',
-    version: '1',
-    uid: 1000,
-    gid: 1000,
-    workingDirectory: '/tmp/openkit-bootstrap',
-    platform: { architecture: 'arm64', os: 'linux' },
-    targets: [{ target: '/workspace' }, { target: '/sandbox' }],
-  },
-  layoutDigest: `sha256:${'b'.repeat(64)}`,
-  revision: 2,
-  state: 'idle' as const,
-  storageRef: STORAGE_REF,
-  updatedAt: TIMESTAMP,
-  workspaceId: PROJECT.id,
-};
-const ADMIN_THREAD = {
-  id: 'th_00000000-0000-79b7-9009-e76cfeceddee',
-  owner: { kind: 'workspace', workspaceId: QUICK_CHAT.id },
-  name: 'Administration',
-  preview: 'Administration',
-  status: 'active',
-  entryPath: 'administration',
-  createdAt: TIMESTAMP,
-  updatedAt: TIMESTAMP,
-};
-const RESOLVED_CANDIDATE = {
-  artifactId: 'ar_00000000-0000-7fd1-9bc1-cf5509dbe80c',
-  artifactVersion: 1 as const,
-  contentDigest: `sha256:${'d'.repeat(64)}`,
-};
-const AUTHORED_CANDIDATE = {
-  artifactId: 'ar_00000000-0000-765f-9e4b-f410cda62de6',
-  artifactVersion: 1 as const,
-  contentDigest: `sha256:${'e'.repeat(64)}`,
-};
-const configurationReview = {
-  expectedRevision: CONFIG_REVISION,
-  targetGeneration: TARGET_GENERATION,
-  dependencies: [],
-};
-const CANDIDATE_PAYLOAD = {
-  affectedStorage: [{ storageRef: STORAGE_REF, expectedRevision: 2 }],
-  authoredCandidate: AUTHORED_CANDIDATE,
-  configuration: configurationReview,
-  image: {
-    digest: `sha256:${'f'.repeat(64)}`,
-    environmentDefaults: {
-      classification: 'unadmitted',
-      defaultsDigest: `sha256:${'e'.repeat(64)}`,
-      names: ['LANG', 'PUBLIC_SETTING'],
-    },
-    platform: { architecture: 'arm64', os: 'linux' },
-    storageLayout: {
-      family: 'openkit-worker',
-      version: '1',
-      uid: 1000,
-      gid: 1000,
-      workingDirectory: '/workspace',
-      targets: [{ target: '/workspace' }, { target: '/sandbox' }],
-    },
-  },
-  kind: 'worker-environment-resolved-candidate',
-  replaceNow: {
-    prompt: 'Continue the implementation with the prepared environment.',
-    threadId: 'th_00000000-0000-7661-815f-0101e9c6c0d8',
-    workspaceId: PROJECT.id,
-  },
-  schemaVersion: 1,
-  target: { agentId: 'codex', kind: 'agent' },
-} as const;
-const CANDIDATE_ITEM = {
-  id: 'it_00000000-0000-7689-b82f-01221681dc60',
-  owner: { kind: 'workspace', workspaceId: QUICK_CHAT.id },
-  threadId: ADMIN_THREAD.id,
-  turnId: 'tu_00000000-0000-72c5-a55e-00fc996645c0',
-  status: 'completed',
-  type: 'artifact-reference',
-  artifactId: RESOLVED_CANDIDATE.artifactId,
-  artifactVersion: RESOLVED_CANDIDATE.artifactVersion,
-  lastMutationRequestId: 'req_prepare',
-  title: 'Resolved Worker environment candidate',
-  summary: 'Prepared.',
-  createdAt: TIMESTAMP,
-  completedAt: TIMESTAMP,
-} as const;
-const CANDIDATE_ARTIFACT = {
-  id: RESOLVED_CANDIDATE.artifactId,
-  workspaceId: QUICK_CHAT.id,
-  threadId: ADMIN_THREAD.id,
-  turnId: 'tu_00000000-0000-72c5-a55e-00fc996645c0',
-  kind: 'report',
-  title: CANDIDATE_ITEM.title,
-  status: 'ready',
-  summary: 'Prepared.',
-  version: RESOLVED_CANDIDATE.artifactVersion,
-  content: { format: 'json', body: JSON.stringify(CANDIDATE_PAYLOAD) },
-  contentDigest: RESOLVED_CANDIDATE.contentDigest,
-  lastMutationRequestId: CANDIDATE_ITEM.lastMutationRequestId,
-  origin: {
-    kind: 'turn-output',
-    threadId: ADMIN_THREAD.id,
-    turnId: 'tu_00000000-0000-72c5-a55e-00fc996645c0',
-    requestId: CANDIDATE_ITEM.lastMutationRequestId,
-  },
-  createdAt: TIMESTAMP,
-  updatedAt: TIMESTAMP,
-} as const;
-const AUTHORED_PAYLOAD = {
-  affectedStorage: CANDIDATE_PAYLOAD.affectedStorage,
-  configuration: CANDIDATE_PAYLOAD.configuration,
-  declaration: {
-    kind: 'reference',
-    pullPolicy: 'never',
-    ref: `sha256:${'f'.repeat(64)}`,
-  },
-  kind: 'worker-environment-authored-candidate',
-  replaceNow: CANDIDATE_PAYLOAD.replaceNow,
-  schemaVersion: 1,
-  target: CANDIDATE_PAYLOAD.target,
-} as const;
-const AUTHORED_ITEM = {
-  ...CANDIDATE_ITEM,
-  id: 'it_00000000-0000-78aa-951f-75d06afdf490',
-  artifactId: AUTHORED_CANDIDATE.artifactId,
-  artifactVersion: AUTHORED_CANDIDATE.artifactVersion,
-  title: 'Authored Worker environment candidate',
-} as const;
-const AUTHORED_ARTIFACT = {
-  ...CANDIDATE_ARTIFACT,
-  id: AUTHORED_CANDIDATE.artifactId,
-  title: AUTHORED_ITEM.title,
-  version: AUTHORED_CANDIDATE.artifactVersion,
-  content: { format: 'json', body: JSON.stringify(AUTHORED_PAYLOAD) },
-  contentDigest: AUTHORED_CANDIDATE.contentDigest,
-} as const;
-const CONFIG_CANDIDATE = {
-  artifactId: 'ar_00000000-0000-7d2f-9722-dc8c6c8b7d8d',
-  artifactVersion: 1 as const,
-  contentDigest: `sha256:${'9'.repeat(64)}`,
-};
-const CONFIG_PAYLOAD = {
-  after: { displayName: 'OpenAI production', models: ['gpt-4'] },
-  before: { displayName: 'OpenAI', models: ['gpt-4'] },
-  changes: { displayName: 'OpenAI production' },
-  command: 'administration.configuration.apply',
-  expectedRevision: CONFIG_REVISION,
-  kind: 'administration-configuration-candidate',
-  operation: 'update',
-  restartRequired: true,
-  targetFamily: 'provider',
-  targetId: 'openai',
-} as const;
-const CONFIG_ITEM = {
-  ...CANDIDATE_ITEM,
-  id: 'it_00000000-0000-7307-b89c-75e106cc2198',
-  artifactId: CONFIG_CANDIDATE.artifactId,
-  artifactVersion: CONFIG_CANDIDATE.artifactVersion,
-  title: 'Administration configuration candidate',
-} as const;
-const CONFIG_ARTIFACT = {
-  ...CANDIDATE_ARTIFACT,
-  id: CONFIG_CANDIDATE.artifactId,
-  title: CONFIG_ITEM.title,
-  version: CONFIG_CANDIDATE.artifactVersion,
-  content: { format: 'json', body: JSON.stringify(CONFIG_PAYLOAD) },
-  contentDigest: CONFIG_CANDIDATE.contentDigest,
-} as const;
-const CONFIG_CANDIDATE_B = {
-  artifactId: 'ar_00000000-0000-7a84-81f2-ce90862c4c99',
-  artifactVersion: 1 as const,
-  contentDigest: `sha256:${'6'.repeat(64)}`,
-};
-const CONFIG_ITEM_B = {
-  ...CONFIG_ITEM,
-  id: 'it_00000000-0000-77d6-9a59-1bea0423d91c',
-  artifactId: CONFIG_CANDIDATE_B.artifactId,
-  artifactVersion: CONFIG_CANDIDATE_B.artifactVersion,
-} as const;
-const CONFIG_ARTIFACT_B = {
-  ...CONFIG_ARTIFACT,
-  id: CONFIG_CANDIDATE_B.artifactId,
-  content: {
-    format: 'json',
-    body: JSON.stringify({
-      ...CONFIG_PAYLOAD,
-      after: { displayName: 'OpenAI staging', models: ['gpt-4'] },
-      changes: { displayName: 'OpenAI staging' },
-    }),
-  },
-  contentDigest: CONFIG_CANDIDATE_B.contentDigest,
-} as const;
-const CONFIG_OUTCOME = {
-  candidate: CONFIG_CANDIDATE,
-  persisted: true,
-  reload: 'failed' as const,
-  restartRequired: true,
-  revision: `sha256:${'8'.repeat(64)}`,
-};
-const CONFIG_OUTCOME_ITEM = {
-  ...CONFIG_ITEM,
-  id: 'it_00000000-0000-7d8d-a2f5-aebe8ce41dea',
-  artifactId: 'ar_00000000-0000-7ccf-84a5-55f6c4fa16ff',
-  title: 'Administration configuration result',
-} as const;
-const CONFIG_OUTCOME_ARTIFACT = {
-  ...CONFIG_ARTIFACT,
-  id: CONFIG_OUTCOME_ITEM.artifactId,
-  title: CONFIG_OUTCOME_ITEM.title,
-  content: { format: 'json', body: JSON.stringify(CONFIG_OUTCOME) },
-  contentDigest: `sha256:${'7'.repeat(64)}`,
-} as const;
-
-function makeClient(
-  app: Partial<CoreClient['app'] & CoreClient['operations']> = {},
-  core: Partial<CoreClient['core'] & CoreClient['operations']> = {},
-  operations: Partial<CoreClient['operations']> = {}
-): CoreClient {
-  return {
-    app: { ...app },
-    auth: {
-      email: {
-        getSession: vi
-          .fn()
-          .mockResolvedValue({ user: { id: 'usr_00000000-0000-7000-8000-000000000001' } }),
-      },
-    },
-    core: {
-      meta: vi.fn().mockResolvedValue({}),
-      ...core,
-    },
-    operations: {
-      'credential.list': vi.fn().mockResolvedValue({ items: [], canManageServerCredentials: true }),
-      ...app,
-      'config.list': vi.fn().mockResolvedValue({
-        targetGeneration: `sha256:${'0'.repeat(64)}`,
-        items: [],
-      }),
-      'config.read': vi.fn(),
-      ...operations,
-      'thread.list': vi.fn().mockResolvedValue({ items: [] }),
-      'thread.read': vi
-        .fn()
-        .mockImplementation(
-          ({ workspaceId, threadId }: { workspaceId: string; threadId?: string }) =>
-            Promise.resolve({
-              id: threadId,
-              owner: { kind: 'workspace', workspaceId: workspaceId },
-              name: 'Administration',
-              preview: 'Administration',
-              status: 'active',
-              entryPath: 'administration',
-              createdAt: TIMESTAMP,
-              updatedAt: TIMESTAMP,
-            })
-        ),
-      'thread.items': vi.fn().mockResolvedValue({ items: [] }),
-      'workspace.resources': vi.fn().mockResolvedValue({
-        knowledge: [],
-        skills: [],
-        agents: [],
-        models: [],
-      }),
-      ...core,
-      ...app,
-      'workspace.list': vi
-        .fn()
-        .mockResolvedValueOnce({
-          items: [PROJECT, SECOND_PROJECT, QUICK_CHAT].map((workspace) => ({
-            membershipStatus: 'active' as const,
-            accessCause: 'membership' as const,
-            workspace,
-            isOwner: true,
-            membershipRevision: 1,
-            ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-            registryRevision: 1,
-          })),
-        })
-        .mockImplementation(
-          core['workspace.list'] ??
-            app['workspace.list'] ??
-            vi.fn().mockResolvedValue({
-              items: [PROJECT, SECOND_PROJECT, QUICK_CHAT].map((workspace) => ({
-                membershipStatus: 'active' as const,
-                accessCause: 'membership' as const,
-                workspace,
-                isOwner: true,
-                membershipRevision: 1,
-                ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
-                registryRevision: 1,
-              })),
-            })
-        ),
-      'administration.configuration-apply': app['administration.configuration-apply'] ?? vi.fn(),
-      'worker-environment.list':
-        app['worker-environment.list'] ??
-        vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
-    },
-  } as unknown as CoreClient;
-}
-
-/** Observes the destination of the Administration Open action. */
-function LocationProbe() {
-  return <output aria-label="Current path">{useLocation().pathname}</output>;
-}
-
-/** What the composer of a conversation offers under Sandbox. */
-function SandboxesOfTheComposer() {
-  const { items, onBrowse, status } = useComposerWorkerEnvironments(PROJECT.id, null);
-  return (
-    <>
-      <button type="button" onClick={onBrowse}>
-        Sandboxes
-      </button>
-      {status === 'ready' ? (
-        <p>Offered: {items.map(({ storageRef }) => storageRef).join(', ') || 'none'}</p>
-      ) : null}
-    </>
-  );
-}
-
-function renderScreen(
-  client: CoreClient,
-  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
-  initialEntry = '/'
-) {
-  const view = render(
-    <QueryClientProvider client={queryClient}>
-      <CoreClientProvider client={client}>
-        <MemoryRouter initialEntries={[initialEntry]}>
-          <LocationProbe />
-          <AdministrationScreen />
-        </MemoryRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
-  return { queryClient, ...view };
-}
+import {
+  ADMIN_THREAD,
+  AUTHORED_ARTIFACT,
+  AUTHORED_CANDIDATE,
+  AUTHORED_ITEM,
+  AUTHORED_PAYLOAD,
+  CANDIDATE_ARTIFACT,
+  CANDIDATE_ITEM,
+  CANDIDATE_PAYLOAD,
+  CONFIG_ARTIFACT,
+  CONFIG_ARTIFACT_B,
+  CONFIG_CANDIDATE,
+  CONFIG_CANDIDATE_B,
+  CONFIG_ITEM,
+  CONFIG_ITEM_B,
+  CONFIG_OUTCOME,
+  CONFIG_OUTCOME_ARTIFACT,
+  CONFIG_OUTCOME_ITEM,
+  CONFIG_REVISION,
+  ENVIRONMENT,
+  firstTurn,
+  makeClient,
+  mount,
+  OTHER_TARGET_GENERATION,
+  PROJECT,
+  projectThreads,
+  QUICK_CHAT,
+  RESOLVED_CANDIDATE,
+  renderScreen,
+  SandboxesOfTheComposer,
+  SECOND_PROJECT,
+  STORAGE_REF,
+  secondTurnId,
+  TARGET_GENERATION,
+  TIMESTAMP,
+} from './administration-test-support';
 
 function administrationThread(id: string, updatedAt: string, entryPath = 'administration') {
   return { ...ADMIN_THREAD, entryPath, id, updatedAt };
@@ -911,11 +579,7 @@ describe('Administration', () => {
         storageRef: STORAGE_REF,
       },
     });
-    expect(
-      await screen.findByText(
-        'Deletion result unknown. Refresh status before requesting another deletion.'
-      )
-    ).toHaveAttribute('role', 'alert');
+    expect(await screen.findByText(unknownOutcome.deleteSandbox)).toBeVisible();
     expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled();
     expect(getWorkerEnvironmentStatus).not.toHaveBeenCalled();
 
@@ -924,9 +588,17 @@ describe('Administration', () => {
     act(() => useWorkspaceStore.getState().setCurrentWorkspaceId(PROJECT.id));
     expect(await screen.findByRole('button', { name: 'Delete' })).toBeDisabled();
 
-    await user.click(screen.getByRole('button', { name: 'Refresh status' }));
+    expect(await screen.findByText(unknownOutcome.deleteSandbox)).toBeVisible();
+    const before = getWorkerEnvironmentStatus.mock.calls.length;
+    await lookAgain(user);
+    expect(await screen.findByText('Available capacity 4K byte of 8K byte.')).toBeVisible();
+    expect(
+      getWorkerEnvironmentStatus.mock.calls.slice(before).map(([input]) => input.storageRef)
+    ).toContain(STORAGE_REF);
+    expect(screen.getByText(unknownOutcome.deleteSandbox)).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled();
+    await leaveChange(user);
     await waitFor(() => expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled());
-    expect(getWorkerEnvironmentStatus).toHaveBeenCalledTimes(1);
     expect(purgeWorkerEnvironment).toHaveBeenCalledTimes(1);
   });
 
@@ -1247,22 +919,7 @@ describe('Administration', () => {
     const client = makeClient(
       { 'worker-environment.prepare': prepareWorkerEnvironment, 'turn.read': readTurn },
       {
-        'thread.list': vi.fn().mockImplementation(({ workspaceId }) =>
-          Promise.resolve({
-            items:
-              workspaceId === QUICK_CHAT.id
-                ? [ADMIN_THREAD]
-                : [
-                    {
-                      ...ADMIN_THREAD,
-                      entryPath: 'conversation',
-                      id: 'th_00000000-0000-7661-815f-0101e9c6c0d8',
-                      name: 'Project implementation',
-                      owner: { kind: 'workspace', workspaceId: PROJECT.id },
-                    },
-                  ],
-          })
-        ),
+        'thread.list': projectThreads(),
       },
       {
         'config.read': vi.fn().mockResolvedValue({
@@ -1503,93 +1160,6 @@ describe('Administration', () => {
   });
 
   describe('preparing the same Worker environment again', () => {
-    const secondTurnId = 'tu_00000000-0000-71df-9e29-90f5b5578e47';
-    const agentSummary = {
-      key: {
-        scopeKind: 'server' as const,
-        ownerId: 'server',
-        kind: 'agent' as const,
-        instanceId: 'codex',
-      },
-      revisionId: CONFIG_REVISION,
-      predecessorId: null,
-      documentDigest: CONFIG_REVISION,
-      documentVersion: 2,
-      schemaVersion: 2,
-      origin: 'publication' as const,
-      removed: false,
-      publishedAt: TIMESTAMP,
-      decisionId: 'dec_1',
-      auditEventId: 'aud_1',
-      reason: null,
-    };
-    const firstTurn = {
-      id: AUTHORED_ITEM.turnId,
-      owner: AUTHORED_ITEM.owner,
-      threadId: ADMIN_THREAD.id,
-    };
-
-    async function mount(
-      readTurn: CoreClient['operations']['turn.read'],
-      afterReload: boolean,
-      dashboard?: CoreClient['operations']['thread.dashboard'],
-      submit?: CoreClient['operations']['administration.conversation-submit']
-    ) {
-      const user = userEvent.setup();
-      const prepare = vi.fn();
-      if (!afterReload)
-        prepare.mockResolvedValueOnce({ workspaceId: QUICK_CHAT.id, turnId: firstTurn.id });
-      prepare.mockResolvedValue({ workspaceId: QUICK_CHAT.id, turnId: secondTurnId });
-      const recover = vi.fn();
-      const client = makeClient({
-        'worker-environment.prepare': prepare,
-        'worker-environment.recover': recover,
-        'turn.read': readTurn,
-        ...(dashboard ? { 'thread.dashboard': dashboard } : {}),
-        ...(submit ? { 'administration.conversation-submit': submit } : {}),
-        'thread.list': vi.fn().mockResolvedValue({ items: [ADMIN_THREAD] }),
-        'thread.items': vi.fn().mockImplementation(async () => ({
-          items: afterReload || prepare.mock.calls.length ? [AUTHORED_ITEM] : [],
-        })),
-        'artifact.read': vi.fn().mockImplementation(async () => ({
-          ...AUTHORED_ARTIFACT,
-          origin: {
-            ...AUTHORED_ARTIFACT.origin,
-            requestId: afterReload
-              ? AUTHORED_ARTIFACT.origin.requestId
-              : prepare.mock.calls[0]?.[0].requestId,
-          },
-          content: {
-            format: 'json',
-            body: JSON.stringify({ ...AUTHORED_PAYLOAD, affectedStorage: [], replaceNow: null }),
-          },
-        })),
-        'config.list': vi.fn().mockResolvedValue({
-          targetGeneration: `sha256:${'0'.repeat(64)}`,
-          items: [agentSummary],
-        }),
-        'config.read': vi.fn().mockResolvedValue({
-          key: agentSummary.key,
-          targetGeneration: TARGET_GENERATION,
-          currentRevisionId: CONFIG_REVISION,
-          readSet: {
-            expectedRevision: CONFIG_REVISION,
-            targetGeneration: TARGET_GENERATION,
-            dependencies: [],
-          },
-          selectedRevision: agentSummary,
-          document: {
-            schemaVersion: 2,
-            id: 'codex',
-            runtime: { image: AUTHORED_PAYLOAD.declaration },
-          },
-        }),
-      });
-      const { queryClient } = renderScreen(client);
-      await screen.findByText('Agent codex');
-      return { user, prepare, recover, queryClient };
-    }
-
     async function start(readTurn: CoreClient['operations']['turn.read']) {
       const { user, prepare, recover } = await mount(readTurn, false);
       const button = screen.getByRole('button', { name: 'Prepare candidate' });
@@ -1919,23 +1489,41 @@ describe('Administration', () => {
       expect(recover).not.toHaveBeenCalled();
     });
 
-    it('returns to the original Turn after Recover result fails without starting another build', async () => {
-      const readTurn = vi.fn().mockResolvedValue(lostHost);
-      const { user, prepare, recover } = await start(readTurn);
-      recover.mockRejectedValueOnce(new Error('No result'));
-      const recoverButton = await screen.findByRole('button', { name: 'Recover result' });
-      await waitFor(() => expect(recoverButton).toBeEnabled());
-      await user.click(recoverButton);
-      await screen.findByText('Could not recover the original result.');
-      expect(recover).toHaveBeenCalledTimes(1);
-      expect(prepare).toHaveBeenCalledTimes(1);
-      await screen.findByText(lostHost.error.presentation.summary);
-      const again = screen.getByRole('button', { name: 'Prepare again' });
-      await waitFor(() => expect(again).toBeEnabled());
-      await user.click(again);
-      await waitFor(() => expect(prepare).toHaveBeenCalledTimes(2));
-      expect(prepare.mock.calls[1]?.[0].requestId).not.toBe(prepare.mock.calls[0]?.[0].requestId);
-    });
+    it.each(['lost reply', 'refusal'])(
+      'returns to the original Turn after recovery with a %s without starting another build',
+      async (answer) => {
+        const readTurn = vi.fn().mockResolvedValue(lostHost);
+        const { user, prepare, recover } = await start(readTurn);
+        recover.mockRejectedValueOnce(
+          answer === 'lost reply'
+            ? new TypeError('No result')
+            : await coreFailure(404, 'not_found', 'Original Turn unavailable')
+        );
+        const recoverButton = await screen.findByRole('button', { name: 'Recover result' });
+        await waitFor(() => expect(recoverButton).toBeEnabled());
+        await user.click(recoverButton);
+        if (answer === 'lost reply') {
+          expect(await screen.findByText(unknownOutcome.recoverResult)).toBeVisible();
+          expect(screen.getByRole('button', { name: 'Recover result' })).toBeDisabled();
+          expect(
+            screen.getByRole('button', { name: /^Prepare (again|candidate)$|^Preparing…$/ })
+          ).toBeDisabled();
+          expect(recover).toHaveBeenCalledOnce();
+          expect(prepare).toHaveBeenCalledOnce();
+          await leaveChange(user);
+        } else {
+          expect(await screen.findByText('Could not recover the original result.')).toBeVisible();
+        }
+        expect(recover).toHaveBeenCalledTimes(1);
+        expect(prepare).toHaveBeenCalledTimes(1);
+        await screen.findByText(lostHost.error.presentation.summary);
+        const again = screen.getByRole('button', { name: 'Prepare again' });
+        await waitFor(() => expect(again).toBeEnabled());
+        await user.click(again);
+        await waitFor(() => expect(prepare).toHaveBeenCalledTimes(2));
+        expect(prepare.mock.calls[1]?.[0].requestId).not.toBe(prepare.mock.calls[0]?.[0].requestId);
+      }
+    );
 
     it('does not start a new request when the accepted Turn cannot be read', async () => {
       const readTurn = vi.fn().mockRejectedValue(new Error('Unavailable'));
@@ -2467,11 +2055,12 @@ describe('Administration', () => {
     expect(screen.getByRole('button', { name: 'Review configuration' })).toBeDisabled();
   });
 
-  it('fences a failed Apply without a retry control', async () => {
+  it('keeps an unanswered Apply held and repeats exactly it', async () => {
     const user = userEvent.setup();
     const applyAdministrationConfiguration = vi
       .fn()
-      .mockRejectedValue(new Error('configuration_candidate_conflict'));
+      .mockRejectedValueOnce(new TypeError('Response lost'))
+      .mockResolvedValueOnce(CONFIG_OUTCOME);
     const client = makeClient(
       { 'administration.configuration-apply': applyAdministrationConfiguration },
       {
@@ -2485,16 +2074,15 @@ describe('Administration', () => {
     await user.click(await screen.findByRole('button', { name: 'Review configuration' }));
     await user.click(screen.getByRole('button', { name: 'Apply configuration' }));
 
-    expect(
-      await screen.findByText(
-        'Configuration application could not be confirmed. Inspect persistence and reload, then prepare a fresh candidate.'
-      )
-    ).toBeInTheDocument();
-    expect(screen.getByText('Apply not confirmed')).toBeInTheDocument();
+    expect(await screen.findByText(unknownOutcome.applyConfiguration)).toBeVisible();
     expect(screen.queryByText('Ready for review')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Review configuration' })).toBeDisabled();
     expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
     expect(applyAdministrationConfiguration).toHaveBeenCalledTimes(1);
+    const first = structuredClone(applyAdministrationConfiguration.mock.calls[0]);
+    await repeatChange(user);
+    await waitFor(() => expect(screen.queryByText(unknownOutcome.applyConfiguration)).toBeNull());
+    expect(applyAdministrationConfiguration.mock.calls).toEqual([first, first]);
   });
 
   it('disables configuration review while disconnected without applying', async () => {
@@ -2528,17 +2116,18 @@ describe('Administration', () => {
         'thread.list': vi.fn().mockResolvedValue({ items: [ADMIN_THREAD] }),
       }
     );
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const view = renderScreen(client);
-      await user.click(await screen.findByRole('button', { name: 'Review configuration' }));
-      await user.click(screen.getByRole('button', { name: 'Apply configuration' }));
-      await waitFor(() =>
-        expect(applyAdministrationConfiguration).toHaveBeenCalledTimes(attempt + 1)
-      );
-      view.unmount();
-    }
-    expect(applyAdministrationConfiguration.mock.calls[1]?.[0]).toEqual(
-      applyAdministrationConfiguration.mock.calls[0]?.[0]
+    const view = renderScreen(client);
+    await user.click(await screen.findByRole('button', { name: 'Review configuration' }));
+    await user.click(screen.getByRole('button', { name: 'Apply configuration' }));
+    expect(await screen.findByText(unknownOutcome.applyConfiguration)).toBeVisible();
+    const first = structuredClone(applyAdministrationConfiguration.mock.calls[0]);
+    view.unmount();
+    renderScreen(client);
+    expect(await screen.findByText(unknownOutcome.applyConfiguration)).toBeVisible();
+    expect(applyAdministrationConfiguration).toHaveBeenCalledTimes(1);
+    await repeatChange(user);
+    await waitFor(() =>
+      expect(applyAdministrationConfiguration.mock.calls).toEqual([first, first])
     );
     expect(
       ApplyAdministrationConfigurationRequestSchema.safeParse(
@@ -2956,11 +2545,13 @@ describe('Administration', () => {
       );
       const effect = kind === 'environment' ? activate : apply;
       await waitFor(() => expect(effect).toHaveBeenCalledTimes(1));
-      const command = queryClient
-        .getMutationCache()
-        .getAll()
-        .find((mutation) => mutation.state.status === 'pending');
-      expect(command).toBeDefined();
+      const operation =
+        kind === 'environment'
+          ? 'worker-environment.activate'
+          : 'administration.configuration-apply';
+      const command = () =>
+        readSentChanges(client).find((change) => change.operation === operation);
+      expect(command()?.phase).toBe('sending');
       const queryKey =
         authority === 'access'
           ? ['settings', 'administration', 'access']
@@ -2981,7 +2572,7 @@ describe('Administration', () => {
           await screen.findByText('This private administration Thread is unavailable.')
         ).toBeInTheDocument();
       await act(async () => finish());
-      await waitFor(() => expect(command?.state.status).toBe('success'));
+      await waitFor(() => expect(command()?.phase).toBe('confirmed'));
       expect(
         screen.queryByText(
           kind === 'environment' ? 'Activation command result' : 'Configuration command result'
@@ -3003,7 +2594,6 @@ describe('Administration', () => {
           name: kind === 'environment' ? 'Review activation' : 'Review configuration',
         })
       ).toBeDisabled();
-      expect(queryClient.getMutationCache().getAll()).toContain(command);
       expect(effect).toHaveBeenCalledTimes(1);
     }
   );

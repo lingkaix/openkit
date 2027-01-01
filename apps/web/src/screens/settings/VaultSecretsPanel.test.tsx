@@ -9,109 +9,20 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveChange, repeatChange, repeatLabel, unknownOutcome } from '../../test/sent-change';
 import { hasUrlCredentials, redactSecretShapedText } from './secret-safe';
 import { VaultScreen } from './VaultScreen';
 import { VaultSecretsPanel } from './VaultSecretsPanel';
 
-const SECRET = 'ghp_fake_test_only_canary';
-const reference = {
-  referenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72a',
-  secretKind: 'github-token',
-  currentVersion: 1,
-  status: 'active',
-};
-const grant = {
-  grantId: 'grant_00000000-0000-7304-a220-7c8803035355',
-  vaultReferenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72a',
-  status: 'active',
-  targetAgentId: 'agent_review',
-  targetLaunchId: null,
-  targetCapabilityId: null,
-  allowedInjectionPaths: ['gateway-only'],
-  lifetime: 'workspace',
-  expiresAt: '2099-01-01T00:00:00.000Z',
-  approvalId: null,
-  policyDecisionId: null,
-};
-
-const emptyHolders = { turns: [], hiddenCount: 0, complete: true };
-const emptyPreview = {
-  workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-  targetKind: 'secret' as const,
-  referenceId: reference.referenceId,
-  grantId: null,
-  secretKind: 'github-token',
-  status: 'active' as const,
-  workersWithValue: emptyHolders,
-  workersUsingThroughOpenKit: emptyHolders,
-  affectedAgentsAndTools: [],
-  filesImpact: {
-    scope: 'secret' as const,
-    closureDuration: 'permanent' as const,
-    hasUncollectedOrActiveValueHolders: false,
-    summary:
-      'If OpenKit has not taken the files of these Workers, because it restarted or because the secret stands in one of them, no Worker starts in their directories again and the files there are not published. You then have to make a new Task or Automation.',
-  },
-  providerRevocationUrl: 'https://github.com/settings/tokens',
-};
-
-/** Render the production secret form with observable network and cache boundaries. */
-function setup() {
-  const operations = {
-    'workspace.resources': vi.fn().mockResolvedValue({
-      agents: [
-        { id: 'agent_review', name: 'Reviewer', status: 'enabled' },
-        { id: 'agent_selected', name: 'Selected reviewer', status: 'enabled' },
-      ],
-    }),
-    'vault.reference-list': vi.fn().mockResolvedValue({ items: [reference] }),
-    'vault.grant-list': vi.fn().mockResolvedValue({
-      items: [{ ...grant, handsOutSecretValue: false, valueDisclosure: null }],
-    }),
-    'vault.secret-create': vi.fn().mockResolvedValue({ ...reference, material: SECRET }),
-    'vault.secret-rotate': vi.fn().mockResolvedValue(reference),
-    'vault.secret-revoke': vi.fn().mockResolvedValue({
-      ...reference,
-      status: 'revoked',
-      storedValueErased: true,
-      providerRevocationUrl: 'https://github.com/settings/tokens',
-      keptByTurns: emptyHolders,
-    }),
-    'vault.secret-emergency-revoke': vi.fn().mockResolvedValue({
-      ...reference,
-      status: 'revoked',
-      storedValueErased: true,
-      providerRevocationUrl: 'https://github.com/settings/tokens',
-      stoppedTurns: emptyHolders,
-      stillMayHave: emptyHolders,
-    }),
-    'vault.withdrawal-preview': vi.fn().mockResolvedValue(emptyPreview),
-    'vault.grant-create': vi
-      .fn()
-      .mockResolvedValue({ grantId: 'grant_00000000-0000-7384-bb27-4e38ade00776' }),
-    'vault.grant-revoke': vi.fn().mockResolvedValue({
-      ...grant,
-      status: 'revoked',
-      keptByTurns: emptyHolders,
-    }),
-    'vault.grant-narrow': vi.fn().mockResolvedValue({
-      revokedGrant: { ...grant, status: 'revoked' },
-      grant,
-      keptByTurns: emptyHolders,
-    }),
-  };
-  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const view = render(
-    <QueryClientProvider client={cache}>
-      <CoreClientProvider
-        client={{ core: { meta: async () => ({}) }, operations } as unknown as CoreClient}
-      >
-        <VaultSecretsPanel workspaceId="ws_00000000-0000-7000-8000-000000000001" />
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
-  return { operations, cache, ...view };
-}
+import {
+  emptyHolders,
+  emptyPreview,
+  grant,
+  reference,
+  SECRET,
+  setup,
+} from './vault-panel-test-support';
 
 /** Inspect query and mutation state including non-enumerable error messages. */
 function cacheBytes(cache: QueryClient) {
@@ -144,49 +55,62 @@ describe('Vault secret administration', () => {
     expect(create).toBeEnabled();
   });
 
+  const destinationGuidance =
+    "The grant wasn't created. Check the destination: it must be one exact address without a path, for example https://api.example.com.";
+  it('does not advise changing the grant destination after an access refusal', async () => {
+    const { operations } = setup();
+    operations['vault.grant-create'].mockRejectedValueOnce(
+      await coreFailure(403, 'forbidden', 'Private refusal')
+    );
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Create grant' })).toBeEnabled());
+    await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
+    await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
+    await screen.findByRole('alert');
+    expect(document.body).not.toHaveTextContent(destinationGuidance);
+    expect(operations['vault.grant-create']).toHaveBeenCalledOnce();
+  });
   it('sends the exact destination for Gateway-only grants, shows Core 400 refusals cleanly, and hides destination on other delivery paths', async () => {
     const { operations, cache } = setup();
     const { ApiCallError } = await import('@openkit/core-client');
     const destination = await screen.findByLabelText('Grant destination (scheme://host[:port])');
     await waitFor(() => expect(destination).toBeEnabled());
 
-    // 1. Blank destination refused by Core shows Core's own plain-language message and stays editable.
-    operations['vault.grant-create'].mockRejectedValueOnce(
-      new ApiCallError(
-        400,
-        'Tool-server grants require one exact destination origin (scheme://host[:port]).',
-        { code: 'invalid_request' }
-      )
-    );
+    const create = operations['vault.grant-create'];
+    const reason =
+      'Tool-server grants require one exact destination origin (scheme://host[:port]).';
+    create.mockRejectedValueOnce(await coreFailure(400, 'invalid_request', reason));
     await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
     const blankDialog = within(await screen.findByRole('dialog'));
     expect(blankDialog.getByText('Destination: Not entered')).toBeInTheDocument();
     await userEvent.click(blankDialog.getByRole('button', { name: 'Confirm' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Tool-server grants require one exact destination origin (scheme://host[:port]).'
-    );
+    expect(await screen.findByRole('alert')).toHaveTextContent(destinationGuidance);
+    expect(document.body).not.toHaveTextContent(reason);
     expect(destination).toBeEnabled();
 
     // 2. Malformed destination refused by Core keeps the draft in place for correction.
     await userEvent.type(destination, 'https://tools.example.test/mcp');
     operations['vault.grant-create'].mockRejectedValueOnce(
-      new ApiCallError(400, 'Invalid grant destination.', { code: 'invalid_request' })
+      await coreFailure(400, 'invalid_request', 'Invalid grant destination.')
     );
     await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Invalid grant destination.');
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[1]![1].requestId).not.toBe(create.mock.calls[0]![1].requestId);
+    expect(await screen.findByRole('alert')).toHaveTextContent(destinationGuidance);
+    expect(document.body).not.toHaveTextContent('Invalid grant destination.');
     expect(destination).toHaveValue('https://tools.example.test/mcp');
 
-    // 3. A 400 carrying secret-shaped text still falls back to the generic safe error.
+    // An untyped response does not confirm refusal.
     operations['vault.grant-create'].mockRejectedValueOnce(new ApiCallError(400, SECRET));
     await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Vault request failed. Refresh inventory before a new request.'
-    );
+    await screen.findByText(unknownOutcome.createGrant);
     expect(cacheBytes(cache)).not.toContain(SECRET);
     expect(document.body.textContent).not.toContain(SECRET);
     await userEvent.click(screen.getByRole('button', { name: 'Refresh inventory' }));
+    expect(screen.getByRole('button', { name: 'Create grant' })).toBeDisabled();
+    expect(screen.getByText(unknownOutcome.createGrant)).toBeVisible();
+    await leaveChange(userEvent.setup());
     await waitFor(() => expect(destination).toBeEnabled());
 
     // 4. Valid exact origin succeeds, shows in the confirmation dialog, and clears on success.
@@ -199,11 +123,14 @@ describe('Vault secret administration', () => {
     ).toBeInTheDocument();
     await userEvent.click(confirmDialog.getByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
-      expect(operations['vault.grant-create']).toHaveBeenLastCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        referenceId: reference.referenceId,
-        destination: 'https://tools.example.test:8443',
-      })
+      expect(operations['vault.grant-create']).toHaveBeenLastCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          referenceId: reference.referenceId,
+          destination: 'https://tools.example.test:8443',
+        },
+        { requestId: expect.any(String) }
+      )
     );
     expect(destination).toHaveValue('');
 
@@ -215,11 +142,14 @@ describe('Vault secret administration', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
-      expect(operations['vault.grant-create']).toHaveBeenLastCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        referenceId: reference.referenceId,
-        injectionPath: 'runtime-file',
-      })
+      expect(operations['vault.grant-create']).toHaveBeenLastCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          referenceId: reference.referenceId,
+          injectionPath: 'runtime-file',
+        },
+        { requestId: expect.any(String) }
+      )
     );
   });
 
@@ -245,22 +175,21 @@ describe('Vault secret administration', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Create grant' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
 
-    const notice = await screen.findByRole('status');
-    expect(notice).toHaveTextContent('Outcome unknown');
-    expect(notice).toHaveTextContent(/reply from OpenKit was lost/i);
-    expect(notice).toHaveTextContent(/Refresh inventory/i);
-    expect(screen.queryByRole('alert')).toBeNull();
+    await screen.findByText(unknownOutcome.createGrant);
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
     expect(document.body.textContent).not.toMatch(/Vault request failed/i);
     expect(cacheBytes(cache)).not.toContain(SECRET);
     expect(document.body.textContent).not.toContain(SECRET);
 
-    // Mutating actions stay disabled until the person inspects current grants via Refresh inventory.
     expect(screen.getByRole('button', { name: 'Create grant' })).toBeDisabled();
     const refreshButton = screen.getByRole('button', { name: 'Refresh inventory' });
     expect(refreshButton).toBeEnabled();
     await userEvent.click(refreshButton);
 
     await screen.findByText(/https:\/\/tools\.example\.test:8443/);
+    expect(screen.getByRole('button', { name: 'Create grant' })).toBeDisabled();
+    expect(screen.getByText(unknownOutcome.createGrant)).toBeVisible();
+    await leaveChange(userEvent.setup());
     await waitFor(() => expect(screen.getByRole('button', { name: 'Create grant' })).toBeEnabled());
     // Refreshing never replays the grant creation request.
     expect(operations['vault.grant-create']).toHaveBeenCalledTimes(1);
@@ -324,12 +253,15 @@ describe('Vault secret administration', () => {
     );
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
-      expect(operations['vault.grant-create']).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        referenceId: reference.referenceId,
-        targetAgentId: 'agent_selected',
-        expiresAt: '2098-01-01T00:00:00.000Z',
-      })
+      expect(operations['vault.grant-create']).toHaveBeenCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          referenceId: reference.referenceId,
+          targetAgentId: 'agent_selected',
+          expiresAt: '2098-01-01T00:00:00.000Z',
+        },
+        { requestId: expect.any(String) }
+      )
     );
     expect(operations['vault.grant-create']).toHaveBeenCalledTimes(1);
     expect(operations['vault.grant-narrow']).not.toHaveBeenCalled();
@@ -346,7 +278,7 @@ describe('Vault secret administration', () => {
       })
     );
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
-    await screen.findByText(/Vault request failed/);
+    await screen.findByText(unknownOutcome.replaceGrant);
     expect(cacheBytes(cache)).not.toContain(SECRET);
     expect(document.body.textContent).not.toContain(SECRET);
     expect(
@@ -355,6 +287,8 @@ describe('Vault secret administration', () => {
       })
     ).toBeDisabled();
     await userEvent.click(screen.getByRole('button', { name: 'Refresh inventory' }));
+    expect(screen.getByRole('button', { name: 'Narrow grant' })).toBeDisabled();
+    await leaveChange(userEvent.setup());
     await waitFor(() =>
       expect(
         screen.getByRole('button', {
@@ -382,11 +316,14 @@ describe('Vault secret administration', () => {
     await userEvent.click(narrow);
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
-      expect(operations['vault.grant-narrow']).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        grantId: grant.grantId,
-        constraints: { expiresAt: '2098-01-01T00:00:00.000Z' },
-      })
+      expect(operations['vault.grant-narrow']).toHaveBeenCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          grantId: grant.grantId,
+          constraints: { expiresAt: '2098-01-01T00:00:00.000Z' },
+        },
+        { requestId: expect.any(String) }
+      )
     );
     expect(screen.getByLabelText('Grant expiry (UTC)')).toHaveValue('');
     expect(operations['vault.grant-create']).not.toHaveBeenCalled();
@@ -410,11 +347,14 @@ describe('Vault secret administration', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Add secret' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
-      expect(operations['vault.secret-create']).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        secretKind: 'github-token',
-        material: SECRET,
-      })
+      expect(operations['vault.secret-create']).toHaveBeenCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          secretKind: 'github-token',
+          material: SECRET,
+        },
+        { requestId: expect.any(String) }
+      )
     );
     expect(field).toHaveValue('');
     expect(document.body.textContent).not.toContain(SECRET);
@@ -431,11 +371,14 @@ describe('Vault secret administration', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Save replacement' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
-      expect(operations['vault.secret-rotate']).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        referenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72a',
-        material: SECRET,
-      })
+      expect(operations['vault.secret-rotate']).toHaveBeenCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          referenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72a',
+          material: SECRET,
+        },
+        { requestId: expect.any(String) }
+      )
     );
     await userEvent.click(
       await screen.findByRole('button', {
@@ -444,20 +387,26 @@ describe('Vault secret administration', () => {
     );
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
-      expect(operations['vault.grant-create']).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        referenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72a',
-      })
+      expect(operations['vault.grant-create']).toHaveBeenCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          referenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72a',
+        },
+        { requestId: expect.any(String) }
+      )
     );
     await userEvent.click(screen.getByRole('button', { name: 'Withdraw' }));
     const secretDialog = within(await screen.findByRole('dialog'));
     await secretDialog.findByText(/0 Workers already have the value/);
     await userEvent.click(secretDialog.getByRole('button', { name: 'Withdraw' }));
     await waitFor(() =>
-      expect(operations['vault.secret-revoke']).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        referenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72a',
-      })
+      expect(operations['vault.secret-revoke']).toHaveBeenCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          referenceId: 'vault_00000000-0000-7665-b682-3d8ade3ac72a',
+        },
+        { requestId: expect.any(String) }
+      )
     );
     await userEvent.click(
       await screen.findByRole('button', {
@@ -467,10 +416,13 @@ describe('Vault secret administration', () => {
     const grantDialog = within(await screen.findByRole('dialog'));
     await userEvent.click(grantDialog.getByRole('button', { name: 'Withdraw grant' }));
     await waitFor(() =>
-      expect(operations['vault.grant-revoke']).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        grantId: 'grant_00000000-0000-7304-a220-7c8803035355',
-      })
+      expect(operations['vault.grant-revoke']).toHaveBeenCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          grantId: 'grant_00000000-0000-7304-a220-7c8803035355',
+        },
+        { requestId: expect.any(String) }
+      )
     );
     expect(cacheBytes(cache)).not.toContain(SECRET);
   });
@@ -507,6 +459,21 @@ describe('Vault secret administration', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Refresh inventory' }));
     expect(await screen.findByText(GRANT_VALUE_HANDOUT_DISCLOSURE)).toBeInTheDocument();
   });
+  it.each(['on opening', 'after choosing It may have leaked'])(
+    'ordinary withdrawal stays ordinary %s',
+    async (when) => {
+      const { operations } = setup();
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole('button', { name: 'Withdraw' }));
+      const dialog = within(await screen.findByRole('dialog'));
+      if (when !== 'on opening')
+        await user.click(dialog.getByRole('button', { name: 'It may have leaked' }));
+      await user.click(dialog.getByRole('button', { name: 'Withdraw' }));
+      await waitFor(() => expect(operations['vault.secret-revoke']).toHaveBeenCalledOnce());
+      expect(operations['vault.secret-emergency-revoke']).not.toHaveBeenCalled();
+    }
+  );
+
   it('keeps emergency withdrawal enabled and never shows 0 Workers when preview fails or is incomplete', async () => {
     const { operations } = setup();
     operations['vault.withdrawal-preview'].mockRejectedValueOnce(new Error('Preview unavailable'));
@@ -522,10 +489,13 @@ describe('Vault secret administration', () => {
     expect(dialog.queryByText(/Stops 0 Workers/)).toBeNull();
     await userEvent.click(emergencyButton);
     await waitFor(() =>
-      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        referenceId: reference.referenceId,
-      })
+      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          referenceId: reference.referenceId,
+        },
+        { requestId: expect.any(String) }
+      )
     );
     await userEvent.click(dialog.getByRole('button', { name: 'Done' }));
 
@@ -663,7 +633,7 @@ describe('Vault secret administration', () => {
     await userEvent.type(field, SECRET);
     await userEvent.click(screen.getByRole('button', { name: 'Add secret' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
-    await screen.findByText(/Vault request failed/);
+    await screen.findByText(unknownOutcome.saveSecret);
     expect(cacheBytes(cache)).not.toContain(SECRET);
     expect(screen.getByLabelText('Secret value')).toHaveValue('');
     await userEvent.click(screen.getByRole('button', { name: 'Refresh inventory' }));
@@ -729,10 +699,13 @@ describe('Vault secret administration', () => {
     expect(emergencyBtn).toBeEnabled();
     await userEvent.click(emergencyBtn);
     await waitFor(() =>
-      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        referenceId: reference.referenceId,
-      })
+      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          referenceId: reference.referenceId,
+        },
+        { requestId: expect.any(String) }
+      )
     );
   });
 
@@ -757,39 +730,58 @@ describe('Vault secret administration', () => {
       dialog.getByRole('button', { name: /Emergency withdrawal \(Stops 0 Workers now\)/ })
     );
     await waitFor(() =>
-      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        referenceId: secondRef.referenceId,
-      })
+      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          referenceId: secondRef.referenceId,
+        },
+        { requestId: expect.any(String) }
+      )
     );
   });
 
   // KH #2: dialog shows withdrawal errors directly inside the dialog, distinguishing lost answer vs recovery_required.
-  it('shows lost answer and recovery_required errors directly inside the withdrawal dialog', async () => {
-    const { operations } = setup();
-    const { ApiCallError } = await import('@openkit/core-client');
-    operations['vault.secret-emergency-revoke']
-      .mockRejectedValueOnce(new Error('Network connection lost'))
-      .mockRejectedValueOnce(
-        new ApiCallError(
-          409,
-          'The credential is withdrawn, and no Worker gets it any more. A later step or the record of the withdrawal is missing.',
-          { code: 'recovery_required' }
-        )
+  it.each(['lost answer', 'recovery required'])(
+    'repeats the same emergency withdrawal after %s',
+    async (outcome) => {
+      const { operations } = setup();
+      const user = userEvent.setup();
+      const withdraw = operations['vault.secret-emergency-revoke'];
+      withdraw.mockRejectedValueOnce(
+        outcome === 'lost answer'
+          ? new TypeError('Failed to fetch')
+          : await coreFailure(
+              409,
+              'recovery_required',
+              'The credential is withdrawn, and no Worker gets it any more. A later step or the record of the withdrawal is missing.'
+            )
       );
-
-    await userEvent.click(await screen.findByRole('button', { name: 'Withdraw' }));
-    const dialog = within(await screen.findByRole('dialog'));
-    await userEvent.click(dialog.getByRole('button', { name: 'It may have leaked' }));
-    const emergencyBtn = dialog.getByRole('button', {
-      name: /Emergency withdrawal \(Stops 0 Workers now\)/,
-    });
-    await userEvent.click(emergencyBtn);
-    await dialog.findByText(/answer from OpenKit was lost/i);
-
-    await userEvent.click(emergencyBtn);
-    await dialog.findByText(/withdrawn and no Worker gets it any more.*later step/i);
-  });
+      await userEvent.click(await screen.findByRole('button', { name: 'Withdraw' }));
+      const dialog = within(await screen.findByRole('dialog'));
+      await userEvent.click(dialog.getByRole('button', { name: 'It may have leaked' }));
+      const emergencyBtn = dialog.getByRole('button', {
+        name: /Emergency withdrawal \(Stops 0 Workers now\)/,
+      });
+      await userEvent.click(emergencyBtn);
+      await screen.findByText(unknownOutcome.emergency);
+      expect(dialog.getByRole('button', { name: 'Close' })).toBeEnabled();
+      const original = structuredClone(withdraw.mock.calls[0]);
+      if (outcome === 'recovery required')
+        expect(
+          screen.getByText(
+            'The credential is withdrawn. A later step is not finished. Send the same again to finish it.'
+          )
+        ).toBeVisible();
+      const ordinary = dialog.queryByRole('button', { name: /Emergency withdrawal/ });
+      if (ordinary) expect(ordinary).toBeDisabled();
+      expect(withdraw).toHaveBeenCalledOnce();
+      await repeatChange(user);
+      await screen.findByText('The credential is withdrawn.');
+      expect(withdraw.mock.calls).toEqual([original, original]);
+      expect(screen.queryByText(unknownOutcome.emergency)).toBeNull();
+      expect(screen.queryByText(/Stopped:|no Workers? (?:was|were) stopped/i)).toBeNull();
+    }
+  );
 
   // A 403 preview refusal tells the user access is denied instead of inviting withdrawal.
   it('shows access denied instead of inviting withdrawal when preview returns 403', async () => {
@@ -874,10 +866,13 @@ describe('Vault secret administration', () => {
       dialog.getByRole('button', { name: /Emergency withdrawal \(Stops 0 Workers now\)/ })
     );
     await waitFor(() =>
-      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
-        referenceId: reference.referenceId,
-      })
+      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith(
+        {
+          workspaceId: 'ws_00000000-0000-7000-8000-000000000001',
+          referenceId: reference.referenceId,
+        },
+        { requestId: expect.any(String) }
+      )
     );
   });
 
@@ -947,10 +942,13 @@ describe('Vault secret administration', () => {
       dialog.getByRole('button', { name: /Emergency withdrawal \(Stops 0 Workers now\)/ })
     );
     await waitFor(() =>
-      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith({
-        workspaceId: wsId,
-        referenceId: reference.referenceId,
-      })
+      expect(operations['vault.secret-emergency-revoke']).toHaveBeenCalledWith(
+        {
+          workspaceId: wsId,
+          referenceId: reference.referenceId,
+        },
+        { requestId: expect.any(String) }
+      )
     );
   });
 });
@@ -1012,3 +1010,31 @@ it.each([
     expect(document.body.textContent).not.toContain(SECRET);
   }
 );
+
+it('narrows an unchanged grant without consuming the new grant destination', async () => {
+  const { operations } = setup();
+  const user = userEvent.setup();
+  const label = 'Grant destination (scheme://host[:port])';
+  const destination = 'https://tools.example.com';
+  const field = await screen.findByLabelText(label);
+  await waitFor(() => expect(field).toBeEnabled());
+  await user.type(field, destination);
+  const list = operations['vault.reference-list'];
+  list.mockResolvedValue({ items: [{ ...reference, currentVersion: 2 }] });
+  const reads = list.mock.calls.length;
+  await user.click(screen.getByRole('button', { name: 'Refresh inventory' }));
+  await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(reads));
+  await screen.findAllByText(/version 2/i);
+  const expiresAt = '2098-01-01T00:00:00.000Z';
+  await user.type(screen.getByLabelText('Grant expiry (UTC)'), expiresAt);
+  await user.click(screen.getByRole('button', { name: 'Narrow grant' }));
+  await user.click(await screen.findByRole('button', { name: 'Confirm' }));
+  await waitFor(() =>
+    expect(operations['vault.grant-narrow']).toHaveBeenCalledExactlyOnceWith(
+      { workspaceId: emptyPreview.workspaceId, grantId: grant.grantId, constraints: { expiresAt } },
+      { requestId: expect.any(String) }
+    )
+  );
+  expect(operations['vault.grant-create']).not.toHaveBeenCalled();
+  expect(screen.getByLabelText(label)).toHaveValue(destination);
+});

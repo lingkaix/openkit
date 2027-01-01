@@ -2,6 +2,14 @@ import { ApiCallError } from '@openkit/core-client';
 import { cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { coreFailure } from '../../test/operation-failure';
+import {
+  leaveLabel,
+  lookAgain,
+  lookLabel,
+  repeatLabel,
+  unknownOutcome,
+} from '../../test/sent-change';
 import {
   createInitialActivationState,
   PROPOSAL_CHECK_UNVERIFIED,
@@ -41,7 +49,7 @@ function reviewControls(): ReviewControl[] {
   return [...document.querySelectorAll<HTMLElement>('input, textarea, button')]
     .filter(
       (element) =>
-        !element.closest('[aria-hidden="true"], [aria-label="Ended attempts"]') &&
+        !element.closest('[aria-hidden="true"]') &&
         element.getAttribute('type') !== 'file' &&
         element.compareDocumentPosition(installed) & Node.DOCUMENT_POSITION_FOLLOWING
     )
@@ -93,12 +101,9 @@ async function changeControl({ element, value }: ReviewControl) {
     });
 }
 
-/** Everything the page shows and holds, apart from the lines about ended attempts. */
 function pageState() {
-  const shown = document.body.cloneNode(true) as HTMLElement;
-  shown.querySelector('[aria-label="Ended attempts"]')?.remove();
   return {
-    text: shown.textContent?.replace(REQUEST_ID, 'request ID'),
+    text: document.body.textContent?.replace(REQUEST_ID, 'request ID'),
     controls: reviewControls().map(({ element: _element, ...control }) => control),
   };
 }
@@ -106,55 +111,6 @@ function pageState() {
 const REQUEST_ID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g;
 
 describe('outside-systems-model safety invariants', () => {
-  it('never clears unknown stage or select when inspection fails or is absent', () => {
-    const preview = projectConnectorPreview(
-      samplePreview({ authentication: { kind: 'none' }, versionHeadersToConfirm: [] }) as never
-    );
-    const initial = createInitialActivationState(preview);
-    const unknownStage = {
-      ...initial,
-      steps: {
-        ...initial.steps,
-        stage: { ...initial.steps.stage, status: 'unknown' as const, requestId: 'req_stage_1' },
-      },
-    };
-    const afterFailedInspect = reconcileActivationFromLiveState(unknownStage, {
-      preview,
-      inspect: null,
-      inspectStatus: 'failed',
-      serverReadSet: null,
-      expectedWorkspaceIds: [WORKSPACE_A.id],
-      expectedAccountId: 'acct-a',
-      expectedConnectionId: 'issue-tracker-main',
-      expectedConnectionValues: {},
-      connectionCheckedByCore: false,
-    });
-    expect(afterFailedInspect.steps.stage.status).toBe('unknown');
-
-    const unknownSelect = {
-      ...initial,
-      observedReadSet: supplyReview(3),
-      stagedVersionDigest: DECLARATION_DIGEST,
-      steps: {
-        ...initial.steps,
-        stage: { ...initial.steps.stage, status: 'saved' as const },
-        select: { ...initial.steps.select, status: 'unknown' as const, requestId: 'req_sel_1' },
-      },
-    };
-    const afterAbsentSelectInspect = reconcileActivationFromLiveState(unknownSelect, {
-      preview: { ...preview, catalogRevision: 3, readSet: supplyReview(3) },
-      inspect: null,
-      inspectStatus: 'not-found',
-      serverReadSet: supplyReview(3),
-      expectedWorkspaceIds: [WORKSPACE_A.id],
-      expectedAccountId: 'acct-a',
-      expectedConnectionId: 'issue-tracker-main',
-      expectedConnectionValues: {},
-      connectionCheckedByCore: true,
-    });
-    expect(afterAbsentSelectInspect.steps.select.status).toBe('unknown');
-  });
-
   it('waits without an out-of-date notice when the only catalog change is the lost stage', () => {
     const preview = projectConnectorPreview(
       samplePreview({ authentication: { kind: 'none' }, versionHeadersToConfirm: [] }) as never
@@ -164,7 +120,7 @@ describe('outside-systems-model safety invariants', () => {
       ...initial,
       steps: {
         ...initial.steps,
-        stage: { ...initial.steps.stage, status: 'unknown' as const, requestId: 'req_stage_1' },
+        stage: { ...initial.steps.stage, requestId: 'req_stage_1' },
       },
     };
     const stagedOnly = {
@@ -181,6 +137,7 @@ describe('outside-systems-model safety invariants', () => {
       ],
     };
     const afterOwnStage = reconcileActivationFromLiveState(unknownStage, {
+      pendingStep: 'stage',
       preview: { ...preview, catalogRevision: 3, readSet: supplyReview(3) },
       inspect: stagedOnly as never,
       inspectStatus: 'found',
@@ -192,7 +149,6 @@ describe('outside-systems-model safety invariants', () => {
       connectionCheckedByCore: false,
     });
     expect(afterOwnStage.staleReason).toBeNull();
-    expect(afterOwnStage.steps.stage.status).toBe('unknown');
     expect(afterOwnStage.observedReadSet).toEqual(initial.observedReadSet);
   });
 
@@ -215,7 +171,7 @@ describe('outside-systems-model safety invariants', () => {
       steps: {
         ...initial.steps,
         stage: { ...initial.steps.stage, status: 'saved' as const },
-        select: { ...initial.steps.select, status: 'unknown' as const, requestId: 'req_sel_1' },
+        select: { ...initial.steps.select, requestId: 'req_sel_1' },
       },
     };
     const workersOnlyOtherConn = {
@@ -250,6 +206,7 @@ describe('outside-systems-model safety invariants', () => {
       ],
     };
     const reconciled = reconcileActivationFromLiveState(unknownSelect, {
+      pendingStep: 'select',
       preview: { ...preview, catalogRevision: 4, readSet: supplyReview(4) },
       inspect: workersOnlyOtherConn as never,
       inspectStatus: 'found',
@@ -260,7 +217,6 @@ describe('outside-systems-model safety invariants', () => {
       expectedConnectionValues: {},
       connectionCheckedByCore: true,
     });
-    expect(reconciled.steps.select.status).toBe('unknown');
     expect(reconciled.staleReason).toBeTruthy();
   });
 
@@ -403,7 +359,7 @@ describe('outside-systems review table', () => {
     readonly base: ReviewedConnectorEntry;
     readonly live: ReviewedConnectorEntry;
     readonly step?: 'stage' | 'select' | 'secret';
-    readonly status?: 'unknown' | 'pending' | 'saved';
+    readonly status?: 'pending' | 'saved';
     readonly requestId?: string | null;
     readonly from?: number;
     readonly to?: number;
@@ -442,13 +398,14 @@ describe('outside-systems review table', () => {
         ...initial.steps,
         [step]: {
           ...initial.steps[step],
-          status: input.status ?? 'unknown',
+          status: input.status ?? 'pending',
           requestId: input.requestId === undefined ? 'req_1' : input.requestId,
         },
       },
     };
     const livePreview = previewAt(to, input.toPolicy ?? 5);
     return reconcileActivationFromLiveState(state, {
+      pendingStep: input.status === 'saved' ? undefined : step,
       preview: input.failed ? preview : livePreview,
       inspect:
         input.failed || !input.live.found
@@ -465,175 +422,217 @@ describe('outside-systems review table', () => {
     });
   }
 
-  it('follows the review table for one unanswered request', () => {
-    const ownStage = decide({ base: absent, live: staged, to: 3 });
-    expect(ownStage.staleReason).toBeNull();
-    expect(ownStage.steps.stage.status).toBe('unknown');
-    expect(ownStage.observedReadSet).toEqual(supplyReview(2));
-
-    const neverArrived = decide({ base: staged, live: staged, from: 3, to: 3 });
-    expect(neverArrived.staleReason).toBeNull();
-    expect(neverArrived.steps.stage.status).toBe('unknown');
-
-    const otherEntryAndMine = decide({ base: absent, live: staged, to: 4 });
-    expect(otherEntryAndMine.staleReason).toBeNull();
-
-    const otherEntryOnly = decide({ base: absent, live: absent, to: 3 });
-    expect(otherEntryOnly.staleReason).toBeTruthy();
-    expect(otherEntryOnly.steps.stage.status).toBe('unknown');
-    expect(otherEntryOnly.steps.stage.requestId).toBe('req_1');
-    expect(otherEntryOnly.observedReadSet).toEqual(supplyReview(2));
-
-    const extraVersion = decide({
-      base: absent,
-      live: { ...staged, versionDigests: [DECLARATION_DIGEST, otherDigest] },
-      to: 3,
-    });
-    expect(extraVersion.staleReason).toBeTruthy();
-
-    const alreadyThere = decide({
-      base: staged,
-      live: staged,
-      status: 'saved',
-      requestId: null,
-      to: 3,
-    });
-    expect(alreadyThere.staleReason).toBeTruthy();
-    expect(alreadyThere.steps.stage.status).toBe('saved');
-
-    const identicalSelect = decide({
-      base: selected,
-      live: selected,
-      step: 'select',
-      from: 3,
-      to: 4,
-      pendingConnectionId: 'issue-tracker-main',
-      formConnectionId: 'form-later',
-    });
-    expect(identicalSelect.staleReason).toBeNull();
-    expect(identicalSelect.steps.select.status).toBe('unknown');
-
-    const reorderedWorkspaces = decide({
-      base: staged,
-      live: {
-        found: true,
-        removed: false,
-        currentDigest: DECLARATION_DIGEST,
-        binding: {
-          revision: 1,
-          enabled: true,
-          connection: {
-            ...connection,
-            workspaceIds: [WORKSPACE_B.id, WORKSPACE_A.id],
+  const reviews: {
+    name: string;
+    input: Parameters<typeof decide>[0];
+    stale: boolean;
+    checkOriginal?: boolean;
+  }[] = [
+    {
+      name: 'the lost stage is the only new entry',
+      checkOriginal: true,
+      input: { base: absent, live: staged, to: 3 },
+      stale: false,
+    },
+    {
+      name: 'no change arrived',
+      input: { base: staged, live: staged, from: 3, to: 3 },
+      stale: false,
+    },
+    {
+      name: 'the stage and another entry arrived',
+      input: { base: absent, live: staged, to: 4 },
+      stale: false,
+    },
+    {
+      name: 'only another entry arrived',
+      checkOriginal: true,
+      input: { base: absent, live: absent, to: 3 },
+      stale: true,
+    },
+    {
+      name: 'an additional version arrived',
+      input: {
+        base: absent,
+        live: { ...staged, versionDigests: [DECLARATION_DIGEST, otherDigest] },
+        to: 3,
+      },
+      stale: true,
+    },
+    {
+      name: 'the entry was already present',
+      input: {
+        base: staged,
+        live: staged,
+        status: 'saved',
+        requestId: null,
+        to: 3,
+      },
+      stale: true,
+    },
+    {
+      name: 'the selection matches the original request',
+      input: {
+        base: selected,
+        live: selected,
+        step: 'select',
+        from: 3,
+        to: 4,
+        pendingConnectionId: 'issue-tracker-main',
+        formConnectionId: 'form-later',
+      },
+      stale: false,
+    },
+    {
+      name: 'the order of Workspaces changed',
+      input: {
+        base: staged,
+        live: {
+          found: true,
+          removed: false,
+          currentDigest: DECLARATION_DIGEST,
+          binding: {
+            revision: 1,
+            enabled: true,
+            connection: {
+              ...connection,
+              workspaceIds: [WORKSPACE_B.id, WORKSPACE_A.id],
+            },
+          },
+          versionDigests: [DECLARATION_DIGEST],
+        },
+        step: 'select',
+        from: 3,
+        to: 4,
+        pendingConnectionId: 'issue-tracker-main',
+        pendingWorkspaceIds: [WORKSPACE_A.id, WORKSPACE_B.id],
+      },
+      stale: true,
+    },
+    {
+      name: 'another connection was selected',
+      input: {
+        base: staged,
+        live: {
+          ...selected,
+          binding: {
+            revision: 1,
+            enabled: true,
+            connection: { ...connection, connectionId: 'other-connection' },
           },
         },
-        versionDigests: [DECLARATION_DIGEST],
+        step: 'select',
+        from: 3,
+        to: 4,
+        pendingConnectionId: 'issue-tracker-main',
       },
-      step: 'select',
-      from: 3,
-      to: 4,
-      pendingConnectionId: 'issue-tracker-main',
-      pendingWorkspaceIds: [WORKSPACE_A.id, WORKSPACE_B.id],
-    });
-    expect(reorderedWorkspaces.staleReason).toBeTruthy();
-
-    const otherConnection = decide({
-      base: staged,
-      live: {
-        ...selected,
-        binding: {
-          revision: 1,
-          enabled: true,
-          connection: { ...connection, connectionId: 'other-connection' },
+      stale: true,
+    },
+    {
+      name: 'a selection followed the lost stage',
+      input: { base: absent, live: selected, to: 4 },
+      stale: true,
+    },
+    {
+      name: 'the selection changed revision',
+      input: {
+        base: selected,
+        live: {
+          ...selected,
+          binding: { revision: 3, enabled: true, connection },
         },
+        step: 'select',
+        from: 3,
+        to: 5,
+        pendingConnectionId: 'issue-tracker-main',
       },
-      step: 'select',
-      from: 3,
-      to: 4,
-      pendingConnectionId: 'issue-tracker-main',
-    });
-    expect(otherConnection.staleReason).toBeTruthy();
-    expect(otherConnection.steps.select.status).toBe('unknown');
-
-    const selectedAfterLostStage = decide({ base: absent, live: selected, to: 4 });
-    expect(selectedAfterLostStage.staleReason).toBeTruthy();
-
-    const selectedAgain = decide({
-      base: selected,
-      live: {
-        ...selected,
-        binding: { revision: 3, enabled: true, connection },
+      stale: true,
+    },
+    {
+      name: 'the entry was removed',
+      input: {
+        base: absent,
+        live: { ...staged, removed: true },
+        to: 3,
       },
-      step: 'select',
-      from: 3,
-      to: 5,
-      pendingConnectionId: 'issue-tracker-main',
-    });
-    expect(selectedAgain.staleReason).toBeTruthy();
-
-    const removed = decide({
-      base: absent,
-      live: { ...staged, removed: true },
-      to: 3,
-    });
-    expect(removed.staleReason).toBeTruthy();
-    expect(removed.steps.stage.status).toBe('unknown');
-
-    const policy = decide({ base: absent, live: staged, to: 3, toPolicy: 9 });
-    expect(policy.staleReason).toBeTruthy();
-
-    const secretPublished = decide({
-      base: staged,
-      live: staged,
-      step: 'secret',
-      from: 3,
-      to: 4,
-    });
-    expect(secretPublished.staleReason).toBeTruthy();
-    expect(secretPublished.steps.secret.status).toBe('unknown');
-
-    const answeredSelect = decide({
-      base: selected,
-      live: selected,
-      step: 'select',
-      status: 'saved',
-      requestId: 'req_select',
-      from: 3,
-      to: 8,
-    });
-    expect(answeredSelect.staleReason).toBeNull();
-
-    const savedAtOpen = decide({
-      base: selected,
-      live: selected,
-      step: 'select',
-      status: 'saved',
-      requestId: null,
-      from: 3,
-      to: 4,
-    });
-    expect(savedAtOpen.staleReason).toBeTruthy();
-
-    const failed = decide({ base: absent, live: staged, failed: true });
-    expect(failed.inspection).toBeNull();
-    expect(failed.staleReason).toBeNull();
-    expect(failed.steps.stage.status).toBe('unknown');
-
-    const split = decide({ base: staged, live: staged, from: 3, to: 3, listedDespiteMiss: true });
-    expect(split.inspection).toBeNull();
-    expect(split.staleReason).toBeNull();
-
-    const sticky = decide({
-      base: staged,
-      live: staged,
-      from: 3,
-      to: 3,
-      priorStale: 'The Server catalog or Policy changed. Check the proposal again.',
-    });
-    expect(sticky.staleReason).toBe(
-      'The Server catalog or Policy changed. Check the proposal again.'
-    );
-  });
+      stale: true,
+    },
+    {
+      name: 'Policy changed',
+      input: { base: absent, live: staged, to: 3, toPolicy: 9 },
+      stale: true,
+    },
+    {
+      name: 'the secret was published',
+      input: {
+        base: staged,
+        live: staged,
+        step: 'secret',
+        from: 3,
+        to: 4,
+      },
+      stale: true,
+    },
+    {
+      name: 'the selection was acknowledged',
+      input: {
+        base: selected,
+        live: selected,
+        step: 'select',
+        status: 'saved',
+        requestId: 'req_select',
+        from: 3,
+        to: 8,
+      },
+      stale: false,
+    },
+    {
+      name: 'a saved selection was present at opening',
+      input: {
+        base: selected,
+        live: selected,
+        step: 'select',
+        status: 'saved',
+        requestId: null,
+        from: 3,
+        to: 4,
+      },
+      stale: true,
+    },
+    { name: 'the read failed', input: { base: absent, live: staged, failed: true }, stale: false },
+    {
+      name: 'the list and inspection disagree',
+      input: { base: staged, live: staged, from: 3, to: 3, listedDespiteMiss: true },
+      stale: false,
+    },
+    {
+      name: 'a preceding review was already stale',
+      input: {
+        base: staged,
+        live: staged,
+        from: 3,
+        to: 3,
+        priorStale: 'The Server catalog or Policy changed. Check the proposal again.',
+      },
+      stale: true,
+    },
+  ];
+  it.each(reviews)(
+    'checks whether the review is stale when $name',
+    ({ input, stale, checkOriginal }) => {
+      const result = decide(input);
+      if (input.priorStale) expect(result.staleReason).toBe(input.priorStale);
+      else if (stale) expect(result.staleReason).toBeTruthy();
+      else expect(result.staleReason).toBeNull();
+      if (input.failed || input.listedDespiteMiss) expect(result.inspection).toBeNull();
+      if (checkOriginal) {
+        expect(result.observedReadSet).toEqual(supplyReview(2));
+        if (input.live === absent) expect(result.steps.stage.requestId).toBe('req_1');
+      }
+      if (input.status === 'saved' && input.step === undefined)
+        expect(result.steps.stage.status).toBe('saved');
+    }
+  );
 
   it('still reports a revoked grant when the catalog entry is unchanged', () => {
     const preview = projectConnectorPreview(
@@ -755,7 +754,7 @@ describe('OutsideSystemsScreen', () => {
       'administration.connector-stage': vi
         .fn()
         .mockRejectedValue(
-          new ApiCallError(409, 'Resource catalog revision conflict.', { code: 'conflict' })
+          await coreFailure(409, 'conflict', 'Resource catalog revision conflict.')
         ),
     });
     await pasteAndCheck(sampleProposal('none'));
@@ -930,18 +929,18 @@ describe('OutsideSystemsScreen', () => {
   }
 
   async function repeatSelection(selectMock: ReturnType<typeof vi.fn>) {
-    const original = structuredClone(selectMock.mock.calls[0]![0]);
-    expect(original.requestId).toEqual(expect.any(String));
-    await userEvent.click(screen.getByRole('button', { name: 'Check current state' }));
-    const retry = await screen.findByRole('button', { name: 'Send the same request again' });
-    expect(screen.getByText('Outcome unknown', { exact: true })).toBeVisible();
-    expect(screen.getByText(new RegExp(original.requestId))).toBeVisible();
+    const original = structuredClone(selectMock.mock.calls[0]!);
+    expect(original[0].requestId).toEqual(expect.any(String));
+    await lookAgain(userEvent.setup());
+    await screen.findByText('Current Server settings');
+    const retry = await screen.findByRole('button', { name: repeatLabel });
+    expect(screen.getByText(unknownOutcome.select)).toBeVisible();
     expect(screen.queryByText('Outside system turned on')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
     expect(selectMock).toHaveBeenCalledTimes(1);
     await userEvent.click(retry);
     expect(await screen.findByText('Outside system turned on')).toBeVisible();
-    expect(selectMock.mock.calls.map(([request]) => request)).toEqual([original, original]);
+    expect(selectMock.mock.calls).toEqual([original, original]);
   }
 
   it('keeps an unconfirmed selection locked until an explicit repeat with the same request and input', async () => {
@@ -957,7 +956,7 @@ describe('OutsideSystemsScreen', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
 
     // Lost reply on select locks proposal recheck and inputs until state is verified.
-    expect(await screen.findByText('Reply lost — check current state first')).toBeVisible();
+    await screen.findByText(unknownOutcome.select);
     expect(screen.getByRole('button', { name: 'Check proposal' })).toBeDisabled();
     expect(screen.getByLabelText('Account label')).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
@@ -966,23 +965,10 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['administration.connector-stage']).toHaveBeenCalledTimes(1);
   });
 
-  const publicPreview = () =>
-    samplePreview({ authentication: { kind: 'none' }, versionHeadersToConfirm: [] });
-
-  async function confirmPublic(account = 'public-acct') {
-    await userEvent.click(
-      screen.getByRole('switch', { name: /compared https:\/\/api\.example\.test/i })
-    );
-    await userEvent.click(
-      screen.getByRole('switch', { name: /confirmed each Action marked read/i })
-    );
-    await userEvent.type(screen.getByLabelText('Account label'), account);
-  }
-
-  it('keeps a stopped secret notice through a refused check and another system', async () => {
+  it('says that a secret may have been saved until the person leaves the attempt', async () => {
     const canary = ['tok', 'ended', 'secret', '4410'].join('_');
     const live = liveServer('header');
-    setup({
+    const { operations, showPage } = setup({
       ...live.operations,
       'vault.server-mcp-secret-create': vi
         .fn()
@@ -999,45 +985,46 @@ describe('OutsideSystemsScreen', () => {
     await userEvent.type(screen.getByLabelText('Account label'), 'acme-main');
     await userEvent.type(screen.getByLabelText('Secret value'), canary);
     await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
-    expect(await screen.findByText('Reply lost — check current state first')).toBeVisible();
-    expect(
-      screen.queryByRole('button', { name: 'Send the same request again' })
-    ).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: 'Stop with outcome unknown' }));
-
     const sentence = 'A secret may have been saved. Look under saved secrets.';
-    let notice = screen.getByRole('list', { name: 'Ended attempts' });
-    expect(within(notice).getByText('issue-tracker')).toBeVisible();
-    expect(within(notice).getByText('2. Save secret in Server Vault')).toBeVisible();
-    expect(within(notice).getByText(sentence)).toBeVisible();
-    expect(notice.textContent).not.toContain(canary);
-    expect(screen.getByRole('button', { name: "I've checked" })).toBeVisible();
-
+    const checkNotice = async () => {
+      expect(await screen.findByText(unknownOutcome.saveSecret)).toBeVisible();
+      expect(screen.getByText(sentence)).toBeVisible();
+      expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+      expect(document.body.textContent).not.toContain(canary);
+      expect(screen.queryByDisplayValue(canary)).toBeNull();
+    };
+    await checkNotice();
+    expect(screen.getByText(/What issue-tracker can read and change/)).toBeVisible();
+    expect(screen.getByText('2. Save secret in Server Vault')).toBeVisible();
     live.operations['action.connector-check'].mockRejectedValueOnce(
-      new ApiCallError(403, 'Forbidden.')
+      await coreFailure(403, 'workspace_access_denied', 'Access denied.')
     );
-    await userEvent.click(screen.getByRole('button', { name: 'Check proposal' }));
-    expect(await screen.findByText(/refused this proposal check/)).toBeVisible();
-    notice = screen.getByRole('list', { name: 'Ended attempts' });
-    expect(within(notice).getByText('issue-tracker')).toBeVisible();
-    expect(within(notice).getByText(sentence)).toBeVisible();
+    await lookAgain(userEvent.setup());
+    await screen.findByText(/Couldn't check just now/);
+    await checkNotice();
 
+    showPage(<main>Settings</main>);
+    expect(screen.queryByText(sentence)).toBeNull();
+    showPage();
+    const step = 'issue-tracker · 2. Save secret in Server Vault';
+    expect(await screen.findByText(step)).toBeVisible();
+    await checkNotice();
+    const other = {
+      ...sampleProposal(),
+      entryId: 'billing-api',
+      endpoint: 'https://billing.example.test',
+    };
     fireEvent.change(screen.getByLabelText('Proposal JSON'), {
-      target: {
-        value: JSON.stringify({
-          ...sampleProposal(),
-          entryId: 'billing-api',
-          endpoint: 'https://billing.example.test',
-        }),
-      },
+      target: { value: JSON.stringify(other) },
     });
     await userEvent.click(screen.getByRole('button', { name: 'Check proposal' }));
-    await screen.findByText(/What billing-api can read and change/);
-    notice = screen.getByRole('list', { name: 'Ended attempts' });
-    expect(within(notice).getByText('issue-tracker')).toBeVisible();
-    expect(within(notice).queryByText('billing-api')).not.toBeInTheDocument();
-    expect(within(notice).getByText(sentence)).toBeVisible();
-    expect(notice.textContent).not.toContain(canary);
+    expect(await screen.findByText(/What billing-api can read and change/)).toBeVisible();
+    expect(screen.getByText(step)).toBeVisible();
+    await checkNotice();
+    await userEvent.click(screen.getByRole('button', { name: leaveLabel }));
+    expect(operations['vault.server-mcp-secret-create']).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(sentence)).toBeNull();
+    expect(screen.getByRole('button', { name: 'Check proposal' })).toBeEnabled();
   });
 
   it.each([
@@ -1056,7 +1043,8 @@ describe('OutsideSystemsScreen', () => {
         select: 'administration.connector-select',
       }[step];
       const call = vi.fn().mockRejectedValueOnce(lost);
-      setup({ ...liveServer('header').operations, [operation]: call });
+      const live = liveServer('header');
+      setup({ ...live.operations, [operation]: call });
       await pasteAndCheck();
       for (const name of [
         /compared https:\/\/api\.example\.test/i,
@@ -1067,8 +1055,15 @@ describe('OutsideSystemsScreen', () => {
       await userEvent.type(screen.getByLabelText('Account label'), 'acme-main');
       await userEvent.type(screen.getByLabelText('Secret value'), 'desk-note');
       await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
-      expect(await screen.findByText('Reply lost — check current state first')).toBeVisible();
-      const requestId = call.mock.calls[0]?.[0].requestId as string;
+      const message = {
+        stage: unknownOutcome.stage,
+        select: unknownOutcome.select,
+        grant: unknownOutcome.grant,
+        secret: unknownOutcome.saveSecret,
+      }[step];
+      await screen.findByText(message);
+      const requestId = call.mock.calls[0]![0].requestId ?? call.mock.calls[0]![1].requestId;
+      expect(requestId).toEqual(expect.any(String));
       const enabled = () =>
         reviewControls()
           .filter((control) => !control.disabled)
@@ -1076,71 +1071,33 @@ describe('OutsideSystemsScreen', () => {
       // Testing a read and opening details send no step and change no input of the review.
       const unlocked = ['Technical details', 'Workspace', 'Find read Actions'];
 
-      expect(enabled().sort()).toEqual(
-        ['Stop with outcome unknown', 'Check current state', ...unlocked].sort()
-      );
-      await userEvent.click(screen.getByRole('button', { name: 'Check current state' }));
-      expect(await screen.findByText('Current Server settings')).toBeVisible();
-      expect(enabled().sort()).toEqual(
-        [
-          'Stop with outcome unknown',
-          'Check current state',
-          ...(step === 'secret' ? [] : ['Send the same request again']),
-          ...unlocked,
-        ].sort()
-      );
-
-      await userEvent.click(screen.getByRole('button', { name: 'Stop with outcome unknown' }));
+      const allowed = [
+        lookLabel,
+        leaveLabel,
+        ...unlocked,
+        ...(step === 'stage' || step === 'select' ? [repeatLabel] : []),
+      ].sort();
+      expect(enabled().sort()).toEqual(allowed);
+      if (step === 'grant') live.server.catalog += 1;
+      await lookAgain(userEvent.setup());
+      await screen.findByText('Current Server settings');
+      expect(enabled().sort()).toEqual(allowed);
+      expect(screen.getByText(message)).toBeVisible();
+      expect(call).toHaveBeenCalledOnce();
+      expect(screen.getByText(label)).toBeVisible();
+      expect(document.body.textContent).not.toContain(requestId);
+      expect(document.body.textContent).not.toContain('desk-note');
+      expect(screen.queryByDisplayValue('desk-note')).toBeNull();
+      const proposal = screen.getByLabelText<HTMLTextAreaElement>('Proposal JSON').value;
+      await userEvent.click(screen.getByRole('button', { name: leaveLabel }));
+      expect(screen.queryByText(message)).toBeNull();
       expect(screen.getByRole('button', { name: 'Check proposal' })).toBeEnabled();
+      expect(screen.getByLabelText('Proposal JSON')).toHaveValue(proposal);
       expect(screen.getByLabelText('Proposal JSON')).toBeEnabled();
-      expect(screen.queryByText(/What issue-tracker can read and change/)).not.toBeInTheDocument();
-      const notice = screen.getByRole('list', { name: 'Ended attempts' });
-      expect(within(notice).getByText(label)).toBeVisible();
-      expect(within(notice).getByText("We don't know whether this was carried out.")).toBeVisible();
-      expect(notice.textContent).not.toContain(requestId);
-      expect(notice.textContent).not.toContain('desk-note');
-      if (step === 'secret') {
-        expect(
-          within(notice).getByText('A secret may have been saved. Look under saved secrets.')
-        ).toBeVisible();
-      }
+      expect(screen.queryByText(/What issue-tracker can read and change/)).toBeNull();
+      expect(call).toHaveBeenCalledOnce();
     }
   );
-
-  it('adds one line for each stop on the same step and removes only the line that was checked', async () => {
-    const stage = vi.fn().mockRejectedValue(new TypeError('network connection dropped'));
-    setup({
-      'administration.connector-stage': stage,
-      'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
-    });
-    await pasteAndCheck(sampleProposal('none'));
-    for (const attempt of [1, 2]) {
-      await confirmPublic();
-      await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
-      expect(await screen.findByText('Reply lost — check current state first')).toBeVisible();
-      await userEvent.click(screen.getByRole('button', { name: 'Stop with outcome unknown' }));
-      const lines = within(screen.getByRole('list', { name: 'Ended attempts' })).getAllByRole(
-        'listitem'
-      );
-      expect(lines).toHaveLength(attempt);
-      for (const line of lines) {
-        expect(line).toHaveTextContent('issue-tracker');
-        expect(line).toHaveTextContent('1. Save this definition');
-      }
-      await userEvent.click(screen.getByRole('button', { name: 'Check proposal' }));
-      await screen.findByText(/What issue-tracker can read and change/);
-    }
-    const [first, second] = stage.mock.calls.map(([request]) => request.requestId as string);
-    expect(second).not.toBe(first);
-    const [checked, kept] = screen
-      .getAllByRole('listitem')
-      .filter((line) => line.textContent?.includes("We don't know whether this was carried out."));
-    await userEvent.click(within(checked!).getByRole('button', { name: "I've checked" }));
-    expect(checked).not.toBeInTheDocument();
-    expect(kept).toBeVisible();
-    await userEvent.click(within(kept!).getByRole('button', { name: "I've checked" }));
-    expect(screen.queryByRole('list', { name: 'Ended attempts' })).not.toBeInTheDocument();
-  });
 
   it.each(['new secret', 'saved secret'])(
     'leaves the page after a stop as if it was opened again with the same proposal text (%s)',
@@ -1246,12 +1203,11 @@ describe('OutsideSystemsScreen', () => {
       const lost = source === 'new secret' ? writes[1]! : writes[2]!;
       stoppedPage[lost]!.mockRejectedValueOnce(new TypeError('network connection dropped'));
       await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
-      await userEvent.click(
-        await screen.findByRole('button', { name: 'Stop with outcome unknown' })
-      );
-      await waitFor(() =>
-        expect(screen.getByRole('list', { name: 'Ended attempts' })).toBeVisible()
-      );
+      const message =
+        source === 'new secret' ? unknownOutcome.saveSecret : unknownOutcome.workerGrant;
+      await screen.findByText(message);
+      await userEvent.click(screen.getByRole('button', { name: leaveLabel }));
+      await waitFor(() => expect(screen.queryByText(message)).toBeNull());
       const afterStop = await reviewOther(stoppedPage);
 
       cleanup();
@@ -1308,25 +1264,6 @@ describe('OutsideSystemsScreen', () => {
       expect(operations['administration.connector-select']).not.toHaveBeenCalled();
     }
   );
-
-  it('does not send a lost permission again when the Server changed after the current state was read', async () => {
-    const live = liveServer('header');
-    const grant = vi.fn().mockRejectedValue(new TypeError('network connection dropped'));
-    setup({ ...live.operations, 'vault.server-mcp-grant-create': grant });
-    await reviewWithSecret();
-    await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
-    await userEvent.click(await screen.findByRole('button', { name: 'Check current state' }));
-    const again = await screen.findByRole('button', { name: 'Send the same request again' });
-    live.server.catalog += 1;
-    await userEvent.click(again);
-
-    expect(await screen.findByText('Review is out of date')).toBeVisible();
-    expect(grant).toHaveBeenCalledOnce();
-    expect(screen.getByText('Outcome unknown')).toBeVisible();
-    expect(again).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole('button', { name: 'Stop with outcome unknown' }));
-    expect(screen.getByRole('list', { name: 'Ended attempts' })).toBeVisible();
-  });
 
   it.each(['answer cannot be verified', 'check fails', 'proposal is not valid'])(
     'a check that starts ends the typed secret, also when the %s',
@@ -1396,7 +1333,7 @@ describe('OutsideSystemsScreen', () => {
         return;
       }
       await userEvent.click(screen.getByRole('button', { name: 'Turn on outside system' }));
-      expect(await screen.findByText('Reply lost — check current state first')).toBeVisible();
+      await screen.findByText(unknownOutcome.select);
 
       await repeatSelection(selectMock);
       expect(operations['administration.connector-stage']).toHaveBeenCalledTimes(1);
@@ -1686,3 +1623,96 @@ describe('OutsideSystemsScreen', () => {
     expect(operations['vault.server-mcp-secret-create']).not.toHaveBeenCalled();
   });
 });
+
+it.each(['stage', 'select'] as const)(
+  'uses only the second check after a refused %s',
+  async (step) => {
+    const user = userEvent.setup();
+    const live = liveServer('none');
+    const write =
+      live.operations[
+        step === 'stage' ? 'administration.connector-stage' : 'administration.connector-select'
+      ];
+    write.mockRejectedValueOnce(await coreFailure(403, 'forbidden', 'Access denied.'));
+    const { operations } = setup(live.operations);
+    const proposal = sampleProposal('none');
+    const secondDigest = 'sha256:' + 'd'.repeat(64);
+    const endpoint = step === 'stage' ? 'https://second.example.test' : proposal.endpoint;
+    const second = { ...proposal, endpoint };
+    const activate = async (pass: number) => {
+      const address = await screen.findByRole('switch', { name: /compared https/i });
+      const effects = screen.getByRole('switch', { name: /confirmed each Action marked read/i });
+      for (const toggle of [address, effects])
+        if (!(toggle as HTMLInputElement).checked) await user.click(toggle);
+      const account = screen.getByLabelText('Account label');
+      await waitFor(() => expect(account).toBeEnabled());
+      await user.clear(account);
+      if (step === 'select') {
+        const finance = screen.getByRole('switch', { name: /Finance/ });
+        if (pass === 1) expect(finance).not.toBeChecked();
+        else {
+          await user.click(finance);
+          expect(screen.getByRole('switch', { name: /Finance/ })).toBeChecked();
+        }
+      }
+      await user.type(account, 'team-' + pass);
+      const activate = screen.getByRole('button', { name: 'Turn on outside system' });
+      expect(activate).toBeEnabled();
+      await user.click(activate);
+      await waitFor(() => expect(write.mock.calls.length).toBe(pass));
+    };
+    await pasteAndCheck(proposal);
+    await activate(1);
+    const check = operations['action.connector-check']!;
+    const before = check.mock.calls.length;
+    const catalog = live.server.catalog;
+    const preview = live.operations['action.connector-check'].getMockImplementation()!;
+    live.operations['action.connector-check'].mockImplementationOnce(async (input) => ({
+      ...(await preview(input)),
+      proposalDigest: secondDigest,
+    }));
+    fireEvent.change(screen.getByLabelText('Proposal JSON'), {
+      target: { value: JSON.stringify(second) },
+    });
+    const checkButton = screen.getByRole('button', { name: 'Check proposal' });
+    await waitFor(() => expect(checkButton).toBeEnabled());
+    await user.click(checkButton);
+    await waitFor(() => expect(check.mock.calls.length).toBeGreaterThan(before));
+    await activate(2);
+    const [first, next] = write.mock.calls as unknown as [
+      [{ requestId: string; expectedProposalDigest: string }],
+      [{ requestId: string; expectedProposalDigest: string }],
+    ];
+    expect(first[0].requestId).toEqual(expect.any(String));
+    expect(next[0].requestId).toEqual(expect.any(String));
+    expect(next[0].requestId).not.toBe(first[0].requestId);
+    expect(first[0].expectedProposalDigest).toBe(PROPOSAL_DIGEST);
+    expect(next[0].expectedProposalDigest).toBe(secondDigest);
+    const common = {
+      requestId: next[0].requestId,
+      entryId: 'issue-tracker',
+      catalogScope: { kind: 'server' },
+      expectedReadSet: supplyReview(catalog),
+      expectedProposalDigest: secondDigest,
+    };
+    expect(next[0]).toEqual(
+      step === 'stage'
+        ? { ...common, proposedEndpoint: endpoint, declaration: second.declaration }
+        : {
+            ...common,
+            versionDigest: DECLARATION_DIGEST,
+            confirmedVersionHeaders: [],
+            connection: {
+              kind: 'http-openapi',
+              connectionId: 'issue-tracker-main',
+              endpoint,
+              accountId: 'team-2',
+              connectionValues: {},
+              workspaceIds: [WORKSPACE_A.id, WORKSPACE_B.id],
+              audiences: { people: true, workers: false },
+              grants: {},
+            },
+          }
+    );
+  }
+);

@@ -1,6 +1,13 @@
 import type { CoreClient } from '@openkit/core-client';
 import type { QueryClient } from '@tanstack/react-query';
-import { type Baseline, type FormRecord, type Path, transition, viewOf } from './form-transition';
+import {
+  type Baseline,
+  type FormRecord,
+  type Path,
+  type Rules,
+  transition,
+  viewOf,
+} from './form-transition';
 import type {
   ChangeSnapshot,
   ConfigValidate,
@@ -16,7 +23,7 @@ export type Observation = { thing: Path; revision: unknown; values?: object; tex
 export type ReadSource = (cache: QueryClient, key: readonly unknown[]) => readonly Observation[];
 
 export type { Baseline } from './form-transition';
-export type FormDefinition<T, V extends object, R, K extends Operation> = {
+export type FormDefinition<T, V extends object, R, K extends Operation> = Rules<V> & {
   id: string;
   operation: K;
   words: string | ((target: T, values: V, base: Baseline<V, R>) => string);
@@ -29,7 +36,6 @@ export type FormDefinition<T, V extends object, R, K extends Operation> = {
   fixedId?: K extends 'administration.configuration-apply' | 'app-update.start'
     ? (target: T, values: V) => Promise<string>
     : never;
-  overwrites?: boolean;
   /** An effect can be observed by a different form, for example the Material editor. */
   observes?(target: T): Path;
   reads?: ReadSource;
@@ -278,7 +284,8 @@ export class ChangeForms {
             answer.code === 'revision_conflict' ||
             answer.code === 'config_revision_conflict' ||
             answer.code === 'conflict';
-          if (update({ kind: 'refused', attempt, conflict })?.conflict) void inspect();
+          if (update({ kind: 'refused', attempt, conflict }) && def.overwrites && conflict)
+            void inspect();
         },
         confirmed: (response, late) => {
           const result = response as Output<K>;
@@ -351,6 +358,8 @@ export class ChangeForms {
       state,
       by,
       ...view,
+      // For the comparison only. The transition owns the values to send.
+      written: Object.keys(record.draft?.edits ?? {}) as readonly string[],
       send: view.phase === 'ready' && !state?.opening ? send : undefined,
       status: view.differs
         ? ('ready' as const)

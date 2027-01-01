@@ -1,74 +1,14 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { ApiCallError } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import type { QueryClient } from '@tanstack/react-query';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
-import { expect, it, vi } from 'vitest';
-import { CoreClientProvider } from '../../app/core-client';
+import { expect, it } from 'vitest';
+import { coreFailure } from '../../test/operation-failure';
+import { lookAgain, repeatLabel, unknownOutcome } from '../../test/sent-change';
 import { DECLARATION_DIGEST, sampleProposal, WORKSPACE_A } from './outside-systems-test-support';
-import { ServerVaultSecretsPanel } from './ServerVaultSecretsPanel';
 
-const REFERENCE_ID = allocateEntityId('vault');
-const GRANT_ID = allocateEntityId('grant');
-const CANARY = 'ghp_FAKE_f227';
-/** Observe credential exposure of secret input and the existing Server administration commands. */
-function setup(rotation = false) {
-  const reference = {
-    referenceId: REFERENCE_ID,
-    status: 'active',
-    currentVersion: rotation ? 7 : 1,
-    secretKind: 'mcp-credential',
-    material: CANARY,
-  };
-  const grant = {
-    grantId: GRANT_ID,
-    vaultReferenceId: REFERENCE_ID,
-    status: 'active',
-    targetAgentId: null,
-    targetLaunchId: null,
-    targetCapabilityId: null,
-    allowedInjectionPaths: ['gateway-only'],
-    lifetime: 'server',
-    expiresAt: null,
-    approvalId: null,
-    policyDecisionId: null,
-    material: CANARY,
-  };
-  const operations = {
-    'administration.connector-list': vi.fn().mockResolvedValue({ revision: 4, entries: [] }),
-    'administration.connector-inspect': vi.fn(),
-    'agent.list': vi
-      .fn()
-      .mockResolvedValue({ items: [{ id: 'agent_review', name: 'Reviewer', status: 'enabled' }] }),
-    'vault.server-use-list': vi.fn().mockResolvedValue({ vaultUseRecords: [] }),
-    'vault.server-mcp-reference-list': vi.fn().mockResolvedValue({ items: [reference] }),
-    'vault.server-mcp-grant-list': vi.fn().mockResolvedValue({ items: [grant] }),
-    'vault.server-mcp-secret-create': vi.fn().mockResolvedValue(reference),
-    'vault.server-mcp-secret-rotate': vi.fn().mockResolvedValue(reference),
-    'vault.server-mcp-secret-revoke': vi
-      .fn()
-      .mockResolvedValue({ ...reference, status: 'revoked' }),
-    'vault.server-mcp-grant-create': vi.fn().mockResolvedValue(grant),
-    'vault.server-mcp-grant-narrow': vi.fn().mockResolvedValue({ grant, revokedGrant: grant }),
-    'vault.server-mcp-grant-revoke': vi.fn().mockResolvedValue({ ...grant, status: 'revoked' }),
-  };
-  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const mounted = render(
-    <QueryClientProvider client={cache}>
-      <CoreClientProvider
-        client={
-          { core: { meta: vi.fn().mockResolvedValue({}) }, operations } as unknown as CoreClient
-        }
-      >
-        <MemoryRouter>
-          <ServerVaultSecretsPanel />
-        </MemoryRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
-  return { operations, cache, reference, grant, ...mounted };
-}
+import { CANARY, GRANT_ID, REFERENCE_ID, setup } from './settings-forms-support';
 
 it('creates Server material only through transient input and excludes it from caches and rendering', async () => {
   const { operations, cache } = setup();
@@ -198,6 +138,10 @@ it('does not expose AgentSession input and sends no session value on grant creat
   expect(operations['vault.server-mcp-grant-create'].mock.calls[0][0]).not.toHaveProperty(
     'targetLaunchId'
   );
+  await screen.findByText(/Shared MCP Vault updated/);
+  await userEvent.click(screen.getByRole('button', { name: /Shared grant Agent/ }));
+  await userEvent.click(await screen.findByRole('option', { name: 'Reviewer' }));
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Narrow grant' })).toBeEnabled());
   await userEvent.click(screen.getByRole('button', { name: 'Narrow grant' }));
   await userEvent.click(await screen.findByRole('button', { name: 'Confirm' }));
   await waitFor(() => expect(operations['vault.server-mcp-grant-narrow']).toHaveBeenCalled());
@@ -371,9 +315,9 @@ it.each(['stale', 'unknown endings', 'lost reply'])(
     rotate.mockImplementationOnce(async () => {
       update([GRANT_ID, workers, unbound]);
       if (outcome === 'stale')
-        throw new ApiCallError(409, CANARY, {
-          code: 'vault_version_conflict',
-          details: { currentVersion: 8, endedConnectorGrantIds: [] },
+        throw await coreFailure(409, 'vault_version_conflict', CANARY, {
+          currentVersion: 8,
+          endedConnectorGrantIds: [],
         });
       if (outcome === 'lost reply') throw new Error(CANARY);
       return { ...current, endedConnectorGrantIds: null };
@@ -383,14 +327,14 @@ it.each(['stale', 'unknown endings', 'lost reply'])(
     await waitFor(() => expect(rotate).toHaveBeenCalledTimes(1));
     const input = rotate.mock.calls[0]![0];
     if (outcome === 'lost reply') {
-      expect(
-        await screen.findByText(/outcome unknown|outcome is (?:not known|unknown)/i)
-      ).toBeVisible();
-      expect(document.body.textContent).toContain(input.requestId);
-      await userEvent.click(screen.getByRole('button', { name: /Refresh shared MCP secrets/i }));
+      await screen.findByText(unknownOutcome.replaceSecret);
+      expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+      expect(document.body).not.toHaveTextContent(CANARY);
+      await lookAgain(userEvent.setup());
       expect(await screen.findByText(/version 8.*active/i)).toBeVisible();
-      expect(document.body.textContent).toContain(input.requestId);
-      expect(screen.getByText(/outcome unknown|outcome is (?:not known|unknown)/i)).toBeVisible();
+      expect(screen.getByText(unknownOutcome.replaceSecret)).toBeVisible();
+      expect(rotate).toHaveBeenCalledOnce();
+      expect(document.body).not.toHaveTextContent(CANARY);
     } else if (outcome === 'stale') {
       expect(await screen.findByText(/Someone else replaced this secret\./)).toBeVisible();
       await expectInventoryAfterReplacement(fixture);

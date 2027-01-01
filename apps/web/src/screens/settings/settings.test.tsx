@@ -7,6 +7,7 @@ import { createPath, MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { coreFailure } from '../../test/operation-failure';
 import { useWorkspaceStore } from '../workspace-store';
 import { overlayConnectedAppQuota, projectConnectedApps } from './data';
 import { projectSafeValue, redactSecretShapedText, stripSecretFields } from './secret-safe';
@@ -2210,9 +2211,7 @@ describe('General settings (board 10)', () => {
       operations: {
         'workspace.update': vi
           .fn()
-          .mockRejectedValue(
-            new ApiCallError(401, 'Sign in again.', { code: 'core.auth.unauthenticated' })
-          ),
+          .mockRejectedValue(await coreFailure(401, 'core.auth.unauthenticated', 'Sign in again.')),
       },
     });
     renderApp('/workspace', client);
@@ -2312,8 +2311,8 @@ describe('Published Settings navigation (DESIGN.md §§3.1, 11 and 13)', () => {
     }
     expect(screen.queryByRole('button', { name: 'Vault administration' })).toBeNull();
     await user.click(nav.getByRole('button', { name: 'My channels' }));
-    expect(await screen.findByRole('heading', { level: 1, name: 'My channels' })).toBeVisible();
     expect(await screen.findByText('No channels yet')).toBeVisible();
+    expect(screen.getByRole('heading', { level: 1, name: 'My channels' })).toBeVisible();
     expect(screen.getByLabelText('Address').textContent).toBe('/settings/channels');
   });
 

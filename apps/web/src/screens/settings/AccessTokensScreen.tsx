@@ -4,11 +4,13 @@ import type {
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
 import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { CopyText } from '../../app/CopyText';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { operationFailureMessage } from '../../app/operation-failure';
+import { type ChangeSnapshot, currentList, held, useSentChanges } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -37,6 +39,8 @@ import {
 import { tokenWorkspaceChoices } from '../account/token-workspaces';
 import { AccountLookup, type NamedAccount } from './AccountLookup';
 import { LongList, matchesLoadedRow } from './LongList';
+import { redactSecretShapedText } from './secret-safe';
+import { useRecipient } from './setting-forms';
 
 function localTime(at: string) {
   return new Date(at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'long' });
@@ -64,13 +68,106 @@ type Selection =
       owner?: NamedAccount;
       scope: OpenKitAccessTokenScope;
       workspaceIds: string[];
-      expiresAt: string;
+      days: string;
       forMcpClient: boolean;
     };
 type Issued = { token: string; expiresAt: string; cutoff?: string | null };
 type ExtensionKey = Extract<InboundCredentialRecord, { kind: 'extension-key' }>;
 /** What happened to the key that this person last tried to end. */
-type KeyResult = { userId: string; name: string; isEnded: boolean };
+type KeyResult = { userId: string; name: string; requestId: string };
+const accessKey = 'credentials';
+const recordKey = 'credentials.record';
+const refreshCredentials = (cache: ReturnType<typeof useQueryClient>) =>
+  Promise.all([
+    cache.invalidateQueries({ queryKey: QUERY_KEY, exact: true }),
+    cache.invalidateQueries({ queryKey: ['settings', 'my-admin-tokens'] }),
+  ]);
+const access = {
+  home: () => accessKey,
+  refusal: 'OpenKit refused the change. Check the token and its access.',
+  refresh: refreshCredentials,
+};
+const initialToken: TokenDraft = {
+  client: 'ordinary',
+  scope: 'workspace-readonly',
+  selected: [],
+  days: '30',
+  lookupOwner: false,
+  owner: null,
+};
+const issueToken = defineForm<string, TokenDraft, null>()({
+  ...access,
+  id: 'token.create',
+  operation: 'token.create',
+  words: 'the token was created',
+  identity: (user) => [user],
+  things: (user, v) => [['issue-token', v.owner?.userId ?? user, v.scope]],
+  dependsOn: { owner: ['lookupOwner'], scope: ['client'], selected: ['client', 'scope'] } as const,
+  labels: {
+    client: 'Client',
+    scope: 'Scope',
+    selected: 'Workspaces',
+    days: 'Days',
+    lookupOwner: 'Choose another owner',
+    owner: 'Account',
+  },
+  input: (_, v) => {
+    if (v.lookupOwner && !v.owner) throw new Error('Review token access.');
+    return {
+      scope: v.scope,
+      ...(v.lookupOwner && v.owner ? { ownerUserId: v.owner.userId } : {}),
+      forMcpClient: v.client === 'mcp',
+      expiresAt: new Date(Date.now() + Number(v.days) * 86400000).toISOString(),
+      workspaceIds: v.scope === 'server-admin' || v.scope === 'user' ? [] : v.selected,
+    };
+  },
+});
+const rotateToken = defineForm<string, { grace: boolean }, null>()({
+  ...access,
+  id: 'token.rotate',
+  operation: 'token.rotate',
+  words: 'the token was replaced',
+  labels: { grace: 'Allow 24 hours of overlap' },
+  identity: (id) => [id],
+  things: (id) => [['token', id]],
+  input: (tokenId, v) => ({ tokenId, graceSeconds: v.grace ? 86400 : 0 }),
+});
+const delegateToken = defineForm<
+  { tokenId: string; enabled: boolean; label: string },
+  Record<never, never>,
+  null
+>()({
+  ...access,
+  id: 'token.set-delegation',
+  operation: 'token.set-delegation',
+  words: ({ label }) => `operations access for ${label} was changed`,
+  labels: {},
+  identity: (t) => [t.tokenId, String(t.enabled)],
+  things: (t) => [[t.enabled ? 'token' : 'withdraw-delegation', t.tokenId]],
+  input: ({ tokenId, enabled }) => ({ tokenId, enabled }),
+});
+type RevokeTarget = { kind: InboundCredentialRecord['kind']; id: string; name?: string | null };
+const endCredential = defineForm<RevokeTarget, Record<never, never>, null>()({
+  id: 'credential.revoke',
+  operation: 'credential.revoke',
+  labels: {},
+  identity: (t) => [t.kind, t.id],
+  things: (t) => [['credential.revoke', t.kind, t.id]],
+  reference: (t) => t.id,
+  context: (t) => t.kind,
+  home: (t) => (t.kind === 'access-token' ? accessKey : recordKey),
+  words: (t) =>
+    t.kind === 'access-token'
+      ? `the token for ${t.name} was revoked`
+      : t.kind === 'extension-key'
+        ? `the key ${t.name} was ended`
+        : `the connection for ${t.name} was revoked`,
+  input: ({ kind, id }) => ({ kind, id }),
+  refresh: refreshCredentials,
+});
+function credentialChange(changes: ReturnType<typeof useSentChanges>, home: string) {
+  return changes.read().findLast((s) => s.home === home);
+}
 
 /** The end of the identifier tells keys with the same name apart. */
 const keyName = ({ name, id }: ExtensionKey, all: readonly InboundCredentialRecord[]) =>
@@ -148,6 +245,9 @@ function CopyOnce({ issued, onClose }: { issued: Issued; onClose: () => void }) 
 export function AccessTokensScreen() {
   const { inventory, current } = useAccountCredentials(true);
   const identity = useAccountIdentity();
+  const changes = useSentChanges(useCoreClient());
+  const recordChange = credentialChange(changes, recordKey);
+  const writes = changes.read().filter((s) => s.home === accessKey || s.home === recordKey);
   const caller = identity.isSuccess && !identity.isFetching ? identity.data : undefined;
   // The list can lose the key, or fail to load, just after the attempt. The result stays here.
   const [keyResult, setKeyResult] = useState<KeyResult>();
@@ -159,16 +259,32 @@ export function AccessTokensScreen() {
         title="Credentials"
         subtitle="Manage access for clients and other connections."
       />
-      {shownResult?.isEnded === true ? (
+      {shownResult &&
+      recordChange?.phase === 'confirmed' &&
+      shownResult.requestId === recordChange.requestId ? (
         <p role="status" className="break-words">
           Key ended: {shownResult.name}.
         </p>
       ) : null}
-      {shownResult?.isEnded === false ? (
-        <InlineAlert
-          message={`Couldn't confirm that this key was ended: ${shownResult.name}. Its program may still use it. Try again.`}
+      {writes.map((change) => (
+        <ChangeStatus
+          key={change.key}
+          changes={changes}
+          state={
+            change.home === recordKey && change.phase === 'refused' && inventory.data
+              ? undefined
+              : change
+          }
+          refresh={() => inventory.refetch()}
+          current={
+            change.context === 'extension-key' ? (
+              <p>Its program may still use it.</p>
+            ) : change.looked ? (
+              currentList
+            ) : null
+          }
         />
-      ) : null}
+      ))}
       {inventory.isError ? (
         isAccessDenied(inventory.error) ? (
           <EmptyState
@@ -233,10 +349,24 @@ function Credentials({
   const connection = useConnection();
   const [issued, setIssued] = useState<Issued>();
   const [selection, select] = useState<Selection>();
-  const [grace, setGrace] = useState(false);
-  const [creating, setCreating] = useState(false);
-  const [lookupOwner, setLookupOwner] = useState(false);
-  const [owner, setOwner] = useState<NamedAccount | null>(null);
+  const changes = useSentChanges(client);
+  const recipient = useRecipient(caller?.userId);
+  const create = changes.forms.bind(
+    issueToken,
+    caller?.userId ?? '',
+    { revision: null, values: initialToken },
+    cache
+  );
+  const rotation = changes.forms.bind(
+    rotateToken,
+    selection?.kind === 'rotate' ? selection.item.id : '',
+    { revision: null, values: { grace: false } },
+    cache
+  );
+  const { lookupOwner, owner } = create.values;
+  const [expanded, setExpanded] = useState(false);
+  const creating =
+    expanded || create.written.some((field) => field !== 'lookupOwner' && field !== 'owner');
   const selectedOwner = admin && lookupOwner ? owner?.userId : caller?.userId;
   const tokens = inventoryTokens.filter(
     (item) => !!caller && item.record.ownerUserId === selectedOwner
@@ -246,94 +376,110 @@ function Credentials({
   const choices = tokenWorkspaceChoices(
     admission.data?.items.map(({ workspace }) => workspace) ?? []
   );
-  const refresh = async () => {
-    await Promise.all([
-      cache.invalidateQueries({ queryKey: QUERY_KEY, exact: true }),
-      cache.invalidateQueries({ queryKey: ['settings', 'my-admin-tokens'] }),
-    ]);
-  };
-  const write = useMutation({
-    retry: false,
-    mutationFn: async (action: Selection) => {
-      try {
-        if (action.kind === 'delegation') {
-          const result = await client.operations['token.set-delegation']({
-            tokenId: action.item.id,
-            enabled: action.enabled,
-          });
-          if (result.enabled !== action.enabled || result.tokenId !== action.item.id)
-            throw new Error('Unexpected delegation result.');
-          return;
-        }
-        if (action.kind === 'revoke') {
-          await client.operations['credential.revoke']({
-            kind: 'access-token',
-            id: action.item.id,
-          });
-          return;
-        }
-        if (action.kind === 'create') {
-          const { scope, forMcpClient, expiresAt, workspaceIds } = action;
-          const result = await client.operations['token.create']({
-            scope,
-            ...(action.owner ? { ownerUserId: action.owner.userId } : {}),
-            forMcpClient,
-            expiresAt,
-            workspaceIds,
-          });
-          setIssued({ token: result.token, expiresAt: result.record.expiresAt });
-        } else {
-          const result = await client.operations['token.rotate']({
-            tokenId: action.item.id,
-            graceSeconds: grace ? 86400 : 0,
-          });
-          setIssued({
-            token: result.token,
-            expiresAt: result.record.expiresAt,
-            cutoff: result.rotatedRecord.rotatedGraceExpiresAt,
-          });
-        }
-      } catch (error) {
-        if (error instanceof ApiCallError && error.status === 401)
-          void cache.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
-        throw new Error(
-          operationFailureMessage(
-            error,
-            isAccessDenied(error)
-              ? 'Access denied. Check the current account before trying again.'
-              : 'OpenKit refused the change. Check the token and its access.',
-            "We couldn't confirm the change. Check the updated list before replacing a token."
-          )
-        );
+  const state = credentialChange(changes, accessKey);
+  const record = credentialChange(changes, recordKey);
+  const unavailable = blocked || connection.failed;
+  const busy =
+    unavailable ||
+    changes.read().some((s) => (s.home === accessKey || s.home === recordKey) && held(s));
+  const empty = { values: {}, revision: null };
+  const cannotEnd = ({ kind, id }: InboundCredentialRecord) =>
+    unavailable || !changes.forms.bind(endCredential, { kind, id }, empty, cache).send;
+  const delegation = (item: Token, enabled: boolean) =>
+    changes.forms.bind(
+      delegateToken,
+      { tokenId: item.id, enabled, label: redactSecretShapedText(title(item)) },
+      empty,
+      cache
+    );
+  const cannotDelegate = (item: Token, enabled: boolean) =>
+    enabled ? busy : unavailable || !delegation(item, enabled).send;
+  function disabled(action: Selection) {
+    if (action.kind === 'revoke') return cannotEnd(action.item);
+    if (action.kind === 'delegation') return cannotDelegate(action.item, action.enabled);
+    return busy;
+  }
+  const [notice, setNotice] = useState('');
+  function settled(result?: ChangeSnapshot) {
+    if (result?.status === 401)
+      void cache.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+    if (result && result.phase !== 'confirmed') void refreshCredentials(cache);
+  }
+  function write(action: Selection) {
+    setNotice('');
+    const signal = recipient();
+    switch (action.kind) {
+      case 'delegation': {
+        const { enabled, item } = action;
+        void delegation(item, enabled)
+          .send?.(undefined, {
+            signal,
+            confirmed: (result) => {
+              if (result.enabled === enabled && result.tokenId === item.id)
+                setNotice(
+                  `${enabled ? 'Operations access granted.' : 'Operations access withdrawn.'} Recorded in Audit.`
+                );
+            },
+          })
+          .then(settled);
+        break;
       }
-    },
-    onSuccess: () => setCreating(false),
-    onSettled: refresh,
-  });
-  // A key can be ended only after the person is verified, so the result has its person.
-  const reportKey = (item: InboundCredentialRecord, isEnded: boolean) => {
-    if (caller && item.kind === 'extension-key')
-      onKeyResult({ userId: caller.userId, name: keyName(item, other), isEnded });
-  };
-  const revoke = useMutation({
-    retry: false,
-    mutationFn: async ({ kind, id }: InboundCredentialRecord) => {
-      try {
-        return await client.operations['credential.revoke']({ kind, id });
-      } catch (error) {
-        if (error instanceof ApiCallError && error.status === 401)
-          void cache.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
-        throw new Error("Couldn't confirm the change.");
-      }
-    },
-    onSuccess: (_result, item) => {
-      setReviewId(null);
-      reportKey(item, true);
-    },
-    onError: (_error, item) => reportKey(item, false),
-    onSettled: refresh,
-  });
-  const busy = blocked || connection.failed || write.isPending || revoke.isPending;
+      case 'create':
+        void create
+          .send?.(undefined, {
+            signal,
+            confirmed: (result) => {
+              setExpanded(false);
+              setIssued({ token: result.token, expiresAt: result.record.expiresAt });
+            },
+          })
+          .then(settled);
+        break;
+      case 'rotate':
+        void rotation
+          .send?.(undefined, {
+            signal,
+            confirmed: (result) =>
+              setIssued({
+                token: result.token,
+                expiresAt: result.record.expiresAt,
+                cutoff: result.rotatedRecord.rotatedGraceExpiresAt,
+              }),
+          })
+          .then(settled);
+        break;
+      case 'revoke':
+        revoke(action.item);
+        break;
+    }
+  }
+  function revoke(item: Exclude<InboundCredentialRecord, { kind: 'auth-session' }>) {
+    const { kind, id } = item;
+    const name = redactSecretShapedText(
+      item.kind === 'extension-key'
+        ? keyName(item, other)
+        : item.kind === 'access-token'
+          ? title(item)
+          : item.kind === 'nanohost-transport'
+            ? `Host ${item.record.ownerNanoHostIdentityId} · ${item.record.tokenId}`
+            : `the Worker run started ${localTime(item.issuedAt)}`
+    );
+    setNotice('');
+    void changes.forms
+      .bind(endCredential, { kind, id, name }, { revision: null, values: {} }, cache)
+      .send?.(undefined, {
+        signal: recipient(),
+        confirmed: (result, requestId) => {
+          setReviewId(null);
+          if (kind === 'access-token') setNotice('Token revoked.');
+          else if (kind === 'extension-key' && caller)
+            onKeyResult({ userId: caller.userId, name, requestId });
+          else
+            setNotice(result.status === 'ending' ? 'Connection is ending.' : 'Connection revoked.');
+        },
+      })
+      .then(settled);
+  }
   const canCreate = admin && !!caller && admission.isSuccess && !admission.isFetching;
   function scopeText(scope: OpenKitAccessTokenScope, ids: readonly string[]) {
     const targets = ids.map(
@@ -367,10 +513,13 @@ function Credentials({
   }
   const selected =
     selection &&
-    !busy &&
+    !disabled(selection) &&
     (selection.kind === 'create'
       ? canCreate &&
-        (!lookupOwner || (!!owner && selection.owner === owner)) &&
+        (!lookupOwner ||
+          (!!owner &&
+            selection.owner?.userId === owner.userId &&
+            selection.owner.name === owner.name)) &&
         selection.workspaceIds.every((id) => choices.some((choice) => choice.id === id))
       : tokens.includes(selection.item) &&
         occurrences.get(title(selection.item)) === 1 &&
@@ -420,7 +569,10 @@ function Credentials({
                     MCP.
                   </p>
                 ) : null}
-                <p>Expires {localTime(selected.expiresAt)}</p>
+                <p>
+                  Expires {selected.days === '1' ? '1 day' : `${selected.days} days`} after
+                  confirmation.
+                </p>
               </>
             ) : (
               <>
@@ -442,7 +594,10 @@ function Credentials({
                       Update the client to use the replacement. By default the old token stops
                       working immediately.
                     </p>
-                    <Switch isSelected={grace} onChange={setGrace}>
+                    <Switch
+                      isSelected={rotation.values.grace}
+                      onChange={(grace) => rotation.edit({ grace })}
+                    >
                       Allow up to 24 hours of overlap
                     </Switch>
                   </>
@@ -460,13 +615,10 @@ function Credentials({
               </Button>
               <Button
                 variant={selected.kind === 'revoke' ? 'negative' : 'accent'}
-                isDisabled={
-                  busy ||
-                  (selected.kind === 'create' && Date.parse(selected.expiresAt) <= Date.now())
-                }
+                isDisabled={disabled(selected)}
                 onPress={() => {
                   select(undefined);
-                  write.mutate(selected);
+                  write(selected);
                 }}
               >
                 {selected.kind === 'delegation'
@@ -490,13 +642,18 @@ function Credentials({
             isSelected={lookupOwner}
             isDisabled={busy}
             onChange={(value) => {
-              setLookupOwner(value);
-              setOwner(null);
+              create.edit({ lookupOwner: value, owner: null });
             }}
           >
             Choose another owner
           </Switch>
-          {lookupOwner ? <AccountLookup disabled={busy} onChange={setOwner} /> : null}
+          {lookupOwner ? (
+            <AccountLookup
+              value={owner}
+              disabled={busy}
+              onChange={(owner) => create.edit({ owner })}
+            />
+          ) : null}
         </div>
       ) : null}
       {canCreate ? (
@@ -505,27 +662,25 @@ function Credentials({
             choices={choices}
             other={lookupOwner}
             owner={owner}
-            onCancel={() => setCreating(false)}
+            draft={create}
+            onCancel={() => {
+              setExpanded(false);
+              create.discard();
+              if (lookupOwner) create.edit({ lookupOwner, owner });
+            }}
             onReview={select}
             blocked={busy}
           />
         ) : (
-          <Button size="lg" isDisabled={busy} onPress={() => setCreating(true)}>
+          <Button size="lg" isDisabled={busy} onPress={() => setExpanded(true)}>
             Create token
           </Button>
         )
       ) : null}
-      {write.isPending ? <p role="status">Updating access…</p> : null}
-      {write.isError ? <InlineAlert message={write.error.message} /> : null}
-      {write.isSuccess && write.variables.kind === 'revoke' ? (
-        <p role="status">Token revoked.</p>
+      {state?.phase === 'sending' || record?.phase === 'sending' ? (
+        <p role="status">Updating access…</p>
       ) : null}
-      {write.isSuccess && write.variables.kind === 'delegation' ? (
-        <p role="status">
-          {write.variables.enabled ? 'Operations access granted.' : 'Operations access withdrawn.'}{' '}
-          Recorded in Audit.
-        </p>
-      ) : null}
+      {notice ? <p role="status">{notice}</p> : null}
       {selectedOwner && tokens.length === 0 ? <p>No access tokens.</p> : null}
       {tokens.map((item) => {
         const record = item.record;
@@ -551,7 +706,9 @@ function Credentials({
                 {mayDelegate(item, !item.operationsDelegation.enabled) ? (
                   <Button
                     variant="secondary"
-                    isDisabled={busy || !distinguishable}
+                    isDisabled={
+                      cannotDelegate(item, !item.operationsDelegation.enabled) || !distinguishable
+                    }
                     onPress={() =>
                       select({
                         kind: 'delegation',
@@ -578,7 +735,6 @@ function Credentials({
                   variant="secondary"
                   isDisabled={busy || !distinguishable}
                   onPress={() => {
-                    setGrace(false);
                     select({ kind: 'rotate', item });
                   }}
                 >
@@ -588,7 +744,7 @@ function Credentials({
               {record.status !== 'revoked' && (owned || admin) ? (
                 <Button
                   variant="secondary"
-                  isDisabled={busy || !distinguishable}
+                  isDisabled={cannotEnd(item) || !distinguishable}
                   onPress={() => select({ kind: 'revoke', item })}
                 >
                   Revoke
@@ -601,11 +757,6 @@ function Credentials({
       {(other.length > 0 || isIncomplete) && !(admin && lookupOwner) ? (
         <section className="flex flex-col gap-3" aria-label="Other connections">
           <h2 className="font-heading text-lg font-bold">Other connections</h2>
-          {revoke.isSuccess && revoke.variables.kind !== 'extension-key' ? (
-            <p role="status">
-              {revoke.data.status === 'ending' ? 'Connection is ending.' : 'Connection revoked.'}
-            </p>
-          ) : null}
           {isIncomplete ? (
             <InlineAlert message="The keys of external programs can't be read now, so they are missing here. Everything else is complete." />
           ) : null}
@@ -623,17 +774,17 @@ function Credentials({
                 .map((item) => {
                   const reviewing = reviewId === item.id;
                   const review = () => setReviewId(reviewing ? null : item.id);
-                  const failed = revoke.isError && revoke.variables.id === item.id;
+                  const failed = record?.phase === 'refused' && record.reference === item.id;
                   if (item.kind === 'nanohost-transport')
                     return (
                       <NanoHostTokenRow
                         key={item.id}
                         item={item.record}
                         reviewing={reviewing}
-                        busy={busy || !admin}
+                        busy={cannotEnd(item) || !admin}
                         failed={failed}
                         onReview={review}
-                        onRevoke={() => revoke.mutate(item)}
+                        onRevoke={() => revoke(item)}
                       />
                     );
                   if (item.kind === 'extension-key')
@@ -643,9 +794,9 @@ function Credentials({
                         name={keyName(item, other)}
                         lastUsedAt={item.lastUsedAt}
                         reviewing={reviewing}
-                        busy={busy || !caller}
+                        busy={cannotEnd(item) || !caller}
                         onReview={review}
-                        onRevoke={() => revoke.mutate(item)}
+                        onRevoke={() => revoke(item)}
                       />
                     );
                   const unique =
@@ -671,8 +822,8 @@ function Credentials({
                       </div>
                       <Button
                         variant="secondary"
-                        isDisabled={busy || !unique || item.status === 'closing'}
-                        onPress={() => revoke.mutate(item)}
+                        isDisabled={cannotEnd(item) || !unique || item.status === 'closing'}
+                        onPress={() => revoke(item)}
                       >
                         End run
                       </Button>
@@ -687,7 +838,16 @@ function Credentials({
   );
 }
 
+type TokenDraft = {
+  client: string;
+  scope: OpenKitAccessTokenScope;
+  selected: string[];
+  days: string;
+  lookupOwner: boolean;
+  owner: NamedAccount | null;
+};
 function CreateToken({
+  draft,
   choices,
   other,
   owner,
@@ -695,6 +855,7 @@ function CreateToken({
   onCancel,
   onReview,
 }: {
+  draft: { values: TokenDraft; edit: (patch: Partial<TokenDraft>) => void };
   choices: { id: string; label: string }[];
   other: boolean;
   owner: NamedAccount | null;
@@ -702,12 +863,7 @@ function CreateToken({
   onCancel: () => void;
   onReview: (selection: Selection) => void;
 }) {
-  const [client, setClient] = useState('ordinary');
-  const [scope, setScope] = useState<OpenKitAccessTokenScope>('workspace-readonly');
-  const [selected, setSelected] = useState<string[]>([]);
-  const [days, setDays] = useState('30');
-  const [start] = useState(Date.now);
-  const expiresAt = new Date(start + Number(days) * 86400000).toISOString();
+  const { client, scope, selected, days } = draft.values;
   const admin = scope === 'server-admin';
   const targets = choices.filter((w) => selected.includes(w.id));
   const valid =
@@ -724,10 +880,13 @@ function CreateToken({
       ) : null}
       <RadioGroup
         label="Client"
+        isDisabled={blocked}
         value={client}
         onChange={(value) => {
-          setClient(value);
-          if (value === 'mcp' && admin) setScope('workspace-readonly');
+          draft.edit({
+            client: value,
+            scope: value === 'mcp' && admin ? 'workspace-readonly' : scope,
+          });
         }}
         items={[
           { id: 'ordinary', label: 'Ordinary client' },
@@ -737,8 +896,9 @@ function CreateToken({
       <p>Choosing MCP identifies the client and adds no permissions.</p>
       <RadioGroup
         label="Access"
+        isDisabled={blocked}
         value={scope}
-        onChange={(value) => setScope(value as OpenKitAccessTokenScope)}
+        onChange={(value) => draft.edit({ scope: value as OpenKitAccessTokenScope })}
         items={[
           { id: 'workspace-readonly', label: 'Selected Workspaces · Read only' },
           { id: 'workspace', label: 'Selected Workspaces · Read and write' },
@@ -760,9 +920,12 @@ function CreateToken({
           {choices.map(({ id, label }) => (
             <Switch
               key={id}
+              isDisabled={blocked}
               isSelected={selected.includes(id)}
               onChange={(checked) =>
-                setSelected(checked ? [...selected, id] : selected.filter((key) => key !== id))
+                draft.edit({
+                  selected: checked ? [...selected, id] : selected.filter((key) => key !== id),
+                })
               }
             >
               {label}
@@ -776,12 +939,12 @@ function CreateToken({
           id: String(value),
           label: value === 1 ? '1 day' : `${value} days`,
         }))}
+        isDisabled={blocked}
         value={days}
-        onChange={(value) => setDays(String(value))}
+        onChange={(value) => draft.edit({ days: String(value) })}
       />
-      <p>Expires {localTime(expiresAt)}</p>
       <div className="flex flex-wrap gap-2">
-        <Button variant="secondary" onPress={onCancel}>
+        <Button variant="secondary" isDisabled={blocked} onPress={onCancel}>
           Cancel
         </Button>
         <Button
@@ -793,7 +956,7 @@ function CreateToken({
               scope,
               workspaceIds: admin || scope === 'user' ? [] : selected,
               forMcpClient: client === 'mcp',
-              expiresAt,
+              days,
             })
           }
         >

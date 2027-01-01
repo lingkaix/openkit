@@ -1,8 +1,9 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { parse } from 'jsonc-parser';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { coreFailure } from '../../test/operation-failure';
 import type { ConfigEntityKey } from './config-draft';
 import { renderScreen } from './gateway-test-support';
 
@@ -850,9 +851,7 @@ describe('Gateway piles', () => {
     const apply = vi
       .fn()
       .mockRejectedValueOnce(
-        new ApiCallError(409, 'Provider key rotated concurrently.', {
-          code: 'config_revision_conflict',
-        })
+        await coreFailure(409, 'config_revision_conflict', 'Provider key rotated concurrently.')
       )
       .mockResolvedValueOnce({
         outcome: 'active' as const,

@@ -1,78 +1,19 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { onlineManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { onlineManager } from '@tanstack/react-query';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { CoreClientProvider } from '../../app/core-client';
-import { SURFACE_ELEMENTS } from '../../app/routes';
+import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveChange, repeatLabel, unknownOutcome } from '../../test/sent-change';
 
-const POISON = 'okt_FAKE_4';
-const RECOVERY = {
-  recovery: {
-    workspaceId: 'ws_00000000-0000-7981-ab18-24cc470147b4',
-    ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
-    administratorMembershipStatus: null,
-    registryRevision: 7,
-    secret: POISON,
-  },
-  token: POISON,
-};
-const DISABLED = {
-  user: {
-    userId: 'usr_00000000-0000-7696-8ea8-dab52c9a8217',
-    status: 'disabled',
-    disabledAt: '2026-09-14T10:00:00.000Z',
-    secret: POISON,
-  },
-  token: POISON,
-};
-
-/** The authorized Workspace selector and the three scoped operations share one session. */
-function makeClient(): CoreClient {
-  return {
-    core: { meta: async () => ({}) },
-    operations: {
-      'credential.list': vi.fn().mockResolvedValue({ items: [], canManageServerCredentials: true }),
-      'workspace.list': vi.fn().mockResolvedValue({
-        items: [
-          {
-            workspace: { id: RECOVERY.recovery.workspaceId, name: 'Research', kind: 'general' },
-            accessCause: 'administrator',
-            membershipStatus: null,
-            registryRevision: 7,
-          },
-        ],
-      }),
-      'workspace.access-recovery-read': vi.fn().mockResolvedValue(RECOVERY),
-      'workspace.access-recover': vi.fn().mockResolvedValue({
-        recovery: {
-          ...RECOVERY.recovery,
-          administratorMembershipStatus: 'active',
-          registryRevision: 8,
-        },
-      }),
-      'user.lookup': vi.fn().mockResolvedValue({
-        userId: DISABLED.user.userId,
-        displayName: 'Robin',
-        status: 'active',
-      }),
-      'user.disable': vi.fn().mockResolvedValue(DISABLED),
-    },
-  } as unknown as CoreClient;
-}
-
-/** Mount the actual registered surface without a selected Workspace. */
-function renderScreen(client: CoreClient, id = 'workspace-access-recovery') {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  return {
-    ...render(
-      <QueryClientProvider client={queryClient}>
-        <CoreClientProvider client={client}>{SURFACE_ELEMENTS[id] ?? null}</CoreClientProvider>
-      </QueryClientProvider>
-    ),
-    queryClient,
-  };
-}
+import {
+  DISABLED,
+  makeClient,
+  POISON,
+  RECOVERY,
+  renderScreen,
+} from './admin-recovery-test-support';
 
 /** Load a deliberately named fixture through the visible form. */
 async function chooseWorkspace() {
@@ -182,6 +123,65 @@ describe('Web admin recovery and user disable', () => {
     }
   });
 
+  async function findRobin(client: CoreClient) {
+    const page = renderScreen(client, 'disable-user');
+    await userEvent.type(await screen.findByLabelText('Exact display name'), 'Robin');
+    await userEvent.click(screen.getByRole('button', { name: 'Find account' }));
+    expect(await screen.findByText('Verified account · Robin')).toBeVisible();
+    return page;
+  }
+
+  it('an account that the form no longer holds is not shown as verified', async () => {
+    const client = makeClient();
+    const entered = deferred<void>();
+    const answer = deferred<typeof DISABLED>();
+    const disable = vi.mocked(client.operations['user.disable']);
+    disable.mockImplementationOnce(() => {
+      entered.resolve();
+      return answer.promise;
+    });
+    await findRobin(client);
+    await userEvent.type(screen.getByLabelText('Confirm display name'), 'Robin');
+    const send = () => screen.getByRole('button', { name: 'Disable user' });
+    expect(send()).toBeEnabled();
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(send());
+      await act(async () => {
+        await entered.promise;
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+    await screen.findByText(unknownOutcome.disable);
+    await leaveChange(userEvent);
+    expect(screen.getByText('Verified account · Robin')).toBeVisible();
+    await act(async () => answer.resolve(DISABLED));
+    await waitFor(() => expect(screen.queryByText(/Verified account/)).not.toBeInTheDocument());
+    expect(send()).toBeDisabled();
+    expect(disable).toHaveBeenCalledExactlyOnceWith({
+      targetUserId: DISABLED.user.userId,
+      requestId: expect.any(String),
+    });
+  });
+
+  it('a verified account is still shown after the page was left and opened again', async () => {
+    const client = makeClient();
+    const page = await findRobin(client);
+    page.unmount();
+    renderScreen(client, 'disable-user');
+    expect(await screen.findByText('Verified account · Robin')).toBeVisible();
+    expect(client.operations['user.lookup']).toHaveBeenCalledOnce();
+    await userEvent.type(screen.getByLabelText('Confirm display name'), 'Robin');
+    await userEvent.click(screen.getByRole('button', { name: 'Disable user' }));
+    await screen.findByText('disabled');
+    expect(client.operations['user.disable']).toHaveBeenCalledExactlyOnceWith({
+      targetUserId: DISABLED.user.userId,
+      requestId: expect.any(String),
+    });
+  });
+
   it('starts disable dry, requires matching confirmation, and projects only lifecycle fields', async () => {
     const client = makeClient();
     const { container, queryClient } = renderScreen(client, 'disable-user');
@@ -274,7 +274,9 @@ describe('Web admin recovery and user disable', () => {
         client,
         method === 'user.disable' ? 'disable-user' : 'workspace-access-recovery'
       );
-      vi.mocked(client.operations[method]).mockRejectedValueOnce(new ApiCallError(401, POISON));
+      vi.mocked(client.operations[method]).mockRejectedValueOnce(
+        await coreFailure(401, 'unauthorized', POISON)
+      );
       if (method === 'user.disable') await confirmDisable();
       else if (method === 'workspace.access-recover') {
         await loadRecovery();
@@ -295,10 +297,10 @@ describe('Web admin recovery and user disable', () => {
   );
 
   it.each(['workspace.access-recover', 'user.disable'] as const)(
-    'resets %s errors without replaying or retaining confirmation',
+    'leaves an unanswered %s without replaying or retaining confirmation',
     async (method) => {
       const client = makeClient();
-      vi.mocked(client.operations[method]).mockRejectedValueOnce(new Error(POISON));
+      vi.mocked(client.operations[method]).mockRejectedValueOnce(new TypeError(POISON));
       const { container } = renderScreen(
         client,
         method === 'user.disable' ? 'disable-user' : 'workspace-access-recovery'
@@ -308,9 +310,12 @@ describe('Web admin recovery and user disable', () => {
         await loadRecovery();
         await confirmMembership();
       }
-      await screen.findByRole('alert');
+      await screen.findByText(
+        method === 'user.disable' ? unknownOutcome.disable : unknownOutcome.restoreAccess
+      );
       expect(container.innerHTML).not.toContain(POISON);
-      await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+      expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+      await leaveChange(userEvent);
       expect(client.operations[method]).toHaveBeenCalledTimes(1);
       expect(
         screen.getByRole('button', {
@@ -322,7 +327,7 @@ describe('Web admin recovery and user disable', () => {
   it('requires a fresh revision after conflict and a new request ID for another explicit recovery', async () => {
     const client = makeClient();
     vi.mocked(client.operations['workspace.access-recover']).mockRejectedValueOnce(
-      new ApiCallError(409, POISON)
+      await coreFailure(409, 'revision_conflict', POISON)
     );
     renderScreen(client);
     await loadRecovery();

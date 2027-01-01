@@ -1,8 +1,10 @@
-import { type ConfigReadSet, sameConfigReadSet } from '@openkit/app-api-schemas';
-import { ApiCallError, createRequestId } from '@openkit/core-client';
-import { useQuery } from '@tanstack/react-query';
-import { useRef, useState } from 'react';
+import { ApiCallError } from '@openkit/core-client';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { useSentChanges } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -14,11 +16,11 @@ import {
 } from '../../primitives';
 import {
   type ConnectorInspectOutput,
-  classifyActivationError,
   type SelectedAudiences,
   safeOperationMessage,
 } from './outside-systems-model';
 import { redactSecretShapedText } from './secret-safe';
+import { useRecipient } from './setting-forms';
 
 /** Outside systems on the Server. It holds what the Server lists and nothing about a review. */
 export function useInstalledOutsideSystems() {
@@ -45,6 +47,28 @@ function formatAudiences(audiences: SelectedAudiences): string {
   return parts.length > 0 ? parts.join(', ') : 'None';
 }
 
+const disableConnector = defineForm<
+  string,
+  Record<never, never>,
+  ConnectorInspectOutput['readSet']
+>()({
+  id: 'administration.connector-disable',
+  operation: 'administration.connector-disable',
+  home: () => 'connector-disable',
+  words: (target) => `${target} was turned off`,
+  identity: (id) => [id],
+  labels: {},
+  things: (id) => [['connector-disable', id]],
+  context: (target, _, base) => ({ target, revision: base.revision.expectedRevision }),
+  refusal: 'Could not turn off that outside system.',
+  input: (entryId, _, base) => ({
+    catalogScope: { kind: 'server' },
+    entryId,
+    expectedReadSet: base.revision,
+  }),
+  refresh: async () => {},
+});
+
 /** Inspect an outside system on the Server, or turn it off. Independent of a review. */
 export function InstalledOutsideSystems({
   entryId,
@@ -59,15 +83,16 @@ export function InstalledOutsideSystems({
   const [inspectBusy, setInspectBusy] = useState(false);
   const [inspectError, setInspectError] = useState<string | null>(null);
   const [inspected, setInspected] = useState<ConnectorInspectOutput | null>(null);
-  const [disableBusy, setDisableBusy] = useState(false);
+  const changes = useSentChanges(client);
+  const form = changes.forms.bind(
+    disableConnector,
+    inspected?.entry.id ?? '',
+    inspected ? { revision: inspected.readSet, values: {} } : undefined,
+    useQueryClient()
+  );
+  const disableBusy = !form.send;
+  const recipient = useRecipient(inspected?.entry.id);
   const [disableNotice, setDisableNotice] = useState<string | null>(null);
-  const [disableUnknown, setDisableUnknown] = useState(false);
-  const disableRequestRef = useRef<{
-    readonly entryId: string;
-    readonly expectedReadSet: ConfigReadSet;
-    readonly requestId: string;
-  } | null>(null);
-
   async function handleInspectInstalled(overrideEntryId?: string) {
     const target = (overrideEntryId ?? entryId).trim();
     if (!target) {
@@ -78,21 +103,12 @@ export function InstalledOutsideSystems({
     setInspectBusy(true);
     setInspectError(null);
     setDisableNotice(null);
-    setDisableUnknown(false);
     try {
       const result = await client.operations['administration.connector-inspect']({
         catalogScope: { kind: 'server' },
         entryId: target,
       });
       setInspected(result);
-      if (
-        disableRequestRef.current &&
-        (disableRequestRef.current.entryId !== result.entry.id ||
-          !sameConfigReadSet(disableRequestRef.current.expectedReadSet, result.readSet) ||
-          !result.entry.binding?.enabled)
-      ) {
-        disableRequestRef.current = null;
-      }
     } catch (error) {
       setInspected(null);
       setInspectError(
@@ -107,70 +123,33 @@ export function InstalledOutsideSystems({
 
   async function handleDisableInstalled() {
     if (!inspected || disableBusy) return;
-    setDisableBusy(true);
-    setDisableNotice(null);
+    const target = inspected.entry.id;
     setInspectError(null);
-
-    const existing = disableRequestRef.current;
-    const requestId =
-      existing &&
-      existing.entryId === inspected.entry.id &&
-      sameConfigReadSet(existing.expectedReadSet, inspected.readSet)
-        ? existing.requestId
-        : createRequestId();
-    disableRequestRef.current = {
-      entryId: inspected.entry.id,
-      expectedReadSet: inspected.readSet,
-      requestId,
-    };
-
-    let disabledRevision: number;
-    try {
-      const result = await client.operations['administration.connector-disable']({
-        catalogScope: { kind: 'server' },
-        entryId: inspected.entry.id,
-        expectedReadSet: inspected.readSet,
-        requestId,
-      });
-      disabledRevision = result.revision;
-      disableRequestRef.current = null;
-      setDisableUnknown(false);
-    } catch (error) {
-      const kind = classifyActivationError(error);
-      if (kind === 'denied') {
-        setInspectError('Ask a Server administrator to turn off this system.');
-      } else if (kind === 'unknown') {
-        setDisableUnknown(true);
-        setInspectError(
-          'Reply lost while turning off this outside system. Inspect the system first to check whether it is already off before trying again.'
+    setDisableNotice(null);
+    await form.send?.(undefined, {
+      signal: recipient(),
+      refused: () => {
+        void handleInspectInstalled(target);
+      },
+      confirmed: async (result) => {
+        setDisableNotice(
+          `Turned off ${target} at catalog revision ${result.revision}. Later calls will stop.`
         );
-      } else {
-        disableRequestRef.current = null;
-        setInspectError(safeOperationMessage(error, 'Could not turn off that outside system.'));
-      }
-      setDisableBusy(false);
-      return;
-    }
-
-    setDisableNotice(
-      `Turned off ${inspected.entry.id} at catalog revision ${disabledRevision}. Later calls will stop.`
-    );
-    try {
-      const refreshed = await client.operations['administration.connector-inspect']({
-        catalogScope: { kind: 'server' },
-        entryId: inspected.entry.id,
-      });
-      setInspected(refreshed);
-      await installed.refetch();
-    } catch {
-      setInspectError(
-        `Turned off ${inspected.entry.id}, but OpenKit could not reload its updated details. Select Inspect system to refresh.`
-      );
-    } finally {
-      setDisableBusy(false);
-    }
+        try {
+          const fresh = await client.operations['administration.connector-inspect']({
+            catalogScope: { kind: 'server' },
+            entryId: target,
+          });
+          setInspected((previous) => (previous?.entry.id === target ? fresh : previous));
+          await installed.refetch();
+        } catch {
+          setInspectError(
+            `Turned off ${target}, but OpenKit could not reload its updated details. Select Inspect system to refresh.`
+          );
+        }
+      },
+    });
   }
-
   return (
     <Card className="flex flex-col gap-4">
       <div className="flex flex-col gap-1">
@@ -225,6 +204,33 @@ export function InstalledOutsideSystems({
         </Button>
       </div>
       {inspectError ? <InlineAlert message={inspectError} /> : null}
+      {changes
+        .read()
+        .filter((state) => state.home === 'connector-disable' && state.phase !== 'confirmed')
+        .map((state) => {
+          const reviewed = state.context as { target: string; revision: string | null } | undefined;
+          return (
+            <ChangeStatus
+              key={state.requestId}
+              changes={changes}
+              state={state}
+              allowRepeat={!connection.failed && !!reviewed}
+              refresh={reviewed ? () => handleInspectInstalled(reviewed.target) : undefined}
+              current={
+                reviewed ? (
+                  <p>
+                    {reviewed.target} · Reviewed revision {reviewed.revision}
+                  </p>
+                ) : null
+              }
+              refused={
+                state.status === 403 || state.status === 401 ? (
+                  <InlineAlert message="Ask a Server administrator to turn off this system." />
+                ) : undefined
+              }
+            />
+          );
+        })}
       {disableNotice ? (
         <p role="status" className="text-sm text-fg">
           {disableNotice}
@@ -266,7 +272,7 @@ export function InstalledOutsideSystems({
           {inspected.entry.binding?.enabled && !inspected.entry.removed ? (
             <div className="flex flex-wrap items-center gap-2 pt-1">
               <ActionButton
-                isDisabled={connection.failed || disableBusy || disableUnknown}
+                isDisabled={connection.failed || disableBusy}
                 onPress={() => void handleDisableInstalled()}
               >
                 {disableBusy ? 'Turning off…' : 'Turn off system'}

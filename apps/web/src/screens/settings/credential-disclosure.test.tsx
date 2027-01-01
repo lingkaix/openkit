@@ -1,6 +1,8 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readSentChanges } from '../../app/sent-change';
+import { repeatLabel } from '../../test/sent-change';
 import { accountAdmissionKey } from '../account/session';
 import { AT, client, Harness, queryOwner, USER, WS } from '../chat/timeline/__fixtures__/tw57fix';
 import { AccessTokensScreen } from './AccessTokensScreen';
@@ -100,9 +102,10 @@ function mount({
       {defaults ? <MyAdminAccessScreen /> : <AccessTokensScreen />}
     </Harness>
   );
-  return { create, rotate, revoke, inventory, change, setDelegation, lookup };
+  return { api, create, rotate, revoke, inventory, change, setDelegation, lookup };
 }
-function expectTransient() {
+function expectTransient(api: ReturnType<typeof mount>['api']) {
+  expect(JSON.stringify(readSentChanges(api))).not.toContain(issuedValue);
   for (const values of [cache.getMutationCache().getAll(), cache.getQueryCache().getAll()]) {
     expect(JSON.stringify(values.map((entry) => entry.state)).includes(issuedValue)).toBe(false);
   }
@@ -111,7 +114,7 @@ function expectTransient() {
 describe('Account token disclosure and authority', () => {
   it('reviews a named MCP client scope before creation and discards the value on close', async () => {
     const user = userEvent.setup();
-    const { create } = mount();
+    const { api, create } = mount();
     await user.click(await screen.findByRole('button', { name: 'Create token' }));
     await user.click(screen.getByRole('radio', { name: /Model Context Protocol/ }));
     expect(screen.queryByRole('radio', { name: 'Server administrator' })).toBeNull();
@@ -124,26 +127,29 @@ describe('Account token disclosure and authority', () => {
     await user.click(review.getByRole('button', { name: 'Confirm creation' }));
     const copy = within(await screen.findByRole('dialog', { name: 'Copy this token now' }));
     expect(copy.queryByLabelText('Issued token')).toBeNull();
-    expect(create).toHaveBeenCalledExactlyOnceWith({
-      scope: 'workspace-readonly',
-      workspaceIds: [WS],
-      forMcpClient: true,
-      expiresAt: expect.any(String),
-    });
+    expect(create).toHaveBeenCalledExactlyOnceWith(
+      {
+        scope: 'workspace-readonly',
+        workspaceIds: [WS],
+        forMcpClient: true,
+        expiresAt: expect.any(String),
+      },
+      { requestId: expect.any(String) }
+    );
     await user.click(copy.getByRole('switch', { name: 'Reveal token' }));
     expect(copy.getByLabelText('Issued token')).toBeVisible();
     await user.click(copy.getByRole('button', { name: 'Copy' }));
     expect(await copy.findByText('Copied to clipboard.')).toBeVisible();
-    expectTransient();
+    expectTransient(api);
     await user.click(copy.getByRole('button', { name: 'Done' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(document.body.innerHTML.includes(issuedValue)).toBe(false);
-    expectTransient();
+    expectTransient(api);
   });
   it('keeps the value in the dialog after a copy failure, then clears it on Escape', async () => {
     const user = userEvent.setup();
     vi.spyOn(navigator.clipboard, 'writeText').mockRejectedValue(new Error(issuedValue));
-    mount();
+    const { api } = mount();
     await user.click(await screen.findByRole('button', { name: 'Rotate' }));
     await user.click(screen.getByRole('button', { name: 'Confirm rotation' }));
     const dialog = within(await screen.findByRole('dialog', { name: 'Copy this token now' }));
@@ -155,23 +161,26 @@ describe('Account token disclosure and authority', () => {
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
     expect(document.body.innerHTML.includes(issuedValue)).toBe(false);
-    expectTransient();
+    expectTransient(api);
   });
   it.each([0, 86400])(
     'sends only the selected rotation and %i seconds of overlap',
     async (seconds) => {
       const user = userEvent.setup();
-      const { rotate } = mount();
+      const { api, rotate } = mount();
       await user.click(await screen.findByRole('button', { name: 'Rotate' }));
       if (seconds) await user.click(screen.getByRole('switch', { name: /24 hours/ }));
       expect(rotate).not.toHaveBeenCalled();
       await user.click(screen.getByRole('button', { name: 'Confirm rotation' }));
       expect(await screen.findByText(/previous token stops working/)).toBeVisible();
-      expect(rotate).toHaveBeenCalledExactlyOnceWith({
-        tokenId: record.tokenId,
-        graceSeconds: seconds,
-      });
-      expectTransient();
+      expect(rotate).toHaveBeenCalledExactlyOnceWith(
+        {
+          tokenId: record.tokenId,
+          graceSeconds: seconds,
+        },
+        { requestId: expect.any(String) }
+      );
+      expectTransient(api);
     }
   );
   it('requires confirmation before revoking an owned token without issuer authority', async () => {
@@ -182,19 +191,23 @@ describe('Account token disclosure and authority', () => {
     expect(revoke).not.toHaveBeenCalled();
     await user.click(screen.getByRole('button', { name: 'Confirm revocation' }));
     expect(await screen.findByText('Token revoked.')).toBeVisible();
-    expect(revoke).toHaveBeenCalledExactlyOnceWith({ kind: 'access-token', id: record.tokenId });
+    expect(revoke).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'access-token', id: record.tokenId },
+      { requestId: expect.any(String) }
+    );
   });
   it('checks inventory after an uncertain reply and retains no error material', async () => {
     const user = userEvent.setup();
-    const { create, inventory } = mount({ lost: true });
+    const { api, create, inventory } = mount({ lost: true });
     await user.click(await screen.findByRole('button', { name: 'Create token' }));
     await user.click(screen.getByRole('switch', { name: `Studio (${WS})` }));
     await user.click(screen.getByRole('button', { name: 'Review access' }));
     await user.click(screen.getByRole('button', { name: 'Confirm creation' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(/couldn't confirm/i);
-    expect(inventory.mock.calls.length).toBeGreaterThan(1);
+    expect(await screen.findByText("We don't know if the token was created.")).toBeVisible();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    await waitFor(() => expect(inventory.mock.calls.length).toBeGreaterThan(1));
     expect(create).toHaveBeenCalledTimes(1);
-    expectTransient();
+    expectTransient(api);
   });
   it('clears a verified owner when the selector changes and issues only for a fresh match', async () => {
     const { lookup, create } = mount();
@@ -222,13 +235,16 @@ describe('Account token disclosure and authority', () => {
     expect(dialog.getByText(/Robin/)).toBeVisible();
     await user.click(dialog.getByRole('button', { name: 'Confirm creation' }));
     await screen.findByRole('dialog', { name: 'Copy this token now' });
-    expect(create).toHaveBeenCalledExactlyOnceWith({
-      ownerUserId: 'other-user',
-      scope: 'workspace-readonly',
-      workspaceIds: [WS],
-      forMcpClient: false,
-      expiresAt: expect.any(String),
-    });
+    expect(create).toHaveBeenCalledExactlyOnceWith(
+      {
+        ownerUserId: 'other-user',
+        scope: 'workspace-readonly',
+        workspaceIds: [WS],
+        forMcpClient: false,
+        expiresAt: expect.any(String),
+      },
+      { requestId: expect.any(String) }
+    );
   });
   it.each([null, 'disabled', 'different'])(
     'refuses an unavailable or mismatched owner %s',
@@ -269,7 +285,10 @@ describe('Account token disclosure and authority', () => {
     expect(dialog.getByText(/Robin/)).toBeVisible();
     expect(revoke).not.toHaveBeenCalled();
     await user.click(dialog.getByRole('button', { name: 'Confirm revocation' }));
-    expect(revoke).toHaveBeenCalledExactlyOnceWith({ kind: 'access-token', id: record.tokenId });
+    expect(revoke).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'access-token', id: record.tokenId },
+      { requestId: expect.any(String) }
+    );
   });
   it('issues following access without freezing the current Workspace list', async () => {
     const user = userEvent.setup();
@@ -283,12 +302,15 @@ describe('Account token disclosure and authority', () => {
     expect(dialog.getByText(/current and future/)).toHaveTextContent(/accept your invitations/);
     await user.click(dialog.getByRole('button', { name: 'Confirm creation' }));
     await screen.findByRole('dialog', { name: 'Copy this token now' });
-    expect(create).toHaveBeenCalledExactlyOnceWith({
-      scope: 'user',
-      workspaceIds: [],
-      forMcpClient: false,
-      expiresAt: expect.any(String),
-    });
+    expect(create).toHaveBeenCalledExactlyOnceWith(
+      {
+        scope: 'user',
+        workspaceIds: [],
+        forMcpClient: false,
+        expiresAt: expect.any(String),
+      },
+      { requestId: expect.any(String) }
+    );
   });
   it.each([false, true])(
     'confirms the exact owner operation on an existing credential with enabled=%s',
@@ -308,10 +330,13 @@ describe('Account token disclosure and authority', () => {
         dialog.getByRole('button', { name: enabled ? 'Confirm withdrawal' : 'Confirm grant' })
       );
       expect(await screen.findByText(/Recorded in Audit/)).toBeVisible();
-      expect(setDelegation).toHaveBeenCalledExactlyOnceWith({
-        enabled: !enabled,
-        tokenId: record.tokenId,
-      });
+      expect(setDelegation).toHaveBeenCalledExactlyOnceWith(
+        {
+          enabled: !enabled,
+          tokenId: record.tokenId,
+        },
+        { requestId: expect.any(String) }
+      );
       expect(create).not.toHaveBeenCalled();
     }
   );
@@ -334,7 +359,10 @@ describe('Account token disclosure and authority', () => {
     expect(screen.getByText(/revoked/i)).toBeVisible();
     await user.click(choose);
     await waitFor(() =>
-      expect(change).toHaveBeenCalledExactlyOnceWith({ tokenId: record.tokenId })
+      expect(change).toHaveBeenCalledExactlyOnceWith(
+        { tokenId: record.tokenId },
+        { requestId: expect.any(String) }
+      )
     );
   });
 });

@@ -1,105 +1,16 @@
 import {
   AbortNanoHostTransportRotationResponseSchema,
-  HOST_FENCE_OPERATION_DEFINITIONS,
   type NanoHostTransportTokenRecord,
-  type OperationOutput,
 } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { ApiCallError } from '@openkit/core-client';
+import { focusManager } from '@tanstack/react-query';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
-import { CoreClientProvider } from '../../app/core-client';
-import { HostsScreen } from './HostsScreen';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveLabel, lookLabel, repeatLabel, unknownOutcome } from '../../test/sent-change';
 
-type Facts = OperationOutput<'nanohost.fence-read'>;
-
-const DAY_MS = 86_400_000;
-const inDays = (days: number) => new Date(Date.now() + days * DAY_MS).toISOString();
-const id = (kind: string, n: number) =>
-  `${kind}_00000000-0000-7000-8000-${String(n).padStart(12, '0')}`;
-
-const token = (n: number, change: Partial<NanoHostTransportTokenRecord> = {}) => ({
-  tokenId: id('nhtok', n),
-  ownerNanoHostIdentityId: 'host-1',
-  tokenType: 'nanohost-transport' as const,
-  scope: 'nanohost-transport' as const,
-  deploymentId: id('dep', 1),
-  status: 'active' as const,
-  issuedAt: inDays(-n),
-  expiresAt: inDays(30),
-  revokedAt: null,
-  predecessorTokenId: null,
-  rotationOverlapExpiresAt: null,
-  responsibleServerAdminActorId: id('usr', 1),
-  lastUsedAt: null,
-  lastUsedEntry: null,
-  lastUsedSource: null,
-  ...change,
-});
-
-const turn = { workspaceId: id('ws', 1), threadId: id('th', 1), turnId: id('tu', 1) };
-const none = { count: 0, items: [] };
-
-/** An answer in the form that Core promises. */
-const facts = (change: Partial<Facts> = {}): Facts =>
-  HOST_FENCE_OPERATION_DEFINITIONS['nanohost.fence-read'].outputSchema.parse({
-    hostId: 'host-1',
-    state: 'unreachable',
-    isConfigured: true,
-    lastContactAt: inDays(-1),
-    notice: null,
-    refusal: null,
-    expectedRevision: 41,
-    ends: {
-      ...{ turns: none, sandboxes: none, threadStorages: none, storagesInRemoval: none },
-      transportTokens: 1,
-    },
-    ...change,
-  });
-
-function show({
-  tokens = [token(1)],
-  canManage = true,
-  ...operations
-}: {
-  tokens?: NanoHostTransportTokenRecord[];
-  canManage?: boolean;
-  [operation: string]: unknown;
-}) {
-  const client = {
-    operations: {
-      'credential.list': vi.fn(async () => ({
-        canManageServerCredentials: canManage,
-        items: tokens.map((record) => ({
-          ...{ kind: 'nanohost-transport' as const, id: record.tokenId, record },
-        })),
-      })),
-      'nanohost.fence-read': vi.fn(async () => facts()),
-      ...operations,
-    },
-  } as unknown as CoreClient;
-  render(
-    <MemoryRouter>
-      <QueryClientProvider
-        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-      >
-        <CoreClientProvider client={client}>
-          <HostsScreen />
-        </CoreClientProvider>
-      </QueryClientProvider>
-    </MemoryRouter>
-  );
-  return client.operations as unknown as Record<string, ReturnType<typeof vi.fn>>;
-}
-
-const host = (hostId = 'host-1') => screen.findByRole('region', { name: `Host ${hostId}` });
-const press = async (name: string) => {
-  const button = await screen.findByRole('button', { name });
-  await waitFor(() => expect(button).toBeEnabled());
-  await userEvent.click(button);
-};
+import { DAY_MS, facts, host, id, inDays, none, press, show, token, turn } from './hosts.fixture';
 
 /** Opens the decision, gives the word that the machine cannot run again, and sends it. */
 async function endForGood() {
@@ -170,11 +81,14 @@ describe('What an administrator sees of the Hosts', () => {
     expect(await screen.findByText(/^NanoCore enrolled host-1/)).toHaveTextContent(
       'Start openkit-nanohost.service on its machine.'
     );
-    expect(operations['nanohost.enroll']).toHaveBeenCalledExactlyOnceWith({
-      hostId: 'host-1',
-      targetSlot: 'A',
-      expiresAt: expect.any(String),
-    });
+    expect(operations['nanohost.enroll']).toHaveBeenCalledExactlyOnceWith(
+      {
+        hostId: 'host-1',
+        targetSlot: 'A',
+        expiresAt: expect.any(String),
+      },
+      { requestId: expect.any(String) }
+    );
   });
 });
 
@@ -240,7 +154,7 @@ describe('A Host that is gone for good', () => {
         .mockResolvedValue(facts({ expectedRevision: 42 })),
       'nanohost.fence': vi
         .fn()
-        .mockRejectedValue(new ApiCallError(409, 'changed', { code: 'revision_conflict' })),
+        .mockRejectedValue(await coreFailure(409, 'revision_conflict', 'changed')),
     });
     await endForGood();
     expect(await screen.findByText(/^Nothing was ended\./)).toBeInTheDocument();
@@ -285,11 +199,11 @@ describe('A Host that is gone for good', () => {
         .mockResolvedValue({ fencedAt: inDays(0) }),
     });
     await endForGood();
-    expect(await screen.findByText(/^Nobody can say yet whether this Host/)).toBeInTheDocument();
-    await press('Send the same decision again');
+    expect(await screen.findByText(unknownOutcome.endHost)).toBeInTheDocument();
+    const first = structuredClone(operations['nanohost.fence']!.mock.calls[0]);
+    await press(repeatLabel);
     expect(await screen.findByText(/^This Host was ended for good at/)).toBeInTheDocument();
-    const [first, second] = operations['nanohost.fence']!.mock.calls;
-    expect(second).toEqual(first);
+    expect(operations['nanohost.fence']!.mock.calls).toEqual([first, first]);
   });
 });
 
@@ -325,9 +239,12 @@ describe('The Tokens of the configured Host', () => {
       within(screen.getByRole('dialog')).getByRole('button', { name: 'Replace Token' })
     );
     expect(await screen.findByText(/^NanoCore wrote the new Token/)).toHaveTextContent('slot B');
-    expect(operations['nanohost.token-rotate']).toHaveBeenCalledExactlyOnceWith({
-      tokenId: id('nhtok', 1),
-    });
+    expect(operations['nanohost.token-rotate']).toHaveBeenCalledExactlyOnceWith(
+      {
+        tokenId: id('nhtok', 1),
+      },
+      { requestId: expect.any(String) }
+    );
   });
 
   const replaced = (overlap: string) => [
@@ -365,9 +282,12 @@ describe('The Tokens of the configured Host', () => {
       await press('Keep the old Token');
       await press('End the new Token');
       expect(await screen.findByText(sentence)).toBeInTheDocument();
-      expect(operations['nanohost.token-rotation-abort']).toHaveBeenCalledExactlyOnceWith({
-        tokenId: id('nhtok', 1),
-      });
+      expect(operations['nanohost.token-rotation-abort']).toHaveBeenCalledExactlyOnceWith(
+        {
+          tokenId: id('nhtok', 1),
+        },
+        { requestId: expect.any(String) }
+      );
     }
   );
 
@@ -390,7 +310,7 @@ describe('The Tokens of the configured Host', () => {
         .mockResolvedValue(list(ended)),
       'nanohost.decommission': vi
         .fn()
-        .mockRejectedValueOnce(new ApiCallError(500, 'failed'))
+        .mockRejectedValueOnce(new TypeError('Response lost'))
         .mockResolvedValueOnce({
           identityId: 'host-1',
           revokedTokenCount: 1,
@@ -399,17 +319,36 @@ describe('The Tokens of the configured Host', () => {
     });
     await press('Sign out');
     await press('Sign the Host out');
+    expect(await screen.findByText(unknownOutcome.signOutHost)).toBeVisible();
     expect(
-      await screen.findByText(/^Nobody can say yet whether NanoCore finished signing this Host out/)
-    ).toHaveTextContent('Send sign-out again');
+      screen.getByText(
+        'Signing out again finishes ending the Tokens and clearing both credential files. Check the current Tokens first.'
+      )
+    ).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Send sign-out again' })).toBeNull();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    const firstId = operations['nanohost.decommission']!.mock.calls[0]![1].requestId;
+    await press(lookLabel);
     expect(await screen.findByText(/^Ended .* never used$/)).toBeInTheDocument();
-    await press('Send sign-out again');
+    await press(leaveLabel);
+    await press('Sign out');
+    expect(operations['nanohost.decommission']).toHaveBeenCalledTimes(1);
+    await press('Sign the Host out');
     expect(await screen.findByText(/^This Host is signed out\./)).toHaveTextContent(
       'NanoCore ended 1 Token and cleared both credential files.'
     );
     expect(operations['nanohost.decommission']).toHaveBeenCalledTimes(2);
-    expect(operations['nanohost.decommission']).toHaveBeenNthCalledWith(1, { hostId: 'host-1' });
-    expect(operations['nanohost.decommission']).toHaveBeenNthCalledWith(2, { hostId: 'host-1' });
+    expect(operations['nanohost.decommission']).toHaveBeenNthCalledWith(
+      1,
+      { hostId: 'host-1' },
+      { requestId: expect.any(String) }
+    );
+    expect(operations['nanohost.decommission']).toHaveBeenNthCalledWith(
+      2,
+      { hostId: 'host-1' },
+      { requestId: expect.any(String) }
+    );
+    expect(operations['nanohost.decommission']!.mock.calls[1]![1].requestId).not.toBe(firstId);
   });
 
   it('treats nanohost_host_mismatch as a refusal and offers no retry button for that card', async () => {
@@ -418,16 +357,17 @@ describe('The Tokens of the configured Host', () => {
     const operations = show({
       'nanohost.decommission': vi
         .fn()
-        .mockRejectedValue(
-          new ApiCallError(409, mismatchMessage, { code: 'nanohost_host_mismatch' })
-        ),
+        .mockRejectedValue(await coreFailure(409, 'nanohost_host_mismatch', mismatchMessage)),
     });
     await press('Sign out');
     await press('Sign the Host out');
     expect(await screen.findByText(mismatchMessage)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Send sign-out again' })).not.toBeInTheDocument();
-    expect(operations['nanohost.decommission']).toHaveBeenCalledExactlyOnceWith({
-      hostId: 'host-1',
-    });
+    expect(operations['nanohost.decommission']).toHaveBeenCalledExactlyOnceWith(
+      {
+        hostId: 'host-1',
+      },
+      { requestId: expect.any(String) }
+    );
   });
 });

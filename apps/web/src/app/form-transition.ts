@@ -3,7 +3,14 @@ import type { ChangeSnapshot } from './sent-change';
 
 export type Baseline<V, R> = { readonly revision: R; readonly values: V };
 export type Path = readonly string[];
-export type Rules = { overwrites?: boolean; duringSave?: 'editable' };
+export type Rules<V> = {
+  /** Include all fields that control whether an edit is shown or sent. */
+  dependsOn?: Partial<Record<keyof V, readonly (keyof V)[]>>;
+  overwrites?: boolean;
+  /** Typing a different destination can resolve a conflict with another form. */
+  editableTarget?: boolean;
+  duringSave?: 'editable';
+};
 
 type Draft<V, R> = {
   base: Baseline<V, R>;
@@ -50,6 +57,16 @@ function equal(a: unknown, b: unknown) {
   return Object.is(a, b) || hashKey([a]) === hashKey([b]);
 }
 
+// A patch names the fields the person edited. Returning one field to its
+// reviewed value releases that field only while the review is still current.
+function written<V extends object>(edits: Partial<V>, baseline: V) {
+  const result = { ...edits };
+  for (const field of Object.keys(result) as (keyof V)[]) {
+    if (equal(result[field], baseline[field])) delete result[field];
+  }
+  return Object.keys(result).length ? result : undefined;
+}
+
 // A successful write may leave the revision unchanged. Compare with the
 // server's result first. Opaque revision ids have no arithmetic ordering.
 function evidence<V, R>(seen: Baseline<V, R>, receipt: Receipt<V, R>) {
@@ -61,21 +78,22 @@ function evidence<V, R>(seen: Baseline<V, R>, receipt: Receipt<V, R>) {
     : 'different';
 }
 
-export function reservation<V, R>(record: FormRecord<V, R>) {
-  return record.active ?? record.pending?.[0]?.attempt;
-}
-
 export function viewOf<V extends object, R>(
   record: FormRecord<V, R>,
-  rules: Rules,
+  rules: Rules<V>,
   blocked: boolean,
   older = false
 ) {
   const { current, draft, active } = record;
   const behind = !!record.pending?.length;
   const base = active?.base ?? (rules.overwrites ? draft?.base : current) ?? draft?.base ?? current;
+  // Keep the reviewed base for the conflict choice. Only the sent attempt
+  // and its pending receipt supply a whole frozen body to the display.
+  const sent = active ?? record.pending?.find((r) => r.attempt === draft?.follows)?.attempt;
   const values =
-    active && !draft?.typed ? active.values : ({ ...base?.values, ...draft?.edits } as V);
+    sent && !draft?.typed
+      ? sent.values
+      : ({ ...(sent?.values ?? current?.values ?? base?.values), ...draft?.edits } as V);
   const differs = !!(
     rules.overwrites &&
     draft &&
@@ -96,9 +114,13 @@ export function viewOf<V extends object, R>(
             : !current
               ? 'waiting'
               : 'ready';
-  const locked = !!active || blocked || behind || older;
+  const fixedBlock = blocked && !rules.editableTarget;
+  const locked = !!active || fixedBlock || behind || older;
   const editable =
-    !!base && !older && !blocked && (!locked || (rules.duringSave === 'editable' && !record.lost));
+    !!base &&
+    !older &&
+    !fixedBlock &&
+    (!locked || (rules.duringSave === 'editable' && !record.lost));
   return {
     base: older && !active ? undefined : base,
     values,
@@ -116,7 +138,7 @@ export function viewOf<V extends object, R>(
 export function transition<V extends object, R>(
   record: FormRecord<V, R>,
   event: Event<V, R>,
-  rules: Rules,
+  rules: Rules<V>,
   blocked = false
 ): FormRecord<V, R> {
   const { active, draft, current } = record;
@@ -168,7 +190,7 @@ export function transition<V extends object, R>(
         lost: false,
         draft: {
           base: view.base,
-          edits: draft?.edits ?? (rules.overwrites ? view.values : {}),
+          edits: draft?.edits ?? {},
           follows: attempt,
         },
       };
@@ -176,16 +198,22 @@ export function transition<V extends object, R>(
     case 'lost':
       return active === event.attempt ? { ...record, lost: true } : record;
     case 'leave':
-      return active && record.lost ? { ...record, active: undefined, lost: false } : record;
-    case 'refused':
-      if (active !== event.attempt || record.lost) return record;
+    case 'refused': {
+      if (!active) return record;
+      if (event.kind === 'refused' ? active !== event.attempt || record.lost : !record.lost)
+        return record;
+      const retained = draft && Object.keys(draft.edits).length ? draft : undefined;
       return {
         ...record,
         active: undefined,
         lost: false,
-        conflict: !!rules.overwrites && event.conflict,
-        draft: draft && { base: draft.base, edits: draft.edits },
+        conflict: !!retained && !!rules.overwrites && event.kind === 'refused' && event.conflict,
+        draft:
+          event.kind === 'refused' && retained
+            ? { base: retained.base, edits: retained.edits }
+            : retained,
       };
+    }
     case 'confirmed': {
       // A new note or reason is consumed on acceptance. A saved value stays
       // visible until the corresponding read catches up, even after Leave.
@@ -200,38 +228,38 @@ export function transition<V extends object, R>(
     case 'edit': {
       const view = viewOf(record, rules, blocked);
       if (!view.editable || !view.base) return record;
-      const edits = { ...draft?.edits, ...event.patch };
-      if (
-        !view.locked &&
-        view.phase === 'ready' &&
-        rules.overwrites &&
-        equal({ ...view.base.values, ...edits }, view.base.values)
-      )
-        return { ...record, draft: undefined };
+      const patch = { ...draft?.edits, ...event.patch };
+      const edits =
+        rules.overwrites && view.phase === 'ready' ? written<V>(patch, view.base.values) : patch;
+      if (!edits) return { ...record, draft: undefined };
+      // Capture the displayed choice after removing edits that returned to base.
+      // A choice made in this same patch takes precedence over the previous view.
+      if (rules.dependsOn) {
+        for (const field of Object.keys(edits) as (keyof V)[]) {
+          for (const control of rules.dependsOn[field] ?? []) {
+            edits[control] = Object.hasOwn(patch, control) ? patch[control] : view.values[control];
+          }
+        }
+      }
       const follows =
         active ?? record.pending?.find((r) => !r.late && r.attempt === draft?.follows)?.attempt;
       return { ...record, draft: { base: view.base, edits, follows, typed: true } };
     }
     case 'discard':
-      return blocked || reservation(record)
+      return viewOf(record, rules, blocked).locked
         ? record
         : { ...record, draft: undefined, conflict: false, reading: undefined };
     case 'keep':
-    case 'take':
-      if (
-        blocked ||
-        reservation(record) ||
-        !current ||
-        !draft ||
-        !viewOf(record, rules, false).differs
-      )
-        return record;
+    case 'take': {
+      const view = viewOf(record, rules, blocked);
+      if (view.locked || !current || !draft || !view.differs) return record;
       return {
         ...record,
         conflict: false,
         reading: undefined,
         draft: { base: current, edits: event.kind === 'take' ? event.values : draft.edits },
       };
+    }
     case 'retry-read':
       return { ...record, reading: 'loading' };
     case 'read-failed':

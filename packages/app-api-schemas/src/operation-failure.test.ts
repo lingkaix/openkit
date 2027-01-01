@@ -4,6 +4,12 @@ import { projectOperationFailure } from './index.js';
 describe('operation failures', () => {
   it.each([
     [409, 'target_missing', 'Choose another recipient.'],
+    [409, 'nanohost_host_mismatch', 'Compare the Host with the server configuration.'],
+    [
+      409,
+      'channel_text_archived',
+      'This Workspace is archived and still holds message text. Open the Workspace again, then close the pair.',
+    ],
     [429, 'temporarily_unavailable', 'Wait a minute.'],
     [503, 'scheduler_unavailable', 'Nothing was started.'],
     [503, 'provider_subscription_provider_unanswered', 'Wait and try later.'],

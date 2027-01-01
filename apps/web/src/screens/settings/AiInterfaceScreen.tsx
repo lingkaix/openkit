@@ -3,13 +3,17 @@ import {
   ProviderApiKeyProfileIdSchema,
   type ProviderSubscriptionResetResponse,
 } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { operationFailure, operationFailureMessage } from '../../app/operation-failure';
+import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
+import { operationFailure } from '../../app/operation-failure';
+import { held, useChangeResult, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -28,15 +32,21 @@ import {
 } from '../../primitives';
 import {
   ActivationNotices,
+  type ConfigApplyResult,
+  type ConfigBundleApplyResult,
+  type ConfigReadSet,
   type ConfigSource,
+  ConfigurationNotices,
+  type ConfigWrite,
   configKeyId,
+  externalErasureNotice,
   formatConfigDocument,
+  prepareBundle,
+  prepareDocument,
   readConfigSources,
-  SettingsChangeNotices,
-  type SettingsChangeReviewInput,
   serverConfigKey,
-  UnfinishedSettingsChangeError,
-  useSettingsChange,
+  subscriptionKey,
+  subscriptionTargets,
   useSubscriptionCreationBase,
 } from './config-draft';
 import {
@@ -64,6 +74,7 @@ import {
   usedByLabels,
 } from './GatewayConfiguration';
 import { projectSafeValue, providerSubscriptionAccountStatusLabel } from './secret-safe';
+import { useRecipient } from './setting-forms';
 
 type SubscriptionProviderId = ConnectedAppProviderRow['subscriptionProviderId'];
 type ProviderSubscriptionAccount = Awaited<
@@ -106,6 +117,7 @@ function isProviderVaultLocked(error: unknown): boolean {
  */
 export function AiInterfaceScreen() {
   const client = useCoreClient();
+  const changes = useSentChanges(client);
   const queryClient = useQueryClient();
   const { failed: disconnected } = useConnection();
   const [initialAccountsObserved, setInitialAccountsObserved] = useState(false);
@@ -300,6 +312,7 @@ export function AiInterfaceScreen() {
         }
       />
 
+      <EarlierChanges changes={changes} home={accountHome} refresh={onAccountsChanged} />
       {inventory.kind === 'loading' ? (
         <Skeleton lines={6} />
       ) : adminDenied ? (
@@ -448,6 +461,8 @@ export function AiInterfaceScreen() {
             disconnected ||
             adminDenied ||
             inventory.kind !== 'observed' ||
+            inventory.retained ||
+            accountLists.some((query) => query.kind !== 'observed' || query.retained) ||
             diagnostics.kind !== 'observed' ||
             diagnostics.retained
           }
@@ -483,6 +498,19 @@ function GatewayPiles({
   onAccountsChanged: () => void;
   onAccessDenied: (providerId: SubscriptionProviderId, slot: string) => void;
 }) {
+  const [removals, setRemovals] = useState<{ id: string; message: string }[]>([]);
+  function removed(name: string, result: ConfigApplyResult) {
+    const detail = result.externalErasure
+      ? externalErasureNotice(result.externalErasure).text
+      : result.replayed
+        ? "We don't know if its saved API key was erased. Check the Vault."
+        : '';
+    const id = result.key.instanceId;
+    setRemovals((rows) => [
+      ...rows.filter((row) => row.id !== id),
+      { id, message: [`${name} was removed.`, detail].filter(Boolean).join(' ') },
+    ]);
+  }
   const [refusals, setRefusals] = useState<ProviderWriteRefusal[]>([]);
   function setRefusal(providerId: string, message: ProviderWriteRefusal['message'] | null) {
     setRefusals((current) => {
@@ -493,18 +521,33 @@ function GatewayPiles({
   }
   const registry = diagnostics?.providers.registry;
   return (
-    <ProviderWriteFeedback.Provider value={{ refusals, setRefusal }}>
+    <ProviderWriteFeedback.Provider value={{ refusals, setRefusal, removed }}>
+      {removals.map((row) => (
+        <InlineAlert
+          key={row.id}
+          variant="notice"
+          message={row.message}
+          action={
+            <Button
+              variant="secondary"
+              size="sm"
+              onPress={() => setRemovals((rows) => rows.filter((item) => item !== row))}
+            >
+              Dismiss
+            </Button>
+          }
+        />
+      ))}
       {refusals.map((row) =>
         registry?.some((profile) => profile.id === row.providerId) ? null : (
           <InlineAlert key={row.providerId} message={row.message} />
         )
       )}
-      <SettingsChangeNotices
+      <ConfigurationNotices
         client={client}
         scope="gateway"
         disconnected={disconnected}
-        onCommitted={() => onProfilesChanged()}
-        onProviderReloaded={onProfilesChanged}
+        onChanged={onProfilesChanged}
       />
       <GatewayConfiguration
         client={client}
@@ -715,8 +758,138 @@ function SubscriptionAccounts({
   );
 }
 
-const accountChangeUnknown =
-  "Couldn't confirm the change. Check the account status before trying again.";
+const accountHome = 'subscription-accounts';
+type AccountTarget = {
+  subscriptionProviderId: SubscriptionProviderId;
+  accountSlotId: string;
+  name: string;
+};
+const accountId = (t: AccountTarget) => subscriptionKey(t.subscriptionProviderId, t.accountSlotId);
+const accountInput = ({ subscriptionProviderId, accountSlotId }: AccountTarget) => ({
+  subscriptionProviderId,
+  accountSlotId,
+});
+const accountScope = {
+  home: () => accountHome,
+  identity: (t: AccountTarget) => [accountId(t)],
+  reference: accountId,
+  things: (t: AccountTarget) => [[accountId(t)]],
+  labels: {},
+  refresh: async () => {},
+};
+const createAccount = defineForm<
+  SubscriptionProviderId,
+  { slotId: string; displayName: string },
+  ConfigReadSet | undefined
+>()({
+  id: 'provider-subscription.account-create',
+  editableTarget: true,
+  operation: 'provider-subscription.account-create',
+  words: 'the account slot was created',
+  refusal: "Couldn't create that account slot.",
+  home: () => accountHome,
+  identity: (p) => [p],
+  things: (p, v) => subscriptionTargets(p, v.slotId.trim()),
+  labels: { slotId: 'Account slot', displayName: 'Account name' },
+  input: (p, v, base) => {
+    if (!base.revision) throw new Error('Check the current account slot.');
+    return {
+      subscriptionProviderId: p,
+      accountSlotId: v.slotId.trim(),
+      ...(v.displayName.trim() ? { displayName: v.displayName.trim() } : {}),
+      expectedReadSet: base.revision,
+    };
+  },
+  refresh: async () => {},
+});
+const renameAccount = defineForm<
+  AccountTarget,
+  { displayName: string },
+  ConnectedAppRow['readSet']
+>()({
+  ...accountScope,
+  id: 'provider-subscription.account-update',
+  operation: 'provider-subscription.account-update',
+  words: (t) => `the name for ${t.name} was saved`,
+  refusal: "Couldn't rename this account.",
+  overwrites: true,
+  labels: { displayName: 'Account display name' },
+  input: (t, v, b) => ({
+    ...accountInput(t),
+    displayName: v.displayName.trim(),
+    expectedReadSet: b.revision,
+  }),
+  refresh: (cache, t) =>
+    cache.invalidateQueries({
+      queryKey: [...settingsKeys.aiInterface, 'status', t.subscriptionProviderId, t.accountSlotId],
+    }),
+});
+const loginStart = defineForm<AccountTarget, Record<never, never>, null>()({
+  ...accountScope,
+  id: 'provider-subscription.login-start',
+  operation: 'provider-subscription.login-start',
+  words: (t) => `sign-in for ${t.name} started`,
+  refusal: "Couldn't start login.",
+  input: (t) => ({ ...accountInput(t), mode: 'device_code' }),
+});
+const loginCancel = defineForm<
+  AccountTarget & { interactionId: string },
+  Record<never, never>,
+  null
+>()({
+  ...accountScope,
+  id: 'provider-subscription.login-cancel',
+  operation: 'provider-subscription.login-cancel',
+  words: (t) => `sign-in for ${t.name} was cancelled`,
+  refusal: "Couldn't cancel login.",
+  input: (t) => ({ ...accountInput(t), interactionId: t.interactionId }),
+});
+const logoutAccount = defineForm<AccountTarget, Record<never, never>, null>()({
+  ...accountScope,
+  id: 'provider-subscription.account-logout',
+  operation: 'provider-subscription.account-logout',
+  words: (t) => `${t.name} was logged out`,
+  refusal: "Couldn't log out this account.",
+  input: accountInput,
+});
+const deleteAccount = defineForm<AccountTarget, Record<never, never>, ConnectedAppRow['readSet']>()(
+  {
+    ...accountScope,
+    id: 'provider-subscription.account-delete',
+    operation: 'provider-subscription.account-delete',
+    words: (t) => `${t.name} was removed`,
+    refusal: "Couldn't remove this account.",
+    input: (t, _, base) => ({ ...accountInput(t), expectedReadSet: base.revision }),
+  }
+);
+const codexChange = defineForm<
+  AccountTarget & { field: keyof CodexSubscriptionSettings },
+  { selected: boolean },
+  ConnectedAppRow['readSet']
+>()({
+  ...accountScope,
+  id: 'provider-subscription.codex-settings',
+  operation: 'provider-subscription.codex-settings',
+  words: 'the Codex settings were saved',
+  refusal: "Couldn't update Codex settings.",
+  overwrites: true,
+  identity: (t) => [accountId(t), t.field],
+  labels: { selected: 'Selected' },
+  input: (t, v, b) => ({
+    ...accountInput(t),
+    subscriptionProviderId: 'openai-codex',
+    settings: { [t.field]: v.selected },
+    expectedReadSet: b.revision,
+  }),
+});
+const resetAccount = defineForm<AccountTarget, Record<never, never>, null>()({
+  ...accountScope,
+  id: 'provider-subscription.account-use-reset',
+  operation: 'provider-subscription.account-use-reset',
+  words: 'a banked reset was used',
+  refusal: "Couldn't use a Codex reset.",
+  input: (t) => ({ ...accountInput(t), subscriptionProviderId: 'openai-codex' }),
+});
 
 /** Account list and slot controls for one subscription provider. */
 function ProviderAccounts({
@@ -732,8 +905,18 @@ function ProviderAccounts({
   onAccountsChanged: () => void;
   onAccessDenied: (providerId: SubscriptionProviderId, slot: string) => void;
 }) {
-  const [slotId, setSlotId] = useState('');
-  const [displayName, setDisplayName] = useState('');
+  const changes = useSentChanges(client);
+  const cache = useQueryClient();
+  const recipient = useRecipient(provider.subscriptionProviderId);
+  const initial = { slotId: '', displayName: '' };
+  const creationDraft = changes.forms.bind(
+    createAccount,
+    provider.subscriptionProviderId,
+    { values: initial, revision: undefined },
+    cache
+  );
+  const creation = creationDraft.state;
+  const { slotId, displayName } = creationDraft.values;
   const headingId = `provider-${provider.subscriptionProviderId}`;
   const slotReview = useSubscriptionCreationBase(
     client,
@@ -741,17 +924,6 @@ function ProviderAccounts({
     slotId.trim(),
     !disconnected
   );
-  const create = useMutation({
-    mutationFn: (
-      input: Parameters<CoreClient['operations']['provider-subscription.account-create']>[0]
-    ) => client.operations['provider-subscription.account-create'](input),
-    onSuccess: () => {
-      setSlotId('');
-      setDisplayName('');
-      onAccountsChanged();
-    },
-  });
-
   return (
     <section
       className="flex min-w-0 w-full flex-col gap-2"
@@ -783,6 +955,7 @@ function ProviderAccounts({
           ))}
         </div>
       )}
+      <ChangeStatus changes={changes} state={creation} refresh={onAccountsChanged} />
       <details className="min-w-0 w-full">
         <summary className="cursor-pointer text-sm font-medium text-fg">Add account slot</summary>
         <div className="mt-3 flex min-w-0 w-full flex-col gap-3">
@@ -790,30 +963,21 @@ function ProviderAccounts({
             className="min-w-0 w-full"
             label="Account slot id"
             value={slotId}
-            onChange={setSlotId}
-            isDisabled={disconnected || create.isPending}
+            onChange={(slotId) => creationDraft.edit({ slotId })}
+            isDisabled={disconnected || held(creation)}
           />
           <TextField
             className="min-w-0 w-full"
             label="Display name"
             value={displayName}
-            onChange={setDisplayName}
-            isDisabled={disconnected || create.isPending}
+            onChange={(displayName) => creationDraft.edit({ displayName })}
+            isDisabled={disconnected || held(creation)}
           />
+          <BlockedBy change={creationDraft.by} />
           {slotReview.isError ? (
             <InlineAlert
               message="Could not confirm an available account slot."
               onRetry={() => void slotReview.refetch()}
-            />
-          ) : null}
-          {create.isError ? (
-            <InlineAlert
-              message={operationFailureMessage(
-                create.error,
-                "Couldn't create that account slot.",
-                accountChangeUnknown
-              )}
-              onRetry={() => create.mutate(create.variables!)}
             />
           ) : null}
           <div className="flex min-w-0 w-full flex-wrap justify-end gap-2">
@@ -821,18 +985,20 @@ function ProviderAccounts({
               size="sm"
               isDisabled={
                 disconnected ||
-                create.isPending ||
+                !creationDraft.send ||
                 !slotId.trim() ||
                 !slotReview.isSuccess ||
                 slotReview.isFetching
               }
               onPress={() =>
-                create.mutate({
-                  subscriptionProviderId: provider.subscriptionProviderId,
-                  accountSlotId: slotId.trim(),
-                  ...(displayName.trim() ? { displayName: displayName.trim() } : {}),
-                  expectedReadSet: slotReview.data!,
-                })
+                void changes.forms
+                  .bind(
+                    createAccount,
+                    provider.subscriptionProviderId,
+                    { values: initial, revision: slotReview.data },
+                    cache
+                  )
+                  .send?.(undefined, { signal: recipient(), confirmed: onAccountsChanged })
               }
             >
               Create account slot
@@ -867,10 +1033,6 @@ function AccountControls({
   diagnosticsRetained?: boolean;
 }) {
   const queryClient = useQueryClient();
-  const [renameDraft, setRenameDraft] = useState<{
-    displayName: string;
-    expectedReadSet: ConnectedAppRow['readSet'];
-  } | null>(null);
   const [costsOpen, setCostsOpen] = useState(false);
   const statusKey = [
     ...settingsKeys.aiInterface,
@@ -893,7 +1055,17 @@ function AccountControls({
     },
     { scope: { kind: 'server' }, staleAfterMs: PROVIDER_OBSERVATION_STALE_AFTER_MS }
   );
-  const statusData = status.kind === 'observed' ? status.data : undefined;
+  const [started, setStarted] = useState<{
+    account: ProviderSubscriptionAccount;
+    version: number;
+  }>();
+  const version = queryClient.getQueryState(statusKey)?.dataUpdateCount ?? 0;
+  const statusData =
+    started && started.version === version && status.kind === 'observed'
+      ? started.account
+      : status.kind === 'observed'
+        ? status.data
+        : undefined;
   const quotaKey = [...settingsKeys.aiInterface, 'quota', providerId, account.accountSlotId];
   const quotaRead = useObservedQuery(
     {
@@ -913,7 +1085,6 @@ function AccountControls({
       : quotaData
   )[0]!.accounts[0]!;
   const live = overlayConnectedAppAccount(quotaAccount, statusData);
-  const displayName = renameDraft?.displayName ?? live.displayName;
   const establishedStatusObserved = useRef(false);
   useEffect(() => {
     if (status.kind === 'observed' && status.data.status !== 'pending')
@@ -935,89 +1106,40 @@ function AccountControls({
 
   const previousStatus = useRef(live.status);
   useEffect(() => {
+    if (!statusData) return;
     if (previousStatus.current === 'pending' && live.status !== 'pending') onAccountsChanged();
     previousStatus.current = live.status;
-  }, [live.status, onAccountsChanged]);
+  }, [statusData, live.status, onAccountsChanged]);
 
-  const rename = useMutation({
-    mutationFn: (draft: NonNullable<typeof renameDraft>) =>
-      client.operations['provider-subscription.account-update']({
-        subscriptionProviderId: providerId,
-        accountSlotId: account.accountSlotId,
-        displayName: draft.displayName.trim(),
-        expectedReadSet: draft.expectedReadSet,
-      }),
-    onSuccess: (next) => {
-      setRenameDraft(null);
+  const changes = useSentChanges(client);
+  const key = subscriptionKey(providerId, account.accountSlotId);
+  const state = changes.read().findLast((s) => s.home === accountHome && s.reference === key);
+  const recipient = useRecipient(key);
+  const slot = {
+    subscriptionProviderId: providerId,
+    accountSlotId: account.accountSlotId,
+    name: live.displayName,
+  };
+  const rename = changes.forms.bind(
+    renameAccount,
+    slot,
+    { values: { displayName: live.displayName }, revision: live.readSet },
+    queryClient
+  );
+  const busy = disconnected || held(state) || !!rename.by;
+  const { displayName } = rename.values;
+  const empty = { values: {}, revision: null };
+  // A replacement cache can have the same slot key after leaving this page.
+  const statusQuery = queryClient.getQueryCache().find({ queryKey: statusKey, exact: true });
+  function publishAccount(next: ProviderSubscriptionAccount) {
+    if (
+      statusQuery &&
+      statusQuery.state.dataUpdateCount === version &&
+      statusQuery === queryClient.getQueryCache().find({ queryKey: statusKey, exact: true })
+    )
       queryClient.setQueryData(statusKey, next);
-      onAccountsChanged();
-    },
-  });
-  const remove = useMutation({
-    mutationFn: (expectedReadSet: ConnectedAppRow['readSet']) =>
-      client.operations['provider-subscription.account-delete']({
-        expectedReadSet,
-        subscriptionProviderId: providerId,
-        accountSlotId: account.accountSlotId,
-      }),
-    onSuccess: onAccountsChanged,
-  });
-  const login = useMutation({
-    onMutate: () => queryClient.getQueryCache().find({ queryKey: statusKey, exact: true }),
-    mutationFn: () =>
-      client.operations['provider-subscription.login-start']({
-        subscriptionProviderId: providerId,
-        accountSlotId: account.accountSlotId,
-        mode: 'device_code',
-      }),
-    onSuccess: (next, _variables, origin) => {
-      // Account transitions remove this query; late responses cannot populate its replacement.
-      if (
-        origin &&
-        queryClient.getQueryCache().find({ queryKey: statusKey, exact: true }) === origin
-      )
-        queryClient.setQueryData(statusKey, next);
-      onAccountsChanged();
-    },
-  });
-  const cancel = useMutation({
-    onMutate: () => queryClient.getQueryCache().find({ queryKey: statusKey, exact: true }),
-    mutationFn: () =>
-      client.operations['provider-subscription.login-cancel']({
-        subscriptionProviderId: providerId,
-        accountSlotId: account.accountSlotId,
-        interactionId: live.interactionId as string,
-      }),
-    onSuccess: (next, _variables, origin) => {
-      if (
-        origin &&
-        queryClient.getQueryCache().find({ queryKey: statusKey, exact: true }) === origin
-      )
-        queryClient.setQueryData(statusKey, next);
-      onAccountsChanged();
-    },
-  });
-  const logout = useMutation({
-    onMutate: () => queryClient.getQueryCache().find({ queryKey: statusKey, exact: true }),
-    mutationFn: () =>
-      client.operations['provider-subscription.account-logout']({
-        subscriptionProviderId: providerId,
-        accountSlotId: account.accountSlotId,
-      }),
-    onSuccess: (next, _variables, origin) => {
-      if (
-        origin &&
-        queryClient.getQueryCache().find({ queryKey: statusKey, exact: true }) === origin
-      )
-        queryClient.setQueryData(statusKey, next);
-      queryClient.removeQueries({
-        queryKey: [...settingsKeys.aiInterface, 'auto-topup', providerId, account.accountSlotId],
-        exact: true,
-      });
-      queryClient.removeQueries({ queryKey: quotaKey, exact: true });
-      onAccountsChanged();
-    },
-  });
+  }
+
   const quota = useMutation({
     mutationFn: async () => {
       const result = await quotaRead.refetch({ throwOnError: true });
@@ -1095,6 +1217,27 @@ function AccountControls({
             />
           </>
         ) : null}
+        {state ? (
+          <ChangeStatus
+            changes={changes}
+            state={state}
+            refresh={() => status.refetch()}
+            current={
+              state.looked && statusData ? <p>Account status: {statusLabel.label}.</p> : null
+            }
+            refused={
+              state.code === 'config_revision_conflict' ? (
+                <InlineAlert
+                  message="This account changed. Review its current settings."
+                  onRetry={() => {
+                    if (state.key !== rename.key) changes.dismiss(state.key);
+                    void status.refetch();
+                  }}
+                />
+              ) : undefined
+            }
+          />
+        ) : null}
         {status.kind === 'denied' ? (
           <InlineAlert
             message={dependencyMessage(status.error, 'login status')}
@@ -1134,8 +1277,7 @@ function AccountControls({
                 client={client}
                 disconnected={disconnected}
                 providerId={providerId}
-                statusKey={statusKey}
-                onAccountSnapshot={(next) => queryClient.setQueryData(statusKey, next)}
+                onAccountSnapshot={publishAccount}
                 onAccountsChanged={onAccountsChanged}
                 onQuotaRefresh={() => quota.mutate()}
                 onStatusRefresh={() => void status.refetch()}
@@ -1194,26 +1336,6 @@ function AccountControls({
                 onRetry={() => void quotaRead.refetch()}
               />
             ) : null}
-            {login.isError ? (
-              <InlineAlert
-                message={operationFailureMessage(
-                  login.error,
-                  "Couldn't start login.",
-                  accountChangeUnknown
-                )}
-                onRetry={() => login.mutate()}
-              />
-            ) : null}
-            {cancel.isError ? (
-              <InlineAlert
-                message={operationFailureMessage(
-                  cancel.error,
-                  "Couldn't cancel login.",
-                  accountChangeUnknown
-                )}
-                onRetry={() => cancel.mutate()}
-              />
-            ) : null}
             {quota.isError ? (
               <InlineAlert
                 message={dependencyMessage(quota.error, "Couldn't refresh quota.")}
@@ -1241,8 +1363,18 @@ function AccountControls({
                 <Button
                   size="sm"
                   variant="secondary"
-                  isDisabled={disconnected || cancel.isPending || !live.interactionId}
-                  onPress={() => cancel.mutate()}
+                  isDisabled={busy || !live.interactionId}
+                  onPress={() =>
+                    live.interactionId &&
+                    void changes.forms
+                      .bind(
+                        loginCancel,
+                        { ...slot, interactionId: live.interactionId },
+                        empty,
+                        queryClient
+                      )
+                      .send?.(undefined, { signal: recipient(), confirmed: onAccountsChanged })
+                  }
                 >
                   Cancel login
                 </Button>
@@ -1252,8 +1384,19 @@ function AccountControls({
                 live.status === 'unavailable' ? (
                 <Button
                   size="sm"
-                  isDisabled={disconnected || login.isPending}
-                  onPress={() => login.mutate()}
+                  isDisabled={busy}
+                  onPress={() =>
+                    void changes.forms
+                      .bind(loginStart, slot, empty, queryClient)
+                      .send?.(undefined, {
+                        signal: recipient(),
+                        confirmed: (account) => {
+                          if (queryClient.getQueryState(statusKey)?.dataUpdateCount === version)
+                            setStarted({ account, version });
+                          onAccountsChanged();
+                        },
+                      })
+                  }
                 >
                   {rejectedLogin ? 'Sign in again' : 'Start login'}
                 </Button>
@@ -1336,66 +1479,33 @@ function AccountControls({
                 {live.quotaAccountObservedAt ? (
                   <QuotaInstant label="Account checked" value={live.quotaAccountObservedAt} />
                 ) : null}
+                <BlockedBy change={rename.by} />
+                <DraftConflictNotice
+                  form={rename}
+                  label="Review account name"
+                  currentText={live.displayName}
+                  draftText={displayName}
+                />
                 <TextField
                   className="min-w-0 w-full"
                   label="Account display name"
                   value={displayName}
-                  onChange={(name) =>
-                    setRenameDraft((prev) => ({
-                      displayName: name,
-                      expectedReadSet: prev?.expectedReadSet ?? live.readSet,
-                    }))
-                  }
-                  isDisabled={disconnected}
+                  onChange={(name) => rename.edit({ displayName: name })}
+                  isDisabled={busy}
                 />
-                {rename.isError ? (
-                  <InlineAlert
-                    message={operationFailureMessage(
-                      rename.error,
-                      "Couldn't rename this account.",
-                      accountChangeUnknown
-                    )}
-                    onRetry={() => {
-                      if (isAccountReviewConflict(rename.error)) {
-                        setRenameDraft(null);
-                        rename.reset();
-                        void status.refetch();
-                      } else rename.mutate(rename.variables!);
-                    }}
-                  />
-                ) : null}
-                {remove.isError ? (
-                  <InlineAlert
-                    message={operationFailureMessage(
-                      remove.error,
-                      "Couldn't delete this account.",
-                      accountChangeUnknown
-                    )}
-                    onRetry={() => {
-                      if (isAccountReviewConflict(remove.error)) {
-                        remove.reset();
-                        void status.refetch();
-                      } else remove.mutate(remove.variables!);
-                    }}
-                  />
-                ) : null}
-                {logout.isError ? (
-                  <InlineAlert
-                    message={operationFailureMessage(
-                      logout.error,
-                      "Couldn't log out this account.",
-                      accountChangeUnknown
-                    )}
-                    onRetry={() => logout.mutate()}
-                  />
-                ) : null}
                 <div className="flex min-w-0 w-full flex-wrap gap-2">
                   <Button
                     size="sm"
                     variant="secondary"
-                    isDisabled={disconnected || rename.isPending || !displayName.trim()}
+                    isDisabled={busy || !rename.send || !displayName.trim()}
                     onPress={() =>
-                      rename.mutate(renameDraft ?? { displayName, expectedReadSet: live.readSet })
+                      void rename.send?.(undefined, {
+                        signal: recipient(),
+                        confirmed: (next) => {
+                          publishAccount(next);
+                          onAccountsChanged();
+                        },
+                      })
                     }
                   >
                     Rename account
@@ -1403,8 +1513,28 @@ function AccountControls({
                   <Button
                     size="sm"
                     variant="secondary"
-                    isDisabled={disconnected || logout.isPending}
-                    onPress={() => logout.mutate()}
+                    isDisabled={busy}
+                    onPress={() =>
+                      void changes.forms
+                        .bind(logoutAccount, slot, empty, queryClient)
+                        .send?.(undefined, {
+                          signal: recipient(),
+                          confirmed: (next) => {
+                            queryClient.removeQueries({
+                              queryKey: [
+                                ...settingsKeys.aiInterface,
+                                'auto-topup',
+                                providerId,
+                                account.accountSlotId,
+                              ],
+                              exact: true,
+                            });
+                            queryClient.removeQueries({ queryKey: quotaKey, exact: true });
+                            publishAccount(next);
+                            onAccountsChanged();
+                          },
+                        })
+                    }
                   >
                     Log out
                   </Button>
@@ -1412,10 +1542,17 @@ function AccountControls({
                     size="sm"
                     variant="negative"
                     fillStyle="outline"
-                    isDisabled={disconnected || remove.isPending}
+                    isDisabled={busy}
                     onPress={() => {
                       if (!window.confirm('Delete this account slot?')) return;
-                      remove.mutate(live.readSet);
+                      void changes.forms
+                        .bind(
+                          deleteAccount,
+                          slot,
+                          { values: {}, revision: live.readSet },
+                          queryClient
+                        )
+                        .send?.(undefined, { signal: recipient(), confirmed: onAccountsChanged });
                     }}
                   >
                     Remove account
@@ -1628,7 +1765,6 @@ function CodexSubscriptionControls({
   client,
   disconnected,
   providerId,
-  statusKey,
   onAccountSnapshot,
   onAccountsChanged,
   onQuotaRefresh,
@@ -1638,138 +1774,91 @@ function CodexSubscriptionControls({
   client: CoreClient;
   disconnected: boolean;
   providerId: 'openai-codex';
-  statusKey: readonly string[];
   onAccountSnapshot: (next: ProviderSubscriptionAccount) => void;
   onAccountsChanged: () => void;
   onQuotaRefresh: () => void;
   onStatusRefresh: () => void;
 }) {
   const queryClient = useQueryClient();
-  const redeemRequestIdRef = useRef<string | null>(null);
   const [resetOutcome, setResetOutcome] = useState<ProviderSubscriptionResetResponse | null>(null);
   const settings = effectiveCodexSubscriptionSettings(account);
-  const updateSettings = useMutation({
-    mutationFn: (body: {
-      settings: CodexSubscriptionSettings;
-      expectedReadSet: ConnectedAppRow['readSet'];
-    }) =>
-      client.operations['provider-subscription.codex-settings']({
-        subscriptionProviderId: providerId,
-        accountSlotId: account.accountSlotId,
-        ...body,
-      }),
-    onSuccess: (next) => {
-      if (queryClient.getQueryCache().find({ queryKey: statusKey, exact: true })) {
-        queryClient.setQueryData(statusKey, next);
-      }
-      onAccountSnapshot(next);
-      // Account list refresh must not invalidate the status cache; a stale refetch would overwrite saved settings.
-      void queryClient.invalidateQueries({
-        queryKey: [...settingsKeys.aiInterface, 'accounts'],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: [...settingsKeys.aiInterface, 'diagnostics'],
-      });
-    },
+  const changes = useSentChanges(client);
+  const key = subscriptionKey(providerId, account.accountSlotId);
+  const slot = {
+    subscriptionProviderId: providerId,
+    accountSlotId: account.accountSlotId,
+    name: account.displayName,
+  };
+  const recipient = useRecipient(key);
+  const reset = changes.forms.bind(resetAccount, slot, { values: {}, revision: null }, queryClient);
+  useChangeResult(changes, reset.key, 'provider-subscription.account-use-reset', (_, result) => {
+    if (result) setResetOutcome(result);
+    onAccountsChanged();
+    onQuotaRefresh();
+    onStatusRefresh();
   });
-  const useReset = useMutation({
-    mutationFn: async () => {
-      if (!redeemRequestIdRef.current) {
-        redeemRequestIdRef.current = createRequestId();
-      }
-      return client.operations['provider-subscription.account-use-reset']({
-        subscriptionProviderId: providerId,
-        accountSlotId: account.accountSlotId,
-        redeemRequestId: redeemRequestIdRef.current,
+  const busy = disconnected || reset.locked;
+  function toggle(field: keyof CodexSubscriptionSettings, label: string) {
+    const target = { ...slot, field };
+    const current = { values: { selected: settings[field] === true }, revision: account.readSet };
+    const form = changes.forms.bind(codexChange, target, current, queryClient);
+    function update(selected: boolean) {
+      if (!form.send) return;
+      form.edit({ selected });
+      void changes.forms.bind(codexChange, target, current, queryClient).send?.(undefined, {
+        signal: recipient(),
+        confirmed: (next) => {
+          onAccountSnapshot(next);
+          void queryClient.invalidateQueries({
+            queryKey: [...settingsKeys.aiInterface, 'accounts'],
+          });
+          void queryClient.invalidateQueries({
+            queryKey: [...settingsKeys.aiInterface, 'diagnostics'],
+          });
+        },
       });
-    },
-    onSuccess: (result) => {
-      setResetOutcome(result);
-      if (result.outcome !== 'unknown') {
-        redeemRequestIdRef.current = null;
-      }
-      onAccountsChanged();
-      onQuotaRefresh();
-      onStatusRefresh();
-    },
-  });
-  const settingsBusy = disconnected || updateSettings.isPending;
-  const resetBusy = disconnected || useReset.isPending;
-
-  return (
-    <div className="flex min-w-0 w-full flex-col gap-3 border-t border-border pt-3">
-      <p className="text-wrap text-sm font-bold text-fg-strong">Codex reset and auto-use</p>
-      <Switch
-        isSelected={settings.codexAutoUseWeeklyReset}
-        onChange={(selected) =>
-          updateSettings.mutate({
-            settings: { codexAutoUseWeeklyReset: selected },
-            expectedReadSet: account.readSet,
-          })
-        }
-        isDisabled={settingsBusy}
-      >
-        Auto-use weekly reset
-      </Switch>
-      <Switch
-        isSelected={settings.codexAutoUseExpiringReset}
-        onChange={(selected) =>
-          updateSettings.mutate({
-            settings: { codexAutoUseExpiringReset: selected },
-            expectedReadSet: account.readSet,
-          })
-        }
-        isDisabled={settingsBusy}
-      >
-        Auto-use expiring reset
-      </Switch>
-      <Switch
-        isSelected={settings.codexUseCredits}
-        onChange={(selected) =>
-          updateSettings.mutate({
-            settings: { codexUseCredits: selected },
-            expectedReadSet: account.readSet,
-          })
-        }
-        isDisabled={settingsBusy}
-      >
-        Use credits
-      </Switch>
-      {updateSettings.isError ? (
-        <InlineAlert
-          message={operationFailureMessage(
-            updateSettings.error,
-            "Couldn't update Codex settings.",
-            accountChangeUnknown
-          )}
-          onRetry={() => {
-            if (isAccountReviewConflict(updateSettings.error)) {
-              updateSettings.reset();
-              onStatusRefresh();
-            } else updateSettings.mutate(updateSettings.variables!);
-          }}
+    }
+    return (
+      <>
+        <DraftConflictNotice
+          form={form}
+          label={`Review ${label}`}
+          currentText={current.values.selected ? 'On' : 'Off'}
+          draftText={form.values.selected ? 'On' : 'Off'}
         />
-      ) : null}
+        <Switch isSelected={form.values.selected} isDisabled={busy || !form.send} onChange={update}>
+          {label}
+        </Switch>
+        {form.dirty && form.send && !busy ? (
+          <Button size="sm" onPress={() => update(form.values.selected)}>
+            Save {label}
+          </Button>
+        ) : null}
+      </>
+    );
+  }
+  return (
+    <div
+      data-held={busy}
+      className="flex min-w-0 w-full flex-col gap-3 border-t border-border pt-3"
+    >
+      <p className="text-wrap text-sm font-bold text-fg-strong">Codex reset and auto-use</p>
+      {toggle('codexAutoUseWeeklyReset', 'Auto-use weekly reset')}
+      {toggle('codexAutoUseExpiringReset', 'Auto-use expiring reset')}
+      {toggle('codexUseCredits', 'Use credits')}
       <div className="flex min-w-0 w-full flex-wrap gap-2">
         <Button
           size="sm"
           variant="secondary"
-          isDisabled={resetBusy}
-          onPress={() => useReset.mutate()}
+          isDisabled={busy}
+          onPress={() => {
+            setResetOutcome(null);
+            void reset.send?.();
+          }}
         >
           Use reset
         </Button>
       </div>
-      {useReset.isError ? (
-        <InlineAlert
-          message={operationFailureMessage(
-            useReset.error,
-            "Couldn't use a Codex reset.",
-            accountChangeUnknown
-          )}
-          onRetry={() => useReset.mutate()}
-        />
-      ) : null}
       {resetOutcome ? (
         <p className="text-wrap text-xs text-fg-muted" role="status">
           {codexResetOutcomeLabel(resetOutcome.outcome)}
@@ -1948,14 +2037,6 @@ function ProviderProfiles({
   );
 }
 
-function isAccountReviewConflict(error: unknown): boolean {
-  return (
-    error instanceof ApiCallError &&
-    error.code === 'config_revision_conflict' &&
-    operationFailure(error).kind === 'refused'
-  );
-}
-
 /** Labels typed denial without displaying private error payloads; every caller supplies its own retry. */
 export function dependencyMessage(error: unknown, dependency: string): string {
   const failure = operationFailure(error);
@@ -2049,8 +2130,6 @@ function buildBundledGatewayPlan(
   };
 }
 
-const PROVIDER_CREATE_CHANGE_ID = 'provider:create';
-
 function describeReviewedHead(
   sources: readonly ConfigSource[],
   providerId: string,
@@ -2101,7 +2180,7 @@ function describeReviewedHead(
   return { summary: parts.join(' '), blocked };
 }
 
-/** Creates one Provider v2 standing configuration (optionally bundled with a Gateway model route) via SettingsChangeStore. */
+/** Creates one Provider v2 standing configuration (optionally bundled with a Gateway model route). */
 function ProviderProfileForm({
   client,
   disconnected,
@@ -2115,31 +2194,132 @@ function ProviderProfileForm({
   visible: boolean;
   onCreated: () => void;
 }) {
-  const { store, state: changeState } = useSettingsChange(client, PROVIDER_CREATE_CHANGE_ID);
-  const [id, setId] = useState('');
+  const changes = useSentChanges(client);
   const vaultCandidate = useRef<{ providerId: string; referenceId: string } | null>(null);
-  const [displayName, setDisplayName] = useState('');
-  const [kind, setKind] = useState<(typeof PROVIDER_KINDS)[number]>('custom');
-  const [vendor, setVendor] = useState('');
-  const [baseUrl, setBaseUrl] = useState('');
-  const [models, setModels] = useState('');
-  const [defaultModel, setDefaultModel] = useState('');
   const [initialApiKey, setInitialApiKey] = useState('');
-  const [oauthAccountKey, setOauthAccountKey] = useState<string | null>(null);
-  const [routeModelId, setRouteModelId] = useState('');
-  const [routeDisplayName, setRouteDisplayName] = useState('');
-  const [presetPrompt, setPresetPrompt] = useState<{
-    readonly modelId: string;
-    readonly gatewayRevisionId: string | null;
-  } | null>(null);
-  const [replacePresetConfirmed, setReplacePresetConfirmed] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const [reviewingHead, setReviewingHead] = useState(false);
   const [localError, setLocalError] = useState<Error | null>(null);
-  const submittedDraftRef = useRef<string | null>(null);
+  const cache = useQueryClient();
+  const initial = {
+    creating: '',
+    displayName: '',
+    kind: 'custom' as (typeof PROVIDER_KINDS)[number],
+    vendor: '',
+    baseUrl: '',
+    models: '',
+    defaultModel: '',
+    oauthAccountKey: null as string | null,
+    routeModelId: '',
+    routeDisplayName: '',
+    replacePresetConfirmed: false,
+  };
+  const hasInitialKey = (kind: typeof initial.kind) =>
+    kind === 'direct' || kind === 'llm-gateway' || kind === 'custom';
+  type Target = { write?: ConfigWrite };
+  const [review, setReview] = useState<
+    | 'required'
+    | {
+        sources: readonly ConfigSource[];
+        preset?: { modelId: string; gatewayRevisionId: string | null };
+      }
+  >();
+  const scope = {
+    dependsOn: {
+      oauthAccountKey: ['kind'],
+      vendor: ['kind'],
+      baseUrl: ['kind'],
+      routeModelId: ['kind'],
+      routeDisplayName: ['routeModelId', 'kind'],
+      replacePresetConfirmed: ['routeModelId', 'kind'],
+    } as const,
+    id: 'provider.create',
+    identity: () => [],
+    editableTarget: true,
+    home: () => 'gateway',
+    // These fields describe a new profile. The checked absence and route read set
+    // guard its publication, and a conflict requires a fresh review of both.
+    labels: {
+      creating: 'Provider',
+      displayName: 'Name',
+      kind: 'Kind',
+      vendor: 'Vendor',
+      baseUrl: 'Address',
+      models: 'Models',
+      defaultModel: 'Default model',
+      oauthAccountKey: 'Account',
+      routeModelId: 'Route',
+      routeDisplayName: 'Route name',
+      replacePresetConfirmed: 'Replace preset',
+    },
+    words: (_: Target, v: typeof initial) => `the provider ${v.displayName.trim()} was created`,
+    context: (t: Target) => ({ keys: t.write?.entries.map((e) => e.key) }),
+    things: (_: Target, v: typeof initial) => [
+      [configKeyId(serverConfigKey('provider', v.creating.trim()))],
+      ...(v.routeModelId.trim() && !hasInitialKey(v.kind)
+        ? [[configKeyId(serverConfigKey('gateway'))]]
+        : []),
+    ],
+    refresh: async () => {},
+  };
+  const create = defineForm<Target, typeof initial, null>()({
+    ...scope,
+    operation: 'config.apply',
+    input: (t, _v, _b, _id, _preview, validate) =>
+      prepareDocument(t.write!.entries[0]!, t.write!.reason, validate),
+  });
+  const bundle = defineForm<Target, typeof initial, null>()({
+    ...scope,
+    operation: 'config.bundle-apply',
+    input: (t, _v, _b, _id, preview) => prepareBundle(t.write!, preview),
+  });
+  const base = { values: initial, revision: null };
+  const draft = changes.forms.bind(create, {}, base, cache);
+  const id = draft.values.creating;
+  const providerId = id.trim();
+  const providerKey = serverConfigKey('provider', providerId);
+  const recipient = useRecipient(draft.key);
+  const changeState = draft.state;
+
+  const {
+    displayName,
+    kind,
+    vendor,
+    baseUrl,
+    models,
+    defaultModel,
+    oauthAccountKey,
+    routeModelId,
+    routeDisplayName,
+    replacePresetConfirmed,
+  } = draft.values;
+  const conflict = changeState?.phase === 'refused' && changeState.status === 409;
+  const headReviewPending = conflict || review === 'required';
+  const reviewed = review && review !== 'required' ? review.sources : undefined;
+  const presetPrompt = review && review !== 'required' ? review.preset : undefined;
+  function edit(patch: Partial<typeof initial>) {
+    setLocalError(null);
+    setActivation(undefined);
+    const renamed = patch.creating !== undefined && patch.creating.trim() !== providerId;
+    const newTarget =
+      renamed ||
+      (patch.kind !== undefined && hasInitialKey(patch.kind) !== hasInitialKey(kind)) ||
+      (patch.routeModelId !== undefined && patch.routeModelId.trim() !== routeModelId.trim());
+    if (renamed) {
+      vaultCandidate.current = null;
+      setInitialApiKey('');
+    }
+    setReview(
+      headReviewPending ? 'required' : newTarget || !reviewed ? undefined : { sources: reviewed }
+    );
+    draft.edit({ ...patch, replacePresetConfirmed: false });
+  }
+  const [activation, setActivation] = useState<
+    ConfigApplyResult | ConfigBundleApplyResult['results'][number]
+  >();
 
   const providerIdValid = ProviderApiKeyProfileIdSchema.safeParse(id.trim()).success;
-  const needsInitialKey = kind === 'direct' || kind === 'llm-gateway' || kind === 'custom';
+  const needsInitialKey = hasInitialKey(kind);
   const oauthSlots = accounts.flatMap((provider) =>
     provider.accounts.map((account) => ({
       id: `${provider.subscriptionProviderId}:${account.accountSlotId}`,
@@ -2148,39 +2328,6 @@ function ProviderProfileForm({
       accountSlotId: account.accountSlotId,
     }))
   );
-
-  function fingerprintFor(fields: {
-    id?: string;
-    displayName?: string;
-    kind?: (typeof PROVIDER_KINDS)[number];
-    vendor?: string;
-    baseUrl?: string;
-    models?: string;
-    defaultModel?: string;
-    oauthAccountKey?: string | null;
-    routeModelId?: string;
-    routeDisplayName?: string;
-  }): string {
-    return JSON.stringify([
-      fields.id ?? id,
-      fields.displayName ?? displayName,
-      fields.kind ?? kind,
-      fields.vendor ?? vendor,
-      fields.baseUrl ?? baseUrl,
-      fields.models ?? models,
-      fields.defaultModel ?? defaultModel,
-      fields.oauthAccountKey !== undefined ? fields.oauthAccountKey : oauthAccountKey,
-      fields.routeModelId ?? routeModelId,
-      fields.routeDisplayName ?? routeDisplayName,
-    ]);
-  }
-
-  function onFieldEdited(next: Parameters<typeof fingerprintFor>[0]) {
-    setLocalError(null);
-    setPresetPrompt(null);
-    setReplacePresetConfirmed(false);
-    store.notifyDraftEdited(PROVIDER_CREATE_CHANGE_ID, fingerprintFor(next));
-  }
 
   function buildProviderDocument(providerId: string): Record<string, unknown> {
     const modelList = models
@@ -2233,327 +2380,142 @@ function ProviderProfileForm({
     return profile;
   }
 
-  const clearFormFields = useCallback(() => {
+  function created() {
     vaultCandidate.current = null;
-    setId('');
-    setDisplayName('');
-    setVendor('');
-    setBaseUrl('');
-    setModels('');
-    setDefaultModel('');
+    setReview(undefined);
     setInitialApiKey('');
-    setOauthAccountKey(null);
-    setRouteModelId('');
-    setRouteDisplayName('');
-    setPresetPrompt(null);
-    setReplacePresetConfirmed(false);
     setLocalError(null);
-  }, []);
+    onCreated();
+  }
+  useChangeResult(changes, draft.key, 'config.apply', created);
+  useChangeResult(changes, draft.key, 'config.bundle-apply', created);
 
-  const handleCommitted = useCallback(
-    (committed: Extract<typeof changeState, { phase: 'committed' }>) => {
-      if (
-        !committed.movedOnSinceCommit &&
-        submittedDraftRef.current !== null &&
-        submittedDraftRef.current ===
-          JSON.stringify([
-            id,
-            displayName,
-            kind,
-            vendor,
-            baseUrl,
-            models,
-            defaultModel,
-            oauthAccountKey,
-            routeModelId,
-            routeDisplayName,
-          ])
-      ) {
-        clearFormFields();
-      }
-      submittedDraftRef.current = null;
-      onCreated();
-    },
-    [
-      clearFormFields,
-      id,
-      displayName,
-      kind,
-      vendor,
-      baseUrl,
-      models,
-      defaultModel,
-      oauthAccountKey,
-      routeModelId,
-      routeDisplayName,
-      onCreated,
-    ]
-  );
-
-  // If a repeat from SettingsChangeNotices committed the exact still-unchanged draft, clear it;
-  // never clear a form the person has already edited to another provider or draft.
-  useEffect(() => {
-    if (changeState.phase !== 'committed' || submittedDraftRef.current === null) return;
-    if (
-      !changeState.movedOnSinceCommit &&
-      submittedDraftRef.current ===
-        JSON.stringify([
-          id,
-          displayName,
-          kind,
-          vendor,
-          baseUrl,
-          models,
-          defaultModel,
-          oauthAccountKey,
-          routeModelId,
-          routeDisplayName,
-        ])
-    ) {
-      clearFormFields();
-    }
-    submittedDraftRef.current = null;
-  }, [
-    changeState,
-    clearFormFields,
-    id,
-    displayName,
-    kind,
-    vendor,
-    baseUrl,
-    models,
-    defaultModel,
-    oauthAccountKey,
-    routeModelId,
-    routeDisplayName,
-  ]);
-
-  async function submitCreate() {
-    const livePhase = store.getState(PROVIDER_CREATE_CHANGE_ID).phase;
-    if (preparing || livePhase === 'sending' || livePhase === 'unknown') return;
-    setLocalError(null);
-    const trimmedKey = needsInitialKey ? initialApiKey.trim() : '';
-    if (needsInitialKey && !trimmedKey) return;
-
-    // 1. If already reviewed in the owner (e.g. preset replacement prompt), send that exact frozen change.
-    if (changeState.phase === 'reviewed') {
-      if (presetPrompt !== null && !replacePresetConfirmed) return;
-      submittedDraftRef.current = fingerprintFor({});
-      if (needsInitialKey) setInitialApiKey('');
-      try {
-        const result = await store.send(PROVIDER_CREATE_CHANGE_ID, client, {
-          ...(needsInitialKey ? { initialProviderApiKey: trimmedKey } : {}),
-          onCommitted: handleCommitted,
-        });
-        if (result.phase !== 'reviewed') {
-          setPresetPrompt(null);
-          setReplacePresetConfirmed(false);
-        }
-      } catch (error) {
-        submittedDraftRef.current = null;
-        setLocalError(error instanceof Error ? error : new Error(String(error)));
-      }
-      return;
-    }
-
-    // 2. Build a new review from reviewed current sources (after any refusal review) or fresh read.
-    const providerId = id.trim();
-    const providerKey = serverConfigKey('provider', providerId);
-    const bundledModelId = needsInitialKey ? '' : routeModelId.trim();
-    const gatewayKey = serverConfigKey('gateway');
-    const neededKeys = bundledModelId ? [providerKey, gatewayKey] : [providerKey];
-
-    // Never bypass review after any server refusal.
-    if (changeState.phase === 'refused' && !changeState.reviewedCurrentSources) {
-      return;
-    }
-
-    if (needsInitialKey) setInitialApiKey('');
-    setPreparing(true);
+  const isRefused = changeState?.phase === 'refused';
+  const isUnknown = changeState?.phase === 'unknown' || changeState?.phase === 'checking';
+  const bundledModelId = needsInitialKey ? '' : routeModelId.trim();
+  const gatewayKey = serverConfigKey('gateway');
+  const neededKeys = bundledModelId ? [providerKey, gatewayKey] : [providerKey];
+  const reviewedHeadInfo = reviewed
+    ? describeReviewedHead(reviewed, providerId, bundledModelId)
+    : null;
+  const formBusy = preparing || reviewingHead || disconnected || draft.locked;
+  async function reviewRefusedHead() {
+    setReviewingHead(true);
     try {
-      const reviewedSources =
-        changeState.phase === 'refused' ? changeState.reviewedCurrentSources : undefined;
-      const matchesReviewedKeys =
-        reviewedSources !== undefined &&
-        neededKeys.every((key) =>
-          reviewedSources.some((source) => configKeyId(source.key) === configKeyId(key))
-        );
-      const sources = matchesReviewedKeys
-        ? neededKeys.map(
-            (key) => reviewedSources.find((source) => configKeyId(source.key) === configKeyId(key))!
-          )
-        : await readConfigSources(client, neededKeys);
-
-      const existingProvider = sources[0]!;
-      if (existingProvider.exists) {
-        setLocalError(
-          new ApiCallError(409, `Provider "${providerId}" already exists.`, {
-            code: 'config_revision_conflict',
-          })
-        );
+      const sources = await readConfigSources(client, neededKeys);
+      if (recipient().aborted) return;
+      setReview({ sources });
+      draft.edit({ replacePresetConfirmed: false });
+    } catch {
+      setLocalError(new Error());
+    } finally {
+      setReviewingHead(false);
+    }
+  }
+  async function submitCreate() {
+    if (formBusy || isUnknown || headReviewPending || !providerIdValid) return;
+    const material = needsInitialKey ? initialApiKey.trim() : undefined;
+    if (needsInitialKey && !material) return;
+    setInitialApiKey('');
+    setPreparing(true);
+    setLocalError(null);
+    try {
+      const sources = reviewed ?? (await readConfigSources(client, neededKeys));
+      if (recipient().aborted) return;
+      const provider = sources[0]!;
+      if (provider.exists) {
+        setReview({ sources });
         return;
       }
-
-      const providerText = formatConfigDocument(buildProviderDocument(providerId));
-      const fp = fingerprintFor({});
+      const profile = {
+        key: providerKey,
+        remove: false,
+        text: formatConfigDocument(buildProviderDocument(providerId)),
+        source: provider,
+      };
+      let write: ConfigWrite = {
+        entries: [profile],
+        reason: `Create provider profile ${providerId}`,
+      };
       if (bundledModelId) {
-        const gatewaySource = sources[1]!;
-        if (gatewaySource.targetGeneration !== existingProvider.targetGeneration) {
-          setLocalError(
-            new ApiCallError(
-              409,
-              'Configuration generation changed while reading target settings.',
-              { code: 'config_revision_conflict' }
-            )
-          );
-          return;
-        }
-        const gatewayPlan = buildBundledGatewayPlan(
-          gatewaySource,
+        const gateway = sources[1]!;
+        if (gateway.targetGeneration !== provider.targetGeneration) throw new Error();
+        const plan = buildBundledGatewayPlan(
+          gateway,
           providerId,
           defaultModel.trim(),
           bundledModelId,
           routeDisplayName.trim()
         );
-        if (gatewayPlan.kind === 'unsupported-routes-shape') {
-          setLocalError(new UnsupportedRoutesShapeError(bundledModelId));
-          return;
-        }
-        const reviewInput: SettingsChangeReviewInput = {
-          kind: 'config-write',
-          scopeKind: 'server',
-          ownerId: 'server',
+        if (plan.kind === 'unsupported-routes-shape')
+          throw new UnsupportedRoutesShapeError(bundledModelId);
+        write = {
           entries: [
-            {
-              key: providerKey,
-              remove: false,
-              text: providerText,
-              source: existingProvider,
-            },
+            profile,
             {
               key: gatewayKey,
               remove: false,
-              text:
-                gatewayPlan.kind === 'preset-confirmation-needed'
-                  ? gatewayPlan.replacementText
-                  : gatewayPlan.text,
-              source: gatewaySource,
+              text: plan.kind === 'preset-confirmation-needed' ? plan.replacementText : plan.text,
+              source: gateway,
             },
           ],
           reason: `Create provider ${providerId} with model route ${bundledModelId}`,
-          requiresInitialKey: false,
-          label: `Create provider ${providerId}`,
-          noticeScope: 'gateway',
         };
-        if (gatewayPlan.kind === 'preset-confirmation-needed') {
-          const reviewed = store.review(PROVIDER_CREATE_CHANGE_ID, reviewInput, fp);
-          if (reviewed.phase === 'reviewed') {
-            setPresetPrompt({
-              modelId: bundledModelId,
-              gatewayRevisionId: gatewaySource.currentRevisionId,
-            });
-            setReplacePresetConfirmed(false);
-          }
+        if (
+          plan.kind === 'preset-confirmation-needed' &&
+          !(presetPrompt && replacePresetConfirmed)
+        ) {
+          setReview({
+            sources,
+            preset: { modelId: bundledModelId, gatewayRevisionId: gateway.currentRevisionId },
+          });
+          draft.edit({ replacePresetConfirmed: false });
           return;
         }
-        submittedDraftRef.current = fp;
-        await store.reviewAndSend(PROVIDER_CREATE_CHANGE_ID, client, reviewInput, fp, {
-          onCommitted: handleCommitted,
-        });
-        return;
       }
-
-      const reviewInput: SettingsChangeReviewInput = {
-        kind: 'config-write',
-        scopeKind: 'server',
-        ownerId: 'server',
-        entries: [
-          {
-            key: providerKey,
-            remove: false,
-            text: providerText,
-            source: existingProvider,
-          },
-        ],
-        reason: `Create provider profile ${providerId}`,
-        requiresInitialKey: needsInitialKey,
-        label: `Create provider ${providerId}`,
-        noticeScope: 'gateway',
-      };
-      submittedDraftRef.current = fp;
-      await store.reviewAndSend(PROVIDER_CREATE_CHANGE_ID, client, reviewInput, fp, {
-        ...(needsInitialKey ? { initialProviderApiKey: trimmedKey } : {}),
-        onCommitted: handleCommitted,
-      });
+      if (!draft.send) return;
+      setReview({ sources, preset: presetPrompt });
+      const press = { write };
+      const signal = recipient();
+      if (write.entries.length === 1) {
+        await changes.forms
+          .bind(create, press, base, cache)
+          .send?.(material, { signal, confirmed: setActivation });
+      } else {
+        await changes.forms
+          .bind(bundle, press, base, cache)
+          .send?.(undefined, { signal, confirmed: (result) => setActivation(result.results[0]) });
+      }
     } catch (error) {
-      setLocalError(error instanceof Error ? error : new Error(String(error)));
+      setLocalError(error instanceof UnsupportedRoutesShapeError ? error : new Error());
     } finally {
       setPreparing(false);
     }
   }
-
-  async function reviewRefusedHead() {
-    if (reviewingHead || changeState.phase !== 'refused') return;
-    setReviewingHead(true);
-    try {
-      await store.reviewCurrentStateForRefusal(PROVIDER_CREATE_CHANGE_ID, client);
-    } finally {
-      setReviewingHead(false);
-    }
-  }
-
-  if (!visible) {
-    return changeState.phase === 'refused' && changeState.refusalKind === 'denied' ? (
-      <InlineAlert
-        variant={changeState.fromRepeat ? 'notice' : 'negative'}
-        message={
-          changeState.fromRepeat
-            ? 'Access denied when repeating provider profile creation. The original outcome cannot be confirmed.'
-            : 'Access denied. The Provider profile was not created.'
-        }
-      />
+  const disclosure = useRef<HTMLDetailsElement>(null);
+  const reveal =
+    draft.dirty ||
+    isRefused ||
+    isUnknown ||
+    !!localError ||
+    headReviewPending ||
+    !!reviewed ||
+    !!activation;
+  useEffect(() => {
+    if (visible && reveal && disclosure.current) disclosure.current.open = true;
+  }, [reveal, visible]);
+  const denied = isRefused && (changeState.status === 401 || changeState.status === 403);
+  if (!visible)
+    return denied ? (
+      <InlineAlert message="Access denied. The Provider profile was not created." />
     ) : null;
-  }
-
-  const isSending = preparing || changeState.phase === 'sending';
-  const isUnknown = changeState.phase === 'unknown';
-  const isRefused = changeState.phase === 'refused';
-  const isKeyReplayRefusal =
-    isRefused &&
-    (changeState.refusalKind === 'initial-key-mismatch' ||
-      changeState.refusalKind === 'initial-key-unverifiable');
-  const reviewedHeadInfo =
-    isRefused && changeState.reviewedCurrentSources
-      ? describeReviewedHead(
-          changeState.reviewedCurrentSources,
-          id.trim(),
-          needsInitialKey ? '' : routeModelId.trim()
-        )
-      : null;
-  const headReviewPending = isRefused && !changeState.reviewedCurrentSources;
-  const showReplacePresetSwitch =
-    !needsInitialKey && changeState.phase === 'reviewed' && presetPrompt !== null;
-  const formBusy = disconnected || isSending || reviewingHead;
-  const committedRevision =
-    changeState.phase === 'committed' && changeState.change.kind === 'config-write'
-      ? (changeState.revisionIds[
-          configKeyId(
-            changeState.change.entries.find((entry) => entry.key.kind === 'provider')?.key ??
-              changeState.change.entries[0]!.key
-          )
-        ] ?? null)
-      : null;
-
   const form = (
     <Card className="flex flex-col gap-3" aria-label="New provider profile">
       <h3 className="text-sm font-bold text-fg-strong">New provider profile</h3>
       <TextField
         label="Provider id"
         value={id}
-        onChange={(value) => {
-          setId(value);
-          onFieldEdited({ id: value });
-        }}
+        onChange={(creating) => edit({ creating })}
         isDisabled={formBusy}
         isInvalid={id.length > 0 && !providerIdValid}
         description="Use 1–119 letters, numbers, underscores, or hyphens; secret-shaped prefixes are not allowed."
@@ -2562,8 +2524,7 @@ function ProviderProfileForm({
         label="Provider display name"
         value={displayName}
         onChange={(value) => {
-          setDisplayName(value);
-          onFieldEdited({ displayName: value });
+          edit({ displayName: value });
         }}
         isDisabled={formBusy}
       />
@@ -2577,9 +2538,8 @@ function ProviderProfileForm({
             PROVIDER_KINDS.includes(key as (typeof PROVIDER_KINDS)[number])
           ) {
             const nextKind = key as (typeof PROVIDER_KINDS)[number];
-            setKind(nextKind);
+            edit({ kind: nextKind });
             setInitialApiKey('');
-            onFieldEdited({ kind: nextKind });
           }
         }}
         isDisabled={formBusy}
@@ -2591,8 +2551,7 @@ function ProviderProfileForm({
           selectedKey={oauthAccountKey}
           onSelectionChange={(key) => {
             if (typeof key === 'string') {
-              setOauthAccountKey(key);
-              onFieldEdited({ oauthAccountKey: key });
+              edit({ oauthAccountKey: key });
             }
           }}
           isDisabled={formBusy || oauthSlots.length === 0}
@@ -2603,8 +2562,7 @@ function ProviderProfileForm({
             label="Vendor"
             value={vendor}
             onChange={(value) => {
-              setVendor(value);
-              onFieldEdited({ vendor: value });
+              edit({ vendor: value });
             }}
             isDisabled={formBusy}
           />
@@ -2612,8 +2570,7 @@ function ProviderProfileForm({
             label="Base URL"
             value={baseUrl}
             onChange={(value) => {
-              setBaseUrl(value);
-              onFieldEdited({ baseUrl: value });
+              edit({ baseUrl: value });
             }}
             isDisabled={formBusy}
           />
@@ -2623,8 +2580,7 @@ function ProviderProfileForm({
         label="Provider models"
         value={models}
         onChange={(value) => {
-          setModels(value);
-          onFieldEdited({ models: value });
+          edit({ models: value });
         }}
         isDisabled={formBusy}
       />
@@ -2632,8 +2588,7 @@ function ProviderProfileForm({
         label="Default model"
         value={defaultModel}
         onChange={(value) => {
-          setDefaultModel(value);
-          onFieldEdited({ defaultModel: value });
+          edit({ defaultModel: value });
         }}
         isDisabled={formBusy}
       />
@@ -2654,8 +2609,7 @@ function ProviderProfileForm({
             label="Add to model setup id (optional)"
             value={routeModelId}
             onChange={(value) => {
-              setRouteModelId(value);
-              onFieldEdited({ routeModelId: value });
+              edit({ routeModelId: value });
             }}
             isDisabled={formBusy}
             description="When set, saves this provider and its model route together in one change."
@@ -2665,13 +2619,12 @@ function ProviderProfileForm({
               label="Model setup display name (optional)"
               value={routeDisplayName}
               onChange={(value) => {
-                setRouteDisplayName(value);
-                onFieldEdited({ routeDisplayName: value });
+                edit({ routeDisplayName: value });
               }}
               isDisabled={formBusy}
             />
           ) : null}
-          {showReplacePresetSwitch ? (
+          {presetPrompt && !headReviewPending ? (
             <>
               <InlineAlert
                 variant="notice"
@@ -2684,7 +2637,7 @@ function ProviderProfileForm({
               />
               <Switch
                 isSelected={replacePresetConfirmed}
-                onChange={setReplacePresetConfirmed}
+                onChange={(value) => draft.edit({ replacePresetConfirmed: value })}
                 isDisabled={formBusy}
               >
                 Replace preset routes for {presetPrompt.modelId} with this single provider
@@ -2693,79 +2646,43 @@ function ProviderProfileForm({
           ) : null}
         </>
       ) : null}
-      {isUnknown ? (
-        <InlineAlert
-          variant="notice"
-          message="An earlier provider creation has an unknown outcome. Use the pending change notice above to try the same change again or leave it unresolved."
-        />
-      ) : isRefused ? (
-        <div className="flex flex-col gap-2">
-          <InlineAlert
-            variant={
-              isKeyReplayRefusal || changeState.fromRepeat || changeState.refusalKind === 'conflict'
-                ? 'notice'
-                : 'negative'
-            }
-            message={
-              isKeyReplayRefusal
-                ? changeState.message
-                : changeState.fromRepeat
-                  ? changeState.refusalKind === 'denied'
-                    ? 'Access denied when repeating this provider creation. The original outcome cannot be confirmed. Review the current state below.'
-                    : 'The repeated provider creation was refused, so the original outcome cannot be confirmed. Review the current state below.'
-                  : changeState.refusalKind === 'conflict'
-                    ? reviewedHeadInfo
-                      ? `Current state reviewed. ${reviewedHeadInfo.summary}`
-                      : 'Settings changed before this save finished. Review the current state before submitting again.'
-                    : dependencyMessage(changeState.error, "Couldn't create that provider profile.")
-            }
-          />
-          {(isKeyReplayRefusal ||
-            changeState.fromRepeat ||
-            changeState.refusalKind !== 'conflict') &&
-          reviewedHeadInfo ? (
-            <p className="text-xs text-fg-muted">
-              Current state reviewed. {reviewedHeadInfo.summary}
-            </p>
-          ) : null}
-          {changeState.reviewedCurrentError ? (
-            <InlineAlert message={changeState.reviewedCurrentError} />
-          ) : null}
-          {headReviewPending ? (
-            <div>
-              <Button
-                size="sm"
-                variant="secondary"
-                isDisabled={formBusy}
-                onPress={() => void reviewRefusedHead()}
-              >
-                Review current state
-              </Button>
-            </div>
-          ) : null}
-        </div>
-      ) : localError ? (
+
+      {localError ? (
         <InlineAlert
           message={
-            localError instanceof UnsupportedRoutesShapeError ||
-            localError instanceof UnfinishedSettingsChangeError
+            localError instanceof UnsupportedRoutesShapeError
               ? localError.message
-              : dependencyMessage(localError, "Couldn't create that provider profile.")
+              : "Couldn't create that provider profile."
           }
         />
       ) : null}
-      {changeState.phase === 'committed' && !id.trim() ? (
+      <BlockedBy change={draft.by} />
+      {reviewedHeadInfo ? <p>Current state reviewed. {reviewedHeadInfo.summary}</p> : null}
+      {isRefused || headReviewPending ? (
+        <InlineAlert
+          message={
+            denied
+              ? 'Access denied. The Provider profile was not created.'
+              : headReviewPending
+                ? 'Settings changed before this save finished. Review the current state before submitting again.'
+                : (changeState?.reason ?? "Couldn't create that provider profile.")
+          }
+        />
+      ) : null}
+      {headReviewPending ? (
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={formBusy}
+          onPress={() => void reviewRefusedHead()}
+        >
+          Review current state
+        </Button>
+      ) : null}
+      {activation && !id.trim() ? (
         <>
-          <p role="status" className="text-xs text-fg-muted">
-            Provider saved{committedRevision ? ` · revision ${committedRevision}` : ''}.
-          </p>
-          <ActivationNotices horizons={changeState.horizons} warnings={changeState.warnings} />
-          {changeState.movedOnSinceCommit ? (
-            <InlineAlert
-              variant="notice"
-              message="This provider change committed, and settings have since changed."
-            />
-          ) : null}
+          <p role="status">Provider saved · revision {activation.revisionId}.</p>
+          <ActivationNotices horizons={activation.horizons} warnings={activation.warnings} />
         </>
       ) : null}
       <div className="flex justify-end">
@@ -2773,10 +2690,11 @@ function ProviderProfileForm({
           size="sm"
           isDisabled={
             formBusy ||
+            !draft.send ||
             isUnknown ||
             headReviewPending ||
             Boolean(reviewedHeadInfo?.blocked) ||
-            (showReplacePresetSwitch && !replacePresetConfirmed) ||
+            (!!presetPrompt && !replacePresetConfirmed) ||
             !providerIdValid ||
             !displayName.trim() ||
             !models.trim() ||
@@ -2792,9 +2710,7 @@ function ProviderProfileForm({
     </Card>
   );
   return (
-    <details
-      open={isRefused || isUnknown || Boolean(localError) || showReplacePresetSwitch || undefined}
-    >
+    <details ref={disclosure}>
       <summary className="cursor-pointer text-sm text-fg">Add a Provider profile manually</summary>
       {form}
     </details>

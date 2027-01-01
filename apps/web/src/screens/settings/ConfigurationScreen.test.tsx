@@ -1,170 +1,38 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { CoreClientProvider } from '../../app/core-client';
+import { readSentChanges } from '../../app/sent-change';
 import { deferred } from '../../test/deferred';
-import { ConfigurationScreen } from './ConfigurationScreen';
+import { coreFailure } from '../../test/operation-failure';
 import {
-  type ConfigEntityKey,
-  configKeyId,
-  serverConfigKey,
-  workspaceConfigKey,
-} from './config-draft';
+  leaveLabel,
+  lookAgain,
+  repeatChange,
+  repeatLabel,
+  unknownOutcome,
+} from '../../test/sent-change';
+import { configKeyId, serverConfigKey, workspaceConfigKey } from './config-draft';
 
-const TIMESTAMP = '2026-12-28T00:00:00.000Z';
-const TARGET_GEN = 'sha256:0000000000000000000000000000000000000000000000000000000000000001';
-const REV_1 = 'sha256:1111111111111111111111111111111111111111111111111111111111111111';
-const REV_2 = 'sha256:2222222222222222222222222222222222222222222222222222222222222222';
-const REV_PROVIDER_1 = 'sha256:3333333333333333333333333333333333333333333333333333333333333333';
-const REV_OTHER = 'sha256:4444444444444444444444444444444444444444444444444444444444444444';
-const REV_ACK = 'sha256:5555555555555555555555555555555555555555555555555555555555555555';
-
-const SERVER_KEY = serverConfigKey('server.runtime');
-const PROVIDER_KEY = serverConfigKey('provider', 'openai');
-
-function summaryFor(key: ConfigEntityKey, revisionId: string, removed = false) {
-  const version = key.kind === 'provider' || key.kind === 'agent' ? 2 : 1;
-  return {
-    key,
-    revisionId,
-    predecessorId: null,
-    documentDigest: revisionId,
-    documentVersion: version,
-    schemaVersion: version,
-    origin: 'publication' as const,
-    removed,
-    publishedAt: TIMESTAMP,
-    decisionId: 'dec_1',
-    auditEventId: 'aud_1',
-    reason: null,
-  };
-}
-
-function readResponse(
-  key: ConfigEntityKey,
-  revisionId: string | null,
-  document: Record<string, unknown> | null,
-  targetGeneration = TARGET_GEN
-) {
-  return {
-    key,
-    targetGeneration,
-    currentRevisionId: revisionId,
-    readSet: { expectedRevision: revisionId, targetGeneration, dependencies: [] },
-    selectedRevision: revisionId ? summaryFor(key, revisionId, false) : null,
-    document,
-  };
-}
-
-function applyResponse(
-  key: ConfigEntityKey,
-  revisionId: string,
-  extra?: {
-    horizons?: Array<{
-      fieldPath: string;
-      horizon: 'immediate' | 'turn-admission' | 'sandbox-quiescence' | 'process-restart';
-    }>;
-    warnings?: Array<{ path: string; key: string; message: string }>;
-  }
-) {
-  return {
-    outcome: 'active' as const,
-    key,
-    revisionId,
-    predecessorId: REV_1,
-    documentDigest: revisionId,
-    readSet: { expectedRevision: revisionId, targetGeneration: TARGET_GEN, dependencies: [] },
-    removed: false,
-    decisionId: 'dec_2',
-    auditEventId: 'aud_2',
-    publishedAt: TIMESTAMP,
-    horizons: extra?.horizons ?? [{ fieldPath: 'defaults', horizon: 'immediate' as const }],
-    warnings: extra?.warnings ?? [],
-    replayed: false,
-  };
-}
-
-const DEFAULT_LIST = {
-  targetGeneration: TARGET_GEN,
-  items: [summaryFor(SERVER_KEY, REV_1), summaryFor(PROVIDER_KEY, REV_PROVIDER_1)],
-};
-
-const DEFAULT_SERVER_DOC = {
-  schemaVersion: 1,
-  defaults: { defaultAgentId: 'pi' },
-};
-
-const DEFAULT_PROVIDER_DOC = {
-  schemaVersion: 2,
-  id: 'openai',
-  displayName: 'OpenAI',
-  kind: 'direct',
-  models: ['gpt-5'],
-  credentialSource: { kind: 'vault-key', secretRef: 'vault://vault_1' },
-};
-
-function makeClient(
-  listConfigs: CoreClient['operations']['config.list'] = vi.fn().mockResolvedValue(DEFAULT_LIST)
-): CoreClient {
-  return {
-    operations: {
-      'workspace.list': vi.fn().mockResolvedValue({ items: [] }),
-      'config.list': listConfigs,
-      'config.read': vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) => {
-        if (key.kind === 'provider') {
-          return readResponse(key, REV_PROVIDER_1, DEFAULT_PROVIDER_DOC);
-        }
-        return readResponse(key, REV_1, DEFAULT_SERVER_DOC);
-      }),
-      'config.validate': vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) => ({
-        valid: true,
-        key,
-        targetGeneration: TARGET_GEN,
-        documentDigest: REV_2,
-        warnings: [],
-        horizons: [{ fieldPath: 'defaults', horizon: 'immediate' as const }],
-        unavailableDependents: [],
-        widening: false,
-        nonLockoutOk: true,
-        errors: [],
-      })),
-      'config.apply': vi
-        .fn()
-        .mockImplementation(async ({ key }: { key: ConfigEntityKey }) => applyResponse(key, REV_2)),
-      'runtime.schemas': vi.fn().mockResolvedValue({
-        schemas: [
-          {
-            kind: 'server.runtime',
-            title: 'Server runtime configuration',
-            schema: { type: 'object', properties: { defaults: { type: 'object' } } },
-          },
-          {
-            kind: 'provider',
-            title: 'Provider profile configuration',
-            schema: { type: 'object', properties: { kind: { type: 'string' } } },
-          },
-        ],
-      }),
-    },
-  } as unknown as CoreClient;
-}
-
-function renderScreen(client: CoreClient) {
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const rendered = render(
-    <QueryClientProvider client={queryClient}>
-      <CoreClientProvider client={client}>
-        <MemoryRouter>
-          <ConfigurationScreen />
-        </MemoryRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
-  return { ...rendered, queryClient };
-}
+import {
+  applyResponse,
+  DEFAULT_LIST,
+  DEFAULT_PROVIDER_DOC,
+  DEFAULT_SERVER_DOC,
+  makeClient,
+  PROVIDER_KEY,
+  REV_1,
+  REV_2,
+  REV_ACK,
+  REV_OTHER,
+  REV_PROVIDER_1,
+  readResponse,
+  renderScreen,
+  SERVER_KEY,
+  summaryFor,
+  TARGET_GEN,
+  TIMESTAMP,
+} from './configuration-test-support';
 
 beforeEach(() => {
   localStorage.clear();
@@ -631,21 +499,20 @@ describe('Configuration settings', () => {
     fireEvent.change(editor, { target: { value: '{"schemaVersion":1}' } });
     await userEvent.click(screen.getByRole('button', { name: 'Save settings' }));
     await waitFor(() => expect(finish).toBeTypeOf('function'));
-    const pending = queryClient
-      .getMutationCache()
-      .getAll()
-      .find((item) => item.state.status === 'pending');
     unmount();
     queryClient.removeQueries({ queryKey: ['settings'] });
     const cacheKey = ['settings', 'configuration', 'entity', configKeyId(SERVER_KEY)];
     const current = readResponse(SERVER_KEY, REV_OTHER, { schemaVersion: 1 });
-    queryClient.setQueryData(cacheKey, current);
+    queryClient.setQueryData(cacheKey, structuredClone(current));
     await act(async () => {
       finish(applyResponse(SERVER_KEY, REV_2));
     });
-    await waitFor(() => expect(pending?.state.status).toBe('success'));
+    await waitFor(() =>
+      expect(readSentChanges(client)).toContainEqual(
+        expect.objectContaining({ operation: 'config.apply', phase: 'confirmed' })
+      )
+    );
     expect(queryClient.getQueryData(cacheKey)).toEqual(current);
-    expect(queryClient.getMutationCache().getAll()).toContain(pending);
   });
 
   it('shows located extension warnings and activation horizons after saving valid settings', async () => {
@@ -798,6 +665,100 @@ describe('Configuration settings', () => {
     await waitFor(() => expect(listConfigs).toHaveBeenCalledTimes(2));
   });
 
+  it.each([
+    ['config_read_set_conflict', 'A setting this change depends on was changed meanwhile.'],
+    ['config_read_set_required', 'This change requires the current reviewed configuration state.'],
+    ['config_dependency_unavailable', 'A setting this change depends on is no longer available.'],
+  ] as const)('keeps the draft and explains a refused save for %s', async (code, reason) => {
+    const client = makeClient();
+    const apply = vi.mocked(client.operations['config.apply']);
+    apply.mockRejectedValueOnce(await coreFailure(409, code, 'private dependency detail'));
+    renderScreen(client);
+    const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
+    const draft = '// New defaults\n{"schemaVersion":1,"defaults":{}}';
+    fireEvent.change(editor, { target: { value: draft } });
+    const save = screen.getByRole('button', { name: 'Save settings' });
+    await userEvent.click(save);
+    expect(await screen.findByText(reason, { exact: false })).toBeVisible();
+    expect(document.body).toHaveTextContent('Your edits are still here.');
+    expect(document.body).not.toHaveTextContent('private dependency detail');
+    expect(editor).toHaveValue(draft);
+    expect(save).toBeDisabled();
+    expect(apply).toHaveBeenCalledOnce();
+  });
+
+  it('checks the text that is on the page at Save and holds it until the check ends', async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const validate = vi.mocked(client.operations['config.validate']);
+    const apply = vi.mocked(client.operations['config.apply']);
+    renderScreen(client);
+    const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
+    const edit = (value: string) => fireEvent.change(editor, { target: { value } });
+    const reviewed = '// First\n{"schemaVersion":1}';
+    const submitted = '// Second\n{"schemaVersion":1}';
+    edit(reviewed);
+    await user.click(screen.getByRole('button', { name: 'Validate draft' }));
+    await screen.findByText('Draft is valid');
+    expect(validate.mock.calls[0]![0].text).toBe(reviewed);
+    const checked = await validate.mock.results[0]!.value;
+    const pending = deferred<Awaited<ReturnType<typeof validate>>>();
+    validate.mockReturnValueOnce(pending.promise);
+    edit(submitted);
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(validate).toHaveBeenCalledTimes(2));
+    expect(validate.mock.calls[1]![0].text).toBe(submitted);
+    expect(apply).not.toHaveBeenCalled();
+    await user.type(editor, 'later');
+    expect(editor).toHaveValue(submitted);
+    expect(apply).not.toHaveBeenCalled();
+    await act(async () => pending.resolve({ ...checked, documentDigest: REV_OTHER }));
+    await waitFor(() => expect(apply).toHaveBeenCalledOnce());
+    expect(apply.mock.calls[0]![0].text).toBe(submitted);
+    await screen.findByText('Saved');
+    const saved = (editor as HTMLTextAreaElement).value;
+    await user.type(editor, ' ');
+    expect(editor).toHaveValue(saved + ' ');
+  });
+
+  it.each(['finds a problem', 'fails'])(
+    'gives the text back when the check before a save %s',
+    async (outcome) => {
+      const user = userEvent.setup();
+      const client = makeClient();
+      const validate = vi.mocked(client.operations['config.validate']);
+      if (outcome === 'fails') validate.mockRejectedValueOnce(new TypeError('offline'));
+      else
+        validate.mockResolvedValueOnce({
+          valid: false,
+          key: SERVER_KEY,
+          targetGeneration: TARGET_GEN,
+          documentDigest: REV_2,
+          warnings: [],
+          horizons: [],
+          unavailableDependents: [],
+          widening: false,
+          nonLockoutOk: true,
+          errors: ['Invalid defaults.'],
+        });
+      renderScreen(client);
+      const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
+      const draft = '// Change\n{"schemaVersion":1}';
+      fireEvent.change(editor, { target: { value: draft } });
+      const save = screen.getByRole('button', { name: 'Save settings' });
+      await user.click(save);
+      await waitFor(() => expect(validate).toHaveBeenCalledOnce());
+      await waitFor(() => expect(save).toBeEnabled());
+      expect(editor).toHaveValue(draft);
+      await user.type(editor, ' ');
+      expect(editor).toHaveValue(draft + ' ');
+      expect(client.operations['config.apply']).not.toHaveBeenCalled();
+      await user.click(save);
+      await waitFor(() => expect(validate).toHaveBeenCalledTimes(2));
+      expect(validate.mock.calls[1]![0].text).toBe(draft + ' ');
+    }
+  );
+
   // A-STO-43 and DESIGN.md §9.12. A read cannot discard work or change its base.
   it('keeps a conflicting draft until the person reviews and explicitly accepts the latest setting', async () => {
     const user = userEvent.setup();
@@ -806,9 +767,7 @@ describe('Configuration settings', () => {
     const apply = vi.mocked(client.operations['config.apply']);
     const latestDoc = { schemaVersion: 1, defaults: { defaultAgentId: 'codex' } };
     const latest = readResponse(SERVER_KEY, REV_OTHER, latestDoc);
-    apply.mockRejectedValueOnce(
-      new ApiCallError(409, 'conflict', { code: 'config_revision_conflict' })
-    );
+    apply.mockRejectedValueOnce(await coreFailure(409, 'config_revision_conflict', 'conflict'));
     const confirm = vi.spyOn(window, 'confirm').mockClear().mockReturnValue(true);
     renderScreen(client);
     const editor = () => screen.getByRole('textbox', { name: 'Server runtime source' });
@@ -824,6 +783,8 @@ describe('Configuration settings', () => {
       text: draft,
       expectedReadSet: { expectedRevision: REV_1, targetGeneration: TARGET_GEN, dependencies: [] },
     });
+    const refusedId = apply.mock.calls[0]![0].requestId;
+    expect(refusedId).toBeTruthy();
     expect(save()).toBeDisabled();
     await user.click(screen.getByRole('button', { name: 'Reload setting' }));
     const discard = await screen.findByRole('button', { name: /discard edits and use latest/i });
@@ -840,7 +801,9 @@ describe('Configuration settings', () => {
     fireEvent.change(editor(), { target: { value: edited } });
     await user.click(save());
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+    expect(apply.mock.calls[1]![0].requestId).not.toBe(refusedId);
     expect(apply.mock.calls[1]?.[0]).toMatchObject({
+      requestId: expect.any(String),
       text: edited,
       expectedReadSet: {
         expectedRevision: REV_OTHER,
@@ -951,13 +914,13 @@ describe('Configuration settings', () => {
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
   });
 
-  it('saves only the submitted text and keeps later typing on the acknowledged revision', async () => {
+  it('uses the acknowledged revision for the next edit after a save', async () => {
     const user = userEvent.setup();
     const client = makeClient();
     const apply = vi.mocked(client.operations['config.apply']);
     const pending = deferred<Awaited<ReturnType<typeof apply>>>();
     apply.mockReturnValueOnce(pending.promise);
-    const { queryClient } = renderScreen(client);
+    renderScreen(client);
     const editor = await screen.findByRole('textbox', { name: 'Server runtime source' });
     const save = () => screen.getByRole('button', { name: 'Save settings' });
     const submitted = '// Submitted\n{"schemaVersion":1}';
@@ -966,9 +929,11 @@ describe('Configuration settings', () => {
     await user.click(save());
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
     expect(save()).toBeDisabled();
-    fireEvent.change(editor, { target: { value: later } });
+    await user.type(editor, 'early');
+    expect(editor).toHaveValue(submitted);
     await act(async () => pending.resolve(applyResponse(SERVER_KEY, REV_ACK)));
-    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+    await screen.findByText('Saved');
+    fireEvent.change(editor, { target: { value: later } });
     expect(screen.getByRole('textbox', { name: 'Server runtime source' })).toHaveValue(later);
     expect(screen.getByText('Unsaved')).toBeVisible();
     await user.click(save());
@@ -979,108 +944,123 @@ describe('Configuration settings', () => {
     ]);
   });
 
-  it.each(['acknowledged', 'unknown'])(
-    'protects a return to the original text during a save whose outcome is %s',
-    async (outcome) => {
-      const user = userEvent.setup();
-      const client = makeClient();
-      const original = `${JSON.stringify(DEFAULT_SERVER_DOC, null, 2)}\n`;
-      const submitted = '// Submitted\n{"schemaVersion":1}';
-      const apply = vi.mocked(client.operations['config.apply']);
-      const pending = deferred<Awaited<ReturnType<typeof apply>>>();
-      apply.mockReturnValueOnce(pending.promise);
-      const { queryClient } = renderScreen(client);
-      const source = { name: 'Server runtime source' };
-      const editor = await screen.findByRole('textbox', source);
-      expect(editor).toHaveValue(original);
-      fireEvent.change(editor, { target: { value: submitted } });
-      await user.click(screen.getByRole('button', { name: 'Save settings' }));
-      await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
-      const firstSubmitted = structuredClone(apply.mock.calls[0]![0]);
-      expect(apply.mock.calls[0]?.[0]).toMatchObject({
-        text: submitted,
-        expectedReadSet: {
-          expectedRevision: REV_1,
-          targetGeneration: TARGET_GEN,
-          dependencies: [],
-        },
-      });
-      fireEvent.change(editor, { target: { value: original } });
-      if (outcome === 'unknown') {
-        const deferredRepeat = deferred<Awaited<ReturnType<typeof apply>>>();
-        apply
-          .mockReturnValueOnce(deferredRepeat.promise)
-          .mockResolvedValueOnce(applyResponse(PROVIDER_KEY, REV_2));
-        await act(async () => pending.reject(new Error('connection lost')));
-        expect(
-          await screen.findByRole('button', { name: 'Try the same change again' })
-        ).toBeVisible();
-        expect(screen.getByRole('button', { name: 'Leave unresolved' })).toBeVisible();
-        expect(screen.queryByText('Saved')).not.toBeInTheDocument();
-        expect(screen.getByRole('textbox', source)).toHaveValue(original);
-        expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
-        expect(apply).toHaveBeenCalledTimes(1);
+  it('keeps a save without an answer apart from another setting', async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const original = `${JSON.stringify(DEFAULT_SERVER_DOC, null, 2)}\n`;
+    const submitted = '// Submitted\n{"schemaVersion":1}';
+    const apply = vi.mocked(client.operations['config.apply']);
+    const pending = deferred<Awaited<ReturnType<typeof apply>>>();
+    apply.mockReturnValueOnce(pending.promise);
+    renderScreen(client);
+    const source = { name: 'Server runtime source' };
+    const editor = await screen.findByRole('textbox', source);
+    expect(editor).toHaveValue(original);
+    fireEvent.change(editor, { target: { value: submitted } });
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+    const firstSubmitted = structuredClone(apply.mock.calls[0]![0]);
+    expect(apply.mock.calls[0]?.[0]).toMatchObject({
+      text: submitted,
+      expectedReadSet: {
+        expectedRevision: REV_1,
+        targetGeneration: TARGET_GEN,
+        dependencies: [],
+      },
+    });
+    const deferredRepeat = deferred<Awaited<ReturnType<typeof apply>>>();
+    apply
+      .mockReturnValueOnce(deferredRepeat.promise)
+      .mockResolvedValueOnce(applyResponse(PROVIDER_KEY, REV_2));
+    await act(async () => pending.reject(new TypeError('connection lost')));
+    expect(await screen.findByRole('button', { name: repeatLabel })).toBeVisible();
+    expect(screen.getByRole('button', { name: leaveLabel })).toBeVisible();
+    expect(screen.queryByText('Saved')).not.toBeInTheDocument();
+    await user.type(editor, 'early');
+    expect(editor).toHaveValue(submitted);
+    expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+    expect(apply).toHaveBeenCalledTimes(1);
 
-        // Start a deferred repeat of Server runtime (A), switch to Provider · openai (B), edit B,
-        // and resolve A's late repeat: B's draft, key, and base remain untouched.
-        await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
-        await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
-        expect(apply.mock.calls[1]?.[0]?.requestId).toBe(apply.mock.calls[0]?.[0]?.requestId);
-        expect(apply.mock.calls[1]?.[0]?.text).toBe(submitted);
-        expect(apply.mock.calls[1]?.[0]).toEqual(firstSubmitted);
+    await screen.findByText(unknownOutcome.setting);
+    const read = vi.mocked(client.operations['config.read']);
+    const before = read.mock.calls.length;
+    await lookAgain(user);
+    await screen.findByText(`Server runtime: revision ${REV_1}.`);
+    expect(read.mock.calls.length).toBeGreaterThan(before);
+    expect(screen.getByText(unknownOutcome.setting)).toBeVisible();
+    expect(apply).toHaveBeenCalledOnce();
+    await user.type(editor, 'late');
+    expect(editor).toHaveValue(submitted);
 
-        vi.spyOn(window, 'confirm').mockClear().mockReturnValueOnce(true);
-        await user.click(screen.getByRole('button', { name: 'Provider · openai' }));
-        const providerEditor = await screen.findByRole('textbox', {
-          name: 'Provider · openai source',
-        });
-        const providerEdit = JSON.stringify({ ...DEFAULT_PROVIDER_DOC, displayName: 'Edited B' });
-        fireEvent.change(providerEditor, { target: { value: providerEdit } });
+    // Start a deferred repeat of Server runtime (A), switch to Provider · openai (B), edit B,
+    // and resolve A's late repeat: B's draft, key, and base remain untouched.
+    await repeatChange(user);
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+    expect(apply.mock.calls[1]?.[0]?.requestId).toBe(apply.mock.calls[0]?.[0]?.requestId);
+    expect(apply.mock.calls[1]?.[0]?.text).toBe(submitted);
+    expect(apply.mock.calls[1]?.[0]).toEqual(firstSubmitted);
 
-        await act(async () =>
-          deferredRepeat.resolve({ ...applyResponse(SERVER_KEY, REV_ACK), replayed: true })
-        );
-        expect(
-          await screen.findByText(new RegExp(`Server runtime saved.*${REV_ACK}`))
-        ).toBeVisible();
-        expect(screen.getByRole('textbox', { name: 'Provider · openai source' })).toHaveValue(
-          providerEdit
-        );
+    vi.spyOn(window, 'confirm').mockClear().mockReturnValueOnce(true);
+    await user.click(screen.getByRole('button', { name: 'Provider · openai' }));
+    const providerEditor = await screen.findByRole('textbox', {
+      name: 'Provider · openai source',
+    });
+    const providerEdit = JSON.stringify({ ...DEFAULT_PROVIDER_DOC, displayName: 'Edited B' });
+    fireEvent.change(providerEditor, { target: { value: providerEdit } });
 
-        await user.click(screen.getByRole('button', { name: 'Save settings' }));
-        await waitFor(() => expect(apply).toHaveBeenCalledTimes(3));
-        expect(apply.mock.calls[2]?.[0]).toMatchObject({
-          key: PROVIDER_KEY,
-          expectedReadSet: {
-            expectedRevision: REV_PROVIDER_1,
-            targetGeneration: TARGET_GEN,
-            dependencies: [],
-          },
-          text: providerEdit,
-        });
-        return;
-      }
+    await act(async () =>
+      deferredRepeat.resolve({ ...applyResponse(SERVER_KEY, REV_ACK), replayed: true })
+    );
+    expect(await screen.findByText(/Server runtime.*saved/i)).toBeVisible();
+    expect(screen.getByRole('textbox', { name: 'Provider · openai source' })).toHaveValue(
+      providerEdit
+    );
 
-      const confirm = vi.spyOn(window, 'confirm').mockClear().mockReturnValue(false);
-      await user.click(screen.getByRole('button', { name: 'Provider · openai' }));
-      await act(async () => pending.resolve(applyResponse(SERVER_KEY, REV_ACK)));
-      await waitFor(() => expect(queryClient.isMutating()).toBe(0));
-      expect(confirm).toHaveBeenCalledTimes(1);
-      expect(screen.getByRole('textbox', source)).toHaveValue(original);
-      expect(screen.getByText('Unsaved')).toBeVisible();
-      await user.click(screen.getByRole('button', { name: 'Save settings' }));
-      await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
-      expect(apply.mock.calls[1]?.[0]).toMatchObject({
-        key: SERVER_KEY,
-        text: original,
-        expectedReadSet: {
-          expectedRevision: REV_ACK,
-          targetGeneration: TARGET_GEN,
-          dependencies: [],
-        },
-      });
-    }
-  );
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(3));
+    expect(apply.mock.calls[2]?.[0]).toMatchObject({
+      key: PROVIDER_KEY,
+      expectedReadSet: {
+        expectedRevision: REV_PROVIDER_1,
+        targetGeneration: TARGET_GEN,
+        dependencies: [],
+      },
+      text: providerEdit,
+    });
+  });
+  it('keeps the sent text and its reviewed base after Leave it', async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const apply = vi.mocked(client.operations['config.apply']);
+    apply.mockRejectedValueOnce(new TypeError('offline'));
+    renderScreen(client);
+    const source = { name: 'Server runtime source' };
+    const draft = '// Edited\n{"schemaVersion":1}';
+    fireEvent.change(await screen.findByRole('textbox', source), { target: { value: draft } });
+    await user.click(screen.getByRole('button', { name: 'Save settings' }));
+    await screen.findByText(unknownOutcome.setting);
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await user.click(screen.getByRole('button', { name: 'Provider · openai' }));
+    await screen.findByRole('textbox', { name: 'Provider · openai source' });
+    await user.click(screen.getByRole('button', { name: 'Server runtime' }));
+    const editor = await screen.findByRole('textbox', source);
+    await user.type(editor, 'early');
+    expect(editor).toHaveValue(draft);
+    vi.mocked(client.operations['config.read']).mockResolvedValue(
+      readResponse(SERVER_KEY, REV_OTHER, { schemaVersion: 1 })
+    );
+    await lookAgain(user);
+    await screen.findByText('Server runtime: revision ' + REV_OTHER + '.');
+    expect(screen.getByText(unknownOutcome.setting)).toBeVisible();
+    expect(editor).toHaveValue(draft);
+    await user.click(screen.getByRole('button', { name: leaveLabel }));
+    await screen.findByText('This setting changed. Your edits are still here.');
+    expect(editor).toHaveValue(draft);
+    await user.type(editor, 'later');
+    expect(editor).toHaveValue(draft + 'later');
+    expect(screen.getByRole('button', { name: 'Save settings' })).toBeDisabled();
+    expect(apply).toHaveBeenCalledOnce();
+  });
 
   it('keeps the selected setting and its revision when a save of another setting finishes late', async () => {
     const user = userEvent.setup();
@@ -1210,7 +1190,7 @@ describe('Configuration settings', () => {
       errors: [`Expected revision ${REV_1} does not match current head ${REV_OTHER}.`],
     });
     vi.mocked(client.operations['config.apply']).mockRejectedValueOnce(
-      new ApiCallError(409, 'Operation conflict.', { code: 'conflict' })
+      await coreFailure(409, 'config_revision_conflict', 'Operation conflict.')
     );
     renderScreen(client);
 

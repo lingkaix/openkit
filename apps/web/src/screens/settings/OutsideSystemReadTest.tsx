@@ -1,8 +1,8 @@
 import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
-import { createRequestId } from '@openkit/core-client';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { useSentChanges } from '../../app/sent-change';
 import { Button, Card, CodeView, InlineAlert, Picker, type PickerOption } from '../../primitives';
 import { useInstalledOutsideSystems } from './InstalledOutsideSystems';
 import {
@@ -44,6 +44,7 @@ export function OutsideSystemReadTest({
   readonly onRun: () => void;
 }) {
   const client = useCoreClient();
+  const changes = useSentChanges(client);
   const connection = useConnection();
   const installed = useInstalledOutsideSystems();
   const [readSearchBusy, setReadSearchBusy] = useState(false);
@@ -144,23 +145,26 @@ export function OutsideSystemReadTest({
       return;
     }
 
-    // Generate and show the request ID before submission so every read is independently trackable.
-    const requestId = createRequestId();
     onRun();
     setReadRunBusy(true);
-    setReadRequestId(requestId);
     setReadValidationError(null);
     setReadRunError(null);
     setReadResult(null);
+    let requestId = '';
     try {
-      const response = await client.operations['action.read']({
-        workspaceId,
-        key: chosenRead.key,
-        version: chosenRead.version,
-        bindingRevision: chosenRead.bindingRevision,
-        arguments: parsedArgs as OperationInput<'action.read'>['arguments'],
-        requestId,
-      });
+      const response = await changes.readAction(
+        {
+          workspaceId,
+          key: chosenRead.key,
+          version: chosenRead.version,
+          bindingRevision: chosenRead.bindingRevision,
+          arguments: parsedArgs as OperationInput<'action.read'>['arguments'],
+        },
+        (id) => {
+          requestId = id;
+          setReadRequestId(id);
+        }
+      );
       setReadResult({
         value: JSON.stringify(response.result, null, 2),
         incomplete: response.incomplete === true,

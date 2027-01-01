@@ -1,7 +1,10 @@
-import { ApiCallError, createRequestId } from '@openkit/core-client';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { ApiCallError } from '@openkit/core-client';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { held, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -13,13 +16,26 @@ import {
   TextField,
 } from '../../primitives';
 import { AccountLookup, type NamedAccount } from './AccountLookup';
+import { useRecipient } from './setting-forms';
+
+const disablePerson = defineForm<null, { target: NamedAccount | null }, null>()({
+  id: 'user.disable',
+  operation: 'user.disable',
+  labels: { target: 'Account' },
+  identity: () => [],
+  things: (_, v) => (v.target ? [['person', v.target.userId]] : []),
+  words: (_, v) => `access for ${v.target?.name} was disabled`,
+  input: (_, v) => {
+    if (!v.target) throw new Error('Choose an account.');
+    return { targetUserId: v.target.userId };
+  },
+  refresh: async () => {},
+});
 
 /** Disable one deliberately entered canonical user using session-derived administrator authority. */
 export function DisableUserScreen() {
   const client = useCoreClient();
   const { failed: disconnected } = useConnection();
-  const [target, setTarget] = useState<NamedAccount | null>(null);
-  const [confirmation, setConfirmation] = useState('');
 
   const adminAccess = useQuery({
     queryKey: ['settings', 'disable-user', 'admin-access'],
@@ -34,37 +50,31 @@ export function DisableUserScreen() {
     retry: false,
     refetchOnMount: 'always',
   });
-  const disable = useMutation({
-    mutationFn: async (targetUserId: string) => {
-      try {
-        const response = await client.operations['user.disable']({
-          targetUserId,
-          requestId: createRequestId(),
-        });
-        const { userId, status, disabledAt } = response.user;
-        if (userId !== targetUserId || status !== 'disabled')
-          throw new Error('The account change could not be confirmed.');
-        return { status, disabledAt };
-      } catch (error) {
-        throw new ApiCallError(
-          error instanceof ApiCallError ? error.status : 0,
-          'Could not confirm the account change.'
-        );
-      }
-    },
-    retry: false,
-  });
-  const denied = [adminAccess.error, disable.error].some(
-    (error) => error instanceof ApiCallError && (error.status === 401 || error.status === 403)
+  const changes = useSentChanges(client);
+  const form = changes.forms.bind(
+    disablePerson,
+    null,
+    { revision: null, values: { target: null } },
+    useQueryClient()
   );
+  const { target } = form.values;
+  const { key, state } = form;
+  const recipient = useRecipient(client);
+  const [confirmation, setConfirmation] = useState('');
+  const [summary, setSummary] = useState<{
+    name: string;
+    status: string;
+    disabledAt: string | null;
+  }>();
+  const denied =
+    (adminAccess.error instanceof ApiCallError && [401, 403].includes(adminAccess.error.status)) ||
+    (state?.phase === 'refused' && (state.status === 401 || state.status === 403));
   const busy =
     disconnected ||
-    disable.isPending ||
+    held(state) ||
     adminAccess.fetchStatus !== 'idle' ||
     !adminAccess.isFetchedAfterMount;
-  const canDisable =
-    !!target && confirmation === target.name && !busy && !disable.isSuccess && !disable.isError;
-  const summary = disable.data;
+  const canDisable = !!form.send && !!target && confirmation === target.name && !busy && !summary;
 
   return (
     <Page>
@@ -84,8 +94,9 @@ export function DisableUserScreen() {
             <Button
               variant="secondary"
               onPress={() => {
-                disable.reset();
-                setTarget(null);
+                changes.dismiss(key);
+                setSummary(undefined);
+                form.discard();
                 setConfirmation('');
                 void adminAccess.refetch();
               }}
@@ -101,23 +112,14 @@ export function DisableUserScreen() {
         />
       ) : (
         <>
-          {disable.isError ? (
-            <InlineAlert
-              message="User disable request failed. Its outcome may be unknown. Inspect the user before explicitly submitting another request."
-              onRetry={() => {
-                disable.reset();
-                setTarget(null);
-                setConfirmation('');
-              }}
-            />
-          ) : null}
           <Card className="flex flex-col gap-4">
             <AccountLookup
+              value={target}
               disabled={busy}
               onChange={(person) => {
-                setTarget(person);
+                form.edit({ target: person });
                 setConfirmation('');
-                disable.reset();
+                setSummary(undefined);
               }}
             />
             {target && !summary ? (
@@ -131,7 +133,7 @@ export function DisableUserScreen() {
               description="Type the verified name again to confirm."
               value={confirmation}
               onChange={setConfirmation}
-              isDisabled={!target || busy || disable.isSuccess || disable.isError}
+              isDisabled={!target || busy || !!summary}
             />
             <Button
               variant="negative"
@@ -139,13 +141,24 @@ export function DisableUserScreen() {
               onPress={() => {
                 if (!canDisable || !target) return;
                 setConfirmation('');
-                disable.mutate(target.userId);
+                void form.send?.(undefined, {
+                  signal: recipient(),
+                  confirmed: ({ user }) => {
+                    if (user.userId === target.userId && user.status === 'disabled')
+                      setSummary({
+                        name: target.name,
+                        status: user.status,
+                        disabledAt: user.disabledAt,
+                      });
+                  },
+                });
               }}
             >
               Disable user
             </Button>
           </Card>
-          {disable.isPending ? (
+          <ChangeStatus changes={changes} state={state} />
+          {state?.phase === 'sending' ? (
             <p role="status" className="text-sm text-fg-muted">
               Disabling user…
             </p>
@@ -155,7 +168,7 @@ export function DisableUserScreen() {
               <h2 className="text-sm font-bold text-fg-strong">User disabled</h2>
               <dl className="grid grid-cols-2 gap-2 text-sm text-fg [overflow-wrap:anywhere]">
                 <dt>Account</dt>
-                <dd>{target?.name}</dd>
+                <dd>{summary.name}</dd>
                 <dt>Status</dt>
                 <dd>{summary.status}</dd>
                 <dt>Disabled at</dt>

@@ -1,16 +1,17 @@
 import {
   GRANT_VALUE_HANDOUT_DISCLOSURE,
   handsOutSecretValue,
-  type VaultGrantRequestTerms,
   VaultGrantRequestTermsSchema,
   type VaultGrantRequestView,
 } from '@openkit/app-api-schemas';
-import { ApiCallError, createRequestId } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { ApiCallError } from '@openkit/core-client';
+import type { QueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { threadHome, useSentChanges } from '../../app/sent-change';
+import { currentList, threadHome, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -31,6 +32,7 @@ import { ApprovalActions } from '../chat/timeline/decision-sheet';
 import { useHumanAttention, workspaceKeys } from '../workspace/data';
 import type { VaultReferenceRow } from './data';
 import { redactSecretShapedText } from './secret-safe';
+import { useRecipient } from './setting-forms';
 import {
   namedChoices,
   referenceChoices,
@@ -81,20 +83,8 @@ export function VaultGrantRequestsPanel({
       }))
     ),
   ];
-  const [destination, setDestination] = useState('');
-  const [field, setField] = useState('');
-
   const { failed: disconnected } = useConnection();
   const [selectedThreadId, setSelectedThreadId] = useState('');
-  const [referenceId, setReferenceId] = useState('');
-
-  const [visibility, setVisibility] = useState<'gateway-only' | 'runtime-env' | 'runtime-file'>(
-    'gateway-only'
-  );
-  const [agentId, setAgentId] = useState('');
-
-  const [capabilityId, setCapabilityId] = useState<'' | 'mcp.list-tools' | 'mcp.call-tool'>('');
-  const [expiresAt, setExpiresAt] = useState('');
   const [reviewedId, setReviewedId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const threads = useQuery({
@@ -152,6 +142,26 @@ export function VaultGrantRequestsPanel({
         (row) => row.workspaceId === workspaceId && row.threadId === threadId
       )
     : [];
+  const scope = { workspaceId, threadId };
+  const form = changes.forms.bind(
+    grantRequest,
+    { ...scope, shares: shared.map(({ shareId, referenceId }) => ({ shareId, referenceId })) },
+    { values: emptyRequest, revision: null },
+    cache
+  );
+  const receive = useRecipient(form.key);
+  const { field, destination, referenceId, visibility, agentId, capabilityId, expiresAt } =
+    form.values;
+  const setField = (field: typeof emptyRequest.field) => form.edit({ field });
+  const setDestination = (destination: typeof emptyRequest.destination) =>
+    form.edit({ destination });
+  const setReferenceId = (referenceId: typeof emptyRequest.referenceId) =>
+    form.edit({ referenceId });
+  const setVisibility = (visibility: typeof emptyRequest.visibility) => form.edit({ visibility });
+  const setAgentId = (agentId: typeof emptyRequest.agentId) => form.edit({ agentId });
+  const setCapabilityId = (capabilityId: typeof emptyRequest.capabilityId) =>
+    form.edit({ capabilityId });
+  const setExpiresAt = (expiresAt: typeof emptyRequest.expiresAt) => form.edit({ expiresAt });
   const consent = shared.find((share) => share.shareId === referenceId);
   const chosen = choices.find((item) => item.id === referenceId);
   const agent = agents.choices.find((item) => item.id === agentId);
@@ -168,67 +178,37 @@ export function VaultGrantRequestsPanel({
     (!consent || visibility === 'gateway-only' || consent.workersMayHold) &&
     (!agentId || !!agent) &&
     (visibility !== 'runtime-env' || supportsEnv);
-  const action = useMutation({
-    mutationKey: ['vault-grant-request-action', workspaceId, threadId],
-    retry: false,
-    mutationFn: async (
-      input:
-        | { kind: 'request'; terms: VaultGrantRequestTerms }
-        | { kind: 'issue'; record: VaultGrantRequestView }
-    ) => {
-      try {
-        if (input.kind === 'request')
-          await client.operations['vault.grant-request']({
-            workspaceId,
-            threadId,
-            requestId: createRequestId(),
-            terms: input.terms,
-          });
-        else
-          await client.operations['vault.grant-issue']({
-            workspaceId,
-            threadId,
-            approvalRequestId: input.record.approvalRequestId,
-          });
-      } catch (error) {
-        throw safeFailure(error);
-      }
-    },
-    // Account replacement removes settings queries. A departed mutation must not revive them.
-    onMutate: () => cache.getQueryCache().find({ queryKey: requestsKey, exact: true }),
-    onSuccess: async (_, input, sourceQuery) => {
-      if (
-        !sourceQuery ||
-        cache.getQueryCache().find({ queryKey: requestsKey, exact: true }) !== sourceQuery
-      )
-        return;
-      setReviewedId(null);
-      setNotice(
-        input.kind === 'issue'
-          ? 'Grant issue completed. Inspect the actual grant before use.'
-          : 'Credential request updated.'
-      );
-      await requests.refetch();
-      if (cache.getQueryCache().find({ queryKey: requestsKey, exact: true }) !== sourceQuery)
-        return;
-      await Promise.all([
-        cache.invalidateQueries({ queryKey: workspaceKeys.attention(workspaceId) }),
-        cache.invalidateQueries({ queryKey: ['settings', 'vault', workspaceId] }),
-        cache.invalidateQueries({ queryKey: ['settings', 'vault-secrets', workspaceId] }),
-      ]);
-    },
-  });
-  const busy = action.isPending || requests.isFetching || threads.isFetching;
-  const disabled =
-    busy || disconnected || !threadsCurrent || !requestsCurrent || action.isError || !threadId;
-  const denied = [threads.error, requests.error, action.error].some(
+  const action = changes.read().findLast((s) => s.home === grantScope.home(scope));
+  const issue = (record: VaultGrantRequestView) =>
+    changes.forms.bind(
+      grantIssue,
+      {
+        ...scope,
+        approvalRequestId: record.approvalRequestId,
+        referenceId: record.terms.referenceId,
+      },
+      { values: {}, revision: record.state },
+      cache
+    );
+  function reply(message: string) {
+    return {
+      signal: receive(),
+      confirmed: () => {
+        setReviewedId(null);
+        setNotice(message);
+      },
+    };
+  }
+  const busy = form.locked || requests.isFetching || threads.isFetching;
+  const disabled = busy || disconnected || !threadsCurrent || !requestsCurrent || !threadId;
+  const denied = [threads.error, requests.error].some(
     (error) => error instanceof ApiCallError && [401, 403].includes(error.status)
   );
   /** An uncertain mutation is inspected through reads and is never replayed by Refresh. */
   function refresh() {
     setReviewedId(null);
     setNotice(null);
-    action.reset();
+    if (action) changes.dismiss(action.key);
     void shares.refetch();
     void threads.refetch();
     if (threadId) void requests.refetch();
@@ -236,20 +216,7 @@ export function VaultGrantRequestsPanel({
   /** Validate before mutation retention; rejected input never enters a request or server-state cache. */
   function requestGrant() {
     if (disabled || !permittedTerms) return;
-    const parsed = VaultGrantRequestTermsSchema.safeParse({
-      referenceId: consent?.referenceId ?? referenceId.trim(),
-      ...(consent ? { shareId: consent.shareId } : {}),
-      ...(field.trim() ? { field: field.trim() } : {}),
-      ...(visibility === 'gateway-only' && destination.trim()
-        ? { destination: destination.trim() }
-        : {}),
-      ownerScope: 'workspace',
-      lifetime: 'workspace',
-      injectionPath: visibility,
-      ...(agentId.trim() ? { targetAgentId: agentId.trim() } : {}),
-      ...(capabilityId ? { targetCapabilityId: capabilityId } : {}),
-      ...(expiresAt.trim() ? { expiresAt: expiresAt.trim() } : {}),
-    });
+    const parsed = terms(form.values, consent?.referenceId);
     if (!parsed.success) {
       setReferenceId('');
       setAgentId('');
@@ -259,7 +226,7 @@ export function VaultGrantRequestsPanel({
       return;
     }
     setNotice(null);
-    action.mutate({ kind: 'request', terms: parsed.data });
+    void form.send?.(undefined, reply('Credential request updated.'));
   }
   return (
     <Card className="flex flex-col gap-4">
@@ -268,17 +235,20 @@ export function VaultGrantRequestsPanel({
         Request exact credential-use bounds. Approval, grant issue, secret delivery and completed
         work are separate steps. Choose a credential by name and version.
       </p>
+      <ChangeStatus
+        changes={changes}
+        state={action}
+        refused={
+          action?.status === 401 || action?.status === 403 ? (
+            <InlineAlert message="Access denied. Current request or administrator authority is required." />
+          ) : undefined
+        }
+        refresh={() => requests.refetch({ throwOnError: true })}
+        current={action?.looked ? <p>{currentList}</p> : null}
+      />
       {threads.isLoading ? <Skeleton lines={3} /> : null}
       {denied ? (
         <InlineAlert message="Access denied. Current request or administrator authority is required." />
-      ) : action.isError ? (
-        <InlineAlert
-          message={
-            action.variables.kind === 'issue'
-              ? 'Couldn’t confirm whether the grant was issued. Refresh requests and check the grant inventory before another action.'
-              : 'Couldn’t confirm whether the request was submitted. Refresh requests before another action.'
-          }
-        />
       ) : threads.isError || requests.isError ? (
         <InlineAlert message="Couldn’t load credential requests. Refresh to try again." />
       ) : null}
@@ -294,7 +264,11 @@ export function VaultGrantRequestsPanel({
           refresh={() => requests.refetch({ throwOnError: true })}
         />
       )}
-      <Button variant="secondary" isDisabled={busy} onPress={refresh}>
+      <Button
+        variant="secondary"
+        isDisabled={busy && action?.phase !== 'unknown'}
+        onPress={refresh}
+      >
         Refresh credential requests
       </Button>
       {!denied ? (
@@ -307,7 +281,6 @@ export function VaultGrantRequestsPanel({
             onSelectionChange={(key) => {
               setSelectedThreadId(String(key));
               setReviewedId(null);
-              action.reset();
               setNotice(null);
             }}
           />
@@ -504,8 +477,13 @@ export function VaultGrantRequestsPanel({
                 {awaiting && record.canIssue ? (
                   <VaultAction
                     label="Issue approved grant"
-                    disabled={!known || disabled || !exact}
-                    onConfirm={() => action.mutate({ kind: 'issue', record })}
+                    disabled={!known || disabled || !exact || !issue(record).send}
+                    onConfirm={() =>
+                      void issue(record).send?.(
+                        undefined,
+                        reply('Grant issue completed. Inspect the actual grant before use.')
+                      )
+                    }
                   >
                     {terms}
                     <p>Issue only the approved terms. Delivery is separate.</p>
@@ -626,3 +604,113 @@ function GrantReview({
     </>
   );
 }
+
+type Scope = { workspaceId: string; threadId: string };
+const emptyRequest = {
+  field: '',
+  destination: '',
+  referenceId: '',
+  visibility: 'gateway-only' as 'gateway-only' | 'runtime-env' | 'runtime-file',
+  agentId: '',
+  capabilityId: '' as '' | 'mcp.list-tools' | 'mcp.call-tool',
+  expiresAt: '',
+};
+function terms(
+  {
+    referenceId,
+    field,
+    visibility,
+    destination,
+    agentId,
+    capabilityId,
+    expiresAt,
+  }: typeof emptyRequest,
+  sharedId?: string
+) {
+  return VaultGrantRequestTermsSchema.safeParse({
+    referenceId: sharedId ?? referenceId.trim(),
+    ...(sharedId ? { shareId: referenceId } : {}),
+    ...(field.trim() ? { field: field.trim() } : {}),
+    ...(visibility === 'gateway-only' && destination.trim()
+      ? { destination: destination.trim() }
+      : {}),
+    ownerScope: 'workspace',
+    lifetime: 'workspace',
+    injectionPath: visibility,
+    ...(agentId.trim() ? { targetAgentId: agentId.trim() } : {}),
+    ...(capabilityId ? { targetCapabilityId: capabilityId } : {}),
+    ...(expiresAt.trim() ? { expiresAt: expiresAt.trim() } : {}),
+  });
+}
+const grantScope = {
+  id: 'grant-request',
+  home: (t: Scope) => JSON.stringify(['grant-request', t.workspaceId, t.threadId]),
+  identity: (t: Scope) => [t.workspaceId, t.threadId],
+  refresh: (cache: QueryClient, { workspaceId, threadId }: Scope) =>
+    Promise.all(
+      [
+        ['settings', 'vault-grant-requests', workspaceId, threadId],
+        workspaceKeys.attention(workspaceId),
+        ['settings', 'vault', workspaceId],
+        ['settings', 'vault-secrets', workspaceId],
+      ].map((queryKey) => cache.invalidateQueries({ queryKey }))
+    ),
+};
+const grantRequest = defineForm<
+  Scope & { shares: { shareId: string; referenceId: string }[] },
+  typeof emptyRequest,
+  null
+>()({
+  ...grantScope,
+  operation: 'vault.grant-request',
+  words: 'the credential request was submitted',
+  dependsOn: {
+    destination: ['visibility'],
+    capabilityId: ['visibility'],
+    field: ['referenceId'],
+  } as const,
+  labels: {
+    field: 'Field',
+    destination: 'Destination',
+    referenceId: 'Credential',
+    visibility: 'Visibility',
+    agentId: 'Agent',
+    capabilityId: 'Capability',
+    expiresAt: 'Expiry',
+  },
+  things: (t, v) => [
+    ['vault', 'request', t.workspaceId, t.threadId],
+    [
+      'vault',
+      'workspace',
+      t.workspaceId,
+      t.shares.find((s) => s.shareId === v.referenceId)?.referenceId ?? v.referenceId,
+    ],
+  ],
+  input: ({ workspaceId, threadId, shares }, v) => {
+    const parsed = terms(v, shares.find((s) => s.shareId === v.referenceId)?.referenceId);
+    if (!parsed.success) throw new Error('Invalid grant request.');
+    return { workspaceId, threadId, terms: parsed.data };
+  },
+});
+const grantIssue = defineForm<
+  Scope & { approvalRequestId: string; referenceId: string },
+  Record<never, never>,
+  string
+>()({
+  ...grantScope,
+  id: 'grant-issue',
+  identity: (t) => [t.workspaceId, t.threadId, t.approvalRequestId],
+  operation: 'vault.grant-issue',
+  words: 'the grant was issued',
+  labels: {},
+  things: (t) => [
+    ['vault', 'request', t.workspaceId, t.threadId, t.approvalRequestId],
+    ['vault', 'workspace', t.workspaceId, t.referenceId],
+  ],
+  input: ({ workspaceId, threadId, approvalRequestId }) => ({
+    workspaceId,
+    threadId,
+    approvalRequestId,
+  }),
+});

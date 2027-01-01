@@ -309,6 +309,7 @@ class SentChanges {
     if (
       operation === 'administration.configuration-apply' ||
       operation === 'nanohost.fence' ||
+      operation === 'provider-subscription.account-use-reset' ||
       operation === 'administration.connector-stage' ||
       operation === 'administration.connector-select' ||
       operation === 'vault.secret-revoke' ||

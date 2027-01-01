@@ -150,6 +150,14 @@ function PairDisclosures() {
 }
 
 /** Shows the exact Core-reported facts of one confirmed desktop-agent pair. */
+export function pairStatus(pair: DesktopPair) {
+  if (pair.pausedBy === 'both') return 'Paused by both';
+  if (pair.pausedBy === 'you') return 'Paused by you';
+  if (pair.pausedBy === 'peer') return 'Paused by other member';
+  if (isPairPaused(pair)) return 'Paused';
+  return pair.remaining === 0 ? 'Limit reached' : 'Open';
+}
+
 export function DesktopPairFacts({
   pair,
   view,
@@ -166,25 +174,13 @@ export function DesktopPairFacts({
   const hold = pair.pausedBy;
   const memberPaused = hasMemberPause(pair);
   const paused = isPairPaused(pair);
-  const statusLabel =
-    hold === 'both'
-      ? 'Paused by both'
-      : hold === 'you'
-        ? 'Paused by you'
-        : hold === 'peer'
-          ? 'Paused by other member'
-          : paused
-            ? 'Paused'
-            : exhausted
-              ? 'Limit reached'
-              : 'Open';
   return (
     <div className="flex min-w-0 flex-col gap-1.5 text-xs text-fg-muted">
       <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-fg-strong">
         <Tag>{number ? `Desktop agent pair ${number}` : 'Desktop agent pair'}</Tag>
         <WorkspaceText id={pair.workspaceId} view={view} />
         <StatusLight size="sm" tone={paused ? 'neutral' : exhausted ? 'notice' : 'positive'}>
-          {statusLabel}
+          {pairStatus(pair)}
         </StatusLight>
       </div>
       <dl className="flex flex-col gap-1">

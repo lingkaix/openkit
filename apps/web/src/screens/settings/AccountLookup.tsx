@@ -7,9 +7,11 @@ import { redactSecretShapedText } from './secret-safe';
 export type NamedAccount = { userId: string; name: string };
 /** An administrator can only select a single active account verified by Core. */
 export function AccountLookup({
+  value,
   disabled,
   onChange,
 }: {
+  value: NamedAccount | null;
   disabled: boolean;
   onChange: (account: NamedAccount | null) => void;
 }) {
@@ -60,9 +62,7 @@ export function AccountLookup({
         Find account
       </Button>
       {lookup.isError ? <InlineAlert message={lookup.error.message} /> : null}
-      {lookup.isSuccess ? (
-        <p className="[overflow-wrap:anywhere]">Verified account · {lookup.data.name}</p>
-      ) : null}
+      {value ? <p className="[overflow-wrap:anywhere]">Verified account · {value.name}</p> : null}
     </>
   );
 }

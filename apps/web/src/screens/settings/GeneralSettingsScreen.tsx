@@ -1,14 +1,15 @@
 import type { CascadeAffectedSummary, WorkspaceDeletionState } from '@openkit/app-api-schemas';
 import {
   ApiCallError,
-  createRequestId,
   parseWorkspaceSharingError,
   type WorkspaceRecord,
 } from '@openkit/core-client';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection, useOptionalCoreClient } from '../../app/core-client';
-import { operationFailure } from '../../app/operation-failure';
+import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
+import { held, useChangeResult } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -23,7 +24,7 @@ import {
   StatusLight,
   TextField,
 } from '../../primitives';
-import { isUnauthenticated, useAccountCredentials, useAccountIdentity } from '../account/session';
+import { useAccountCredentials, useAccountIdentity } from '../account/session';
 import {
   CascadeImpactList,
   hasCascadePreviewSupport,
@@ -34,18 +35,16 @@ import { WorkspaceRepositoryCard } from '../workspace/WorkspaceRepositoryCard';
 import { parseWorkspaceFreezeRefusal, WorkspaceFreezeRefusalPanel } from '../workspace-freeze';
 import {
   isArchiveDrainingError,
-  isUnknownLifecycleOutcome,
-  useArchiveWorkspace,
+  lifecycleHome,
   useCurrentWorkspaceId,
-  useDeleteWorkspace,
   useRefreshWorkspaceDiscovery,
   useRefreshWorkspaceLifecycleState,
   useSettingsWorkspace,
-  useSharedUnarchiveWorkspaceState,
-  useUnarchiveWorkspace,
   useUpdateWorkspaceName,
+  useWorkspaceLifecycle,
   useWorkspaceSummaries,
 } from './data';
+import { useRecipient } from './setting-forms';
 
 /**
  * General settings (WP-7, board 10).
@@ -57,29 +56,23 @@ import {
 export function GeneralSettingsScreen() {
   const workspaceId = useCurrentWorkspaceId();
   const workspace = useSettingsWorkspace(workspaceId);
-  const updateName = useUpdateWorkspaceName(workspaceId);
-  const expired = isUnauthenticated(updateName.error);
-  const deleteWorkspace = useDeleteWorkspace();
+  const updateName = useUpdateWorkspaceName(workspaceId, workspace.data?.name);
+  const displayName = updateName.form.values.name ?? '';
+  const expired = updateName.state?.phase === 'refused' && updateName.state.status === 401;
+  const [deletion, setDeletion] = useState<DeletionNotice | null>(null);
+  const lifecycle = useWorkspaceLifecycle(workspaceId ?? '');
   const summaries = useWorkspaceSummaries();
   const { failed: disconnected } = useConnection();
 
-  const [displayName, setDisplayName] = useState('');
   const [lifecycleCommand, setLifecycleCommand] = useState<{
     readonly workspaceId: string;
     readonly state: WorkspaceKnownLifecycleCommandState;
   } | null>(null);
 
-  useEffect(() => {
-    if (workspace.data?.name) {
-      setDisplayName(workspace.data.name);
-    }
-  }, [workspace.data?.name]);
-
   const loading = !workspaceId || workspace.isLoading;
   const loadError = workspace.isError;
   const workspaceSummary = summaries.data?.find((item) => item.workspace.id === workspaceId);
-  const deletionOutcome = deleteWorkspace.isSuccess ? deleteWorkspace.data.deletion : null;
-  const deletionVariables = deleteWorkspace.variables ?? null;
+
   const activeCommandState =
     workspaceId && lifecycleCommand?.workspaceId === workspaceId ? lifecycleCommand.state : null;
 
@@ -119,14 +112,14 @@ export function GeneralSettingsScreen() {
   }
 
   function save() {
-    if (!acceptsChanges || expired || disconnected || updateName.isPending) return;
+    if (!acceptsChanges || expired || disconnected || held(updateName.state)) return;
     const next = displayName.trim();
     if (!next || !workspaceId) return;
-    updateName.mutate(next);
+    void updateName.form.send?.();
   }
 
   function closeLifecycleOutcome() {
-    deleteWorkspace.reset();
+    setDeletion(null);
   }
 
   const dirty = Boolean(workspace.data && displayName.trim() !== workspace.data.name);
@@ -135,7 +128,8 @@ export function GeneralSettingsScreen() {
     expired ||
     disconnected ||
     !dirty ||
-    updateName.isPending ||
+    !updateName.form.send ||
+    held(updateName.state) ||
     !displayName.trim();
 
   return (
@@ -151,10 +145,29 @@ export function GeneralSettingsScreen() {
         }
       />
 
-      {deletionOutcome && deletionVariables ? (
+      {lifecycle.changes.unshown(lifecycleHome).map((state) => (
+        <ChangeStatus
+          fallback
+          key={state.requestId}
+          state={state}
+          changes={lifecycle.changes}
+          refresh={state.key === lifecycle.key ? lifecycle.refresh : undefined}
+          allowRepeat={!disconnected && state.key === lifecycle.key}
+          current={
+            state.looked && state.key === lifecycle.key && workspace.data
+              ? lifecycleLine(
+                  state.operation,
+                  workspace.data.name,
+                  archiving ? 'Archiving' : settledArchived ? 'Archived' : 'Active'
+                )
+              : null
+          }
+        />
+      ))}
+      {deletion ? (
         <WorkspaceDeletionOutcome
-          deletion={deletionOutcome}
-          deleteVariables={deletionVariables}
+          deletion={deletion.result}
+          deleteVariables={deletion}
           onDone={closeLifecycleOutcome}
         />
       ) : loading ? (
@@ -184,8 +197,8 @@ export function GeneralSettingsScreen() {
               <TextField
                 label="Display name"
                 value={displayName}
-                onChange={setDisplayName}
-                isDisabled={disconnected || !acceptsChanges}
+                onChange={(name) => updateName.form.edit({ name })}
+                isDisabled={disconnected || !acceptsChanges || updateName.form.locked}
                 description="Shown in the sidebar and in Needs you for this Workspace."
               />
               <p className="text-xs text-fg-muted">
@@ -198,6 +211,13 @@ export function GeneralSettingsScreen() {
                 </Link>
                 .
               </p>
+              <BlockedBy change={updateName.form.by} />
+              <DraftConflictNotice
+                form={updateName.form}
+                label="Workspace name"
+                currentText={workspace.data.name}
+                draftText={displayName}
+              />
               {expired ? (
                 <InlineAlert
                   message="Your sign-in expired. This name stays here only while this page is open. Copy it before signing in again."
@@ -211,18 +231,22 @@ export function GeneralSettingsScreen() {
                     </Button>
                   }
                 />
-              ) : updateName.isError ? (
-                <InlineAlert
-                  message="Couldn't save that display name."
-                  onRetry={acceptsChanges ? save : undefined}
+              ) : (
+                <ChangeStatus
+                  changes={updateName.changes}
+                  state={updateName.state}
+                  refresh={() => workspace.refetch()}
+                  current={
+                    updateName.state?.looked ? <p>Current name: {workspace.data.name}</p> : null
+                  }
                 />
-              ) : null}
+              )}
               <div className="flex justify-end gap-2">
                 <ActionButton
                   isQuiet
                   size="sm"
-                  isDisabled={disconnected || !acceptsChanges || !dirty || updateName.isPending}
-                  onPress={() => setDisplayName(workspace.data?.name ?? '')}
+                  isDisabled={disconnected || !acceptsChanges || !dirty || held(updateName.state)}
+                  onPress={updateName.form.discard}
                 >
                   Reset
                 </ActionButton>
@@ -251,7 +275,7 @@ export function GeneralSettingsScreen() {
             archived={settledArchived}
             archiving={archiving}
             disconnected={disconnected}
-            deleteWorkspace={deleteWorkspace}
+            onDeleted={setDeletion}
             onCommandState={(state) =>
               setLifecycleCommand({ workspaceId: workspace.data.id, state })
             }
@@ -334,11 +358,62 @@ export function useCanManageWorkspaceLifecycle(
   return directAuthority || authority === 'admin';
 }
 
+type DeletionNotice = {
+  workspaceId: string;
+  workspaceName: string;
+  result: WorkspaceDeletionState;
+};
+function lifecycleLine(
+  operation: string,
+  name: string,
+  status: 'Active' | 'Archived' | 'Archiving'
+) {
+  const requested =
+    (operation === 'workspace.archive' && status === 'Archived') ||
+    (operation === 'workspace.unarchive' && status === 'Active');
+  return (
+    <p>
+      {requested
+        ? `${name} is ${status.toLowerCase()} now. You can leave it.`
+        : `Workspace status: ${status}.`}
+    </p>
+  );
+}
+
+function LifecycleStatus({
+  workspace,
+  archiving = false,
+  disconnected,
+}: {
+  workspace: Pick<WorkspaceRecord, 'id' | 'name' | 'status'>;
+  archiving?: boolean;
+  disconnected: boolean;
+}) {
+  const { changes, state, refresh } = useWorkspaceLifecycle(workspace.id);
+  return (
+    <ChangeStatus
+      changes={changes}
+      state={state}
+      refresh={refresh}
+      allowRepeat={!disconnected}
+      current={
+        state?.looked
+          ? lifecycleLine(
+              state.operation,
+              workspace.name,
+              archiving ? 'Archiving' : workspace.status === 'archived' ? 'Archived' : 'Active'
+            )
+          : null
+      }
+    />
+  );
+}
+
 /** Selected-Workspace lifecycle controls governed by the multi-user Workspace owner. */
 function WorkspaceLifecycleSection({
   archived,
   archiving,
-  deleteWorkspace,
+  onDeleted,
   disconnected,
   onCommandState,
   onReopened,
@@ -348,7 +423,7 @@ function WorkspaceLifecycleSection({
 }: {
   archived: boolean;
   archiving: boolean;
-  deleteWorkspace: ReturnType<typeof useDeleteWorkspace>;
+  onDeleted: (notice: DeletionNotice) => void;
   disconnected: boolean;
   onCommandState: (state: WorkspaceKnownLifecycleCommandState) => void;
   onReopened: () => void;
@@ -454,7 +529,7 @@ function WorkspaceLifecycleSection({
         ) : (
           <DeleteWorkspaceDialog
             key={workspace.id}
-            deleteWorkspace={deleteWorkspace}
+            onDeleted={onDeleted}
             disconnected={disconnected}
             registryRevision={registryRevision}
             workspace={workspace}
@@ -572,120 +647,72 @@ function ArchiveWorkspaceDialog({
 }) {
   const [open, setOpen] = useState(false);
   const [digestChanged, setDigestChanged] = useState(false);
-  const [pendingRequestId, setPendingRequestId] = useState<string | null>(null);
-  const submitInFlight = useRef(false);
   const client = useOptionalCoreClient();
   const previewSupported = hasCascadePreviewSupport(client);
-  const archiveWorkspace = useArchiveWorkspace();
-  const refreshLifecycleState = useRefreshWorkspaceLifecycleState(workspace.id);
+  const { key, state, changes, invalidate, archive } = useWorkspaceLifecycle(workspace.id);
+  const recipient = useRecipient(workspace.id);
   const archivePreview = useCascadePreview(
     { workspaceId: workspace.id, action: 'workspace.archive' },
     open
   );
 
-  const errorForWorkspace =
-    archiveWorkspace.isError && archiveWorkspace.variables?.workspaceId === workspace.id
-      ? archiveWorkspace.error
-      : null;
-  const unknownOutcome = errorForWorkspace !== null && isUnknownLifecycleOutcome(errorForWorkspace);
+  const isPending = state?.phase === 'sending';
+  const [freeze, setFreeze] = useState<ReturnType<typeof parseWorkspaceFreezeRefusal>>(null);
+  function changeOpen(next: boolean) {
+    if (isPending) return;
+    if (!next) {
+      setDigestChanged(false);
+      setFreeze(null);
+      changes.dismiss(key);
+    }
+    setOpen(next);
+  }
+  function submit() {
+    if (confirmDisabled) return;
+    setDigestChanged(false);
+    setFreeze(null);
+    const confirmCascadeDigest = archivePreview.data?.confirmationDigest;
+    void archive(workspace.name, confirmCascadeDigest).send?.(undefined, {
+      signal: recipient(),
+      confirmed: (result) => {
+        if (!result.deletionPending)
+          onCommandState(result.state === 'archiving' ? 'archiving' : 'archived');
+        setOpen(false);
+      },
+      refused: (error) => {
+        if (isArchiveDrainingError(error)) {
+          onCommandState('archiving');
+          setOpen(false);
+          invalidate();
+        } else if (
+          error instanceof ApiCallError &&
+          error.status === 409 &&
+          error.code === 'cascade_confirmation_required'
+        ) {
+          setDigestChanged(true);
+          void archivePreview.refetch();
+        } else setFreeze(parseWorkspaceFreezeRefusal(error));
+      },
+    });
+  }
   const previewBlocking =
     previewSupported &&
     (archivePreview.isLoading || archivePreview.isError || !archivePreview.data);
-  const confirmDisabled =
-    disconnected || archiveWorkspace.isPending || previewBlocking || unknownOutcome;
-
-  function changeOpen(next: boolean) {
-    if (!next && archiveWorkspace.isPending) return;
-    setOpen(next);
-    if (!next) {
-      setDigestChanged(false);
-      if (!unknownOutcome) {
-        setPendingRequestId(null);
-        if (archiveWorkspace.isError) archiveWorkspace.reset();
-      }
-    }
-  }
-
-  function sendArchive(
-    requestId: string,
-    confirmCascadeDigest: string | undefined,
-    refreshOnError = false
-  ) {
-    if (submitInFlight.current) return;
-    submitInFlight.current = true;
-    setDigestChanged(false);
-    archiveWorkspace.mutate(
-      {
-        workspaceId: workspace.id,
-        requestId,
-        ...(confirmCascadeDigest ? { confirmCascadeDigest } : {}),
-      },
-      {
-        onSuccess: (result) => {
-          setPendingRequestId(null);
-          if (!result.deletionPending) {
-            onCommandState(result.state === 'archiving' ? 'archiving' : 'archived');
-          }
-          setOpen(false);
-        },
-        onError: (error) => {
-          if (isArchiveDrainingError(error)) {
-            setPendingRequestId(null);
-            archiveWorkspace.reset();
-            onCommandState('archiving');
-            setOpen(false);
-            return;
-          }
-          if (
-            error instanceof ApiCallError &&
-            error.status === 409 &&
-            error.code === 'cascade_confirmation_required'
-          ) {
-            setPendingRequestId(null);
-            setDigestChanged(true);
-            archiveWorkspace.reset();
-            void archivePreview.refetch();
-            return;
-          }
-          if (refreshOnError) void refreshLifecycleState();
-        },
-        onSettled: () => {
-          submitInFlight.current = false;
-        },
-      }
-    );
-  }
-
-  function submit() {
-    if (confirmDisabled) return;
-    const nextRequestId = pendingRequestId ?? createRequestId();
-    setPendingRequestId(nextRequestId);
-    sendArchive(nextRequestId, archivePreview.data?.confirmationDigest);
-  }
-
-  function checkAfterUnknown() {
-    if (disconnected || archiveWorkspace.isPending || !pendingRequestId) return;
-    sendArchive(pendingRequestId, archiveWorkspace.variables?.confirmCascadeDigest, true);
-  }
-
+  const confirmDisabled = disconnected || held(state) || previewBlocking;
   return (
     <Modal
-      isDismissable={!archiveWorkspace.isPending}
+      isDismissable={!isPending}
       isOpen={open}
       onOpenChange={changeOpen}
       trigger={
-        <Button
-          variant="secondary"
-          size="sm"
-          isDisabled={disconnected || archiveWorkspace.isPending}
-        >
+        <Button variant="secondary" size="sm" isDisabled={disconnected || isPending}>
           Archive Workspace
         </Button>
       }
     >
       <Dialog
         title="Archive Workspace"
-        closeLabel={archiveWorkspace.isPending ? undefined : 'Close archive confirmation'}
+        closeLabel={isPending ? undefined : 'Close archive confirmation'}
       >
         <p>
           Archive {workspace.name}? New work and changes stop until someone reopens this Workspace.
@@ -704,26 +731,13 @@ function ArchiveWorkspaceDialog({
             message="Affected work in this Workspace changed. Review the updated summary before confirming."
           />
         ) : null}
-        {unknownOutcome ? (
-          <InlineAlert
-            variant="notice"
-            message="Couldn't confirm whether archiving finished. Check the Workspace state before making another decision."
-            action={
-              <Button
-                variant="secondary"
-                size="sm"
-                isDisabled={disconnected || archiveWorkspace.isPending}
-                onPress={checkAfterUnknown}
-              >
-                Check Workspace
-              </Button>
-            }
-          />
-        ) : errorForWorkspace ? (
-          <ArchiveOrReopenFailure action="archive" error={errorForWorkspace} />
+        {freeze ? (
+          <WorkspaceFreezeRefusalPanel refusal={freeze} />
+        ) : !digestChanged ? (
+          <LifecycleStatus workspace={workspace} disconnected={disconnected} />
         ) : null}
         <DialogFooter>
-          <Button slot="close" variant="secondary" isDisabled={archiveWorkspace.isPending}>
+          <Button slot="close" variant="secondary" isDisabled={isPending}>
             Cancel
           </Button>
           <Button variant="primary" isDisabled={confirmDisabled} onPress={submit}>
@@ -750,75 +764,44 @@ export function ReopenWorkspaceDialog({
   workspace: Pick<WorkspaceRecord, 'id' | 'name' | 'status'>;
 }) {
   const [open, setOpen] = useState(false);
-  const submitInFlight = useRef(false);
   const reopenable = workspace.status === 'archived' || archiving;
-  const unarchiveWorkspace = useUnarchiveWorkspace(workspace.id);
-  const sharedUnarchive = useSharedUnarchiveWorkspaceState(
-    workspace.id,
-    reopenable ? 'archived' : 'active'
-  );
-  const refreshLifecycleState = useRefreshWorkspaceLifecycleState(workspace.id);
+  const { changes, state, key, reopen } = useWorkspaceLifecycle(workspace.id);
+  const recipient = useRecipient(workspace.id);
+  const isPending = state?.phase === 'sending';
+  const confirmDisabled = disconnected || held(state);
+  const [freeze, setFreeze] = useState<ReturnType<typeof parseWorkspaceFreezeRefusal>>(null);
+  function changeOpen(next: boolean) {
+    if (isPending) return;
+    if (!next) {
+      changes.dismiss(key);
+      setFreeze(null);
+    }
+    setOpen(next);
+  }
+  function submit() {
+    if (confirmDisabled) return;
+    setFreeze(null);
+    void reopen(workspace.name).send?.(undefined, {
+      signal: recipient(),
+      refused: (error) => setFreeze(parseWorkspaceFreezeRefusal(error)),
+    });
+  }
+  useChangeResult(changes, open ? key : undefined, 'workspace.unarchive', () => {
+    onReopened?.();
+    setOpen(false);
+  });
   const reopenPreview = useCascadePreview(
     { workspaceId: workspace.id, action: 'workspace.archive' },
     open && workspace.status === 'archived'
   );
   const enabledAutomations = reopenPreview.data?.affected.enabledAutomationCount;
 
-  const isPending = unarchiveWorkspace.isPending || sharedUnarchive.isPending;
-  const unknownRequestId = sharedUnarchive.unresolvedUnknownRequestId;
-  const unknownOutcome = unknownRequestId !== null;
-  const errorForWorkspace =
-    !unknownOutcome &&
-    unarchiveWorkspace.isError &&
-    unarchiveWorkspace.variables?.workspaceId === workspace.id
-      ? unarchiveWorkspace.error
-      : null;
-  const confirmDisabled = disconnected || isPending || unknownOutcome;
-
   useEffect(() => {
-    if (!reopenable && open) {
+    if (!reopenable && open && !held(state)) {
       onReopened?.();
       setOpen(false);
     }
-  }, [onReopened, open, reopenable]);
-
-  function changeOpen(next: boolean) {
-    if (!next && isPending) return;
-    setOpen(next);
-    if (!next && !unknownOutcome && unarchiveWorkspace.isError) {
-      unarchiveWorkspace.reset();
-    }
-  }
-
-  function sendReopen(requestId: string, refreshOnError = false) {
-    if (submitInFlight.current) return;
-    submitInFlight.current = true;
-    unarchiveWorkspace.mutate(
-      { workspaceId: workspace.id, requestId },
-      {
-        onSuccess: () => {
-          onReopened?.();
-          setOpen(false);
-        },
-        onError: () => {
-          if (refreshOnError) void refreshLifecycleState();
-        },
-        onSettled: () => {
-          submitInFlight.current = false;
-        },
-      }
-    );
-  }
-
-  function submit() {
-    if (confirmDisabled) return;
-    sendReopen(createRequestId());
-  }
-
-  function checkAfterUnknown() {
-    if (disconnected || isPending || !unknownRequestId) return;
-    sendReopen(unknownRequestId, true);
-  }
+  }, [onReopened, open, reopenable, state]);
 
   const automationLine =
     typeof enabledAutomations === 'number'
@@ -866,24 +849,15 @@ export function ReopenWorkspaceDialog({
             </Link>
           </p>
         </section>
-        {unknownOutcome ? (
-          <InlineAlert
-            variant="notice"
-            message="Couldn't confirm whether reopening finished. Check the Workspace state before making another decision."
-            action={
-              <Button
-                variant="secondary"
-                size="sm"
-                isDisabled={disconnected || isPending}
-                onPress={checkAfterUnknown}
-              >
-                Check Workspace
-              </Button>
-            }
+        {freeze ? (
+          <WorkspaceFreezeRefusalPanel refusal={freeze} />
+        ) : (
+          <LifecycleStatus
+            archiving={archiving}
+            workspace={workspace}
+            disconnected={disconnected}
           />
-        ) : errorForWorkspace ? (
-          <ArchiveOrReopenFailure action="reopen" error={errorForWorkspace} />
-        ) : null}
+        )}
         <DialogFooter>
           <Button slot="close" variant="secondary" isDisabled={isPending}>
             Cancel
@@ -897,109 +871,81 @@ export function ReopenWorkspaceDialog({
   );
 }
 
-function ArchiveOrReopenFailure({
-  action,
-  error,
-}: {
-  action: 'archive' | 'reopen';
-  error: unknown;
-}) {
-  const refusal = parseWorkspaceFreezeRefusal(error);
-  if (refusal) {
-    return <WorkspaceFreezeRefusalPanel refusal={refusal} />;
-  }
-  const result = operationFailure(error);
-  const fallback =
-    error instanceof ApiCallError && (error.status === 401 || error.status === 403)
-      ? 'Workspace access denied.'
-      : action === 'archive'
-        ? 'Archiving conflicts with the current Workspace state.'
-        : 'Reopening conflicts with the current Workspace state.';
-  return (
-    <InlineAlert
-      message={
-        result.kind === 'refused'
-          ? (result.reason ?? fallback)
-          : "Couldn't confirm the change. Check the Workspace state."
-      }
-    />
-  );
-}
-
 /** Typed-name destructive confirmation for the settled Workspace deletion operation. */
 function DeleteWorkspaceDialog({
-  deleteWorkspace,
+  onDeleted,
   disconnected,
   registryRevision,
   workspace,
 }: {
-  deleteWorkspace: ReturnType<typeof useDeleteWorkspace>;
+  onDeleted: (notice: DeletionNotice) => void;
   disconnected: boolean;
   registryRevision: number;
   workspace: WorkspaceRecord;
 }) {
   const [open, setOpen] = useState(false);
   const [typedName, setTypedName] = useState('');
-  const submitInFlight = useRef(false);
   const refreshWorkspaceDiscovery = useRefreshWorkspaceDiscovery();
   const authority = useServerAdministratorAuthority(open);
   const deletePreview = useCascadePreview(
     { workspaceId: workspace.id, action: 'workspace.delete' },
     open
   );
-  const errorForWorkspace =
-    deleteWorkspace.isError && deleteWorkspace.variables?.workspaceId === workspace.id
-      ? deleteWorkspace.error
-      : null;
-  const terminalRefusal = errorForWorkspace !== null && isTerminalDeleteRefusal(errorForWorkspace);
+  const { changes, key, state, remove } = useWorkspaceLifecycle(workspace.id);
+  const recipient = useRecipient(workspace.id);
+  const isPending = state?.phase === 'sending';
+  const [failure, setFailure] = useState<ReturnType<typeof parseWorkspaceSharingError>>(null);
+  const [freeze, setFreeze] = useState<ReturnType<typeof parseWorkspaceFreezeRefusal>>(null);
+  const terminalRefusal = state?.phase === 'refused' && [401, 403, 409].includes(state.status ?? 0);
   const exactName = typedName === workspace.name;
-  const disabled = disconnected || deleteWorkspace.isPending || !exactName || terminalRefusal;
+  const disabled = disconnected || held(state) || !exactName || terminalRefusal;
 
   function changeOpen(next: boolean) {
-    if (!next && deleteWorkspace.isPending) return;
+    if (!next && isPending) return;
     setOpen(next);
     if (!next) {
       setTypedName('');
-      if (deleteWorkspace.isError) deleteWorkspace.reset();
+      changes.dismiss(key);
+      setFailure(null);
+      setFreeze(null);
     }
   }
 
   function refreshAfterConflict() {
-    deleteWorkspace.reset();
+    changes.dismiss(key);
+    setFailure(null);
+    setFreeze(null);
     setTypedName('');
     setOpen(false);
     void refreshWorkspaceDiscovery();
   }
 
   function submit() {
-    if (disabled || submitInFlight.current) return;
-    submitInFlight.current = true;
-    const prior = deleteWorkspace.variables;
-    const retrySameRequest =
-      errorForWorkspace !== null &&
-      !terminalRefusal &&
-      prior?.workspaceId === workspace.id &&
-      prior.expectedRegistryRevision === registryRevision;
-    deleteWorkspace.mutate(
-      {
-        workspaceId: workspace.id,
-        workspaceName: workspace.name,
-        expectedRegistryRevision: registryRevision,
-        confirmation: `permanently-delete-workspace:${workspace.id}:${registryRevision}`,
-        requestId: retrySameRequest ? prior.requestId : createRequestId(),
+    if (disabled) return;
+    setFailure(null);
+    setFreeze(null);
+    setTypedName('');
+    void remove(workspace.name, registryRevision).send?.(undefined, {
+      signal: recipient(),
+      confirmed: (result) => {
+        setOpen(false);
+        setTypedName('');
+        onDeleted({
+          workspaceId: workspace.id,
+          workspaceName: workspace.name,
+          result: result.deletion,
+        });
       },
-      {
-        onSuccess: () => changeOpen(false),
-        onSettled: () => {
-          submitInFlight.current = false;
-        },
-      }
-    );
+      refused: (error) => {
+        setFailure(parseWorkspaceSharingError(error));
+        setFreeze(parseWorkspaceFreezeRefusal(error));
+      },
+    });
   }
 
   return (
     <Modal
-      isDismissable={!deleteWorkspace.isPending}
+      isDismissable={!isPending}
       isOpen={open}
       onOpenChange={changeOpen}
       trigger={
@@ -1007,7 +953,7 @@ function DeleteWorkspaceDialog({
           variant="negative"
           fillStyle="outline"
           size="sm"
-          isDisabled={disconnected || deleteWorkspace.isPending}
+          isDisabled={disconnected || isPending}
         >
           Delete Workspace
         </Button>
@@ -1015,7 +961,7 @@ function DeleteWorkspaceDialog({
     >
       <Dialog
         title="Delete Workspace"
-        closeLabel={deleteWorkspace.isPending ? undefined : 'Close delete confirmation'}
+        closeLabel={isPending ? undefined : 'Close delete confirmation'}
       >
         <p>
           Delete {workspace.name}? This removes the Workspace for every member and cannot be undone.
@@ -1032,18 +978,25 @@ function DeleteWorkspaceDialog({
           label="Type the Workspace name"
           value={typedName}
           onChange={setTypedName}
-          isDisabled={deleteWorkspace.isPending}
+          isDisabled={isPending}
           description={`Enter ${workspace.name} exactly.`}
         />
-        {errorForWorkspace ? (
-          <LifecycleFailure
-            active={workspace.status === 'active'}
-            error={errorForWorkspace}
-            onRefresh={refreshAfterConflict}
-          />
-        ) : null}
+        {state?.phase === 'refused' && state.operation === 'workspace.delete' ? (
+          freeze ? (
+            <WorkspaceFreezeRefusalPanel refusal={freeze} />
+          ) : (
+            <LifecycleFailure
+              active={workspace.status === 'active'}
+              sharing={failure}
+              error={state}
+              onRefresh={refreshAfterConflict}
+            />
+          )
+        ) : (
+          <LifecycleStatus workspace={workspace} disconnected={disconnected} />
+        )}
         <DialogFooter>
-          <Button slot="close" variant="secondary" isDisabled={deleteWorkspace.isPending}>
+          <Button slot="close" variant="secondary" isDisabled={isPending}>
             Cancel
           </Button>
           <Button variant="negative" isDisabled={disabled} onPress={submit}>
@@ -1277,32 +1230,18 @@ function PostDeleteBackupsOutcome({
   );
 }
 
-/** Terminal authority/state refusals require a fresh confirmed action, not an in-dialog replay. */
-function isTerminalDeleteRefusal(error: unknown): boolean {
-  return (
-    error instanceof ApiCallError &&
-    (error.status === 401 || error.status === 403 || error.status === 409)
-  );
-}
-
 /** Safe lifecycle failure projection; raw transport and server text never render. */
 function LifecycleFailure({
   active,
   error,
   onRefresh,
-  onRetry,
+  sharing,
 }: {
   active: boolean;
-  error: unknown;
-  onRefresh?: () => void;
-  onRetry?: () => void;
+  error: { status?: number; code?: string };
+  onRefresh: () => void;
+  sharing: ReturnType<typeof parseWorkspaceSharingError>;
 }) {
-  const refusal = parseWorkspaceFreezeRefusal(error);
-  if (refusal) {
-    return <WorkspaceFreezeRefusalPanel refusal={refusal} onRetry={onRetry} />;
-  }
-
-  const sharing = parseWorkspaceSharingError(error);
   if (sharing?.code === 'workspace_access_denied') {
     return <InlineAlert message="Workspace access denied." />;
   }
@@ -1344,17 +1283,17 @@ function LifecycleFailure({
       />
     );
   }
-  if (error instanceof ApiCallError && (error.status === 401 || error.status === 403)) {
+  if (error.status === 401 || error.status === 403) {
     return <InlineAlert message="Workspace access denied." />;
   }
-  if (error instanceof ApiCallError && error.code === 'recovery_required') {
+  if (error.code === 'recovery_required') {
     return <InlineAlert message="Recovery requires operator inspection." />;
   }
-  if (error instanceof ApiCallError && error.status === 409) {
+  if (error.status === 409) {
     if (active && error.code === 'workspace_lifecycle_conflict') {
       return <InlineAlert message="Archive this Workspace first, then delete it here." />;
     }
     return <InlineAlert message="Deletion conflicts with the current Workspace state." />;
   }
-  return <InlineAlert message="Couldn't delete that Workspace." onRetry={onRetry} />;
+  return <InlineAlert message="Couldn't delete that Workspace." />;
 }

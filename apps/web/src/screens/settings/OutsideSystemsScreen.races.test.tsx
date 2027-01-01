@@ -1,8 +1,10 @@
 import { ApiCallError } from '@openkit/core-client';
-import { act, fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
 import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveLabel, lookLabel, repeatLabel, unknownOutcome } from '../../test/sent-change';
 import {
   DECLARATION_DIGEST,
   GRANT_ID,
@@ -39,101 +41,118 @@ it('keeps the reviewed inputs with a pending save and its outcome', async () => 
   await review();
   await userEvent.click(button('Turn on outside system'));
   expect(button('Check proposal')).toBeDisabled();
-  expect(button('Check current state')).toBeDisabled();
+  expect(screen.queryByRole('button', { name: 'Check current state' })).toBeNull();
+  expect(screen.queryByRole('button', { name: lookLabel })).toBeNull();
   expect(screen.getByLabelText('Proposal JSON')).toBeDisabled();
   await act(async () => stage.reject(new TypeError('Disconnected')));
-  expect(screen.getByText('Outcome unknown')).toBeVisible();
+  expect(screen.getByText(unknownOutcome.stage)).toBeVisible();
   expect(button('Check proposal')).toBeDisabled();
 });
 
-it('ends an unanswered save with its original ID when the second delivery is refused', async () => {
+it('keeps an unanswered save unknown when its repeat is refused', async () => {
   const stage = vi
     .fn()
     .mockRejectedValueOnce(new TypeError('Disconnected'))
-    .mockRejectedValueOnce(new ApiCallError(403, 'Not authorized', { code: 'forbidden' }));
+    .mockRejectedValueOnce(await coreFailure(403, 'forbidden', 'Not authorized'));
   const { operations } = setup({
     'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
     'administration.connector-stage': stage,
   });
   await review();
   await userEvent.click(button('Turn on outside system'));
-  const original = structuredClone(stage.mock.calls[0]![0]);
-  await userEvent.click(button('Check current state'));
-  await userEvent.click(await screen.findByRole('button', { name: 'Send the same request again' }));
-  expect(stage.mock.calls).toEqual([[original], [original]]);
-  expect(screen.getByText('Outcome unknown')).toBeVisible();
-  expect(screen.getByText(new RegExp(original.requestId))).toBeVisible();
-  expect(
-    screen.queryByRole('button', { name: 'Send the same request again' })
-  ).not.toBeInTheDocument();
-  await userEvent.click(button('Stop with outcome unknown'));
+  const original = structuredClone(stage.mock.calls[0]!);
+  const id = original[0].requestId ?? original[1]?.requestId;
+  expect(id).toEqual(expect.any(String));
+  await userEvent.click(await screen.findByRole('button', { name: repeatLabel }));
+  expect(stage.mock.calls).toEqual([original, original]);
+  expect(await screen.findByText(unknownOutcome.stage)).toBeVisible();
+  expect(document.body.textContent).not.toContain(id);
+  await userEvent.click(button(leaveLabel));
   expect(button('Check proposal')).toBeEnabled();
   expect(screen.queryByRole('button', { name: 'Turn on outside system' })).not.toBeInTheDocument();
   expect(operations['administration.connector-select']).not.toHaveBeenCalled();
 });
 
-it('lets a person stop while a save waits for its answer, and sends nothing after that', async () => {
+async function waitPastDeadline(press: HTMLElement, checkPending: () => void) {
+  vi.useFakeTimers();
+  try {
+    fireEvent.click(press);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    checkPending();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+it('sends no later step when a save answers after the person left it', async () => {
   const stage = deferred();
   const { operations } = setup({
     'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
     'administration.connector-stage': vi.fn().mockReturnValue(stage.promise),
   });
   await review();
-  await userEvent.click(button('Turn on outside system'));
-  await userEvent.click(button('Stop with outcome unknown'));
+  await waitPastDeadline(button('Turn on outside system'), () =>
+    expect(operations['administration.connector-stage']).toHaveBeenCalledOnce()
+  );
+  expect(await screen.findByText(unknownOutcome.stage)).toBeVisible();
+  await userEvent.click(button(leaveLabel));
+  expect(button('Check proposal')).toBeEnabled();
   await act(async () =>
     stage.resolve({ revision: 3, readSet: supplyReview(3), versionDigest: DECLARATION_DIGEST })
-  );
-  expect(screen.getByRole('list', { name: 'Ended attempts' })).toHaveTextContent(
-    '1. Save this definition'
   );
   expect(screen.queryByText(/What issue-tracker/)).not.toBeInTheDocument();
   expect(operations['administration.connector-select']).not.toHaveBeenCalled();
 });
 
-it.each([
-  'action.connector-check',
-  'administration.connector-inspect',
-  'administration.connector-list',
-  'vault.server-mcp-reference-list',
-])('lets a person stop an unanswered save while %s does not answer', async (read) => {
-  const late = deferred();
-  const { operations } = setup({
-    'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
-    'administration.connector-stage': vi.fn().mockRejectedValue(new TypeError('Disconnected')),
-  });
-  await review();
-  await userEvent.click(button('Turn on outside system'));
-  operations[read]!.mockReturnValue(late.promise);
-  await userEvent.click(button('Check current state'));
-  await userEvent.click(button('Stop with outcome unknown'));
-  await act(async () => late.reject(new TypeError('Disconnected')));
-  expect(screen.getByRole('list', { name: 'Ended attempts' })).toHaveTextContent(
-    '1. Save this definition'
-  );
-  expect(screen.queryByText(/What issue-tracker/)).not.toBeInTheDocument();
-  expect(screen.queryByText(/could not verify the current Server settings/)).toBeNull();
-});
+it.each(['action.connector-check', 'vault.server-mcp-reference-list'])(
+  'lets a person leave an unanswered save while %s does not answer',
+  async (read) => {
+    const late = deferred();
+    const { operations } = setup({
+      'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
+      'administration.connector-stage': vi.fn().mockRejectedValue(new TypeError('Disconnected')),
+    });
+    await review();
+    await userEvent.click(button('Turn on outside system'));
+    const before = operations[read]!.mock.calls.length;
+    operations[read]!.mockReturnValue(late.promise);
+    await waitPastDeadline(button(lookLabel), () =>
+      expect(operations[read]!.mock.calls.length).toBeGreaterThan(before)
+    );
+    expect(button(leaveLabel)).toBeEnabled();
+    await userEvent.click(button(leaveLabel));
+    await act(async () => late.reject(new TypeError('Disconnected')));
+    expect(button('Check proposal')).toBeEnabled();
+    expect(screen.queryByText(unknownOutcome.stage)).toBeNull();
+    expect(screen.queryByText(/Couldn't check just now/)).toBeNull();
+    expect(operations['administration.connector-select']).not.toHaveBeenCalled();
+    expect(screen.queryByText(/What issue-tracker/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/could not verify the current Server settings/)).toBeNull();
+  }
+);
 
-it.each(['recovery_required', 'idempotency_key_conflict', 'different version'])(
+it.each(['recovery_required', 'different version'])(
   'withholds selection without proof of the reviewed save (%s)',
   async (code) => {
     const stage =
       code === 'different version'
         ? vi.fn().mockResolvedValue({ revision: 3, versionDigest: `sha256:${'c'.repeat(64)}` })
-        : vi.fn().mockRejectedValue(new ApiCallError(409, 'Cannot confirm', { code }));
+        : vi.fn().mockRejectedValue(await coreFailure(409, code, 'Cannot confirm'));
     const { operations } = setup({
       'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
       'administration.connector-stage': stage,
     });
     await review();
     await userEvent.click(button('Turn on outside system'));
-    await userEvent.click(button('Check current state'));
-    expect(screen.getByText('Outcome unknown')).toBeVisible();
-    expect(
-      screen.queryByRole('button', { name: 'Send the same request again' })
-    ).not.toBeInTheDocument();
-    expect(button('Stop with outcome unknown')).toBeEnabled();
+    expect(await screen.findByText(unknownOutcome.stage)).toBeVisible();
+    await userEvent.click(button(lookLabel));
+    await waitFor(() => expect(button(leaveLabel)).toBeEnabled());
+    expect(screen.getByText(unknownOutcome.stage)).toBeVisible();
     expect(operations['administration.connector-select']).not.toHaveBeenCalled();
   }
 );
@@ -374,11 +393,15 @@ it('keeps the saved people grant and never selects when the Workers grant reply 
   await userEvent.click(screen.getByRole('switch', { name: /confirmed each Action marked read/i }));
   await userEvent.click(button('Turn on outside system'));
 
-  expect(await screen.findByText('Reply lost — check current state first')).toBeVisible();
+  expect(await screen.findByText(unknownOutcome.workerGrant)).toBeVisible();
+  expect(
+    screen.getByText('3. Permission for people and their agents').parentElement?.parentElement
+  ).toHaveTextContent('Saved');
+  expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
   const grantCalls = grant.mock.calls.map(([input]) => input);
   expect(grantCalls.map((input) => input.connectorTarget.audience)).toEqual(['people', 'workers']);
   expect(grantCalls[0]!.requestId).not.toBe(grantCalls[1]!.requestId);
-  expect(screen.getByText(new RegExp(grantCalls[1]!.requestId))).toBeVisible();
+  expect(grantCalls[1]!.requestId).toEqual(expect.any(String));
   expect(operations['administration.connector-select']).not.toHaveBeenCalled();
 });
 

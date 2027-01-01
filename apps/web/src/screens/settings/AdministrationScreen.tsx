@@ -18,12 +18,15 @@ import {
   workerEnvironmentActivationConfirmation,
   workerEnvironmentPurgeConfirmation,
 } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { compareCodeUnits, isRecord, isSealedTurnTerminal } from '@openkit/protocol';
-import { useMutation, useMutationState, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { changeKey, held, useChangeResult, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -69,18 +72,64 @@ import {
   PreUpdatePolicyConfigurationCandidateSchema,
 } from './AdministrationConfigurationReview';
 import { serverConfigKey } from './config-draft';
+import { useRecipient } from './setting-forms';
 
+const adminMessage = defineForm<
+  { workspace: string; threadId: string | null },
+  { input: string },
+  null
+>()({
+  id: 'administration.conversation-submit',
+  operation: 'administration.conversation-submit',
+  words: 'the administration message was sent',
+  refusal: "Couldn't send that administration request.",
+  identity: (t) => [t.workspace, t.threadId ?? ''],
+  things: (t) => [['administration', t.workspace, t.threadId ?? '']],
+  labels: { input: 'Administration message' },
+  input: ({ threadId }, { input }) => ({ input: input.trim(), ...(threadId ? { threadId } : {}) }),
+  refresh: async () => {},
+  followUp:
+    ({ receivingWorkspaceId, receivingThreadId }, _t, _v, _id, cache) =>
+    async () => {
+      const receiver = [receivingWorkspaceId, receivingThreadId] as const;
+      void cache.invalidateQueries({ queryKey: chatKeys.items(...receiver) });
+      void cache.invalidateQueries({ queryKey: timelineKey(...receiver) });
+      void cache.invalidateQueries({ queryKey: chatKeys.threads(receiver[0]) });
+      await cache.invalidateQueries(
+        { queryKey: chatKeys.dashboard(...receiver) },
+        { throwOnError: true }
+      );
+      return { receivingWorkspaceId, receivingThreadId };
+    },
+});
+const purgeEnvironment = defineForm<
+  {
+    workspaceId: string;
+    storageRef: string;
+    expectedRevision: WorkerEnvironmentSummary['revision'];
+  },
+  Record<never, never>,
+  null
+>()({
+  id: 'worker-environment.purge',
+  operation: 'worker-environment.purge',
+  words: 'the Sandbox was deleted',
+  identity: (t) => [t.workspaceId, t.storageRef],
+  things: (t) => [['environment', t.workspaceId, t.storageRef]],
+  labels: {},
+  reference: (t) => t.storageRef,
+  home: (t) => changeKey('worker-environment.purge', t.workspaceId),
+  input: (t) => ({
+    ...t,
+    confirmation: workerEnvironmentPurgeConfirmation({
+      storageRef: t.storageRef,
+      expectedRevision: t.expectedRevision,
+    }),
+  }),
+  refresh: async (cache, t) => resetWorkerEnvironments(cache, t.workspaceId),
+});
 const administrationKeys = {
   access: ['settings', 'administration', 'access'] as const,
-  activation: (candidate: WorkerEnvironmentCandidateRef) =>
-    [
-      'settings',
-      'administration',
-      'activate-worker-environment',
-      candidate.artifactId,
-      candidate.artifactVersion,
-      candidate.contentDigest,
-    ] as const,
 };
 
 interface PreparedCandidate {
@@ -99,11 +148,98 @@ interface RecoverableCandidate {
 
 type EnvironmentCandidate = PreparedCandidate | RecoverableCandidate;
 
-type PrepareInput = OperationInput<'worker-environment.prepare'> & { mode: 'prepare' };
-type CandidateInput =
-  | PrepareInput
-  | (OperationInput<'worker-environment.recover'> & { mode: 'recover' });
+type PrepareInput = Omit<OperationInput<'worker-environment.prepare'>, 'requestId'>;
 
+type PrepTarget = { workspaceId: string; thread: string; workspace: string };
+type PrepValues = {
+  selectedAgentId: string | null;
+  selectedThreadId: string | null;
+  replaceMode: 'later' | 'now';
+  prompt: string;
+};
+const preparationHome = (t: PrepTarget) => changeKey('environment-preparation', t.thread);
+const preparationScope = {
+  identity: (t: PrepTarget) => [t.workspaceId, t.thread, t.workspace],
+  home: preparationHome,
+  refresh: async (cache: import('@tanstack/react-query').QueryClient, t: PrepTarget) =>
+    cache.invalidateQueries(
+      { queryKey: chatKeys.items(t.workspaceId, t.thread) },
+      { throwOnError: true }
+    ),
+};
+const prepareEnvironment = defineForm<
+  PrepTarget & { request: PrepareInput | null },
+  PrepValues,
+  null
+>()({
+  ...preparationScope,
+  id: 'worker-environment.prepare',
+  operation: 'worker-environment.prepare',
+  words: 'the environment preparation started',
+  dependsOn: { selectedThreadId: ['replaceMode'], prompt: ['replaceMode'] } as const,
+  labels: {
+    selectedAgentId: 'Agent',
+    selectedThreadId: 'Thread',
+    prompt: 'Successor Turn prompt',
+    replaceMode: 'Replacement',
+  },
+  things: (t, v) => [
+    ['preparation', t.thread],
+    ['agent-environment', v.selectedAgentId ?? ''],
+  ],
+  input: (t, v) => {
+    if (!t.request || t.request.target.agentId !== v.selectedAgentId)
+      throw new Error('No reviewed environment.');
+    return t.request;
+  },
+});
+const recoverEnvironment = defineForm<
+  PrepTarget & { candidate: RecoverableCandidate },
+  Record<never, never>,
+  null
+>()({
+  ...preparationScope,
+  id: 'worker-environment.recover',
+  operation: 'worker-environment.recover',
+  words: 'the original result was recovered',
+  refusal: 'Could not recover the original result.',
+  labels: {},
+  reference: (t) => t.candidate.recoverFrom.contentDigest,
+  things: (t) => [
+    ['preparation', t.thread],
+    ['agent-environment', t.candidate.details.target.agentId],
+  ],
+  input: (t) => ({ administrationThreadId: t.thread, recoverFrom: t.candidate.recoverFrom }),
+});
+const activateEnvironment = defineForm<PreparedCandidate, Record<never, never>, null>()({
+  id: 'worker-environment.activate',
+  operation: 'worker-environment.activate',
+  home: () => 'administration',
+  words: 'the prepared environment was activated',
+  identity: (c) => [c.resolvedCandidate.artifactId, c.resolvedCandidate.contentDigest],
+  labels: {},
+  things: (c) => [
+    ['candidate', c.resolvedCandidate.artifactId],
+    ['agent-environment', c.details.target.agentId],
+  ],
+  input: ({ details, resolvedCandidate, activationConfirmation }) => ({
+    affectedStorage: details.affectedStorage,
+    configuration: details.configuration,
+    replaceNow: details.replaceNow,
+    target: details.target,
+    resolvedCandidate,
+    confirmation: activationConfirmation,
+  }),
+  install: (cache, _, result) => {
+    if (result.replaceNow) resetWorkerEnvironments(cache, result.replaceNow.workspaceId);
+  },
+  refresh: (cache) =>
+    Promise.all(
+      ['agent-configs', 'agent-config'].map((kind) =>
+        cache.invalidateQueries({ queryKey: ['settings', 'administration', kind] })
+      )
+    ),
+});
 type ActivationResult = Awaited<
   ReturnType<CoreClient['operations']['worker-environment.activate']>
 >;
@@ -180,7 +316,6 @@ export function AdministrationScreen() {
           compareCodeUnits(right.updatedAt, left.updatedAt) || compareCodeUnits(left.id, right.id)
       )[0]?.id ??
     null;
-  const [input, setInput] = useState('');
 
   const access = useQuery({
     queryKey: administrationKeys.access,
@@ -299,24 +434,28 @@ export function AdministrationScreen() {
     administrationItems.fetchStatus !== 'idle' ||
     (artifactReferences.length > 0 &&
       (!threadCandidates.isSuccess || threadCandidates.fetchStatus !== 'idle'));
-  const conversation = useMutation({
-    mutationFn: (request: { input: string; requestId: string; threadId?: string }) =>
-      client.operations['administration.conversation-submit'](request),
-    onSuccess: (response) => {
-      setSearchParams({ threadId: response.receivingThreadId }, { replace: true });
-      setInput('');
-      const receiver = [response.receivingWorkspaceId, response.receivingThreadId] as const;
-      void queryClient.invalidateQueries({ queryKey: chatKeys.items(...receiver) });
-      void queryClient.invalidateQueries({ queryKey: timelineKey(...receiver) });
-      void queryClient.invalidateQueries({ queryKey: chatKeys.threads(receiver[0]) });
-      // The request stays pending until the page knows whether its Turn still runs.
-      return queryClient.invalidateQueries({ queryKey: chatKeys.dashboard(...receiver) });
-    },
+  const changes = useSentChanges(client);
+  const messageForm = changes.forms.bind(
+    adminMessage,
+    { workspace: quickChat?.id ?? '', threadId },
+    { values: { input: '' }, revision: null },
+    queryClient
+  );
+  const {
+    state: conversation,
+    values: { input },
+  } = messageForm;
+  useChangeResult(changes, messageForm.key, 'administration.conversation-submit', (s) => {
+    if (s.destination)
+      setSearchParams({ threadId: s.destination.receivingThreadId }, { replace: true });
   });
   // Core refuses a second request while a Turn of the same Thread runs.
-  const requestInProgress = conversation.isPending || turnInProgress;
+  const requestInProgress =
+    conversation?.phase === 'sending' || conversation?.opening === 'pending' || turnInProgress;
   const sendBlocked =
     requestInProgress ||
+    held(conversation) ||
+    !!conversation?.opening ||
     connection.failed ||
     !access.isSuccess ||
     Boolean(threadId && !(administrationThread.isSuccess && dashboard.isFetched));
@@ -325,11 +464,7 @@ export function AdministrationScreen() {
     event.preventDefault();
     const message = input.trim();
     if (!message || sendBlocked) return;
-    conversation.mutate({
-      input: message,
-      requestId: createRequestId(),
-      ...(threadId ? { threadId } : {}),
-    });
+    void messageForm.send?.();
   }
 
   const denied = isAccessDenied(access.error);
@@ -429,9 +564,12 @@ export function AdministrationScreen() {
                     onRetry={() => void administrationItems.refetch()}
                   />
                 ) : null}
-                {conversation.isError ? (
-                  <InlineAlert message="Couldn't send that administration request." />
-                ) : null}
+                <ChangeStatus
+                  changes={changes}
+                  state={conversation}
+                  refresh={() => privateThreads.refetch()}
+                  openingError="The message was sent. Couldn't refresh the conversation."
+                />
                 {profile.state === 'error' ? (
                   waitNotice
                 ) : (
@@ -442,8 +580,8 @@ export function AdministrationScreen() {
                     <textarea
                       aria-label="Administration message"
                       value={input}
-                      disabled={conversation.isPending || connection.failed}
-                      onChange={(event) => setInput(event.target.value)}
+                      disabled={!messageForm.editable || connection.failed}
+                      onChange={(event) => messageForm.edit({ input: event.target.value })}
                       placeholder="Describe the technical change or inspection you need"
                       rows={3}
                       className="w-full resize-y bg-transparent text-sm text-fg outline-none placeholder:text-fg-muted disabled:cursor-not-allowed"
@@ -466,6 +604,11 @@ export function AdministrationScreen() {
             </>
           ) : null}
 
+          <EarlierChanges
+            changes={changes}
+            home="administration"
+            refresh={() => administrationItems.refetch()}
+          />
           {threadCandidates.data?.configuration && quickChat && threadId ? (
             <AdministrationConfigurationReview
               key={`${quickChat.id}:${threadId}:${threadCandidates.data.configuration.candidate.artifactId}:${threadCandidates.data.configuration.candidate.artifactVersion}:${threadCandidates.data.configuration.candidate.contentDigest}`}
@@ -535,37 +678,43 @@ function WorkerEnvironmentSection({
   const client = useCoreClient();
   const queryClient = useQueryClient();
   const environments = useWorkerEnvironments(workspaceId);
-  const purge = useMutation({
-    mutationKey: ['settings', 'administration', 'purge-worker-environment', workspaceId],
-    mutationFn: (input: { environment: WorkerEnvironmentSummary; requestId: string }) =>
-      client.operations['worker-environment.purge']({
-        workspaceId: workspaceId as string,
-        ...{
-          confirmation: workerEnvironmentPurgeConfirmation({
-            expectedRevision: input.environment.revision,
-            storageRef: input.environment.storageRef,
-          }),
-          expectedRevision: input.environment.revision,
-          requestId: input.requestId,
-          storageRef: input.environment.storageRef,
+  const changes = useSentChanges(client);
+  const purgeHome = changeKey('worker-environment.purge', workspaceId);
+  const recipient = useRecipient(workspaceId);
+  const purgeForm = (environment: WorkerEnvironmentSummary) =>
+    changes.forms.bind(
+      purgeEnvironment,
+      {
+        workspaceId: workspaceId ?? '',
+        storageRef: environment.storageRef,
+        expectedRevision: environment.revision,
+      },
+      { values: {}, revision: null },
+      queryClient
+    );
+  const [result, setResult] = useState<'purged' | 'retained'>();
+  function purge(environment: WorkerEnvironmentSummary) {
+    if (!administrationVisible || !workspaceId) return;
+    const { storageRef } = environment;
+    setResult(undefined);
+    void purgeForm(environment)
+      .send?.(undefined, {
+        signal: recipient(),
+        confirmed: (response) => {
+          if (response.outcome === 'purged') {
+            queryClient.removeQueries({
+              queryKey: ['settings', 'administration', 'worker-environment-status', storageRef],
+              exact: true,
+            });
+            setInspectedStorageRef((current) => (current === storageRef ? null : current));
+          }
+          if (response.outcome !== 'unknown') setResult(response.outcome);
         },
-      }),
-    onSuccess: (response) => {
-      if (response.outcome === 'purged') {
-        queryClient.removeQueries({
-          queryKey: [
-            'settings',
-            'administration',
-            'worker-environment-status',
-            inspectedStorageRef,
-          ],
-          exact: true,
-        });
-        setInspectedStorageRef(null);
-      }
-      resetWorkerEnvironments(queryClient, workspaceId);
-    },
-  });
+      })
+      .then((s) => {
+        if (s && s.phase !== 'confirmed') resetWorkerEnvironments(queryClient, workspaceId);
+      });
+  }
   const [inspectedStorageRef, setInspectedStorageRef] = useState<string | null>(null);
   const status = useObservedQuery(
     {
@@ -586,47 +735,11 @@ function WorkerEnvironmentSection({
   );
   const statusRetained = status.kind === 'observed' && status.retained;
   const shownStatus = status.kind === 'observed' ? status.data : undefined;
-  const shownStatusObservedAt = status.kind === 'observed' ? status.observedAt : null;
-  const resetPurge = purge.reset;
-  const purgeOutcome = purge.data?.outcome;
-  const purgeStorageRef = purge.data?.storageRef;
   useEffect(() => {
-    if (!shownStatus || statusRetained || !inspectedStorageRef) return;
-    void queryClient.invalidateQueries({
-      queryKey: chatKeys.workerEnvironments(workspaceId ?? ''),
-    });
-    if (
-      shownStatus.storage.state !== 'unknown' &&
-      purgeOutcome === 'unknown' &&
-      purgeStorageRef === inspectedStorageRef
-    ) {
-      resetPurge();
-    }
-  }, [
-    shownStatus,
-    statusRetained,
-    inspectedStorageRef,
-    queryClient,
-    workspaceId,
-    purgeOutcome,
-    purgeStorageRef,
-    resetPurge,
-  ]);
-  const purgeHistory = useMutationState({
-    filters: {
-      exact: true,
-      mutationKey: ['settings', 'administration', 'purge-worker-environment', workspaceId],
-    },
-    select: (mutation) => ({
-      data: mutation.state.data as
-        | Awaited<ReturnType<CoreClient['operations']['worker-environment.purge']>>
-        | undefined,
-      variables: mutation.state.variables as
-        | { environment: WorkerEnvironmentSummary; requestId: string }
-        | undefined,
-    }),
-  });
-
+    if (shownStatus && !statusRetained && workspaceId)
+      void queryClient.invalidateQueries({ queryKey: chatKeys.workerEnvironments(workspaceId) });
+  }, [shownStatus, statusRetained, workspaceId, queryClient]);
+  const shownStatusObservedAt = status.kind === 'observed' ? status.observedAt : null;
   return (
     <section className="flex flex-col gap-3" aria-labelledby="worker-environments">
       {administrationVisible ? (
@@ -680,22 +793,13 @@ function WorkerEnvironmentSection({
                     environment={environment}
                     pending={
                       (status.isFetching && inspectedStorageRef === environment.storageRef) ||
-                      (purge.isPending &&
-                        purge.variables?.environment.storageRef === environment.storageRef)
+                      purgeForm(environment).state?.phase === 'sending'
                     }
                     purgeBlocked={
                       environment.state !== 'idle' ||
                       (shownStatus?.storage.state === 'unknown' &&
                         inspectedStorageRef === environment.storageRef) ||
-                      (purgeHistory.findLast(
-                        (entry) =>
-                          entry.variables?.environment.storageRef === environment.storageRef
-                      )?.data?.outcome === 'unknown' &&
-                        !(
-                          shownStatus !== undefined &&
-                          inspectedStorageRef === environment.storageRef &&
-                          shownStatus?.storage.state !== 'unknown'
-                        ))
+                      held(purgeForm(environment).state)
                     }
                     onInspect={() => {
                       if (administrationVisible) {
@@ -703,10 +807,7 @@ function WorkerEnvironmentSection({
                         else setInspectedStorageRef(environment.storageRef);
                       }
                     }}
-                    onPurge={() => {
-                      if (administrationVisible)
-                        purge.mutate({ environment, requestId: createRequestId() });
-                    }}
+                    onPurge={() => purge(environment)}
                   />
                 ))}
               </Card>
@@ -723,14 +824,36 @@ function WorkerEnvironmentSection({
               hint="New Worker work creates retained storage when no environment is selected."
             />
           )}
+          {changes
+            .read()
+            .filter((s) => s.home === purgeHome)
+            .map((s) => (
+              <ChangeStatus
+                key={s.key}
+                changes={changes}
+                state={s}
+                refresh={async () => {
+                  if (!workspaceId || !s.reference) return;
+                  const storageRef = s.reference;
+                  const fresh = await client.operations['worker-environment.status']({
+                    workspaceId,
+                    storageRef,
+                  });
+                  queryClient.setQueryData(
+                    ['settings', 'administration', 'worker-environment-status', storageRef],
+                    fresh
+                  );
+                  setInspectedStorageRef(storageRef);
+                }}
+              />
+            ))}
+          {result ? <PurgeResult outcome={result} /> : null}
           {status.kind === 'failed' || statusRetained ? (
             <InlineAlert message="Couldn't inspect that environment." />
           ) : null}
           {status.kind === 'denied' ? (
             <InlineAlert message="Access denied. Sandbox status stays hidden until authority is restored." />
           ) : null}
-          {purge.isError ? <InlineAlert message="Couldn't delete that environment." /> : null}
-          {purge.data ? <PurgeResult outcome={purge.data.outcome} /> : null}
           {shownStatus ? (
             <EnvironmentStatus
               status={shownStatus}
@@ -777,10 +900,6 @@ function EnvironmentPreparation({
   const client = useCoreClient();
   const queryClient = useQueryClient();
   const threads = useThreads(workspaceId);
-  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
-  const [replaceMode, setReplaceMode] = useState<'later' | 'now'>('later');
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
-  const [prompt, setPrompt] = useState('');
   const agentConfigs = useQuery({
     queryKey: ['settings', 'administration', 'agent-configs'],
     queryFn: () =>
@@ -804,18 +923,28 @@ function EnvironmentPreparation({
     [threads.data]
   );
 
-  useEffect(() => {
-    if (!agents.some((item) => item.key.instanceId === selectedAgentId)) {
-      setSelectedAgentId(agents[0]?.key.instanceId ?? null);
-    }
-  }, [agents, selectedAgentId]);
-
-  useEffect(() => {
-    if (!replaceableThreads.some((thread) => thread.id === selectedThreadId)) {
-      setSelectedThreadId(replaceableThreads[0]?.id ?? null);
-    }
-  }, [replaceableThreads, selectedThreadId]);
-
+  const changes = useSentChanges(client);
+  const preparationTarget = {
+    workspaceId: administrationWorkspaceId ?? '',
+    thread: administrationThreadId ?? '',
+    workspace: workspaceId ?? '',
+  };
+  const recipient = useRecipient(administrationThreadId);
+  const preparation = changes.forms.bind(
+    prepareEnvironment,
+    { ...preparationTarget, request: null },
+    {
+      revision: null,
+      values: {
+        selectedAgentId: agents[0]?.key.instanceId ?? null,
+        selectedThreadId: replaceableThreads[0]?.id ?? null,
+        replaceMode: 'later',
+        prompt: '',
+      },
+    },
+    queryClient
+  );
+  const { selectedAgentId, selectedThreadId, replaceMode, prompt } = preparation.values;
   const agentConfig = useQuery({
     queryKey: ['settings', 'administration', 'agent-config', selectedAgentId],
     queryFn: () =>
@@ -857,56 +986,29 @@ function EnvironmentPreparation({
           configuration: agentConfiguration,
           declaration: source.declaration,
           replaceNow,
-          requestId: '00000000-0000-4000-8000-000000000000',
           target: { agentId: source.agentId, kind: 'agent' },
         })
       : null;
-  const mutationKey = ['settings', 'administration', 'prepare-worker-environment'];
-  const prepare = useMutation({
-    mutationKey,
-    mutationFn: async (input: CandidateInput) => {
-      if (input.mode === 'prepare') {
-        const { mode: _mode, ...request } = input;
-        const accepted = await client.operations['worker-environment.prepare'](request);
-        if (accepted.workspaceId !== administrationWorkspaceId)
-          throw new Error('Preparation Workspace changed.');
-        return { accepted };
-      }
-      const { mode: _mode, ...request } = input;
-      const recoveredResponse = await client.operations['worker-environment.recover'](request);
-      const recovered = tryPreparedCandidateFromResponse(recoveredResponse);
-      if (!recovered) throw new Error('Recovered candidate confirmation mismatch.');
-      return { recovered };
-    },
-    onSettled: () => {
-      if (administrationWorkspaceId && administrationThreadId) {
-        void queryClient.invalidateQueries({
-          queryKey: chatKeys.items(administrationWorkspaceId, administrationThreadId),
-        });
-      }
-    },
-  });
-  const attempts = useMutationState({
-    filters: { exact: true, mutationKey },
-    select: (mutation) => mutation.state.variables as CandidateInput | undefined,
-  });
-  const previousPreparation = attempts.findLast(
-    (attempt) =>
-      attempt?.mode === 'prepare' &&
-      prepareInput !== null &&
-      samePrepareInput(attempt, prepareInput)
-  );
-  const currentAttempt =
-    prepare.variables?.administrationThreadId === administrationThreadId &&
-    administrationVisible &&
-    !candidateHidden;
-  // A new receipt can arrive before the Thread lists the new candidate. On reload or after
-  // result-only recovery, the authorized Artifact identifies the original Turn instead.
+  const prepare = changes.read().findLast((s) => s.home === preparationHome(preparationTarget));
+  const currentAttempt = administrationVisible && !candidateHidden;
+  const [acceptedTurn, setAcceptedTurn] = useState<{
+    workspaceId: string;
+    turnId: string;
+    requestId: string;
+    input: PrepareInput;
+  }>();
+  const [recovery, setRecovery] = useState<PreparedCandidate | null>();
   const receipt =
-    currentAttempt && prepare.data?.accepted?.workspaceId === administrationWorkspaceId
-      ? prepare.data?.accepted
+    currentAttempt &&
+    acceptedTurn &&
+    acceptedTurn.workspaceId === administrationWorkspaceId &&
+    acceptedTurn.input.administrationThreadId === administrationThreadId
+      ? acceptedTurn
       : undefined;
-  const recovered = currentAttempt ? prepare.data?.recovered : undefined;
+  const previousPreparation =
+    receipt && prepareInput && samePrepareInput(receipt.input, prepareInput) ? receipt : undefined;
+  const recovered =
+    currentAttempt && prepare?.operation === 'worker-environment.recover' ? recovery : undefined;
   const authored =
     administrationVisible && !candidateHidden && candidate?.kind === 'authored' && !recovered
       ? candidate
@@ -916,7 +1018,7 @@ function EnvironmentPreparation({
     (authored && administrationWorkspaceId
       ? { workspaceId: administrationWorkspaceId, turnId: authored.origin.turnId }
       : undefined);
-  const requestId = receipt ? prepare.variables?.requestId : authored?.origin.requestId;
+  const requestId = receipt?.requestId ?? authored?.origin.requestId;
   const expectedCandidate =
     authored?.origin.turnId === accepted?.turnId ? authored?.recoverFrom : undefined;
   const observation = useQuery({
@@ -933,7 +1035,8 @@ function EnvironmentPreparation({
     queryFn: async ({ signal }) => {
       if (!accepted || !administrationThreadId) throw new Error('Missing preparation Turn.');
       const turn = await client.operations['turn.read']({
-        ...accepted,
+        workspaceId: accepted.workspaceId,
+        turnId: accepted.turnId,
         threadId: administrationThreadId,
       });
       signal.throwIfAborted();
@@ -976,7 +1079,8 @@ function EnvironmentPreparation({
       : undefined;
   const observed = preparationTurn?.preparation;
   const preparing =
-    prepare.isPending ||
+    preparation.locked ||
+    held(prepare) ||
     Boolean(accepted && (preparationTurn?.running || (!preparationTurn && !observation.isError)));
   const resolvedCandidate = preparationTurn?.resolvedCandidate ?? recovered;
   const displayedCandidate = resolvedCandidate
@@ -1017,40 +1121,68 @@ function EnvironmentPreparation({
   const actionsBlocked =
     sendBlocked || candidateBlocked || candidateHidden || disconnected || preparing;
   const prepareDisabled =
+    !preparation.send ||
     actionsBlocked ||
     Boolean(accepted && !preparationTurn) ||
     !prepareInput ||
     (!canPrepareAgain && (sameSource || previousPreparation !== undefined)) ||
     (replaceMode === 'now' && !replaceNow);
-  const recoveryAttempted =
-    displayedCandidate?.kind === 'authored' &&
-    attempts.some(
-      (input) =>
-        input?.mode === 'recover' &&
-        input.administrationThreadId === administrationThreadId &&
-        sameCandidateRef(input.recoverFrom, displayedCandidate.recoverFrom)
-    );
-
   const recoveryDisabled =
-    actionsBlocked || !preparationTurn || !administrationThreadId || recoveryAttempted;
-
+    actionsBlocked ||
+    !preparationTurn ||
+    !administrationThreadId ||
+    (displayedCandidate?.kind === 'authored' &&
+      prepare?.operation === 'worker-environment.recover' &&
+      prepare.reference === displayedCandidate.recoverFrom.contentDigest);
+  function refreshPreparation() {
+    if (administrationWorkspaceId && administrationThreadId)
+      return queryClient.invalidateQueries(
+        { queryKey: chatKeys.items(administrationWorkspaceId, administrationThreadId) },
+        { throwOnError: true }
+      );
+  }
   function submitPrepare() {
-    // TanStack records pending mutations synchronously, before React disables either button.
-    if (prepareDisabled || !prepareInput || queryClient.isMutating({ mutationKey })) return;
-    prepare.mutate({ ...prepareInput, requestId: createRequestId() });
+    if (prepareDisabled || !prepareInput) return;
+    const press = changes.forms.bind(
+      prepareEnvironment,
+      { ...preparationTarget, request: prepareInput },
+      preparation.base,
+      queryClient
+    );
+    void press
+      .send?.(undefined, {
+        signal: recipient(),
+        confirmed: (result, requestId) => {
+          if (result.workspaceId === administrationWorkspaceId)
+            setAcceptedTurn({
+              workspaceId: result.workspaceId,
+              turnId: result.turnId,
+              requestId,
+              input: prepareInput,
+            });
+        },
+      })
+      .then((s) => {
+        if (s && s.phase !== 'confirmed') void refreshPreparation()?.catch(() => {});
+      });
   }
-
-  function submitRecovery(recoverable: RecoverableCandidate) {
-    if (recoveryDisabled || !administrationThreadId || queryClient.isMutating({ mutationKey }))
-      return;
-    prepare.mutate({
-      administrationThreadId,
-      mode: 'recover',
-      recoverFrom: recoverable.recoverFrom,
-      requestId: createRequestId(),
-    });
+  function submitRecovery(candidate: RecoverableCandidate) {
+    if (recoveryDisabled || !administrationThreadId) return;
+    const form = changes.forms.bind(
+      recoverEnvironment,
+      { ...preparationTarget, candidate },
+      { values: {}, revision: null },
+      queryClient
+    );
+    void form
+      .send?.(undefined, {
+        signal: recipient(),
+        confirmed: (result) => setRecovery(tryPreparedCandidateFromResponse(result)),
+      })
+      .then((s) => {
+        if (s && s.phase !== 'confirmed') void refreshPreparation()?.catch(() => {});
+      });
   }
-
   return (
     <Card className="flex flex-col gap-3">
       {administrationVisible ? (
@@ -1078,7 +1210,7 @@ function EnvironmentPreparation({
                 }))}
                 selectedKey={selectedAgentId}
                 isDisabled={preparing}
-                onSelectionChange={(key) => setSelectedAgentId(String(key))}
+                onSelectionChange={(key) => preparation.edit({ selectedAgentId: String(key) })}
               />
               <Picker
                 label="Activation impact"
@@ -1088,7 +1220,9 @@ function EnvironmentPreparation({
                 ]}
                 selectedKey={replaceMode}
                 isDisabled={preparing}
-                onSelectionChange={(key) => setReplaceMode(key === 'now' ? 'now' : 'later')}
+                onSelectionChange={(key) =>
+                  preparation.edit({ replaceMode: key === 'now' ? 'now' : 'later' })
+                }
               />
             </div>
           ) : agentConfigs.isSuccess ? (
@@ -1135,14 +1269,14 @@ function EnvironmentPreparation({
                   }))}
                   selectedKey={selectedThreadId}
                   isDisabled={preparing || threads.isLoading}
-                  onSelectionChange={(key) => setSelectedThreadId(String(key))}
+                  onSelectionChange={(key) => preparation.edit({ selectedThreadId: String(key) })}
                 />
               )}
               <TextAreaField
                 label="Successor Turn prompt"
                 value={prompt}
                 isDisabled={preparing}
-                onChange={setPrompt}
+                onChange={(prompt) => preparation.edit({ prompt })}
                 placeholder="Write the exact prompt for the ordinary successor Turn"
               />
             </div>
@@ -1153,20 +1287,16 @@ function EnvironmentPreparation({
               reply. Once that conversation has started, Prepare candidate becomes available.
             </p>
           ) : null}
-          {currentAttempt && prepare.isError && prepare.variables?.mode === 'recover' ? (
+          <ChangeStatus changes={changes} state={prepare} refresh={refreshPreparation} />
+          {currentAttempt &&
+          recovery === null &&
+          prepare?.operation === 'worker-environment.recover' ? (
             <InlineAlert message="Could not recover the original result." />
           ) : null}
-          {prepare.isPending ? null : (prepare.isError && prepare.variables?.mode === 'prepare') ||
-            (accepted && observation.isError) ? (
+          {held(prepare) ? null : accepted && observation.isError ? (
             <InlineAlert
-              message={
-                accepted && observation.isError
-                  ? 'Preparation outcome unavailable. Could not read the preparation Turn.'
-                  : 'Preparation outcome unavailable. Inspect the private Thread before taking another action.'
-              }
-              {...(accepted && observation.isError
-                ? { onRetry: () => void observation.refetch() }
-                : {})}
+              message="Preparation outcome unavailable. Could not read the preparation Turn."
+              onRetry={() => void observation.refetch()}
             />
           ) : preparationTurn?.running ? (
             <p role="status" className="text-sm text-fg-muted">
@@ -1298,41 +1428,20 @@ function PreparedCandidateReview({
 }) {
   const client = useCoreClient();
   const queryClient = useQueryClient();
-  const mutationKey = administrationKeys.activation(candidate.resolvedCandidate);
-  const binding = {
-    affectedStorage: candidate.details.affectedStorage,
-    configuration: candidate.details.configuration,
-    replaceNow: candidate.details.replaceNow,
-    resolvedCandidate: candidate.resolvedCandidate,
-    target: candidate.details.target,
-  };
-  const activate = useMutation({
-    mutationKey,
-    mutationFn: (requestId: string) =>
-      client.operations['worker-environment.activate']({
-        ...binding,
-        confirmation: candidate.activationConfirmation,
-        requestId,
-      }),
-    onSuccess: (result) => {
-      void queryClient.invalidateQueries({
-        queryKey: ['settings', 'administration', 'agent-configs'],
-      });
-      void queryClient.invalidateQueries({
-        queryKey: ['settings', 'administration', 'agent-config'],
-      });
-      if (result.replaceNow) {
-        resetWorkerEnvironments(queryClient, result.replaceNow.workspaceId);
-      }
-    },
-  });
-  const priorAttempts = useMutationState({
-    filters: { exact: true, mutationKey },
-    select: (mutation) => mutation.state.status,
-  });
-  const attempted = priorAttempts.length > 0;
-  const blocked = hidden || confirmationBlocked || disconnected || attempted;
-
+  const changes = useSentChanges(client);
+  const activation = changes.forms.bind(
+    activateEnvironment,
+    candidate,
+    { values: {}, revision: null },
+    queryClient
+  );
+  const { state } = activation;
+  const recipient = useRecipient(activation.key);
+  const [activated, setActivated] = useState<ActivationResult>();
+  const blocked = hidden || confirmationBlocked || disconnected || !!state || !activation.send;
+  function activate() {
+    void activation.send?.(undefined, { signal: recipient(), confirmed: setActivated });
+  }
   return (
     <div className="ok-card flex flex-col gap-3 rounded-ok-lg border border-separator bg-card p-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -1384,7 +1493,7 @@ function PreparedCandidateReview({
                 isDisabled={blocked}
                 onPress={() => {
                   if (blocked) return;
-                  activate.mutate(createRequestId());
+                  activate();
                 }}
               >
                 Activate candidate
@@ -1394,10 +1503,17 @@ function PreparedCandidateReview({
         </Modal>
       </div>
       {hidden ? null : <CandidateFacts candidate={candidate} compact />}
-      {activate.isError ? (
-        <InlineAlert message="Activation could not be confirmed. Inspect the exact configuration and environment status, then prepare a fresh candidate." />
-      ) : null}
-      {activate.data && !hidden ? <ActivationResultCard result={activate.data} /> : null}
+      <ChangeStatus
+        changes={changes}
+        state={state}
+        refresh={() =>
+          queryClient.invalidateQueries(
+            { queryKey: ['settings', 'administration', 'agent-config'] },
+            { throwOnError: true }
+          )
+        }
+      />
+      {activated && !hidden ? <ActivationResultCard result={activated} /> : null}
     </div>
   );
 }
@@ -1586,16 +1702,7 @@ function EnvironmentRow({
   );
 }
 
-function PurgeResult({ outcome }: { outcome: 'purged' | 'retained' | 'unknown' }) {
-  if (outcome === 'unknown') {
-    return (
-      <Card>
-        <p role="alert" className="text-sm font-bold text-negative-fg">
-          Deletion result unknown. Refresh status before requesting another deletion.
-        </p>
-      </Card>
-    );
-  }
+function PurgeResult({ outcome }: { outcome: 'purged' | 'retained' }) {
   return (
     <Card>
       <p role="status" className="text-sm text-fg">
@@ -1844,10 +1951,10 @@ function readAgentEnvironmentSource(
 }
 
 function prepareRequest(
-  input: Omit<PrepareInput, 'declaration' | 'mode'> & { declaration: unknown }
+  input: Omit<PrepareInput, 'declaration'> & { declaration: unknown }
 ): PrepareInput | null {
-  const parsed = WorkerEnvironmentPrepareInputSchema.safeParse(input);
-  return parsed.success ? { ...parsed.data, mode: 'prepare' } : null;
+  const parsed = WorkerEnvironmentPrepareInputSchema.omit({ requestId: true }).safeParse(input);
+  return parsed.success ? parsed.data : null;
 }
 
 function candidateMatchesInput(candidate: EnvironmentCandidate, input: PrepareInput): boolean {

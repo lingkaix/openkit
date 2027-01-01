@@ -1003,6 +1003,123 @@ function cardPage(
   };
 }
 
+const laterCard = {
+  line: 'Routes',
+  description: 'Rivers',
+  boardOrder: '4',
+  labelsText: 'paper, print',
+  disposition: 'parked' as const,
+  dispositionReason: 'Waiting for data',
+};
+function laterEdit(visit: ReturnType<typeof browser>) {
+  return visit.changes.forms.bind(
+    goalForms.editCard,
+    card,
+    { revision: 2, values: laterCard },
+    visit.cache
+  );
+}
+async function sendLaterEdit(visit: ReturnType<typeof browser>, description: string) {
+  const ready = laterEdit(visit);
+  expect(ready.values).toEqual({ ...laterCard, description });
+  expect(ready.differs).toBe(false);
+  const expected = {
+    ...card,
+    expectedRevision: 2,
+    description,
+    line: 'Routes',
+    boardOrder: 4,
+    labels: ['paper', 'print'],
+    disposition: 'parked',
+    dispositionReason: 'Waiting for data',
+  };
+  const sent = await visit.press(ready.send, 'goal.card.edit', expected);
+  expect(sent.body).toEqual({ ...expected, requestId: sent.id });
+}
+
+it.each(
+  (['403', 'revision conflict', 'lost answer'] as const).flatMap((outcome) =>
+    (['untouched', 'description only', 'line reset'] as const).map((edits) => ({ outcome, edits }))
+  )
+)('keeps only written fields after a card save ($outcome, $edits)', async ({ outcome, edits }) => {
+  const visit = browser();
+  const original = () => cardPage(visit, 1, 'Maps').edit;
+  const written = edits !== 'untouched';
+  if (written) original().edit({ description: 'Contours' });
+  if (edits === 'line reset') {
+    original().edit({ line: 'Trails' });
+    original().edit({ line: 'Maps' });
+  }
+  const description = written ? 'Contours' : 'Map';
+  const sent = {
+    line: 'Maps',
+    description,
+    boardOrder: '0',
+    labelsText: '',
+    disposition: 'selected',
+    dispositionReason: '',
+  };
+  const first = await visit.press(original().send, 'goal.card.edit', {
+    ...card,
+    expectedRevision: 1,
+    line: 'Maps',
+    description,
+    boardOrder: 0,
+    labels: [],
+    disposition: 'selected',
+    dispositionReason: null,
+  });
+  expect(laterEdit(visit).values).toEqual(sent);
+  if (outcome === 'lost answer') {
+    first.answer.reject(new TypeError('No answer'));
+    await first.done;
+    const held = laterEdit(visit);
+    expect(held.values).toEqual(sent);
+    expect(held.send).toBeUndefined();
+    expect(visit.changes.leave(held.state!)).toBe(true);
+  } else {
+    first.answer.reject(
+      outcome === '403'
+        ? await coreFailure(403, 'forbidden', 'Access denied.')
+        : await coreFailure(409, 'revision_conflict', 'The card changed.')
+    );
+    await first.done;
+  }
+  const shown = laterEdit(visit);
+  const nextDescription = written ? 'Contours' : 'Rivers';
+  expect(shown.values).toEqual({ ...laterCard, description: nextDescription });
+  expect(shown.differs).toBe(written);
+  if (written) {
+    expect(shown.send).toBeUndefined();
+    shown.continueFromCurrent();
+  }
+  expect(visit.calls).toHaveLength(1);
+  await sendLaterEdit(visit, nextDescription);
+  expect(visit.calls).toHaveLength(2);
+});
+
+it('takes the newer card without a choice after the last edit was typed back', async () => {
+  const visit = browser();
+  const original = () => cardPage(visit, 1, 'Maps').edit;
+  original().edit({ description: 'Contours' });
+  original().edit({ description: 'Map' });
+  await sendLaterEdit(visit, 'Rivers');
+});
+
+it('keeps the original description when it was typed back during a conflict', async () => {
+  const visit = browser();
+  cardPage(visit, 1, 'Maps').edit.edit({ description: 'Contours' });
+  const newer = () => laterEdit(visit);
+  expect(newer().differs).toBe(true);
+  newer().edit({ description: 'Map' });
+  const edited = newer();
+  expect(edited.values.description).toBe('Map');
+  expect(edited.differs).toBe(true);
+  expect(edited.send).toBeUndefined();
+  edited.continueFromCurrent();
+  await sendLaterEdit(visit, 'Map');
+});
+
 it.each(
   (['edit', 'archive'] as const).flatMap((action) =>
     [true, false].map((late) => ({ action, late }))
@@ -1130,4 +1247,70 @@ it.each(['answer', 'read'])('does not send from an older view after a newer %s',
   expect(fresh.cancel.values.reason).toBe('');
   expect(fresh.pause.values.reason).toBe('');
   expect(visit.calls).toHaveLength(source === 'answer' ? 1 : 0);
+});
+
+async function keepParkReason(outcome: 'revision_conflict' | 'lost', select = false) {
+  const visit = browser();
+  const read = (revision: 1 | 2) =>
+    visit.changes.forms.bind(
+      goalForms.editCard,
+      card,
+      {
+        revision,
+        values: {
+          ...laterCard,
+          line: revision === 1 ? 'Maps' : 'Routes',
+          disposition: revision === 1 ? 'parked' : 'selected',
+          dispositionReason: revision === 1 ? 'Waiting for data' : '',
+        },
+      },
+      visit.cache
+    );
+  const reason = 'Waiting for survey';
+  read(1).edit({ dispositionReason: reason });
+  const common = { ...card, description: 'Rivers', boardOrder: 4, labels: ['paper', 'print'] };
+  const first = await visit.press(read(1).send, 'goal.card.edit', {
+    ...common,
+    expectedRevision: 1,
+    line: 'Maps',
+    disposition: 'parked',
+    dispositionReason: reason,
+  });
+  read(2);
+  first.answer.reject(
+    outcome === 'lost'
+      ? new TypeError('No answer')
+      : await coreFailure(409, 'revision_conflict', 'The card changed.')
+  );
+  await first.done;
+  if (outcome === 'lost') expect(visit.changes.leave(read(2).state!)).toBe(true);
+  const choice = read(2);
+  expect(choice.differs).toBe(true);
+  expect(choice.send).toBeUndefined();
+  expect.soft(choice.values).toEqual({ ...laterCard, dispositionReason: reason });
+  choice.continueFromCurrent();
+  if (select) read(2).edit({ disposition: 'selected' });
+  const ready = read(2);
+  const expected = {
+    ...common,
+    expectedRevision: 2,
+    line: 'Routes',
+    disposition: select ? 'selected' : 'parked',
+    dispositionReason: select ? null : reason,
+  };
+  const next = await visit.press(ready.send, 'goal.card.edit', expected);
+  expect(next.body).toEqual({ ...expected, requestId: next.id });
+  expect(next.id).not.toBe(first.id);
+  expect(visit.calls).toHaveLength(2);
+}
+
+it.each(['revision_conflict', 'lost'] as const)(
+  'keeps a written Park reason together with Parked when the newer card is selected (%s)',
+  async (outcome) => {
+    await keepParkReason(outcome);
+  }
+);
+
+it('drops the Park reason only when Selected was chosen', async () => {
+  await keepParkReason('lost', true);
 });

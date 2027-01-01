@@ -1,18 +1,11 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { allocateEntityId } from '@openkit/protocol';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, renderHook, screen, waitFor, within } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
-import { Profiler, type ReactNode } from 'react';
+import { ApiCallError } from '@openkit/core-client';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
-import { CoreClientProvider } from '../../app/core-client';
 import { deferred } from '../../test/deferred';
-import { AccountScope } from '../account/AccountScope';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveChange, lookAgain, unknownOutcome } from '../../test/sent-change';
 import { accountGeneration, advanceAccountGeneration } from '../account/generation';
-import { AccountBoundary } from '../account/SignInScreen';
-import { accountAdmissionKey, useAccountMutation } from '../account/session';
-import { MyChannelsScreen } from './MyChannelsScreen';
 import {
   type Channel,
   type ChannelList,
@@ -30,274 +23,44 @@ import {
   type WorkspaceMemberList,
 } from './my-channels-model';
 
-const ME = allocateEntityId('usr');
-const SOMEBODY = allocateEntityId('usr');
-const THIRD_MEMBER = allocateEntityId('usr');
-const MY_GRANT = allocateEntityId('tok');
-const MY_OTHER_GRANT = allocateEntityId('tok');
-const PEER_GRANT = allocateEntityId('tok');
-const [ALPHA, BETA, LOST_1, LOST_2] = [1, 2, 3, 4].map(() => allocateEntityId('ws'));
-const T1 = '2026-12-26T08:00:00.000Z';
-const T2 = '2026-12-26T08:01:00.000Z';
-const SOON = '2026-12-26T08:10:00.000Z';
-const FUTURE = '2030-12-26T08:00:00.000Z';
-const KEY = 'fixture-key-1111';
-const CODE = 'fixture-code-2222';
-const TYPED = 'fixture-typed-3333';
+import {
+  AGENT,
+  ALPHA,
+  acceptedOffer,
+  accessTokenItem,
+  BETA,
+  BRIDGE,
+  bridge,
+  button,
+  CODE,
+  choose,
+  dialog,
+  KEY,
+  LOST_1,
+  LOST_2,
+  listOf,
+  ME,
+  MY_GRANT,
+  MY_OTHER_GRANT,
+  mailer,
+  ON_BRIDGE,
+  open,
+  openPair,
+  type Page,
+  PEER_GRANT,
+  pendingOffer,
+  press,
+  SOMEBODY,
+  send,
+  settle,
+  setup,
+  T1,
+  T2,
+  THIRD_MEMBER,
+  TYPED,
+  waiting,
+} from './my-channels-test-support';
 
-const accessTokenItem = (
-  tokenId: string,
-  ownerUserId: string,
-  scope: 'user' | 'workspace' | 'workspace-readonly' | 'server-admin' = 'workspace',
-  workspaceIds: string[] = [ALPHA!]
-): CredentialList['items'][number] => ({
-  kind: 'access-token',
-  id: tokenId,
-  integrationId: null,
-  record: {
-    tokenId,
-    ownerUserId,
-    scope,
-    workspaceIds,
-    status: 'active',
-    issuedAt: T1,
-    expiresAt: FUTURE,
-    revokedAt: null,
-    predecessorTokenId: null,
-    rotatedGraceExpiresAt: null,
-    lastUsedAt: null,
-    lastUsedEntry: null,
-    lastUsedSource: null,
-  },
-});
-
-const pendingOffer: DesktopOffer = {
-  id: 'pair-1',
-  binding: 'bind-1',
-  owner: ME,
-  workspaceId: ALPHA!,
-  first: { user: ME, grant: MY_GRANT },
-  peerUser: SOMEBODY,
-  second: null,
-  sendLimit: 2,
-  replacesId: null,
-  expiresAt: FUTURE,
-};
-
-const acceptedOffer: DesktopOffer = {
-  ...pendingOffer,
-  second: { user: SOMEBODY, grant: PEER_GRANT },
-};
-
-const openPair: DesktopPair = {
-  id: 'pair-1',
-  binding: 'bind-1',
-  owner: ME,
-  workspaceId: ALPHA!,
-  ends: [
-    { user: ME, grant: MY_GRANT },
-    { user: SOMEBODY, grant: PEER_GRANT },
-  ],
-  state: 'open',
-  pausedBy: 'neither',
-  sendLimit: 2,
-  used: 0,
-  remaining: 2,
-  uncertain: 0,
-  since: T1,
-  expiresAt: FUTURE,
-  problem: null,
-};
-
-const bridge: Connection = {
-  id: 'conn-1',
-  name: 'Bridge',
-  program: 'own',
-  owner: { kind: 'user', id: ME },
-  enabled: true,
-  canManage: true,
-  ready: true,
-  input: true,
-  account: null,
-  problem: null,
-  lastRequestAt: null,
-};
-const mailer: Connection = { ...bridge, id: 'conn-2', name: 'Mailer', input: false };
-const open: Channel = {
-  id: 'channel-1',
-  connection: bridge.id,
-  inside: { kind: 'inbox', workspaces: null },
-  outside: { place: 'dm:42', sender: 'alex' },
-  state: 'open',
-  since: T1,
-  expiresAt: '2027-12-26T08:00:00.000Z',
-  problem: null,
-};
-const AGENT: Channel['inside'] = {
-  kind: 'agent',
-  workspace: ALPHA!,
-  thread: allocateEntityId('th'),
-  target: 'worker',
-};
-const waiting: Channel = { ...open, outside: null, state: 'waiting', expiresAt: SOON };
-
-const listOf = (part: Partial<ChannelList> = {}): ChannelList => ({
-  channels: [],
-  connections: [bridge],
-  connectionOwners: [{ kind: 'user', id: ME }],
-  programs: [
-    { id: 'own', name: 'Own program', fields: [] },
-    {
-      id: 'chat',
-      name: 'Chat service',
-      fields: [{ name: 'token', label: 'Token', secret: true, required: true }],
-    },
-  ],
-  ...part,
-});
-
-/** Does something and lets everything arrive on the page that follows from it at once. */
-const settle = (does: () => void) =>
-  act(async () => {
-    does();
-    await new Promise((done) => setTimeout(done, 5));
-  });
-
-/** A page on an imitated Core whose list a test can change at any time. */
-function setup(
-  list: ChannelList,
-  workspaces: [string, string][] = [[ALPHA!, 'Alpha']],
-  initial?: {
-    readonly pairs?: PairList;
-    readonly credentials?: CredentialList;
-    readonly members?: Readonly<Record<string, WorkspaceMemberList['items']>>;
-    readonly userId?: string;
-  }
-) {
-  const userId = initial?.userId ?? ME;
-  const core = {
-    list: vi.fn(async (): Promise<ChannelList> => core.now),
-    now: list,
-    pairList: vi.fn(async (): Promise<PairList> => core.nowPairs),
-    nowPairs: initial?.pairs ?? { pairs: [], offers: [] },
-    credentials: vi.fn(
-      async (): Promise<CredentialList> =>
-        initial?.credentials ?? { items: [], canManageServerCredentials: false }
-    ),
-    memberList: vi.fn(
-      async ({ workspaceId }: { workspaceId: string }): Promise<WorkspaceMemberList> => ({
-        items: initial?.members?.[workspaceId] ?? [],
-      })
-    ),
-    caller: vi.fn(async () => ({ userId, credential: { kind: 'local', scope: null } })),
-    open: vi.fn(async (): Promise<unknown> => ({ channel: waiting, code: CODE })),
-    confirm: vi.fn(async (): Promise<unknown> => open),
-    update: vi.fn(async (): Promise<unknown> => ({ channel: open, code: null })),
-    close: vi.fn(async (): Promise<unknown> => ({ id: open.id })),
-    add: vi.fn(async (): Promise<unknown> => ({ connection: bridge, key: KEY })),
-    change: vi.fn(async (): Promise<unknown> => ({ connection: bridge, key: null })),
-    retry: vi.fn(async (): Promise<unknown> => bridge),
-    remove: vi.fn(async (): Promise<unknown> => ({ id: bridge.id })),
-    pairPropose: vi.fn(async (): Promise<unknown> => ({ offer: pendingOffer })),
-    pairAccept: vi.fn(async (): Promise<unknown> => ({ offer: acceptedOffer })),
-    pairConfirm: vi.fn(async (): Promise<unknown> => ({ pair: openPair })),
-    pairUpdate: vi.fn(
-      async (): Promise<unknown> => ({ pair: { ...openPair, state: 'paused', pausedBy: 'you' } })
-    ),
-    pairClose: vi.fn(async (): Promise<unknown> => ({ id: openPair.id })),
-  };
-  const client = {
-    auth: { email: { signIn: vi.fn(async () => ({})), signOut: vi.fn(async () => ({})) } },
-    core: { meta: vi.fn(async () => ({})) },
-    operations: {
-      'workspace.list': vi.fn(async () => admission),
-      'workspace.member-list': core.memberList,
-      'credential.list': core.credentials,
-      'caller.read': core.caller,
-      'channel.list': core.list,
-      'channel.pair-list': core.pairList,
-      'channel.open': core.open,
-      'channel.confirm': core.confirm,
-      'channel.update': core.update,
-      'channel.close': core.close,
-      'channel.connection-add': core.add,
-      'channel.connection-update': core.change,
-      'channel.connection-retry': core.retry,
-      'channel.connection-remove': core.remove,
-      'channel.pair-propose': core.pairPropose,
-      'channel.pair-accept': core.pairAccept,
-      'channel.pair-confirm': core.pairConfirm,
-      'channel.pair-update': core.pairUpdate,
-      'channel.pair-close': core.pairClose,
-    },
-  } as unknown as CoreClient;
-  const admission = { items: workspaces.map(([id, name]) => ({ workspace: { id, name } })) };
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  queryClient.setQueryData(accountAdmissionKey, admission);
-  /** What React committed to the page, one entry for each commit. */
-  const commits: string[] = [];
-  const wrapper = ({ children }: { readonly children: ReactNode }) => (
-    <QueryClientProvider client={queryClient}>
-      <CoreClientProvider client={client}>{children}</CoreClientProvider>
-    </QueryClientProvider>
-  );
-  const show = () =>
-    render(
-      <Profiler id="page" onRender={() => commits.push(document.body.textContent ?? '')}>
-        <MyChannelsScreen />
-      </Profiler>,
-      { wrapper }
-    );
-  const read = () =>
-    act(async () => {
-      await queryClient.invalidateQueries({ queryKey: ['settings', 'my-channels'] });
-    });
-  return {
-    core,
-    queryClient,
-    showAccount: () =>
-      renderHook(() => useAccountMutation(), {
-        wrapper: ({ children }) =>
-          wrapper({
-            children: (
-              <AccountScope>
-                {children}
-                <AccountBoundary>
-                  <MyChannelsScreen />
-                </AccountBoundary>
-              </AccountScope>
-            ),
-          }),
-      }).result,
-    commits,
-    user: userEvent.setup(),
-    show,
-    /** The list changes in Core and the page reads it. */
-    async become(next: Partial<ChannelList & PairList>) {
-      const { pairs, offers, ...channelsPart } = next;
-      core.now = { ...core.now, ...channelsPart };
-      core.nowPairs = {
-        pairs: pairs ?? core.nowPairs.pairs,
-        offers: offers ?? core.nowPairs.offers,
-      };
-      await read();
-    },
-    checkIdentity: () =>
-      settle(() => void queryClient.invalidateQueries({ queryKey: ['account', 'session-user'] })),
-  };
-}
-type Page = ReturnType<typeof setup>;
-
-const button = (name: string | RegExp) => screen.getByRole('button', { name });
-const dialog = () => within(screen.getByRole('dialog'));
-const press = (page: Page, name: string | RegExp) => page.user.click(button(name));
-const send = (page: Page, name: string) => page.user.click(dialog().getByRole('button', { name }));
-async function choose(page: Page, row: string, action: string) {
-  await page.user.click(await screen.findByRole('button', { name: `Actions for ${row}` }));
-  await page.user.click(await screen.findByRole('menuitem', { name: action }));
-}
-const ON_BRIDGE = 'channel on connection named Bridge';
-const BRIDGE = 'connection named Bridge';
 const unlocked = () => waitFor(() => expect(button('Add connection')).toBeEnabled());
 
 afterEach(() => vi.restoreAllMocks());
@@ -357,7 +120,7 @@ describe('My channels', () => {
       ['key', 'change', 500],
       ['move', 'update', 408],
     ] as const)(
-      'with an unknown outcome (%s) returns to the list and accepts only Close until a newer list',
+      'with an unknown outcome (%s) returns to the list and accepts only Close until the person checks and leaves it',
       async (name, call, status) => {
         const page = setup(listOf({ channels: [open] }));
         const first = page.show();
@@ -365,7 +128,7 @@ describe('My channels', () => {
         page.core[call].mockRejectedValueOnce(new ApiCallError(status, 'No answer'));
         page.core.list.mockRejectedValue(new ApiCallError(503, 'Down'));
         await actions[name](page);
-        expect(await screen.findByText(/Couldn't confirm whether this was done/)).toBeVisible();
+        expect(await screen.findByText(unknownOutcome[name])).toBeVisible();
         expect(screen.queryByRole('dialog')).toBeNull();
         expect(await screen.findByText(/Couldn't load the current list/)).toBeVisible();
 
@@ -373,6 +136,7 @@ describe('My channels', () => {
         first.unmount();
         page.show();
         await screen.findByText(/Couldn't load the current list/);
+        expect(screen.getByText(unknownOutcome[name])).toBeVisible();
         expect(button('Add connection')).toBeDisabled();
         expect(button('Open channel')).toBeDisabled();
         await page.user.click(button(`Actions for ${ON_BRIDGE}`));
@@ -386,10 +150,115 @@ describe('My channels', () => {
 
         page.core.list.mockImplementation(async () => page.core.now);
         await page.user.click(await screen.findByRole('button', { name: 'Try again' }));
+        expect(screen.getByText(unknownOutcome[name])).toBeVisible();
+        expect(button('Add connection')).toBeDisabled();
+        await leaveChange(page.user);
         await unlocked();
         expect(page.core[call]).toHaveBeenCalledOnce();
       }
     );
+
+    const ON_MAILER = 'channel on connection named Mailer';
+    const mailChannel: Channel = { ...open, id: 'channel-2', connection: mailer.id };
+    const bridgeNotice = "We don't know if the channel on connection named Bridge was closed.";
+    const mailNotice = "We don't know if the channel on connection named Mailer was closed.";
+
+    async function closeChannel(page: Page, row: string) {
+      await choose(page, row, 'Close channel');
+      await send(page, 'Close channel');
+    }
+
+    async function loseFirstClose() {
+      const page = setup(listOf({ connections: [bridge, mailer], channels: [open, mailChannel] }));
+      page.core.close.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      page.show();
+      await closeChannel(page, ON_BRIDGE);
+      await screen.findByText(/^We don't know if the channel .*was closed\.$/);
+      expect(page.core.close).toHaveBeenCalledExactlyOnceWith(
+        { id: open.id },
+        { requestId: expect.any(String) }
+      );
+      return page;
+    }
+
+    async function checkCloseHeld(page: Page, row: string) {
+      await press(page, `Actions for ${row}`);
+      const close = await screen.findByRole('menuitem', { name: 'Close channel' });
+      expect(close).toHaveAttribute('aria-disabled', 'true');
+      await page.user.click(close);
+      await page.user.keyboard('{Escape}');
+      expect(screen.queryByRole('dialog')).toBeNull();
+    }
+
+    async function leaveClose(page: Page, message: string) {
+      const alert = screen.getByText(message).closest('[role="alert"]');
+      expect(alert).not.toBeNull();
+      await leaveChange(page.user, within(alert as HTMLElement));
+      await waitFor(() => expect(screen.queryByText(message)).toBeNull());
+    }
+
+    it('a channel can be closed while the outcome of closing another one is unknown', async () => {
+      const page = await loseFirstClose();
+      const { close, list } = page.core;
+      const first = structuredClone(close.mock.calls[0]);
+      const before = list.mock.calls.length;
+      close.mockImplementationOnce(async () => {
+        page.core.now = { ...page.core.now, channels: [open] };
+        return { id: mailChannel.id };
+      });
+      await closeChannel(page, ON_MAILER);
+      expect(close).toHaveBeenNthCalledWith(
+        2,
+        { id: mailChannel.id },
+        { requestId: expect.any(String) }
+      );
+      await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+      await waitFor(() =>
+        expect(screen.queryByRole('button', { name: `Actions for ${ON_MAILER}` })).toBeNull()
+      );
+      expect(screen.getByText(bridgeNotice)).toBeVisible();
+      await checkCloseHeld(page, ON_BRIDGE);
+      expect(close).toHaveBeenCalledTimes(2);
+      await leaveClose(page, bridgeNotice);
+      expect(close).toHaveBeenCalledTimes(2);
+      await closeChannel(page, ON_BRIDGE);
+      expect(close).toHaveBeenCalledTimes(3);
+      expect(close).toHaveBeenNthCalledWith(3, { id: open.id }, { requestId: expect.any(String) });
+      expect(close.mock.calls[2]).not.toEqual(first);
+    });
+
+    it('each of two closes with an unknown outcome can be left on its own', async () => {
+      const page = await loseFirstClose();
+      const { close } = page.core;
+      close.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      await closeChannel(page, ON_MAILER);
+      expect(close).toHaveBeenNthCalledWith(
+        2,
+        { id: mailChannel.id },
+        { requestId: expect.any(String) }
+      );
+      expect(await screen.findByText(mailNotice)).toBeVisible();
+      expect(screen.getByText(bridgeNotice)).toBeVisible();
+      await leaveClose(page, bridgeNotice);
+      expect(screen.getByText(mailNotice)).toBeVisible();
+      await checkCloseHeld(page, ON_MAILER);
+      await choose(page, ON_BRIDGE, 'Close channel');
+      expect(dialog().getByRole('button', { name: 'Close channel' })).toBeEnabled();
+      await send(page, 'Cancel');
+      await leaveClose(page, mailNotice);
+      expect(screen.queryByText(bridgeNotice)).toBeNull();
+      expect(close).toHaveBeenCalledTimes(2);
+      close.mockResolvedValueOnce({ id: open.id }).mockResolvedValueOnce({ id: mailChannel.id });
+      await closeChannel(page, ON_BRIDGE);
+      await closeChannel(page, ON_MAILER);
+      expect(close).toHaveBeenCalledTimes(4);
+      expect(close).toHaveBeenNthCalledWith(3, { id: open.id }, { requestId: expect.any(String) });
+      expect(close).toHaveBeenNthCalledWith(
+        4,
+        { id: mailChannel.id },
+        { requestId: expect.any(String) }
+      );
+    });
 
     it('shows what an unknown addition made before a second one can be sent', async () => {
       const page = setup(listOf());
@@ -405,9 +274,10 @@ describe('My channels', () => {
       expect(
         await screen.findByRole('button', { name: 'Actions for connection named Second' })
       ).toBeVisible();
+      await leaveChange(page.user);
       await unlocked();
       await press(page, 'Add connection');
-      expect(dialog().getByLabelText('Name')).toHaveValue('');
+      expect(dialog().getByLabelText('Name')).toHaveValue('Second');
       expect(page.core.add).toHaveBeenCalledOnce();
     });
 
@@ -677,7 +547,9 @@ describe('My channels', () => {
       page.core.change.mockRejectedValueOnce(new ApiCallError(500, 'No answer'));
       await choose(page, BRIDGE, 'Replace key');
       await send(page, 'Replace key');
-      await screen.findByText(/Couldn't confirm whether this was done/);
+      await screen.findByText(unknownOutcome.key);
+      expect(screen.queryByText('Connection key (shown once)')).toBeNull();
+      await leaveChange(page.user);
       await unlocked();
       expect(screen.queryByText('Connection key (shown once)')).toBeNull();
     });
@@ -917,7 +789,7 @@ describe('My channels', () => {
       expect(now.getByText('Disabled')).toBeVisible();
       expect(name).toHaveValue('Mine');
       expect(dialog().getByRole('button', { name: 'Save changes' })).toBeDisabled();
-      await send(page, 'Review again');
+      await send(page, 'Keep my draft on newer version');
       await send(page, 'Save changes');
       expect(page.core.change).toHaveBeenCalledWith(
         { id: bridge.id, change: { kind: 'settings', name: 'Mine', settings: {}, enabled: false } },
@@ -965,7 +837,7 @@ describe('My channels', () => {
       await page.user.click(dialog().getByRole('switch', { name: `Beta (${BETA})` }));
       await page.become({ channels: [{ ...open, inside: { kind: 'inbox', workspaces: null } }] });
       expect(dialog().getByText('Inbox · All your Workspaces')).toBeVisible();
-      await send(page, 'Review again');
+      await send(page, 'Keep my draft on newer version');
       await send(page, 'Save Workspaces');
       expect(page.core.update).toHaveBeenCalledWith(
         {
@@ -1074,8 +946,18 @@ describe('My channels', () => {
       );
       expect(dialog().getByLabelText('Confirmation code')).toHaveValue('');
       expect(dialog().getByText(/Sending your change/)).toBeVisible();
-      await settle(() => answer.reject(new ApiCallError(400, 'Wrong code.')));
-      expect(await dialog().findByText('Wrong code.')).toBeVisible();
+      const refusal = await coreFailure(
+        400,
+        'invalid_request',
+        'This confirmation is not right, or its time is over.'
+      );
+      await settle(() => answer.reject(refusal));
+      expect(
+        await dialog().findByText(
+          "This code wasn't accepted. Check the latest code you received and enter it again."
+        )
+      ).toBeVisible();
+      expect(document.body).not.toHaveTextContent(TYPED);
       expect(dialog().getByLabelText('Confirmation code')).toHaveValue('');
       expect(page.queryClient.getMutationCache().getAll()).toEqual([]);
 
@@ -1467,14 +1349,18 @@ describe('My channels', () => {
         confirmAnswer.reject(new TypeError('Failed to fetch'));
       });
 
-      expect(await screen.findByText(/Outcome not known/)).toBeVisible();
-      expect(button('Connect two desktop agents')).toBeDisabled();
-
+      expect(await screen.findByText(unknownOutcome.confirmPair)).toBeVisible();
       await act(async () => {
         freshRead.resolve({ pairs: [openPair], offers: [] });
       });
 
       expect(await screen.findByText('Sends remaining: 2 of 2.')).toBeVisible();
+      expect(button('Connect two desktop agents')).toBeEnabled();
+      const before = page.core.pairList.mock.calls.length;
+      await lookAgain(page.user);
+      expect(await screen.findByText('Pair status: Open.')).toBeVisible();
+      expect(page.core.pairList.mock.calls.length).toBeGreaterThan(before);
+      expect(screen.getByText(unknownOutcome.confirmPair)).toBeVisible();
       expect(screen.queryByRole('button', { name: /^Confirm this pair:/ })).toBeNull();
       expect(page.core.pairConfirm).toHaveBeenCalledTimes(1);
     });
@@ -1687,9 +1573,9 @@ describe('My channels', () => {
         members: { [ALPHA!]: activeMembers(ALPHA!) },
       });
       page.core.pairConfirm.mockRejectedValueOnce(
-        new ApiCallError(409, 'Pending messages block renewal.', {
-          code: 'channel_messages_pending',
-          details: { uncollected: 2, unknown: 1 },
+        await coreFailure(409, 'channel_messages_pending', 'Pending messages block renewal.', {
+          uncollected: 2,
+          unknown: 1,
         })
       );
       page.show();
@@ -1749,16 +1635,18 @@ describe('My channels', () => {
       });
       page.core.pairClose
         .mockRejectedValueOnce(
-          new ApiCallError(
+          await coreFailure(
             409,
-            'This Workspace is archived and still holds message text. Open the Workspace again, then close the pair.',
-            { code: 'channel_text_archived' }
+            'channel_text_archived',
+            'This Workspace is archived and still holds message text. Open the Workspace again, then close the pair.'
           )
         )
         .mockRejectedValueOnce(
-          new ApiCallError(503, 'It is not known whether all remaining message text was removed.', {
-            code: 'channel_text_removal_unknown',
-          })
+          await coreFailure(
+            503,
+            'channel_text_removal_unknown',
+            'It is not known whether all remaining message text was removed.'
+          )
         );
       page.show();
       await unlocked();
@@ -1772,9 +1660,19 @@ describe('My channels', () => {
       ).toBeVisible();
 
       await send(page, 'Close this pair');
+      await screen.findByText(unknownOutcome.closePair);
       expect(
-        await screen.findByText('It is not known whether all remaining message text was removed.')
+        screen.getByText('The pair is closed. Some of its message text may still be stored.')
       ).toBeVisible();
+      await press(page, `Actions for ${rowLabel}`);
+      expect(await screen.findByRole('menuitem', { name: 'Close this pair' })).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      );
+      await page.user.keyboard('{Escape}');
+      expect(page.core.pairClose).toHaveBeenCalledTimes(2);
+      await leaveChange(page.user);
+      expect(page.core.pairClose).toHaveBeenCalledTimes(2);
     });
 
     it('preselects the first eligible desktop agent that arrives while accepting a pair', async () => {

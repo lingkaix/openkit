@@ -5,7 +5,10 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
+import { readSentChanges } from '../../app/sent-change';
 import { deniedCommands } from '../../test/observed-commands';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveChange, lookAgain, repeatLabel, unknownOutcome } from '../../test/sent-change';
 
 const KEY = 'dGVzdC1vbmx5LW1hc3Rlci1rZXktbXVzdC1ub3QtbGVhaw==';
 const POISON = 'okt_FAKE_ce9b';
@@ -87,11 +90,17 @@ describe('Vault administration', () => {
     });
     await unlock();
     expect(await screen.findByText('Vault is available.')).toBeInTheDocument();
-    expect(client.operations['vault.unlock']).toHaveBeenCalledExactlyOnceWith({});
+    expect(client.operations['vault.unlock']).toHaveBeenCalledExactlyOnceWith(
+      {},
+      { requestId: expect.any(String) }
+    );
     expect(screen.getByRole('button', { name: 'Unlock' })).toBeDisabled();
     await userEvent.click(screen.getByRole('button', { name: 'Lock' }));
     expect(await screen.findByText('Vault is locked.')).toBeInTheDocument();
-    expect(client.operations['vault.lock']).toHaveBeenCalledExactlyOnceWith({});
+    expect(client.operations['vault.lock']).toHaveBeenCalledExactlyOnceWith(
+      {},
+      { requestId: expect.any(String) }
+    );
     expect(client.operations['vault.status']).toHaveBeenCalledTimes(3);
     expect(container.innerHTML).not.toContain(KEY);
     expect(container.innerHTML).not.toContain(POISON);
@@ -136,7 +145,7 @@ describe('Vault administration', () => {
         await act(() => queryClient.invalidateQueries({ queryKey: ['settings', 'vault-admin'] }));
       } else if (action === 'unlock') {
         vi.mocked(client.operations['vault.unlock']).mockImplementationOnce(
-          deniedCommands(queryClient, new ApiCallError(403, KEY))['vault.unlock']
+          deniedCommands(queryClient, coreFailure(403, 'forbidden', KEY))['vault.unlock']
         );
         vi.mocked(client.operations['vault.status']).mockRejectedValueOnce(
           new ApiCallError(403, KEY)
@@ -144,7 +153,7 @@ describe('Vault administration', () => {
         await unlock();
       } else {
         vi.mocked(client.operations['vault.lock']).mockImplementationOnce(
-          deniedCommands(queryClient, new ApiCallError(403, POISON))['vault.lock']
+          deniedCommands(queryClient, coreFailure(403, 'forbidden', POISON))['vault.lock']
         );
         vi.mocked(client.operations['vault.status']).mockRejectedValueOnce(
           new ApiCallError(403, POISON)
@@ -165,12 +174,18 @@ describe('Vault administration', () => {
     }
   );
 
-  it.each([400, 429, 500])(
-    'clears failed unlock input and safely retries a %s error without resubmitting',
-    async (status) => {
+  it.each([
+    [400, 'vault_unlock_failed', 'Vault unlock failed.'],
+    [429, 'vault_unlock_rate_limited', 'Vault unlock rate limit exceeded.'],
+    [500, null, null],
+  ] as const)(
+    'clears the key after an unsuccessful unlock (%i) without resubmitting',
+    async (status, code, reason) => {
       const client = makeClient();
       vi.mocked(client.operations['vault.unlock']).mockRejectedValueOnce(
-        new ApiCallError(status, `${POISON} ${KEY}`)
+        code
+          ? await coreFailure(status, code, reason)
+          : new ApiCallError(status, `${POISON} ${KEY}`)
       );
       const { container, queryClient } = renderScreen(client);
       await unlock();
@@ -179,8 +194,22 @@ describe('Vault administration', () => {
       expect(container.innerHTML).not.toContain(KEY);
       expect(container.innerHTML).not.toContain(POISON);
       expectSafeCaches(queryClient);
-      await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
-      await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+      if (reason)
+        expect(
+          within(screen.getByRole('alert')).getByText(
+            status === 400
+              ? 'The Vault is still locked. Check the Vault key file on the server and try again.'
+              : 'Too many failed attempts. Wait a few minutes, then try again.'
+          )
+        ).toBeVisible();
+      else {
+        const user = userEvent.setup();
+        expect(screen.getByText(unknownOutcome.unlockVault)).toBeVisible();
+        expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+        await lookAgain(user);
+        await leaveChange(user);
+        await waitFor(() => expect(screen.queryByText(unknownOutcome.unlockVault)).toBeNull());
+      }
       expect(client.operations['vault.unlock']).toHaveBeenCalledTimes(1);
       expect(client.operations['vault.lock']).not.toHaveBeenCalled();
       expect(screen.getByRole('button', { name: 'Unlock' })).toBeEnabled();
@@ -188,7 +217,7 @@ describe('Vault administration', () => {
   );
 
   it.each(['unlock', 'lock'] as const)(
-    'blocks edits and overlapping actions while %s is pending',
+    'allows no second Lock or Unlock while one is being sent (%s)',
     async (action) => {
       const client = makeClient();
       const method = action === 'unlock' ? 'vault.unlock' : 'vault.lock';
@@ -209,7 +238,9 @@ describe('Vault administration', () => {
       else await userEvent.click(await screen.findByRole('button', { name: 'Lock' }));
       expect(await screen.findByRole('status')).toBeInTheDocument();
       expect(screen.queryByLabelText('Master key (base64)')).not.toBeInTheDocument();
-      for (const button of screen.getAllByRole('button')) expect(button).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Lock' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Unlock' })).toBeDisabled();
+      if (action === 'lock') expect(screen.getByLabelText('Shared MCP secret value')).toBeEnabled();
       expectSafeCaches(queryClient);
       await act(async () => finish());
       await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
@@ -227,11 +258,12 @@ describe('Vault administration', () => {
     const { queryClient } = renderScreen(client);
     await userEvent.click(await screen.findByRole('button', { name: 'Lock' }));
     await screen.findByRole('alert');
-    expect(screen.getByRole('button', { name: 'Lock' })).toBeDisabled();
-    expect(screen.queryByLabelText('Shared MCP secret value')).not.toBeInTheDocument();
+    await screen.findByText(unknownOutcome.lockVault);
+    expect(screen.getByLabelText('Shared MCP secret value')).toBeEnabled();
     expectSafeCaches(queryClient);
-    await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await lookAgain(userEvent.setup());
     await screen.findByText('locked', { exact: true });
+    expect(screen.queryByLabelText('Shared MCP secret value')).not.toBeInTheDocument();
     expect(client.operations['vault.lock']).toHaveBeenCalledTimes(1);
     expect(client.operations['vault.unlock']).not.toHaveBeenCalled();
   });
@@ -299,7 +331,7 @@ describe('Vault administration', () => {
   });
 });
 
-it('blocks Vault lock during a pending shared-MCP material write', async () => {
+it('keeps the Vault lock usable while a shared secret write is being sent or has no answer', async () => {
   const client = makeClient();
   vi.mocked(client.operations['vault.status']).mockResolvedValue({ ...STATUS, state: 'available' });
   let finish = () => {};
@@ -318,11 +350,26 @@ it('blocks Vault lock during a pending shared-MCP material write', async () => {
   await waitFor(() =>
     expect(client.operations['vault.server-mcp-secret-create']).toHaveBeenCalledTimes(1)
   );
-  expect(screen.getByRole('button', { name: 'Lock' })).toBeDisabled();
+  const lock = () => screen.getByRole('button', { name: 'Lock' });
+  const expectValueHidden = () => {
+    expect(document.body.innerHTML).not.toContain(POISON);
+    expect(JSON.stringify(readSentChanges(client))).not.toContain(POISON);
+  };
+  expect(lock()).toBeEnabled();
   expect(material).toHaveValue('');
+  expectValueHidden();
   expect(client.operations['vault.lock']).not.toHaveBeenCalled();
   await act(async () => finish());
-  await waitFor(() => expect(screen.getByRole('button', { name: 'Lock' })).toBeEnabled());
+  expect(await screen.findByText(unknownOutcome.saveSecret)).toBeVisible();
+  expect(lock()).toBeEnabled();
+  expectValueHidden();
+  expectSafeCaches(queryClient);
+  vi.mocked(client.operations['vault.status']).mockResolvedValue(STATUS);
+  await userEvent.click(lock());
+  await screen.findByText('locked', { exact: true });
+  expect(client.operations['vault.lock']).toHaveBeenCalledOnce();
+  expect(screen.getByText(unknownOutcome.saveSecret)).toBeVisible();
+  expectValueHidden();
   expectSafeCaches(queryClient);
 });
 

@@ -1,19 +1,17 @@
 import type { CoreClient, WorkspaceRecord } from '@openkit/core-client';
-import { ApiCallError, createRequestId } from '@openkit/core-client';
+import { ApiCallError } from '@openkit/core-client';
 import type { ActorRef } from '@openkit/protocol';
 import {
   type QueryClient,
   useInfiniteQuery,
-  useMutation,
-  useMutationState,
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useCallback, useEffect } from 'react';
+import { useCallback } from 'react';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
-import { operationFailure } from '../../app/operation-failure';
+import { useSentChanges } from '../../app/sent-change';
 import { useObservedQuery } from '../../primitives';
-import { accountGeneration } from '../account/generation';
 import { accountAdmissionKey } from '../account/session';
 import {
   chatKeys,
@@ -40,8 +38,6 @@ export const settingsKeys = {
     ['settings', 'aep-snapshot', workspaceId, snapshotId] as const,
   usage: (workspaceId: string) => ['settings', 'usage', workspaceId] as const,
   aiInterface: ['settings', 'ai-interface'] as const,
-  unarchiveMutation: (callerKey: string, workspaceId: string) =>
-    ['settings', 'workspace-unarchive', callerKey, workspaceId] as const,
 };
 
 /** One bounded governance page. Omitted limit returns the whole remainder. */
@@ -1490,15 +1486,6 @@ export function useUsageAndAudit(workspaceId: string | null, selectors: Evidence
   };
 }
 
-/** Exact confirmed Workspace deletion command; `workspaceName` is presentation-only and is not sent. */
-export interface DeleteWorkspaceVariables {
-  workspaceId: string;
-  expectedRegistryRevision: number;
-  confirmation: string;
-  requestId: string;
-  workspaceName: string;
-}
-
 /** Refreshes admission and detail projections whose registry lifecycle changed but remains active. */
 async function invalidateWorkspaceLifecycleQueries(
   queryClient: QueryClient,
@@ -1576,19 +1563,6 @@ export function useRefreshWorkspaceLifecycleState(workspaceId: string | null) {
   }, [queryClient, workspaceId]);
 }
 
-/** Exact confirmed Workspace archive command; `requestId` rides in `x-openkit-request-id`. */
-export interface ArchiveWorkspaceVariables {
-  workspaceId: string;
-  confirmCascadeDigest?: string;
-  requestId: string;
-}
-
-/** Exact confirmed Workspace unarchive command; `requestId` rides in `x-openkit-request-id`. */
-export interface UnarchiveWorkspaceVariables {
-  workspaceId: string;
-  requestId: string;
-}
-
 /** True when Core accepted `W4` (`archiving`) and is still draining running work or host records. */
 export function isArchiveDrainingError(error: unknown): boolean {
   if (!(error instanceof ApiCallError) || error.status !== 409) return false;
@@ -1604,145 +1578,123 @@ export function isArchiveDrainingError(error: unknown): boolean {
   );
 }
 
-/** True when a lifecycle command lost its reply or failed without proving whether Core committed it. */
-export function isUnknownLifecycleOutcome(error: unknown): boolean {
-  if (isArchiveDrainingError(error)) return false;
-  return operationFailure(error).kind === 'unknown';
+const renameWorkspace = defineForm<string, { name: string }, string>()({
+  id: 'workspace.update',
+  operation: 'workspace.update',
+  words: 'the Workspace name was saved',
+  refusal: "Couldn't save that display name.",
+  labels: { name: 'Display name' },
+  overwrites: true,
+  identity: (id) => [id],
+  things: (id) => [['workspace', id, 'name']],
+  input: (workspaceId, { name }) => ({ workspaceId, name: name.trim() }),
+  refresh: (cache, id) =>
+    Promise.all([
+      cache.invalidateQueries({ queryKey: settingsKeys.workspace(id) }),
+      cache.invalidateQueries({ queryKey: chatKeys.workspaces }),
+    ]),
+  install: (cache, id, result) =>
+    cache.setQueryData<WorkspaceRecord>(settingsKeys.workspace(id), (existing) =>
+      existing && result.id === id && existing.updatedAt <= result.updatedAt
+        ? projectWorkspace(result)
+        : existing
+    ),
+});
+
+export function useUpdateWorkspaceName(workspaceId: string | null, currentName?: string) {
+  const changes = useSentChanges(useCoreClient());
+  const form = changes.forms.bind(
+    renameWorkspace,
+    workspaceId ?? '',
+    workspaceId && currentName !== undefined
+      ? { revision: currentName, values: { name: currentName } }
+      : undefined,
+    useQueryClient()
+  );
+  return { changes, form, state: form.state };
 }
 
-/** Archives one Workspace with exact command replay and cascade-digest confirmation. */
-export function useArchiveWorkspace() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    retry: false,
-    mutationFn: ({ confirmCascadeDigest, requestId, workspaceId }: ArchiveWorkspaceVariables) =>
-      client.operations['workspace.archive'](
-        {
-          workspaceId,
-          ...(confirmCascadeDigest ? { confirmCascadeDigest } : {}),
-        },
-        { requestId }
-      ),
-    onSuccess: (_result, variables) => {
-      void invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId);
-    },
-    onError: (error, variables) => {
-      if (isArchiveDrainingError(error)) {
-        void invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId);
-      }
-    },
-  });
-}
+export const lifecycleHome = 'workspace-lifecycle';
+type WorkspaceAction = { id: string; name: string };
+const lifecycle = {
+  labels: {},
+  home: () => lifecycleHome,
+  identity: (w: WorkspaceAction) => [w.id],
+  reference: (w: WorkspaceAction) => w.id,
+  things: (w: WorkspaceAction) => [['workspace', w.id, 'lifecycle']],
+  refresh: (cache: QueryClient, w: WorkspaceAction) =>
+    invalidateWorkspaceLifecycleQueries(cache, w.id),
+};
+const archiveWorkspace = defineForm<
+  WorkspaceAction & { digest?: string | undefined | null },
+  Record<never, never>,
+  null
+>()({
+  ...lifecycle,
+  id: 'workspace.archive',
+  operation: 'workspace.archive',
+  words: (w) => `${w.name} was archived`,
+  refusal: 'Archiving conflicts with the current Workspace state.',
+  input: (w) => ({ workspaceId: w.id, ...(w.digest ? { confirmCascadeDigest: w.digest } : {}) }),
+});
+const reopenWorkspace = defineForm<WorkspaceAction, Record<never, never>, null>()({
+  ...lifecycle,
+  id: 'workspace.unarchive',
+  operation: 'workspace.unarchive',
+  words: (w) => `${w.name} was reopened`,
+  refusal: 'Reopening conflicts with the current Workspace state.',
+  input: (w) => ({ workspaceId: w.id }),
+  refresh: (cache, w) =>
+    Promise.all([
+      lifecycle.refresh(cache, w),
+      cache.invalidateQueries({ queryKey: chatKeys.threads(w.id) }),
+      cache.invalidateQueries({ queryKey: chatKeys.navigation(w.id) }),
+    ]),
+});
+const deleteWorkspace = defineForm<
+  WorkspaceAction & { revision: number },
+  Record<never, never>,
+  null
+>()({
+  ...lifecycle,
+  id: 'workspace.delete',
+  operation: 'workspace.delete',
+  words: (w) => `${w.name} was deleted`,
+  things: (w) => [...lifecycle.things(w), ['workspace', w.id, 'name']],
+  input: (w) => ({
+    workspaceId: w.id,
+    expectedRegistryRevision: w.revision,
+    confirmation: `permanently-delete-workspace:${w.id}:${w.revision}`,
+  }),
+  install: (cache, w, result) => {
+    void (result.deletion.status === 'active'
+      ? lifecycle.refresh(cache, w)
+      : settleWorkspaceDeletion(cache, w.id));
+  },
+  refresh: async (cache) =>
+    cache.invalidateQueries({ queryKey: chatKeys.workspaces, refetchType: 'none' }),
+});
 
-function useLifecycleCallerKey(): string {
-  const selectionUserKey = useWorkspaceStore((state) => state.selectionUserKey);
-  return `${accountGeneration()}:${selectionUserKey ?? 'local'}`;
-}
-
-/** Reopens an archived or archiving Workspace with exact command replay. */
-export function useUnarchiveWorkspace(workspaceId?: string) {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  const callerKey = useLifecycleCallerKey();
-  return useMutation({
-    ...(workspaceId ? { mutationKey: settingsKeys.unarchiveMutation(callerKey, workspaceId) } : {}),
-    retry: false,
-    mutationFn: ({ requestId, workspaceId: targetWorkspaceId }: UnarchiveWorkspaceVariables) =>
-      client.operations['workspace.unarchive']({ workspaceId: targetWorkspaceId }, { requestId }),
-    onSuccess: (_result, variables) => {
-      void Promise.all([
-        invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId),
-        queryClient.invalidateQueries({ queryKey: chatKeys.threads(variables.workspaceId) }),
-        queryClient.invalidateQueries({ queryKey: chatKeys.navigation(variables.workspaceId) }),
-      ]);
-    },
-  });
-}
-
-/** Shares one in-flight or unresolved unknown Reopen request identity across every entry point for the same caller and Workspace. */
-export function useSharedUnarchiveWorkspaceState(
-  workspaceId: string,
-  workspaceStatus: WorkspaceRecord['status']
-) {
-  const queryClient = useQueryClient();
-  const callerKey = useLifecycleCallerKey();
-  const states = useMutationState({
-    filters: { exact: true, mutationKey: settingsKeys.unarchiveMutation(callerKey, workspaceId) },
-    select: (mutation) => ({
-      status: mutation.state.status,
-      error: mutation.state.error,
-      variables: mutation.state.variables as UnarchiveWorkspaceVariables | undefined,
-    }),
-  });
-  useEffect(() => {
-    if (workspaceStatus !== 'active') return;
-    const cache = queryClient.getMutationCache();
-    for (const entry of cache.findAll({
-      exact: true,
-      mutationKey: settingsKeys.unarchiveMutation(callerKey, workspaceId),
-    })) {
-      cache.remove(entry);
-    }
-  }, [callerKey, queryClient, workspaceId, workspaceStatus]);
-  const latest = states.at(-1);
-  const isPending = latest?.status === 'pending';
-  const unresolvedUnknownRequestId =
-    workspaceStatus !== 'active' &&
-    latest?.status === 'error' &&
-    latest.variables?.workspaceId === workspaceId &&
-    latest.variables.requestId &&
-    isUnknownLifecycleOutcome(latest.error)
-      ? latest.variables.requestId
-      : null;
+export function useWorkspaceLifecycle(workspaceId: string) {
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  const state = changes
+    .read()
+    .findLast((s) => s.home === lifecycleHome && s.reference === workspaceId);
+  const current = { revision: null, values: {} };
   return {
-    isPending,
-    unresolvedUnknownRequestId,
+    changes,
+    state,
+    key: state?.key ?? '',
+    refresh: useRefreshWorkspaceLifecycleState(workspaceId),
+    invalidate: () => void invalidateWorkspaceLifecycleQueries(cache, workspaceId),
+    archive: (name: string, digest?: string | null) =>
+      changes.forms.bind(archiveWorkspace, { id: workspaceId, name, digest }, current, cache),
+    reopen: (name: string) =>
+      changes.forms.bind(reopenWorkspace, { id: workspaceId, name }, current, cache),
+    remove: (name: string, revision: number) =>
+      changes.forms.bind(deleteWorkspace, { id: workspaceId, name, revision }, current, cache),
   };
-}
-
-/**
- * Starts or resumes the exact confirmed deletion recorded in the mutation variables.
- *
- * Workspace discovery has no tombstone projection, so the outcome stays in this mutation
- * while discovery refreshes.
- */
-export function useDeleteWorkspace() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    retry: false,
-    mutationFn: ({ workspaceName: _workspaceName, ...request }: DeleteWorkspaceVariables) =>
-      client.operations['workspace.delete'](request),
-    onSuccess: (result, variables) => {
-      if (result.deletion.status === 'active') {
-        void invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId);
-      } else {
-        void settleWorkspaceDeletion(queryClient, variables.workspaceId);
-      }
-    },
-  });
-}
-
-/** Update the active workspace display name from General settings. */
-export function useUpdateWorkspaceName(workspaceId: string | null) {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (name: string): Promise<WorkspaceRecord> =>
-      client.operations['workspace.update']({
-        name,
-        requestId: createRequestId(),
-        workspaceId: workspaceId as string,
-      }),
-    onSuccess: (workspace) => {
-      if (workspaceId) {
-        void queryClient.invalidateQueries({ queryKey: settingsKeys.workspace(workspaceId) });
-      }
-      void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
-      return projectWorkspace(workspace);
-    },
-  });
 }
 
 /** Rechecks deployment-admin audit and decisions for each mount, with safe cached data and errors. */

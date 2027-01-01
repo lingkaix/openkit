@@ -4,6 +4,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { coreFailure } from '../../test/operation-failure';
 import { MyAdminAccessScreen } from './MyAdminAccessScreen';
 
 const TIMESTAMP = '2026-08-30T00:00:00.000Z';
@@ -80,9 +81,12 @@ describe('My admin access', () => {
     expect(screen.getByText('Current default')).toBeVisible();
     await user.click(screen.getByRole('button', { name: 'Use as default' }));
     await waitFor(() =>
-      expect(client.operations['token.my-admin-default']).toHaveBeenCalledWith({
-        tokenId: 'tok_00000000-0000-7358-9dd3-3d116e8695d2',
-      })
+      expect(client.operations['token.my-admin-default']).toHaveBeenCalledWith(
+        {
+          tokenId: 'tok_00000000-0000-7358-9dd3-3d116e8695d2',
+        },
+        { requestId: expect.any(String) }
+      )
     );
   });
 
@@ -103,7 +107,15 @@ describe('My admin access', () => {
 
   it('keeps unusable tokens visible and reports a failed default change', async () => {
     const user = userEvent.setup();
-    const setMyAdminAccessTokenDefault = vi.fn().mockRejectedValue(new Error('rejected'));
+    const setMyAdminAccessTokenDefault = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(
+          400,
+          'access_token_default_invalid',
+          'Default token must be an owned usable server-admin token.'
+        )
+      );
     renderScreen(
       makeClient({
         'token.my-admin-list': vi.fn().mockResolvedValue({
@@ -130,9 +142,12 @@ describe('My admin access', () => {
     expect(screen.getAllByRole('button', { name: 'Use as default' })).toHaveLength(1);
     await user.click(screen.getByRole('button', { name: 'Use as default' }));
     await waitFor(() =>
-      expect(setMyAdminAccessTokenDefault).toHaveBeenCalledWith({
-        tokenId: 'tok_00000000-0000-72cc-b0c5-e119824039f4',
-      })
+      expect(setMyAdminAccessTokenDefault).toHaveBeenCalledWith(
+        {
+          tokenId: 'tok_00000000-0000-72cc-b0c5-e119824039f4',
+        },
+        { requestId: expect.any(String) }
+      )
     );
     expect(
       await screen.findByText("Couldn't change the default server-admin token.")

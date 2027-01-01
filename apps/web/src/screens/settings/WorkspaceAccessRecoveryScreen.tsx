@@ -1,8 +1,11 @@
-import { ApiCallError, createRequestId } from '@openkit/core-client';
+import { ApiCallError } from '@openkit/core-client';
 import type { RecoverWorkspaceAccessRequest } from '@openkit/protocol/retained';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { held, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -21,6 +24,33 @@ import { accountAdmissionKey, useAccountAdmission } from '../account/session';
 import { workspaceOfferText } from '../account/workspace-offer-label';
 import { chatKeys } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
+import { useRecipient } from './setting-forms';
+
+type RecoveryTarget = {
+  workspaceId: string;
+  action: RecoverWorkspaceAccessRequest['action'];
+  revision: number;
+};
+const recoverAccess = defineForm<RecoveryTarget, Record<never, never>, null>()({
+  id: 'workspace.access-recover',
+  operation: 'workspace.access-recover',
+  home: () => 'workspace.access-recover',
+  identity: (t) => [t.workspaceId, t.action],
+  reference: (t) => t.workspaceId,
+  things: (t) => [['workspace', t.workspaceId, 'membership']],
+  labels: {},
+  words: 'your Workspace access was restored',
+  input: ({ workspaceId, action, revision }) => ({
+    workspaceId,
+    action,
+    expectedRegistryRevision: revision,
+  }),
+  refresh: (cache) =>
+    Promise.all([
+      cache.invalidateQueries({ queryKey: accountAdmissionKey, exact: true }),
+      cache.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true }),
+    ]),
+});
 
 /** Explicit self-recovery after a current authority read, bound to the loaded registry revision. */
 export function WorkspaceAccessRecoveryScreen() {
@@ -32,6 +62,7 @@ export function WorkspaceAccessRecoveryScreen() {
         title="Workspace access recovery"
         subtitle="Inspect a Workspace before restoring your own access."
       />
+      <EarlierChanges changes={useSentChanges(useCoreClient())} home="workspace.access-recover" />
       <RecoveryForm key={caller} />
     </Page>
   );
@@ -65,42 +96,45 @@ function RecoveryForm() {
     return name ? [{ id: workspace.id, label: workspaceOfferText(name, workspace.id) }] : [];
   });
   const target = choices.find((item) => item.id === workspaceId);
+  const changes = useSentChanges(client);
+  const state = changes
+    .read()
+    .findLast((s) => s.home === 'workspace.access-recover' && s.reference === workspaceId);
+  const key = state?.key ?? '';
+  const recipient = useRecipient(workspaceId);
+  type Summary = Pick<
+    Awaited<ReturnType<(typeof client.operations)['workspace.access-recovery-read']>>['recovery'],
+    'workspaceId' | 'administratorMembershipStatus' | 'registryRevision'
+  >;
+  const [saved, setSaved] = useState<Summary>();
+  function project(value: Summary, id: string) {
+    if (value.workspaceId !== id) throw new Error('Unexpected Workspace in recovery response.');
+    const { workspaceId, administratorMembershipStatus, registryRevision } = value;
+    return { workspaceId, administratorMembershipStatus, registryRevision };
+  }
   const recovery = useMutation({
-    mutationFn: async (operation: {
-      workspaceId: string;
-      request?: RecoverWorkspaceAccessRequest;
-    }) => {
-      const response = operation.request
-        ? await client.operations['workspace.access-recover']({
-            workspaceId: operation.workspaceId,
-            ...operation.request,
-          })
-        : await client.operations['workspace.access-recovery-read']({
-            workspaceId: operation.workspaceId,
-          });
-      const { workspaceId, administratorMembershipStatus, registryRevision } = response.recovery;
-      if (workspaceId !== operation.workspaceId)
-        throw new Error('Unexpected Workspace in recovery response.');
-      return { workspaceId, administratorMembershipStatus, registryRevision };
-    },
+    mutationFn: async (id: string) =>
+      project(
+        (await client.operations['workspace.access-recovery-read']({ workspaceId: id })).recovery,
+        id
+      ),
     retry: false,
-    onSuccess: (_, operation) => {
-      if (!operation.request) return;
-      void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
-      void queryClient.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true });
-    },
     onError: (error) => {
       if (error instanceof ApiCallError && error.status === 401)
         void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
     },
   });
-  const denied = [adminAccess.error, workspaces.error, recovery.error].some(
-    (error) => error instanceof ApiCallError && (error.status === 401 || error.status === 403)
-  );
-  const summary = target && recovery.data?.workspaceId === target.id ? recovery.data : undefined;
+  const denied =
+    (state?.phase === 'refused' && (state.status === 401 || state.status === 403)) ||
+    [adminAccess.error, workspaces.error, recovery.error].some(
+      (error) => error instanceof ApiCallError && (error.status === 401 || error.status === 403)
+    );
+  const data = saved ?? recovery.data;
+  const summary = target && data?.workspaceId === target.id ? data : undefined;
   const busy =
     connection.failed ||
     recovery.isPending ||
+    held(state) ||
     !admitted ||
     adminAccess.fetchStatus !== 'idle' ||
     workspaces.fetchStatus !== 'idle';
@@ -109,6 +143,8 @@ function RecoveryForm() {
   function selectWorkspace(id: string) {
     setWorkspaceId(id);
     setConfirmation('');
+    changes.dismiss(key);
+    setSaved(undefined);
     recovery.reset();
   }
 
@@ -116,14 +152,23 @@ function RecoveryForm() {
     if (!canRecover || !summary || !target) return;
     if (action === 'transfer-ownership-to-self' && confirmation !== target.label) return;
     setConfirmation('');
-    recovery.mutate({
-      workspaceId,
-      request: {
-        action,
-        requestId: createRequestId(),
-        expectedRegistryRevision: summary.registryRevision,
-      },
-    });
+    recovery.reset();
+    setSaved(undefined);
+    void changes.forms
+      .bind(
+        recoverAccess,
+        { workspaceId, action, revision: summary.registryRevision },
+        { revision: null, values: {} },
+        queryClient
+      )
+      .send?.(undefined, {
+        signal: recipient(),
+        confirmed: (result) => setSaved(project(result.recovery, workspaceId)),
+      })
+      .then((result) => {
+        if (result?.status === 401)
+          void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+      });
   }
 
   if (denied)
@@ -192,33 +237,45 @@ function RecoveryForm() {
           isDisabled={!target || busy}
           onPress={() => {
             setConfirmation('');
-            recovery.mutate({ workspaceId });
+            changes.dismiss(key);
+            setSaved(undefined);
+            recovery.mutate(workspaceId);
           }}
         >
           Load recovery state
         </Button>
       </Card>
+      <ChangeStatus
+        changes={changes}
+        state={state}
+        refresh={() => recovery.mutateAsync(workspaceId)}
+        afterLeave={() => selectWorkspace(workspaceId)}
+        refused={
+          <InlineAlert
+            message={
+              state?.status === 409
+                ? 'Workspace access changed. Load the current state and choose again.'
+                : (state?.reason ?? 'Access recovery was refused.')
+            }
+            onRetry={() => selectWorkspace(workspaceId)}
+          />
+        }
+      />
       {recovery.isError ? (
         <InlineAlert
-          message={
-            recovery.error instanceof ApiCallError && recovery.error.status === 409
-              ? 'Workspace access changed. Load the current state and choose again.'
-              : recovery.variables.request
-                ? "We couldn't confirm the change. Load the current recovery state before choosing again."
-                : "Couldn't inspect Workspace access. Load the recovery state again."
-          }
+          message="Couldn't inspect Workspace access. Load the recovery state again."
           onRetry={() => selectWorkspace(workspaceId)}
         />
       ) : null}
-      {recovery.isPending ? (
+      {recovery.isPending || state?.phase === 'sending' ? (
         <p role="status" className="text-sm text-fg-muted">
-          {recovery.variables.request ? 'Recovering access…' : 'Loading recovery state…'}
+          {state?.phase === 'sending' ? 'Recovering access…' : 'Loading recovery state…'}
         </p>
       ) : null}
       {summary ? (
         <Card className="flex flex-col gap-3">
           <h2 className="text-sm font-bold text-fg-strong">Recovery state</h2>
-          {recovery.variables?.request ? <p role="status">Workspace access updated.</p> : null}
+          {saved ? <p role="status">Workspace access updated.</p> : null}
           <dl className="grid grid-cols-2 gap-2 text-sm text-fg">
             <dt>Your membership</dt>
             <dd>{summary.administratorMembershipStatus ?? 'No active membership'}</dd>

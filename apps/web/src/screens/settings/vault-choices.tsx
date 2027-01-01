@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 import { useCoreClient } from '../../app/core-client';
 import { Button, Dialog, DialogFooter, Modal, Picker } from '../../primitives';
 import { hasUrlCredentials, redactSecretShapedText } from './secret-safe';
+import type { VaultWithdrawalTarget } from './VaultWithdrawalDialog';
 
 export const CREDENTIAL_DESTINATION_REFUSAL =
   'Destination addresses cannot include a username or password. Enter only scheme://host[:port].';
@@ -194,11 +195,26 @@ type Grant = {
   lifetime?: string;
 };
 
+type WithdrawalActions =
+  | {
+      server: true;
+      onRevoke: (id: string, label: string) => void;
+      onRevokeGrant: (id: string, label: string) => void;
+      onRequestWithdraw?: never;
+    }
+  | {
+      server?: false;
+      onRequestWithdraw: (target: VaultWithdrawalTarget) => void;
+      onRevoke?: never;
+      onRevokeGrant?: never;
+    };
+
 export function VaultInventory({
   references,
   grants,
   agents,
   disabled,
+  withdrawalDisabled,
   vaultLocked = false,
   server,
   delivery,
@@ -211,31 +227,24 @@ export function VaultInventory({
   onGrant,
   onNarrow,
   onRevokeGrant,
+  notice,
   onRequestWithdraw,
-}: {
+}: WithdrawalActions & {
+  notice?: (kind: 'secret' | 'grant', id: string) => React.ReactNode;
   references: readonly Reference[];
   grants: readonly Grant[];
   agents: ReturnType<typeof useVaultAgents>;
   disabled: boolean;
+  withdrawalDisabled: (kind: 'secret' | 'grant', id: string) => boolean;
   vaultLocked?: boolean;
-  server?: boolean;
   delivery?: string;
   destination?: string | null | undefined;
   restricting: boolean;
   restrictions: string;
   grantBlocked: boolean;
   onRotate: (id: string) => void;
-  onRevoke: (id: string) => void;
   onGrant: (id: string) => void;
   onNarrow: (id: string) => void;
-  onRevokeGrant: (id: string) => void;
-  onRequestWithdraw?: (target: {
-    kind: 'secret' | 'grant';
-    id: string;
-    label: string;
-    secretKind?: string;
-    status?: string;
-  }) => void;
 }) {
   const choices = referenceChoices(references);
   const labelFor = (id: string) => choices.find((item) => item.id === id)?.label;
@@ -292,99 +301,100 @@ export function VaultInventory({
             </p>
             {reference.status === 'active' && !label ? (
               <p>
-                {server || !onRequestWithdraw
+                {server
                   ? 'These credentials do not have distinct names. Changes are unavailable.'
                   : 'These credentials do not have distinct names. Rotation and grant creation are unavailable.'}
               </p>
             ) : null}
-            {label ? (
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  variant="secondary"
-                  isDisabled={disabled || vaultLocked}
-                  onPress={() => onRotate(reference.referenceId)}
-                >
-                  Rotate
-                </Button>
-                <VaultAction
-                  label="Create grant"
-                  disabled={
-                    disabled ||
-                    vaultLocked ||
-                    grantBlocked ||
-                    destination === null ||
-                    (delivery === 'runtime-env' && reference.secretKind !== 'github-token')
-                  }
-                  onConfirm={() => onGrant(reference.referenceId)}
-                >
-                  <p>{label}</p>
-                  <p>{delivery ?? 'Gateway only'}</p>
-                  {!server && delivery === 'gateway-only' ? (
-                    <p>Destination: {destination || 'Not entered'}</p>
-                  ) : null}
-                  {delivery && handsOutSecretValue(delivery) ? (
-                    <p>{GRANT_VALUE_HANDOUT_DISCLOSURE}</p>
-                  ) : null}
-                  <p>{restrictions}</p>
-                  <p>
-                    Unspecified targets are unrestricted. Granting access does not configure
-                    delivery.
-                  </p>
-                </VaultAction>
-                {server || !onRequestWithdraw ? (
+            {notice?.('secret', reference.referenceId) ??
+              (label ? (
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    variant="secondary"
+                    isDisabled={disabled || vaultLocked}
+                    onPress={() => onRotate(reference.referenceId)}
+                  >
+                    Rotate
+                  </Button>
                   <VaultAction
-                    label="Revoke credential"
-                    destructive
-                    disabled={disabled}
-                    onConfirm={() => onRevoke(reference.referenceId)}
+                    label="Create grant"
+                    disabled={
+                      disabled ||
+                      vaultLocked ||
+                      grantBlocked ||
+                      destination === null ||
+                      (delivery === 'runtime-env' && reference.secretKind !== 'github-token')
+                    }
+                    onConfirm={() => onGrant(reference.referenceId)}
                   >
                     <p>{label}</p>
+                    <p>{delivery ?? 'Gateway only'}</p>
+                    {!server && delivery === 'gateway-only' ? (
+                      <p>Destination: {destination || 'Not entered'}</p>
+                    ) : null}
+                    {delivery && handsOutSecretValue(delivery) ? (
+                      <p>{GRANT_VALUE_HANDOUT_DISCLOSURE}</p>
+                    ) : null}
+                    <p>{restrictions}</p>
                     <p>
-                      This destroys the stored values and revokes all {count} active grants. It
-                      cannot be undone.
+                      Unspecified targets are unrestricted. Granting access does not configure
+                      delivery.
                     </p>
                   </VaultAction>
-                ) : (
+                  {server ? (
+                    <VaultAction
+                      label="Revoke credential"
+                      destructive
+                      disabled={withdrawalDisabled('secret', reference.referenceId)}
+                      onConfirm={() => onRevoke(reference.referenceId, label)}
+                    >
+                      <p>{label}</p>
+                      <p>
+                        This destroys the stored values and revokes all {count} active grants. It
+                        cannot be undone.
+                      </p>
+                    </VaultAction>
+                  ) : (
+                    <Button
+                      size="lg"
+                      variant="secondary"
+                      isDisabled={withdrawalDisabled('secret', reference.referenceId)}
+                      onPress={() =>
+                        onRequestWithdraw({
+                          kind: 'secret',
+                          id: reference.referenceId,
+                          label,
+                          status: reference.status,
+                          ...(reference.secretKind ? { secretKind: reference.secretKind } : {}),
+                        })
+                      }
+                    >
+                      Withdraw
+                    </Button>
+                  )}
+                </div>
+              ) : !server ? (
+                <div className="flex flex-wrap gap-2">
                   <Button
                     size="lg"
                     variant="secondary"
-                    isDisabled={disabled}
+                    isDisabled={withdrawalDisabled('secret', reference.referenceId)}
                     onPress={() =>
                       onRequestWithdraw({
                         kind: 'secret',
                         id: reference.referenceId,
-                        label,
+                        label: disambiguatedLabel,
                         status: reference.status,
                         ...(reference.secretKind ? { secretKind: reference.secretKind } : {}),
                       })
                     }
                   >
-                    Withdraw
+                    {reference.status === 'revoked'
+                      ? 'Check holders / Emergency withdrawal'
+                      : 'Withdraw'}
                   </Button>
-                )}
-              </div>
-            ) : !server && onRequestWithdraw ? (
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  size="lg"
-                  variant="secondary"
-                  isDisabled={disabled}
-                  onPress={() =>
-                    onRequestWithdraw({
-                      kind: 'secret',
-                      id: reference.referenceId,
-                      label: disambiguatedLabel,
-                      status: reference.status,
-                      ...(reference.secretKind ? { secretKind: reference.secretKind } : {}),
-                    })
-                  }
-                >
-                  {reference.status === 'revoked'
-                    ? 'Check holders / Emergency withdrawal'
-                    : 'Withdraw'}
-                </Button>
-              </div>
-            ) : null}
+                </div>
+              ) : null)}
           </div>
         );
       })}
@@ -408,54 +418,60 @@ export function VaultInventory({
             {grant.allowedInjectionPaths?.some(handsOutSecretValue) ? (
               <p className="text-sm text-fg-muted">{GRANT_VALUE_HANDOUT_DISCLOSURE}</p>
             ) : null}
-            {grant.status === 'active' &&
-              (!exact ? (
-                <p>This grant cannot be identified safely. Check the credential and agent names.</p>
-              ) : (
-                <div className="flex flex-wrap gap-2">
-                  {server || grant.lifetime === 'workspace' ? (
-                    <VaultAction
-                      label="Narrow grant"
-                      disabled={disabled || vaultLocked || grantBlocked || !restricting}
-                      onConfirm={() => onNarrow(grant.grantId)}
-                    >
-                      <p>{summary}</p>
-                      <p>New restrictions</p>
-                      <p>{restrictions}</p>
-                      <p>
-                        The current grant is revoked and replaced with a stricter one. Existing
-                        restrictions remain unless further limited.
-                      </p>
-                    </VaultAction>
-                  ) : null}
-                  {server || !onRequestWithdraw ? (
-                    <VaultAction
-                      label="Revoke grant"
-                      destructive
-                      disabled={disabled}
-                      onConfirm={() => onRevokeGrant(grant.grantId)}
-                    >
-                      <p>{summary}</p>
-                      <p>Access through this grant ends. The credential remains stored.</p>
-                    </VaultAction>
-                  ) : (
-                    <Button
-                      size="lg"
-                      variant="secondary"
-                      isDisabled={disabled}
-                      onPress={() =>
-                        onRequestWithdraw({
-                          kind: 'grant',
-                          id: grant.grantId,
-                          label: summary,
-                        })
-                      }
-                    >
-                      Withdraw grant
-                    </Button>
-                  )}
-                </div>
-              ))}
+            {notice?.('grant', grant.grantId) ??
+              (grant.status === 'active' &&
+                (!exact ? (
+                  <p>
+                    This grant cannot be identified safely. Check the credential and agent names.
+                  </p>
+                ) : (
+                  <div className="flex flex-wrap gap-2">
+                    {server || grant.lifetime === 'workspace' ? (
+                      <VaultAction
+                        label="Narrow grant"
+                        disabled={disabled || vaultLocked || grantBlocked || !restricting}
+                        onConfirm={() => onNarrow(grant.grantId)}
+                      >
+                        <p>{summary}</p>
+                        <p>New restrictions</p>
+                        <p>{restrictions}</p>
+                        <p>
+                          The current grant is revoked and replaced with a stricter one. Existing
+                          restrictions remain unless further limited.
+                        </p>
+                      </VaultAction>
+                    ) : null}
+                    {server ? (
+                      <VaultAction
+                        label="Revoke grant"
+                        destructive
+                        disabled={withdrawalDisabled('grant', grant.grantId)}
+                        onConfirm={() =>
+                          onRevokeGrant(grant.grantId, redactSecretShapedText(summary))
+                        }
+                      >
+                        <p>{summary}</p>
+                        <p>Access through this grant ends. The credential remains stored.</p>
+                      </VaultAction>
+                    ) : (
+                      <Button
+                        size="lg"
+                        variant="secondary"
+                        isDisabled={withdrawalDisabled('grant', grant.grantId)}
+                        onPress={() =>
+                          onRequestWithdraw({
+                            kind: 'grant',
+                            id: grant.grantId,
+                            referenceId: grant.vaultReferenceId,
+                            label: summary,
+                          })
+                        }
+                      >
+                        Withdraw grant
+                      </Button>
+                    )}
+                  </div>
+                )))}
           </div>
         );
       })}

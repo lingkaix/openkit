@@ -3255,68 +3255,135 @@ function goalWithTwoTasks() {
   return view;
 }
 
-it.each(['Goal settings', 'card edit'] as const)(
-  'asks before a second save when the form was saved as it stood and changed meanwhile (%s)',
-  async (kind) => {
-    const user = userEvent.setup();
-    const initial = goalWithTwoTasks();
-    const { operations, setServerView } = mountGoal(initial);
-    const card = kind === 'card edit';
-    const write = operations[card ? 'goal.card.edit' : 'goal.settings.update'];
-    write.mockRejectedValueOnce(new TypeError('Lost reply'));
-    if (card) {
-      const row = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
-      await user.click(within(row).getByRole('button', { name: 'Details' }));
-    } else await user.click(await screen.findByRole('button', { name: 'Goal settings' }));
-    const field = card ? 'Card description' : taskLimit;
-    const value = card ? 'Draft trail map sheet' : '2';
-    const save = () => screen.getByRole('button', { name: card ? 'Save card' : 'Save settings' });
-    expect(screen.getByLabelText(field)).toHaveValue(value);
-    await user.click(save());
-    const notice = card
-      ? "We don't know if the card was changed."
-      : "We don't know if the Goal settings were saved.";
-    await screen.findByText(notice);
-    const first = structuredClone(write.mock.calls[0]) as unknown as [
-      { requestId: string; expectedRevision: number },
+const savedForms = ['Goal settings', 'card edit'] as const;
+async function saveAcrossNewerRead(kind: (typeof savedForms)[number], edit: boolean) {
+  const user = userEvent.setup();
+  const initial = goalWithTwoTasks();
+  const { operations, setServerView } = mountGoal(initial);
+  const card = kind === 'card edit';
+  const write = operations[card ? 'goal.card.edit' : 'goal.settings.update'];
+  write.mockRejectedValueOnce(new TypeError('Lost reply'));
+  if (card) {
+    const row = await screen.findByRole('listitem', { name: 'Draft trail map sheet' });
+    await user.click(within(row).getByRole('button', { name: 'Details' }));
+  } else await user.click(await screen.findByRole('button', { name: 'Goal settings' }));
+  const field = card ? 'Card description' : taskLimit;
+  const other = card ? 'Line' : 'Max formal returns before stop (blank for unlimited)';
+  const original = card ? 'Draft trail map sheet' : '2';
+  const draft = card ? 'Map with contours' : '4';
+  const value = edit ? draft : original;
+  const save = () => screen.getByRole('button', { name: card ? 'Save card' : 'Save settings' });
+  const input = screen.getByLabelText(field);
+  expect(input).toHaveValue(original);
+  if (edit) {
+    await user.clear(input);
+    await user.type(input, draft);
+  }
+  await user.click(save());
+  const notice = card
+    ? "We don't know if the card was changed."
+    : "We don't know if the Goal settings were saved.";
+  await screen.findByText(notice);
+  const first = structuredClone(write.mock.calls[0]) as unknown as [
+    { requestId: string; expectedRevision: number; settings?: object },
+  ];
+  expect(first[0]).toMatchObject({
+    expectedRevision: 1,
+    requestId: expect.any(String),
+    ...(card
+      ? { cardId: 'c_map', description: value, line: 'Maps' }
+      : {
+          settings: expect.objectContaining({
+            maxConcurrentTasks: Number(value),
+            maxReturnsBeforeStop: null,
+          }),
+        }),
+  });
+  const updated = goalWithTwoTasks();
+  updated.goal = { ...updated.goal!, changeRevision: 2 };
+  if (card)
+    updated.cards = [
+      {
+        ...updated.cards[0]!,
+        description: 'Trail map with rivers',
+        revision: 2,
+        ...(edit && { line: 'Routes' }),
+      },
+      updated.cards[1]!,
     ];
-    expect(first[0]).toMatchObject({
-      expectedRevision: 1,
-      requestId: expect.any(String),
-      ...(card
-        ? { cardId: 'c_map', description: value }
-        : { settings: expect.objectContaining({ maxConcurrentTasks: 2 }) }),
-    });
-    const updated = goalWithTwoTasks();
-    updated.goal = { ...updated.goal!, changeRevision: 2 };
-    if (card)
-      updated.cards = [
-        { ...updated.cards[0]!, description: 'Trail map with rivers', revision: 2 },
-        updated.cards[1]!,
-      ];
-    else updated.goal.settings = { ...updated.goal.settings, maxConcurrentTasks: 5 };
-    setServerView(updated);
-    const reads = operations['goal.read'].mock.calls.length;
-    await lookAgain(user);
-    await screen.findByText('The Goal is active now.');
-    expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(reads);
-    expect(screen.getByLabelText(field)).toHaveValue(value);
-    expect(screen.getByText(notice)).toBeVisible();
-    await leaveChange(user);
-    const keep = await screen.findByRole('button', { name: 'Keep my draft on newer version' });
-    expect(save()).toBeDisabled();
-    expect(write).toHaveBeenCalledOnce();
-    await user.click(keep);
+  else
+    updated.goal.settings = {
+      ...updated.goal.settings,
+      maxConcurrentTasks: 5,
+      ...(edit && { maxReturnsBeforeStop: 7 }),
+    };
+  setServerView(updated);
+  const reads = operations['goal.read'].mock.calls.length;
+  await lookAgain(user);
+  await screen.findByText('The Goal is active now.');
+  expect(operations['goal.read'].mock.calls.length).toBeGreaterThan(reads);
+  expect(screen.getByLabelText(field)).toHaveValue(value);
+  expect(screen.getByLabelText(other)).toHaveValue(card ? 'Maps' : '');
+  expect(screen.getByText(notice)).toBeVisible();
+  await leaveChange(user);
+  const expectedValue = edit ? draft : card ? 'Trail map with rivers' : '5';
+  const checkFields = () => {
+    expect(screen.getByLabelText(field)).toHaveValue(expectedValue);
+    if (edit) expect(screen.getByLabelText(other)).toHaveValue(card ? 'Routes' : '7');
+  };
+  async function saveAgain() {
     await waitFor(() => expect(save()).toBeEnabled());
-    expect(screen.getByLabelText(field)).toHaveValue(value);
+    checkFields();
+    expect(write).toHaveBeenCalledOnce();
     await user.click(save());
     await waitFor(() => expect(write).toHaveBeenCalledTimes(2));
     expect(write.mock.calls[1]).toEqual([
-      { ...first[0], expectedRevision: 2, requestId: expect.any(String) },
+      {
+        ...first[0],
+        expectedRevision: 2,
+        requestId: expect.any(String),
+        ...(card
+          ? { description: expectedValue, ...(edit && { line: 'Routes' }) }
+          : {
+              settings: {
+                ...first[0].settings,
+                maxConcurrentTasks: Number(expectedValue),
+                ...(edit && { maxReturnsBeforeStop: 7 }),
+              },
+            }),
+      },
     ]);
-    expect(write.mock.calls[1]).not.toEqual([{ ...first[0], expectedRevision: 2 }]);
+    expect(write.mock.calls[1]).not.toEqual([
+      expect.objectContaining({ requestId: first[0].requestId }),
+    ]);
+  }
+  return {
+    user,
+    save,
+    checkFields,
+    saveAgain,
+    conflict: card ? 'Card edit conflict' : 'Goal settings conflict',
+  };
+}
+
+it.each(savedForms)(
+  'shows and sends the newer version after Leave it when nothing was written (%s)',
+  async (kind) => {
+    const { conflict, saveAgain } = await saveAcrossNewerRead(kind, false);
+    expect(screen.queryByRole('region', { name: conflict })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Keep my draft on newer version' })).toBeNull();
+    await saveAgain();
   }
 );
+
+it.each(savedForms)('keeps only the written field on the newer version (%s)', async (kind) => {
+  const { user, save, conflict, checkFields, saveAgain } = await saveAcrossNewerRead(kind, true);
+  const choice = await screen.findByRole('region', { name: conflict });
+  checkFields();
+  expect(save()).toBeDisabled();
+  await user.click(within(choice).getByRole('button', { name: 'Keep my draft on newer version' }));
+  await saveAgain();
+});
 
 it('can cancel the Goal after a saved card left the filter', async () => {
   const user = userEvent.setup();

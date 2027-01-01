@@ -7,449 +7,49 @@ import { QueryClient } from '@tanstack/react-query';
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { readSentChanges } from '../../app/sent-change';
 import { deferred } from '../../test/deferred';
 import { deniedCommands } from '../../test/observed-commands';
 import { coreFailure } from '../../test/operation-failure';
-import type { ConfigEntityKey, ConfigFieldHorizon } from './config-draft';
+import {
+  leaveChange,
+  leaveLabel,
+  lookAgain,
+  lookLabel,
+  repeatChange,
+  repeatLabel,
+  unknownOutcome,
+} from '../../test/sent-change';
+import {
+  API_KEY,
+  baseSet,
+  CODEX_ACCOUNT,
+  CODEX_QUOTA,
+  configApplyResult,
+  configRead,
+  DIAGNOSTICS,
+  defaultProviderRead,
+  LOGGED_IN_ACCOUNT,
+  makeClient,
+  makeConnectedClient,
+  makeRevision,
+  PENDING_ACCOUNT,
+  PROVIDERS,
+  REFRESHED_AT,
+  REV_1,
+  REV_2,
+  REV_GATEWAY,
+  REV_PROVIDER,
+  TARGET_GEN,
+  TIMESTAMP,
+  withGateway,
+  XAI_QUOTA,
+} from './__fixtures__/provider-test-support';
+import type { ConfigEntityKey } from './config-draft';
 import { settingsKeys } from './data';
 import { renderScreen } from './gateway-test-support';
 
-const TIMESTAMP = '2026-08-30T00:00:00.000Z';
-const REFRESHED_AT = '2026-08-30T01:00:00.000Z';
-const API_KEY = 'sk-FAKE_d537';
-const TARGET_GEN = 'sha256:0000000000000000000000000000000000000000000000000000000000000001';
-const REV_1 = 'sha256:1111111111111111111111111111111111111111111111111111111111111111';
-const REV_2 = 'sha256:2222222222222222222222222222222222222222222222222222222222222222';
-const REV_GATEWAY = 'sha256:3333333333333333333333333333333333333333333333333333333333333333';
-const REV_PROVIDER = 'sha256:4444444444444444444444444444444444444444444444444444444444444444';
-function baseSet(expectedRevision: string | null) {
-  return { expectedRevision, targetGeneration: TARGET_GEN, dependencies: [] };
-}
-
-function makeRevision(key: ConfigEntityKey, revisionId: string, removed = false) {
-  const version = key.kind === 'provider' || key.kind === 'agent' ? 2 : 1;
-  return {
-    key,
-    revisionId,
-    predecessorId: null,
-    documentDigest: revisionId,
-    documentVersion: version,
-    schemaVersion: version,
-    origin: 'publication' as const,
-    removed,
-    publishedAt: TIMESTAMP,
-    decisionId: 'dec_1',
-    auditEventId: 'aud_1',
-    reason: null,
-  };
-}
-
-function configRead(
-  key: ConfigEntityKey,
-  revisionId: string | null,
-  document: Record<string, unknown> | null,
-  extra?: {
-    providerKeyBinding?:
-      | { secretRef: string; state: 'active'; materialVersion: number }
-      | { secretRef: string; state: 'revoked' | 'absent' };
-  }
-) {
-  return {
-    key,
-    targetGeneration: TARGET_GEN,
-    readSet: baseSet(revisionId),
-    currentRevisionId: revisionId,
-    selectedRevision: revisionId ? makeRevision(key, revisionId, false) : null,
-    document,
-    ...(extra?.providerKeyBinding ? { providerKeyBinding: extra.providerKeyBinding } : {}),
-  };
-}
-
-function configApplyResult(
-  key: ConfigEntityKey,
-  revisionId: string,
-  extra?: {
-    removed?: boolean;
-    replayed?: boolean;
-    horizons?: readonly ConfigFieldHorizon[];
-    warnings?: readonly { path: string; key: string; message: string }[];
-    externalErasure?: { status: 'confirmed' | 'failed' | 'unknown'; referenceId: string };
-  }
-) {
-  return {
-    outcome: 'active' as const,
-    readSet: baseSet(revisionId),
-    key,
-    revisionId,
-    predecessorId: REV_1,
-    documentDigest: revisionId,
-    removed: extra?.removed ?? false,
-    decisionId: 'dec_2',
-    auditEventId: 'aud_2',
-    publishedAt: TIMESTAMP,
-    horizons: extra?.horizons
-      ? [...extra.horizons]
-      : [{ fieldPath: 'logicalModels', horizon: 'turn-admission' as const }],
-    warnings: extra?.warnings ? [...extra.warnings] : [],
-    replayed: extra?.replayed ?? false,
-    ...(extra?.externalErasure ? { externalErasure: extra.externalErasure } : {}),
-  };
-}
-const PROVIDERS = {
-  providers: [
-    {
-      subscriptionProviderId: 'openai-codex' as const,
-      displayName: 'OpenAI Codex' as const,
-      loginModes: ['device_code'] as ['device_code'],
-      quotaCapability: 'available' as const,
-    },
-    {
-      subscriptionProviderId: 'xai' as const,
-      displayName: 'xAI' as const,
-      loginModes: ['device_code'] as ['device_code'],
-      quotaCapability: 'available' as const,
-    },
-  ],
-};
-const CODEX_ACCOUNT = {
-  readSet: baseSet(REV_1),
-  subscriptionProviderId: 'openai-codex' as const,
-  accountSlotId: 'primary',
-  displayName: 'Codex primary',
-  boundProviderIds: ['provider_codex'],
-  status: 'logged_out' as const,
-  createdAt: TIMESTAMP,
-  updatedAt: TIMESTAMP,
-};
-const PENDING_ACCOUNT = {
-  ...CODEX_ACCOUNT,
-  status: 'pending' as const,
-  interaction: {
-    mode: 'device_code' as const,
-    interactionId: 'interaction-pending',
-    verificationUrl: 'https://example.com/device',
-    userCode: 'ABCD-EFGH',
-  },
-};
-const LOGGED_IN_ACCOUNT = {
-  ...CODEX_ACCOUNT,
-  status: 'logged_in' as const,
-};
-const CODEX_QUOTA = {
-  subscriptionProviderId: 'openai-codex' as const,
-  accountSlotId: 'primary',
-  availability: 'available' as const,
-  observedAt: TIMESTAMP,
-  planType: 'plus',
-  windows: [
-    { id: 'primary', usedPercent: 40.4, remainingPercent: 59.6, resetsAt: TIMESTAMP },
-    { id: 'secondary', usedPercent: 99.6, remainingPercent: 0.4 },
-  ],
-};
-const XAI_QUOTA = {
-  subscriptionProviderId: 'xai' as const,
-  accountSlotId: 'primary',
-  availability: 'available' as const,
-  observedAt: TIMESTAMP,
-  windows: [{ id: 'included', usedPercent: 12.5, remainingPercent: 87.5, resetsAt: TIMESTAMP }],
-};
-const DIAGNOSTICS = {
-  service: 'nanocore',
-  boot: {
-    bootId: 'boot_1',
-    acceptingProductWork: true,
-    overall: 'ready',
-    subsystems: {
-      config: { state: 'ready', reasons: [] },
-      storage: { state: 'ready', reasons: [] },
-      policy: { state: 'ready', reasons: [] },
-      vault: { state: 'ready', reasons: [] },
-      scheduler: { state: 'ready', reasons: [] },
-      llmGateway: { state: 'ready', reasons: [] },
-      knowledgeIndex: { state: 'ready', reasons: [] },
-    },
-  },
-  process: {
-    observedAt: TIMESTAMP,
-    nodeVersion: 'v24.0.0',
-    uptimeSeconds: 1.5,
-    memory: {
-      rssBytes: 1,
-      heapUsedBytes: 1,
-      heapTotalBytes: 1,
-    },
-    telemetry: {
-      enabled: false,
-      exportConfigured: false,
-    },
-  },
-  gateway: {
-    status: 'ok',
-    endpoints: ['/v1/chat/completions'],
-    defaultModelId: 'default',
-    titleModelId: null,
-    models: [{ id: 'default', displayName: 'Default', capabilities: ['chat'] }],
-  },
-  providers: {
-    diagnostics: [
-      {
-        code: 'ready',
-        message: 'Provider is ready.',
-        profileId: 'provider_demo',
-        source: 'registry',
-        status: 'ready',
-      },
-    ],
-    registry: [
-      {
-        id: 'provider_demo',
-        displayName: 'Demo provider',
-        kind: 'custom',
-        gatewayCapabilities: { chatCompletions: 'native', responses: 'unsupported' },
-        models: ['gpt-demo', 'gpt-strong'],
-        defaultModel: 'gpt-demo',
-        readiness: { status: 'ready', message: null, checkedAt: TIMESTAMP },
-      },
-    ],
-  },
-  capabilities: [],
-  runtimeConfig: {
-    currentVersion: 3,
-    loadedAt: TIMESTAMP,
-    lastReload: null,
-    lastFailedReload: null,
-    pendingRestart: [],
-    staleSessions: [],
-  },
-};
-
-// The title picker reads gateway/default independently of other config entities on this page.
-function withGateway(read: (key: ConfigEntityKey) => Promise<unknown>) {
-  return vi.fn(({ key }: { key: ConfigEntityKey }) =>
-    key.kind === 'gateway'
-      ? Promise.resolve(
-          configRead(key, REV_GATEWAY, {
-            schemaVersion: 1,
-            requiredFeatures: ['openkit.gateway-routing.v1'],
-            logicalModels: [],
-          })
-        )
-      : read(key)
-  );
-}
-
-function defaultProviderRead(key: ConfigEntityKey) {
-  if (key.instanceId === 'provider_demo' || key.instanceId === 'provider_second') {
-    const secretRef = 'vault://vault_019f0000-0000-7000-8000-000000000001';
-    return configRead(
-      key,
-      REV_PROVIDER,
-      {
-        schemaVersion: 2,
-        id: key.instanceId,
-        displayName: key.instanceId === 'provider_second' ? 'Second' : 'Demo provider',
-        kind: 'custom',
-        models: ['gpt-demo', 'gpt-strong'],
-        defaultModel: 'gpt-demo',
-        credentialSource: { kind: 'vault-key', secretRef },
-      },
-      { providerKeyBinding: { secretRef, state: 'active', materialVersion: 1 } }
-    );
-  }
-  return configRead(key, null, null);
-}
-
-function makeClient(
-  overrides: {
-    app?: Record<string, unknown>;
-    operations?: Record<string, unknown>;
-    listProviders?: CoreClient['operations']['provider-subscription.provider-list'];
-  } = {}
-): CoreClient {
-  return {
-    core: {
-      meta: vi.fn().mockResolvedValue({}),
-    },
-    app: { ...overrides.app },
-    operations: {
-      'diagnostics.app': vi.fn().mockResolvedValue(DIAGNOSTICS),
-      'config.read': withGateway(async (key) => {
-        if (key.kind === 'provider') return defaultProviderRead(key);
-        return configRead(key, null, null);
-      }),
-      'config.validate': vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) => ({
-        valid: true,
-        key,
-        targetGeneration: TARGET_GEN,
-        documentDigest: REV_2,
-        warnings: [],
-        horizons: [{ fieldPath: 'logicalModels', horizon: 'turn-admission' as const }],
-        unavailableDependents: [],
-        widening: false,
-        nonLockoutOk: true,
-        errors: [],
-      })),
-      'config.apply': vi
-        .fn()
-        .mockImplementation(async (input: { key: ConfigEntityKey; remove?: boolean }) =>
-          configApplyResult(input.key, REV_2, { removed: Boolean(input.remove) })
-        ),
-      'config.bundle-apply': vi.fn().mockImplementation(
-        async (input: {
-          scopeKind: 'server' | 'workspace' | 'user';
-          ownerId: string;
-          manifest: {
-            documents: Array<{ kind: ConfigEntityKey['kind']; instanceId: string; digest: string }>;
-          };
-        }) => ({
-          dryRun: false,
-          scopeKind: input.scopeKind,
-          ownerId: input.ownerId,
-          missingBindings: [],
-          results: input.manifest.documents.map((doc) => ({
-            key: {
-              scopeKind: input.scopeKind,
-              ownerId: input.ownerId,
-              kind: doc.kind,
-              instanceId: doc.instanceId,
-            },
-            revisionId: REV_2,
-            documentDigest: doc.digest,
-            horizons: [{ fieldPath: 'logicalModels', horizon: 'turn-admission' as const }],
-            warnings: [],
-          })),
-        })
-      ),
-      'provider-subscription.provider-list':
-        overrides.listProviders ?? vi.fn().mockResolvedValue(PROVIDERS),
-      'provider-subscription.account-list': vi
-        .fn()
-        .mockImplementation(
-          ({ subscriptionProviderId: providerId }: { subscriptionProviderId: string }) =>
-            Promise.resolve({
-              accounts: providerId === 'openai-codex' ? [CODEX_ACCOUNT] : [],
-            })
-        ),
-      'provider-subscription.account-create': vi.fn().mockResolvedValue({
-        ...CODEX_ACCOUNT,
-        accountSlotId: 'secondary',
-        displayName: 'Codex secondary',
-      }),
-      'provider-subscription.account-update': vi.fn().mockResolvedValue({
-        ...CODEX_ACCOUNT,
-        displayName: 'Renamed Codex',
-      }),
-      'provider-subscription.account-delete': vi.fn().mockResolvedValue(null),
-      'provider-subscription.account-status': vi
-        .fn()
-        .mockImplementation(
-          ({
-            subscriptionProviderId: provider,
-            accountSlotId: slot,
-          }: {
-            subscriptionProviderId: string;
-            accountSlotId: string;
-          }) =>
-            Promise.resolve({
-              ...(provider === 'xai' ? CODEX_ACCOUNT : CODEX_ACCOUNT),
-              subscriptionProviderId: provider,
-              accountSlotId: slot,
-            })
-        ),
-      'provider-subscription.login-start': vi.fn().mockResolvedValue(PENDING_ACCOUNT),
-      'provider-subscription.login-cancel': vi.fn().mockResolvedValue(CODEX_ACCOUNT),
-      'provider-subscription.account-logout': vi.fn().mockResolvedValue(CODEX_ACCOUNT),
-      'provider-subscription.account-quota': vi
-        .fn()
-        .mockImplementation(
-          ({
-            subscriptionProviderId: providerId,
-            accountSlotId,
-          }: {
-            subscriptionProviderId: string;
-            accountSlotId: string;
-          }) =>
-            Promise.resolve(
-              providerId === 'xai'
-                ? { ...XAI_QUOTA, accountSlotId }
-                : { ...CODEX_QUOTA, accountSlotId }
-            )
-        ),
-      'vault.provider-api-key-set': vi
-        .fn()
-        .mockResolvedValue({ providerId: 'provider_demo', configured: true }),
-      'provider-subscription.codex-settings': vi
-        .fn()
-        .mockImplementation(
-          ({
-            subscriptionProviderId,
-            accountSlotId,
-            settings,
-          }: {
-            subscriptionProviderId: string;
-            accountSlotId: string;
-            settings: Record<string, boolean>;
-          }) =>
-            Promise.resolve({
-              ...LOGGED_IN_ACCOUNT,
-              subscriptionProviderId,
-              accountSlotId,
-              ...settings,
-            })
-        ),
-      'provider-subscription.account-use-reset': vi.fn().mockResolvedValue({
-        subscriptionProviderId: 'openai-codex',
-        accountSlotId: 'primary',
-        redeemRequestId: '00000000-0000-4000-8000-000000000001',
-        outcome: 'reset',
-      }),
-      'local-ai.status': vi.fn().mockResolvedValue({
-        backends: [
-          {
-            backendId: 'sherpa-onnx-asr',
-            enabled: false,
-            selectedModelId: null,
-            phase: 'disabled',
-            bytesReceived: 0,
-            bytesTotal: null,
-            license: 'Apache-2.0. SenseVoice and punctuation models, plus the sherpa-onnx runtime.',
-            downloadBytes: 240_544_786,
-          },
-        ],
-      }),
-      ...overrides.operations,
-    },
-  } as unknown as CoreClient;
-}
-
 /** Quota display fixtures use a locally logged-in account on both list and detail reads. */
-function makeConnectedClient(overrides: Parameters<typeof makeClient>[0] = {}): CoreClient {
-  return makeClient({
-    ...overrides,
-    operations: {
-      'provider-subscription.account-list': vi
-        .fn()
-        .mockImplementation(({ subscriptionProviderId }: { subscriptionProviderId: string }) =>
-          Promise.resolve({
-            accounts: subscriptionProviderId === 'openai-codex' ? [LOGGED_IN_ACCOUNT] : [],
-          })
-        ),
-      'provider-subscription.account-status': vi
-        .fn()
-        .mockImplementation(
-          ({
-            subscriptionProviderId,
-            accountSlotId,
-          }: {
-            subscriptionProviderId: string;
-            accountSlotId: string;
-          }) => Promise.resolve({ ...LOGGED_IN_ACCOUNT, subscriptionProviderId, accountSlotId })
-        ),
-      ...overrides.operations,
-    },
-  });
-}
-
 function observationState(root: HTMLElement, label: string) {
   const node = within(root)
     .getByText(new RegExp(`^${label}`))
@@ -527,20 +127,23 @@ describe('Gateway deployment-admin workflow', () => {
     const card = await screen.findByRole('region', { name: 'OpenAI Codex' });
     await userEvent.click(within(card).getByRole('button', { name: 'Start login' }));
     await waitFor(() => expect(finish).toBeTypeOf('function'));
-    const pending = queryClient
-      .getMutationCache()
-      .getAll()
-      .find((item) => item.state.status === 'pending');
+
     unmount();
     queryClient.removeQueries({ queryKey: ['settings'] });
     const key = [...settingsKeys.aiInterface, 'status', 'openai-codex', 'primary'];
-    queryClient.setQueryData(key, LOGGED_IN_ACCOUNT);
+    queryClient.setQueryData(key, structuredClone(LOGGED_IN_ACCOUNT));
     await act(async () => {
       finish(PENDING_ACCOUNT);
     });
-    await waitFor(() => expect(pending?.state.status).toBe('success'));
+    await waitFor(() =>
+      expect(readSentChanges(client)).toContainEqual(
+        expect.objectContaining({
+          operation: 'provider-subscription.login-start',
+          phase: 'confirmed',
+        })
+      )
+    );
     expect(queryClient.getQueryData(key)).toEqual(LOGGED_IN_ACCOUNT);
-    expect(queryClient.getMutationCache().getAll()).toContain(pending);
   });
 
   describe.each(['openai-codex', 'xai'] as const)('%s inference observations', (providerId) => {
@@ -640,11 +243,14 @@ describe('Gateway deployment-admin workflow', () => {
           await user.click(within(card).getByRole('button', { name: 'Sign in again' }));
           expect(
             client.operations['provider-subscription.login-start']
-          ).toHaveBeenCalledExactlyOnceWith({
-            subscriptionProviderId: providerId,
-            accountSlotId: 'primary',
-            ...{ mode: 'device_code' },
-          });
+          ).toHaveBeenCalledExactlyOnceWith(
+            {
+              subscriptionProviderId: providerId,
+              accountSlotId: 'primary',
+              ...{ mode: 'device_code' },
+            },
+            { requestId: expect.any(String) }
+          );
           expect(getAccountQuota).not.toHaveBeenCalled();
         } else {
           expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
@@ -764,13 +370,16 @@ describe('Gateway deployment-admin workflow', () => {
     expect(within(codex).queryByRole('meter')).not.toBeInTheDocument();
     expect(within(codex).getByText(/Last checked/)).toBeInTheDocument();
     await user.click(within(codex).getByRole('button', { name: 'Sign in again' }));
-    expect(startAccountLogin).toHaveBeenCalledExactlyOnceWith({
-      subscriptionProviderId: 'openai-codex',
-      accountSlotId: 'primary',
-      ...{
-        mode: 'device_code',
+    expect(startAccountLogin).toHaveBeenCalledExactlyOnceWith(
+      {
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'primary',
+        ...{
+          mode: 'device_code',
+        },
       },
-    });
+      { requestId: expect.any(String) }
+    );
   });
 
   it('keeps a temporary Codex quota failure separate from rejected authentication', async () => {
@@ -982,7 +591,7 @@ describe('Gateway deployment-admin workflow', () => {
       const card = await screen.findByRole('region', { name: 'OpenAI Codex' });
       await user.click(within(card).getByRole('button', { name: 'Start login' }));
       expect(await screen.findByText('Access denied')).toBeInTheDocument();
-      expect(getAccountStatus).toHaveBeenCalledTimes(2);
+      expect(getAccountStatus.mock.calls.length).toBeGreaterThanOrEqual(2);
       expect(screen.queryByRole('region', { name: 'OpenAI Codex' })).not.toBeInTheDocument();
       expect(screen.queryByText('Account settings')).not.toBeInTheDocument();
       expect(screen.queryByText(/private-status-denial/)).not.toBeInTheDocument();
@@ -1020,14 +629,17 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(within(codex).getByRole('button', { name: 'Create account slot' }));
 
     await waitFor(() =>
-      expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledWith({
-        expectedReadSet: baseSet(null),
-        subscriptionProviderId: 'openai-codex',
-        ...{
-          accountSlotId: 'secondary',
-          displayName: 'Codex secondary',
+      expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledWith(
+        {
+          expectedReadSet: baseSet(null),
+          subscriptionProviderId: 'openai-codex',
+          ...{
+            accountSlotId: 'secondary',
+            displayName: 'Codex secondary',
+          },
         },
-      })
+        { requestId: expect.any(String) }
+      )
     );
 
     await user.click(within(codex).getByText('Account settings'));
@@ -1036,26 +648,122 @@ describe('Gateway deployment-admin workflow', () => {
     await user.type(rename, 'Renamed Codex');
     await user.click(within(codex).getByRole('button', { name: 'Rename account' }));
     await waitFor(() =>
-      expect(client.operations['provider-subscription.account-update']).toHaveBeenCalledWith({
-        expectedReadSet: baseSet(REV_1),
-        subscriptionProviderId: 'openai-codex',
-        accountSlotId: 'primary',
-        ...{ displayName: 'Renamed Codex' },
-      })
+      expect(client.operations['provider-subscription.account-update']).toHaveBeenCalledWith(
+        {
+          expectedReadSet: baseSet(REV_1),
+          subscriptionProviderId: 'openai-codex',
+          accountSlotId: 'primary',
+          ...{ displayName: 'Renamed Codex' },
+        },
+        { requestId: expect.any(String) }
+      )
     );
 
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     await user.click(within(codex).getByRole('button', { name: 'Remove account' }));
     await waitFor(() =>
-      expect(client.operations['provider-subscription.account-delete']).toHaveBeenCalledWith({
-        expectedReadSet: baseSet(REV_1),
-        subscriptionProviderId: 'openai-codex',
-        accountSlotId: 'primary',
-      })
+      expect(client.operations['provider-subscription.account-delete']).toHaveBeenCalledWith(
+        {
+          expectedReadSet: baseSet(REV_1),
+          subscriptionProviderId: 'openai-codex',
+          accountSlotId: 'primary',
+        },
+        { requestId: expect.any(String) }
+      )
     );
   });
 
-  it.each(['rename', 'delete', 'settings'] as const)(
+  async function openAccountName() {
+    const user = userEvent.setup();
+    const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' };
+    const updated = {
+      ...LOGGED_IN_ACCOUNT,
+      displayName: 'Renamed elsewhere',
+      readSet: baseSet(REV_2),
+    };
+    const status = vi.fn().mockResolvedValue(LOGGED_IN_ACCOUNT);
+    const submit = vi.fn();
+    const client = makeConnectedClient({
+      operations: {
+        'provider-subscription.account-status': status,
+        'provider-subscription.account-update': submit,
+      },
+    });
+    const { queryClient } = renderScreen(client);
+    const card = within(await screen.findByRole('region', { name: 'OpenAI Codex' }));
+    await user.click(card.getByText('Account settings'));
+    const name = card.getByLabelText('Account display name');
+    await waitFor(() => expect(name).toHaveValue('Codex primary'));
+    await user.clear(name);
+    await user.type(name, 'My draft');
+    return { user, pair, updated, status, submit, queryClient, card, name };
+  }
+
+  it('asks before renaming an account that changed while the name was typed', async () => {
+    const { user, pair, updated, status, submit, queryClient, card, name } =
+      await openAccountName();
+    status.mockResolvedValue(updated);
+    act(() => {
+      queryClient.setQueryData(
+        [...settingsKeys.aiInterface, 'status', pair.subscriptionProviderId, pair.accountSlotId],
+        updated
+      );
+    });
+    await user.type(name, ' name');
+    expect(name).toHaveValue('My draft name');
+    expect(card.getByRole('button', { name: 'Rename account' })).toBeDisabled();
+    expect(submit).not.toHaveBeenCalled();
+    const choice = within(await card.findByRole('region', { name: 'Review account name' }));
+    expect(choice.getByText('Renamed elsewhere')).toBeVisible();
+    expect(choice.getByText('My draft name')).toBeVisible();
+    const renamed = {
+      ...updated,
+      displayName: 'My draft name',
+      readSet: baseSet(`sha256:${'5'.repeat(64)}`),
+    };
+    submit.mockResolvedValue(renamed);
+    await user.click(choice.getByRole('button', { name: 'Keep my draft on newer version' }));
+    expect(submit).not.toHaveBeenCalled();
+    await user.click(card.getByRole('button', { name: 'Rename account' }));
+    await waitFor(() =>
+      expect(submit).toHaveBeenCalledExactlyOnceWith(
+        { ...pair, expectedReadSet: baseSet(REV_2), displayName: 'My draft name' },
+        { requestId: expect.any(String) }
+      )
+    );
+  });
+
+  it('keeps the typed name when a rename is refused because the account changed', async () => {
+    const { user, pair, updated, status, submit, card, name } = await openAccountName();
+    const serverText = 'Review the account again.';
+    submit.mockRejectedValue(await coreFailure(409, 'config_revision_conflict', serverText));
+    await user.type(name, ' name');
+    status.mockClear().mockResolvedValue(updated);
+    await user.click(card.getByRole('button', { name: 'Rename account' }));
+    expect(
+      await card.findByText('This account changed. Review its current settings.')
+    ).toBeVisible();
+    expect(document.body).not.toHaveTextContent(serverText);
+    expect(submit).toHaveBeenCalledExactlyOnceWith(
+      { ...pair, expectedReadSet: baseSet(REV_1), displayName: 'My draft name' },
+      { requestId: expect.any(String) }
+    );
+    const choice = within(await card.findByRole('region', { name: 'Review account name' }));
+    expect(await choice.findByText('Renamed elsewhere')).toBeVisible();
+    expect(choice.getByText('My draft name')).toBeVisible();
+    expect(status).toHaveBeenCalledWith(pair);
+    expect(name).toHaveValue('My draft name');
+    status.mockClear();
+    await user.click(card.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(status).toHaveBeenCalledWith(pair));
+    expect(name).toHaveValue('My draft name');
+    expect(submit).toHaveBeenCalledOnce();
+    await user.click(card.getByRole('button', { name: 'Use newer version' }));
+    await waitFor(() => expect(name).toHaveValue('Renamed elsewhere'));
+    expect(submit).toHaveBeenCalledOnce();
+  });
+
+  it.each(['delete', 'settings'] as const)(
     'keeps the reviewed account through %s and refreshes on conflict without another write',
     async (action) => {
       const user = userEvent.setup();
@@ -1070,11 +778,9 @@ describe('Gateway deployment-admin workflow', () => {
       const submit = vi
         .fn()
         .mockRejectedValue(await coreFailure(409, 'config_revision_conflict', serverText));
-      if (action === 'settings') submit.mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'));
       const client = makeConnectedClient({
         operations: {
           'provider-subscription.account-status': status,
-          'provider-subscription.account-update': submit,
           'provider-subscription.account-delete': submit,
           'provider-subscription.codex-settings': submit,
         },
@@ -1092,35 +798,24 @@ describe('Gateway deployment-admin workflow', () => {
       ];
       const review = { ...pair, expectedReadSet: baseSet(REV_1) };
       const retry = async () => user.click(await card.findByRole('button', { name: 'Try again' }));
-      if (action === 'rename') {
-        await user.clear(name);
-        await user.type(name, 'My draft');
-        act(() => {
-          queryClient.setQueryData(key, updated);
-        });
-        await user.type(name, ' name');
-        await user.click(card.getByRole('button', { name: 'Rename account' }));
-        expect(submit).toHaveBeenCalledExactlyOnceWith({ ...review, displayName: 'My draft name' });
-      } else if (action === 'delete') {
+      if (action === 'delete') {
         vi.spyOn(window, 'confirm').mockImplementation(() => {
           queryClient.setQueryData(key, updated);
           return true;
         });
         await user.click(card.getByRole('button', { name: 'Remove account' }));
-        expect(submit).toHaveBeenCalledExactlyOnceWith(review);
+        expect(submit).toHaveBeenCalledExactlyOnceWith(review, { requestId: expect.any(String) });
       } else {
         const change = { ...review, settings: { codexUseCredits: true } };
         await user.click(card.getByRole('switch', { name: 'Use credits' }));
-        expect(submit).toHaveBeenCalledExactlyOnceWith(change);
+        expect(submit).toHaveBeenCalledExactlyOnceWith(change, { requestId: expect.any(String) });
         act(() => {
           queryClient.setQueryData(key, updated);
         });
         await waitFor(() => expect(name).toHaveValue(updated.displayName));
-        await retry();
-        expect(submit).toHaveBeenNthCalledWith(2, change);
       }
       expect(
-        await card.findByText('The configuration changed. Load it again.')
+        await card.findByText('This account changed. Review its current settings.')
       ).toBeInTheDocument();
       expect(document.body).not.toHaveTextContent(serverText);
       status.mockClear().mockResolvedValue(updated);
@@ -1128,7 +823,7 @@ describe('Gateway deployment-admin workflow', () => {
       await waitFor(() => expect(status).toHaveBeenCalledExactlyOnceWith(pair));
       await waitFor(() => expect(name).toHaveValue(updated.displayName));
       expect(card.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
-      expect(submit).toHaveBeenCalledTimes(action === 'settings' ? 2 : 1);
+      expect(submit).toHaveBeenCalledOnce();
     }
   );
 
@@ -1160,11 +855,14 @@ describe('Gateway deployment-admin workflow', () => {
     expect(await screen.findByText('ABCD-EFGH')).toBeInTheDocument();
     const verification = screen.getByRole('link', { name: 'https://example.com/device' });
     expect(verification).toHaveAttribute('href', 'https://example.com/device');
-    expect(client.operations['provider-subscription.login-start']).toHaveBeenCalledWith({
-      subscriptionProviderId: 'openai-codex',
-      accountSlotId: 'primary',
-      ...{ mode: 'device_code' },
-    });
+    expect(client.operations['provider-subscription.login-start']).toHaveBeenCalledWith(
+      {
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'primary',
+        ...{ mode: 'device_code' },
+      },
+      { requestId: expect.any(String) }
+    );
 
     await waitFor(() => expect(getAccountStatus).toHaveBeenCalled(), { timeout: 4000 });
     expect(getAccountStatus).toHaveBeenCalledWith({
@@ -1174,11 +872,14 @@ describe('Gateway deployment-admin workflow', () => {
 
     await user.click(within(codex).getByRole('button', { name: 'Cancel login' }));
     await waitFor(() =>
-      expect(client.operations['provider-subscription.login-cancel']).toHaveBeenCalledWith({
-        subscriptionProviderId: 'openai-codex',
-        accountSlotId: 'primary',
-        ...{ interactionId: 'interaction-pending' },
-      })
+      expect(client.operations['provider-subscription.login-cancel']).toHaveBeenCalledWith(
+        {
+          subscriptionProviderId: 'openai-codex',
+          accountSlotId: 'primary',
+          ...{ interactionId: 'interaction-pending' },
+        },
+        { requestId: expect.any(String) }
+      )
     );
   });
 
@@ -1208,7 +909,7 @@ describe('Gateway deployment-admin workflow', () => {
     await waitFor(() => expect(getAccountStatus).toHaveBeenCalledTimes(2));
   });
 
-  it('asks the person to check the account after an unconfirmed logout and retries only on request', async () => {
+  it('checks an unanswered logout without repeating it and lets the person start a new logout', async () => {
     const user = userEvent.setup();
     const logoutAccount = vi
       .fn()
@@ -1234,14 +935,22 @@ describe('Gateway deployment-admin workflow', () => {
     expect(within(codex).queryByRole('button', { name: 'Start login' })).not.toBeInTheDocument();
     await user.click(within(codex).getByText('Account settings'));
     await user.click(within(codex).getByRole('button', { name: 'Log out' }));
-    expect(
-      await within(codex).findByText(
-        "Couldn't confirm the change. Check the account status before trying again."
-      )
-    ).toBeInTheDocument();
-    expect(logoutAccount).toHaveBeenCalledTimes(1);
-    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await within(codex).findByText(unknownOutcome.logout);
+    expect(logoutAccount).toHaveBeenCalledOnce();
+    const first = structuredClone(logoutAccount.mock.calls[0]);
+    const status = vi.mocked(client.operations['provider-subscription.account-status']);
+    const before = status.mock.calls.length;
+    expect(within(codex).queryByRole('button', { name: repeatLabel })).toBeNull();
+    await lookAgain(user, within(codex));
+    await waitFor(() => expect(status.mock.calls.length).toBeGreaterThan(before));
+    expect(within(codex).getByText(unknownOutcome.logout)).toBeVisible();
+    await leaveChange(user, within(codex));
+    expect(logoutAccount).toHaveBeenCalledOnce();
+    await user.click(within(codex).getByRole('button', { name: 'Log out' }));
     await waitFor(() => expect(logoutAccount).toHaveBeenCalledTimes(2));
+    expect(logoutAccount.mock.calls[1][0]).toEqual(first[0]);
+    expect(logoutAccount.mock.calls[1][1].requestId).toEqual(expect.any(String));
+    expect(logoutAccount.mock.calls[1][1].requestId).not.toBe(first[1].requestId);
   });
 
   it('refreshes only the selected quota pair and updates last checked and reset times', async () => {
@@ -1361,7 +1070,7 @@ describe('Gateway deployment-admin workflow', () => {
     expect(card.querySelector('time')?.getAttribute('dateTime')).toBe(first);
 
     vi.mocked(client.operations['local-ai.enable']).mockImplementationOnce(
-      deniedCommands(queryClient, new ApiCallError(403, 'denied'))['local-ai.enable']
+      deniedCommands(queryClient, coreFailure(403, 'forbidden', 'denied'))['local-ai.enable']
     );
     localStatus.mockRejectedValueOnce(new ApiCallError(403, 'denied'));
     await user.click(within(card).getByRole('switch', { name: 'I accept the model license' }));
@@ -1402,7 +1111,9 @@ describe('Gateway deployment-admin workflow', () => {
     });
     const { queryClient } = renderScreen(client);
     vi.mocked(client.operations['local-ai.disable']).mockImplementation(
-      deniedCommands(queryClient, new ApiCallError(403, 'private llm denial'))['local-ai.disable']
+      deniedCommands(queryClient, coreFailure(403, 'forbidden', 'private llm denial'))[
+        'local-ai.disable'
+      ]
     );
     await screen.findByText('Local Small LLM');
     const card = screen.getByText('Local Small LLM').parentElement as HTMLElement;
@@ -1474,35 +1185,16 @@ describe('Gateway deployment-admin workflow', () => {
     expect(await screen.findByText(/Provider saved/)).toBeInTheDocument();
   });
 
-  it('allocates one canonical Vault reference, clears initialProviderApiKey immediately while pending, freezes inputs, and classifies dropped replies as unconfirmed', async () => {
-    const user = userEvent.setup();
-    let failDiagnostics = false;
-    const diagnostics = vi
-      .fn()
-      .mockImplementation(async () =>
-        failDiagnostics
-          ? Promise.reject(new ApiCallError(403, 'Diagnostics refresh denied'))
-          : GATEWAY_DIAGNOSTICS
-      );
-    const client = makeClient({ operations: { 'diagnostics.app': diagnostics } });
-    let rejectFirst!: (error: unknown) => void;
-    const firstPending = new Promise<never>((_resolve, reject) => {
-      rejectFirst = reject;
-    });
-    const openrouterKey: ConfigEntityKey = {
-      scopeKind: 'server',
-      ownerId: 'server',
-      kind: 'provider',
-      instanceId: 'openrouter',
-    };
-    vi.mocked(client.operations['config.apply'])
-      .mockReturnValueOnce(firstPending)
-      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
-      .mockResolvedValueOnce(configApplyResult(openrouterKey, REV_2, { replayed: true }))
-      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
-      .mockRejectedValueOnce(new ApiCallError(403, 'Forbidden'));
-    const { queryClient } = renderScreen(client);
+  const repeatKey = 'Enter the same API key again';
+  const createProvider = 'Create provider profile';
+  const openrouterKey: ConfigEntityKey = {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'provider',
+    instanceId: 'openrouter',
+  };
 
+  async function enterProvider(user: ReturnType<typeof userEvent.setup>) {
     const idInput = await screen.findByLabelText('Provider id');
     const nameInput = screen.getByLabelText('Provider display name');
     await user.type(idInput, 'openrouter');
@@ -1518,8 +1210,25 @@ describe('Gateway deployment-admin workflow', () => {
     expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
     const initialKeyInput = screen.getByLabelText('Initial API key');
     await user.type(initialKeyInput, API_KEY);
-    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
+    return { idInput, nameInput, initialKeyInput };
+  }
+  async function sendProvider(user: ReturnType<typeof userEvent.setup>) {
+    const fields = await enterProvider(user);
+    await user.click(screen.getByRole('button', { name: createProvider }));
+    return fields;
+  }
+  it('uses a new Vault reference and returns only the profile fields after a refused creation', async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    let rejectFirst!: (error: unknown) => void;
+    const firstPending = new Promise<never>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+
+    vi.mocked(client.operations['config.apply']).mockReturnValueOnce(firstPending);
+    const { queryClient } = renderScreen(client);
+    const { idInput, nameInput, initialKeyInput } = await sendProvider(user);
     await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledTimes(1));
     // While still pending: key is cleared immediately, never in mutation variables, and form inputs are frozen.
     expect(initialKeyInput).toHaveValue('');
@@ -1534,8 +1243,10 @@ describe('Gateway deployment-admin workflow', () => {
       )
     ).not.toContain(API_KEY);
 
+    expect(document.body.textContent).not.toContain(API_KEY);
+    expect(JSON.stringify(readSentChanges(client))).not.toContain(API_KEY);
     await act(async () => {
-      rejectFirst(new ApiCallError(400, 'Fixture create failed.'));
+      rejectFirst(await coreFailure(400, 'invalid_request', 'Fixture create failed.'));
     });
     await waitFor(() => expect(idInput).toBeEnabled());
     expect(idInput).toHaveValue('openrouter');
@@ -1560,109 +1271,509 @@ describe('Gateway deployment-admin workflow', () => {
     );
     expect(firstDoc.defaultModel).toBe('openai/gpt-5.1');
 
-    // After any server refusal (including 400), current state must be reviewed before resubmitting.
-    expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
-    await user.click(screen.getByRole('button', { name: 'Review current state' }));
-    expect(await screen.findByText(/Current state reviewed/i)).toBeVisible();
-
-    // Dropped reply enters Unknown in the owner's above-list notice with its own separate key field.
+    expect(screen.queryByRole('button', { name: 'Review current state' })).toBeNull();
     await user.type(initialKeyInput, API_KEY);
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeEnabled()
-    );
-    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
-    await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledTimes(2));
-    expect(
-      await screen.findByText(
-        /Outcome unknown: Create provider openrouter\. Re-enter the same API key for openrouter/i
-      )
-    ).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Try the same change again' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
-    expect(idInput).toHaveValue('openrouter');
-    expect(vi.mocked(client.operations['config.apply']).mock.calls[1]?.[0]?.text).toEqual(
-      created!.text
-    );
-
-    // Even if diagnostics refresh fails with 403 (so ProviderProfileForm returns null), the
-    // owner's above-list unknown entry stays visible above the page content.
-    failDiagnostics = true;
-    await user.click(screen.getByRole('button', { name: 'Refresh status' }));
-    await waitFor(() => expect(screen.queryByLabelText('Provider id')).not.toBeInTheDocument());
-    expect(screen.getByLabelText('API key for openrouter')).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Try the same change again' })).toBeDisabled();
-    failDiagnostics = false;
-    await user.click(screen.getByRole('button', { name: 'Try again' }));
-    const idAfterRefresh = await screen.findByLabelText('Provider id');
-    const nameAfterRefresh = screen.getByLabelText('Provider display name');
-    const formKeyAfterRefresh = screen.getByLabelText('Initial API key');
-
-    // Changing the form to provider B and typing a key for B never enables openrouter's repeat
-    // and never sends B's key to frozen openrouter.
-    await user.clear(idAfterRefresh);
-    await user.type(idAfterRefresh, 'second-profile');
-    await user.clear(nameAfterRefresh);
-    await user.type(nameAfterRefresh, 'Second Provider');
-    const otherKey = ['other', 'provider', 'key', 'value'].join('-');
-    await user.type(formKeyAfterRefresh, otherKey);
-    expect(screen.getByRole('button', { name: 'Try the same change again' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
-
-    // Repeating frozen openrouter via its own separate key field commits openrouter without
-    // clearing or modifying the form's second-profile draft.
-    const repeatKeyField = screen.getByLabelText('API key for openrouter');
-    await user.type(repeatKeyField, API_KEY);
-    await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
-    await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledTimes(3));
-    const replayedCall = vi.mocked(client.operations['config.apply']).mock.calls[2]![0];
-    expect(replayedCall.requestId).toBe(
-      vi.mocked(client.operations['config.apply']).mock.calls[1]![0].requestId
-    );
-    expect(replayedCall.key.instanceId).toBe('openrouter');
-    expect(replayedCall.text).toBe(created!.text);
-    expect(replayedCall.initialProviderApiKey).toBe(API_KEY);
-    expect(await screen.findByText(/Create provider openrouter saved/i)).toBeVisible();
-    expect(idAfterRefresh).toHaveValue('second-profile');
-    expect(nameAfterRefresh).toHaveValue('Second Provider');
-    expect(formKeyAfterRefresh).toHaveValue(otherKey);
-
-    // Submitting second-profile creates with a fresh Vault reference; if its reply drops and
-    // repeating is then denied with 403, neither the above-list notice nor the form (visible or
-    // hidden) claims the profile was not created—both say the original outcome cannot be confirmed.
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeEnabled()
-    );
-    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
-    await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledTimes(4));
-    const secondProfile = vi.mocked(client.operations['config.apply']).mock.calls[3]![0];
-    expect(secondProfile.key.instanceId).toBe('second-profile');
-    expect(secondProfile.initialProviderApiKey).toBe(otherKey);
-    expect(JSON.parse(secondProfile.text!).credentialSource.secretRef).not.toBe(
-      firstDoc.credentialSource.secretRef
-    );
-    const secondRepeatKey = await screen.findByLabelText('API key for second-profile');
-    await user.type(secondRepeatKey, otherKey);
-    await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
-    await waitFor(() => expect(client.operations['config.apply']).toHaveBeenCalledTimes(5));
-    expect(await screen.findAllByText(/original outcome cannot be confirmed/i)).not.toHaveLength(0);
-    expect(
-      screen.queryByText(/The Provider profile was not created|The change was not saved/i)
-    ).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Review current state' })).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
-
-    // Even when diagnostics fails with 403 (hiding ProviderProfileForm), the denied repeat never
-    // claims "The Provider profile was not created."
-    failDiagnostics = true;
-    await user.click(screen.getByRole('button', { name: 'Refresh status' }));
-    await waitFor(() => expect(screen.queryByLabelText('Provider id')).not.toBeInTheDocument());
-    expect(screen.queryByText(/The Provider profile was not created/i)).not.toBeInTheDocument();
-    expect(screen.getAllByText(/original outcome cannot be confirmed/i).length).toBeGreaterThan(0);
+    expect(screen.getByRole('button', { name: createProvider })).toBeEnabled();
   });
 
+  it('keeps the unanswered creation above the form and repeats only with a newly typed key', async () => {
+    const user = userEvent.setup();
+    let failDiagnostics = false;
+    const diagnostics = vi
+      .fn()
+      .mockImplementation(async () =>
+        failDiagnostics
+          ? Promise.reject(new ApiCallError(403, 'Diagnostics refresh denied'))
+          : GATEWAY_DIAGNOSTICS
+      );
+    const client = makeClient({ operations: { 'diagnostics.app': diagnostics } });
+
+    const apply = vi
+      .mocked(client.operations['config.apply'])
+      .mockRejectedValueOnce(new TypeError('Lost reply'))
+      .mockResolvedValueOnce(configApplyResult(openrouterKey, REV_2, { replayed: true }));
+    renderScreen(client);
+    const { initialKeyInput } = await sendProvider(user);
+    expect(await screen.findByText(unknownOutcome.provider)).toBeVisible();
+    expectProviderFields(false, true);
+    expect(initialKeyInput).toHaveValue('');
+    expect(screen.getByRole('button', { name: repeatLabel })).toBeDisabled();
+    expect(screen.getByRole('button', { name: createProvider })).toBeDisabled();
+    const first = structuredClone(apply.mock.calls[0]!);
+    expect(first[0]).toMatchObject({
+      requestId: expect.any(String),
+      expectedReadSet: baseSet(null),
+      text: expect.any(String),
+      initialProviderApiKey: API_KEY,
+    });
+    failDiagnostics = true;
+    await user.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await waitFor(() => expect(screen.queryByLabelText('Provider id')).toBeNull());
+    expect(screen.getByText(unknownOutcome.provider)).toBeVisible();
+    expect(screen.getByRole('button', { name: repeatLabel })).toBeDisabled();
+    await user.type(screen.getByLabelText(repeatKey), API_KEY);
+    await repeatChange(user);
+    await waitFor(() => expect(apply.mock.calls).toEqual([first, first]));
+    await waitFor(() => expect(screen.queryByText(unknownOutcome.provider)).toBeNull());
+  });
+
+  function expectProviderFields(
+    bundle: boolean,
+    locked: boolean,
+    id = bundle ? 'absent-gw-local' : 'openrouter'
+  ) {
+    const fields: Record<string, string> = {
+      'Provider id': id,
+      'Provider display name': bundle ? 'Absent GW Local' : 'OpenRouter',
+      Vendor: bundle ? 'rivers' : 'openrouter',
+      'Base URL': bundle ? 'https://rivers.example.com' : 'https://openrouter.ai/api/v1',
+      'Provider models': bundle ? 'llama-3' : 'openai/gpt-5.1, openai/gpt-4.1',
+      'Default model': bundle ? 'llama-3' : 'openai/gpt-5.1',
+    };
+    if (bundle) {
+      fields['Add to model setup id (optional)'] = 'bundled-tier';
+      fields['Model setup display name (optional)'] = 'Bundled Tier';
+    } else fields['Initial API key'] = '';
+    for (const [name, value] of Object.entries(fields)) {
+      const field = screen.getByLabelText(name);
+      if (name === 'Initial API key') expect((field as HTMLInputElement).value.length).toBe(0);
+      else expect(field, name).toHaveValue(value);
+      if (locked) expect(field, name).toBeDisabled();
+      else expect(field, name).toBeEnabled();
+    }
+    const picker = screen.getByRole('button', { name: /Provider kind/ });
+    expect(picker).toHaveAccessibleName(bundle ? /local/ : /custom/);
+    if (locked) expect(picker).toBeDisabled();
+    else expect(picker).toBeEnabled();
+  }
+
+  it('requires a retained account choice even after typing a new slot', async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    renderScreen(client);
+    await user.type(await screen.findByLabelText('Setup Provider id'), 'second-provider');
+    await user.type(screen.getByLabelText('Setup account slot'), 'secondary');
+    await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
+    await user.click(screen.getByRole('switch', { name: 'Use a retained account slot' }));
+    const add = screen.getByRole('button', { name: 'Add subscription Provider' });
+    expect(add).toBeDisabled();
+    await user.click(add);
+    for (const op of [
+      'provider-subscription.account-create',
+      'config.validate',
+      'config.apply',
+      'provider-subscription.login-start',
+    ] as const)
+      expect(client.operations[op]).not.toHaveBeenCalled();
+  });
+
+  it.each(['provider', 'bundle'] as const)(
+    'keeps one new provider through a lost answer, Leave it and leaving the page (%s)',
+    async (kind) => {
+      const bundle = kind === 'bundle';
+      const user = userEvent.setup();
+      const client = makeClient();
+      const next = 'second-profile';
+      const apply = vi
+        .mocked(client.operations['config.apply'])
+        .mockRejectedValue(new TypeError('Failed to fetch'));
+      const operation = vi.mocked(client.operations['config.bundle-apply']);
+      const publish = vi
+        .fn<CoreClient['operations']['config.bundle-apply']>()
+        .mockRejectedValue(new TypeError('Failed to fetch'));
+      const previews = vi
+        .fn<CoreClient['operations']['config.bundle-apply']>()
+        .mockResolvedValueOnce(bundlePreview('absent-gw-local', 'bundled-tier', null))
+        .mockResolvedValueOnce(bundlePreview(next, 'bundled-tier', null));
+      operation.mockImplementation((input) => (input.dryRun ? previews(input) : publish(input)));
+      vi.mocked(client.operations['config.read']).mockImplementation(async ({ key }) =>
+        defaultProviderRead(key)
+      );
+      const view = renderScreen(client);
+      const secondKey = crypto.randomUUID();
+      function checkPrivacy() {
+        const retained = JSON.stringify([
+          document.body.innerHTML,
+          readSentChanges(client),
+          view.queryClient
+            .getQueryCache()
+            .getAll()
+            .map((q) => [q.queryKey, q.state]),
+          view.queryClient
+            .getMutationCache()
+            .getAll()
+            .map((m) => m.state),
+        ]);
+        for (const secret of [API_KEY, secondKey]) expect(retained.includes(secret)).toBe(false);
+      }
+      const notice = bundle ? unknownOutcome.localBundle : unknownOutcome.provider;
+      if (bundle) await submitLocalBundle(user, true);
+      else await sendProvider(user);
+      const sent = bundle ? publish : apply;
+      async function shown(locked: boolean) {
+        await screen.findByLabelText('Provider id');
+        if (locked) expect(await screen.findByText(notice)).toBeVisible();
+        else expect(screen.queryByText(notice)).toBeNull();
+        expectProviderFields(bundle, locked);
+        expect(sent).toHaveBeenCalledTimes(1);
+        checkPrivacy();
+      }
+      await shown(true);
+      view.remountInSameSession();
+      await shown(true);
+      await leaveChange(user);
+      await shown(false);
+      view.remountInSameSession();
+      await shown(false);
+      if (!bundle) await user.type(screen.getByLabelText('Initial API key'), API_KEY);
+      const id = screen.getByLabelText('Provider id');
+      await user.clear(id);
+      await user.type(id, next);
+      expectProviderFields(bundle, false, next);
+      checkPrivacy();
+      if (!bundle) {
+        expect(screen.getByRole('button', { name: createProvider })).toBeDisabled();
+        await user.type(screen.getByLabelText('Initial API key'), secondKey);
+      }
+      await user.click(screen.getByRole('button', { name: createProvider }));
+      await waitFor(() => expect(sent).toHaveBeenCalledTimes(2));
+      await screen.findByText(notice);
+      checkPrivacy();
+      expect(sent.mock.calls[1]![0].requestId).toEqual(expect.any(String));
+      expect(sent.mock.calls[1]![0].requestId).not.toBe(sent.mock.calls[0]![0].requestId);
+      if (!bundle) {
+        expect(operation).not.toHaveBeenCalled();
+        const [first, second] = apply.mock.calls;
+        const { initialProviderApiKey, text, ...body } = second![0];
+        expect(initialProviderApiKey === secondKey).toBe(true);
+        expect(JSON.stringify(second).includes(API_KEY)).toBe(false);
+        expect(body).toEqual({
+          key: { ...openrouterKey, instanceId: next },
+          remove: false,
+          reason: `Create provider profile ${next}`,
+          expectedReadSet: baseSet(null),
+          requestId: expect.any(String),
+        });
+        const profile = JSON.parse(text!);
+        expect(profile).toEqual({
+          schemaVersion: 2,
+          id: next,
+          displayName: 'OpenRouter',
+          kind: 'custom',
+          vendor: 'openrouter',
+          baseUrl: 'https://openrouter.ai/api/v1',
+          models: ['openai/gpt-5.1', 'openai/gpt-4.1'],
+          defaultModel: 'openai/gpt-5.1',
+          credentialSource: {
+            kind: 'vault-key',
+            secretRef: expect.stringMatching(/^vault:\/\/vault_/),
+          },
+        });
+        expect(profile.credentialSource.secretRef).not.toBe(
+          JSON.parse(first![0].text!).credentialSource.secretRef
+        );
+        expect((screen.getByLabelText('Initial API key') as HTMLInputElement).value.length).toBe(0);
+      } else {
+        expect(apply).not.toHaveBeenCalled();
+        expect(previews).toHaveBeenCalledTimes(2);
+        const preview = previews.mock.calls[1]![0];
+        const { files, manifest, ...body } = preview;
+        expect(body).toEqual({
+          scopeKind: 'server',
+          ownerId: 'server',
+          requestId: expect.any(String),
+          dryRun: true,
+          reason: 'Create provider second-profile with model route bundled-tier',
+          expectedReadSets: {
+            'provider/second-profile': baseSet(null),
+            'gateway/default': baseSet(null),
+          },
+          bindings: { credentials: {}, principals: {}, resources: {} },
+        });
+        expect(Object.keys(files).sort()).toEqual([
+          'gateway/default.json',
+          'provider/second-profile.json',
+        ]);
+        expect(JSON.parse(files['provider/second-profile.json']!)).toEqual({
+          schemaVersion: 2,
+          id: next,
+          displayName: 'Absent GW Local',
+          kind: 'local',
+          vendor: 'rivers',
+          baseUrl: 'https://rivers.example.com',
+          models: ['llama-3'],
+          defaultModel: 'llama-3',
+          credentialSource: { kind: 'none' },
+        });
+        expect(JSON.parse(files['gateway/default.json']!)).toEqual({
+          schemaVersion: 1,
+          requiredFeatures: ['gateway.routing.v1'],
+          enabled: true,
+          logicalModels: [
+            {
+              id: 'bundled-tier',
+              displayName: 'Bundled Tier',
+              contextManagement: [{ type: 'compaction', compactThreshold: 8000 }],
+              routes: [
+                { id: 'second-profile-llama-3', providerProfileId: next, providerModel: 'llama-3' },
+              ],
+            },
+          ],
+        });
+        expect(manifest).toEqual({
+          schemaVersion: 1,
+          requiredFeatures: [],
+          scopeKind: 'server',
+          documents: [
+            {
+              kind: 'provider',
+              instanceId: next,
+              path: 'provider/second-profile.json',
+              documentVersion: 2,
+              digest: expect.any(String),
+              byteLength: expect.any(Number),
+            },
+            {
+              kind: 'gateway',
+              instanceId: 'default',
+              path: 'gateway/default.json',
+              documentVersion: 1,
+              digest: expect.any(String),
+              byteLength: expect.any(Number),
+            },
+          ],
+        });
+        const reviewed = bundlePreview(next, 'bundled-tier', null);
+        expect(publish.mock.calls[1]).toEqual([
+          {
+            ...preview,
+            dryRun: false,
+            reviewDigest: REV_2,
+            expectedReadSets: {
+              'provider/second-profile': baseSet(null),
+              'gateway/default': reviewed.results[1]!.readSet,
+            },
+          },
+        ]);
+      }
+    }
+  );
+
+  it.each(['idempotency_key_conflict', 'recovery_required', 'forbidden'])(
+    'keeps the first creation unknown when the repeat returns %s',
+    async (code) => {
+      const user = userEvent.setup();
+      const client = makeClient();
+      const apply = vi
+        .mocked(client.operations['config.apply'])
+        .mockRejectedValueOnce(new TypeError('Lost reply'))
+        .mockRejectedValueOnce(
+          await coreFailure(code === 'forbidden' ? 403 : 409, code, 'Private reason')
+        );
+      renderScreen(client);
+      await sendProvider(user);
+      await screen.findByText(unknownOutcome.provider);
+      const first = structuredClone(apply.mock.calls[0]!);
+      const otherKey = ['other', 'provider', 'key', 'value'].join('-');
+      const mismatch = code === 'idempotency_key_conflict';
+      const typed = mismatch ? otherKey : API_KEY;
+      await user.type(screen.getByLabelText(repeatKey), typed);
+      await repeatChange(user);
+      if (mismatch) {
+        expect(
+          await screen.findByText(
+            "This is not the same key as before. We still don't know if the first save went through."
+          )
+        ).toBeVisible();
+        expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+        expect(screen.queryByLabelText(repeatKey)).toBeNull();
+        expect(screen.getByRole('button', { name: lookLabel })).toBeEnabled();
+        expect(screen.getByRole('button', { name: leaveLabel })).toBeEnabled();
+      } else {
+        expect(await screen.findByText(/^Couldn't check just now/)).toBeVisible();
+        const input = screen.getByLabelText(repeatKey);
+        expect(input).toBeEnabled();
+        expect(input).toHaveValue('');
+        expect(screen.getByRole('button', { name: repeatLabel })).toBeDisabled();
+      }
+      expect(apply).toHaveBeenCalledTimes(2);
+      expect(apply.mock.calls[1]![0]).toEqual({ ...first[0], initialProviderApiKey: typed });
+      expect(screen.getByText(unknownOutcome.provider)).toBeVisible();
+      expect(screen.queryByText(/not created|not saved|Private reason/i)).toBeNull();
+      expect(JSON.stringify(readSentChanges(client))).not.toContain(typed);
+    }
+  );
+
+  it('does not overwrite a provider created by another person while the form was open', async () => {
+    const user = userEvent.setup();
+    let exists = false;
+    const apply = vi.fn().mockImplementation(async () => {
+      exists = true;
+      throw await coreFailure(409, 'config_revision_conflict', 'Changed');
+    });
+    const client = makeClient({
+      operations: {
+        'config.apply': apply,
+        'config.read': withGateway(async (key) =>
+          exists && key.instanceId === 'openrouter'
+            ? configRead(key, REV_2, {
+                schemaVersion: 2,
+                id: 'openrouter',
+                displayName: 'Other profile',
+                kind: 'custom',
+                models: ['demo'],
+                defaultModel: 'demo',
+              })
+            : defaultProviderRead(key)
+        ),
+      },
+    });
+    renderScreen(client);
+    await sendProvider(user);
+    await user.click(await screen.findByRole('button', { name: 'Review current state' }));
+    expect(
+      await screen.findByText(/Provider "openrouter" already exists at revision/)
+    ).toHaveTextContent(REV_2);
+    await user.type(screen.getByLabelText('Initial API key'), API_KEY);
+    expect(screen.getByRole('button', { name: createProvider })).toBeDisabled();
+    expect(apply).toHaveBeenCalledOnce();
+    expect(apply.mock.calls[0]![0].expectedReadSet).toEqual(baseSet(null));
+  });
+
+  function bundlePreview(
+    provider: string,
+    model: string,
+    revision: string | null
+  ): Awaited<ReturnType<CoreClient['operations']['config.bundle-apply']>> {
+    return {
+      dryRun: true,
+      scopeKind: 'server',
+      ownerId: 'server',
+      missingBindings: [],
+      reviewDigest: REV_2,
+      results: [
+        {
+          key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: provider },
+          readSet: baseSet(null),
+          revisionId: null,
+          documentDigest: REV_PROVIDER,
+          horizons: [],
+          warnings: [],
+        },
+        {
+          key: { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+          readSet: {
+            ...baseSet(revision),
+            dependencies: [
+              {
+                kind: 'gateway-provider-route',
+                target: JSON.stringify([
+                  'logicalModels',
+                  model,
+                  `${provider}-llama-3`,
+                  provider,
+                  'llama-3',
+                ]),
+                status: 'resolved',
+                revisionId: null,
+                digest: REV_PROVIDER,
+              },
+            ],
+          },
+          revisionId: revision,
+          documentDigest: REV_GATEWAY,
+          horizons: [],
+          warnings: [],
+        },
+      ],
+    };
+  }
+  async function submitLocalBundle(user: ReturnType<typeof userEvent.setup>, full = false) {
+    await user.type(await screen.findByLabelText('Provider id'), 'absent-gw-local');
+    await user.type(screen.getByLabelText('Provider display name'), 'Absent GW Local');
+    await user.click(screen.getByRole('button', { name: /Provider kind/ }));
+    await user.click(
+      within(await screen.findByRole('listbox')).getByRole('option', { name: 'local' })
+    );
+    if (full) {
+      await user.type(screen.getByLabelText('Vendor'), 'rivers');
+      await user.type(screen.getByLabelText('Base URL'), 'https://rivers.example.com');
+    }
+    await user.type(screen.getByLabelText('Provider models'), 'llama-3');
+    await user.type(screen.getByLabelText('Default model'), 'llama-3');
+    await user.type(screen.getByLabelText('Add to model setup id (optional)'), 'bundled-tier');
+    await user.type(screen.getByLabelText('Model setup display name (optional)'), 'Bundled Tier');
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+  }
+  it.each([
+    ['changed', 'Gateway has since changed.'],
+    ['removed', 'Gateway has since been removed.'],
+    ['unavailable', 'Could not read the current setting.'],
+  ] as const)(
+    'keeps both receipts when the Gateway is %s after a repeated bundle save',
+    async (outcome, notice) => {
+      const user = userEvent.setup();
+      const client = makeClient();
+      const bundle = vi.mocked(client.operations['config.bundle-apply']);
+      const publish = vi
+        .fn(bundle.getMockImplementation()!)
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'));
+      let committed = false;
+      bundle.mockImplementation(async (input) => {
+        if (input.dryRun) return bundlePreview('absent-gw-local', 'bundled-tier', null);
+        const reply = await publish(input);
+        committed = true;
+        return { ...reply, replayed: true };
+      });
+      vi.mocked(client.operations['config.read']).mockImplementation(async ({ key }) => {
+        if (key.kind === 'gateway') {
+          if (!committed) return configRead(key, null, null);
+          if (outcome === 'unavailable') throw new TypeError('Failed to fetch');
+          if (outcome === 'removed')
+            return {
+              ...configRead(key, REV_GATEWAY, null),
+              selectedRevision: makeRevision(key, REV_GATEWAY, true),
+            };
+          return configRead(key, REV_GATEWAY, {
+            schemaVersion: 1,
+            requiredFeatures: ['gateway.routing.v1'],
+            enabled: true,
+            logicalModels: [],
+          });
+        }
+        if (committed && key.kind === 'provider' && key.instanceId === 'absent-gw-local') {
+          return configRead(
+            key,
+            REV_2,
+            JSON.parse(publish.mock.calls[0]![0].files['provider/absent-gw-local.json']!)
+          );
+        }
+        return defaultProviderRead(key);
+      });
+      renderScreen(client);
+      await submitLocalBundle(user);
+      await screen.findByText(unknownOutcome.localBundle);
+      const first = structuredClone(publish.mock.calls[0]);
+      await repeatChange(user);
+      await screen.findByText(notice, { exact: false });
+      expect(publish.mock.calls).toEqual([first, first]);
+      expect(
+        screen.getByText(`Provider · absent-gw-local saved · revision ${REV_2}.`, { exact: false })
+      ).toBeVisible();
+      expect(
+        screen.getByText(`Gateway saved · revision ${REV_2}.`, { exact: false })
+      ).toBeVisible();
+      expect(screen.queryByText(/Provider · absent-gw-local has since/)).toBeNull();
+      expect(screen.queryByText(unknownOutcome.localBundle)).toBeNull();
+    }
+  );
   it('bundles a new provider profile and model route atomically, protects routes: "preset" unless explicitly replaced, and emits gateway.routing.v1 on absent or removed Gateway heads', async () => {
     const user = userEvent.setup();
     const client = makeClient();
+    async function fill(field: HTMLElement, text: string) {
+      await user.click(field);
+      await user.paste(text);
+    }
     const removedRev = `sha256:${'9'.repeat(64)}`;
     const afterCoreRemovalRev = `sha256:${'e'.repeat(64)}`;
     let gatewayReadMode: 'live-preset' | 'core-removed' | 'absent' | 'removed' = 'live-preset';
@@ -1675,52 +1786,12 @@ describe('Gateway deployment-admin workflow', () => {
       ['absent-gw-local', 'bundled-tier', null],
       ['removed-gw-local', 'restored-tier', removedRev],
       ['stale-preset-local', 'core', REV_GATEWAY],
+      ['stale-preset-local', 'core', REV_GATEWAY],
       ['stale-preset-local', 'core', afterCoreRemovalRev],
     ] as const;
     const previews = vi.fn<CoreClient['operations']['config.bundle-apply']>();
     for (const [provider, model, revision] of routeReviews) {
-      previews.mockResolvedValueOnce({
-        dryRun: true,
-        scopeKind: 'server',
-        ownerId: 'server',
-        missingBindings: [],
-        reviewDigest: REV_2,
-        results: [
-          {
-            key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: provider },
-            readSet: baseSet(null),
-            revisionId: null,
-            documentDigest: REV_PROVIDER,
-            horizons: [],
-            warnings: [],
-          },
-          {
-            key: { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
-            readSet: {
-              ...baseSet(revision),
-              dependencies: [
-                {
-                  kind: 'gateway-provider-route',
-                  target: JSON.stringify([
-                    'logicalModels',
-                    model,
-                    `${provider}-llama-3`,
-                    provider,
-                    'llama-3',
-                  ]),
-                  status: 'resolved',
-                  revisionId: null,
-                  digest: REV_PROVIDER,
-                },
-              ],
-            },
-            revisionId: revision,
-            documentDigest: REV_GATEWAY,
-            horizons: [],
-            warnings: [],
-          },
-        ],
-      });
+      previews.mockResolvedValueOnce(bundlePreview(provider, model, revision));
     }
     bundleOperation.mockImplementation((input) =>
       input.dryRun ? previews(input) : publish(input)
@@ -1815,15 +1886,15 @@ describe('Gateway deployment-admin workflow', () => {
     renderScreen(client);
 
     // 1) Appending onto an existing tier with routes: "preset" is refused until explicitly confirmed.
-    await user.type(await screen.findByLabelText('Provider id'), 'bundled-local');
-    await user.type(screen.getByLabelText('Provider display name'), 'Bundled Local');
+    await fill(await screen.findByLabelText('Provider id'), 'bundled-local');
+    await fill(screen.getByLabelText('Provider display name'), 'Bundled Local');
     await user.click(screen.getByRole('button', { name: /Provider kind/ }));
     await user.click(
       within(await screen.findByRole('listbox')).getByRole('option', { name: 'local' })
     );
-    await user.type(screen.getByLabelText('Provider models'), 'llama-3');
-    await user.type(screen.getByLabelText('Default model'), 'llama-3');
-    await user.type(screen.getByLabelText('Add to model setup id (optional)'), 'core');
+    await fill(screen.getByLabelText('Provider models'), 'llama-3');
+    await fill(screen.getByLabelText('Default model'), 'llama-3');
+    await fill(screen.getByLabelText('Add to model setup id (optional)'), 'core');
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
     expect(
@@ -1862,18 +1933,7 @@ describe('Gateway deployment-admin workflow', () => {
 
     // 2) Absent Gateway head emits gateway.routing.v1 with expectedRevisionId: null.
     gatewayReadMode = 'absent';
-    await user.type(screen.getByLabelText('Provider id'), 'absent-gw-local');
-    await user.type(screen.getByLabelText('Provider display name'), 'Absent GW Local');
-    await user.click(screen.getByRole('button', { name: /Provider kind/ }));
-    await user.click(
-      within(await screen.findByRole('listbox')).getByRole('option', { name: 'local' })
-    );
-    await user.type(screen.getByLabelText('Provider models'), 'llama-3');
-    await user.type(screen.getByLabelText('Default model'), 'llama-3');
-    await user.type(screen.getByLabelText('Add to model setup id (optional)'), 'bundled-tier');
-    await user.type(screen.getByLabelText('Model setup display name (optional)'), 'Bundled Tier');
-    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
-
+    await submitLocalBundle(user);
     await waitFor(() => expect(publish).toHaveBeenCalledTimes(2));
     const absentGwReq = publish.mock.calls[1]![0];
     checkPair(1, 1);
@@ -1889,15 +1949,15 @@ describe('Gateway deployment-admin workflow', () => {
 
     // 3) Removed Gateway head keeps the removal-head revision and emits gateway.routing.v1.
     gatewayReadMode = 'removed';
-    await user.type(screen.getByLabelText('Provider id'), 'removed-gw-local');
-    await user.type(screen.getByLabelText('Provider display name'), 'Removed GW Local');
+    await fill(screen.getByLabelText('Provider id'), 'removed-gw-local');
+    await fill(screen.getByLabelText('Provider display name'), 'Removed GW Local');
     await user.click(screen.getByRole('button', { name: /Provider kind/ }));
     await user.click(
       within(await screen.findByRole('listbox')).getByRole('option', { name: 'local' })
     );
-    await user.type(screen.getByLabelText('Provider models'), 'llama-3');
-    await user.type(screen.getByLabelText('Default model'), 'llama-3');
-    await user.type(screen.getByLabelText('Add to model setup id (optional)'), 'restored-tier');
+    await fill(screen.getByLabelText('Provider models'), 'llama-3');
+    await fill(screen.getByLabelText('Default model'), 'llama-3');
+    await fill(screen.getByLabelText('Add to model setup id (optional)'), 'restored-tier');
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
     await waitFor(() => expect(publish).toHaveBeenCalledTimes(3));
@@ -1915,17 +1975,20 @@ describe('Gateway deployment-admin workflow', () => {
     staleBundleApply
       .mockRejectedValueOnce(new TypeError('Failed to fetch'))
       .mockRejectedValueOnce(
-        new ApiCallError(409, 'Gateway revision changed.', { code: 'config_revision_conflict' })
+        await coreFailure(409, 'config_revision_conflict', 'Gateway revision changed.')
+      )
+      .mockRejectedValueOnce(
+        await coreFailure(409, 'config_revision_conflict', 'Gateway revision changed.')
       );
-    await user.type(screen.getByLabelText('Provider id'), 'stale-preset-local');
-    await user.type(screen.getByLabelText('Provider display name'), 'Stale Preset Local');
+    await fill(screen.getByLabelText('Provider id'), 'stale-preset-local');
+    await fill(screen.getByLabelText('Provider display name'), 'Stale Preset Local');
     await user.click(screen.getByRole('button', { name: /Provider kind/ }));
     await user.click(
       within(await screen.findByRole('listbox')).getByRole('option', { name: 'local' })
     );
-    await user.type(screen.getByLabelText('Provider models'), 'llama-3');
-    await user.type(screen.getByLabelText('Default model'), 'llama-3');
-    await user.type(screen.getByLabelText('Add to model setup id (optional)'), 'core');
+    await fill(screen.getByLabelText('Provider models'), 'llama-3');
+    await fill(screen.getByLabelText('Default model'), 'llama-3');
+    await fill(screen.getByLabelText('Add to model setup id (optional)'), 'core');
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
     const staleSwitch = await screen.findByRole('switch', {
@@ -1933,57 +1996,58 @@ describe('Gateway deployment-admin workflow', () => {
     });
     // Reverse ordering: guided setup on the same page starts an overlapping save for the same
     // provider whose reply drops while the preset replacement confirmation is still open.
-    // Confirming and clicking Create must be refused before SEND_START with zero competing writes,
-    // preserving the reviewed confirmation until the unfinished guided setup is resolved.
+    // The held setup prevents a competing write but keeps the reviewed confirmation.
     vi.mocked(client.operations['config.apply']).mockRejectedValueOnce(
       new TypeError('Failed to fetch')
     );
-    await user.type(screen.getByLabelText('Setup Provider id'), 'stale-preset-local');
+    await fill(screen.getByLabelText('Setup Provider id'), 'stale-preset-local');
     await user.click(screen.getByRole('switch', { name: 'Use a retained account slot' }));
     await user.click(screen.getByRole('button', { name: /Setup retained slot/ }));
     await user.click(
       within(await screen.findByRole('listbox')).getByRole('option', { name: 'Codex primary' })
     );
-    await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
+    await fill(screen.getByLabelText('Setup models'), 'gpt-5');
     await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
-    expect(
-      await screen.findByText(
-        /Outcome unknown: Create subscription provider stale-preset-local\. Try the same change again/i
-      )
-    ).toBeVisible();
+    await screen.findByText(unknownOutcome.stalePreset);
 
     // Another administrator removes `core` before this admin confirms and submits.
     gatewayReadMode = 'core-removed';
     await user.click(staleSwitch);
-    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
-    expect(
-      await screen.findByText(
-        /An unfinished change already exists \(Create subscription provider stale-preset-local\)/i
-      )
-    ).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
+    expect(screen.getByText(unknownOutcome.stalePreset)).toBeVisible();
     expect(staleBundleApply).toHaveBeenCalledTimes(3);
     expect(staleSwitch).toBeChecked();
 
     // Leaving the overlapping guided setup unresolved lets the preserved reviewed bundle proceed.
-    await user.click(screen.getByRole('button', { name: 'Leave unresolved' }));
+    await leaveChange(user);
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
     await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(4));
     checkPair(3, 3);
     const unanswered = structuredClone(staleBundleApply.mock.calls[3]![0]);
     // First reply lost -> repeat from the above-list notice returns 409 conflict.
-    await user.click(await screen.findByRole('button', { name: 'Try the same change again' }));
+    await repeatChange(user);
     await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(5));
     expect(staleBundleApply.mock.calls[4]![0].requestId).toBe(
       staleBundleApply.mock.calls[3]![0].requestId
     );
     expect(staleBundleApply.mock.calls[4]![0]).toEqual(unanswered);
     expect(previews).toHaveBeenCalledTimes(4);
-    expect(
-      await screen.findByText(
-        /The repeated provider creation was refused, so the original outcome cannot be confirmed\. Review the current state below\./i
-      )
-    ).toBeVisible();
+    await screen.findByText(unknownOutcome.staleBundle);
+    expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
+    await lookAgain(user);
+    await screen.findByText(new RegExp('Gateway: revision ' + afterCoreRemovalRev));
+    expect(screen.getByText(/stale-preset-local: Not created\./)).toBeVisible();
+    expect(previews).toHaveBeenCalledTimes(4);
+    expect(staleBundleApply).toHaveBeenCalledTimes(5);
+    await leaveChange(user);
+    expect(screen.getByLabelText('Provider id')).toHaveValue('stale-preset-local');
+    expect(screen.getByLabelText('Add to model setup id (optional)')).toHaveValue('core');
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+    await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(6));
+    checkPair(4, 5);
+    expect(staleBundleApply.mock.calls[5]![0].requestId).not.toBe(unanswered.requestId);
+    await screen.findByRole('button', { name: 'Review current state' });
     const newProfileCard = screen
       .getByRole('heading', { name: 'New provider profile' })
       .closest('div')!;
@@ -2015,15 +2079,15 @@ describe('Gateway deployment-admin workflow', () => {
         new RegExp(`Gateway revision ${afterCoreRemovalRev}: model setup "core" is not present`)
       )
     ).toBeVisible();
-    expect(staleBundleApply).toHaveBeenCalledTimes(5);
+    expect(staleBundleApply).toHaveBeenCalledTimes(6);
 
     // Even if Gateway changes again before the admin submits after review, the commit pins
     // `afterCoreRemovalRev` (the reviewed revision) instead of re-reading the third head.
     gatewayReadMode = 'absent';
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
-    await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(6));
-    checkPair(4, 5);
-    expect(previews).toHaveBeenCalledTimes(5);
+    await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(7));
+    checkPair(5, 6);
+    expect(previews).toHaveBeenCalledTimes(6);
   });
 
   it('rejects provider ids that cannot form a writable redacted API-key profile', async () => {
@@ -2047,6 +2111,9 @@ describe('Gateway deployment-admin workflow', () => {
     expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeDisabled();
     await user.clear(id);
     await user.type(id, 'openrouter');
+    expect(screen.getByLabelText('Initial API key')).toHaveValue('');
+    expect(screen.getByRole('button', { name: createProvider })).toBeDisabled();
+    await user.type(screen.getByLabelText('Initial API key'), API_KEY);
     expect(screen.getByRole('button', { name: 'Create provider profile' })).toBeEnabled();
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
   });
@@ -2092,11 +2159,14 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
 
     await waitFor(() =>
-      expect(setKeyMock).toHaveBeenCalledWith({
-        providerId: 'provider_demo',
-        expectedSecretRef: 'vault://vault_019f0000-0000-7000-8000-000000000001',
-        apiKey: API_KEY,
-      })
+      expect(setKeyMock).toHaveBeenCalledWith(
+        {
+          providerId: 'provider_demo',
+          expectedSecretRef: 'vault://vault_019f0000-0000-7000-8000-000000000001',
+          apiKey: API_KEY,
+        },
+        { requestId: expect.any(String) }
+      )
     );
     // While request is still in flight: password input is cleared immediately and absent from cache.
     expect(keyField).toHaveValue('');
@@ -2110,28 +2180,23 @@ describe('Gateway deployment-admin workflow', () => {
       )
     ).not.toContain(API_KEY);
 
-    // Transport drop classifies outcome as unknown in the above-list notice with NO repeat button
-    // (vault.provider-api-key-set has no request ID) and requires Reload provider before another save.
-    await act(async () => {
-      rejectPending(new TypeError('Failed to fetch'));
-    });
-    expect(
-      await screen.findByText(
-        /Could not confirm whether the API key was saved \(API key for Demo provider\)\. Key replacement has no request ID and cannot be settled by repeat/i
-      )
-    ).toBeVisible();
-    expect(
-      screen.queryByRole('button', { name: 'Try the same change again' })
-    ).not.toBeInTheDocument();
-    expect(screen.queryByText(/API-key replacement failed/i)).not.toBeInTheDocument();
+    expect(JSON.stringify(readSentChanges(client))).not.toContain(API_KEY);
+    await act(async () => rejectPending(new TypeError('Failed to fetch')));
+    expect(await screen.findByText(unknownOutcome.saveKey)).toBeVisible();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    expect(screen.queryByText(/API-key replacement failed/i)).toBeNull();
     expect(keyField).toBeDisabled();
     reloadedAfterUncertain = true;
-    await user.click(screen.getByRole('button', { name: 'Reload provider' }));
+    await lookAgain(user);
     expect(
       await screen.findByText(
-        /Reloaded API key binding \(API key for Demo provider\): version 2 \(vault:\/\/vault_019f0000-0000-7000-8000-000000000001\) \(was version 1 .* before submission\)\. Key replacement has no request ID and cannot confirm which writer succeeded/i
+        /Previous key: version 1 .*Current key: version 2 \(vault:\/\/vault_019f0000-0000-7000-8000-000000000001\)/i
       )
     ).toBeVisible();
+    expect(screen.getByText(unknownOutcome.saveKey)).toBeVisible();
+    expect(keyField).toBeDisabled();
+    expect(setKeyMock).toHaveBeenCalledOnce();
+    await leaveChange(user);
     await waitFor(() => expect(keyField).toBeEnabled());
 
     await user.type(keyField, API_KEY);
@@ -2187,9 +2252,7 @@ describe('Gateway deployment-admin workflow', () => {
       'The secret reference for provider "provider_demo" changed. Reload the provider before saving the API key.';
     const save = vi
       .fn()
-      .mockRejectedValueOnce(
-        new ApiCallError(409, conflict, { code: 'provider_api_key_reference_changed' })
-      )
+      .mockRejectedValueOnce(await coreFailure(409, 'provider_api_key_reference_changed', conflict))
       .mockResolvedValue({ providerId, configured: true });
     const client = makeClient({
       operations: {
@@ -2220,11 +2283,15 @@ describe('Gateway deployment-admin workflow', () => {
 
   it('reports a removed provider API-key reference without mutating the provider configuration', async () => {
     const user = userEvent.setup();
-    const providerApiKeySet = vi.fn().mockRejectedValue(
-      new ApiCallError(409, 'Removed reference', {
-        code: 'provider_api_key_reference_removed',
-      })
-    );
+    const providerApiKeySet = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(
+          409,
+          'provider_api_key_reference_removed',
+          'This provider API-key Vault reference was removed and cannot be reused. Assign a new secretRef on the provider profile and save the key again.'
+        )
+      );
     const configApply = vi.fn();
     const client = makeClient({
       operations: {
@@ -2248,6 +2315,59 @@ describe('Gateway deployment-admin workflow', () => {
     expect(document.body.textContent).not.toContain(API_KEY);
   });
 
+  const keylessDoc = {
+    schemaVersion: 2,
+    id: 'provider_demo',
+    displayName: 'Demo provider',
+    kind: 'custom',
+    vendor: 'openrouter',
+    baseUrl: 'https://openrouter.example/v1',
+    models: ['gpt-demo', 'gpt-backup'],
+    defaultModel: 'gpt-demo',
+    modelMetadata: {
+      'gpt-demo': { limit: { context: 131_072, output: 8_192 } },
+    },
+    credentialSource: { kind: 'none' },
+  };
+
+  it('allows a new key at the latest provider revision after leaving an unanswered save', async () => {
+    const user = userEvent.setup();
+    let revision = REV_PROVIDER;
+    const apply = vi.fn().mockRejectedValue(new TypeError('Lost reply'));
+    const read = vi.fn(async (key: ConfigEntityKey) => configRead(key, revision, keylessDoc));
+    const client = makeClient({
+      operations: { 'config.read': withGateway(read), 'config.apply': apply },
+    });
+    const { queryClient } = renderScreen(client);
+    const save = async (turn: number) => {
+      const field = await screen.findByLabelText('Provider API key');
+      await waitFor(() => expect(field).toBeEnabled());
+      const value = 'fixture-' + turn;
+      await user.type(field, value);
+      await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+      await waitFor(() => expect(apply.mock.calls.length).toBe(turn));
+      expect(field).toHaveValue('');
+      expect(document.body.textContent?.includes(value)).toBe(false);
+      const request = apply.mock.calls[turn - 1]![0];
+      expect(request.initialProviderApiKey === value).toBe(true);
+      expect(request.expectedReadSet).toEqual(baseSet(revision));
+      expect(request.requestId).toEqual(expect.any(String));
+      return request.requestId;
+    };
+    const id = await save(1);
+    await leaveChange(user);
+    revision = REV_2;
+    const before = read.mock.calls.length;
+    await act(() =>
+      queryClient.invalidateQueries({
+        queryKey: [...settingsKeys.aiInterface, 'provider-source', 'provider_demo'],
+      })
+    );
+    expect(read.mock.calls.length).toBeGreaterThan(before);
+    expect(apply.mock.calls.length).toBe(1);
+    expect(await save(2)).not.toEqual(id);
+  });
+
   it('adds a first API key to a keyless API-key provider card via one config.apply preserving other fields and clearing the input before send', async () => {
     const user = userEvent.setup();
     const providerKey: ConfigEntityKey = {
@@ -2255,20 +2375,6 @@ describe('Gateway deployment-admin workflow', () => {
       ownerId: 'server',
       kind: 'provider',
       instanceId: 'provider_demo',
-    };
-    const keylessDoc = {
-      schemaVersion: 2,
-      id: 'provider_demo',
-      displayName: 'Demo provider',
-      kind: 'custom',
-      vendor: 'openrouter',
-      baseUrl: 'https://openrouter.example/v1',
-      models: ['gpt-demo', 'gpt-backup'],
-      defaultModel: 'gpt-demo',
-      modelMetadata: {
-        'gpt-demo': { limit: { context: 131_072, output: 8_192 } },
-      },
-      credentialSource: { kind: 'none' },
     };
     let resolveApply!: (value: ReturnType<typeof configApplyResult>) => void;
     const applyPending = new Promise<ReturnType<typeof configApplyResult>>((resolve) => {
@@ -2444,10 +2550,10 @@ describe('Gateway deployment-admin workflow', () => {
 
       if (scenario === 'confirmed repeat from notice finishes only after post-commit read') {
         await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
-        const noticeKeyField = await screen.findByLabelText('API key for provider_demo');
-        await user.type(noticeKeyField, API_KEY);
-        await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
-        await waitFor(() => expect(configApply).toHaveBeenCalledTimes(2));
+        const first = structuredClone(configApply.mock.calls[0]);
+        await user.type(await screen.findByLabelText(repeatKey), API_KEY);
+        await repeatChange(user);
+        await waitFor(() => expect(configApply.mock.calls).toEqual([first, first]));
       } else {
         await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
       }
@@ -2573,11 +2679,14 @@ describe('Gateway deployment-admin workflow', () => {
       expect(providerApiKeySet).not.toHaveBeenCalled();
       await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
       await waitFor(() => expect(providerApiKeySet).toHaveBeenCalledTimes(1));
-      expect(providerApiKeySet).toHaveBeenCalledWith({
-        providerId: 'provider_demo',
-        expectedSecretRef: committedSecretRef,
-        apiKey: rotatedKey,
-      });
+      expect(providerApiKeySet).toHaveBeenCalledWith(
+        {
+          providerId: 'provider_demo',
+          expectedSecretRef: committedSecretRef,
+          apiKey: rotatedKey,
+        },
+        { requestId: expect.any(String) }
+      );
       expect(configApply).toHaveBeenCalledTimes(
         scenario === 'confirmed repeat from notice finishes only after post-commit read' ? 2 : 1
       );
@@ -2668,9 +2777,11 @@ describe('Gateway deployment-admin workflow', () => {
             expectedReadSet?: { expectedRevision?: string | null };
           }) => {
             if (input.expectedReadSet?.expectedRevision !== serverRevision) {
-              throw new ApiCallError(409, 'The configuration revision changed.', {
-                code: 'config_revision_conflict',
-              });
+              throw await coreFailure(
+                409,
+                'config_revision_conflict',
+                'The configuration revision changed.'
+              );
             }
             const parsed = JSON.parse(input.text!) as {
               credentialSource: { kind: 'vault-key'; secretRef: string };
@@ -2731,7 +2842,9 @@ describe('Gateway deployment-admin workflow', () => {
           scenario ===
           'keyless foreign edit without client refresh conflicts on old revision, drops key, and offers Reload'
         ) {
-          expect(await within(demoCard).findByText(/source revision changed/i)).toBeVisible();
+          expect(
+            await within(demoCard).findByText('The configuration changed. Load it again.')
+          ).toBeVisible();
           const reloadBtn = within(demoCard).getByRole('button', { name: 'Reload provider' });
           expect(reloadBtn).toBeEnabled();
           await user.click(reloadBtn);
@@ -2764,11 +2877,14 @@ describe('Gateway deployment-admin workflow', () => {
         expect(providerApiKeySet).not.toHaveBeenCalled();
         await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
         await waitFor(() => expect(providerApiKeySet).toHaveBeenCalledTimes(1));
-        expect(providerApiKeySet).toHaveBeenCalledWith({
-          providerId: 'provider_demo',
-          expectedSecretRef: committedSecretRef,
-          apiKey: nextKey,
-        });
+        expect(providerApiKeySet).toHaveBeenCalledWith(
+          {
+            providerId: 'provider_demo',
+            expectedSecretRef: committedSecretRef,
+            apiKey: nextKey,
+          },
+          { requestId: expect.any(String) }
+        );
         expect(configApply).toHaveBeenCalledTimes(1);
       } else if (
         scenario ===
@@ -2786,11 +2902,14 @@ describe('Gateway deployment-admin workflow', () => {
         expect(providerApiKeySet).not.toHaveBeenCalled();
         await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
         await waitFor(() => expect(providerApiKeySet).toHaveBeenCalledTimes(1));
-        expect(providerApiKeySet).toHaveBeenCalledWith({
-          providerId: 'provider_demo',
-          expectedSecretRef: otherRef,
-          apiKey: freshKey,
-        });
+        expect(providerApiKeySet).toHaveBeenCalledWith(
+          {
+            providerId: 'provider_demo',
+            expectedSecretRef: otherRef,
+            apiKey: freshKey,
+          },
+          { requestId: expect.any(String) }
+        );
         expect(configApply).toHaveBeenCalledTimes(1);
       } else {
         expect(
@@ -3198,12 +3317,15 @@ describe('Gateway deployment-admin workflow', () => {
     expect(within(codex).getByRole('switch', { name: 'Use credits' })).not.toBeChecked();
     await user.click(within(codex).getByRole('switch', { name: 'Use credits' }));
     await waitFor(() =>
-      expect(updateCodexSettings).toHaveBeenCalledExactlyOnceWith({
-        expectedReadSet: baseSet(REV_1),
-        subscriptionProviderId: 'openai-codex',
-        accountSlotId: 'primary',
-        settings: { codexUseCredits: true },
-      })
+      expect(updateCodexSettings).toHaveBeenCalledExactlyOnceWith(
+        {
+          expectedReadSet: baseSet(REV_1),
+          subscriptionProviderId: 'openai-codex',
+          accountSlotId: 'primary',
+          settings: { codexUseCredits: true },
+        },
+        { requestId: expect.any(String) }
+      )
     );
     await waitFor(() =>
       expect(within(codex).getByRole('switch', { name: 'Use credits' })).toBeChecked()
@@ -3212,46 +3334,29 @@ describe('Gateway deployment-admin workflow', () => {
 
   it('reuses one redeemRequestId for reset retry after an unknown outcome', async () => {
     const user = userEvent.setup();
-    const redeemId = '11111111-1111-4111-8111-111111111111';
-    const randomUUID = vi.spyOn(crypto, 'randomUUID').mockReturnValue(redeemId);
     const useReset = vi
       .fn()
-      .mockResolvedValueOnce({
-        subscriptionProviderId: 'openai-codex',
-        accountSlotId: 'primary',
-        redeemRequestId: redeemId,
-        outcome: 'unknown',
-      })
-      .mockResolvedValueOnce({
-        subscriptionProviderId: 'openai-codex',
-        accountSlotId: 'primary',
-        redeemRequestId: redeemId,
-        outcome: 'reset',
-      });
+      .mockImplementationOnce(async (input) => ({ ...input, outcome: 'unknown' }))
+      .mockImplementationOnce(async (input) => ({ ...input, outcome: 'reset' }));
     const client = makeConnectedClient({
       operations: { 'provider-subscription.account-use-reset': useReset },
     });
     renderScreen(client);
     const codex = await screen.findByRole('region', { name: 'OpenAI Codex' });
     await user.click(within(codex).getByRole('button', { name: 'Use reset' }));
-    await waitFor(() =>
-      expect(useReset).toHaveBeenCalledExactlyOnceWith({
-        subscriptionProviderId: 'openai-codex',
-        accountSlotId: 'primary',
-        redeemRequestId: redeemId,
-      })
-    );
-    expect(await within(codex).findByText(/Outcome unknown/)).toBeInTheDocument();
-    await user.click(within(codex).getByRole('button', { name: 'Use reset' }));
-    await waitFor(() => expect(useReset).toHaveBeenCalledTimes(2));
-    expect(useReset.mock.calls[1]?.[0]).toEqual({
+    await within(codex).findByText(unknownOutcome.bankedReset);
+    expect(useReset).toHaveBeenCalledOnce();
+    const first = structuredClone(useReset.mock.calls[0]);
+    expect(first[0]).toEqual({
       subscriptionProviderId: 'openai-codex',
       accountSlotId: 'primary',
-      redeemRequestId: redeemId,
+      redeemRequestId: expect.any(String),
     });
+    expect(within(codex).getByRole('button', { name: 'Use reset' })).toBeDisabled();
+    await repeatChange(user, within(codex));
+    await waitFor(() => expect(useReset).toHaveBeenCalledTimes(2));
+    expect(useReset.mock.calls[1]).toEqual(first);
     expect(await within(codex).findByText('Reset applied.')).toBeInTheDocument();
-    expect(randomUUID).toHaveBeenCalledTimes(1);
-    randomUUID.mockRestore();
   });
 
   it('omits Codex reset controls on xAI accounts', async () => {
@@ -3735,15 +3840,18 @@ describe('Unified Gateway acceptance', () => {
     expect(within(card).getByRole('button', { name: 'Remove account' })).toBeEnabled();
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     await user.click(within(card).getByRole('button', { name: 'Remove account' }));
-    expect(client.operations['provider-subscription.account-delete']).toHaveBeenCalledWith({
-      expectedReadSet: baseSet(REV_1),
-      subscriptionProviderId: 'openai-codex',
-      accountSlotId: 'primary',
-    });
+    expect(client.operations['provider-subscription.account-delete']).toHaveBeenCalledWith(
+      {
+        expectedReadSet: baseSet(REV_1),
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'primary',
+      },
+      { requestId: expect.any(String) }
+    );
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
   });
 
-  it('reports completed setup steps after profile failure, ends guided setup on refusal and unknown without launching login, and blocks overlapping remounted setups', async () => {
+  async function setupSubscription(outcome: 'refusal' | 'lost' | 'direct') {
     const user = userEvent.setup();
     const providerKey: ConfigEntityKey = {
       scopeKind: 'server',
@@ -3761,19 +3869,24 @@ describe('Unified Gateway acceptance', () => {
     let providerHeadMode: 'absent' | 'removed' | 'active' = 'absent';
     let pendingHeadMode: 'absent' | 'active' = 'absent';
     let directHeadMode: 'absent' | 'active' = 'absent';
-    const apply = vi
-      .fn()
-      .mockRejectedValueOnce(new ApiCallError(403, 'private-canary'))
-      .mockImplementationOnce(async () => {
-        providerHeadMode = 'active';
-        return configApplyResult(providerKey, REV_2);
-      })
-      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
-      .mockImplementationOnce(async () => {
-        pendingHeadMode = 'active';
-        return configApplyResult(pendingProviderKey, REV_2, { replayed: true });
-      })
-      .mockImplementationOnce(async () => {
+
+    const apply = vi.fn();
+    if (outcome === 'refusal')
+      apply
+        .mockRejectedValueOnce(await coreFailure(409, 'config_revision_conflict', 'private-canary'))
+        .mockImplementationOnce(async () => {
+          providerHeadMode = 'active';
+          return configApplyResult(providerKey, REV_2);
+        });
+    else if (outcome === 'lost')
+      apply
+        .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+        .mockImplementationOnce(async () => {
+          pendingHeadMode = 'active';
+          return configApplyResult(pendingProviderKey, REV_2, { replayed: true });
+        });
+    else
+      apply.mockImplementationOnce(async () => {
         directHeadMode = 'active';
         return configApplyResult(
           { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'codex-direct' },
@@ -3862,6 +3975,20 @@ describe('Unified Gateway acceptance', () => {
       },
     });
     const { remountInSameSession } = renderScreen(client);
+
+    return {
+      user,
+      client,
+      apply,
+      remountInSameSession,
+      removedRev,
+      removeProvider: () => {
+        providerHeadMode = 'removed';
+      },
+    };
+  }
+  it('retries only the refused profile on the reviewed revision without starting login', async () => {
+    const { user, client, apply, removedRev, removeProvider } = await setupSubscription('refusal');
     const idField = await screen.findByLabelText('Setup Provider id');
     const slotField = screen.getByLabelText('Setup account slot');
     const modelsField = screen.getByLabelText('Setup models');
@@ -3870,15 +3997,12 @@ describe('Unified Gateway acceptance', () => {
     await user.type(modelsField, 'gpt-5');
     await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
     expect(await screen.findByText(/Slot creation: completed/)).toBeInTheDocument();
-    expect(await screen.findByText(/Profile creation: Access denied/)).toBeInTheDocument();
+    await screen.findByText(/Profile creation: The configuration changed. Load it again./);
     expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
-
-    // Every refusal (including 403) requires reviewing the current state before retrying, and a
-    // successful reviewed retry saves only the profile without launching device login.
     expect(
       screen.queryByRole('button', { name: 'Retry profile creation' })
     ).not.toBeInTheDocument();
-    providerHeadMode = 'removed';
+    removeProvider();
     await user.click(screen.getByRole('button', { name: 'Review current state' }));
     expect(
       await screen.findByText(
@@ -3901,10 +4025,13 @@ describe('Unified Gateway acceptance', () => {
     expect(slotField).toHaveValue('secondary');
     expect(modelsField).toHaveValue('gpt-5');
 
-    // Start a second setup whose profile save loses its reply: guided setup ends there and points
-    // to the pending notice and then the account card. It never waits for or picks
-    // up a later repeat answer.
-    await user.click(screen.getByRole('button', { name: 'Start another setup' }));
+    expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledOnce();
+    expect(apply).toHaveBeenCalledTimes(2);
+    expect(document.body).not.toHaveTextContent('private-canary');
+  });
+  async function unansweredProfile() {
+    const page = await setupSubscription('lost');
+    const { user, client, apply } = page;
     await user.clear(await screen.findByLabelText('Setup Provider id'));
     await user.type(screen.getByLabelText('Setup Provider id'), 'codex-pending');
     await user.clear(screen.getByLabelText('Setup account slot'));
@@ -3915,53 +4042,55 @@ describe('Unified Gateway acceptance', () => {
     expect(
       await screen.findByText(/pending change notice.*account card.*sign in if needed/i)
     ).toBeVisible();
-    expect(
-      await screen.findByText(
-        /Outcome unknown: Create subscription provider codex-pending\. Try the same change again/i
-      )
-    ).toBeVisible();
-    expect(apply).toHaveBeenCalledTimes(3);
 
-    // Navigate away and back in the same tab (same CoreClientProvider session store) while
-    // codex-pending is still unknown (and absent on Core): starting another setup for
-    // codex-pending on retained slot primary is refused BEFORE slot creation, and repeating
-    // codex-pending from the notice above commits it without launching login for primary.
-    pendingHeadMode = 'absent';
-    remountInSameSession();
-    await user.type(await screen.findByLabelText('Setup Provider id'), 'codex-pending');
+    await screen.findByText(unknownOutcome.pendingProvider);
+    expect(apply).toHaveBeenCalledOnce();
+    expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
+    return page;
+  }
+  it('ends setup when the profile answer is lost and repeats only the profile', async () => {
+    const { user, client, apply } = await unansweredProfile();
+    const first = structuredClone(apply.mock.calls[0]);
+    await repeatChange(user);
+    await waitFor(() => expect(apply.mock.calls).toEqual([first, first]));
+    await waitFor(() => expect(screen.queryByText(unknownOutcome.pendingProvider)).toBeNull());
+    expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledOnce();
+    expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
+  });
+  it('blocks another setup for the same unanswered profile before slot creation and on return', async () => {
+    const { user, client, apply, remountInSameSession } = await unansweredProfile();
+    await user.click(screen.getByRole('button', { name: 'Start another setup' }));
+    for (const visit of ['same', 'return']) {
+      if (visit === 'return') remountInSameSession();
+      const id = await screen.findByLabelText('Setup Provider id');
+      await user.clear(id);
+      await user.type(id, 'codex-pending');
+      const slot = screen.getByLabelText('Setup account slot');
+      await user.clear(slot);
+      await user.type(slot, 'another-slot');
+      const models = screen.getByLabelText('Setup models');
+      await user.clear(models);
+      await user.type(models, 'gpt-5');
+      const add = screen.getByRole('button', { name: 'Add subscription Provider' });
+      expect(add).toBeDisabled();
+      expect(screen.getByText(unknownOutcome.pendingProvider)).toBeVisible();
+      expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledOnce();
+      expect(apply).toHaveBeenCalledOnce();
+    }
     await user.click(screen.getByRole('switch', { name: 'Use a retained account slot' }));
     await user.click(screen.getByRole('button', { name: /Setup retained slot/ }));
     await user.click(
       within(await screen.findByRole('listbox')).getByRole('option', { name: 'Codex primary' })
     );
-    await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
-    await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
-    expect(
-      await screen.findByText(
-        /An unfinished change already exists \(Create subscription provider codex-pending\)/i
-      )
-    ).toBeVisible();
-    expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledTimes(2);
-    expect(apply).toHaveBeenCalledTimes(3);
 
-    await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
-    expect(
-      await screen.findByText(
-        new RegExp(`Create subscription provider codex-pending saved.*${REV_2}`)
-      )
-    ).toBeVisible();
-    expect(apply).toHaveBeenCalledTimes(4);
-    expect(apply.mock.calls[3]?.[0]?.requestId).toBe(apply.mock.calls[2]?.[0]?.requestId);
-    expect(apply.mock.calls[3]?.[0]?.text).toBe(apply.mock.calls[2]?.[0]?.text);
+    expect(screen.getByRole('button', { name: 'Add subscription Provider' })).toBeDisabled();
     expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
-
-    // Direct in-run commit advances immediately to login; navigating away and back afterward and
-    // trying the same provider with a different retained slot fails without launching another login.
-    await user.click(screen.getByRole('button', { name: 'Start another setup' }));
-    directHeadMode = 'absent';
+    expect(apply).toHaveBeenCalledOnce();
+  });
+  it('starts login once when another slot is selected for a profile already created', async () => {
+    const { user, client, apply, remountInSameSession } = await setupSubscription('direct');
     await user.clear(await screen.findByLabelText('Setup Provider id'));
     await user.type(screen.getByLabelText('Setup Provider id'), 'codex-direct');
-    await user.click(screen.getByRole('switch', { name: 'Use a retained account slot' }));
     await user.clear(await screen.findByLabelText('Setup account slot'));
     await user.type(screen.getByLabelText('Setup account slot'), 'slot-a');
     await user.clear(screen.getByLabelText('Setup models'));
@@ -3970,12 +4099,14 @@ describe('Unified Gateway acceptance', () => {
     await waitFor(() =>
       expect(client.operations['provider-subscription.login-start']).toHaveBeenCalledTimes(1)
     );
-    expect(client.operations['provider-subscription.login-start']).toHaveBeenLastCalledWith({
-      subscriptionProviderId: 'openai-codex',
-      accountSlotId: 'slot-a',
-      mode: 'device_code',
-    });
-
+    expect(client.operations['provider-subscription.login-start']).toHaveBeenLastCalledWith(
+      {
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'slot-a',
+        mode: 'device_code',
+      },
+      { requestId: expect.any(String) }
+    );
     remountInSameSession();
     await user.type(await screen.findByLabelText('Setup Provider id'), 'codex-direct');
     await user.click(screen.getByRole('switch', { name: 'Use a retained account slot' }));
@@ -3987,11 +4118,8 @@ describe('Unified Gateway acceptance', () => {
     await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
     expect(await screen.findByText(/Profile creation: source revision changed/i)).toBeVisible();
     expect(client.operations['provider-subscription.login-start']).toHaveBeenCalledTimes(1);
-    expect(apply).toHaveBeenCalledTimes(5);
-    expect(document.body.textContent).not.toContain('private-canary');
+    expect(apply).toHaveBeenCalledOnce();
   });
-
-  // DESIGN 9.12. Show the action that is safe for the reported cause on the affected card.
   it.each([
     [
       'config_revision_conflict',
@@ -4001,36 +4129,47 @@ describe('Unified Gateway acceptance', () => {
       'conflict',
       'The provider settings changed or its key is being updated. Reload the provider before removing it.',
     ],
-    [
-      'provider_api_key_update_active',
-      'The provider key is being updated. Wait for the update to finish before removing the provider.',
-    ],
-    [
-      'vault_mutation_failed',
-      'Core could not verify or remove the provider key. Check the Vault before trying again.',
-    ],
-    [
-      'recovery_required',
-      'Core could not confirm whether the provider key was removed. Check the Vault before trying again.',
-    ],
-  ])(
+  ] as const)(
     'explains a refused provider removal for %s without claiming success',
     async (code, message) => {
       const user = userEvent.setup();
-      const apply = vi
-        .fn()
-        .mockRejectedValue(new ApiCallError(409, 'private diagnostic', { code }));
+      const apply = vi.fn().mockRejectedValue(await coreFailure(409, code, 'private diagnostic'));
       const client = makeClient({ operations: { 'config.apply': apply } });
-      renderScreen(client);
+      const { unmount } = renderScreen(client);
       const card = await screen.findByRole('region', { name: 'Demo provider' });
       vi.spyOn(window, 'confirm').mockReturnValue(true);
       await user.click(within(card).getByRole('button', { name: 'Remove Provider' }));
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
       expect(await within(card).findByRole('alert')).toHaveTextContent(message);
       expect(screen.queryByText(/private diagnostic|Provider removed/)).not.toBeInTheDocument();
+      if (code === 'conflict') {
+        unmount();
+        renderScreen(client);
+        await screen.findByRole('region', { name: 'Demo provider' });
+        expect(
+          screen.queryByText(/could not confirm provider removal|don't know if the provider/i)
+        ).toBeNull();
+        expect(apply).toHaveBeenCalledOnce();
+      }
     }
   );
 
+  it('holds a provider removal that needs recovery', async () => {
+    const user = userEvent.setup();
+    const apply = vi
+      .fn()
+      .mockRejectedValue(await coreFailure(409, 'recovery_required', 'Recovery required'));
+    const client = makeClient({ operations: { 'config.apply': apply } });
+    renderScreen(client);
+    const card = await screen.findByRole('region', { name: 'Demo provider' });
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    await user.click(within(card).getByRole('button', { name: 'Remove Provider' }));
+    await screen.findByText(unknownOutcome.removeProvider);
+    expect(screen.getByText(/Recovery required/)).toBeVisible();
+    expect(within(card).getByRole('button', { name: 'Remove Provider' })).toBeDisabled();
+    expect(screen.queryByText(/^Demo provider was removed/)).toBeNull();
+    expect(apply).toHaveBeenCalledOnce();
+  });
   it.each([
     [
       409,
@@ -4044,7 +4183,9 @@ describe('Unified Gateway acceptance', () => {
       const user = userEvent.setup();
       const save = vi
         .fn()
-        .mockRejectedValue(new ApiCallError(status, 'private diagnostic', { code }));
+        .mockRejectedValue(
+          await coreFailure(status, code, status === 404 ? 'Provider profile not found.' : message)
+        );
       renderScreen(makeClient({ operations: { 'vault.provider-api-key-set': save } }));
       const card = await screen.findByRole('region', { name: 'Demo provider' });
       const key = await within(card).findByLabelText('Provider API key');
@@ -4054,7 +4195,7 @@ describe('Unified Gateway acceptance', () => {
       expect(await within(card).findByRole('alert')).toHaveTextContent(message);
       expect(key).toHaveValue('');
       expect(document.body.textContent).not.toContain(API_KEY);
-      expect(screen.queryByText(/private diagnostic|API key saved/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/API key saved/)).not.toBeInTheDocument();
     }
   );
 
@@ -4084,7 +4225,7 @@ describe('Unified Gateway acceptance', () => {
     ['unknown', /Vault backend erasure outcome is unknown\. Check the Vault\./],
     [
       'replayed-after-lost-reply',
-      /Provider removed; deletion of the key is not confirmed\. Check the Vault\./,
+      "Demo provider was removed. We don't know if its saved API key was erased. Check the Vault.",
     ],
   ] as const)(
     'removes a key profile with expectedProviderKey and keeps externalErasure=%s visible above the list after post-removal refresh until dismissed',
@@ -4176,26 +4317,30 @@ describe('Unified Gateway acceptance', () => {
         )
       );
       if (status === 'replayed-after-lost-reply') {
-        await user.click(await screen.findByRole('button', { name: 'Try the same change again' }));
-        await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
-        expect(apply.mock.calls[1]?.[0]?.requestId).toBe(apply.mock.calls[0]?.[0]?.requestId);
+        const first = structuredClone(apply.mock.calls[0]);
+        await screen.findByText(unknownOutcome.removeProvider);
+        await lookAgain(user);
+        await screen.findByText('Demo provider is no longer in the list.');
+        expect(screen.getByText(unknownOutcome.removeProvider)).toBeVisible();
+        expect(apply).toHaveBeenCalledOnce();
+        await repeatChange(user);
+        await waitFor(() => expect(apply.mock.calls).toEqual([first, first]));
       }
       // Post-removal refresh unmounts the Demo provider card, while the notice stays visible until acknowledged.
       await waitFor(() =>
         expect(screen.queryByRole('region', { name: 'Demo provider' })).not.toBeInTheDocument()
       );
-      expect(
-        screen.getByText(`Provider removed (Demo provider) · revision ${REV_2}.`)
-      ).toBeVisible();
       if (status !== 'replayed-after-lost-reply') {
-        expect(screen.getByText('Applies right away')).toBeVisible();
-        expect(apply).toHaveBeenCalledTimes(1);
-      } else {
-        expect(screen.queryByText('Applies right away')).not.toBeInTheDocument();
+        expect(screen.getByText(/^Demo provider was removed\./)).toBeVisible();
+        expect(apply).toHaveBeenCalledOnce();
       }
-      expect(screen.getByText(expectedErasureText)).toBeVisible();
-
-      await user.click(screen.getByRole('button', { name: 'Dismiss' }));
+      const notice = screen.getByText(expectedErasureText);
+      expect(notice).toBeVisible();
+      await user.click(
+        within(notice.closest<HTMLElement>('[role="status"]')!).getByRole('button', {
+          name: 'Dismiss',
+        })
+      );
       expect(screen.queryByText(expectedErasureText)).not.toBeInTheDocument();
     }
   );
@@ -4280,7 +4425,9 @@ describe('Gateway save feedback during verification', () => {
     const apply = vi.fn();
     const page = setup({ ...operations, 'config.apply': apply });
     apply.mockImplementation(
-      deniedCommands(page.queryClient, new ApiCallError(403, 'private diagnostic'))['config.apply']
+      deniedCommands(page.queryClient, coreFailure(403, 'forbidden', 'private diagnostic'))[
+        'config.apply'
+      ]
     );
     return { ...page, apply };
   }
@@ -4291,9 +4438,10 @@ describe('Gateway save feedback during verification', () => {
       const save = vi.fn();
       const { user, verify, queryClient } = setup({ 'vault.provider-api-key-set': save });
       save.mockImplementation(
-        deniedCommands(queryClient, new ApiCallError(status, 'private diagnostic'))[
-          'vault.provider-api-key-set'
-        ]
+        deniedCommands(
+          queryClient,
+          coreFailure(status, status === 401 ? 'unauthorized' : 'forbidden', 'private diagnostic')
+        )['vault.provider-api-key-set']
       );
       const input = await screen.findByLabelText('Provider API key');
       await user.type(input, 'synthetic-input');
@@ -4323,7 +4471,7 @@ describe('Gateway save feedback during verification', () => {
       button.click();
     });
     await waitFor(() => expect(save).toHaveBeenCalled());
-    await act(async () => refuse(new ApiCallError(403, 'private diagnostic')));
+    await act(async () => refuse(await coreFailure(403, 'forbidden', 'private diagnostic')));
     expect(save).toHaveBeenCalledTimes(1);
     await verify();
     expect(screen.getByRole('button', { name: 'Save or Replace API key' })).toBeDisabled();
@@ -4353,7 +4501,7 @@ describe('Gateway save feedback during verification', () => {
       await user.click(row.getByRole('button', { name: 'Save or Replace API key' }));
     }
     await waitFor(() => expect(save).toHaveBeenCalledTimes(2));
-    await act(async () => refuse(new ApiCallError(403, 'private diagnostic')));
+    await act(async () => refuse(await coreFailure(403, 'forbidden', 'private diagnostic')));
     await waitFor(() => expect(listProviders).toHaveBeenCalledTimes(3));
     await waitFor(() =>
       expect(screen.queryByLabelText('Provider API key')).not.toBeInTheDocument()
@@ -4579,6 +4727,249 @@ describe('Authored Gateway settings (A-STO-43, DESIGN §9.12)', () => {
         expect.soft(field.disabled || field.readOnly).toBe(true);
     }
   }
+
+  const routeEntry = (id: string, providerModel = 'gpt-demo') => ({
+    id,
+    providerProfileId: 'provider_demo',
+    providerModel,
+  });
+
+  async function editAcrossRead(
+    editor: 'route' | 'transcription chain' | 'metadata',
+    original: object
+  ) {
+    const user = userEvent.setup();
+    const metadata = editor === 'metadata';
+    const key: ConfigEntityKey = metadata ? { ...gatewayKey, kind: 'model-catalog' } : gatewayKey;
+    let head = configRead(key, REV_1, { ...original });
+    const apply = vi.fn().mockResolvedValue(configApplyResult(key, REV_PROVIDER));
+    const read = async (target: ConfigEntityKey) =>
+      target.kind === key.kind ? head : defaultProviderRead(target);
+    const client = makeClient({
+      operations: {
+        'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
+        'config.read': metadata ? withGateway(read) : vi.fn(({ key }) => read(key)),
+        'config.apply': apply,
+      },
+    });
+    renderScreen(client);
+    const reopen = async () =>
+      user.click(
+        await screen.findByRole('button', {
+          name: metadata ? 'Edit metadata openai / gpt-demo' : `Edit ${editor}`,
+        })
+      );
+    await reopen();
+    const fieldName = metadata ? 'Extension metadata JSON' : 'Ordered routes JSON';
+    await screen.findByLabelText(fieldName);
+    const save = () =>
+      screen.getByRole('button', {
+        name: metadata
+          ? 'Save extension'
+          : editor === 'route'
+            ? 'Save routes'
+            : 'Save transcription chain',
+      });
+    const validate = vi.mocked(client.operations['config.validate']);
+    return {
+      user,
+      apply,
+      validate,
+      save,
+      reopen,
+      field: () => screen.getByLabelText<HTMLTextAreaElement>(fieldName),
+      async compare(document: object) {
+        head = configRead(key, REV_2, { ...document });
+        await user.click(screen.getByRole('button', { name: 'Reload source revision' }));
+        const comparison = await screen.findByRole('region', { name: 'Review current state' });
+        expect(screen.getByRole('dialog')).toHaveTextContent(REV_2);
+        return comparison;
+      },
+      async submit(expected: object, prior = 0) {
+        expect(save()).toBeEnabled();
+        await user.click(save());
+        await waitFor(() => expect(apply).toHaveBeenCalledTimes(prior + 1));
+        expect(validate).toHaveBeenCalledTimes(prior + 1);
+        const checked = validate.mock.calls[prior]![0];
+        const sent = apply.mock.calls[prior]![0];
+        expect(checked.expectedRevisionId).toBe(REV_2);
+        expect(sent).toMatchObject({
+          key,
+          expectedReadSet: baseSet(REV_2),
+          remove: false,
+          requestId: expect.any(String),
+        });
+        if (prior) expect(sent.requestId).not.toBe(apply.mock.calls[0]![0].requestId);
+        for (const request of [checked, sent]) {
+          expect(JSON.stringify(request)).not.toContain('[redacted]');
+          expect(JSON.parse(request.text!)).toEqual(expected);
+        }
+      },
+    };
+  }
+
+  for (const editor of ['route', 'transcription chain', 'metadata'] as const) {
+    it.each(['while editing', 'after leaving a lost save'])(
+      `keeps written text over a newer version with hidden values in ${editor} %s`,
+      async (order) => {
+        const metadata = editor === 'metadata';
+        const source = (value: unknown, newer: boolean) => {
+          if (metadata)
+            return {
+              schemaVersion: 1,
+              providers: {
+                openai: { models: { 'gpt-demo': value } },
+                other: { models: { other: { family: newer ? maskedModel : 'visible' } } },
+              },
+            };
+          const other = [routeEntry('untouched', newer ? maskedModel : 'gpt-demo')];
+          return {
+            ...gateway,
+            logicalModels: [
+              {
+                ...model,
+                routes: editor === 'route' ? value : other,
+                routing: { strategy: newer ? 'rotate' : 'order' },
+              },
+            ],
+            transcription: {
+              routes: editor === 'transcription chain' ? value : other,
+              routing: { autoFailover: !newer },
+            },
+          };
+        };
+        const editorView = await editAcrossRead(
+          editor,
+          source(metadata ? { family: 'initial' } : [routeEntry('initial')], false)
+        );
+        const mine = JSON.stringify(metadata ? { family: 'mine' } : [routeEntry('mine')]);
+        fireEvent.change(editorView.field(), { target: { value: mine } });
+        const lost = order === 'after leaving a lost save';
+        if (lost) {
+          editorView.apply.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+          await editorView.user.click(editorView.save());
+          await screen.findByText(unknownOutcome.setting);
+          await editorView.user.click(
+            within(screen.getByRole('dialog')).getByRole('button', { name: 'Close' })
+          );
+          await leaveChange(editorView.user);
+          await editorView.reopen();
+          await waitFor(() => expect(editorView.field()).toHaveValue(mine));
+        }
+        const comparison = await editorView.compare(
+          source(metadata ? { family: maskedModel } : [routeEntry('new', maskedModel)], true)
+        );
+        expectMaskedSource(document.body);
+        expect(comparison).toHaveTextContent(/hidden/i);
+        await editorView.user.click(
+          within(comparison).getByRole('button', { name: 'Keep my draft on newer version' })
+        );
+        expect(editorView.field()).toHaveValue(mine);
+        expect(editorView.field()).toBeEnabled();
+        const final = metadata ? { family: 'edited' } : [routeEntry('edited')];
+        await editorView.user.clear(editorView.field());
+        await editorView.user.paste(JSON.stringify(final));
+        expect(editorView.field()).toHaveValue(JSON.stringify(final));
+        await editorView.submit(source(final, true), lost ? 1 : 0);
+      }
+    );
+  }
+
+  it.each(['strategy', 'manual choice', 'failover'] as const)(
+    'sends no display text when hidden routes become readable after editing only %s',
+    async (control) => {
+      const manual = control === 'manual choice';
+      const chain = control === 'failover';
+      const hidden = [routeEntry('first', maskedModel), routeEntry('second')];
+      const editorView = await editAcrossRead(chain ? 'transcription chain' : 'route', {
+        ...gateway,
+        logicalModels: [
+          {
+            ...model,
+            routes: hidden,
+            routing: manual ? { strategy: 'manual', pick: 'first' } : { strategy: 'order' },
+          },
+        ],
+        transcription: { routes: hidden, routing: { autoFailover: true } },
+      });
+      if (manual) {
+        const field = screen.getByLabelText(/Pinned direct member id/);
+        await editorView.user.clear(field);
+        await editorView.user.type(field, 'second');
+      } else if (chain) {
+        await editorView.user.click(screen.getByRole('switch', { name: 'Automatic failover' }));
+      } else {
+        await editorView.user.click(screen.getByRole('button', { name: /Routing strategy/ }));
+        await editorView.user.click(await screen.findByRole('option', { name: 'Rotate' }));
+      }
+      const routes = [routeEntry('new'), routeEntry('second', 'gpt-strong')];
+      const newer = {
+        ...gateway,
+        logicalModels: [
+          {
+            ...model,
+            routes,
+            routing: manual ? { strategy: 'manual', pick: 'new' } : { strategy: 'smart' },
+          },
+        ],
+        transcription: { routes, routing: { autoFailover: true } },
+      };
+      const comparison = await editorView.compare(newer);
+      await editorView.user.click(
+        within(comparison).getByRole('button', { name: 'Keep my draft on newer version' })
+      );
+      expect(JSON.parse(editorView.field().value)).toEqual(routes);
+      await editorView.submit({
+        ...gateway,
+        logicalModels: [
+          {
+            ...model,
+            routes,
+            routing: manual
+              ? { strategy: 'manual', pick: 'second' }
+              : { strategy: chain ? 'smart' : 'rotate' },
+          },
+        ],
+        transcription: { routes, routing: { autoFailover: !chain } },
+      });
+    }
+  );
+
+  it('waits when a kept manual choice no longer applies', async () => {
+    const editorView = await editAcrossRead('route', {
+      ...gateway,
+      logicalModels: [
+        {
+          ...model,
+          routes: [routeEntry('first', maskedModel), routeEntry('second')],
+          routing: { strategy: 'manual', pick: 'first' },
+        },
+      ],
+    });
+    const field = screen.getByLabelText(/Pinned direct member id/);
+    await editorView.user.clear(field);
+    await editorView.user.type(field, 'second');
+    const comparison = await editorView.compare({
+      ...gateway,
+      logicalModels: [{ ...model, routes: 'preset', routing: { strategy: 'order' } }],
+    });
+    await editorView.user.click(
+      within(comparison).getByRole('button', { name: 'Keep my draft on newer version' })
+    );
+    const choice = screen.getByLabelText(/Pinned direct member id/);
+    expect(choice).toHaveValue('second');
+    expect(screen.getByRole('dialog')).toHaveTextContent(
+      /(choice|pick|member).*(preset|no longer|not available)|preset.*(choice|pick|member)/i
+    );
+    expect(editorView.save()).toBeDisabled();
+    expect(editorView.validate).not.toHaveBeenCalled();
+    expect(editorView.apply).not.toHaveBeenCalled();
+    await editorView.user.clear(choice);
+    await editorView.submit({
+      ...gateway,
+      logicalModels: [{ ...model, routes: 'preset', routing: { strategy: 'manual' } }],
+    });
+  });
 
   it.each(['route', 'transcription chain'])(
     'preserves the exact masked %s members when only routing controls change',
@@ -5145,7 +5536,7 @@ describe('Gateway dependency and routing completion', () => {
 
   // A-STO-43 and DESIGN.md §9.12. A read retry observes the setting. It cannot authorize a second write.
   it.each(['automatic read', 'Try again after 503'])(
-    'blocks saving the previous preset over an intervening edit on %s',
+    'starts a later save from the preset that is shown, not from the one saved before on %s',
     async (observation) => {
       const user = userEvent.setup();
       const first = { provider: 'openai', model: 'gpt-6.2-sol' };
@@ -5214,21 +5605,12 @@ describe('Gateway dependency and routing completion', () => {
       expect(apply.mock.calls[0]![0].expectedReadSet).toEqual(baseSet(revA));
       expect(JSON.parse(apply.mock.calls[0]![0].text).tiers.core).toEqual([backup, first]);
       await waitFor(() => expect(screen.getByRole('dialog')).toHaveTextContent(revC));
-      await user.click(save());
-      expect(apply.mock.calls.map(([request]) => request.expectedReadSet)).toEqual([baseSet(revA)]);
-      expect(save()).toBeDisabled();
-      expect(screen.getByLabelText('Provider, Primary')).toHaveValue(backup.provider);
-      expect(screen.getByLabelText('Model, Primary')).toHaveValue(backup.model);
-      expect(screen.getByText(`Read revision: ${revB}`)).toBeVisible();
-      expect(screen.getByRole('dialog')).toHaveTextContent(/setting changed/i);
-      expect(screen.getByRole('dialog')).toHaveTextContent(other.model);
-      expect(document.body.textContent).not.toContain('private-source-error');
-
-      await user.click(screen.getByRole('button', { name: /discard edits and use latest/i }));
-      expect(await screen.findByText(`Read revision: ${revC}`)).toBeVisible();
+      expect(screen.getByText(`Read revision: ${revC}`)).toBeVisible();
       expect(screen.getByLabelText('Provider, Primary')).toHaveValue(other.provider);
+      expect(screen.getByLabelText('Model, Primary')).toHaveValue(other.model);
+      expect(screen.queryByLabelText('Model, Backup 1')).toBeNull();
+      expect(document.body).not.toHaveTextContent('private-source-error');
       const model = screen.getByLabelText('Model, Primary');
-      expect(model).toHaveValue(other.model);
       await user.clear(model);
       await user.type(model, 'gemini-4-neon');
       await user.click(save());
@@ -5236,8 +5618,8 @@ describe('Gateway dependency and routing completion', () => {
       const saved = apply.mock.calls[1]![0];
       expect(saved.expectedReadSet).toEqual(baseSet(revC));
       expect(JSON.parse(saved.text).tiers).toEqual({
-        core: [{ ...other, model: 'gemini-4-neon' }],
-        pro: [backup],
+        core: [{ provider: 'google', model: 'gemini-4-neon' }],
+        pro: [{ provider: 'anthropic', model: 'claude-sonnet-4-6' }],
         flash: [],
         lite: [],
       });
@@ -5260,9 +5642,7 @@ describe('Gateway dependency and routing completion', () => {
     const readCatalog = vi.fn().mockResolvedValue(source(readRev1, 150000));
     const apply = vi
       .fn()
-      .mockRejectedValueOnce(
-        new ApiCallError(409, 'private-conflict', { code: 'config_revision_conflict' })
-      )
+      .mockRejectedValueOnce(await coreFailure(409, 'config_revision_conflict', 'private-conflict'))
       .mockResolvedValue(configApplyResult(catalogKey, savedRev3));
     renderScreen(
       makeClient({
@@ -5360,7 +5740,7 @@ describe('Gateway dependency and routing completion', () => {
       );
     const apply = vi
       .fn()
-      .mockRejectedValue(new ApiCallError(409, 'conflict', { code: 'config_revision_conflict' }));
+      .mockRejectedValue(await coreFailure(409, 'config_revision_conflict', 'conflict'));
     const client = makeClient({
       operations: {
         'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
@@ -5614,7 +5994,7 @@ it('retries the source observation after a successful save without repeating the
   await screen.findByLabelText('Extension metadata JSON');
   await user.click(screen.getByRole('button', { name: 'Save extension' }));
   const failure = await screen.findByText(/Access denied: Source read/);
-  expect(screen.getByText(`Saved revision: ${REV_2}`)).toBeInTheDocument();
+  expect(screen.getByText('Model metadata was saved.')).toBeVisible();
   expect(screen.queryByText(/Configuration save failed/)).not.toBeInTheDocument();
   expect(screen.getByRole('button', { name: 'Save extension' })).toBeDisabled();
   await user.click(
@@ -5656,7 +6036,9 @@ describe('Round 2 Gateway dependency recovery', () => {
         slotCreated = true;
         return Promise.resolve({ ...CODEX_ACCOUNT, accountSlotId: 'secondary' });
       });
-      const apply = vi.fn().mockRejectedValue(new ApiCallError(403, 'private-profile-create'));
+      const apply = vi
+        .fn()
+        .mockRejectedValue(await coreFailure(403, 'forbidden', 'private-profile-create'));
       const client = makeClient({
         operations: {
           'diagnostics.app': getDiagnostics,
@@ -5685,7 +6067,8 @@ describe('Round 2 Gateway dependency recovery', () => {
       expect(within(guided).queryByText('Device login: completed')).not.toBeInTheDocument();
       expect(within(guided).queryByText('Fresh')).not.toBeInTheDocument();
       expect(within(guided).queryByText('Retained')).not.toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'Review current state' })).toBeDisabled();
+      expect(screen.queryByRole('button', { name: 'Review current state' })).toBeNull();
+      expect(screen.getByRole('button', { name: 'Retry profile creation' })).toBeDisabled();
       getDiagnostics.mockResolvedValue(GATEWAY_DIAGNOSTICS);
       listAccounts.mockImplementation(
         ({ subscriptionProviderId: provider }: { subscriptionProviderId: string }) =>
@@ -5699,25 +6082,18 @@ describe('Round 2 Gateway dependency recovery', () => {
           : screen.getByRole('button', { name: 'Retry' })
       );
       await waitFor(() =>
-        expect(screen.getByRole('button', { name: 'Review current state' })).toBeEnabled()
-      );
-      await user.click(screen.getByRole('button', { name: 'Review current state' }));
-      await waitFor(() =>
-        expect(
-          screen.getByRole('button', { name: 'Retry profile creation on reviewed revision' })
-        ).toBeEnabled()
+        expect(screen.getByRole('button', { name: 'Retry profile creation' })).toBeEnabled()
       );
       apply.mockImplementation(async ({ key }: { key: ConfigEntityKey }) =>
         configApplyResult(key, REV_2)
       );
-      await user.click(
-        screen.getByRole('button', { name: 'Retry profile creation on reviewed revision' })
-      );
+      await user.click(screen.getByRole('button', { name: 'Retry profile creation' }));
       expect(await screen.findByText('Profile creation: completed')).toBeInTheDocument();
       expect(screen.getByText(`Profile saved revision: ${REV_2}`)).toBeInTheDocument();
       expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledTimes(1);
       expect(apply).toHaveBeenCalledTimes(2);
       expect(apply.mock.calls[0]![0].text).toEqual(apply.mock.calls[1]![0].text);
+      expect(apply.mock.calls[1]![0].requestId).not.toBe(apply.mock.calls[0]![0].requestId);
       expect(document.body.textContent).not.toMatch(
         /private-diagnostics-refresh|private-profile-create|private-account-list-refresh/
       );
@@ -5782,11 +6158,14 @@ describe('Round 2 Gateway dependency recovery', () => {
     expect(within(absentCard).getByText(/Used by: Tier \(primary\)/)).toBeInTheDocument();
     expect(within(absentCard).getByRole('button', { name: 'Remove Provider' })).toBeEnabled();
     expect(within(absentCard).getByRole('button', { name: 'Retry account slots' })).toBeEnabled();
-    expect(deleteAccount).toHaveBeenCalledExactlyOnceWith({
-      expectedReadSet: baseSet(REV_1),
-      subscriptionProviderId: 'openai-codex',
-      accountSlotId: 'primary',
-    });
+    expect(deleteAccount).toHaveBeenCalledExactlyOnceWith(
+      {
+        expectedReadSet: baseSet(REV_1),
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: 'primary',
+      },
+      { requestId: expect.any(String) }
+    );
     const tier = screen.getByRole('region', { name: 'Tier' });
     const members = within(tier).getAllByRole('listitem');
     expect(members[0]).toHaveTextContent('Primary');

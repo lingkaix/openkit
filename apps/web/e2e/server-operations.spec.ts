@@ -102,7 +102,10 @@ test('does not probe tokens when data-root backup opens and rechecks app update 
   }
 
   await page.route('**/api/app/operations/backup.create', (route) =>
-    route.fulfill({ status: 403, json: { error: 'forbidden', message: 'Access denied.' } })
+    route.fulfill({
+      status: 403,
+      json: { protocolVersion: '1', code: 'forbidden', message: 'Access denied.' },
+    })
   );
   await page.getByRole('link', { name: 'Deployment data-root backup', exact: true }).click();
   await page.getByRole('button', { name: 'Create backup', exact: true }).click();

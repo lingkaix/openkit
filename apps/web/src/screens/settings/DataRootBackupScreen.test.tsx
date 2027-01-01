@@ -1,10 +1,13 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
+import { readSentChanges } from '../../app/sent-change';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveChange, lookLabel, repeatLabel, unknownOutcome } from '../../test/sent-change';
 
 const POISON = '/private/backup/okt_FAKE_6e09';
 const BACKUP_ID = 'drb_00000000-0000-76fe-b8e8-0165f027791b';
@@ -70,7 +73,10 @@ describe('Deployment data-root backup', () => {
     expect(screen.getByRole('button', { name: 'Verify backup' })).toBeDisabled();
     await userEvent.click(create);
     expect(await screen.findByText('Backup created')).toBeInTheDocument();
-    expect(client.operations['backup.create']).toHaveBeenCalledExactlyOnceWith({});
+    expect(client.operations['backup.create']).toHaveBeenCalledExactlyOnceWith(
+      {},
+      { requestId: expect.any(String) }
+    );
     expect(screen.getByDisplayValue(BACKUP_ID)).toBeInTheDocument();
     for (const value of [
       'hot',
@@ -132,7 +138,7 @@ describe('Deployment data-root backup', () => {
     async (status) => {
       const client = makeClient();
       vi.mocked(client.operations['backup.create']).mockRejectedValueOnce(
-        new ApiCallError(status, POISON)
+        await coreFailure(status, status === 401 ? 'unauthorized' : 'forbidden', POISON)
       );
       const { container } = renderScreen(client);
       await userEvent.click(await screen.findByRole('button', { name: 'Create backup' }));
@@ -152,7 +158,9 @@ describe('Deployment data-root backup', () => {
       const { container } = renderScreen(client);
       await userEvent.click(await screen.findByRole('button', { name: 'Create backup' }));
       await screen.findByText('Backup created');
-      vi.mocked(client.operations[method]).mockRejectedValueOnce(new ApiCallError(403, POISON));
+      vi.mocked(client.operations[method]).mockRejectedValueOnce(
+        await coreFailure(403, 'forbidden', POISON)
+      );
       await userEvent.click(
         screen.getByRole('button', {
           name: method === 'backup.create' ? 'Create backup' : 'Verify backup',
@@ -177,7 +185,7 @@ describe('Deployment data-root backup', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Create backup' }));
     await screen.findByText('Backup created');
     vi.mocked(client.operations['backup.create']).mockRejectedValueOnce(
-      new ApiCallError(401, POISON)
+      await coreFailure(401, 'unauthorized', POISON)
     );
     await userEvent.click(screen.getByRole('button', { name: 'Create backup' }));
     expect(await screen.findByText('Access denied')).toBeInTheDocument();
@@ -217,12 +225,12 @@ describe('Deployment data-root backup', () => {
     const { queryClient } = renderScreen(client);
     await screen.findByRole('button', { name: 'Create backup' });
     vi.mocked(client.operations['backup.create']).mockRejectedValueOnce(
-      new ApiCallError(403, POISON, { details: POISON })
+      await coreFailure(403, 'forbidden', POISON, POISON)
     );
     await userEvent.click(screen.getByRole('button', { name: 'Create backup' }));
     await screen.findByText('Access denied');
     vi.mocked(client.operations['backup.create']).mockRejectedValueOnce(
-      new ApiCallError(403, POISON, { details: POISON })
+      await coreFailure(403, 'forbidden', POISON, POISON)
     );
     await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
     await userEvent.click(await screen.findByRole('button', { name: 'Create backup' }));
@@ -257,16 +265,25 @@ describe('Deployment data-root backup', () => {
     ).not.toContain(POISON);
   });
 
-  it('uses a safe retryable error without automatically repeating create', async () => {
+  it('leaves an unanswered backup without repeating it and starts a fresh backup on request', async () => {
     const client = makeClient();
-    vi.mocked(client.operations['backup.create']).mockRejectedValueOnce(new Error(POISON));
+    const create = vi.mocked(client.operations['backup.create']);
+    create.mockRejectedValueOnce(new TypeError(POISON));
     const { container } = renderScreen(client);
     await userEvent.click(await screen.findByRole('button', { name: 'Create backup' }));
-    expect(await screen.findByRole('button', { name: 'Try again' })).toBeInTheDocument();
+    await screen.findByText(unknownOutcome.backup);
     expect(container.innerHTML).not.toContain(POISON);
-    await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
-    expect(client.operations['backup.create']).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(readSentChanges(client))).not.toContain(POISON);
+    for (const name of ['Try again', repeatLabel, lookLabel])
+      expect(screen.queryByRole('button', { name })).toBeNull();
+    expect(create).toHaveBeenCalledExactlyOnceWith({}, { requestId: expect.any(String) });
+    const first = create.mock.calls[0]![1]?.requestId;
+    await leaveChange(userEvent);
+    expect(create).toHaveBeenCalledOnce();
     await userEvent.click(screen.getByRole('button', { name: 'Create backup' }));
-    expect(await screen.findByText('Backup created')).toBeInTheDocument();
+    await screen.findByText('Backup created');
+    expect(create).toHaveBeenCalledTimes(2);
+    expect(create.mock.calls[1]).toEqual([{}, { requestId: expect.any(String) }]);
+    expect(create.mock.calls[1]![1]?.requestId).not.toBe(first);
   });
 });

@@ -226,6 +226,8 @@ export function MyChannelsDialog({
   blocked,
   onEnter,
   onReview,
+  comparison,
+  blocker,
   onCloseAndReSetup,
   onCancel,
   onSend,
@@ -240,6 +242,8 @@ export function MyChannelsDialog({
   /** Why nothing can be sent now, or null. */
   readonly blocked: ReactNode;
   readonly onEnter: (change: Entered) => void;
+  readonly comparison: ReactNode;
+  readonly blocker: ReactNode;
   readonly onReview: () => void;
   readonly onCloseAndReSetup?: () => void;
   readonly onCancel: () => void;
@@ -251,7 +255,7 @@ export function MyChannelsDialog({
   const now = basisOf(target, view);
   const gone = now === null;
   const changed = !gone && now !== basis;
-  const frozen = sending || gone || changed || blocked !== null;
+  const frozen = sending || gone || changed || blocked !== null || Boolean(comparison || blocker);
   const pairTarget = isPairDialogTarget(target);
   const canCloseAndReSetup =
     pendingMessages != null &&
@@ -289,14 +293,18 @@ export function MyChannelsDialog({
             variant="notice"
             message="This changed while you were looking. Below is what is true now, with your entries kept beside it."
             action={
-              <Button variant="secondary" size="sm" onPress={onReview}>
-                Review again
-              </Button>
+              comparison ? undefined : (
+                <Button variant="secondary" size="sm" onPress={onReview}>
+                  Review again
+                </Button>
+              )
             }
           />
         ) : (
           blocked
         )}
+        {comparison}
+        {blocker}
         {pendingMessages ? (
           <InlineAlert
             message={pendingMessages.message}
@@ -569,9 +577,7 @@ function InsideFields({
       <RadioGroup
         label="Workspaces included"
         value={scope}
-        onChange={(value) =>
-          onEnter({ scope: value === 'all' ? 'all' : 'selected', workspaces: chosen })
-        }
+        onChange={(value) => onEnter({ scope: value === 'all' ? 'all' : 'selected' })}
         isDisabled={frozen}
         items={[
           { id: 'all', label: 'All my Workspaces' },

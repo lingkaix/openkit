@@ -1,9 +1,12 @@
 import type { OperationInput } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
-import { useQuery } from '@tanstack/react-query';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { held, useChangeResult, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -30,7 +33,7 @@ import {
   activationAfterAnswer,
   activationAfterFailure,
   activationBlocker,
-  activationWhileSending,
+  type ConfirmedStep,
   type ConnectorDeclaration,
   createInitialActivationState,
   currentSelectionFromInspect,
@@ -47,13 +50,16 @@ import {
   projectConnectorPreview,
   proposalCheckResult,
   reconcileActivationFromLiveState,
+  SECRET_UNCONFIRMED,
   type SelectedAudiences,
   STEP_LABELS,
   STEP_ORDER,
   safeOperationMessage,
   shortDigest,
+  validateStage,
 } from './outside-systems-model';
 import { redactSecretShapedText } from './secret-safe';
+import { useRecipient } from './setting-forms';
 
 const CONNECTION_ID_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 
@@ -103,7 +109,7 @@ interface CheckedReview {
 }
 
 function stepTone(
-  status: ActivationStepStatus
+  status: ActivationStepStatus | 'running' | 'unknown'
 ): 'neutral' | 'informative' | 'positive' | 'notice' | 'negative' {
   switch (status) {
     case 'saved':
@@ -119,7 +125,7 @@ function stepTone(
   }
 }
 
-function stepLabel(status: ActivationStepStatus): string {
+function stepLabel(status: ActivationStepStatus | 'running' | 'unknown'): string {
   switch (status) {
     case 'saved':
       return 'Saved';
@@ -230,46 +236,6 @@ function connectionToCheck(
   };
 }
 
-/** The only place that sends a write of a review. */
-async function sendActivationRequest(
-  client: CoreClient,
-  request: ActivationRequest,
-  material: string
-): Promise<ActivationAnswer> {
-  const { operations } = client;
-  switch (request.step) {
-    case 'stage':
-      return {
-        ...request,
-        output: await operations['administration.connector-stage'](request.body),
-      };
-    case 'secret':
-      return {
-        ...request,
-        output: await operations['vault.server-mcp-secret-create']({ ...request.body, material }),
-      };
-    case 'grant':
-    case 'grant-workers':
-      return {
-        ...request,
-        output: await operations['vault.server-mcp-grant-create'](request.body),
-      };
-    case 'select':
-      return {
-        ...request,
-        output: await operations['administration.connector-select'](request.body),
-      };
-  }
-}
-
-/**
- * One review of a proposed outside system, from the proposal to the last step.
- *
- * Every input, check, request and answer of the review lives here and ends with this component.
- * Do not keep any of it in a module, in browser storage or under a shared query key:
- * a stop replaces this component, and that must leave nothing behind.
- * `onStop` is the only way out, and its arguments are all that a stop keeps.
- */
 export function OutsideSystemReview({
   initialProposalText,
   usedAddress,
@@ -280,7 +246,7 @@ export function OutsideSystemReview({
   readonly usedAddress: string | null;
   /** Names the reads to test while no proposal is checked. */
   readonly installedEntryId: string;
-  readonly onStop: (proposalText: string, systemName: string, step: ActivationStepKey) => void;
+  readonly onStop: (proposalText: string) => void;
 }) {
   const client = useCoreClient();
   const connection = useConnection();
@@ -360,20 +326,46 @@ export function OutsideSystemReview({
 
   const preview = review?.preview ?? null;
   const activation = review?.activation ?? null;
+  const changes = useSentChanges(client);
+  const cache = useQueryClient();
+  const recipient = useRecipient(review?.id);
+  const change = changes
+    .read()
+    .findLast((s) => s.home === 'connector-review' && s.reference === preview?.entryId && held(s));
+  const context = change?.context as
+    | { instance: string; step: ActivationStepKey; check: number }
+    | undefined;
+  function finishRepeated(answer: ConfirmedStep, id: string) {
+    if (
+      change?.phase === 'sending' ||
+      context?.instance !== instance ||
+      context.check !== review?.id ||
+      context.step !== answer.step
+    )
+      return;
+    updateReview((current) => ({
+      ...current,
+      activation: current.activation ? activationAfterAnswer(current.activation, answer, id) : null,
+    }));
+    if (answer.step === 'select') {
+      restartReadTest();
+      setReadWorkspaceId(choices.workspaceIds[0] ?? '');
+      void installed.refetch();
+    }
+  }
+  useChangeResult(changes, change?.key, 'administration.connector-stage', (s, output) => {
+    if (output) finishRepeated({ step: 'stage', output }, s.requestId);
+  });
+  useChangeResult(changes, change?.key, 'administration.connector-select', (s, output) => {
+    if (output && activation?.pendingSelection)
+      finishRepeated({ step: 'select', body: activation.pendingSelection, output }, s.requestId);
+  });
+  const openStep = held(change) && context?.instance === instance ? context.step : undefined;
+  const runningStep = change?.phase === 'sending' ? openStep : undefined;
+  const unknownStep = runningStep ? undefined : openStep;
   const needsSecret = preview !== null && preview.authentication.kind !== 'none';
   const changedSinceCheck = review !== null && review.source !== source;
   const selectedSecretId = activation?.secretReferenceId ?? '';
-  const unknownStep =
-    activation && STEP_ORDER.find((key) => activation.steps[key].status === 'unknown');
-  const runningStep =
-    activation && STEP_ORDER.find((key) => activation.steps[key].status === 'running');
-  /** The step whose request has no answer yet. It locks the whole form. */
-  const openStep = unknownStep ?? runningStep;
-  const canRepeat =
-    Boolean(unknownStep) &&
-    Boolean(activation?.sentRequest) &&
-    Boolean(activation?.inspection) &&
-    (!activation?.staleReason || (unknownStep !== 'grant' && unknownStep !== 'grant-workers'));
   const sourceLocked = connection.failed || busy !== null || Boolean(openStep);
   const completed = isActivationComplete(activation);
   const inputsLocked =
@@ -420,6 +412,18 @@ export function OutsideSystemReview({
   /** The only way to change the proposal. The new object ends the validity of every earlier check. */
   function editSource(patch: Partial<ProposalSource>, notice: string | null = null) {
     checkTurnRef.current += 1;
+    // A previous check may explain why activation is disabled. It grants no
+    // authority. The next check replaces the card and clears its secret input.
+    setReview((current) =>
+      current?.maySend
+        ? {
+            ...current,
+            maySend: false,
+            confirmed: NOT_CONFIRMED,
+            hasSecretInput: false,
+          }
+        : current
+    );
     setBusy((current) => (current === 'check' ? null : current));
     setSource((current) => ({ ...current, ...patch }));
     setSourceNotice(notice);
@@ -760,6 +764,7 @@ export function OutsideSystemReview({
       const compared = reconcileActivationFromLiveState(state, {
         ...chosen,
         ...live,
+        pendingStep: openStep,
         preview: projectConnectorPreview(answer, {
           currentSelection: currentSelectionFromInspect(live.inspect),
         }),
@@ -785,61 +790,232 @@ export function OutsideSystemReview({
     if (!review || !activation || busy !== null) return;
     setBusy('compare');
     try {
-      await compareWithServer(review, activation);
+      const inspected = await compareWithServer(review, activation);
+      if (openStep && !inspected) throw new Error('Could not check this system.');
       await Promise.all([savedSecrets.refetch(), installed.refetch()]);
     } finally {
       setBusy((current) => (current === 'compare' ? null : current));
     }
   }
 
-  /**
-   * The only way to send a write, first or again. It applies the answer.
-   * Returns the next state only when the step is saved.
-   */
   async function deliver(
     state: ActivationRunState,
-    request: ActivationRequest,
-    repeat: boolean
+    request: ActivationRequest
   ): Promise<ActivationRunState | null> {
-    if (!aliveRef.current || !review) return null;
+    if (
+      !aliveRef.current ||
+      !review?.maySend ||
+      review.source !== source ||
+      review.id !== checkTurnRef.current
+    )
+      return null;
     if (!SERVER_REFUSES_OLD_REVIEW.has(request.step)) {
       const compared = await compareWithServer(review, state);
       if (!compared || compared.staleReason) return null;
       state = compared;
     }
-    const material = request.step === 'secret' ? (secretInputRef.current?.value ?? '') : '';
-    if (request.step === 'secret') {
-      clearSecretField();
-      if (!material) {
-        setActivationError('Enter the secret value to store it in the Server Vault.');
-        return null;
+    if (request.step === 'select') {
+      state = { ...state, pendingSelection: request.body };
+      showActivation(state);
+    }
+    let next: ActivationRunState | null = null;
+    const target = {
+      instance,
+      step: request.step,
+      entryId: review.preview.entryId,
+      check: review.id,
+    };
+    const snapshot = { values: {}, revision: state.observedReadSet };
+    const common = {
+      home: () => 'connector-review',
+      reference: () => target.entryId,
+      identity: () => [
+        instance,
+        String(review.id),
+        state.proposalDigest,
+        state.declarationDigest,
+        target.entryId,
+        request.step,
+      ],
+      labels: {},
+      context: () => target,
+      things: () => [['connector', target.entryId]],
+      refresh: async () => {},
+    };
+    const live = {
+      signal: recipient(),
+      refused: (error: unknown) => {
+        if (!aliveRef.current) return;
+        showActivation(activationAfterFailure(state, request.step, error));
+        clearSecretField();
+      },
+    };
+    function saved(answer: ActivationAnswer, id: string) {
+      if (!aliveRef.current) return;
+      const confirmed = activationAfterAnswer(state, answer, id);
+      next = confirmed;
+      // An exact repeat can confirm an earlier step after Look again found a newer selection.
+      // Keep that inspection and its review requirement for every subsequent step.
+      updateReview((current) => ({
+        ...current,
+        activation:
+          current.activation && current.activation !== state
+            ? activationAfterAnswer(current.activation, answer, id)
+            : confirmed,
+      }));
+      if (answer.step === 'select') {
+        restartReadTest();
+        setReadWorkspaceId(choices.workspaceIds[0] ?? '');
+        void installed.refetch();
+      } else if (answer.step !== 'stage') void savedSecrets.refetch();
+    }
+    switch (request.step) {
+      case 'stage': {
+        const definition = defineForm<
+          typeof target & { body: typeof request.body },
+          Record<never, never>,
+          typeof state.observedReadSet
+        >()({
+          ...common,
+          input: (checked) => checked.body,
+          id: 'administration.connector-stage',
+          operation: 'administration.connector-stage',
+          words: 'the definition was saved',
+          validate: (output) => validateStage(state, { ...request, output }),
+        });
+        const form = changes.forms.bind(
+          definition,
+          { ...target, body: request.body },
+          snapshot,
+          cache
+        );
+        if (!form.send) {
+          setActivationError('Check the current Server settings before continuing.');
+          return null;
+        }
+        await form.send(undefined, {
+          ...live,
+          confirmed: (output, id) => saved({ ...request, output }, id),
+        });
+        break;
+      }
+      case 'secret': {
+        const material = secretInputRef.current?.value;
+        clearSecretField();
+        if (!material) {
+          setActivationError('Enter the secret value to store it in the Server Vault.');
+          return null;
+        }
+        const definition = defineForm<
+          typeof target & { body: typeof request.body },
+          Record<never, never>,
+          typeof state.observedReadSet
+        >()({
+          ...common,
+          input: (checked) => checked.body,
+          id: 'vault.server-mcp-secret-create',
+          operation: 'vault.server-mcp-secret-create',
+          words: 'the secret was saved',
+          things: () => [...common.things(), ['vault', 'server', 'create']],
+        });
+        const form = changes.forms.bind(
+          definition,
+          { ...target, body: request.body },
+          snapshot,
+          cache
+        );
+        if (!form.send) {
+          setActivationError('Check the current Server settings before continuing.');
+          return null;
+        }
+        await form.send(material, {
+          ...live,
+          confirmed: (output, id) => saved({ ...request, output }, id),
+        });
+
+        break;
+      }
+      case 'grant':
+      case 'grant-workers': {
+        const definition = defineForm<
+          typeof target & { body: typeof request.body },
+          Record<never, never>,
+          typeof state.observedReadSet
+        >()({
+          ...common,
+          input: (checked) => checked.body,
+          id: 'vault.server-mcp-grant-create',
+          operation: 'vault.server-mcp-grant-create',
+          words:
+            request.step === 'grant'
+              ? 'permission for people and their agents was saved'
+              : 'permission for Workers was saved',
+          things: () => [
+            ...common.things(),
+            ['vault', 'server', request.body.referenceId, request.step],
+          ],
+        });
+        const form = changes.forms.bind(
+          definition,
+          { ...target, body: request.body },
+          snapshot,
+          cache
+        );
+        if (!form.send) {
+          setActivationError('Check the current Server settings before continuing.');
+          return null;
+        }
+        await form.send(undefined, {
+          ...live,
+          confirmed: (output, id) => saved({ ...request, output }, id),
+        });
+
+        break;
+      }
+      case 'select': {
+        const definition = defineForm<
+          typeof target & { body: typeof request.body },
+          Record<never, never>,
+          typeof state.observedReadSet
+        >()({
+          ...common,
+          input: (checked) => checked.body,
+          id: 'administration.connector-select',
+          operation: 'administration.connector-select',
+          words: 'the system was turned on',
+        });
+        const form = changes.forms.bind(
+          definition,
+          { ...target, body: request.body },
+          snapshot,
+          cache
+        );
+        if (!form.send) {
+          setActivationError('Check the current Server settings before continuing.');
+          return null;
+        }
+        await form.send(undefined, {
+          ...live,
+          confirmed: (output, id) => saved({ ...request, output }, id),
+        });
+        break;
       }
     }
-    const sending = activationWhileSending(state, request, repeat);
-    showActivation(sending);
-    let next: ActivationRunState;
-    try {
-      next = activationAfterAnswer(sending, await sendActivationRequest(client, request, material));
-    } catch (error) {
-      next = activationAfterFailure(sending, request.step, error, repeat);
-    }
-    if (!aliveRef.current) return null;
-    showActivation(next);
-    if (request.step === 'secret' || request.step.startsWith('grant')) void savedSecrets.refetch();
-    if (next.steps[request.step].status !== 'saved') {
-      clearSecretField();
-      return null;
-    }
-    if (request.step === 'select') {
-      restartReadTest();
-      setReadWorkspaceId(choices.workspaceIds[0] ?? '');
-      void installed.refetch();
-    }
+    // A later repeat answers this step only. The next one needs a fresh press.
+    if (!next) clearSecretField();
     return next;
   }
 
   async function handleTurnOn() {
-    if (!review?.maySend || !activation || busy !== null || blocker) return;
+    if (
+      !review?.maySend ||
+      review.id !== checkTurnRef.current ||
+      changedSinceCheck ||
+      !activation ||
+      busy !== null ||
+      blocker
+    )
+      return;
     loadTurnRef.current += 1;
     setSourceNotice(null);
     setActivationError(null);
@@ -847,22 +1023,10 @@ export function OutsideSystemReview({
     try {
       let state: ActivationRunState | null = activation;
       while (state) {
-        const request = nextActivationRequest(state, chosenConnection(review), createRequestId());
+        const request = nextActivationRequest(state, chosenConnection(review));
         if (!request) return;
-        state = await deliver(state, request, false);
+        state = await deliver(state, request);
       }
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleRepeat() {
-    if (!review || !activation?.sentRequest || !canRepeat || busy !== null) return;
-    if (connection.failed) return;
-    setBusy('send');
-    try {
-      const state = await deliver(activation, activation.sentRequest, true);
-      if (state) await compareWithServer(review, state);
     } finally {
       setBusy(null);
     }
@@ -1197,6 +1361,12 @@ export function OutsideSystemReview({
                 activation.steps['grant-workers'].status !== 'not-needed'
             ).map((stepKey) => {
               const record = activation.steps[stepKey];
+              const shown =
+                stepKey === runningStep
+                  ? 'running'
+                  : stepKey === unknownStep
+                    ? 'unknown'
+                    : record.status;
               return (
                 <ListRow key={stepKey} className="flex-wrap">
                   <div className="min-w-0 flex-1">
@@ -1205,10 +1375,10 @@ export function OutsideSystemReview({
                       <p className="text-xs text-fg-muted">{record.detail}</p>
                     ) : null}
                   </div>
-                  <StatusLight tone={stepTone(record.status)} size="sm">
+                  <StatusLight tone={stepTone(shown)} size="sm">
                     {record.status === 'saved' && !record.requestId
                       ? 'Already present'
-                      : stepLabel(record.status)}
+                      : stepLabel(shown)}
                   </StatusLight>
                 </ListRow>
               );
@@ -1238,50 +1408,16 @@ export function OutsideSystemReview({
               </p>
             </div>
           ) : null}
-          {unknownStep ? (
-            <InlineAlert
-              variant="notice"
-              title="Reply lost — check current state first"
-              message={
-                <div className="flex flex-col gap-2">
-                  <p className="break-all">Request ID: {activation.steps[unknownStep].requestId}</p>
-                  <p>
-                    Keep this ID. Current settings do not prove what happened to this request.
-                    Stopping does not cancel it or undo earlier steps.
-                  </p>
-                  {!activation.sentRequest ||
-                  ((unknownStep === 'grant' || unknownStep === 'grant-workers') &&
-                    activation.staleReason) ? (
-                    <p>
-                      Do not send another request. Ask a Server administrator to check this ID in
-                      Audit and inspect the system. In{' '}
-                      <Link className="text-accent underline" to="/settings/vault-admin">
-                        Vault administration
-                      </Link>
-                      , check for an unused secret or permission and revoke it if appropriate.
-                    </p>
-                  ) : canRepeat ? (
-                    <p>
-                      OpenKit may return the original result or apply the change now. No later step
-                      will run automatically.
-                    </p>
-                  ) : null}
-                  <div className="flex flex-wrap gap-2">
-                    {canRepeat ? (
-                      <Button
-                        variant="secondary"
-                        isDisabled={busy !== null || connection.failed}
-                        onPress={() => void handleRepeat()}
-                      >
-                        Send the same request again
-                      </Button>
-                    ) : null}
-                  </div>
-                </div>
-              }
+          {openStep ? (
+            <ChangeStatus
+              changes={changes}
+              state={change}
+              refresh={handleCheckCurrentState}
+              current={openStep === 'secret' ? <p>{SECRET_UNCONFIRMED}</p> : null}
+              allowRepeat={!connection.failed && !busy}
+              afterLeave={() => onStop(source.text)}
             />
           ) : null}
-
           {activation.staleReason ? (
             <InlineAlert
               variant="notice"
@@ -1310,24 +1446,18 @@ export function OutsideSystemReview({
           <div className="flex flex-wrap items-center gap-2">
             <Button
               variant={primaryAction === 'activate' ? 'accent' : 'secondary'}
-              isDisabled={!review.maySend || Boolean(blocker) || busy !== null}
+              isDisabled={!review.maySend || held(change) || Boolean(blocker) || busy !== null}
               onPress={() => void handleTurnOn()}
             >
               {runningStep ? 'Turning on…' : 'Turn on outside system'}
             </Button>
-            <Button
-              variant={primaryAction === 'compare' ? 'accent' : 'secondary'}
-              isDisabled={connection.failed || busy !== null || changedSinceCheck}
-              onPress={() => void handleCheckCurrentState()}
-            >
-              {busy === 'compare' ? 'Checking current state…' : 'Check current state'}
-            </Button>
-            {openStep ? (
+            {!openStep ? (
               <Button
-                variant="secondary"
-                onPress={() => onStop(source.text, preview.entryId, openStep)}
+                variant={primaryAction === 'compare' ? 'accent' : 'secondary'}
+                isDisabled={connection.failed || busy !== null || changedSinceCheck}
+                onPress={() => void handleCheckCurrentState()}
               >
-                Stop with outcome unknown
+                {busy === 'compare' ? 'Checking current state…' : 'Check current state'}
               </Button>
             ) : null}
           </div>

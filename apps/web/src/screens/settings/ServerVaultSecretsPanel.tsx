@@ -2,15 +2,21 @@ import {
   NarrowWorkspaceVaultGrantRequestSchema,
   type OperationInput,
 } from '@openkit/app-api-schemas';
-import { ApiCallError, createRequestId } from '@openkit/core-client';
-import { useMutation, useQuery } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { ApiCallError } from '@openkit/core-client';
+import type { QueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { BlockedBy } from '../../app/DraftConflictNotice';
+import { currentList, held, useSentChanges } from '../../app/sent-change';
 import { Button, Card, InlineAlert, Picker, Skeleton, Switch, TextField } from '../../primitives';
 import { refusedSecretVersion } from './outside-systems-model';
 import { redactSecretShapedText } from './secret-safe';
 import { type AccountConfirmation, serverSecretConnections } from './server-secret-connections';
+import { useRecipient } from './setting-forms';
 import {
   referenceChoices,
   useVaultAgents,
@@ -30,31 +36,17 @@ function safeFailure(error: unknown) {
   );
 }
 
+export const serverVaultHome = 'server-mcp-vault';
+
 /** Operate the existing Server shared-MCP Vault family without retaining material in server-state caches. */
 export function ServerVaultSecretsPanel() {
   const client = useCoreClient();
   const { failed: disconnected } = useConnection();
   const [material, setMaterial] = useState('');
-  const hold = useRef<string | null>(null);
-  const [rotating, setRotating] = useState<{
-    referenceId: string;
-    expectedVersion: number;
-    activeGrantCount: number;
-    connections: AccountConfirmation[];
-  } | null>(null);
-  const [confirmed, setConfirmed] = useState<string[]>([]);
   const [rotationPhase, setRotationPhase] = useState<'review' | 'save' | null>(null);
-  const [uncertainRequest, setUncertainRequest] = useState<string | null>(null);
   const [ended, setEnded] = useState<string[] | null | undefined>();
-  const [agentId, setAgentId] = useState('');
-  const [capabilityId, setCapabilityId] = useState<'' | 'mcp.list-tools' | 'mcp.call-tool'>('');
-  const [expiresAt, setExpiresAt] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
-  const constraints: OperationInput<'vault.server-mcp-grant-narrow'>['constraints'] = {
-    ...(agentId.trim() ? { targetAgentId: agentId.trim() } : {}),
-    ...(capabilityId ? { targetCapabilityId: capabilityId } : {}),
-    ...(expiresAt.trim() ? { expiresAt: expiresAt.trim() } : {}),
-  };
+  const changes = useSentChanges(client);
   const inventory = useQuery({
     staleTime: 0,
     queryKey: ['settings', 'server-mcp-vault'],
@@ -125,72 +117,57 @@ export function ServerVaultSecretsPanel() {
       }
     },
   });
-  const mutation = useMutation({
-    mutationKey: ['vault-admin-secret', 'server-mcp'],
-    retry: false,
-    mutationFn: async (input: {
-      action: 'save' | 'revoke' | 'grant' | 'narrow' | 'revoke-grant';
-      id?: string;
-      constraints?: typeof constraints;
-    }) => {
-      const secret = hold.current;
-      hold.current = null;
-      try {
-        const requestId = createRequestId();
-        if (input.action === 'save') {
-          if (!secret) throw new Error('Secret input is required.');
-          await client.operations['vault.server-mcp-secret-create']({
-            requestId,
-            material: secret,
-          });
-        } else if (input.action === 'revoke')
-          await client.operations['vault.server-mcp-secret-revoke']({
-            requestId,
-            referenceId: input.id!,
-          });
-        else if (input.action === 'grant')
-          await client.operations['vault.server-mcp-grant-create']({
-            requestId,
-            referenceId: input.id!,
-            ...input.constraints,
-          });
-        else if (input.action === 'narrow')
-          await client.operations['vault.server-mcp-grant-narrow']({
-            requestId,
-            grantId: input.id!,
-            constraints: input.constraints ?? {},
-          });
-        else
-          await client.operations['vault.server-mcp-grant-revoke']({
-            requestId,
-            grantId: input.id!,
-          });
-        // Responses are discarded; only a whitelisted fresh inventory may enter TanStack caches.
-      } catch (error) {
-        throw safeFailure(error);
-      }
-    },
-    onMutate: () => {
-      setNotice(null);
-      setEnded(undefined);
-    },
-    onSuccess: async (_, input) => {
-      setRotating(null);
-      setNotice(
-        input.action === 'narrow'
-          ? 'Grant replaced. An authorized operator must explicitly bind the replacement through the administrator CLI.'
-          : 'Shared MCP Vault updated. An authorized operator can bind grants through the administrator CLI.'
-      );
-      await inventory.refetch();
-    },
-    onSettled: () => {
-      hold.current = null;
-      setMaterial('');
-    },
-  });
-  const denied = [inventory.error, mutation.error].some(
-    (error) => error instanceof ApiCallError && [401, 403].includes(error.status)
-  );
+  const queryClient = useQueryClient();
+  const workspaceId = 'server';
+  const scope = { workspaceId, referenceId: '', grantId: '' };
+  const base = {
+    values: initial,
+    revision: inventory.data
+      ? { references: inventory.data.references, grants: inventory.data.grants }
+      : undefined,
+  };
+  const form = changes.forms.bind(createSecret, scope, base, queryClient);
+  const rotation = changes.forms.bind(rotateSecret, scope, base, queryClient);
+  const grantForm = changes.forms.bind(createGrant, scope, base, queryClient);
+  const receive = useRecipient(form.key);
+  const states = changes.read().filter((s) => s.home === serverVaultHome);
+  const { rotating, confirmed } = rotation.values;
+  const panelLocked =
+    rotation.locked ||
+    form.locked ||
+    grantForm.locked ||
+    states.some((state) => state.operation === narrowGrant.operation && held(state));
+
+  function grantTarget(id: string) {
+    return {
+      workspaceId,
+      grantId: id,
+      referenceId: inventory.data?.grants.find((g) => g.grantId === id)?.vaultReferenceId ?? id,
+    };
+  }
+  const { agentId, capabilityId, expiresAt } = grantForm.values;
+  const edit = grantForm.edit;
+  const constraints: OperationInput<'vault.server-mcp-grant-narrow'>['constraints'] = {
+    ...(agentId.trim() ? { targetAgentId: agentId.trim() } : {}),
+    ...(capabilityId ? { targetCapabilityId: capabilityId } : {}),
+    ...(expiresAt.trim() ? { expiresAt: expiresAt.trim() } : {}),
+  };
+
+  const denied =
+    inventory.error instanceof ApiCallError && [401, 403].includes(inventory.error.status);
+  function command() {
+    setMaterial('');
+    setNotice(null);
+    setEnded(undefined);
+    return { signal: receive() };
+  }
+  function saved(narrow = false) {
+    setNotice(
+      narrow
+        ? 'Grant replaced. An authorized operator must explicitly bind the replacement through the administrator CLI.'
+        : 'Shared MCP Vault updated. An authorized operator can bind grants through the administrator CLI.'
+    );
+  }
   const selectionChanged =
     rotating !== null &&
     (!referenceChoices(inventory.data?.references ?? []).some(
@@ -199,17 +176,8 @@ export function ServerVaultSecretsPanel() {
       inventory.data?.references.find((item) => item.referenceId === rotating.referenceId)
         ?.currentVersion !== rotating.expectedVersion);
   useEffect(() => {
-    if (denied || inventory.isError || disconnected || selectionChanged) {
-      hold.current = null;
-      setMaterial('');
-    }
-  }, [denied, inventory.isError, disconnected, selectionChanged]);
-  useEffect(
-    () => () => {
-      hold.current = null;
-    },
-    []
-  );
+    if (inventory.isError || disconnected || selectionChanged) setMaterial('');
+  }, [inventory.isError, disconnected, selectionChanged]);
   const agents = useVaultAgents();
   const chosenAgent = agents.choices.find((item) => item.id === agentId);
   const grantBlocked = !!agentId && !chosenAgent;
@@ -218,15 +186,9 @@ export function ServerVaultSecretsPanel() {
     capabilityId || 'No new capability restriction',
     redactSecretShapedText(expiresAt) || 'No new expiry',
   ].join(' · ');
-  const busy = inventory.isFetching || mutation.isPending || rotationPhase !== null;
+  const busy = inventory.isFetching || panelLocked || rotationPhase !== null;
   const disabled =
-    selectionChanged ||
-    Boolean(uncertainRequest) ||
-    !inventory.isFetchedAfterMount ||
-    busy ||
-    disconnected ||
-    inventory.isError ||
-    mutation.isError;
+    selectionChanged || !inventory.isFetchedAfterMount || busy || disconnected || inventory.isError;
 
   async function reviewReplacement(referenceId: string) {
     const reference = inventory.data?.references.find(
@@ -234,7 +196,6 @@ export function ServerVaultSecretsPanel() {
     );
     if (disabled || !reference || !inventory.data) return;
     setRotationPhase('review');
-    setConfirmed([]);
     setMaterial('');
     setNotice(null);
     setEnded(undefined);
@@ -256,11 +217,25 @@ export function ServerVaultSecretsPanel() {
         client,
         new Set(active.map((grant) => grant.grantId))
       );
-      setRotating({
-        referenceId,
-        expectedVersion: reference.currentVersion,
-        activeGrantCount: active.length,
-        connections,
+      if (receive().aborted) return;
+      const reviewed = changes.forms.bind(
+        rotateSecret,
+        scope,
+        {
+          values: initial,
+          revision: { references: fresh.data.references, grants: fresh.data.grants },
+        },
+        queryClient
+      );
+      reviewed.discard();
+      reviewed.edit({
+        confirmed: [],
+        rotating: {
+          referenceId,
+          expectedVersion: reference.currentVersion,
+          activeGrantCount: active.length,
+          connections,
+        },
       });
     } catch {
       setNotice(
@@ -273,69 +248,56 @@ export function ServerVaultSecretsPanel() {
 
   async function replaceSecret() {
     if (!rotating || disabled || !material) return;
-    const requestId = createRequestId();
-    const { referenceId, expectedVersion, connections } = rotating;
-    const input = {
-      requestId,
-      referenceId,
-      expectedVersion,
-      material,
-      confirmedAccounts: connections.filter(({ grantId }) => confirmed.includes(grantId)),
-    };
-    setMaterial('');
-    setRotating(null);
-    setConfirmed([]);
+    const { referenceId } = rotating;
+    if (!rotation.send) return;
     setRotationPhase('save');
-    try {
-      // Do not put the value or the response in query or mutation state.
-      const result: { currentVersion: number; endedConnectorGrantIds?: unknown } =
-        await client.operations['vault.server-mcp-secret-rotate'](input);
-      const ids = result.endedConnectorGrantIds;
-      setNotice(`Secret replaced. Saved version ${result.currentVersion}.`);
-      const refreshed = await inventory.refetch();
-      if (!Array.isArray(ids) || !ids.every((id): id is string => typeof id === 'string')) {
-        setEnded(null);
-        return;
-      }
-      const related = refreshed.isSuccess
-        ? refreshed.data.grants.filter(
-            (grant) => grant.vaultReferenceId === referenceId && ids.includes(grant.grantId)
-          )
-        : [];
-      const bindings = await serverSecretConnections(
-        client,
-        new Set(related.map(({ grantId }) => grantId))
-      ).catch(() => []);
-      setEnded(
-        ids.map((id) => {
-          const target = bindings.find((binding) => binding.grantId === id)?.connectorTarget;
-          return target
-            ? `${target.entryId} · ${target.connection.connectionId} (${target.audience}) · ${id}`
-            : id;
-        })
-      );
-    } catch (error) {
-      const version = refusedSecretVersion(error);
-      if (version === null) {
-        setUncertainRequest(requestId);
-      } else {
-        setNotice(
-          `Someone else replaced this secret. The Server reported version ${version}. This request changed nothing. Review the current version before deciding again.`
+    await rotation.send(material, {
+      ...command(),
+      confirmed: async (result) => {
+        const ids = result.endedConnectorGrantIds;
+        setNotice(`Secret replaced. Saved version ${result.currentVersion}.`);
+        const refreshed = await inventory.refetch();
+        if (!Array.isArray(ids) || !ids.every((id): id is string => typeof id === 'string')) {
+          setEnded(null);
+          return;
+        }
+        const related = refreshed.isSuccess
+          ? refreshed.data.grants.filter(
+              (grant) => grant.vaultReferenceId === referenceId && ids.includes(grant.grantId)
+            )
+          : [];
+        const bindings = await serverSecretConnections(
+          client,
+          new Set(related.map(({ grantId }) => grantId))
+        ).catch(() => []);
+        setEnded(
+          ids.map((id) => {
+            const target = bindings.find((binding) => binding.grantId === id)?.connectorTarget;
+            return target
+              ? `${target.entryId} · ${target.connection.connectionId} (${target.audience}) · ${id}`
+              : id;
+          })
         );
-        await inventory.refetch();
-      }
-    } finally {
-      setRotationPhase(null);
-    }
+      },
+      refused: (error) => {
+        const version = refusedSecretVersion(error);
+        if (version !== null) {
+          setNotice(
+            `Someone else replaced this secret. The Server reported version ${version}. This request changed nothing. Review the current version before deciding again.`
+          );
+          void inventory.refetch();
+        }
+      },
+    });
+    setRotationPhase(null);
   }
   /** Refresh never repeats a material or grant mutation. */
   function refresh() {
-    hold.current = null;
     setMaterial('');
-    setRotating(null);
+    rotation.discard();
     setNotice(null);
     setEnded(undefined);
-    mutation.reset();
+
     void inventory.refetch();
   }
   /** Apply the existing target schema before retaining grant restrictions in a mutation. */
@@ -343,24 +305,37 @@ export function ServerVaultSecretsPanel() {
     if (disabled || grantBlocked) return;
     const parsed = NarrowWorkspaceVaultGrantRequestSchema.shape.constraints.safeParse(constraints);
     if (!parsed.success) {
-      hold.current = null;
       setMaterial('');
-      setAgentId('');
-      setExpiresAt('');
+      edit({ agentId: '', expiresAt: '' });
       setNotice('Grant restriction fields are invalid. Enter exact supported bounds only.');
       return;
     }
-    mutation.mutate({ action, id, constraints: parsed.data });
+    const grant =
+      action === 'grant'
+        ? changes.forms.bind(createGrant, { ...scope, referenceId: id }, base, queryClient)
+        : changes.forms.bind(
+            narrowGrant,
+            { ...grantTarget(id), constraints: parsed.data },
+            { values: {}, revision: null },
+            queryClient
+          );
+    void grant.send?.(undefined, {
+      ...command(),
+      confirmed: () => {
+        if (action === 'narrow') edit({ agentId: '', capabilityId: '', expiresAt: '' });
+        saved(action === 'narrow');
+      },
+    });
   }
   return (
-    <Card className="flex flex-col gap-4">
+    <Card className="flex flex-col gap-4" data-held={panelLocked}>
       <h2 className="text-lg font-heading text-fg">Shared MCP secrets</h2>
       <p className="text-sm text-fg-muted">
         Server-owned MCP credentials use Gateway-only visibility and Server lifetime. Grant issue
         does not configure delivery.
       </p>
       {inventory.isLoading ? <Skeleton lines={3} /> : null}
-      {inventory.isError || mutation.isError ? (
+      {inventory.isError ? (
         <InlineAlert message="Shared MCP Vault request failed. Refresh inventory before another action." />
       ) : null}
       {rotationPhase && !notice ? (
@@ -370,13 +345,17 @@ export function ServerVaultSecretsPanel() {
       ) : null}
       {selectionChanged ? <InlineAlert message={SECRET_CHANGED} /> : null}
       {notice ? <p role="status">{notice}</p> : null}
-      {uncertainRequest ? (
-        <InlineAlert
-          variant="notice"
-          title="Replacement outcome unknown"
-          message={`Request ID: ${uncertainRequest}. Do not send another replacement. Keep this ID for an administrator to check in Audit. Refresh shows current settings only.`}
+      <BlockedBy change={form.by ?? rotation.by ?? grantForm.by} />
+      {states.map((state) => (
+        <ChangeStatus
+          key={state.key}
+          changes={changes}
+          state={state}
+          refresh={() => inventory.refetch({ throwOnError: true })}
+          refused={state?.code === 'vault_version_conflict' && notice ? false : undefined}
+          current={state.looked ? <p>{currentList}</p> : null}
         />
-      ) : null}
+      ))}
       {ended !== undefined ? (
         <div role="status" className="flex flex-col gap-2 text-sm text-fg">
           {ended === null ? (
@@ -406,7 +385,11 @@ export function ServerVaultSecretsPanel() {
           ) : null}
         </div>
       ) : null}
-      <Button variant="secondary" isDisabled={busy} onPress={refresh}>
+      <Button
+        variant="secondary"
+        isDisabled={busy && !states.some((s) => s.phase === 'unknown')}
+        onPress={refresh}
+      >
         Refresh shared MCP secrets
       </Button>
       {denied ? (
@@ -440,9 +423,11 @@ export function ServerVaultSecretsPanel() {
                     isSelected={confirmed.includes(grantId)}
                     isDisabled={disabled}
                     onChange={(same) =>
-                      setConfirmed((ids) =>
-                        same ? [...ids, grantId] : ids.filter((id) => id !== grantId)
-                      )
+                      rotation.edit({
+                        confirmed: same
+                          ? [...confirmed, grantId]
+                          : confirmed.filter((id) => id !== grantId),
+                      })
                     }
                   >
                     Does the replacement still use account{' '}
@@ -469,16 +454,16 @@ export function ServerVaultSecretsPanel() {
               inventory.dataUpdatedAt,
             ])}
             label={rotating ? 'Save replacement' : 'Add shared MCP secret'}
-            disabled={disabled || !material || material.length > 65536}
+            disabled={
+              disabled || !(rotating ? rotation : form).send || !material || material.length > 65536
+            }
             onConfirm={() => {
               if (disabled || !material) return;
               if (rotating) {
                 void replaceSecret();
                 return;
               }
-              hold.current = material;
-              setMaterial('');
-              mutation.mutate({ action: 'save' });
+              void form.send?.(material, { ...command(), confirmed: () => saved() });
             }}
           >
             {rotating ? (
@@ -504,9 +489,8 @@ export function ServerVaultSecretsPanel() {
               variant="secondary"
               isDisabled={busy}
               onPress={() => {
-                setRotating(null);
+                rotation.discard();
                 setMaterial('');
-                hold.current = null;
               }}
             >
               Cancel shared MCP replacement
@@ -516,7 +500,7 @@ export function ServerVaultSecretsPanel() {
             label="Shared grant Agent"
             agents={agents}
             value={agentId}
-            onChange={setAgentId}
+            onChange={(agentId) => edit({ agentId })}
             disabled={disabled}
           />
           <Picker
@@ -529,13 +513,13 @@ export function ServerVaultSecretsPanel() {
             ]}
             isDisabled={disabled}
             onSelectionChange={(key) =>
-              setCapabilityId(key === 'mcp.list-tools' || key === 'mcp.call-tool' ? key : '')
+              edit({ capabilityId: key === 'mcp.list-tools' || key === 'mcp.call-tool' ? key : '' })
             }
           />
           <TextField
             label="Shared grant expiry (UTC)"
             value={expiresAt}
-            onChange={setExpiresAt}
+            onChange={(expiresAt) => edit({ expiresAt })}
             isDisabled={disabled}
           />
           <p>
@@ -550,14 +534,36 @@ export function ServerVaultSecretsPanel() {
               grants={inventory.data.grants}
               agents={agents}
               disabled={disabled || Boolean(rotating)}
+              withdrawalDisabled={(kind, id) =>
+                disconnected ||
+                inventory.isFetching ||
+                !inventory.isFetchedAfterMount ||
+                inventory.isError ||
+                (kind === 'secret'
+                  ? !changes.forms.bind(
+                      revokeSecret,
+                      { ...scope, referenceId: id },
+                      base,
+                      queryClient
+                    ).send
+                  : !changes.forms.bind(revokeGrant, grantTarget(id), base, queryClient).send)
+              }
               grantBlocked={grantBlocked}
               restrictions={restrictions}
               restricting={Object.keys(constraints).length > 0}
               onRotate={(id) => void reviewReplacement(id)}
-              onRevoke={(id) => mutation.mutate({ action: 'revoke', id })}
+              onRevoke={(id, label) =>
+                void changes.forms
+                  .bind(revokeSecret, { ...scope, referenceId: id, label }, base, queryClient)
+                  .send?.(undefined, { ...command(), confirmed: () => saved() })
+              }
               onGrant={(id) => changeGrant('grant', id)}
               onNarrow={(id) => changeGrant('narrow', id)}
-              onRevokeGrant={(id) => mutation.mutate({ action: 'revoke-grant', id })}
+              onRevokeGrant={(id, label) =>
+                void changes.forms
+                  .bind(revokeGrant, { ...grantTarget(id), label }, base, queryClient)
+                  .send?.(undefined, { ...command(), confirmed: () => saved() })
+              }
             />
           ) : null}
           <h3 className="font-bold text-fg">Shared MCP delivery evidence</h3>
@@ -578,3 +584,107 @@ export function ServerVaultSecretsPanel() {
     </Card>
   );
 }
+
+const initial = {
+  rotating: null as {
+    referenceId: string;
+    expectedVersion: number;
+    activeGrantCount: number;
+    connections: AccountConfirmation[];
+  } | null,
+  confirmed: [] as string[],
+  agentId: '',
+  capabilityId: '' as '' | 'mcp.list-tools' | 'mcp.call-tool',
+  expiresAt: '',
+};
+type Selection = { workspaceId: string; referenceId: string; grantId: string; label?: string };
+const defineVault = defineForm<Selection, typeof initial, unknown>();
+const common = {
+  id: 'server-mcp-secrets',
+  identity: (t: Selection) => [t.workspaceId],
+  home: () => serverVaultHome,
+  refusal: 'Shared MCP Vault request failed. Refresh inventory before another action.',
+  labels: {
+    rotating: 'Replacement',
+    confirmed: 'Accounts',
+    agentId: 'Agent',
+    capabilityId: 'Capability',
+    expiresAt: 'Expiry',
+  },
+  refresh: (cache: QueryClient) =>
+    cache.invalidateQueries({ queryKey: ['settings', 'server-mcp-vault'] }),
+};
+const root = (_t: Selection) => ['vault', 'server'];
+const secretThings = (t: Selection) => [[...root(t), t.referenceId]];
+const grantThings = (t: Selection) => [[...root(t), t.referenceId, t.grantId]];
+const createSecret = defineVault({
+  ...common,
+  operation: 'vault.server-mcp-secret-create',
+  words: 'the secret was saved',
+  things: secretThings,
+  input: () => ({}),
+});
+const rotateSecret = defineVault({
+  ...common,
+  id: 'server-mcp-secret-rotate',
+  dependsOn: { confirmed: ['rotating'] } as const,
+  operation: 'vault.server-mcp-secret-rotate',
+  words: 'the secret was replaced',
+  things: (t, v) => [[...root(t), v.rotating?.referenceId ?? 'replacement']],
+  input: (_, v) => {
+    if (!v.rotating) throw new Error('Select a credential.');
+    const { referenceId, expectedVersion, connections } = v.rotating;
+    return {
+      referenceId,
+      expectedVersion,
+      confirmedAccounts: connections.filter(({ grantId }) => v.confirmed.includes(grantId)),
+    };
+  },
+});
+function restrictionsOf({ agentId, capabilityId, expiresAt }: typeof initial) {
+  return NarrowWorkspaceVaultGrantRequestSchema.shape.constraints.parse({
+    ...(agentId.trim() ? { targetAgentId: agentId.trim() } : {}),
+    ...(capabilityId ? { targetCapabilityId: capabilityId } : {}),
+    ...(expiresAt.trim() ? { expiresAt: expiresAt.trim() } : {}),
+  });
+}
+const revokeSecret = defineVault({
+  ...common,
+  id: 'server-mcp-secret-revoke',
+  identity: (t) => [t.referenceId, t.grantId],
+  operation: 'vault.server-mcp-secret-revoke',
+  words: ({ label }) => `the credential ${label} was withdrawn`,
+  things: (t) => [['server-withdraw-secret', t.referenceId]],
+  input: ({ referenceId }) => ({ referenceId }),
+});
+const revokeGrant = defineVault({
+  ...common,
+  id: 'server-mcp-grant-revoke',
+  identity: (t) => [t.referenceId, t.grantId],
+  operation: 'vault.server-mcp-grant-revoke',
+  words: ({ label }) => `the grant for ${label} was withdrawn`,
+  things: (t) => [['server-withdraw-grant', t.grantId]],
+  input: ({ grantId }) => ({ grantId }),
+});
+const createGrant = defineVault({
+  ...common,
+  id: 'vault.server-mcp-grant-create',
+  operation: 'vault.server-mcp-grant-create',
+  words: 'the grant was created',
+  things: secretThings,
+  input: ({ referenceId }, v) => ({ referenceId, ...restrictionsOf(v) }),
+});
+const narrowGrant = defineForm<
+  Selection & { constraints: OperationInput<'vault.server-mcp-grant-narrow'>['constraints'] },
+  Record<never, never>,
+  null
+>()({
+  ...common,
+  id: 'vault.server-mcp-grant-narrow',
+  identity: (t) => [t.workspaceId, t.grantId],
+  labels: {},
+  operation: 'vault.server-mcp-grant-narrow',
+  words: 'the grant was replaced',
+  things: grantThings,
+  input: ({ grantId, constraints }) => ({ grantId, constraints }),
+});

@@ -12,6 +12,8 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveChange, repeatLabel, unknownOutcome } from '../../test/sent-change';
 import { useWorkspaceStore } from '../workspace-store';
 import { WorkspaceRestoreScreen } from './WorkspaceRestoreScreen';
 import {
@@ -407,7 +409,7 @@ it('keeps proved facts after a failed inspection and retries only the comparison
 it('releases a stale confirmation and compares again before another replacement', async () => {
   const { user, open, submit, compare } = settings(garden);
   submit.mockRejectedValueOnce(
-    new ApiCallError(409, 'stale', { details: { reason: 'restore_choice_changed' } })
+    await coreFailure(409, 'conflict', 'stale', { reason: 'restore_choice_changed' })
   );
   await open();
   await user.click(await screen.findByRole('button', { name: garden.replace }));
@@ -421,45 +423,75 @@ it('releases a stale confirmation and compares again before another replacement'
 });
 
 it.each([
-  new ApiCallError(409, 'Changed damage', { code: 'workspace_damaged' }),
+  { code: 'workspace_damaged', message: 'Changed damage', details: undefined },
   ...[
     'saved_secrets_unknown',
     'running_work_active',
     'owner_not_active_in_captured_membership',
     'owner_inactive_on_server',
     'access_reference_invalid',
-  ].map((reason) => new ApiCallError(409, reason, { code: 'conflict', details: { reason } })),
-  new ApiCallError(409, 'Inspection failed', {
+  ].map((reason) => ({ code: 'conflict', message: reason, details: { reason } })),
+  {
     code: 'recovery_required',
+    message: 'Inspection failed',
     details: { reason: 'live_damage_inspection_failed' },
-  }),
-])('discards consent after a definite pre-replacement refusal: $message', async (refusal) => {
+  },
+])('discards consent and compares again after $message', async ({ code, message, details }) => {
   const { user, open, submit, compare } = settings(studio);
-  submit.mockRejectedValueOnce(refusal);
+  submit.mockRejectedValueOnce(await coreFailure(409, code, message, details));
   await open();
   await user.click(await screen.findByRole('switch', { name: studio.acknowledgement }));
   await user.click(screen.getByRole('button', { name: studio.replace }));
-  await screen.findByRole('alert');
-  expect(screen.queryByRole('button', { name: studio.replace })).toBeNull();
-  await user.click(screen.getByRole('button', { name: 'Try again' }));
+  if (code === 'recovery_required') {
+    expect(await screen.findByText(unknownOutcome.restoreWorkspace)).toBeVisible();
+    expect(screen.queryByRole('switch', { name: studio.acknowledgement })).toBeNull();
+    await leaveChange(user);
+    await open();
+  } else {
+    await screen.findByRole('alert');
+    expect(screen.queryByRole('button', { name: studio.replace })).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Try again' }));
+  }
   expect(await screen.findByRole('switch', { name: studio.acknowledgement })).not.toBeChecked();
   expect(screen.getByRole('button', { name: studio.replace })).toBeDisabled();
   expect(compare).toHaveBeenCalledTimes(2);
   expect(submit).toHaveBeenCalledOnce();
 });
 
-it('repeats the exact confirmed choice and damage decision after a lost reply', async () => {
-  const { user, open, submit } = settings(studio);
-  submit.mockRejectedValueOnce(new Error('Response lost'));
+it('requires a fresh comparison and consent to replace a damaged Workspace after a lost reply', async () => {
+  const { user, open, submit, compare, answer } = settings(studio);
+  submit.mockRejectedValueOnce(new TypeError('Response lost'));
+  const expected = {
+    workspaceId,
+    backupId,
+    requestId: expect.any(String),
+    confirmedChoice: structuredClone(answer[preview].canonicalChoice),
+    acceptDamagedState: DAMAGE_DIGEST,
+  };
   await open();
   await user.click(await screen.findByRole('switch', { name: studio.acknowledgement }));
   await user.click(screen.getByRole('button', { name: studio.replace }));
-  expect(await screen.findByText('Response lost')).toBeVisible();
-  await user.click(screen.getByRole('button', { name: /try again|retry/i }));
+  expect(await screen.findByText(unknownOutcome.restoreWorkspace)).toBeVisible();
+  expect(screen.queryByText(/Response lost/)).toBeNull();
+  expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+  expect(submit).toHaveBeenCalledExactlyOnceWith(expected);
+  const firstId = submit.mock.calls[0]![0].requestId;
+  await leaveChange(user);
+  expect(screen.queryByText(studio.heading)).toBeNull();
+  expect(screen.queryByRole('switch', { name: studio.acknowledgement })).toBeNull();
+  await open();
+  const tick = await screen.findByRole('switch', { name: studio.acknowledgement });
+  expect(compare).toHaveBeenCalledTimes(2);
+  expect(tick).not.toBeChecked();
+  const replace = screen.getByRole('button', { name: studio.replace });
+  expect(replace).toBeDisabled();
+  await user.click(tick);
+  await user.click(replace);
   expect(await screen.findByText(studio.after.State)).toBeVisible();
   expect(submit).toHaveBeenCalledTimes(2);
-  expect(submit.mock.calls[0]![0]).toMatchObject({ acceptDamagedState: DAMAGE_DIGEST });
-  expect(submit.mock.calls[1]).toEqual(submit.mock.calls[0]);
+  expect(submit.mock.calls[1]![0]).toEqual(expected);
+  expect(submit.mock.calls[1]![0].requestId).not.toBe(firstId);
 });
 
 it('discards a pending comparison when a fresh administration check denies access', async () => {

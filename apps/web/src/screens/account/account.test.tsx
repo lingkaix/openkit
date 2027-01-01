@@ -31,7 +31,6 @@ import { Composer } from '../../primitives';
 import { deferred } from '../../test/deferred';
 import { coreFailure } from '../../test/operation-failure';
 import { claimCrossTabToast } from '../chat/timeline/toast-broadcast';
-import { isConfigUnknownOutcome } from '../settings/config-draft';
 import { useWorkspaceStore } from '../workspace-store';
 import { AccountScope, type AccountVisit, useAccountVisit } from './AccountScope';
 import { useMyWorkspaceInvitations } from './data';
@@ -3318,7 +3317,6 @@ describe('one account per visit', () => {
       phase: 'refused',
       reason: 'Request not sent. Check which account is signed in and try again.',
     });
-    expect(isConfigUnknownOutcome(refused)).toBe(false);
 
     const threadId = allocateEntityId('th');
     submit.mockRejectedValueOnce(new TypeError('Failed to fetch')).mockRejectedValueOnce(refused);
@@ -3336,7 +3334,6 @@ describe('one account per visit', () => {
     submit.mockRejectedValueOnce(sent);
     expect((await press(allocateEntityId('th')))?.phase).toBe('unknown');
     expect(send).toHaveBeenCalledTimes(1);
-    expect(isConfigUnknownOutcome(sent)).toBe(true);
   });
 
   it('a sign-in by the same person in another tab keeps this visit open', async () => {

@@ -368,6 +368,7 @@ export const goalForms = {
     observes: cardPath,
     overwrites: true,
     operation: 'goal.card.edit',
+    dependsOn: { dispositionReason: ['disposition'] },
     words: 'the card was changed',
     labels: {
       description: 'Card description',

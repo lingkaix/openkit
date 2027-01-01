@@ -1,10 +1,10 @@
 import { GRANT_VALUE_HANDOUT_DISCLOSURE } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { lookAgain, repeatLabel } from '../../test/sent-change';
+import { coreFailure } from '../../test/operation-failure';
+import { lookAgain, repeatLabel, unknownOutcome } from '../../test/sent-change';
 import {
   AT,
   approval,
@@ -207,12 +207,15 @@ describe('Vault credential authority', () => {
     expect(create).not.toHaveBeenCalled();
     await user.click(dialog.getByRole('button', { name: 'Confirm' }));
     await waitFor(() =>
-      expect(create).toHaveBeenCalledWith({
-        workspaceId: WS,
-        referenceId: reference.referenceId,
-        targetAgentId: 'agent_review',
-        injectionPath: 'runtime-file',
-      })
+      expect(create).toHaveBeenCalledWith(
+        {
+          workspaceId: WS,
+          referenceId: reference.referenceId,
+          targetAgentId: 'agent_review',
+          injectionPath: 'runtime-file',
+        },
+        { requestId: expect.any(String) }
+      )
     );
   });
   it.each([{ canApprove: false }, { canRespond: false }, { changed: true }, { duplicate: true }])(
@@ -289,7 +292,7 @@ describe('Vault credential authority', () => {
   });
   it('distinguishes explicit refusal from a lost grant reply', async () => {
     const { user, issue } = open({ approved: true });
-    issue.mockRejectedValueOnce(new ApiCallError(403, 'Private refusal details'));
+    issue.mockRejectedValueOnce(await coreFailure(403, 'forbidden', 'Private refusal details'));
     await user.click(await screen.findByRole('button', { name: 'Issue approved grant' }));
     await user.click(await screen.findByRole('button', { name: 'Confirm' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Access denied.');
@@ -301,16 +304,18 @@ describe('Vault credential authority', () => {
     await user.click(await screen.findByRole('button', { name: 'Issue approved grant' }));
     expect(issue).not.toHaveBeenCalled();
     await user.click(await screen.findByRole('button', { name: 'Confirm' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'Couldn’t confirm whether the grant was issued. Refresh requests and check the grant inventory before another action.'
-    );
+    await screen.findByText(unknownOutcome.issueGrant);
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
     expect(screen.queryByText(/Credential request failed/)).toBeNull();
     expect(screen.getByRole('button', { name: 'Issue approved grant' })).toBeDisabled();
     expect(issue).toHaveBeenCalledTimes(1);
-    expect(issue).toHaveBeenCalledWith({
-      workspaceId: WS,
-      threadId: THREAD,
-      approvalRequestId: 'approval-one',
-    });
+    expect(issue).toHaveBeenCalledWith(
+      {
+        workspaceId: WS,
+        threadId: THREAD,
+        approvalRequestId: 'approval-one',
+      },
+      { requestId: expect.any(String) }
+    );
   });
 });

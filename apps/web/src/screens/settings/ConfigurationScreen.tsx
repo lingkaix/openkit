@@ -33,12 +33,12 @@ import {
   type ConfigKindId,
   type ConfigRevisionSummary,
   type ConfigScopeKind,
+  ConfigurationNotices,
   type ConfigValidateResult,
   configEntityLabel,
   configKeyId,
   configKindLabel,
   configScopeLabel,
-  SettingsChangeNotices,
   summarizeActivationHorizons,
   useConfigDraft,
   useDraftConfirmation,
@@ -227,7 +227,6 @@ export function ConfigurationScreen() {
   const selectedLabel =
     listed?.label ?? (selectedKey ? configEntityLabel(selectedKey) : 'Configuration');
   const draft = current?.value ?? '';
-  // Until the write settles, typing the original text can itself be an edit of the submission.
   const dirty =
     !dedicatedOwner &&
     (saveSetting.isPending || Boolean(editor.issue) || draft !== (current?.base.content ?? ''));
@@ -366,25 +365,12 @@ export function ConfigurationScreen() {
         </Link>
       </div>
 
-      <SettingsChangeNotices
+      <ConfigurationNotices
         client={client}
         scope="configuration"
-        onCommitted={(committed) => {
-          void queryClient.invalidateQueries({
-            queryKey: ['settings', 'configuration', 'entities'],
-          });
-          void queryClient.invalidateQueries({
-            queryKey: ['settings', 'configuration', 'connector-worker-check'],
-          });
-          if (committed.change.kind === 'config-write') {
-            for (const entry of committed.change.entries) {
-              void queryClient.invalidateQueries({
-                queryKey: ['settings', 'configuration', 'entity', configKeyId(entry.key)],
-                exact: true,
-              });
-            }
-          }
-        }}
+        onChanged={() =>
+          void queryClient.invalidateQueries({ queryKey: ['settings', 'configuration'] })
+        }
       />
 
       {settingsQuery.isLoading ? (
@@ -532,6 +518,7 @@ export function ConfigurationScreen() {
                       </div>
 
                       <JsoncEditor
+                        readOnly={editor.locked}
                         label={`${selectedLabel} source`}
                         value={draft}
                         onChange={(value) => {
@@ -602,9 +589,7 @@ export function ConfigurationScreen() {
                         <Button
                           variant="secondary"
                           size="sm"
-                          isDisabled={
-                            !selectedKey || validateDraft.isPending || saveSetting.isPending
-                          }
+                          isDisabled={!selectedKey || validateDraft.isPending || editor.locked}
                           onPress={() => validateDraft.mutate()}
                         >
                           Validate draft
@@ -1006,10 +991,12 @@ function SchemaReference({ kind }: { kind: ConfigKindId }) {
 
 /** Native textarea with a synchronized, non-interactive JSONC syntax layer. */
 function JsoncEditor({
+  readOnly,
   label,
   value,
   onChange,
 }: {
+  readOnly: boolean;
   label: string;
   value: string;
   onChange: (value: string) => void;
@@ -1026,6 +1013,7 @@ function JsoncEditor({
         <code>{highlightJsonc(value)}</code>
       </pre>
       <textarea
+        readOnly={readOnly}
         aria-label={label}
         value={value}
         onChange={(event) => onChange(event.currentTarget.value)}

@@ -7,22 +7,26 @@ import {
   type PolicyConfigurationWarning,
   type ShippedContextPreset,
 } from '@openkit/protocol';
-import { useMutation, useMutationState, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { sha256DigestOfUtf8 } from '../../app/content-digest';
 import { useCoreClient } from '../../app/core-client';
-import { operationFailure } from '../../app/operation-failure';
+import { useChangeResult, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
   Dialog,
   DialogFooter,
-  InlineAlert,
   Modal,
   StatusLight,
   type StatusTone,
 } from '../../primitives';
 import { chatKeys } from '../chat/data';
 import { timelineCopy } from '../chat/timeline/copy';
+import { configKeyId, serverConfigKey } from './config-draft';
+import { useRecipient } from './setting-forms';
 
 /**
  * An rc.8 Policy candidate, prepared before reviewContextDigest and originalEdit existed. It is only
@@ -58,15 +62,37 @@ export interface ConfigurationCandidate {
   preparedBeforeUpdate?: boolean;
 }
 
-const applyKey = (candidate: ConfigurationCandidate['candidate']) =>
-  [
-    'settings',
-    'administration',
-    'apply-configuration',
-    candidate.artifactId,
-    candidate.artifactVersion,
-    candidate.contentDigest,
-  ] as const;
+const applyCandidate = defineForm<
+  {
+    workspaceId: string;
+    threadId: string;
+    candidate: ConfigurationCandidate['candidate'];
+    document: string;
+  },
+  Record<never, never>,
+  null
+>()({
+  id: 'administration.configuration-apply',
+  operation: 'administration.configuration-apply',
+  home: () => 'administration',
+  words: 'the configuration was applied',
+  identity: (t) => [t.candidate.artifactId, t.candidate.contentDigest],
+  things: (t) => [['candidate', t.candidate.artifactId], [t.document]],
+  labels: {},
+  fixedId: (t) => configurationRequestId(t.workspaceId, t.threadId, t.candidate),
+  input: ({ candidate }) => ({
+    candidate,
+    confirmation: {
+      action: 'administration.configuration.apply',
+      contentDigest: candidate.contentDigest,
+    },
+  }),
+  refresh: (cache, t) =>
+    cache.invalidateQueries(
+      { queryKey: chatKeys.items(t.workspaceId, t.threadId) },
+      { throwOnError: true }
+    ),
+});
 
 /** Human review and one-shot apply for an exact catalog candidate Artifact. */
 export function AdministrationConfigurationReview({
@@ -84,40 +110,45 @@ export function AdministrationConfigurationReview({
 }) {
   const client = useCoreClient();
   const queryClient = useQueryClient();
-  const mutationKey = applyKey(candidate.candidate);
-  const apply = useMutation({
-    mutationKey,
-    mutationFn: async () =>
-      client.operations['administration.configuration-apply']({
-        candidate: candidate.candidate,
-        confirmation: {
-          action: 'administration.configuration.apply',
-          contentDigest: candidate.candidate.contentDigest,
-        },
-        requestId: await configurationRequestId(workspaceId, threadId, candidate.candidate),
-      }),
-    // Core also records a refusal, so after an error the record tells more than the answer did.
-    onSettled: () => {
-      void queryClient.invalidateQueries({
-        queryKey: chatKeys.items(workspaceId, threadId),
-      });
+  const changes = useSentChanges(client);
+  const form = changes.forms.bind(
+    applyCandidate,
+    {
+      workspaceId,
+      threadId,
+      candidate: candidate.candidate,
+      document: configKeyId(
+        serverConfigKey(candidate.details.targetFamily, candidate.details.targetId)
+      ),
     },
+    { values: {}, revision: null },
+    queryClient
+  );
+  const { state, key } = form;
+  const recipient = useRecipient(key);
+  const [applied, setApplied] = useState<ApplyAdministrationConfigurationResponse>();
+  useChangeResult(changes, key, 'administration.configuration-apply', (_, result) => {
+    if (result) setApplied(result);
   });
-  // This page can mount the review again after the answer, so the error comes from the shared state.
-  const priorAttempts = useMutationState({
-    filters: { exact: true, mutationKey },
-    select: (mutation) => mutation.state.error,
-  });
-  const lastError = priorAttempts.at(-1);
-  const recorded = candidate.outcome ?? apply.data ?? null;
+  useEffect(() => {
+    if (!hidden && candidate.outcome) changes.configurationReceipt(key, candidate.outcome);
+  }, [candidate.outcome, changes, hidden, key]);
+  const recorded = candidate.outcome ?? applied ?? null;
+  const refresh = () =>
+    queryClient.invalidateQueries(
+      { queryKey: chatKeys.items(workspaceId, threadId) },
+      { throwOnError: true }
+    );
   const preparedBeforeUpdate = candidate.preparedBeforeUpdate === true;
-  const attempted = priorAttempts.length > 0 || recorded !== null;
-  const blocked = hidden || confirmationBlocked || attempted || preparedBeforeUpdate;
+  const attempted = !!state || recorded !== null;
+  const blocked = hidden || confirmationBlocked || !form.send || attempted || preparedBeforeUpdate;
   const status = configurationStatus(recorded, attempted, preparedBeforeUpdate);
 
   function submitApply() {
     if (blocked) return;
-    apply.mutate();
+    void form.send?.(undefined, { signal: recipient() }).then((result) => {
+      if (result && result.phase !== 'confirmed') void refresh().catch(() => {});
+    });
   }
 
   // Keep the open confirmation mounted. A failed read hides facts and blocks Apply inside it.
@@ -179,10 +210,16 @@ export function AdministrationConfigurationReview({
         </p>
       ) : null}
       {hidden ? null : <CandidateFacts candidate={candidate} />}
-      {lastError && !recorded ? (
-        <InlineAlert message="Configuration application could not be confirmed. Inspect persistence and reload, then prepare a fresh candidate." />
-      ) : null}
-      {recorded && !hidden ? <ApplyResultCard result={recorded} error={lastError} /> : null}
+      {recorded && !hidden ? (
+        <ApplyResultCard result={recorded} reason={state?.reason} />
+      ) : (
+        <ChangeStatus
+          changes={changes}
+          state={state}
+          refresh={refresh}
+          allowRepeat={!hidden && !confirmationBlocked && !preparedBeforeUpdate}
+        />
+      )}
     </Card>
   );
 }
@@ -290,12 +327,12 @@ function MetadataBlock({ label, value }: { label: string; value: Record<string, 
 /** Separates persistence from reload and restart outcomes without implying readiness. */
 function ApplyResultCard({
   result,
-  error,
+  reason,
 }: {
   result: ApplyAdministrationConfigurationResponse;
-  error: unknown;
+  reason?: string;
 }) {
-  if (!result.persisted) return <NotWritten error={error} />;
+  if (!result.persisted) return <NotWritten reason={reason} />;
   const unknownReload = result.reload !== 'applied';
   const body = (
     <>
@@ -334,8 +371,7 @@ function ApplyResultCard({
 }
 
 /** Core recorded that it refused before the write. Its reason is in the answer of this visit only. */
-function NotWritten({ error }: { error: unknown }) {
-  const failure = operationFailure(error);
+function NotWritten({ reason }: { reason?: string }) {
   return (
     <div
       role="alert"
@@ -343,9 +379,7 @@ function NotWritten({ error }: { error: unknown }) {
       className="rounded-ok border border-border bg-sunken p-3"
     >
       <p className="text-sm font-bold text-negative-fg">The configuration was not written</p>
-      {failure.kind === 'refused' && failure.reason ? (
-        <p className="text-sm text-fg">{failure.reason}</p>
-      ) : null}
+      {reason ? <p className="text-sm text-fg">{reason}</p> : null}
       <p className="text-sm text-fg">
         Nothing was changed by this command. Prepare a new candidate from the current configuration.
       </p>

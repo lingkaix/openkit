@@ -4,9 +4,18 @@ import type {
   VaultValueExposure,
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import {
+  type ChangeSnapshot,
+  changeKey,
+  held,
+  useChangeResult,
+  useSentChanges,
+} from '../../app/sent-change';
 import { Button, Dialog, DialogFooter, InlineAlert, Modal } from '../../primitives';
 
 const HOLDERS_POLL_INTERVAL_MS = 3_000;
@@ -85,6 +94,7 @@ export function formatOrdinaryWithdrawalStatus(
 
 export interface VaultWithdrawalTarget {
   readonly kind: 'secret' | 'grant';
+  readonly referenceId?: string;
   readonly id: string;
   readonly label: string;
   readonly secretKind?: string;
@@ -101,48 +111,6 @@ interface EmergencyOutcome {
   readonly referenceId: string;
   readonly label: string;
   readonly result: OperationOutput<'vault.secret-emergency-revoke'>;
-}
-
-interface ClassifiedWithdrawalError {
-  readonly kind: 'recovery_required' | 'unknown' | 'human_session_required' | 'denied' | 'refused';
-  readonly message: string;
-}
-
-/** Classifies a withdrawal failure into fixed, secret-free user guidance inside the dialog. */
-function classifyWithdrawalError(error: unknown): ClassifiedWithdrawalError {
-  if (error instanceof ApiCallError) {
-    if (error.status === 409 && error.code === 'recovery_required') {
-      return {
-        kind: 'recovery_required',
-        message:
-          'The credential is withdrawn and no Worker gets it any more, but a later step or its Audit record is missing. Send the same withdrawal request again to complete it.',
-      };
-    }
-    if (error.status === 403 && error.code === 'human_session_required') {
-      return {
-        kind: 'human_session_required',
-        message: 'Emergency withdrawal requires a signed-in human session.',
-      };
-    }
-    if (error.status === 401 || error.status === 403) {
-      return {
-        kind: 'denied',
-        message: 'Access denied. You do not have permission to withdraw this credential.',
-      };
-    }
-    if (error.status >= 400 && error.status < 500) {
-      return {
-        kind: 'refused',
-        message:
-          'The withdrawal request was refused. Refresh inventory and check the credential status before trying again.',
-      };
-    }
-  }
-  return {
-    kind: 'unknown',
-    message:
-      'The answer from OpenKit was lost or did not complete, so OpenKit cannot tell whether the credential was withdrawn. Refresh inventory or send the same request again to make sure.',
-  };
 }
 
 /** Safe redacted error for query/mutation caches so raw server text never enters caches. */
@@ -249,6 +217,7 @@ export function VaultRemainingHoldersBanner({
 export function VaultWithdrawalDialog({
   workspaceId,
   target,
+  inventory,
   canRotate = false,
   onClose,
   onRotate,
@@ -258,6 +227,9 @@ export function VaultWithdrawalDialog({
 }: {
   readonly workspaceId: string;
   readonly target: VaultWithdrawalTarget | null;
+  readonly inventory?:
+    | { references: readonly { referenceId: string }[]; grants: readonly { grantId: string }[] }
+    | undefined;
   readonly canRotate?: boolean;
   readonly onClose: () => void;
   readonly onRotate?: (referenceId: string) => void;
@@ -269,18 +241,15 @@ export function VaultWithdrawalDialog({
   const queryClient = useQueryClient();
   const [leakedMode, setLeakedMode] = useState(false);
   const [emergencyOutcome, setEmergencyOutcome] = useState<EmergencyOutcome | null>(null);
-  const [dialogError, setDialogError] = useState<ClassifiedWithdrawalError | null>(null);
 
   useEffect(() => {
     if (!target?.id) {
       setLeakedMode(false);
       setEmergencyOutcome(null);
-      setDialogError(null);
       return;
     }
     setLeakedMode(target.kind === 'secret' && target.status === 'revoked');
     setEmergencyOutcome(null);
-    setDialogError(null);
   }, [target?.id, target?.kind, target?.status]);
 
   const preview = useQuery({
@@ -308,109 +277,72 @@ export function VaultWithdrawalDialog({
     },
   });
 
-  const withdrawMutation = useMutation({
-    mutationKey: ['vault-admin-secret', 'withdrawal', workspaceId],
-    retry: false,
-    mutationFn: async (input: {
-      readonly action: 'revoke' | 'emergency-revoke' | 'revoke-grant';
-      readonly id: string;
-      readonly label: string;
-    }): Promise<
-      | { readonly kind: 'status'; readonly message: string }
-      | {
-          readonly kind: 'emergency';
-          readonly referenceId: string;
-          readonly label: string;
-          readonly result: OperationOutput<'vault.secret-emergency-revoke'>;
+  const changes = useSentChanges(client);
+  const home = changeKey('withdrawal', workspaceId);
+  // A preview has no server digest. Use the identity of the successful query read, never its contents.
+  const selection = target && { workspaceId, item: target, preview: String(preview.dataUpdatedAt) };
+  const current = { values: {}, revision: target?.status };
+  const ordinary =
+    selection &&
+    changes.forms.bind(
+      selection.item.kind === 'grant' ? withdrawGrant : withdrawSecret,
+      selection,
+      current,
+      queryClient
+    );
+  const emergency =
+    selection?.item.kind === 'secret'
+      ? changes.forms.bind(emergencyWithdrawal, selection, current, queryClient)
+      : undefined;
+  const state = target ? withdrawalState(changes, home, target.kind, target.id) : undefined;
+  const key = state?.key;
+  const busy = held(state);
+  const reviewed = held(state) ? (state?.context as VaultWithdrawalTarget) : target;
+  function withdrawalStatus(
+    item: VaultWithdrawalTarget,
+    snapshot?: ChangeSnapshot,
+    inside = false
+  ) {
+    return (
+      <WithdrawalStatus
+        key={changeKey(home, item.kind, item.id)}
+        changes={changes}
+        target={item}
+        ordinaryKey={inside ? ordinary?.key : undefined}
+        emergencyKey={inside ? emergency?.key : undefined}
+        state={snapshot}
+        refresh={
+          inside ? () => Promise.all([preview.refetch({ throwOnError: true }), refresh()]) : refresh
         }
-    > => {
-      try {
-        if (input.action === 'revoke-grant') {
-          const result = await client.operations['vault.grant-revoke']({
-            workspaceId,
-            grantId: input.id,
-          });
-          return { kind: 'status', message: formatOrdinaryWithdrawalStatus(result) };
-        }
-        if (input.action === 'emergency-revoke') {
-          const result = await client.operations['vault.secret-emergency-revoke']({
-            workspaceId,
-            referenceId: input.id,
-          });
-          return {
-            kind: 'emergency',
-            referenceId: input.id,
-            label: input.label,
-            result,
-          };
-        }
-        const result = await client.operations['vault.secret-revoke']({
-          workspaceId,
-          referenceId: input.id,
-        });
-        return { kind: 'status', message: formatOrdinaryWithdrawalStatus(result) };
-      } catch (error) {
-        const classified = classifyWithdrawalError(error);
-        const status = error instanceof ApiCallError ? error.status : 0;
-        const wrapped = new ApiCallError(status, classified.message, { code: classified.kind });
-        throw wrapped;
-      }
-    },
-    onMutate: () => {
-      setDialogError(null);
-    },
-    onError: (error) => {
-      const kind =
-        error instanceof ApiCallError &&
-        (error.code === 'recovery_required' ||
-          error.code === 'unknown' ||
-          error.code === 'human_session_required' ||
-          error.code === 'denied' ||
-          error.code === 'refused')
-          ? error.code
-          : 'unknown';
-      const message =
-        error instanceof ApiCallError ? error.message : classifyWithdrawalError(error).message;
-      setDialogError({ kind, message });
-    },
-    onSuccess: async (outcome) => {
-      setDialogError(null);
-      if (outcome.kind === 'emergency') {
-        setEmergencyOutcome({
-          referenceId: outcome.referenceId,
-          label: outcome.label,
-          result: outcome.result,
-        });
-        if (!holdersEmptyAndComplete(outcome.result.stillMayHave)) {
-          onWatchedHoldersChange({
-            referenceId: outcome.referenceId,
-            label: outcome.label,
-            initial: outcome.result.stillMayHave,
-          });
-        } else {
-          onWatchedHoldersChange(null);
-        }
-      } else {
-        onOrdinaryComplete(outcome.message);
-        closeModal();
-      }
-      await onInventoryChanged();
-      await queryClient.invalidateQueries({ queryKey: ['settings', 'vault', workspaceId] });
-      await queryClient.invalidateQueries({
-        queryKey: ['settings', 'vault-secrets', workspaceId],
-      });
-    },
-  });
-
+        ordinary={(message) => {
+          onOrdinaryComplete(message);
+          if (inside) closeModal();
+        }}
+        emergency={(outcome) => {
+          setEmergencyOutcome(outcome);
+          const initial = outcome.result.stillMayHave;
+          onWatchedHoldersChange(
+            holdersEmptyAndComplete(initial)
+              ? null
+              : { referenceId: item.id, label: item.label, initial }
+          );
+        }}
+      />
+    );
+  }
+  async function refresh() {
+    await Promise.all([
+      onInventoryChanged(),
+      queryClient.invalidateQueries({ queryKey: ['settings', 'vault', workspaceId] }),
+      queryClient.invalidateQueries({ queryKey: ['settings', 'vault-secrets', workspaceId] }),
+    ]);
+  }
   function closeModal() {
     setLeakedMode(false);
     setEmergencyOutcome(null);
-    setDialogError(null);
-    withdrawMutation.reset();
     onClose();
   }
 
-  const busy = withdrawMutation.isPending;
   const isAlreadyRevoked = target?.kind === 'secret' && target.status === 'revoked';
   const previewData = preview.isSuccess ? preview.data : null;
   const previewValueCount = previewData
@@ -425,7 +357,7 @@ export function VaultWithdrawalDialog({
       ? `Emergency withdrawal (Stops ${previewValueCount} ${previewValueCount === 1 ? 'Worker' : 'Workers'} now)`
       : 'Emergency withdrawal (Stops every Worker that holds the value now)';
 
-  return (
+  const dialog = (
     <Modal
       isOpen={Boolean(target || emergencyOutcome)}
       onOpenChange={(open) => {
@@ -436,6 +368,7 @@ export function VaultWithdrawalDialog({
         <Dialog title="Emergency withdrawal result">
           <div className="flex flex-col gap-2 [overflow-wrap:anywhere]">
             <p>{emergencyOutcome.label}</p>
+            <p>The credential is withdrawn.</p>
             {emergencyOutcome.result.stillMayHave.shownToPerson ? (
               <p>{SHOWN_TO_PERSON_NOTICE}</p>
             ) : null}
@@ -486,7 +419,7 @@ export function VaultWithdrawalDialog({
                 ? `OpenKit already gives ${target.secretKind ?? 'this credential'} to nobody. You can inspect remaining holders or run emergency withdrawal to stop Workers that still hold the value.`
                 : `OpenKit will give ${target.secretKind ?? 'this credential'} to nobody.`}
             </p>
-            {dialogError ? <InlineAlert message={dialogError.message} /> : null}
+            {reviewed ? withdrawalStatus(reviewed, state, true) : null}
             {preview.isPending ? (
               <p>Checking which Workers currently use this credential…</p>
             ) : preview.isError ? (
@@ -574,14 +507,8 @@ export function VaultWithdrawalDialog({
                   ) : null}
                   <Button
                     variant="negative"
-                    isDisabled={busy}
-                    onPress={() =>
-                      withdrawMutation.mutate({
-                        action: 'emergency-revoke',
-                        id: target.id,
-                        label: target.label,
-                      })
-                    }
+                    isDisabled={busy || !emergency?.send}
+                    onPress={() => void emergency?.send?.()}
                   >
                     {emergencyButtonLabel}
                   </Button>
@@ -591,7 +518,7 @@ export function VaultWithdrawalDialog({
           </div>
           <DialogFooter>
             <Button variant="secondary" onPress={closeModal}>
-              {isAlreadyRevoked ? 'Close' : 'Cancel'}
+              {busy || isAlreadyRevoked ? 'Close' : 'Cancel'}
             </Button>
             {target.kind === 'secret' && !leakedMode && !isAlreadyRevoked ? (
               <Button variant="secondary" isDisabled={busy} onPress={() => setLeakedMode(true)}>
@@ -601,14 +528,8 @@ export function VaultWithdrawalDialog({
             {!isAlreadyRevoked ? (
               <Button
                 variant="accent"
-                isDisabled={busy}
-                onPress={() =>
-                  withdrawMutation.mutate({
-                    action: target.kind === 'secret' ? 'revoke' : 'revoke-grant',
-                    id: target.id,
-                    label: target.label,
-                  })
-                }
+                isDisabled={busy || !ordinary?.send}
+                onPress={() => void ordinary?.send?.()}
               >
                 {target.kind === 'secret' ? 'Withdraw' : 'Withdraw grant'}
               </Button>
@@ -618,4 +539,165 @@ export function VaultWithdrawalDialog({
       ) : null}
     </Modal>
   );
+  return (
+    <>
+      {changes
+        .read()
+        .filter((s) => s.home === home && s.key !== key && held(s))
+        .map((s) => {
+          const item = s.context as VaultWithdrawalTarget;
+          const listed =
+            item.kind === 'grant'
+              ? inventory?.grants.some((g) => g.grantId === item.id)
+              : inventory?.references.some((r) => r.referenceId === item.id);
+          return listed ? null : withdrawalStatus(item, s);
+        })}
+      {dialog}
+    </>
+  );
+}
+
+// Keep the reviewed target visible even when the inventory no longer offers a withdrawal.
+function WithdrawalStatus({
+  changes,
+  ordinaryKey,
+  emergencyKey,
+  target,
+  state,
+  refresh,
+  ordinary,
+  emergency,
+}: {
+  changes: ReturnType<typeof useSentChanges>;
+  ordinaryKey: string | undefined;
+  emergencyKey: string | undefined;
+  target: VaultWithdrawalTarget;
+  state: ChangeSnapshot | undefined;
+  refresh: () => unknown;
+  ordinary: (message: string) => void;
+  emergency: (outcome: EmergencyOutcome) => void;
+}) {
+  const completed = (
+    _: ChangeSnapshot,
+    result?: OperationOutput<'vault.grant-revoke'> | OperationOutput<'vault.secret-revoke'>
+  ) => {
+    if (result) ordinary(formatOrdinaryWithdrawalStatus(result));
+  };
+  const key = held(state) ? state?.key : undefined;
+  useChangeResult(changes, key ?? ordinaryKey, 'vault.secret-revoke', completed);
+  useChangeResult(changes, key ?? ordinaryKey, 'vault.grant-revoke', completed);
+  useChangeResult(changes, key ?? emergencyKey, 'vault.secret-emergency-revoke', (_, result) => {
+    if (result) emergency({ referenceId: target.id, label: target.label, result });
+  });
+  return (
+    <ChangeStatus
+      changes={changes}
+      state={state}
+      refresh={refresh}
+      refused={
+        <InlineAlert
+          message={
+            state?.code === 'human_session_required'
+              ? 'Emergency withdrawal requires a signed-in human session.'
+              : state?.status === 401 || state?.status === 403
+                ? 'Access denied. You do not have permission to withdraw this credential.'
+                : 'The withdrawal request was refused. Refresh inventory and check the credential status before trying again.'
+          }
+        />
+      }
+      current={
+        <>
+          <p>{target.label}</p>
+          {state?.code === 'recovery_required' ? (
+            <p>
+              The {target.kind === 'grant' ? 'grant' : 'credential'} is withdrawn. A later step is
+              not finished. Send the same again to finish it.
+            </p>
+          ) : null}
+        </>
+      }
+    />
+  );
+}
+
+function withdrawalState(
+  changes: ReturnType<typeof useSentChanges>,
+  home: string,
+  kind: VaultWithdrawalTarget['kind'],
+  id: string
+) {
+  return changes.read().findLast((s) => {
+    const item = s.context as VaultWithdrawalTarget | undefined;
+    return s.home === home && item?.kind === kind && item.id === id;
+  });
+}
+type Withdrawal = { workspaceId: string; item: VaultWithdrawalTarget; preview: string };
+const withdrawal = {
+  identity: ({ workspaceId, item, preview }: Withdrawal) => [
+    changeKey('withdrawal', workspaceId),
+    item.kind,
+    item.id,
+    preview,
+  ],
+  home: ({ workspaceId }: Withdrawal) => changeKey('withdrawal', workspaceId),
+  things: ({ workspaceId, item }: Withdrawal) => [['withdrawal', workspaceId, item.kind, item.id]],
+  context: ({ item }: Withdrawal) => item,
+  labels: {},
+  refresh: (cache: QueryClient, { workspaceId }: Withdrawal) =>
+    Promise.all(
+      ['vault', 'vault-secrets'].map((name) =>
+        cache.invalidateQueries({ queryKey: ['settings', name, workspaceId] })
+      )
+    ),
+};
+const defineWithdrawal = defineForm<Withdrawal, Record<never, never>, string | undefined>();
+const withdrawSecret = defineWithdrawal({
+  ...withdrawal,
+  id: 'vault.secret-revoke',
+  operation: 'vault.secret-revoke',
+  words: 'the credential was withdrawn',
+  input: ({ workspaceId, item }) => ({ workspaceId, referenceId: item.id }),
+});
+const emergencyWithdrawal = defineWithdrawal({
+  ...withdrawal,
+  id: 'vault.secret-emergency-revoke',
+  operation: 'vault.secret-emergency-revoke',
+  words: 'the emergency withdrawal was completed',
+  input: ({ workspaceId, item }) => ({ workspaceId, referenceId: item.id }),
+});
+const withdrawGrant = defineWithdrawal({
+  ...withdrawal,
+  id: 'vault.grant-revoke',
+  operation: 'vault.grant-revoke',
+  words: 'the grant was withdrawn',
+  input: ({ workspaceId, item }) => ({ workspaceId, grantId: item.id }),
+});
+
+export function useWithdrawalNotice(
+  workspaceId: string | null | undefined,
+  open: (item: VaultWithdrawalTarget) => void
+) {
+  const changes = useSentChanges(useCoreClient());
+  return (kind: VaultWithdrawalTarget['kind'], id: string) => {
+    const state = withdrawalState(changes, changeKey('withdrawal', workspaceId), kind, id);
+    if (!state?.context || !held(state)) return null;
+    return (
+      <div className="flex flex-wrap items-center gap-2">
+        <p>
+          {state.code === 'recovery_required'
+            ? kind === 'grant'
+              ? 'The grant is withdrawn. A later step is not finished.'
+              : 'The credential is withdrawn. A later step is not finished.'
+            : 'Withdrawal not confirmed'}
+        </p>
+        <Button
+          size="sm"
+          variant="secondary"
+          onPress={() => open(state.context as VaultWithdrawalTarget)}
+        >
+          View withdrawal
+        </Button>
+      </div>
+    );
+  };
 }

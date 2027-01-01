@@ -5,9 +5,12 @@ import type {
   PrepareAppUpdateResponse,
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
+import { held, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -24,18 +27,68 @@ import {
   TextField,
   useObservedQuery,
 } from '../../primitives';
+import { useRecipient } from './setting-forms';
+
+const deployment = {
+  identity: () => [],
+  things: () => [['app-update']],
+  home: () => 'app-update',
+  refresh: async () => {},
+};
+const emptySource = { tag: '', sourceCommit: '', appDigest: '', expectedCurrentImageId: '' };
+const prepareUpdate = defineForm<null, typeof emptySource, null>()({
+  ...deployment,
+  id: 'app-update.prepare',
+  operation: 'app-update.prepare',
+  words: 'the update was prepared',
+  labels: {
+    tag: 'Release tag',
+    sourceCommit: 'Source commit',
+    appDigest: 'Image digest',
+    expectedCurrentImageId: 'Expected current image',
+  },
+  input: (_, { tag, sourceCommit, appDigest, expectedCurrentImageId }) => ({
+    expectedCurrentImageId: expectedCurrentImageId.trim(),
+    source: { appDigest: appDigest.trim(), sourceCommit: sourceCommit.trim(), tag: tag.trim() },
+  }),
+});
+const startUpdate = defineForm<string, Record<never, never>, null>()({
+  ...deployment,
+  id: 'app-update.start',
+  operation: 'app-update.start',
+  labels: {},
+  words: 'the update was started',
+  fixedId: async (id) => id,
+  input: () => ({ maintenanceConsent: true }),
+  install: (cache, _, result) =>
+    cache.setQueryData(['settings', 'app-update', 'status', result.requestId], result),
+});
 
 /** Deployment-admin App update: prepare a source, then start with maintenance consent. */
 export function AppUpdateScreen() {
   const client = useCoreClient();
   const queryClient = useQueryClient();
-  const [tag, setTag] = useState('');
-  const [sourceCommit, setSourceCommit] = useState('');
-  const [appDigest, setAppDigest] = useState('');
-  const [expectedCurrentImageId, setExpectedCurrentImageId] = useState('');
-  const [knownRequestId, setKnownRequestId] = useState('');
-  const [maintenanceConsent, setMaintenanceConsent] = useState(false);
+  const changes = useSentChanges(client);
+  const recipient = useRecipient(client);
   const [review, setReview] = useState<PrepareAppUpdateResponse | null>(null);
+  const source = changes.forms.bind(
+    prepareUpdate,
+    null,
+    {
+      revision: null,
+      values: review
+        ? { ...review.source, expectedCurrentImageId: review.expectedCurrentImageId }
+        : emptySource,
+    },
+    queryClient
+  );
+  const { tag, sourceCommit, appDigest, expectedCurrentImageId } = source.values;
+  const state = changes.read().findLast((s) => s.home === 'app-update');
+  const key = state?.key ?? source.key;
+  const pendingStart = held(state) && state?.operation === 'app-update.start';
+  const [knownRequestId, setKnownRequestId] = useState(pendingStart ? state.requestId : '');
+  const [maintenanceConsent, setMaintenanceConsent] = useState(false);
+
   const [diagnosticsDenied, setDiagnosticsDenied] = useState(false);
 
   const adminAccess = useQuery({
@@ -98,45 +151,32 @@ export function AppUpdateScreen() {
       setDiagnosticsDenied(false);
     }
   }, [diagnostics]);
-  const prepare = useMutation({
-    mutationFn: async () => {
-      try {
-        return await client.operations['app-update.prepare']({
-          expectedCurrentImageId: expectedCurrentImageId.trim(),
-          source: {
-            appDigest: appDigest.trim(),
-            sourceCommit: sourceCommit.trim(),
-            tag: tag.trim(),
-          },
+  function prepare() {
+    void source.send?.(undefined, {
+      signal: recipient(),
+      confirmed: (prepared) => {
+        setReview(prepared);
+        queryClient.removeQueries({
+          queryKey: ['settings', 'app-update', 'status', prepared.requestId],
+          exact: true,
         });
-      } catch (error) {
-        throw safeUpdateError(error);
-      }
-    },
-    onSuccess: (prepared) => {
-      setReview(prepared);
-      queryClient.removeQueries({
-        queryKey: ['settings', 'app-update', 'status', prepared.requestId],
-        exact: true,
+        setKnownRequestId(prepared.requestId);
+        setMaintenanceConsent(false);
+      },
+    });
+  }
+  function start(requestId: string) {
+    setMaintenanceConsent(false);
+    void changes.forms
+      .bind(startUpdate, requestId, { revision: null, values: {} }, queryClient)
+      .send?.(undefined, {
+        signal: recipient(),
+        confirmed: (started) => {
+          setKnownRequestId(started.requestId);
+        },
       });
-      setKnownRequestId(prepared.requestId);
-      setMaintenanceConsent(false);
-    },
-  });
-  const start = useMutation({
-    mutationFn: async (requestId: string) => {
-      try {
-        return await client.operations['app-update.start']({ maintenanceConsent: true, requestId });
-      } catch (error) {
-        throw safeUpdateError(error);
-      }
-    },
-    onSuccess: (started) => {
-      queryClient.setQueryData(['settings', 'app-update', 'status', started.requestId], started);
-      setKnownRequestId(started.requestId);
-    },
-  });
-  const requestId = knownRequestId.trim();
+  }
+  const requestId = pendingStart ? state.requestId : knownRequestId.trim();
   const refresh = useObservedQuery(
     {
       queryKey: ['settings', 'app-update', 'status', requestId],
@@ -144,6 +184,7 @@ export function AppUpdateScreen() {
         try {
           const response = await client.operations['app-update.status']({ requestId });
           signal.throwIfAborted();
+          changes.updateReceipt(key, response);
           return response;
         } catch (error) {
           signal.throwIfAborted();
@@ -171,10 +212,10 @@ export function AppUpdateScreen() {
         ? refresh.refreshError
         : null;
   const binding = reviewBinding(review, status, requestId);
-  const error = prepare.error ?? start.error ?? refreshError;
+  const error = refreshError;
   const denied =
     diagnosticsDenied || refresh.kind === 'denied' || isAccessDenied(adminAccess.error);
-  const unconfigured = isUnconfigured(error);
+  const unconfigured = isUnconfigured(error) || state?.code === 'app_update_unconfigured';
   const blocked = denied || unconfigured;
 
   return (
@@ -201,8 +242,7 @@ export function AppUpdateScreen() {
             <Button
               variant="secondary"
               onPress={() => {
-                prepare.reset();
-                start.reset();
+                changes.dismiss(key);
                 setMaintenanceConsent(false);
                 void adminAccess.refetch().then((current) => {
                   if (current.isSuccess) {
@@ -223,6 +263,11 @@ export function AppUpdateScreen() {
         />
       ) : (
         <>
+          <ChangeStatus
+            changes={changes}
+            state={state}
+            refresh={pendingStart ? () => refresh.refetch() : undefined}
+          />
           {error ? <InlineAlert message={errorMessage(error)} /> : null}
           <Card className="flex flex-col gap-2">
             <h2 className="text-sm font-bold text-fg-strong">Operational diagnostics</h2>
@@ -273,22 +318,34 @@ export function AppUpdateScreen() {
             )}
           </Card>
           <Card className="flex flex-col gap-4">
-            <TextField label="Release tag" value={tag} onChange={setTag} />
-            <TextField label="Published App digest" value={appDigest} onChange={setAppDigest} />
+            <TextField
+              label="Release tag"
+              isDisabled={held(state)}
+              value={tag}
+              onChange={(tag) => source.edit({ tag })}
+            />
+            <TextField
+              label="Published App digest"
+              isDisabled={held(state)}
+              value={appDigest}
+              onChange={(appDigest) => source.edit({ appDigest })}
+            />
             <TextField
               label="Release source commit"
+              isDisabled={held(state)}
               value={sourceCommit}
-              onChange={setSourceCommit}
+              onChange={(sourceCommit) => source.edit({ sourceCommit })}
             />
             <TextField
               label="Expected current image"
+              isDisabled={held(state)}
               value={expectedCurrentImageId}
-              onChange={setExpectedCurrentImageId}
+              onChange={(expectedCurrentImageId) => source.edit({ expectedCurrentImageId })}
             />
             <Button
-              isDisabled={!canPrepare || prepare.isPending}
+              isDisabled={!canPrepare || held(state)}
               onPress={() => {
-                prepare.mutate();
+                prepare();
               }}
             >
               Prepare
@@ -297,7 +354,8 @@ export function AppUpdateScreen() {
           <Card className="flex flex-col gap-3">
             <TextField
               label="Request ID"
-              value={knownRequestId}
+              value={pendingStart ? requestId : knownRequestId}
+              isDisabled={held(state)}
               onChange={(value) => {
                 setKnownRequestId(value);
                 setMaintenanceConsent(false);
@@ -355,15 +413,19 @@ export function AppUpdateScreen() {
                   Approval summary unavailable; prepare a new update.
                 </p>
               )}
-              <Switch isSelected={maintenanceConsent} onChange={setMaintenanceConsent}>
+              <Switch
+                isDisabled={held(state)}
+                isSelected={maintenanceConsent}
+                onChange={setMaintenanceConsent}
+              >
                 I consent to the maintenance interruption for this prepared source
               </Switch>
               <Button
                 isDisabled={
-                  !binding.approvalSummary || !maintenanceConsent || start.isPending || !requestId
+                  !binding.approvalSummary || !maintenanceConsent || held(state) || !requestId
                 }
                 onPress={() => {
-                  start.mutate(requestId);
+                  start(requestId);
                 }}
               >
                 Start update

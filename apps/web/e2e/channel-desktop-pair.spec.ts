@@ -332,9 +332,20 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     await expect(aliceConfirmDialog.getByText('Total sends before renewal: 2.')).toBeVisible();
     await aliceConfirmDialog.getByRole('button', { name: 'Confirm this pair' }).click();
 
-    await expect(alicePage.getByText(/Outcome not known/)).toBeVisible();
+    const notice = alicePage.getByText(
+      `We don't know if the pair in ${WORKSPACE_NAME} was confirmed.`
+    );
+    await expect(notice).toBeVisible();
     await expect(alicePage.getByText('Sends remaining: 2 of 2.')).toBeVisible();
     await expect(alicePage.getByRole('button', { name: /^Confirm this pair:/ })).toHaveCount(0);
+    expect(confirmCalls).toBe(1);
+    await alicePage.getByRole('button', { name: 'Look again' }).click();
+    await expect(alicePage.getByText('Pair status: Open.')).toBeVisible();
+    await expect(notice).toBeVisible();
+    expect(confirmCalls).toBe(1);
+    await alicePage.getByRole('button', { name: 'Leave it' }).click();
+    await expect(notice).toHaveCount(0);
+    await expect(alicePage.getByText('Sends remaining: 2 of 2.')).toBeVisible();
     expect(confirmCalls).toBe(1);
     expect(confirmedPairId.length).toBeGreaterThan(0);
     expect(confirmedBinding.length).toBeGreaterThan(0);

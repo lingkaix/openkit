@@ -1,6 +1,9 @@
 import { ApiCallError } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { currentList, held, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -19,6 +22,22 @@ function when(at: string) {
 
 const QUERY_KEY = ['settings', 'my-admin-tokens'] as const;
 
+const chooseDefault = defineForm<string, Record<never, never>, null>()({
+  id: 'token.my-admin-default',
+  operation: 'token.my-admin-default',
+  identity: () => [],
+  things: (id) => [['administrator-default'], ['token', id]],
+  labels: {},
+  words: 'the default administrator token was changed',
+  refusal: "Couldn't change the default server-admin token.",
+  input: (tokenId) => ({ tokenId }),
+  refresh: (cache) =>
+    Promise.all([
+      cache.invalidateQueries({ queryKey: QUERY_KEY, exact: true }),
+      cache.invalidateQueries({ queryKey: credentialsKey, exact: true }),
+    ]),
+});
+
 /** Signed-in user's redacted server-admin tokens and effective default selection. */
 export function MyAdminAccessScreen() {
   const client = useCoreClient();
@@ -29,20 +48,20 @@ export function MyAdminAccessScreen() {
     queryFn: ({ signal }) => client.operations['token.my-admin-list']({}, { signal }),
     retry: false,
   });
-  const setDefault = useMutation({
-    mutationFn: (tokenId: string) => client.operations['token.my-admin-default']({ tokenId }),
-    retry: false,
-    onSettled: async (_result, error) => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: QUERY_KEY, exact: true }),
-        queryClient.invalidateQueries({ queryKey: credentialsKey, exact: true }),
-        ...(error instanceof ApiCallError && error.status === 401
-          ? [queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true })]
-          : []),
-      ]);
-    },
-  });
-
+  const changes = useSentChanges(client);
+  const chooseForm = (tokenId: string) =>
+    changes.forms.bind(chooseDefault, tokenId, { revision: null, values: {} }, queryClient);
+  const state = chooseForm(listed.data?.defaultTokenId ?? '').state;
+  function choose(tokenId: string) {
+    void chooseForm(tokenId)
+      .send?.()
+      .then((result) => {
+        if (result?.phase === 'refused' || result?.phase === 'unknown')
+          void chooseDefault.refresh(queryClient, tokenId);
+        if (result?.status === 401)
+          void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
+      });
+  }
   const denied = isAccessDenied(listed.error);
   const counts = new Map<string, number>();
   for (const item of listed.data?.items ?? []) {
@@ -58,6 +77,12 @@ export function MyAdminAccessScreen() {
         subtitle="Choose the default administrator token for your account. This does not grant an agent access."
       />
 
+      <ChangeStatus
+        changes={changes}
+        state={state}
+        refresh={() => listed.refetch()}
+        current={state?.looked ? currentList : null}
+      />
       {listed.isLoading ? (
         <Skeleton lines={4} />
       ) : listed.isError && denied ? (
@@ -84,11 +109,8 @@ export function MyAdminAccessScreen() {
         />
       ) : (
         <div className="flex flex-col gap-3">
-          {setDefault.isError ? (
-            <InlineAlert message="Couldn't change the default server-admin token." />
-          ) : null}
-          {setDefault.isPending ? <p role="status">Changing the default…</p> : null}
-          {setDefault.isSuccess ? <p role="status">Default updated.</p> : null}
+          {state?.phase === 'sending' ? <p role="status">Changing the default…</p> : null}
+          {state?.phase === 'confirmed' ? <p role="status">Default updated.</p> : null}
           {listed.data?.items.map((item) => {
             const current = item.tokenId === listed.data?.defaultTokenId;
             const label = when(item.issuedAt);
@@ -119,8 +141,8 @@ export function MyAdminAccessScreen() {
                 {!current && distinct && usable ? (
                   <Button
                     variant="secondary"
-                    isDisabled={setDefault.isPending || connection.failed || listed.isFetching}
-                    onPress={() => setDefault.mutate(item.tokenId)}
+                    isDisabled={held(state) || connection.failed || listed.isFetching}
+                    onPress={() => choose(item.tokenId)}
                   >
                     Use as default
                   </Button>

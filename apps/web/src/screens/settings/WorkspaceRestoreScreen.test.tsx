@@ -1,11 +1,12 @@
 import type { WorkspaceRestorePreview } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
+import { coreFailure } from '../../test/operation-failure';
 import {
   BACKUP_ID,
   CANONICAL_CHOICE,
@@ -169,7 +170,13 @@ describe('Workspace restore screen (Example 1 & safety boundaries)', () => {
     });
     const restoreOp = vi
       .fn()
-      .mockRejectedValueOnce(new ApiCallError(403, 'Administrator authority revoked.', {}));
+      .mockRejectedValueOnce(
+        await coreFailure(
+          403,
+          'deployment_admin_required',
+          'Current deployment administrator authority is required.'
+        )
+      );
 
     const client = {
       core: { meta: async () => ({}) },

@@ -1,139 +1,23 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { CoreClientProvider } from '../../app/core-client';
+import { readSentChanges } from '../../app/sent-change';
 import { deferred } from '../../test/deferred';
 import { deniedCommands } from '../../test/observed-commands';
-import { AppUpdateScreen } from './AppUpdateScreen';
+import { coreFailure } from '../../test/operation-failure';
+import { lookAgain, unknownOutcome } from '../../test/sent-change';
 
-const COMMIT = 'a'.repeat(40);
-const DIGEST = `sha256:${'b'.repeat(64)}`;
-const REQUEST_ID = '11111111-1111-4111-8111-111111111111';
-const TIMESTAMP = '2026-09-10T00:00:00.000Z';
-
-const DIAGNOSTICS = {
-  readiness: {
-    serviceAvailability: 'available',
-    productWork: 'blocked',
-    update: { state: 'configured', qualification: 'prepare-required' },
-    maintenanceSafety: { state: 'busy' },
-    executionHost: { state: 'ready', observationAgeMs: 500 },
-  },
-};
-const PREPARED = {
-  helperSha256: 'c'.repeat(64),
-  preparedHelperSha256: 'c'.repeat(64),
-  approvalSummary: {
-    targetRelease: { appDigest: DIGEST, sourceCommit: COMMIT, tag: 'v0.1.0' },
-    expectedCurrentImageId: DIGEST,
-    observedCurrentImageId: DIGEST,
-    interruptionScope: 'NanoCore, Web and active client connections are interrupted.',
-    safetyEvidence: {
-      deploymentBindings: true as const,
-      preflight: {
-        state: 'idle' as const,
-        observedAt: TIMESTAMP,
-        workspaceCount: 2,
-        counts: {
-          runningTurns: 0,
-          pendingTurns: 0,
-          queuedAdmissions: 0,
-          openAttempts: 0,
-          closingAttempts: 0,
-          inFlightCommands: 0,
-        },
-      },
-    },
-    recoveryLimitations: ['No automatic rollback across data migrations.'],
-  },
-  expectedCurrentImageId: DIGEST,
-  preparedAt: TIMESTAMP,
-  requestId: REQUEST_ID,
-  source: {
-    appDigest: DIGEST,
-    sourceCommit: COMMIT,
-    tag: 'v0.1.0',
-  },
-  stage: 'prepared' as const,
-};
-
-const STARTED = {
-  ...PREPARED,
-  candidateBoot: null,
-  candidateImageId: null,
-  completedAt: null,
-  error: null,
-  jobId: 'job_app-update.service',
-  outcome: 'running' as const,
-  predicates: null,
-  previousAppRestored: null,
-  previousBoot: null,
-  previousImageId: null,
-  stage: 'launching' as const,
-  startedAt: TIMESTAMP,
-};
-
-const SUCCEEDED = {
-  ...STARTED,
-  candidateBoot: {
-    acceptingProductWork: true,
-    blockingReasons: [] as string[],
-    bootId: `boot_${REQUEST_ID}`,
-    imageId: DIGEST,
-    sourceCommit: COMMIT,
-  },
-  candidateImageId: DIGEST,
-  completedAt: TIMESTAMP,
-  jobId: 'job_app-update.service',
-  outcome: 'succeeded' as const,
-  predicates: {
-    acceptingProductWork: true,
-    helperReachable: true,
-    imageMatch: true,
-    nanohostReady: null,
-    newBoot: true,
-    noBlockingReadiness: true,
-    retainedAuthRead: true,
-    sourceMatch: true,
-    webAssets: null,
-  },
-  previousAppRestored: false,
-  previousImageId: DIGEST,
-  stage: 'succeeded' as const,
-};
-
-function makeClient(app: Partial<CoreClient['app'] & CoreClient['operations']> = {}): CoreClient {
-  return {
-    app: { ...app },
-    operations: {
-      'credential.list': vi.fn().mockResolvedValue({ items: [], canManageServerCredentials: true }),
-      'diagnostics.app': vi.fn().mockResolvedValue(DIAGNOSTICS),
-      ...app,
-      'app-update.prepare': vi.fn().mockResolvedValue(PREPARED),
-      'app-update.start': vi.fn().mockResolvedValue(STARTED),
-      'app-update.status': vi.fn().mockResolvedValue(STARTED),
-      ...app,
-    },
-  } as unknown as CoreClient;
-}
-
-function renderScreen(
-  client: CoreClient,
-  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: 5_000 } } })
-) {
-  return {
-    queryClient,
-    ...render(
-      <QueryClientProvider client={queryClient}>
-        <CoreClientProvider client={client}>
-          <AppUpdateScreen />
-        </CoreClientProvider>
-      </QueryClientProvider>
-    ),
-  };
-}
+import {
+  COMMIT,
+  DIAGNOSTICS,
+  DIGEST,
+  makeClient,
+  PREPARED,
+  REQUEST_ID,
+  renderScreen,
+  SUCCEEDED,
+} from './update-test-support';
 
 async function fillPublishedSource(user: ReturnType<typeof userEvent.setup>) {
   await screen.findByRole('button', { name: 'Prepare' });
@@ -365,10 +249,13 @@ describe('App update administration', () => {
     await user.click(screen.getByRole('button', { name: 'Prepare' }));
 
     expect(await screen.findByText(REQUEST_ID)).toBeInTheDocument();
-    expect(client.operations['app-update.prepare']).toHaveBeenCalledWith({
-      expectedCurrentImageId: DIGEST,
-      source: PREPARED.source,
-    });
+    expect(client.operations['app-update.prepare']).toHaveBeenCalledWith(
+      {
+        expectedCurrentImageId: DIGEST,
+        source: PREPARED.source,
+      },
+      { requestId: expect.any(String) }
+    );
 
     expect(screen.getByText(PREPARED.approvalSummary.interruptionScope)).toBeInTheDocument();
     expect(screen.getByText('No automatic rollback across data migrations.')).toBeInTheDocument();
@@ -517,7 +404,7 @@ describe('App update administration', () => {
     const user = userEvent.setup();
     const privateDetail = 'private-update-detail';
     const client = makeClient({
-      'app-update.start': vi.fn().mockRejectedValue(new Error(privateDetail)),
+      'app-update.start': vi.fn().mockRejectedValue(new TypeError(privateDetail)),
     });
     const { queryClient, container } = renderScreen(client);
     await fillPublishedSource(user);
@@ -525,10 +412,11 @@ describe('App update administration', () => {
     await screen.findByText(REQUEST_ID);
     await user.click(screen.getByRole('switch'));
     await user.click(screen.getByRole('button', { name: 'Start update' }));
-    await screen.findByText(/If start was interrupted, its outcome may be unknown/);
+    await screen.findByText(unknownOutcome.update);
+    expect(JSON.stringify(readSentChanges(client))).not.toContain(privateDetail);
     expect(container.innerHTML).not.toContain(privateDetail);
     expect(screen.getByLabelText('Request ID')).toHaveValue(REQUEST_ID);
-    await user.click(screen.getByRole('button', { name: 'Refresh status' }));
+    await lookAgain(user);
     await screen.findByText('launching');
     expect(client.operations['app-update.status']).toHaveBeenCalledExactlyOnceWith({
       requestId: REQUEST_ID,
@@ -583,15 +471,15 @@ describe('App update administration', () => {
   it('states missing deployment configuration without probing a fake receipt', async () => {
     const user = userEvent.setup();
     const client = makeClient({
-      'app-update.prepare': vi.fn().mockRejectedValue(
-        new ApiCallError(
-          503,
-          'App update is disabled because deployment configuration is absent.',
-          {
-            code: 'app_update_unconfigured',
-          }
-        )
-      ),
+      'app-update.prepare': vi
+        .fn()
+        .mockRejectedValue(
+          await coreFailure(
+            503,
+            'app_update_unconfigured',
+            'App update is disabled because deployment configuration is absent.'
+          )
+        ),
     });
     renderScreen(client);
 

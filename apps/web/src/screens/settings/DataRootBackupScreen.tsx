@@ -3,9 +3,12 @@ import {
   DataRootBackupVerifyRequestSchema,
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
-import { useMutation } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { held, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -15,6 +18,7 @@ import {
   PageHeader,
   TextField,
 } from '../../primitives';
+import { useRecipient } from './setting-forms';
 
 /** Allowlisted deployment backup metadata; inventory paths and extension payloads stay out of the cache. */
 function backupSummary(response: DataRootBackupCreateResponse) {
@@ -30,19 +34,36 @@ function backupSummary(response: DataRootBackupCreateResponse) {
   };
 }
 
+const createBackup = defineForm<null, Record<never, never>, null>()({
+  id: 'backup.create',
+  operation: 'backup.create',
+  labels: {},
+  words: 'the backup was created',
+  identity: () => [],
+  things: () => [['deployment-backup']],
+  input: () => ({}),
+  refresh: async () => {},
+});
+
 /** Create and verify deployment backups; server authority is checked on each operation. */
 export function DataRootBackupScreen() {
   const client = useCoreClient();
   const { failed: disconnected } = useConnection();
   const [knownBackupId, setKnownBackupId] = useState('');
+  const changes = useSentChanges(client);
+  const form = changes.forms.bind(
+    createBackup,
+    null,
+    { revision: null, values: {} },
+    useQueryClient()
+  );
+  const { key, state } = form;
+  const recipient = useRecipient(client);
+  const [created, setCreated] = useState<ReturnType<typeof backupSummary>>();
   const backup = useMutation({
-    mutationFn: async (action: { kind: 'create' } | { kind: 'verify'; backupId: string }) => {
+    mutationFn: async (backupId: string) => {
       try {
-        const response =
-          action.kind === 'create'
-            ? await client.operations['backup.create']({})
-            : await client.operations['backup.verify']({ backupId: action.backupId });
-        return { kind: action.kind, ...backupSummary(response) };
+        return backupSummary(await client.operations['backup.verify']({ backupId }));
       } catch (error) {
         throw safeBackupError(error);
       }
@@ -51,12 +72,12 @@ export function DataRootBackupScreen() {
     onSuccess: (summary) => setKnownBackupId(summary.backupId),
   });
   const denied =
-    backup.error instanceof ApiCallError &&
-    (backup.error.status === 401 || backup.error.status === 403);
+    (backup.error instanceof ApiCallError && [401, 403].includes(backup.error.status)) ||
+    (state?.phase === 'refused' && (state.status === 401 || state.status === 403));
   const backupId = knownBackupId.trim();
   const validId = DataRootBackupVerifyRequestSchema.safeParse({ backupId }).success;
-  const summary = backup.data;
-  const actionsPaused = backup.isPending || disconnected;
+  const summary = created ?? backup.data;
+  const actionsPaused = backup.isPending || disconnected || state?.phase === 'sending';
 
   return (
     <Page>
@@ -75,6 +96,8 @@ export function DataRootBackupScreen() {
               variant="secondary"
               onPress={() => {
                 backup.reset();
+                changes.dismiss(key);
+                setCreated(undefined);
                 setKnownBackupId('');
               }}
             >
@@ -84,14 +107,25 @@ export function DataRootBackupScreen() {
         />
       ) : (
         <>
-          {backup.isError && !denied ? (
-            <InlineAlert
-              message="Backup request failed. If creation was interrupted, its outcome may be unknown. Verify a known backup ID or explicitly create another backup."
-              onRetry={() => backup.reset()}
-            />
-          ) : null}
           <Card className="flex flex-col gap-4">
-            <Button isDisabled={actionsPaused} onPress={() => backup.mutate({ kind: 'create' })}>
+            <ChangeStatus changes={changes} state={state} />
+            {backup.isError ? (
+              <InlineAlert message="Backup request failed." onRetry={() => backup.reset()} />
+            ) : null}
+            <Button
+              isDisabled={actionsPaused || held(state)}
+              onPress={() => {
+                backup.reset();
+                setCreated(undefined);
+                void form.send?.(undefined, {
+                  signal: recipient(),
+                  confirmed: (result) => {
+                    setCreated(backupSummary(result));
+                    setKnownBackupId(result.backupId);
+                  },
+                });
+              }}
+            >
               Create backup
             </Button>
             <TextField
@@ -99,25 +133,28 @@ export function DataRootBackupScreen() {
               description="Use the ID returned by creation or enter a known backup ID."
               value={knownBackupId}
               onChange={setKnownBackupId}
-              isDisabled={backup.isPending}
+              isDisabled={backup.isPending || state?.phase === 'sending'}
             />
             <Button
               variant="secondary"
               isDisabled={!validId || actionsPaused}
-              onPress={() => backup.mutate({ kind: 'verify', backupId })}
+              onPress={() => {
+                setCreated(undefined);
+                backup.mutate(backupId);
+              }}
             >
               Verify backup
             </Button>
           </Card>
-          {backup.isPending ? (
+          {backup.isPending || state?.phase === 'sending' ? (
             <p role="status" className="text-sm text-fg-muted">
-              {backup.variables.kind === 'create' ? 'Creating backup…' : 'Verifying backup…'}
+              {state?.phase === 'sending' ? 'Creating backup…' : 'Verifying backup…'}
             </p>
           ) : null}
           {summary ? (
             <Card className="flex flex-col gap-3">
               <h2 className="text-sm font-bold text-fg-strong">
-                {summary.kind === 'create' ? 'Backup created' : 'Backup verified'}
+                {created ? 'Backup created' : 'Backup verified'}
               </h2>
               <dl className="grid grid-cols-2 gap-2 text-sm text-fg">
                 <dt>Backup ID</dt>

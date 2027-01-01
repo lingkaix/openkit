@@ -623,29 +623,28 @@ export const belongs = (secret: Secret, { channels, connections }: ChannelList) 
           connections.some((visible) => visible.id === connection)
       );
 
-type Options = { readonly signal: AbortSignal };
-export type RequestAnswer =
-  | Secret
-  | { readonly id: string }
-  | { readonly offer: DesktopOffer }
-  | { readonly pair: DesktopPair }
-  | null;
-export interface Request {
-  readonly done: string | ((answer: RequestAnswer) => string);
-  readonly run: (operations: Operations, options: Options) => Promise<RequestAnswer>;
-}
+type ChannelWrite = Exclude<
+  Extract<keyof Operations, `channel.${string}`>,
+  'channel.list' | 'channel.pair-list' | 'channel.receive' | 'channel.send'
+>;
+type RequestAnswer = Awaited<ReturnType<Operations[ChannelWrite]>>;
+export type Request = {
+  [K in ChannelWrite]: {
+    readonly operation: K;
+    readonly input: Parameters<Operations[K]>[0];
+    readonly words: string;
+    readonly done: string | ((answer: RequestAnswer) => string);
+  };
+}[ChannelWrite];
 
-const opened = async (call: ReturnType<Operations['channel.open']>): Promise<Secret | null> => {
-  const { channel, code } = await call;
-  const { id, connection, since } = channel;
-  return code === null ? null : { value: code, channel: id, connection, since };
-};
-const keyed = async (
-  call: ReturnType<Operations['channel.connection-add']>
-): Promise<Secret | null> => {
-  const { connection, key } = await call;
-  return key === null ? null : { value: key, connection: connection.id };
-};
+export function issuedSecret(answer: RequestAnswer): Secret | null {
+  if ('key' in answer && answer.key) return { value: answer.key, connection: answer.connection.id };
+  if ('code' in answer && answer.code) {
+    const { id, connection, since } = answer.channel;
+    return { value: answer.code, channel: id, connection, since };
+  }
+  return null;
+}
 
 /** The request of an action, or null while its input is not complete. A code or key is its result. */
 export function requestOf(target: Target, entered: Entered, view: View): Request | null {
@@ -667,16 +666,20 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
     if (!name || !owner || !program) return null;
     const input = { name, owner, program: program.id, settings };
     return {
+      operation: 'channel.connection-add',
+      words: 'the connection was added',
+      input,
       done: 'Connection added.',
-      run: (operations, options) => keyed(operations['channel.connection-add'](input, options)),
     };
   }
   if (target.kind === 'open') {
     if (!connection || !placed || covered?.length === 0) return null;
     const input = { connection: connection.id, inside, ...place };
     return {
+      operation: 'channel.open',
+      words: 'channel confirmation started',
+      input,
       done: 'Confirmation started.',
-      run: (operations, options) => opened(operations['channel.open'](input, options)),
     };
   }
   if (target.kind === 'pair-propose') {
@@ -698,23 +701,25 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
       sendLimit,
     };
     return {
+      operation: 'channel.pair-propose',
+      words: 'the proposal was sent',
+      input,
       done: 'Pair proposal sent. Waiting for the other member to accept.',
-      run: (operations, options) => operations['channel.pair-propose'](input, options),
     };
   }
 
   if ('offer' in target) {
     const offer = view.list.offers.find(({ id }) => id === target.offer);
     if (!offer) return null;
+    const workspace = view.workspaces.find((item) => item.id === offer.workspaceId);
+    const pairName = workspace ? `the pair in ${workspace.name}` : 'the pair';
     switch (target.kind) {
       case 'pair-cancel':
         return {
+          operation: 'channel.pair-close',
+          words: 'the proposal was cancelled',
+          input: { id: offer.id, offerBinding: offer.binding },
           done: 'Proposal cancelled.',
-          run: (operations, options) =>
-            operations['channel.pair-close'](
-              { id: offer.id, offerBinding: offer.binding },
-              options
-            ),
         };
       case 'pair-accept': {
         if (offer.peerUser !== view.user || offer.second !== null || !values.grantId) return null;
@@ -728,8 +733,10 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
           sendLimit: offer.sendLimit,
         };
         return {
+          operation: 'channel.pair-accept',
+          words: `${pairName} was accepted`,
+          input,
           done: 'Pair accepted. Waiting for the other member to confirm.',
-          run: (operations, options) => operations['channel.pair-accept'](input, options),
         };
       }
       case 'pair-confirm': {
@@ -744,8 +751,10 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
           sendLimit: offer.sendLimit,
         };
         return {
+          operation: 'channel.pair-confirm',
+          words: `${pairName} was confirmed`,
+          input,
           done: 'Pair confirmed. Both desktop agents can now exchange messages.',
-          run: (operations, options) => operations['channel.pair-confirm'](input, options),
         };
       }
     }
@@ -758,16 +767,17 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
       case 'pair-pause':
         if (!canPausePair(pair)) return null;
         return {
+          operation: 'channel.pair-update',
+          words: 'the pair was paused',
+          input: { id: pair.id, binding: pair.binding, change: { kind: 'pause' } },
           done: 'Pair paused.',
-          run: (operations, options) =>
-            operations['channel.pair-update'](
-              { id: pair.id, binding: pair.binding, change: { kind: 'pause' } },
-              options
-            ),
         };
       case 'pair-resume':
         if (!canResumePair(pair)) return null;
         return {
+          operation: 'channel.pair-update',
+          words: 'the pair was resumed',
+          input: { id: pair.id, binding: pair.binding, change: { kind: 'resume' } },
           done: (answer) => {
             const updated = answer && 'pair' in answer ? answer.pair : null;
             if (!updated) return 'Your pause was lifted.';
@@ -780,27 +790,21 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
             if (updated.problem !== null) return 'Your pause was lifted.';
             return 'Pair resumed.';
           },
-          run: (operations, options) =>
-            operations['channel.pair-update'](
-              { id: pair.id, binding: pair.binding, change: { kind: 'resume' } },
-              options
-            ),
         };
       case 'pair-restore-authority':
         if (!canRestorePairAuthority(pair, view.user)) return null;
         return {
+          operation: 'channel.pair-update',
+          words: 'access was restored',
+          input: { id: pair.id, binding: pair.binding, change: { kind: 'restore-authority' } },
           done: 'Access restored.',
-          run: (operations, options) =>
-            operations['channel.pair-update'](
-              { id: pair.id, binding: pair.binding, change: { kind: 'restore-authority' } },
-              options
-            ),
         };
       case 'pair-close':
         return {
+          operation: 'channel.pair-close',
+          words: 'the pair was closed and its message text removed',
+          input: { id: pair.id, binding: pair.binding },
           done: 'Pair closed.',
-          run: (operations, options) =>
-            operations['channel.pair-close']({ id: pair.id, binding: pair.binding }, options),
         };
       case 'pair-renew': {
         const sendLimit = parseSendLimit(values.sendLimit);
@@ -820,8 +824,10 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
           replacesBinding: pair.binding,
         };
         return {
+          operation: 'channel.pair-propose',
+          words: 'renewal was proposed',
+          input,
           done: 'Renewal proposed. Waiting for the other member to accept.',
-          run: (operations, options) => operations['channel.pair-propose'](input, options),
         };
       }
     }
@@ -832,8 +838,10 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
     type Change = Parameters<Operations['channel.connection-update']>[0]['change'];
     const update = (done: string, change: Change): Request => ({
       done,
-      run: (operations, options) =>
-        keyed(operations['channel.connection-update']({ id, change }, options)),
+      operation: 'channel.connection-update',
+      input: { id, change },
+      words:
+        change.kind === 'key' ? 'the connection key was replaced' : 'the connection was updated',
     });
     switch (target.kind) {
       case 'edit':
@@ -848,13 +856,17 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
         });
       case 'remove':
         return {
+          operation: 'channel.connection-remove',
+          words: 'the connection was removed',
+          input: { id },
           done: 'Connection removed.',
-          run: (operations, options) => operations['channel.connection-remove']({ id }, options),
         };
       case 'retry':
         return {
+          operation: 'channel.connection-retry',
+          words: 'the connection was tried again',
+          input: { id },
           done: 'The connection is tried again.',
-          run: (operations, options) => operations['channel.connection-retry']({ id }, options),
         };
     }
   }
@@ -863,12 +875,16 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
   type Change = Parameters<Operations['channel.update']>[0]['change'];
   const update = (done: string, change: Change): Request => ({
     done,
-    run: (operations, options) => opened(operations['channel.update']({ id, change }, options)),
+    operation: 'channel.update',
+    input: { id, change },
+    words: target.kind === 'move' ? 'channel confirmation restarted' : 'the channel was updated',
   });
   type Answer = Parameters<Operations['channel.confirm']>[0]['answer'];
   const confirm = (answer: Answer): Request => ({
+    operation: 'channel.confirm',
+    words: 'the channel was confirmed',
+    input: { id, answer },
     done: 'Confirmed. The channel is open.',
-    run: (operations, options) => operations['channel.confirm']({ id, answer }, options),
   });
   switch (target.kind) {
     case 'move':
@@ -895,11 +911,16 @@ export function requestOf(target: Target, entered: Entered, view: View): Request
       const outside = view.list.channels.find((channel) => channel.id === id)?.outside;
       return outside ? confirm(outside) : null;
     }
-    case 'close':
+    case 'close': {
+      const channel = view.list.channels.find((item) => item.id === id);
+      if (!channel) return null;
       return {
+        operation: 'channel.close',
+        words: `the ${channelLabel(channel, view)} was closed`,
+        input: { id },
         done: 'Channel closed.',
-        run: (operations, options) => operations['channel.close']({ id }, options),
       };
+    }
   }
 }
 
@@ -907,12 +928,6 @@ export const hasOuterSpace = (value: string) => value !== value.trim();
 
 export const isCloseAction = (kind: Target['kind']) =>
   kind === 'close' || kind === 'pair-close' || kind === 'pair-cancel';
-
-/** The sentence of a refusal, or null when the outcome is unknown. */
-export const refusalOf = (error: unknown) =>
-  error instanceof ApiCallError && error.status >= 400 && error.status < 500 && error.status !== 408
-    ? error.message.trim() || 'The server refused this change.'
-    : null;
 
 /** Extracts structured 409 channel_messages_pending counts when renewal is blocked by pending messages. */
 export function pendingMessagesOf(error: unknown): PendingMessagesBlock | null {
@@ -953,16 +968,6 @@ export function pendingMessagesOf(error: unknown): PendingMessagesBlock | null {
     unknown,
     message: `Messages not collected: ${uncollected}. Deliveries with unknown outcomes: ${unknown}. Collect and acknowledge the messages, or close this pair and set it up again.`,
   };
-}
-
-/** Preserves Core's explicit unknown-outcome sentence on 503 channel_text_removal_unknown. */
-export function unknownOutcomeOf(error: unknown, fallback: string): string {
-  if (error instanceof ApiCallError && error.code === 'channel_text_removal_unknown') {
-    return (
-      error.message.trim() || 'It is not known whether all remaining message text was removed.'
-    );
-  }
-  return fallback;
 }
 
 export function when(iso: string) {

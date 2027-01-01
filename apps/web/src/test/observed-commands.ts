@@ -17,7 +17,13 @@ export function deniedCommands(
           capabilities: [],
           eventFamilies: [],
         });
-      const { message, status } = await refusal;
+      const { message, status, code, coreMessage, details } = await refusal;
+      if (code && coreMessage !== undefined) {
+        return Response.json(
+          { protocolVersion: PROTOCOL_VERSION, code, message: coreMessage, details },
+          { status }
+        );
+      }
       return new Response(message, { status });
     }, queries),
   }).operations;

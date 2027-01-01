@@ -1,8 +1,13 @@
 import type { CredentialHolders, OperationOutput } from '@openkit/app-api-schemas';
 import { VaultFieldTypeSchema } from '@openkit/app-api-schemas';
+import type { QueryClient } from '@tanstack/react-query';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
+import { currentList, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -17,6 +22,8 @@ import {
 import { workspaceOfferText } from '../account/workspace-offer-label';
 import { workspaceBelongsToCaller } from '../chat/data';
 import { useWorkspaceSummaries } from './data';
+import { redactSecretShapedText } from './secret-safe';
+import { compareFields, useRecipient } from './setting-forms';
 import {
   BACKUP_COPY_NOTICE,
   formatHolderList,
@@ -29,7 +36,7 @@ type Share = OperationOutput<'vault.share-list'>['items'][number];
 type Action =
   | { kind: 'add' }
   | { kind: 'share' | 'edit' | 'replace' | 'holders'; item: Item }
-  | { kind: 'take back'; share: Share };
+  | { kind: 'take back'; share: Share; label: string };
 
 function holders(list: CredentialHolders) {
   return [
@@ -74,23 +81,19 @@ function ShowDialog({
   workspaceId?: string;
   close: () => void;
 }) {
-  const { operations } = useCoreClient();
-  const [result, setResult] = useState<OperationOutput<'vault.user-secret-reveal'> | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
-  async function show() {
-    if (busy || result || failed) return;
-    setBusy(true);
-    try {
-      setResult(
-        workspaceId
-          ? await operations['vault.secret-reveal']({ workspaceId, referenceId, confirmed: true })
-          : await operations['vault.user-secret-reveal']({ referenceId, confirmed: true })
-      );
-    } catch {
-      setFailed(true);
-    }
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  const item = { workspaceId, referenceId };
+  const form = workspaceId
+    ? changes.forms.bind(revealWorkspace, item, { values: {}, revision: null }, cache)
+    : changes.forms.bind(revealPersonal, item, { values: {}, revision: null }, cache);
+  const receive = useRecipient(form.key);
+  const { state } = form;
+  const busy = !form.send;
+  function show() {
+    void form.send?.(undefined, { signal: receive(), confirmed: setResult });
   }
+  const [result, setResult] = useState<OperationOutput<'vault.user-secret-reveal'> | null>(null);
   return (
     <Modal
       isOpen
@@ -102,7 +105,7 @@ function ShowDialog({
         <p>
           Once shown, the value cannot be taken back. Make sure nobody else can see your screen.
         </p>
-        {failed ? <InlineAlert message="Could not show the value." /> : null}
+        <ChangeStatus changes={changes} state={state} />
         {result?.fields.map((field) => (
           <div key={field.id}>
             <strong>{field.id}</strong>
@@ -113,7 +116,7 @@ function ShowDialog({
         ))}
         <DialogFooter>
           <Button onPress={close}>Close</Button>
-          {!result && !failed ? (
+          {!result ? (
             <Button variant="accent" isDisabled={busy} onPress={show}>
               Show once
             </Button>
@@ -128,7 +131,7 @@ function ShowDialog({
 export function PersonalVault({ workspaceId }: { workspaceId: string | null }) {
   const { operations } = useCoreClient();
   const { failed } = useConnection();
-  const cache = useQueryClient();
+  const changes = useSentChanges(useCoreClient());
   const [action, setAction] = useState<Action | null>(null);
   const [message, setMessage] = useState('');
   const inventory = useQuery({
@@ -150,6 +153,16 @@ export function PersonalVault({ workspaceId }: { workspaceId: string | null }) {
           Add secret
         </Button>
       </div>
+      {changes.unshown('personal-vault').map((change) => (
+        <ChangeStatus
+          key={change.key}
+          fallback
+          changes={changes}
+          state={change}
+          refresh={() => inventory.refetch({ throwOnError: true })}
+          current={change.looked ? <p>{currentList}</p> : null}
+        />
+      ))}
       {message ? <p role="status">{message}</p> : null}
       {inventory.isError ? (
         <InlineAlert
@@ -220,7 +233,15 @@ export function PersonalVault({ workspaceId }: { workspaceId: string | null }) {
             <Button
               size="sm"
               isDisabled={failed}
-              onPress={() => setAction({ kind: 'take back', share })}
+              onPress={() =>
+                setAction({
+                  kind: 'take back',
+                  share,
+                  label:
+                    inventory.data?.items.find((item) => item.referenceId === share.referenceId)
+                      ?.displayName ?? share.referenceId,
+                })
+              }
             >
               Take back
             </Button>
@@ -238,14 +259,21 @@ export function PersonalVault({ workspaceId }: { workspaceId: string | null }) {
       </details>
       {action ? (
         <PersonalDialog
-          action={action}
+          action={
+            'item' in action
+              ? {
+                  ...action,
+                  item:
+                    inventory.data?.items.find((i) => i.referenceId === action.item.referenceId) ??
+                    action.item,
+                }
+              : action
+          }
           workspaceId={workspaceId}
           close={() => setAction(null)}
           done={(status) => {
-            void cache.invalidateQueries({ queryKey: ['settings', 'vault-workspace-shares'] });
             setMessage(status);
             setAction(null);
-            void inventory.refetch();
           }}
         />
       ) : null}
@@ -284,17 +312,7 @@ function PersonalDialog({
   const item = 'item' in action ? action.item : undefined;
   const referenceId = item?.referenceId ?? '';
   const { kind } = action;
-  const [name, setName] = useState(item?.displayName ?? '');
   const [values, setValues] = useState<Record<string, string>>({});
-  const [visible, setVisible] = useState(item?.peopleMaySee ?? false);
-  const [hold, setHold] = useState(kind === 'share' ? false : (item?.workersMayHold ?? false));
-  const [target, setTarget] = useState(
-    options.find((option) => option.id === workspaceId)?.id ?? options[0]?.id
-  );
-  const [all, setAll] = useState(false);
-  const [expiry, setExpiry] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [failed, setFailed] = useState(false);
   const [emergency, setEmergency] = useState(false);
   const preview = useQuery({
     queryKey: ['settings', 'personal-vault', 'holders', referenceId],
@@ -302,97 +320,150 @@ function PersonalDialog({
     queryFn: () => operations['vault.user-withdrawal-preview']({ referenceId }),
   });
   const fields = item?.fields ?? [{ id: 'value', type: 'concealed' as const }];
+  const cache = useQueryClient();
   const entering = kind === 'add' || kind === 'replace';
-  async function apply(stop = false) {
-    if (busy) return;
-    setBusy(true);
-    try {
-      switch (action.kind) {
-        case 'add':
-          await operations['vault.user-secret-create']({
-            displayName: name,
-            secretKind: 'api-key',
-            material: values.value,
-            peopleMaySee: visible,
-            workersMayHold: hold,
-          });
-          break;
-        case 'replace':
-          await operations['vault.user-secret-rotate']({
-            referenceId,
-            fields: fields.map(({ id, type }) =>
-              type === 'file'
-                ? { id, type, base64: values[id]! }
-                : {
-                    id,
-                    type: VaultFieldTypeSchema.exclude(['file']).parse(type),
-                    value: values[id]!,
-                  }
-            ),
-            peopleMaySee: visible,
-            workersMayHold: hold,
-          });
-          break;
-        case 'edit':
-          await operations['vault.user-secret-edit']({
-            referenceId,
-            displayName: name,
-            ...(item?.peopleMaySee && !visible ? { peopleMaySee: false } : {}),
-            ...(item?.workersMayHold && !hold ? { workersMayHold: false } : {}),
-          });
-          break;
-        case 'share':
-          await operations['vault.share-create']({
-            referenceId,
-            workspaceId: target!,
-            audience: all ? 'workspace' : 'own-work',
-            workersMayHold: hold,
-            ...(expiry ? { expiresAt: new Date(expiry).toISOString() } : {}),
-          });
-          break;
-        case 'take back': {
-          const result = await operations['vault.share-revoke']({ shareId: action.share.shareId });
-          done(`Share ended. Who may still have it — ${holders(result.keptByTurns)}`);
-          return;
-        }
-        case 'holders': {
-          const result = stop
-            ? await operations['vault.user-secret-emergency-revoke']({ referenceId })
-            : await operations['vault.user-secret-revoke']({ referenceId });
-          const remaining = 'stillMayHave' in result ? result.stillMayHave : result.keptByTurns;
-          done(
-            [
-              'Withdrawn.',
-              result.storedValueErased ? '' : NOT_ERASED_NOTICE,
-              'stoppedTurns' in result ? `Stopped — ${holders(result.stoppedTurns)}` : '',
-              `Workers and programs that may still have it — ${holders(remaining)}`,
-              remaining.shownToPerson ? SHOWN_TO_PERSON_NOTICE : '',
-              BACKUP_COPY_NOTICE,
-            ].join(' ')
-          );
-          return;
-        }
-      }
-      done('Saved.');
-    } catch {
-      setFailed(true);
-      setBusy(false);
+  const changes = useSentChanges(useCoreClient());
+  const resource = {
+    preview: String(preview.dataUpdatedAt),
+    referenceId: action.kind === 'take back' ? action.share.referenceId : referenceId,
+    shareId: action.kind === 'take back' ? action.share.shareId : '',
+    label: redactSecretShapedText(
+      action.kind === 'take back'
+        ? `${action.label} with ${action.share.workspaceId}`
+        : (item?.displayName ?? referenceId)
+    ),
+  };
+  const current = {
+    revision: item,
+    values: {
+      name: item?.displayName ?? '',
+      visible: item?.peopleMaySee ?? false,
+      hold: kind === 'share' ? false : (item?.workersMayHold ?? false),
+      target: options.find((option) => option.id === workspaceId)?.id ?? options[0]?.id,
+      all: false,
+      expiry: '',
+    },
+  };
+  function bind() {
+    switch (kind) {
+      case 'add':
+        return { kind, form: changes.forms.bind(addPersonal, resource, current, cache) } as const;
+      case 'replace':
+        return {
+          kind,
+          form: changes.forms.bind(replacePersonal, resource, current, cache),
+        } as const;
+      case 'edit':
+        return { kind, form: changes.forms.bind(editPersonal, resource, current, cache) } as const;
+      case 'share':
+        return { kind, form: changes.forms.bind(sharePersonal, resource, current, cache) } as const;
+      case 'take back':
+        return { kind, form: changes.forms.bind(stopShare, resource, current, cache) } as const;
+      case 'holders':
+        return {
+          kind,
+          form: changes.forms.bind(
+            emergency ? stopEmergency : stopPersonal,
+            resource,
+            current,
+            cache
+          ),
+        } as const;
+    }
+  }
+  const bound = bind();
+  const { form } = bound;
+  const receive = useRecipient(form.key);
+  const { name, visible, hold, target, all, expiry } = form.values;
+  const { state } = form;
+  const busy = state?.phase === 'sending';
+  const failed = form.locked;
+  function cancel() {
+    if (!failed) form.discard();
+    close();
+  }
+  function apply() {
+    if (!form.send) return;
+    const direct = { signal: receive(), confirmed: () => done('Saved.') };
+    setValues({});
+    switch (bound.kind) {
+      case 'add':
+        void bound.form.send?.(values.value, direct);
+        break;
+      case 'replace':
+        void bound.form.send?.(
+          fields.map(({ id, type }) =>
+            type === 'file'
+              ? { id, type, base64: values[id]! }
+              : { id, type: VaultFieldTypeSchema.exclude(['file']).parse(type), value: values[id]! }
+          ),
+          direct
+        );
+        break;
+      case 'edit':
+      case 'share':
+        void bound.form.send?.(undefined, direct);
+        break;
+      case 'take back':
+        void bound.form.send?.(undefined, {
+          ...direct,
+          confirmed: (result) =>
+            done(`Share ended. Who may still have it — ${holders(result.keptByTurns)}`),
+        });
+        break;
+      case 'holders':
+        void bound.form.send?.(undefined, {
+          ...direct,
+          confirmed: (result) => {
+            const remaining = 'stillMayHave' in result ? result.stillMayHave : result.keptByTurns;
+            done(
+              [
+                'Withdrawn.',
+                result.storedValueErased ? '' : NOT_ERASED_NOTICE,
+                'stoppedTurns' in result ? `Stopped — ${holders(result.stoppedTurns)}` : '',
+                `Workers and programs that may still have it — ${holders(remaining)}`,
+                remaining.shownToPerson ? SHOWN_TO_PERSON_NOTICE : '',
+                BACKUP_COPY_NOTICE,
+              ].join(' ')
+            );
+          },
+        });
+        break;
     }
   }
   return (
     <Modal
       isOpen
       onOpenChange={(next) => {
-        if (!next && !busy) close();
+        if (!next && !busy) cancel();
       }}
     >
-      <Dialog title={titles[kind]}>
+      <Dialog title={titles[kind]} data-held={failed}>
+        <BlockedBy change={form.by} />
+        <DraftConflictNotice
+          form={form}
+          label="Review secret"
+          {...compareFields(form.written, shared.labels, current.values, form.values)}
+        />
+        <ChangeStatus
+          changes={changes}
+          state={state}
+          refresh={() =>
+            cache.invalidateQueries(
+              { queryKey: ['settings', 'personal-vault'] },
+              { throwOnError: true }
+            )
+          }
+          afterLeave={close}
+        />
         {item ? <p>{item.displayName ?? referenceId}</p> : null}
-        {failed ? (
-          <InlineAlert message="Couldn't confirm the change. Close and check the inventory before trying again." />
-        ) : null}
         {kind === 'add' || kind === 'edit' ? (
-          <TextField label="Name" value={name} onChange={setName} />
+          <TextField
+            isDisabled={failed}
+            label="Name"
+            value={name}
+            onChange={(name) => form.edit({ name })}
+          />
         ) : null}
         {entering
           ? fields.map(({ id, type }) => (
@@ -401,6 +472,7 @@ function PersonalDialog({
                 type="password"
                 autoComplete="off"
                 label={kind === 'add' ? 'Secret value' : id + (type === 'file' ? ' (base64)' : '')}
+                isDisabled={failed}
                 value={values[id] ?? ''}
                 onChange={(value) => setValues({ ...values, [id]: value })}
               />
@@ -411,24 +483,26 @@ function PersonalDialog({
             <Picker
               label="Workspace"
               items={options}
+              isDisabled={failed}
               selectedKey={target ?? null}
-              onSelectionChange={(key) => setTarget(String(key))}
+              onSelectionChange={(key) => form.edit({ target: String(key) })}
             />
-            <Switch isSelected={all} onChange={setAll}>
+            <Switch isDisabled={failed} isSelected={all} onChange={(all) => form.edit({ all })}>
               Allow work for all members instead of just my work
             </Switch>
             <TextField
               label="Expires at (optional, ISO date and time)"
+              isDisabled={failed}
               value={expiry}
-              onChange={setExpiry}
+              onChange={(expiry) => form.edit({ expiry })}
             />
           </>
         ) : null}
         {kind === 'edit' || entering ? (
           <Switch
             isSelected={visible}
-            isDisabled={kind === 'edit' && !item?.peopleMaySee}
-            onChange={setVisible}
+            isDisabled={failed || (kind === 'edit' && !item?.peopleMaySee)}
+            onChange={(visible) => form.edit({ visible })}
           >
             Allow showing this value
           </Switch>
@@ -436,8 +510,8 @@ function PersonalDialog({
         {kind === 'edit' || entering || kind === 'share' ? (
           <Switch
             isSelected={hold}
-            isDisabled={(kind === 'edit' || kind === 'share') && !item?.workersMayHold}
-            onChange={setHold}
+            isDisabled={failed || ((kind === 'edit' || kind === 'share') && !item?.workersMayHold)}
+            onChange={(hold) => form.edit({ hold })}
           >
             Allow Workers to hold this value
           </Switch>
@@ -482,7 +556,7 @@ function PersonalDialog({
           </p>
         ) : null}
         <DialogFooter>
-          <Button isDisabled={busy} onPress={close}>
+          <Button isDisabled={busy} onPress={cancel}>
             Cancel
           </Button>
           {kind === 'holders' ? (
@@ -494,7 +568,7 @@ function PersonalDialog({
               ) : null}
               <Button
                 isDisabled={busy || failed}
-                onPress={() => (emergency ? apply(true) : setEmergency(true))}
+                onPress={() => (emergency ? apply() : setEmergency(true))}
               >
                 {emergency ? 'Confirm emergency withdrawal' : 'Emergency withdrawal'}
               </Button>
@@ -504,7 +578,7 @@ function PersonalDialog({
               variant="accent"
               isDisabled={
                 busy ||
-                failed ||
+                !form.send ||
                 ((kind === 'add' || kind === 'edit') && !name.trim()) ||
                 (entering && fields.some(({ id }) => !values[id])) ||
                 (kind === 'share' &&
@@ -524,3 +598,130 @@ function PersonalDialog({
     </Modal>
   );
 }
+
+const refreshPersonal = (cache: QueryClient) =>
+  Promise.all(
+    ['personal-vault', 'vault-workspace-shares'].map((name) =>
+      cache.invalidateQueries({ queryKey: ['settings', name] })
+    )
+  );
+type RevealTarget = { workspaceId?: string | undefined; referenceId: string };
+const reveal = defineForm<RevealTarget, Record<never, never>, null>();
+const revealFields = {
+  id: 'vault-reveal',
+  identity: ({ workspaceId, referenceId }: RevealTarget) => [workspaceId ?? '', referenceId],
+  things: ({ workspaceId, referenceId }: RevealTarget) => [
+    workspaceId
+      ? ['vault', 'workspace', workspaceId, referenceId]
+      : ['vault', 'personal', referenceId],
+  ],
+  labels: {},
+  words: 'the value was shown',
+  refusal: 'Could not show the value.',
+  refresh: (cache: QueryClient, t: RevealTarget) =>
+    t.workspaceId
+      ? cache.invalidateQueries({ queryKey: ['settings', 'vault', t.workspaceId] })
+      : refreshPersonal(cache),
+};
+const revealWorkspace = reveal({
+  ...revealFields,
+  operation: 'vault.secret-reveal',
+  input: (t) => ({ workspaceId: t.workspaceId!, referenceId: t.referenceId, confirmed: true }),
+});
+const revealPersonal = reveal({
+  ...revealFields,
+  operation: 'vault.user-secret-reveal',
+  input: (t) => ({ referenceId: t.referenceId, confirmed: true }),
+});
+type Resource = { referenceId: string; shareId: string; label: string; preview: string };
+type PersonalFields = {
+  name: string;
+  visible: boolean;
+  hold: boolean;
+  target: string | undefined;
+  all: boolean;
+  expiry: string;
+};
+const personal = defineForm<Resource, PersonalFields, Item | undefined>();
+const shared = {
+  identity: (t: Resource) => [t.referenceId, t.shareId],
+  things: (t: Resource) => [['vault', 'personal', t.referenceId]],
+  labels: {
+    name: 'Name',
+    visible: 'Visibility',
+    hold: 'Worker access',
+    target: 'Workspace',
+    all: 'Audience',
+    expiry: 'Expiry',
+  },
+  home: () => 'personal-vault',
+  refresh: refreshPersonal,
+};
+const addPersonal = personal({
+  ...shared,
+  id: 'add-personal',
+  operation: 'vault.user-secret-create',
+  words: 'the secret was saved',
+  input: (_, v) => ({
+    displayName: v.name,
+    secretKind: 'api-key',
+    peopleMaySee: v.visible,
+    workersMayHold: v.hold,
+  }),
+});
+const replacePersonal = personal({
+  ...shared,
+  id: 'replace-personal',
+  operation: 'vault.user-secret-rotate',
+  words: 'the secret was replaced',
+  overwrites: true,
+  input: ({ referenceId }, v) => ({ referenceId, peopleMaySee: v.visible, workersMayHold: v.hold }),
+});
+const editPersonal = personal({
+  ...shared,
+  id: 'edit-personal',
+  operation: 'vault.user-secret-edit',
+  words: 'the secret was updated',
+  overwrites: true,
+  input: ({ referenceId }, v, base) => ({
+    referenceId,
+    displayName: v.name,
+    ...(base.values.visible && !v.visible ? { peopleMaySee: false } : {}),
+    ...(base.values.hold && !v.hold ? { workersMayHold: false } : {}),
+  }),
+});
+const sharePersonal = personal({
+  ...shared,
+  id: 'share-personal',
+  operation: 'vault.share-create',
+  words: 'the secret was shared',
+  input: ({ referenceId }, v) => ({
+    referenceId,
+    workspaceId: v.target!,
+    audience: v.all ? 'workspace' : 'own-work',
+    workersMayHold: v.hold,
+    ...(v.expiry ? { expiresAt: new Date(v.expiry).toISOString() } : {}),
+  }),
+});
+const stopShare = personal({
+  ...shared,
+  id: 'stop-share',
+  things: (t) => [['stop-share', t.shareId]],
+  operation: 'vault.share-revoke',
+  words: ({ label }) => `sharing ${label} ended`,
+  input: ({ shareId }) => ({ shareId }),
+});
+const withdrawPersonal = {
+  ...shared,
+  id: 'stop-personal',
+  identity: (t: Resource) => [t.referenceId, t.preview],
+  things: (t: Resource) => [['stop-personal', t.referenceId]],
+  words: ({ label }: Resource) => `the credential ${label} was withdrawn`,
+  input: ({ referenceId }: Resource) => ({ referenceId }),
+};
+const stopPersonal = personal({ ...withdrawPersonal, operation: 'vault.user-secret-revoke' });
+const stopEmergency = personal({
+  ...withdrawPersonal,
+  id: 'stop-personal-emergency',
+  operation: 'vault.user-secret-emergency-revoke',
+});

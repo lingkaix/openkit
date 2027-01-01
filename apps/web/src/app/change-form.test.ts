@@ -137,6 +137,64 @@ it.each([
   expect(overlap(right, left)).toBe(expected);
 });
 
+it('keeps a form editable while its typed name is held by another change', async () => {
+  const create = vi.fn().mockRejectedValueOnce(new TypeError()).mockResolvedValueOnce({});
+  const changes = sentChanges({
+    operations: { 'provider-subscription.account-create': create },
+  } as unknown as CoreClient);
+  const cache = new QueryClient();
+  const expectedReadSet = {
+    expectedRevision: null,
+    targetGeneration: `sha256:${'1'.repeat(64)}`,
+    dependencies: [],
+  };
+  const definition = {
+    id: 'test.create-slot',
+    operation: 'provider-subscription.account-create',
+    words: 'the account slot was created',
+    labels: { name: 'Account slot' },
+    identity: (place: string) => [place],
+    editableTarget: true,
+    things: (_place: string, values: { name: string }) => [['slot', values.name]],
+    input: (_place: string, values: { name: string }) => ({
+      subscriptionProviderId: 'openai-codex' as const,
+      accountSlotId: values.name,
+      expectedReadSet,
+    }),
+    refresh: async () => {},
+  } as const;
+  const initial = { revision: null, values: { name: '' } };
+  const form = (place: string) => changes.forms.bind(definition, place, initial, cache);
+  form('first').edit({ name: 'a' });
+  const held = await form('first').send!();
+  expect(held?.phase).toBe('unknown');
+  expect(form('first').editable).toBe(false);
+
+  const fixed = {
+    ...definition,
+    id: 'test.fixed-slot',
+    editableTarget: false,
+    things: (name: string) => [['slot', name]],
+  };
+  const other = changes.forms.bind(fixed, 'a', { revision: null, values: { name: 'a' } }, cache);
+  expect(other.by).toBe(held);
+  expect(other.send).toBeUndefined();
+  expect(other.editable).toBe(false);
+
+  form('second').edit({ name: 'a' });
+  const blocked = form('second');
+  expect(blocked.by).toBe(held);
+  expect(blocked.send).toBeUndefined();
+  expect(blocked.editable).toBe(true);
+  expect(blocked.locked).toBe(false);
+  blocked.edit({ name: 'a-2' });
+  const free = form('second');
+  expect(free.by).toBeUndefined();
+  expect(free.send).toBeDefined();
+  await free.send!();
+  expect(create.mock.calls.map(([input]) => input.accountSlotId)).toEqual(['a', 'a-2']);
+});
+
 it('keeps Continue separate from a settings edit and checks an earlier send at the press', async () => {
   const update = vi.fn().mockRejectedValue(new TypeError());
   const changes = sentChanges({

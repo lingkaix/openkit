@@ -1,9 +1,13 @@
 import type { WorkspaceRestorePreview, WorkspaceRestoreResult } from '@openkit/app-api-schemas';
-import { ApiCallError, createRequestId } from '@openkit/core-client';
+import { ApiCallError } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Disclosure, DisclosurePanel } from 'react-aria-components';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
+import { defineForm } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import type { Input } from '../../app/sent-change';
+import { held, useSentChanges } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -22,6 +26,7 @@ import { accountAdmissionKey, useAccountAdmission } from '../account/session';
 import { workspaceOfferText } from '../account/workspace-offer-label';
 import { chatKeys } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
+import { useRecipient } from './setting-forms';
 
 function isAuthDenial(error: unknown): boolean {
   return (
@@ -29,6 +34,38 @@ function isAuthDenial(error: unknown): boolean {
     (error.status === 401 || error.status === 403 || error.code === 'access_changed')
   );
 }
+
+type RestoreTarget = {
+  workspaceId: string;
+  name: string;
+  backupId: string;
+  choice: Input<'workspace.backup-restore'>['confirmedChoice'];
+  damage?: string | undefined;
+};
+const restoreWorkspace = defineForm<RestoreTarget, Record<never, never>, null>()({
+  id: 'workspace.backup-restore',
+  operation: 'workspace.backup-restore',
+  home: () => 'workspace.backup-restore',
+  identity: (t) => [t.workspaceId, t.backupId, JSON.stringify(t.choice), t.damage ?? ''],
+  reference: (t) => t.workspaceId,
+  labels: {},
+  things: (t) => [
+    ['workspace', t.workspaceId, 'name'],
+    ['workspace', t.workspaceId, 'lifecycle'],
+  ],
+  words: (t) => `${t.name === t.workspaceId ? 'the Workspace' : t.name} was restored`,
+  input: ({ workspaceId, backupId, choice, damage }) => ({
+    workspaceId,
+    backupId,
+    confirmedChoice: choice,
+    ...(damage ? { acceptDamagedState: damage } : {}),
+  }),
+  refresh: (cache) =>
+    Promise.all([
+      cache.invalidateQueries({ queryKey: accountAdmissionKey, exact: true }),
+      cache.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true }),
+    ]),
+});
 
 /**
  * Administrator Workspace restore: lists restorable copies, displays Core's pre-choice comparison,
@@ -45,6 +82,7 @@ export function WorkspaceRestoreScreen() {
         title="Restore a Workspace"
         subtitle="Compare a verified backup against the current Workspace, confirm the exact losses, and inspect the result."
       />
+      <EarlierChanges changes={useSentChanges(useCoreClient())} home="workspace.backup-restore" />
       <RestoreForm key={JSON.stringify([caller, currentWorkspaceId])} />
     </Page>
   );
@@ -56,13 +94,19 @@ function RestoreForm() {
   const connection = useConnection();
 
   const [workspaceId, setWorkspaceId] = useState('');
+  const changes = useSentChanges(client);
+  const state = changes
+    .read()
+    .findLast((s) => s.home === 'workspace.backup-restore' && s.reference === workspaceId);
+  const key = state?.key ?? '';
+  const recipient = useRecipient(workspaceId);
   const [backupId, setBackupId] = useState('');
   const [preview, setPreview] = useState<WorkspaceRestorePreview | null>(null);
   const [restoreResult, setRestoreResult] = useState<WorkspaceRestoreResult | null>(null);
   const [damageAccepted, setDamageAccepted] = useState(false);
-  const [pendingAction, setPendingAction] = useState<
-    null | 'candidates' | 'preview' | 'restore' | 'inspect'
-  >(null);
+  const [pendingAction, setPendingAction] = useState<null | 'candidates' | 'preview' | 'inspect'>(
+    null
+  );
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [enteredId, setEnteredId] = useState('');
   const [revoked, setRevoked] = useState(false);
@@ -70,9 +114,6 @@ function RestoreForm() {
   // Monotonic epoch invalidates late-arriving responses across selection, cancel, or revocation.
   const epochRef = useRef(0);
   const revokedRef = useRef(false);
-  // A lost response must replay the same decision, not start a second replacement.
-  const [restoreRequestId, setRestoreRequestId] = useState<string | null>(null);
-
   const adminAccess = useQuery({
     queryKey: ['settings', 'workspace-restore', 'admin-access'],
     queryFn: async ({ signal }) => {
@@ -105,7 +146,6 @@ function RestoreForm() {
       revokedRef.current = true;
       setRevoked(true);
     }
-    setRestoreRequestId(null);
     setPreview(null);
     setRestoreResult(null);
     setDamageAccepted(false);
@@ -139,6 +179,7 @@ function RestoreForm() {
   }, [missingSelection, workspaces.isSuccess, clearAllDisplayed]);
 
   async function loadCandidates(nextWorkspaceId: string) {
+    changes.dismiss(key);
     clearAllDisplayed(false);
     const myEpoch = epochRef.current;
     setWorkspaceId(nextWorkspaceId);
@@ -160,9 +201,9 @@ function RestoreForm() {
   }
 
   async function loadComparison(nextBackupId: string) {
+    changes.dismiss(key);
     if (!workspaceId) return;
     const myEpoch = ++epochRef.current;
-    setRestoreRequestId(null);
     setBackupId(nextBackupId);
     setPreview((current) => (current ? { ...current, selected: null } : null));
     setDamageAccepted(false);
@@ -187,7 +228,6 @@ function RestoreForm() {
 
   function cancelPreview() {
     epochRef.current += 1;
-    setRestoreRequestId(null);
     setBackupId('');
     setDamageAccepted(false);
     setErrorMessage(null);
@@ -197,61 +237,57 @@ function RestoreForm() {
 
   async function confirmRestore() {
     const selected = preview?.selected;
-    if (!canConfirm || !selected?.canonicalChoice || selected.backup.backupId !== backupId) return;
+    if (
+      !preview ||
+      !canConfirm ||
+      !selected?.canonicalChoice ||
+      selected.backup.backupId !== backupId
+    )
+      return;
     const needsDamage = selected.kept.requiresDamageAcceptance;
     if (needsDamage && (!damageAccepted || !selected.kept.damageDigest)) return;
 
     const myEpoch = ++epochRef.current;
-    setPendingAction('restore');
     setErrorMessage(null);
-    const requestId = restoreRequestId ?? createRequestId();
-    setRestoreRequestId(requestId);
-    try {
-      const response = await client.operations['workspace.backup-restore']({
-        workspaceId,
-        backupId,
-        requestId,
-        confirmedChoice: selected.canonicalChoice,
-        ...(needsDamage && selected.kept.damageDigest
-          ? { acceptDamagedState: selected.kept.damageDigest }
-          : {}),
-      });
-      if (epochRef.current !== myEpoch || revokedRef.current) return;
-      setRestoreRequestId(null);
-      setRestoreResult(response);
-      setPreview(null);
-      setDamageAccepted(false);
-      void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
-      void queryClient.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true });
-    } catch (error) {
-      if (epochRef.current !== myEpoch || revokedRef.current) return;
-      // Only a definite pre-replacement refusal releases this request for a new review.
-      if (error instanceof ApiCallError && error.status === 409 && !isAuthDenial(error)) {
-        const reason = (error.details as { readonly reason?: unknown } | undefined)?.reason;
-        if (
-          reason === 'restore_choice_changed' ||
-          reason === 'saved_secrets_unknown' ||
-          reason === 'running_work_active' ||
-          reason === 'owner_not_active_in_captured_membership' ||
-          reason === 'owner_inactive_on_server' ||
-          reason === 'access_reference_invalid' ||
-          reason === 'live_damage_inspection_failed' ||
-          error.code === 'workspace_damaged'
-        ) {
-          setRestoreRequestId(null);
-          setPreview((current) => (current ? { ...current, selected: null } : null));
+    const current = () => epochRef.current === myEpoch && !revokedRef.current;
+    const result = await changes.forms
+      .bind(
+        restoreWorkspace,
+        {
+          workspaceId,
+          name: preview.workspaceName,
+          backupId,
+          choice: selected.canonicalChoice,
+          damage: needsDamage ? (selected.kept.damageDigest ?? undefined) : undefined,
+        },
+        { revision: null, values: {} },
+        queryClient
+      )
+      .send?.(undefined, {
+        signal: recipient(),
+        confirmed: (response) => {
+          if (!current()) return;
+          setRestoreResult(response);
+          setPreview(null);
           setDamageAccepted(false);
-          setErrorMessage(
-            reason === 'live_damage_inspection_failed'
-              ? error.message
-              : 'The Workspace or backup changed after review. Load the updated comparison before continuing.'
-          );
-          return;
-        }
-      }
-      handleError(error, "Couldn't complete the Workspace restore.");
-    } finally {
-      if (epochRef.current === myEpoch) setPendingAction(null);
+        },
+        refused: (error) => {
+          if (!current()) return;
+          if (isAuthDenial(error)) {
+            handleError(error, 'Access denied.');
+            return;
+          }
+          setPreview((value) => (value ? { ...value, selected: null } : null));
+          setDamageAccepted(false);
+          if (error instanceof ApiCallError && error.status === 409)
+            setErrorMessage(
+              'The Workspace or backup changed after review. Load the updated comparison before continuing.'
+            );
+        },
+      });
+    if (current() && result?.phase === 'unknown') {
+      setDamageAccepted(false);
+      setPreview((value) => (value ? { ...value, selected: null } : null));
     }
   }
 
@@ -326,6 +362,7 @@ function RestoreForm() {
 
   const busy =
     connection.failed ||
+    held(state) ||
     pendingAction !== null ||
     adminAccess.fetchStatus !== 'idle' ||
     workspaces.fetchStatus !== 'idle';
@@ -380,7 +417,7 @@ function RestoreForm() {
             <TextField
               label="Workspace ID"
               value={enteredId}
-              isDisabled={pendingAction === 'restore'}
+              isDisabled={held(state)}
               onChange={(id) => {
                 setEnteredId(id);
                 setWorkspaceId('');
@@ -421,30 +458,33 @@ function RestoreForm() {
         ) : null}
       </Card>
 
+      <ChangeStatus
+        changes={changes}
+        state={state}
+        refused={errorMessage ? false : undefined}
+        afterLeave={cancelPreview}
+      />
       {errorMessage ? (
         <InlineAlert
           message={errorMessage}
           onRetry={
             restoreResult
               ? () => void inspectCurrentAttempt()
-              : restoreRequestId && selected
-                ? () => void confirmRestore()
-                : backupId
-                  ? () => void loadComparison(backupId)
-                  : workspaceId
-                    ? () => void loadCandidates(workspaceId)
-                    : undefined
+              : backupId
+                ? () => void loadComparison(backupId)
+                : workspaceId
+                  ? () => void loadCandidates(workspaceId)
+                  : undefined
           }
         />
       ) : null}
-
-      {pendingAction ? (
+      {pendingAction || state?.phase === 'sending' ? (
         <p role="status" className="text-sm text-fg-muted">
           {pendingAction === 'candidates'
             ? 'Loading verified backups…'
             : pendingAction === 'preview'
               ? 'Comparing backup with current Workspace…'
-              : pendingAction === 'restore'
+              : state?.phase === 'sending'
                 ? 'Restoring Workspace…'
                 : 'Inspecting restore status…'}
         </p>
@@ -507,22 +547,13 @@ function RestoreForm() {
 
           {selected.kept.requiresDamageAcceptance &&
           selected.presentation.damageConfirmationPrompt ? (
-            <Switch
-              isSelected={damageAccepted}
-              onChange={setDamageAccepted}
-              isDisabled={busy || restoreRequestId !== null}
-            >
+            <Switch isSelected={damageAccepted} onChange={setDamageAccepted} isDisabled={busy}>
               {selected.presentation.damageConfirmationPrompt}
             </Switch>
           ) : null}
 
           <div className="flex flex-wrap gap-3">
-            <Button
-              variant="secondary"
-              autoFocus
-              isDisabled={pendingAction === 'restore'}
-              onPress={cancelPreview}
-            >
+            <Button variant="secondary" autoFocus isDisabled={held(state)} onPress={cancelPreview}>
               {selected.presentation.cancelButtonLabel}
             </Button>
             <Button

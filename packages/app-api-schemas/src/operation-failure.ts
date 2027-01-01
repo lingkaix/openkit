@@ -1,6 +1,8 @@
 /** Only codes whose emitters supply public reasons can contribute text. */
 const publicReasons = new Set([
   'target_missing',
+  'nanohost_host_mismatch',
+  'channel_text_archived',
   'model_not_allowed',
   'scheduler_queue_full',
   'agent_work_paused',

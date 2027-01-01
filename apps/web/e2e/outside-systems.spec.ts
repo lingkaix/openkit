@@ -14,6 +14,7 @@ import {
   proposePolicy,
   startModelProvider,
 } from '../../nanocore/src/test-support/model-provider-stub.js';
+import { leaveLabel, lookLabel, repeatLabel, unknownOutcome } from '../src/test/sent-change.js';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
 import { openLoadedView } from './_lib/loaded-view.js';
 import { startIsolatedWebDevServer } from './_lib/servers.js';
@@ -722,7 +723,7 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   await page.getByRole('button', { name: 'Turn on outside system' }).click();
 
   // Lost reply AFTER commit: steps 1-3 Saved, step 4 Outcome unknown, inputs & recheck locked, secret cleared.
-  await expect(page.getByText('Reply lost — check current state first')).toBeVisible();
+  await expect(page.getByText(unknownOutcome.select)).toBeVisible();
   const steps = page.getByRole('region', { name: 'Activation steps' });
   await expect(steps.getByText('Saved', { exact: true })).toHaveCount(3);
   await expect(steps.getByText('Outcome unknown')).toBeVisible();
@@ -739,7 +740,7 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   await expect(steps.getByText('Outcome unknown')).toBeVisible();
   await expect(steps.getByText('Saved', { exact: true })).toHaveCount(3);
   await expect(page.getByText('Outside system turned on')).toHaveCount(0);
-  await page.getByRole('button', { name: 'Send the same request again' }).click();
+  await page.getByRole('button', { name: repeatLabel }).click();
   await expect(page.getByText('Outside system turned on')).toBeVisible();
   await expect(steps.getByText('Saved', { exact: true })).toHaveCount(4);
   expect(deliveries.map((d) => d.name)).toEqual([...writes, writes[3]]);
@@ -892,7 +893,7 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   await page.getByLabel('Account label', { exact: true }).fill('unsent-acct');
   await page.getByRole('button', { name: 'Turn on outside system' }).click();
 
-  await expect(page.getByText('Reply lost — check current state first')).toBeVisible();
+  await expect(page.getByText(unknownOutcome.stage)).toBeVisible();
   expect(unsentStageRequests).toBe(1);
   expect(unsentStageFirstRequestId).toBeTruthy();
 
@@ -900,7 +901,7 @@ test('proves zero-contact check, Vault secret activation, lost replies before an
   expect(unsentStageRequests).toBe(1);
   await expect(steps.getByText('Outcome unknown')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
-  await page.getByRole('button', { name: 'Send the same request again' }).click();
+  await page.getByRole('button', { name: repeatLabel }).click();
   await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeEnabled();
   expect(stageInputs).toEqual([stageInputs[0], stageInputs[0]]);
   expect(
@@ -1197,9 +1198,11 @@ async function expectNewReview(page: Page) {
   await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
 }
 
-async function checkNow(page: Page) {
-  await page.getByRole('button', { name: 'Check current state' }).click();
-  await expect(page.getByRole('button', { name: 'Check current state' })).toBeEnabled();
+async function checkNow(page: Page, open = true) {
+  await page.getByRole('button', { name: open ? lookLabel : 'Check current state' }).click();
+  await expect(
+    page.getByRole('button', { name: open ? lookLabel : 'Check current state' })
+  ).toBeEnabled();
 }
 
 async function interrupt(page: Page, step?: ActivationWrite) {
@@ -1397,20 +1400,16 @@ test.describe('Review and current state', () => {
         });
         await dialog.getByRole('button', { name: 'Confirm', exact: true }).click();
         if (lost) {
-          await expect(
-            page.getByText(/outcome unknown|outcome is (?:not known|unknown)/i)
-          ).toBeVisible();
-          await expect(page.locator('body')).toContainText(attempts[0]!);
-          await page.getByRole('button', { name: 'Refresh shared MCP secrets' }).click();
+          await expect(page.getByText(unknownOutcome.replaceSecret)).toBeVisible();
+          await expect(page.locator('body')).not.toContainText(attempts[0]!);
+          await page.getByRole('button', { name: lookLabel }).click();
         } else {
           await expect(page.getByText(/Someone else replaced this secret\./)).toBeVisible();
         }
         await expect(page.getByText(/version 2.*active/i).first()).toBeVisible();
         if (lost) {
-          await expect(page.locator('body')).toContainText(attempts[0]!);
-          await expect(
-            page.getByText(/outcome unknown|outcome is (?:not known|unknown)/i)
-          ).toBeVisible();
+          await expect(page.locator('body')).not.toContainText(attempts[0]!);
+          await expect(page.getByText(unknownOutcome.replaceSecret)).toBeVisible();
         }
         await expect(page.locator('body')).not.toContainText(
           /no permissions (?:were )?ended|nothing ended|permissions ended:\s*(?:none|0)/i
@@ -1522,7 +1521,7 @@ test.describe('Review and current state', () => {
       await confirmReview(page);
       if (ownSave) {
         await page.getByRole('button', { name: 'Turn on outside system' }).click();
-        await expect(page.getByText('Reply lost — check current state first')).toBeVisible();
+        await expect(page.getByText(unknownOutcome.stage)).toBeVisible();
       } else await stage(proposal);
       const check = await other['action.connector-check']({ workspaceId, ...alternate });
       const selected = await other['administration.connector-select']({
@@ -1546,14 +1545,14 @@ test.describe('Review and current state', () => {
       const current = await other['administration.connector-inspect'](target);
       expect(current.entry.currentDigest).toBe(different.versionDigest);
       expect(current.versions).toHaveLength(2);
-      await checkNow(page);
+      await checkNow(page, ownSave);
       expect(deliveries.map((d) => d.name)).toEqual(ownSave ? [writes[0]] : []);
       expect(recordedCalls).toHaveLength(0);
       await expect(page.getByText('Review is out of date')).toBeVisible();
       await expectNewReview(page);
       if (ownSave) {
         await expect(page.getByText('Outcome unknown', { exact: true })).toBeVisible();
-        await page.getByRole('button', { name: 'Send the same request again' }).click();
+        await page.getByRole('button', { name: repeatLabel }).click();
         await expect(page.getByText('Outcome unknown', { exact: true })).toHaveCount(0);
         expect(deliveries).toEqual([deliveries[0], deliveries[0]]);
         await expect(page.getByText('Review is out of date')).toBeVisible();
@@ -1580,7 +1579,17 @@ test.describe('Review and current state', () => {
         await page.getByLabel('Secret value', { exact: true }).fill(material);
         await confirmReview(page);
         await page.getByRole('button', { name: 'Turn on outside system' }).click();
-        await expect(page.getByText('Reply lost — check current state first')).toBeVisible();
+        const message = [
+          unknownOutcome.stage,
+          unknownOutcome.saveSecret,
+          unknownOutcome.grant,
+          unknownOutcome.select,
+        ][index]!;
+        await expect(page.getByText(message)).toBeVisible();
+        const canRepeat = step === writes[0] || step === writes[3];
+        const retry = page.getByRole('button', { name: repeatLabel });
+        if (canRepeat) await expect(retry).toBeEnabled();
+        else await expect(retry).toHaveCount(0);
         const prefix = writes.slice(0, index + 1);
         expect(deliveries.map((d) => d.name)).toEqual(prefix);
         const original = deliveries[index]!;
@@ -1631,21 +1640,21 @@ test.describe('Review and current state', () => {
           const steps = page.getByRole('region', { name: 'Activation steps' });
           await expect(steps.getByText('Outcome unknown', { exact: true })).toBeVisible();
           await expect(steps.getByText('Saved', { exact: true })).toHaveCount(index);
-          await expect(page.getByText(original.id, { exact: false }).first()).toBeVisible();
+          await expect(page.getByText(message)).toBeVisible();
           await expect(page.getByRole('button', { name: 'Turn on outside system' })).toBeDisabled();
           await expect(page.getByRole('button', { name: 'Check proposal' })).toBeDisabled();
-          const retry = page.getByRole('button', { name: 'Send the same request again' });
-          if (step === writes[1]) {
-            // Secret creation has no replay contract on this version.
+          if (!canRepeat) {
             await expect(retry).toHaveCount(0);
             await expect(page.getByLabel('Secret value', { exact: true })).toHaveValue('');
-            await page.getByRole('button', { name: 'Stop with outcome unknown' }).click();
+            await page.getByRole('button', { name: leaveLabel }).click();
             await expect(page.getByRole('button', { name: 'Check proposal' })).toBeEnabled();
+            await expect(page.getByText(message)).toHaveCount(0);
             expect(deliveries.map((d) => d.name)).toEqual(prefix);
           } else {
             await retry.click();
             await expect(steps.getByText('Saved', { exact: true })).toHaveCount(index + 1);
             await expect(steps.getByText('Outcome unknown', { exact: true })).toHaveCount(0);
+            await expect(page.getByText(message)).toHaveCount(0);
             expect(deliveries.map((d) => d.name)).toEqual([...prefix, step]);
             expect(deliveries.at(-1)).toEqual(original);
           }
@@ -2436,6 +2445,7 @@ test('saves a Workspace secret and creates its grant in Web Vault administration
     readonly requestId: string | null;
     readonly hasBodyRequestId: boolean;
     readonly status: number;
+    readonly code?: string;
   }[] = [];
   for (const op of ['vault.secret-create', 'vault.grant-create'] as const) {
     await page.route(`**/api/app/operations/${op}`, async (route) => {
@@ -2447,6 +2457,7 @@ test('saves a Workspace secret and creates its grant in Web Vault administration
         requestId: request.headers()['x-openkit-request-id'] ?? null,
         hasBodyRequestId: 'requestId' in body,
         status: response.status(),
+        ...(response.status() === 400 ? { code: (await response.json()).code } : {}),
       });
       await route.fulfill({ response });
     });
@@ -2480,7 +2491,7 @@ test('saves a Workspace secret and creates its grant in Web Vault administration
   await expect(workspaceVaultCard.getByText('api-key · version 1 · active')).toBeVisible();
   await expect(workspaceVaultCard.getByText('0 active grants')).toBeVisible();
 
-  // 1. Preselected Gateway-only delivery without destination shows Core's exact 400 refusal.
+  // 1. Preselected Gateway-only delivery without destination shows the grant guidance.
   const destinationField = workspaceVaultCard.getByLabel(
     'Grant destination (scheme://host[:port])',
     { exact: true }
@@ -2494,26 +2505,28 @@ test('saves a Workspace secret and creates its grant in Web Vault administration
   expect(observed[1]).toMatchObject({
     op: 'vault.grant-create',
     status: 400,
+    code: 'invalid_request',
     hasBodyRequestId: false,
   });
-  await expect(
-    workspaceVaultCard.getByText(
-      'Tool-server grants require one exact destination origin (scheme://host[:port]).'
-    )
-  ).toBeVisible();
+  const guidance = workspaceVaultCard.getByText(
+    "The grant wasn't created. Check the destination: it must be one exact address without a path, for example https://api.example.com."
+  );
+  await expect(guidance).toBeVisible();
 
-  // 2. Malformed destination with a path shows Core's exact 400 refusal while staying editable.
+  // A path is also refused. Observe the first notice go before the new answer.
   const targetOrigin = 'https://tools.example.test:8443';
   await destinationField.fill(`${targetOrigin}/mcp`);
+  await expect(guidance).toHaveCount(0);
   await workspaceVaultCard.getByRole('button', { name: 'Create grant', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
   await expect.poll(() => observed.length).toBe(3);
   expect(observed[2]).toMatchObject({
     op: 'vault.grant-create',
     status: 400,
+    code: 'invalid_request',
     hasBodyRequestId: false,
   });
-  await expect(workspaceVaultCard.getByText('Invalid grant destination.')).toBeVisible();
+  await expect(guidance).toBeVisible();
 
   // 3. Exact origin succeeds on preselected Gateway-only delivery and persists the destination.
   await destinationField.fill(targetOrigin);

@@ -1,115 +1,40 @@
-import { ApiCallError, type CoreClient, type WorkspaceRecord } from '@openkit/core-client';
+import { ApiCallError, type WorkspaceRecord } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import type { ReactNode } from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { AppShell } from '../../app/AppShell';
 import { CoreClientProvider } from '../../app/core-client';
-import { accountAdmissionKey } from '../account/session';
+import { coreFailure } from '../../test/operation-failure';
+import {
+  leaveChange,
+  lookAgain,
+  repeatChange,
+  repeatLabel,
+  unknownOutcome,
+} from '../../test/sent-change';
 import { chatKeys } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
 import { settingsKeys } from './data';
 import { GeneralSettingsScreen } from './GeneralSettingsScreen';
 
-const TIMESTAMP = '2026-07-21T12:00:00.000Z';
-const WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
-const OTHER_WORKSPACE_ID = 'ws_00000000-0000-7b10-9af8-12fd37a880e1';
-const OWNER_ID = 'usr_00000000-0000-7000-8000-000000000001';
-const RECOVERY_BACKUP_ID = 'wsbak_00000000-0000-7000-8000-000000000001';
-const EARLIER_BACKUP_NEW = 'wsbak_00000000-0000-7000-8000-000000000003';
-const EARLIER_BACKUP_OLD = 'wsbak_00000000-0000-7000-8000-000000000002';
-const REQUEST_ID = '00000000-0000-4000-8000-000000000001';
-const REQUEST_ID_2 = '00000000-0000-4000-8000-000000000002';
-
-const WORKSPACE = {
-  id: WORKSPACE_ID,
-  name: 'Market research',
-  kind: 'general' as const,
-  status: 'active' as const,
-  counts: { threadCount: 2, artifactCount: 0, knowledgeEntryCount: 3 },
-  createdAt: TIMESTAMP,
-  updatedAt: TIMESTAMP,
-};
-const OTHER_WORKSPACE: WorkspaceRecord = {
-  ...WORKSPACE,
-  id: OTHER_WORKSPACE_ID,
-  name: 'Operations research',
-};
-
-const META = {
-  protocolVersion: '0.4.0',
-  capabilities: ['core.questions', 'core.artifacts'],
-  eventFamilies: [],
-};
-
-function workspaceSummary(workspace: WorkspaceRecord = WORKSPACE, registryRevision = 3) {
-  return {
-    membershipStatus: 'active' as const,
-    accessCause: 'membership' as const,
-    workspace,
-    isOwner: true,
-    membershipRevision: 1,
-    ownerUserId: OWNER_ID,
-    registryRevision,
-  };
-}
-
-function deletionState(requestId: string, phase: 'cleaned' | 'blocked' = 'cleaned') {
-  return {
-    workspaceId: WORKSPACE_ID,
-    requestId,
-    recoveryBackupId: phase === 'cleaned' ? RECOVERY_BACKUP_ID : null,
-    closureId: phase === 'cleaned' ? 'closure-1' : null,
-    retainedStaging: false,
-    status: phase === 'cleaned' ? ('deleted' as const) : ('active' as const),
-    phase,
-  };
-}
-
-function makeClient(operations: Record<string, unknown> = {}): CoreClient {
-  return {
-    core: { meta: vi.fn().mockResolvedValue(META) },
-    app: {},
-    auth: { email: { signUp: vi.fn(), signIn: vi.fn(), signOut: vi.fn(), getSession: vi.fn() } },
-    capabilities: {
-      refresh: vi.fn(),
-      snapshot: vi.fn().mockReturnValue(META),
-      supports: vi.fn().mockReturnValue(true),
-      require: vi.fn(),
-    },
-    operations: {
-      'workspace.list': vi.fn().mockResolvedValue({ items: [workspaceSummary()] }),
-      'workspace.read': vi.fn().mockResolvedValue(WORKSPACE),
-      'workspace.update': vi.fn().mockResolvedValue(WORKSPACE),
-      'workspace.delete': vi.fn(),
-      ...operations,
-    },
-  } as unknown as CoreClient;
-}
-
-function renderSettings(
-  client: CoreClient,
-  options?: { readonly admitted?: readonly ReturnType<typeof workspaceSummary>[] }
-) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-  if (options?.admitted) {
-    queryClient.setQueryData(accountAdmissionKey, { items: options.admitted });
-  }
-  const wrapper = ({ children }: { children: ReactNode }) => (
-    <QueryClientProvider client={queryClient}>
-      <CoreClientProvider client={client}>
-        <MemoryRouter initialEntries={['/settings/general']}>{children}</MemoryRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
-  const view = render(<GeneralSettingsScreen />, { wrapper });
-  return { queryClient, container: view.container };
-}
+import {
+  deletionState,
+  EARLIER_BACKUP_NEW,
+  EARLIER_BACKUP_OLD,
+  makeClient,
+  OTHER_WORKSPACE,
+  OTHER_WORKSPACE_ID,
+  OWNER_ID,
+  RECOVERY_BACKUP_ID,
+  REQUEST_ID,
+  renderSettings,
+  WORKSPACE,
+  WORKSPACE_ID,
+  workspaceSummary,
+} from './workspace-lifecycle-test-support';
 
 async function prepareDeleteConfirmation(user: ReturnType<typeof userEvent.setup>) {
   expect(await screen.findByLabelText('Display name')).toBeInTheDocument();
@@ -248,12 +173,11 @@ describe('Workspace lifecycle settings', () => {
         },
       ],
     };
-    const deleteWorkspace = vi.fn().mockRejectedValue(
-      new ApiCallError(409, 'Workspace deletion is not admitted.', {
-        code: 'workspace_blocked',
-        details: refusal,
-      })
-    );
+    const deleteWorkspace = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(409, 'workspace_blocked', 'Workspace deletion is not admitted.', refusal)
+      );
     renderSettings(makeClient({ 'workspace.delete': deleteWorkspace }));
 
     const dialog = await confirmDelete(user);
@@ -266,12 +190,16 @@ describe('Workspace lifecycle settings', () => {
 
   it('shows retention holds and disables the destructive action', async () => {
     const user = userEvent.setup();
-    const deleteWorkspace = vi.fn().mockRejectedValue(
-      new ApiCallError(409, 'Workspace deletion is blocked by retention policy.', {
-        code: 'workspace_deletion_blocked',
-        details: { holdRecordIds: ['hold_legal_review'] },
-      })
-    );
+    const deleteWorkspace = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(
+          409,
+          'workspace_deletion_blocked',
+          'Workspace deletion is blocked by retention policy.',
+          { holdRecordIds: ['hold_legal_review'] }
+        )
+      );
     renderSettings(makeClient({ 'workspace.delete': deleteWorkspace }));
 
     const dialog = await confirmDelete(user);
@@ -286,7 +214,7 @@ describe('Workspace lifecycle settings', () => {
     const deleteWorkspace = vi
       .fn()
       .mockRejectedValue(
-        new ApiCallError(403, 'Workspace access denied.', { code: 'workspace_access_denied' })
+        await coreFailure(403, 'workspace_access_denied', 'Workspace access denied.')
       );
     renderSettings(makeClient({ 'workspace.delete': deleteWorkspace }));
 
@@ -297,60 +225,49 @@ describe('Workspace lifecycle settings', () => {
     expect(deleteWorkspace).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the same request id for an unknown same-revision retry but mints one after revision change', async () => {
+  it('repeats the reviewed deletion and uses a new id after reviewing a changed revision', async () => {
     const user = userEvent.setup();
-    const deleteWorkspace = vi
+    const list = vi.fn().mockResolvedValue({ items: [workspaceSummary()] });
+    const remove = vi
       .fn()
+      .mockRejectedValueOnce(new TypeError('Lost answer'))
       .mockRejectedValueOnce(new ApiCallError(500, 'Unavailable'))
-      .mockRejectedValueOnce(new ApiCallError(500, 'Unavailable'))
-      .mockResolvedValue({ deletion: deletionState(REQUEST_ID_2) });
-    const { queryClient } = renderSettings(makeClient({ 'workspace.delete': deleteWorkspace }));
-
-    const { action } = await prepareDeleteConfirmation(user);
+      .mockImplementation(({ requestId }) =>
+        Promise.resolve({ deletion: deletionState(requestId) })
+      );
+    renderSettings(makeClient({ 'workspace.list': list, 'workspace.delete': remove }));
+    const { action, dialog } = await prepareDeleteConfirmation(user);
+    const scope = within(dialog);
     await user.click(action);
-    await screen.findByText("Couldn't delete that Workspace.");
-    await user.click(action);
-
-    await waitFor(() => expect(deleteWorkspace).toHaveBeenCalledTimes(2));
-    const first = deleteWorkspace.mock.calls[0]?.[0] as { requestId: string };
-    const second = deleteWorkspace.mock.calls[1]?.[0] as {
-      expectedRegistryRevision: number;
-      requestId: string;
-    };
-    expect(second.requestId).toBe(first.requestId);
-
-    act(() => {
-      queryClient.setQueryData(chatKeys.workspaceSummaries, [workspaceSummary(WORKSPACE, 4)]);
-    });
-    await waitFor(() =>
-      expect(
-        within(screen.getByRole('dialog', { name: 'Delete Workspace' })).getByRole('button', {
-          name: 'Permanently delete',
-        })
-      ).toBeEnabled()
-    );
-    await user.click(
-      within(screen.getByRole('dialog', { name: 'Delete Workspace' })).getByRole('button', {
-        name: 'Permanently delete',
-      })
-    );
-
-    await waitFor(() => expect(deleteWorkspace).toHaveBeenCalledTimes(3));
-    const third = deleteWorkspace.mock.calls[2]?.[0] as {
-      expectedRegistryRevision: number;
-      requestId: string;
-    };
+    await scope.findByText(unknownOutcome.deleteWorkspace);
+    const first = structuredClone(remove.mock.calls[0]);
+    expect(first[0]).toMatchObject({ requestId: expect.any(String), expectedRegistryRevision: 3 });
+    await repeatChange(user, scope);
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(2));
+    expect(remove.mock.calls[1]).toEqual(first);
+    list.mockResolvedValue({ items: [workspaceSummary(WORKSPACE, 4)] });
+    await lookAgain(user, scope);
+    await scope.findByText('Workspace status: Active.');
+    expect(action).toBeDisabled();
+    await leaveChange(user, scope);
+    expect(remove).toHaveBeenCalledTimes(2);
+    await user.click(scope.getByRole('button', { name: 'Cancel' }));
+    const reviewed = await prepareDeleteConfirmation(user);
+    await user.click(reviewed.action);
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(3));
+    const third = remove.mock.calls[2][0];
     expect(third.expectedRegistryRevision).toBe(4);
-    expect(third.requestId).not.toBe(first.requestId);
+    expect(third.requestId).toEqual(expect.any(String));
+    expect(third.requestId).not.toBe(first[0].requestId);
   });
 
   it('offers refresh for revision conflict instead of another delete attempt', async () => {
     const user = userEvent.setup();
     const listWorkspaces = vi.fn().mockResolvedValue({ items: [workspaceSummary()] });
     const deleteWorkspace = vi.fn().mockRejectedValue(
-      new ApiCallError(409, 'The Workspace registry revision changed.', {
-        code: 'revision_conflict',
-        details: { resource: 'workspace', current: workspaceSummary() },
+      await coreFailure(409, 'revision_conflict', 'The Workspace registry revision changed.', {
+        resource: 'workspace',
+        current: workspaceSummary(),
       })
     );
     renderSettings(
@@ -376,7 +293,7 @@ describe('Workspace lifecycle settings', () => {
     const deleteWorkspace = vi
       .fn()
       .mockRejectedValue(
-        new ApiCallError(403, 'Workspace access denied.', { code: 'workspace_access_denied' })
+        await coreFailure(403, 'workspace_access_denied', 'Workspace access denied.')
       );
     const readWorkspace = vi
       .fn()
@@ -724,16 +641,17 @@ describe('Workspace lifecycle settings', () => {
         },
       });
     });
+    const changed = await coreFailure(
+      409,
+      'cascade_confirmation_required',
+      'Affected work changed since preview.'
+    );
     const archiveCalls: { input: unknown; options: { requestId?: string } | undefined }[] = [];
     const archiveWorkspace = vi
       .fn()
       .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
         archiveCalls.push({ input, options });
-        return Promise.reject(
-          new ApiCallError(409, 'Affected work changed since preview.', {
-            code: 'cascade_confirmation_required',
-          })
-        );
+        return Promise.reject(changed);
       })
       .mockImplementationOnce((input: unknown, options?: { requestId?: string }) => {
         archiveCalls.push({ input, options });
@@ -796,18 +714,20 @@ describe('Workspace lifecycle settings', () => {
     });
 
     await user.click(within(dialog).getByRole('button', { name: 'Archive Workspace' }));
-    expect(
-      await within(dialog).findByText(
-        "Couldn't confirm whether archiving finished. Check the Workspace state before making another decision."
-      )
-    ).toBeInTheDocument();
+    expect(await within(dialog).findByText(unknownOutcome.archiveWorkspace)).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: 'Archive Workspace' })).toBeDisabled();
 
-    await user.click(within(dialog).getByRole('button', { name: 'Check Workspace' }));
+    const firstAttempt = structuredClone(archiveCalls[1]);
+    await lookAgain(user, within(dialog));
+    await within(dialog).findByText('Workspace status: Active.');
+    expect(archiveCalls).toHaveLength(2);
+    expect(within(dialog).getByText(unknownOutcome.archiveWorkspace)).toBeVisible();
+    await repeatChange(user, within(dialog));
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: 'Archive Workspace' })).toBeNull()
     );
     expect(archiveCalls).toHaveLength(3);
+    expect(archiveCalls[2]).toEqual(firstAttempt);
     expect(archiveCalls[1]?.input).toEqual({
       workspaceId: WORKSPACE_ID,
       confirmCascadeDigest: secondDigest,
@@ -851,11 +771,15 @@ describe('Workspace lifecycle settings', () => {
         enabledAutomationCount: 2,
       },
     });
-    const archiveWorkspace = vi.fn().mockRejectedValue(
-      new ApiCallError(409, 'Archive is waiting for an outstanding Turn effect.', {
-        code: 'workspace_lifecycle_conflict',
-      })
-    );
+    const archiveWorkspace = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(
+          409,
+          'workspace_lifecycle_conflict',
+          'Archive is waiting for an outstanding Turn effect.'
+        )
+      );
     const unarchiveCalls: { input: unknown; options: { requestId?: string } | undefined }[] = [];
     const unarchiveWorkspace = vi
       .fn()
@@ -909,9 +833,7 @@ describe('Workspace lifecycle settings', () => {
     const drainingDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
     await user.click(within(drainingDialog).getByRole('button', { name: 'Reopen Workspace' }));
     expect(
-      await within(drainingDialog).findByText(
-        "Couldn't confirm whether reopening finished. Check the Workspace state before making another decision."
-      )
+      await within(drainingDialog).findByText(unknownOutcome.reopenWorkspace)
     ).toBeInTheDocument();
     expect(within(drainingDialog).getByRole('button', { name: 'Reopen Workspace' })).toBeDisabled();
     expect(unarchiveCalls).toHaveLength(1);
@@ -934,13 +856,13 @@ describe('Workspace lifecycle settings', () => {
     ).toBeDisabled();
     expect(unarchiveCalls).toHaveLength(1);
 
-    await user.click(
-      within(reopenedDrainingDialog).getByRole('button', { name: 'Check Workspace' })
-    );
+    const draining = structuredClone(unarchiveCalls[0]);
+    await repeatChange(user, within(reopenedDrainingDialog));
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: 'Reopen Workspace' })).toBeNull()
     );
     expect(unarchiveCalls).toHaveLength(2);
+    expect(unarchiveCalls[1]).toEqual(draining);
     expect(unarchiveCalls[1]?.input).toEqual({ workspaceId: WORKSPACE_ID });
     expect(unarchiveCalls[1]?.options?.requestId).toBe(drainingRequestId);
     expect(
@@ -974,17 +896,17 @@ describe('Workspace lifecycle settings', () => {
 
     await user.click(within(reopenDialog).getByRole('button', { name: 'Reopen Workspace' }));
     expect(
-      await within(reopenDialog).findByText(
-        "Couldn't confirm whether reopening finished. Check the Workspace state before making another decision."
-      )
+      await within(reopenDialog).findByText(unknownOutcome.reopenWorkspace)
     ).toBeInTheDocument();
     expect(within(reopenDialog).getByRole('button', { name: 'Reopen Workspace' })).toBeDisabled();
 
-    await user.click(within(reopenDialog).getByRole('button', { name: 'Check Workspace' }));
+    const archived = structuredClone(unarchiveCalls[2]);
+    await repeatChange(user, within(reopenDialog));
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: 'Reopen Workspace' })).toBeNull()
     );
     expect(unarchiveCalls).toHaveLength(4);
+    expect(unarchiveCalls[3]).toEqual(archived);
     expect(unarchiveCalls[2]?.input).toEqual({ workspaceId: WORKSPACE_ID });
     expect(unarchiveCalls[2]?.options?.requestId).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -1077,11 +999,11 @@ describe('Workspace lifecycle settings', () => {
     await user.click(within(bannerDialog).getByRole('button', { name: 'Reopen Workspace' }));
 
     expect(
-      await within(bannerDialog).findByText(
-        "Couldn't confirm whether reopening finished. Check the Workspace state before making another decision."
-      )
+      await within(bannerDialog).findByText(unknownOutcome.reopenWorkspace)
     ).toBeInTheDocument();
     expect(unarchiveCalls).toHaveLength(1);
+    expect(within(bannerDialog).getByRole('button', { name: 'Reopen Workspace' })).toBeDisabled();
+    const sent = structuredClone(unarchiveCalls[0]);
     const firstRequestId = unarchiveCalls[0]?.options?.requestId;
     expect(firstRequestId).toMatch(
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -1095,19 +1017,21 @@ describe('Workspace lifecycle settings', () => {
 
     await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' }));
     const settingsDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
-    expect(
-      within(settingsDialog).getByText(
-        "Couldn't confirm whether reopening finished. Check the Workspace state before making another decision."
-      )
-    ).toBeInTheDocument();
+    expect(within(settingsDialog).getByText(unknownOutcome.reopenWorkspace)).toBeInTheDocument();
     expect(within(settingsDialog).getByRole('button', { name: 'Reopen Workspace' })).toBeDisabled();
     expect(unarchiveCalls).toHaveLength(1);
 
-    await user.click(within(settingsDialog).getByRole('button', { name: 'Check Workspace' }));
+    currentWorkspace = { ...WORKSPACE, status: 'active' };
+    await lookAgain(user, within(settingsDialog));
+    await screen.findByText('Market research is active now. You can leave it.');
+    expect(screen.getByText(unknownOutcome.reopenWorkspace)).toBeVisible();
+    expect(unarchiveCalls).toHaveLength(1);
+    await repeatChange(user);
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: 'Reopen Workspace' })).toBeNull()
     );
     expect(unarchiveCalls).toHaveLength(2);
+    expect(unarchiveCalls[1]).toEqual(sent);
     expect(unarchiveCalls[1]?.input).toEqual({ workspaceId: WORKSPACE_ID });
     expect(unarchiveCalls[1]?.options?.requestId).toBe(firstRequestId);
     await waitFor(() =>
@@ -1512,7 +1436,7 @@ describe('Workspace lifecycle settings', () => {
       within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' })
     ).toBeEnabled();
 
-    // 3. Active Workspace: rename fails -> same-page archive blocks Try again and new workspace.update calls -> Reopen restores active editing even while list is still stale archived.
+    // 3. Active Workspace: an unanswered rename stays held across archive and reopen -> Reopen restores active editing even while list is still stale archived.
     directWorkspace = {
       ...WORKSPACE,
       status: 'active',
@@ -1533,8 +1457,8 @@ describe('Workspace lifecycle settings', () => {
     await user.clear(screen.getByLabelText('Display name'));
     await user.type(screen.getByLabelText('Display name'), 'Renamed Trail');
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
-    expect(await screen.findByText("Couldn't save that display name.")).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled();
+    expect(await screen.findByText(unknownOutcome.saveName)).toBeVisible();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
     expect(updateWorkspace).toHaveBeenCalledTimes(1);
 
     await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Archive Workspace' }));
@@ -1547,12 +1471,13 @@ describe('Workspace lifecycle settings', () => {
       expect(screen.queryByRole('dialog', { name: 'Archive Workspace' })).toBeNull()
     );
 
-    // Before delayed workspace.read / workspace.list invalidation resolves, the known archived command outcome already blocks both write entries and Try again.
+    // Before delayed workspace.read / workspace.list invalidation resolves, the known archived command outcome already blocks both write entries.
     expect(screen.getByLabelText('Display name')).toBeDisabled();
     expect(screen.getByLabelText('Repository URL')).toBeDisabled();
     expect(screen.getByLabelText('Branch')).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Attach repository' })).toBeDisabled();
-    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    expect(screen.getByLabelText('Display name')).toHaveValue('Renamed Trail');
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
     expect(
       within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' })
@@ -1566,7 +1491,8 @@ describe('Workspace lifecycle settings', () => {
     });
     expect(screen.getByLabelText('Display name')).toBeDisabled();
     expect(screen.getByLabelText('Repository URL')).toBeDisabled();
-    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    expect(screen.getByLabelText('Display name')).toHaveValue('Renamed Trail');
 
     await user.click(within(lifecycleRegion()).getByRole('button', { name: 'Reopen Workspace' }));
     const reopenDialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
@@ -1575,6 +1501,10 @@ describe('Workspace lifecycle settings', () => {
       expect(screen.queryByRole('dialog', { name: 'Reopen Workspace' })).toBeNull()
     );
 
+    await waitFor(() => expect(screen.getByLabelText('Repository URL')).toBeEnabled());
+    expect(updateWorkspace).toHaveBeenCalledOnce();
+    expect(screen.getByLabelText('Display name')).toHaveValue('Renamed Trail');
+    await leaveChange(user);
     await waitFor(() => expect(screen.getByLabelText('Display name')).toBeEnabled());
     expect(screen.getByLabelText('Repository URL')).toBeEnabled();
     await user.click(screen.getByRole('button', { name: 'Save changes' }));

@@ -46,6 +46,24 @@ afterAll(async () => {
 
 const withdraw = (core: Core, operation: Withdrawal): Promise<Reply> =>
   withdrawSecret(core, seed, secret, operation);
+/** Sends a withdrawal as one request, which a person may send again as it was. */
+function withdrawalRequest(core: Core, operation: Withdrawal): () => Promise<Reply> {
+  const { workspaceId, administrator } = seed.team;
+  const { grantId, referenceId } = secret;
+  const target = operation === 'vault.grant-revoke' ? { grantId } : { referenceId };
+  const requestId = randomUUID();
+  return () => core.call(operation, { workspaceId, ...target }, administrator.session, requestId);
+}
+/** What the Audit list of the Workspace says about withdrawals of its secrets and grants. */
+async function auditedWithdrawals(core: Core): Promise<unknown[]> {
+  const { workspaceId, administrator } = seed.team;
+  const { auditEvents } = ok(
+    await core.call('audit.workspace-list', { workspaceId }, administrator.session)
+  ) as { auditEvents: { action: string; outcome: string }[] };
+  return auditEvents
+    .filter(({ action }) => action.includes('revoke'))
+    .map(({ action, outcome }) => ({ action, outcome }));
+}
 const openSandboxes = (core: Core) => countOpenSandboxes(core, seed);
 const records = (core: Core) => readArchiveRecords(core, seed);
 const recordsWhenArchived = (core: Core) => readRecordsWhenArchived(core, seed);
@@ -88,20 +106,21 @@ const UNWRITABLE = {
   'its Audit event': "INSERT ON audit_events WHEN NEW.action LIKE 'vault.workspace_%'",
 };
 
-it.each<[Withdrawal, keyof typeof UNWRITABLE]>([
-  ['vault.grant-revoke', 'its Audit event'],
-  ['vault.secret-revoke', 'its Audit event'],
+it.each<[Withdrawal, keyof typeof UNWRITABLE, string]>([
+  ['vault.grant-revoke', 'its Audit event', 'vault.workspace_revoke-grant'],
+  ['vault.secret-revoke', 'its Audit event', 'vault.workspace_revoke'],
 ])(
-  'keeps the Worker running on ordinary %s when Core cannot write %s, does not claim no Worker has it, and completes when asked again',
-  async (operation, missing) => {
+  'keeps the Worker running on ordinary %s when Core cannot write %s, does not claim no Worker has it, and completes when the same request is sent again',
+  async (operation, missing, action) => {
     const { core, host, task, complete } = await workerAtWork();
-    const { administrator, owner } = seed.team;
+    const { owner } = seed.team;
     const { grantId } = secret;
+    const send = withdrawalRequest(core, operation);
     inServer(
       core,
       `CREATE TRIGGER unwritable BEFORE ${UNWRITABLE[missing]} BEGIN SELECT RAISE(ABORT, 'unwritable'); END`
     );
-    const answer = await withdraw(core, operation);
+    const answer = await send();
     expect(answer.status).toBe(409);
     expect(answer.body).toMatchObject({
       code: 'recovery_required',
@@ -118,20 +137,43 @@ it.each<[Withdrawal, keyof typeof UNWRITABLE]>([
       db.prepare('SELECT status FROM vault_grants WHERE grant_id = ?').get(grantId)
     );
     expect(grant).toEqual({ status: 'revoked' });
+    expect(await auditedWithdrawals(core)).toEqual([]);
 
     inServer(core, 'DROP TRIGGER unwritable');
-    const retried = ok(await withdraw(core, operation));
+    const retried = ok(await send());
     expect(retried.keptByTurns).toEqual({
       turns: [{ threadId: task.threadId, turnId: task.turnId }],
       hiddenCount: 0,
       complete: true,
     });
+    expect(await auditedWithdrawals(core)).toEqual([{ action, outcome: 'succeeded' }]);
+    // A person who did not get this answer either asks once more.
+    expect(ok(await send())).toEqual(retried);
     complete();
     expect((await endOfTask(core, host, task, owner)).status).toBe('completed');
-    void administrator;
   },
   120_000
 );
+
+it('answers an emergency withdrawal that is sent again with the same end, and no Worker has the credential', async () => {
+  const { core, host, task } = await workerAtWork();
+  const send = withdrawalRequest(core, 'vault.secret-emergency-revoke');
+  const nobody = { turns: [], hiddenCount: 0, complete: true };
+  const first = ok(await send());
+  expect(first).toMatchObject({
+    status: 'revoked',
+    stoppedTurns: {
+      turns: [{ threadId: task.threadId, turnId: task.turnId }],
+      hiddenCount: 0,
+      complete: true,
+    },
+    stillMayHave: nobody,
+  });
+  expect((await endOfTask(core, host, task, seed.team.owner)).status).toBe('interrupted');
+  // The Worker was stopped by the first delivery, so the second one names none.
+  expect(ok(await send())).toEqual({ ...first, stoppedTurns: nobody });
+  expect(await openSandboxes(core)).toBe(0);
+}, 120_000);
 
 it('marks preview, ordinary withdrawal, and emergency withdrawal incomplete while records of use cannot be read, and stops known holders on emergency', async () => {
   const { core, host, task } = await workerAtWork();

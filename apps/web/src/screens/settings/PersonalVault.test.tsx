@@ -1,119 +1,8 @@
-import type { CoreClient } from '@openkit/core-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { expect, it, vi } from 'vitest';
-import { CoreClientProvider } from '../../app/core-client';
-import { VaultScreen } from './VaultScreen';
+import { expect, it } from 'vitest';
 
-function setup({ visible = true, share = false, workspace = false, workersMayHold = false } = {}) {
-  const referenceId = 'vault_00000000-0000-7665-b682-3d8ade3ac72a';
-  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
-  const item = {
-    referenceId,
-    displayName: 'Publishing',
-    status: 'active',
-    secretKind: 'api-key',
-    peopleMaySee: visible,
-    workersMayHold,
-    fields: [{ id: 'value', type: 'concealed' }],
-  };
-  const operations = {
-    'workspace.list': vi.fn().mockResolvedValue({
-      items: [
-        {
-          workspace: {
-            id: workspaceId,
-            name: 'Team',
-            kind: 'general',
-            status: 'active',
-            counts: { threadCount: 0, artifactCount: 0, knowledgeEntryCount: 0 },
-          },
-          membershipStatus: 'active',
-          accessCause: 'membership',
-          role: 'member',
-        },
-      ],
-    }),
-    'vault.reference-list': vi.fn().mockResolvedValue({
-      workspaceId,
-      items: workspace
-        ? [
-            {
-              ...item,
-              peopleMaySee: true,
-              ownerScope: 'workspace',
-              workspaceId,
-              currentVersion: 1,
-            },
-          ]
-        : [],
-    }),
-    'vault.secret-reveal': vi.fn().mockResolvedValue({
-      fields: [{ id: 'value', type: 'concealed', value: 'workspace-dialog' }],
-    }),
-    'vault.workspace-share-list': vi.fn().mockResolvedValue({ items: [] }),
-    'vault.grant-list': vi.fn().mockResolvedValue({ workspaceId, items: [] }),
-    'vault.use-list': vi.fn().mockResolvedValue({ workspaceId, vaultUseRecords: [] }),
-    'vault.grant-request-list': vi.fn().mockResolvedValue({ workspaceId, items: [] }),
-    'vault.user-reference-list': vi.fn().mockResolvedValue({ items: [item] }),
-    'vault.user-use-list': vi.fn().mockResolvedValue({ vaultUseRecords: [] }),
-    'vault.share-list': vi.fn().mockResolvedValue({
-      items: share
-        ? [
-            {
-              shareId: 'consent',
-              referenceId,
-              workspaceId,
-              status: 'workspace-deleted',
-              audience: 'own-work',
-              workersMayHold: false,
-              endedAt: null,
-            },
-          ]
-        : [],
-    }),
-    'vault.share-revoke': vi
-      .fn()
-      .mockResolvedValue({ keptByTurns: { turns: [], hiddenCount: 1, complete: false } }),
-    'vault.user-secret-revoke': vi.fn().mockResolvedValue({
-      storedValueErased: true,
-      keptByTurns: { turns: [], hiddenCount: 0, complete: true, shownToPerson: true },
-    }),
-    'vault.user-secret-emergency-revoke': vi.fn().mockResolvedValue({
-      storedValueErased: false,
-      stoppedTurns: { turns: [], hiddenCount: 0, complete: true },
-      stillMayHave: { turns: [], hiddenCount: 2, complete: false, shownToPerson: true },
-    }),
-    'vault.share-create': vi.fn().mockResolvedValue({ shareId: 'consent' }),
-    'vault.user-secret-reveal': vi
-      .fn()
-      .mockResolvedValue({ fields: [{ id: 'value', type: 'concealed', value: 'only-in-dialog' }] }),
-    'vault.user-withdrawal-preview': vi.fn().mockResolvedValue({
-      workersWithValue: {
-        shownToPerson: true,
-        turns: [],
-        hiddenCount: 2,
-        complete: false,
-        programs: [{ connectionId: 'reporting', sessionId: 'daily' }],
-      },
-    }),
-    'vault.user-secret-create': vi.fn().mockResolvedValue(item),
-    'vault.user-secret-edit': vi.fn().mockResolvedValue(item),
-    'vault.user-secret-rotate': vi.fn().mockResolvedValue(item),
-  };
-  const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
-    <QueryClientProvider client={cache}>
-      <CoreClientProvider
-        client={{ core: { meta: async () => ({}) }, operations } as unknown as CoreClient}
-      >
-        <VaultScreen />
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
-  return { cache, operations, referenceId, workspaceId };
-}
+import { setup } from './personal-vault-test-support';
 
 it('requires confirmation and drops shown fields on dismissal without caching them', async () => {
   const { operations, cache } = setup();
@@ -143,12 +32,15 @@ it('shares only the selected item for my work by default', async () => {
   await userEvent.click(await screen.findByRole('button', { name: 'Share' }));
   await userEvent.click(screen.getByRole('button', { name: 'Confirm share' }));
   await waitFor(() =>
-    expect(operations['vault.share-create']).toHaveBeenCalledWith({
-      workspaceId,
-      referenceId,
-      audience: 'own-work',
-      workersMayHold: false,
-    })
+    expect(operations['vault.share-create']).toHaveBeenCalledWith(
+      {
+        workspaceId,
+        referenceId,
+        audience: 'own-work',
+        workersMayHold: false,
+      },
+      { requestId: expect.any(String) }
+    )
   );
 });
 
@@ -198,11 +90,14 @@ it('shows an eligible Workspace item without showing the personal item', async (
   await userEvent.click(await screen.findByRole('button', { name: 'Show value' }));
   await userEvent.click(screen.getByRole('button', { name: 'Show once' }));
   expect(await screen.findByText('workspace-dialog')).toBeVisible();
-  expect(operations['vault.secret-reveal']).toHaveBeenCalledWith({
-    workspaceId,
-    referenceId,
-    confirmed: true,
-  });
+  expect(operations['vault.secret-reveal']).toHaveBeenCalledWith(
+    {
+      workspaceId,
+      referenceId,
+      confirmed: true,
+    },
+    { requestId: expect.any(String) }
+  );
   expect(operations['vault.user-secret-reveal']).not.toHaveBeenCalled();
 });
 
@@ -212,7 +107,10 @@ it('offers taking back a consent for a deleted Workspace and keeps the incomplet
   await userEvent.click(screen.getByRole('button', { name: 'Take back' }));
   await userEvent.click(screen.getByRole('button', { name: 'Confirm take back' }));
   expect(await screen.findByText(/Share ended.*1 Worker.*incomplete/)).toBeVisible();
-  expect(operations['vault.share-revoke']).toHaveBeenCalledWith({ shareId: 'consent' });
+  expect(operations['vault.share-revoke']).toHaveBeenCalledWith(
+    { shareId: 'consent' },
+    { requestId: expect.any(String) }
+  );
 });
 
 it('asks again before stopping Workers and reports the remaining exposure', async () => {
@@ -235,10 +133,13 @@ it('renames a personal item without submitting unchanged limits as new restricti
   await userEvent.clear(name);
   await userEvent.type(name, 'Daily');
   await userEvent.click(screen.getByRole('button', { name: 'Save secret' }));
-  expect(operations['vault.user-secret-edit']).toHaveBeenCalledWith({
-    referenceId,
-    displayName: 'Daily',
-  });
+  expect(operations['vault.user-secret-edit']).toHaveBeenCalledWith(
+    {
+      referenceId,
+      displayName: 'Daily',
+    },
+    { requestId: expect.any(String) }
+  );
 });
 
 it('replaces the declared fields and dismisses the editor', async () => {
@@ -246,12 +147,15 @@ it('replaces the declared fields and dismisses the editor', async () => {
   await userEvent.click(await screen.findByRole('button', { name: 'Replace' }));
   await userEvent.type(screen.getByLabelText('value'), 'replacement');
   await userEvent.click(screen.getByRole('button', { name: 'Save secret' }));
-  expect(operations['vault.user-secret-rotate']).toHaveBeenCalledWith({
-    referenceId,
-    fields: [{ id: 'value', type: 'concealed', value: 'replacement' }],
-    peopleMaySee: true,
-    workersMayHold: false,
-  });
+  expect(operations['vault.user-secret-rotate']).toHaveBeenCalledWith(
+    {
+      referenceId,
+      fields: [{ id: 'value', type: 'concealed', value: 'replacement' }],
+      peopleMaySee: true,
+      workersMayHold: false,
+    },
+    { requestId: expect.any(String) }
+  );
   expect(screen.queryByDisplayValue('replacement')).toBeNull();
 });
 
@@ -260,6 +164,9 @@ it('withdraws an item without stopping Workers when ordinary withdrawal is selec
   await userEvent.click(await screen.findByRole('button', { name: 'Who may still have it' }));
   await userEvent.click(await screen.findByRole('button', { name: 'Withdraw' }));
   expect(await screen.findByText(/Withdrawn.*A person saw.*Replace.*provider/)).toBeVisible();
-  expect(operations['vault.user-secret-revoke']).toHaveBeenCalledWith({ referenceId });
+  expect(operations['vault.user-secret-revoke']).toHaveBeenCalledWith(
+    { referenceId },
+    { requestId: expect.any(String) }
+  );
   expect(operations['vault.user-secret-emergency-revoke']).not.toHaveBeenCalled();
 });

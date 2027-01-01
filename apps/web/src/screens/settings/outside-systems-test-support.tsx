@@ -2,6 +2,7 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
@@ -547,23 +548,22 @@ export function setup(
     ),
   };
 
-  render(
-    <QueryClientProvider
-      client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
-    >
-      <CoreClientProvider
-        client={
-          { core: { meta: vi.fn().mockResolvedValue({}) }, operations } as unknown as CoreClient
-        }
-      >
-        <MemoryRouter initialEntries={[initialEntry]}>
-          <OutsideSystemsScreen />
-        </MemoryRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const client = {
+    core: { meta: vi.fn().mockResolvedValue({}) },
+    operations,
+  } as unknown as CoreClient;
+  const { rerender } = render(<OutsideSystemsScreen />, {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <MemoryRouter initialEntries={[initialEntry]}>{children}</MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    ),
+  });
 
-  return { operations };
+  return { operations, showPage: (page: ReactNode = <OutsideSystemsScreen />) => rerender(page) };
 }
 
 export async function pasteAndCheck(proposal = sampleProposal()) {

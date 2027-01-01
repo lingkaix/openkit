@@ -31,6 +31,7 @@ import {
 import { PersonalVault, ShowValue } from './PersonalVault';
 import { VaultGrantRequestsPanel } from './VaultGrantRequestsPanel';
 import {
+  useWithdrawalNotice,
   VaultRemainingHoldersBanner,
   VaultWithdrawalDialog,
   type VaultWithdrawalTarget,
@@ -71,6 +72,7 @@ export function VaultScreen() {
   const vault = useVault(workspaceId);
   const { failed: disconnected } = useConnection();
   const [withdrawTarget, setWithdrawTarget] = useState<VaultWithdrawalTarget | null>(null);
+  const notice = useWithdrawalNotice(workspaceId, setWithdrawTarget);
   const [withdrawalStatus, setWithdrawalStatus] = useState<string | null>(null);
   const [watchedHolders, setWatchedHolders] = useState<WatchedVaultHolders | null>(null);
 
@@ -149,6 +151,7 @@ export function VaultScreen() {
               title: reference.referenceId,
               node: (
                 <ReferenceRow
+                  notice={notice('secret', reference.referenceId)}
                   workspaceId={workspaceId}
                   reference={reference}
                   disabled={disconnected}
@@ -177,6 +180,7 @@ export function VaultScreen() {
               title: grant.subjectSummary ?? grant.grantId,
               node: (
                 <GrantRow
+                  notice={notice('grant', grant.grantId)}
                   grant={grant}
                   disabled={disconnected}
                   onWithdraw={
@@ -185,6 +189,7 @@ export function VaultScreen() {
                           setWithdrawTarget({
                             kind: 'grant',
                             id: grant.grantId,
+                            referenceId: grant.vaultReferenceId,
                             label: `${grant.subjectSummary ?? grant.grantId} · ${grant.vaultReferenceId}`,
                             status: grant.status,
                           })
@@ -213,6 +218,7 @@ export function VaultScreen() {
 
       <VaultWithdrawalDialog
         workspaceId={workspaceId}
+        inventory={vault.isError ? undefined : vault.data}
         target={withdrawTarget}
         onClose={() => setWithdrawTarget(null)}
         onOrdinaryComplete={(message) => setWithdrawalStatus(message)}
@@ -312,12 +318,14 @@ function VaultList({
  * @param props Safe reference metadata.
  */
 function ReferenceRow({
+  notice,
   workspaceId,
   reference,
   disabled,
   onWithdraw,
 }: {
   workspaceId: string;
+  notice: React.ReactNode;
   reference: VaultReferenceRow;
   disabled: boolean;
   onWithdraw: () => void;
@@ -338,9 +346,11 @@ function ReferenceRow({
           disabled={disabled}
         />
       ) : null}
-      <Button size="sm" variant="secondary" isDisabled={disabled} onPress={onWithdraw}>
-        {reference.status === 'revoked' ? 'Check holders / Emergency withdrawal' : 'Withdraw'}
-      </Button>
+      {notice ?? (
+        <Button size="sm" variant="secondary" isDisabled={disabled} onPress={onWithdraw}>
+          {reference.status === 'revoked' ? 'Check holders / Emergency withdrawal' : 'Withdraw'}
+        </Button>
+      )}
       <VaultStatusLight value={reference.status} />
     </ListRow>
   );
@@ -352,10 +362,12 @@ function ReferenceRow({
  * @param props Safe grant metadata.
  */
 function GrantRow({
+  notice,
   grant,
   disabled,
   onWithdraw,
 }: {
+  notice: React.ReactNode;
   grant: VaultGrantRow;
   disabled: boolean;
   onWithdraw?: () => void;
@@ -368,11 +380,12 @@ function GrantRow({
           {grant.vaultReferenceId} · {grant.lifetime} · {grant.allowedInjectionPaths.join(', ')}
         </p>
       </div>
-      {onWithdraw ? (
-        <Button size="sm" variant="secondary" isDisabled={disabled} onPress={onWithdraw}>
-          Withdraw grant
-        </Button>
-      ) : null}
+      {notice ??
+        (onWithdraw ? (
+          <Button size="sm" variant="secondary" isDisabled={disabled} onPress={onWithdraw}>
+            Withdraw grant
+          </Button>
+        ) : null)}
       <VaultStatusLight value={grant.status} />
     </ListRow>
   );
