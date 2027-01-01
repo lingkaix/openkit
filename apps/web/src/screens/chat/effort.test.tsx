@@ -526,6 +526,8 @@ describe.each([
     );
     await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Keep omission');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
+    // The start page also shows the notice for a moment; the retry is made on the page that stays.
+    await screen.findByRole('heading', { level: 1, name: THREAD.name });
     expect(await screen.findByText(unknownOutcome.message)).toBeInTheDocument();
     const first = structuredClone(submitConversation.mock.calls[0]);
     expect(first?.[0]).not.toHaveProperty('reasoningEffort');

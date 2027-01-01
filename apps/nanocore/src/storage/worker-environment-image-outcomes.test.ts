@@ -499,9 +499,28 @@ describe.each(steps)('%s of the image', (_name, step, asked) => {
     await waitingFor(step, work);
     await work.startAgain(ALLOWED_MS + 1_000);
     expect(await work.ended()).toEqual(outOfTime);
+    // The Turn ends before the Host is told. An answer before that is stored and used.
+    await expect.poll(() => work.host.wanted, { timeout: 5_000 }).toEqual([]);
     work.host.holds = undefined;
     expect(await work.recover()).toMatchObject({ resolvedCandidate: expect.anything() });
     expect(work.host.asked).toEqual([...asked, 'acquire', 'inspect']);
+    expect(await work.observed()).toEqual(outOfTime);
+  });
+
+  it('gives a recover its result without a second fetch when the Host succeeded after the time but before the withdrawal', async () => {
+    // A-PRT-115
+    const work = await preparing(step);
+    await waitingFor(step, work);
+    work.storage.refusesRequest = isWithdrawal;
+    await work.startAgain(ALLOWED_MS + 1_000);
+    expect(await work.ended()).toEqual(outOfTime);
+    work.host.holds = undefined;
+    await expect
+      .poll(() => work.request(step)?.lastStatus, { timeout: 5_000 })
+      .toMatchObject({ phase: 'succeeded' });
+    work.storage.refusesRequest = () => false;
+    expect(await work.recover()).toMatchObject({ resolvedCandidate: expect.anything() });
+    expect(work.host.asked).toEqual(['fetch', 'acquire', 'inspect']);
     expect(await work.observed()).toEqual(outOfTime);
   });
 
