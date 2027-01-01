@@ -1,9 +1,9 @@
 import { createRequestId } from '@openkit/core-client';
-import type { JudgementRecord } from '@openkit/protocol/retained';
 import { useState } from 'react';
 import { Button, InlineAlert, Skeleton, TextAreaField, TextField } from '../../primitives';
 import {
   type AssessmentInput,
+  type EvaluationJudgement,
   judgementError,
   judgementRefused,
   judgementRetryable,
@@ -13,7 +13,7 @@ import {
 
 /** Shared human assessment fields retain explicit rating bounds and never select actor or time. */
 export function AssessmentForm(props: {
-  target: JudgementRecord['target'] | null;
+  target: EvaluationJudgement['target'] | null;
   disabled: boolean;
   onRecord: (judgement: AssessmentInput['judgement']) => void;
 }) {
@@ -92,7 +92,7 @@ export function AssessmentForm(props: {
 }
 
 /** Displays retained server attribution and typed effects without interpreting a rating as absolute quality. */
-export function JudgementHistory({ items }: { items: JudgementRecord[] }) {
+export function JudgementHistory({ items }: { items: EvaluationJudgement[] }) {
   return (
     <ol aria-label="Judgement history" className="flex flex-col gap-3">
       {items.length === 0 ? (

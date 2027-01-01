@@ -2,12 +2,7 @@
 import { sha256Hex } from '@openkit/protocol/digest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { EMPTY_DIRECTORY } from '../files/workspace-collect-wire.js';
-import {
-  arrangeActionRules,
-  arrangeConversationPolicy,
-  arrangeSwitchedOff,
-  arrangeToolRestriction,
-} from '../test-support/conversation-policy.js';
+import { arrangePolicy, switchOf } from '../test-support/conversation-policy.js';
 import {
   applyStandingConfig,
   type Core,
@@ -30,6 +25,7 @@ import {
   type WorkerTask,
   type WorkerTurn,
 } from '../test-support/outside-host.js';
+import { sharedWorkers } from '../test-support/worker-tools.js';
 
 /*
  * What a Worker works on: its directory, the repository of the Workspace, and the conversation that the
@@ -182,15 +178,17 @@ const storageOf = ({ place }: WorkerTurn): string => place.spec.storage.storageR
 const resumeOf = ({ place }: WorkerTurn) => place.session.resume;
 
 describe('the directory of a Worker', () => {
+  const { opened: workers } = sharedWorkers(() => seed);
+
   it('is the one whose files Core collects', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     const { end, turn } = await work(core, host);
     expect(end).toMatchObject({ status: 'completed', error: null });
     expect(turn.package.runtime.command.workingDirectory).toBe(directoryOf(turn));
   });
 
   it('is empty at first, or the Worker does not start', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     const head = { tree: 'e'.repeat(40), manifest: 'f'.repeat(40) };
     host.collected = () => ({ outcome: 'baseline', head });
     const { end } = await work(core, host);
@@ -199,7 +197,7 @@ describe('the directory of a Worker', () => {
   });
 
   it('refuses a capture result as the initial baseline even with an empty head', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     const capture = {
       outcome: 'empty',
       head: EMPTY_DIRECTORY,
@@ -214,7 +212,7 @@ describe('the directory of a Worker', () => {
   });
 
   it('is another one, in other storage, for another Thread', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     const first = await work(core, host);
     const second = await work(core, host);
     expect(second.end.status).toBe('completed');
@@ -224,10 +222,12 @@ describe('the directory of a Worker', () => {
 });
 
 describe('the conversation of a Thread', () => {
+  const { opened: workers } = sharedWorkers(() => seed);
+
   it.each([true, false])(
     'goes on in the same directory with each later Task (known at the start: %s)',
     async (conversesAtStart) => {
-      const { core, host } = await openWorkers(seed);
+      const { core, host } = workers();
       host.conversesAtStart = conversesAtStart;
       const first = await work(core, host);
       expect(resumeOf(first.turn)).toBeNull();
@@ -256,7 +256,7 @@ describe('the conversation of a Thread', () => {
   });
 
   it('is never replaced by a new one when the Worker cannot open it', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     const { threadId } = await work(core, host);
     host.answer = ({ operation, body }) =>
       operation === 'session.open' && body.resume
@@ -271,7 +271,7 @@ describe('the conversation of a Thread', () => {
   });
 
   it('cannot move to new storage', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     const { threadId } = await work(core, host);
     const choice = { workerStorageChoice: { kind: 'fresh' } };
     const { end } = await work(core, host, threadId, choice);
@@ -283,7 +283,7 @@ describe('the conversation of a Thread', () => {
   });
 
   it('is not there after a Worker that left none, so the next one gets new storage', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     host.answer = ({ operation }) =>
       operation === 'session.inspect'
         ? { body: NO_CONVERSATION, disposition: 'succeeded' }
@@ -297,7 +297,7 @@ describe('the conversation of a Thread', () => {
   });
 
   it('starts anew with another Agent', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     const { threadId } = await work(core, host);
     for (const agentId of [OTHER_AGENT, WORKER_AGENT]) {
       const { end, turn } = await work(core, host, threadId, { agentId });
@@ -309,6 +309,8 @@ describe('the conversation of a Thread', () => {
 });
 
 describe('the storage of a Thread', () => {
+  const { opened: workers } = sharedWorkers(() => seed);
+
   /** The next image has one more directory that stays, or it is the ordinary image again. */
   const useImage = (host: OutsideHost, ...more: string[]) => {
     const { storageLayout } = host.image as { storageLayout: { targets: { target: string }[] } };
@@ -319,7 +321,7 @@ describe('the storage of a Thread', () => {
   const UNAVAILABLE = { status: 'failed', error: { code: 'worker_storage_unavailable' } };
 
   it('is not replaced by an empty one when the Host lost it', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     const { threadId } = await work(core, host);
     host.loseStorage();
     for (const _ of [1, 2]) {
@@ -333,7 +335,7 @@ describe('the storage of a Thread', () => {
   });
 
   it('stays usable after a Sandbox with one more directory that the Host did not make', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     const first = await work(core, host);
     host.creates = false;
     useImage(host, '/cache');
@@ -417,7 +419,7 @@ describe('the storage of a Thread', () => {
   });
 
   it('keeps a directory that a later image does not name', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     const first = await work(core, host);
     const targetsOf = ({ place }: WorkerTurn) => place.spec.storage.targets;
     const used: unknown[] = [];
@@ -489,6 +491,8 @@ describe('the storage of a Thread', () => {
 });
 
 describe('the repository of a Workspace', () => {
+  const { opened: workers } = sharedWorkers(() => seed);
+
   it('is checked out in the directory of the Worker at the attached commit', async () => {
     const { core, host } = await openWorkers(seed);
     await attachSources(core, attached);
@@ -558,34 +562,56 @@ describe('the repository of a Workspace', () => {
     expect(await listed(later)).toEqual(told);
   });
 
-  const person = () => ({
-    workspaceId: seed.team.workspaceId,
-    userId: seed.team.owner.userId,
-    effect: 'prohibit' as const,
-  });
-  it.each<[string, (dataRoot: string, administratorId: string) => Promise<void>]>([
-    ['gives a right', arrangeConversationPolicy],
-    [
-      'restricts a Tool',
-      (dataRoot, administratorId) => {
-        const tool = { ...person(), serverId: 'openkit-work', toolName: 'work_artifact_submit' };
-        return arrangeToolRestriction(dataRoot, administratorId, tool);
-      },
-    ],
-    [
-      'restricts the Actions of the Apps',
-      (dataRoot, administratorId) => {
-        const rule = { ...person(), right: 'action.execute' as const };
-        return arrangeActionRules(dataRoot, administratorId, [rule]);
-      },
-    ],
-    [
-      'switches a setting off',
-      (dataRoot, administratorId) => arrangeSwitchedOff(dataRoot, administratorId, 'automation'),
-    ],
-  ])('is there also while the Server Policy %s', async (_, arrange) => {
+  // One such rule in the Server Policy is enough to take a source away, so one document has them all.
+  it('is there also while the Server Policy has rules that take no source away', async () => {
+    const { workspaceId, owner, administrator } = seed.team;
+    const server = { owner: { kind: 'server' as const }, kind: 'server' as const, id: 'server' };
+    const workspace = {
+      ...{ owner: { kind: 'workspace' as const, workspaceId }, kind: 'workspace' as const },
+      id: workspaceId,
+    };
+    const person = (id: string) => [{ kind: 'human' as const, id }];
     const { core, host } = await openWorkers(seed, (dataRoot) =>
-      arrange(dataRoot, seed.team.administrator.userId)
+      arrangePolicy(dataRoot, administrator.userId, [
+        {
+          ...{ id: 'gives-a-right', effect: 'allow' },
+          scope: {
+            subjects: person(administrator.userId),
+            actions: ['workspace.configure'],
+            resources: [
+              {
+                kind: 'container',
+                container: { owner: server.owner, kind: 'context-preset', id: 'owner-direct' },
+              },
+            ],
+          },
+          lifetime: { anchor: server },
+        },
+        {
+          ...{ id: 'restricts-a-tool', effect: 'prohibit' },
+          scope: {
+            subjects: person(owner.userId),
+            actions: ['tool.use'],
+            resources: [
+              {
+                ...{ kind: 'mcp-tool', workspaceId, serverId: 'openkit-work' },
+                toolName: 'work_artifact_submit',
+              },
+            ],
+          },
+          lifetime: { anchor: workspace },
+        },
+        {
+          ...{ id: 'restricts-the-actions', effect: 'prohibit' },
+          scope: {
+            subjects: person(owner.userId),
+            actions: ['action.execute'],
+            resources: [{ kind: 'container', container: workspace }],
+          },
+          lifetime: { anchor: workspace },
+        },
+        switchOf(administrator.userId, 'automation'),
+      ])
     );
     await attachSources(core, attached);
     const { end, turn } = await work(core, host);
@@ -596,7 +622,7 @@ describe('the repository of a Workspace', () => {
   });
 
   it('is not accepted at another commit', async () => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     await attachSources(core, attached);
     host.answer = ({ operation }) =>
       operation === 'session.open'
@@ -621,7 +647,7 @@ describe('the repository of a Workspace', () => {
     ['is not a public one', { sensitivity: 'internal' }],
     ['is switched off', { status: 'disabled' }],
   ])('stops the Task with its reason when it %s', async (_, change) => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     await attachSources(core, { ...attached, ...change });
     const { end } = await work(core, host);
     expect(end).toMatchObject({
@@ -650,14 +676,13 @@ describe('the repository of a Workspace', () => {
     ['changed', [attached], [other]],
     ['went', [attached], []],
   ])('cannot replace what a Thread works on when it %s', async (_, before, after) => {
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = workers();
     await attachSources(core, ...(before as Record<string, unknown>[]));
     const { threadId } = await work(core, host);
-    const next = await withOtherSources(core, host, ...after);
-    await host.connect();
-    expect((await work(next, host, threadId)).end).toMatchObject(blocked);
+    await attachSources(core, ...(after as Record<string, unknown>[]));
+    expect((await work(core, host, threadId)).end).toMatchObject(blocked);
     expect(host.turns).toHaveLength(1);
-    expect((await work(next, host)).end.status).toBe('completed');
+    expect((await work(core, host)).end.status).toBe('completed');
   });
 
   it.each([

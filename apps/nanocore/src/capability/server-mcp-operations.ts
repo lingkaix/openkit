@@ -5,11 +5,11 @@ import type {
 } from '@openkit/app-api-schemas';
 import type { ConnectorSelection } from '@openkit/config-schema/action-declaration';
 import { z } from 'zod';
-import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
 import {
   authorityActorFromActor,
   withWorkerWorkspaceMembership,
 } from '../auth/workspace-membership-worker-read.js';
+import { commandSender } from '../catalog/catalog-operations.js';
 import {
   connectorGrants,
   readSupplyPolicy,
@@ -33,7 +33,6 @@ import {
   readServerCatalogOffMain,
   readWorkspaceCatalogOffMain,
   removeServerMcpOffMain,
-  type SupplyCommandSender,
   selectConnectorOffMain,
   selectServerMcpVersionOffMain,
   setSharedMcpDisabledOffMain,
@@ -179,16 +178,6 @@ export function createServerMcpOperationImplementations(
     return { value, vault };
   };
 
-  const commandSender = (context: AdmittedOperationContext): SupplyCommandSender => {
-    const actor = publicOperationActor(context);
-    const authentication = context.authentication ?? auditAuthenticationFromActor(actor);
-    return {
-      actor: context.actorRef,
-      ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-      ...(authentication ? { authentication } : {}),
-    };
-  };
-
   const makeAuthorityCheck = (
     context: AdmittedOperationContext,
     options: { readonly connector: boolean; readonly workspaceId?: string | undefined }
@@ -330,6 +319,7 @@ export function createServerMcpOperationImplementations(
     if (!found) throw new OperationError('not_found', 'Connector not found.', 404);
     return {
       revision: catalog.revision,
+      readSet: catalog.readSet,
       entry: found,
       versions: catalog.connectors!.versions.filter((v) => v.entryId === found.id),
     };
@@ -374,6 +364,7 @@ export function createServerMcpOperationImplementations(
       const catalog = await readServerCatalog(context, { confirmedTargetKinds: ['connector'] });
       return {
         revision: catalog.revision,
+        readSet: catalog.readSet,
         entries: (catalog.connectors?.entries ?? []).filter((entry) => !entry.removed),
       };
     },
@@ -504,6 +495,7 @@ export function createServerMcpOperationImplementations(
       const catalog = await readServerCatalog(context, { confirmedTargetKinds: ['mcp'] });
       return {
         entries: mcpEntries(catalog),
+        readSet: catalog.readSet,
         revision: catalog.revision,
       };
     },
@@ -517,6 +509,7 @@ export function createServerMcpOperationImplementations(
       return {
         entry: selected,
         revision: catalog.revision,
+        readSet: catalog.readSet,
         credentialBindings: binding?.credentialBindings ?? [],
         pinnedSchemaSnapshotId: binding?.pinnedSchemaSnapshotId ?? null,
         versions: catalog.mcp.versions
@@ -716,6 +709,7 @@ export function createServerMcpOperationImplementations(
       ]);
       return {
         revision: local.revision,
+        readSet: local.readSet,
         items: mcpEntries(serverCatalog).map((item) => ({
           ...item,
           disabled: local.mcp.disabledServerIds.includes(item.id),

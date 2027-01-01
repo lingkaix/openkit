@@ -29,6 +29,7 @@ import {
   UnmaskNotebookPagesRequestSchema,
   UnmaskServerNotebookPagesResponseSchema,
 } from './knowledge-suppressions.js';
+import { defineApiOperations } from './operation-contract.js';
 import { ProductThreadSchema } from './thread-projection.js';
 
 /** Server ownership comes from current administration admission, never a Workspace selector. */
@@ -101,26 +102,21 @@ export const DecideServerKnowledgeProposalResponseSchema = z
 
 /** Only current Server administration credentials can enter these native operations. */
 const credentials = ['local-user', 'user-session', 'deployment-administrator'] as const;
-const scope = { kind: 'server' } as const;
 const target = { kind: 'server' } as const;
 const common = {
-  binding: 'json',
   returnsOneTimeSecret: false,
   successStatus: 200,
   credentials,
-  scope,
   target,
 } as const;
 /** Additive entries in the existing operation catalog; no tool aliases or separate registry. */
-export const SERVER_THREAD_OPERATION_DEFINITIONS = {
+export const SERVER_THREAD_OPERATION_DEFINITIONS = defineApiOperations({
   'knowledge.server.maintain': {
     stability: 'settled',
     ...common,
     description: 'Request one bounded Server Knowledge maintenance run.',
     inputSchema: ServerKnowledgeMaintainRequestSchema,
     outputSchema: KnowledgeMaintenanceOutcomeSchema,
-    policyOperation: 'knowledge.write',
-    mutating: true,
   },
   'knowledge.server.tell': {
     stability: 'settled',
@@ -128,8 +124,6 @@ export const SERVER_THREAD_OPERATION_DEFINITIONS = {
     description: 'Give explicit information to the Server Knowledge Manager.',
     inputSchema: ServerKnowledgeTellRequestSchema,
     outputSchema: KnowledgeMaintenanceOutcomeSchema,
-    policyOperation: 'knowledge.write',
-    mutating: true,
   },
   'thread.server.list': {
     stability: 'settled',
@@ -137,8 +131,6 @@ export const SERVER_THREAD_OPERATION_DEFINITIONS = {
     description: 'List Server-owned work visible to current Server administrators.',
     inputSchema: z.object({}).strict(),
     outputSchema: ListServerThreadsResponseSchema,
-    policyOperation: 'thread.read',
-    mutating: false,
   },
   'thread.server.read': {
     stability: 'settled',
@@ -146,8 +138,6 @@ export const SERVER_THREAD_OPERATION_DEFINITIONS = {
     description: 'Read one Server-owned Thread and its retained work.',
     inputSchema: ReadServerThreadRequestSchema,
     outputSchema: ReadServerThreadResponseSchema,
-    policyOperation: 'thread.read',
-    mutating: false,
   },
   'turn.server.interrupt': {
     stability: 'settled',
@@ -155,8 +145,6 @@ export const SERVER_THREAD_OPERATION_DEFINITIONS = {
     description: 'Stop one active Server Knowledge Manager Turn.',
     inputSchema: InterruptServerTurnRequestSchema,
     outputSchema: InterruptServerTurnResponseSchema,
-    policyOperation: 'turn.run',
-    mutating: true,
   },
   'knowledge.server.proposal.read': {
     stability: 'settled',
@@ -164,8 +152,6 @@ export const SERVER_THREAD_OPERATION_DEFINITIONS = {
     description: 'Read the exact Server notebook candidate and its review diff.',
     inputSchema: ReadServerKnowledgeProposalRequestSchema,
     outputSchema: ReadServerKnowledgeProposalResponseSchema,
-    policyOperation: 'knowledge.read',
-    mutating: false,
   },
   'knowledge.server.proposal.decide': {
     stability: 'settled',
@@ -173,8 +159,6 @@ export const SERVER_THREAD_OPERATION_DEFINITIONS = {
     description: 'Review the exact fixed-base Server notebook candidate.',
     inputSchema: DecideServerKnowledgeProposalRequestSchema,
     outputSchema: DecideServerKnowledgeProposalResponseSchema,
-    policyOperation: 'review.apply',
-    mutating: true,
   },
   'knowledge.server.mask': {
     stability: 'release-coupled',
@@ -183,8 +167,6 @@ export const SERVER_THREAD_OPERATION_DEFINITIONS = {
       'Mask one Server Knowledge page for administrators after confirming its references and quoted-text notice.',
     inputSchema: MaskNotebookPageRequestSchema,
     outputSchema: MaskServerNotebookPageResponseSchema,
-    policyOperation: 'knowledge.mask',
-    mutating: true,
   },
   'knowledge.server.unmask': {
     stability: 'release-coupled',
@@ -193,8 +175,6 @@ export const SERVER_THREAD_OPERATION_DEFINITIONS = {
       'Lift one or more active Server Knowledge masks without rewriting notebook history.',
     inputSchema: UnmaskNotebookPagesRequestSchema,
     outputSchema: UnmaskServerNotebookPagesResponseSchema,
-    policyOperation: 'knowledge.mask',
-    mutating: true,
   },
   'knowledge.server.masks': {
     stability: 'release-coupled',
@@ -203,8 +183,6 @@ export const SERVER_THREAD_OPERATION_DEFINITIONS = {
       'List active or lifted Server Knowledge masks for administrators without disclosing page text.',
     inputSchema: ListNotebookMasksRequestSchema,
     outputSchema: ListServerNotebookMasksResponseSchema,
-    policyOperation: 'knowledge.mask',
-    mutating: false,
   },
   'knowledge.server.restore': {
     stability: 'release-coupled',
@@ -213,7 +191,5 @@ export const SERVER_THREAD_OPERATION_DEFINITIONS = {
       'Restore selected historical Server Knowledge pages through a new fixed-base publication.',
     inputSchema: RestoreKnowledgeNotebookRequestSchema,
     outputSchema: RestoreServerKnowledgeNotebookResponseSchema,
-    policyOperation: 'knowledge.write',
-    mutating: true,
   },
-} as const;
+});

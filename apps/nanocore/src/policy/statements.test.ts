@@ -230,6 +230,10 @@ describe('native Policy statement owner', () => {
     expect(select({ ...proposal, resource: { ...proposal.resource, toolName: 'write' } })).toEqual(
       []
     );
+    const stranger = { kind: 'human' as const, id: 'usr_00000000-0000-7000-8000-000000000002' };
+    expect(select({ ...proposal, subject: { ...proposal.subject, principal: stranger } })).toEqual(
+      []
+    );
     // A-POL-93: a required gate stays selected after its author loses authority; an observer drops.
     expect(select(proposal, false)).toEqual([binding]);
     const observer: PolicyBindingV1 = {
@@ -606,7 +610,7 @@ it('inherits only restrictive gates and Tool conditions from verified issuer pri
   ).toEqual([]);
 });
 
-it('keeps stored vault.admin bindings valid and selectable for grant issuance and Vault list bindings', () => {
+it('keeps a stored vault.admin binding valid and selectable for grant issuance only', () => {
   const workspaceContainer = {
     owner: { kind: 'workspace' as const, workspaceId },
     kind: 'workspace' as const,
@@ -617,35 +621,34 @@ it('keeps stored vault.admin bindings valid and selectable for grant issuance an
     actions: ['vault.admin'],
     resources: [{ kind: 'container' as const, container: workspaceContainer }],
   };
-  for (const operation of ['vault.grant-issue'] as const) {
-    const storedBinding: PolicyBindingV1 = {
-      ...binding,
-      id: `stored-${operation}`,
-      operation,
-      failure: 'error',
-      scope: vaultAdminScope,
-      inputDisclosure: vaultAdminScope,
-      lifetime: { anchor: workspaceContainer },
-    };
-    const validated = validatePolicyDocument({ schemaVersion: 1, statements: [storedBinding] });
-    expect(validated.statements).toEqual([storedBinding]);
-    expect(
-      selectPolicyBindings({
-        document: validated,
-        proposal: {
-          ...proposal,
-          operation,
-          resource: { kind: 'container', container: workspaceContainer },
-          capabilityCallId: null,
-          subject: { ...proposal.subject, process: null, credentialKind: 'session' },
-        },
-        stage: 'decide',
-        now: Date.parse('2026-10-18T01:00:00Z'),
-        authorCurrent: () => true,
-        anchorCurrent: () => true,
-      })
-    ).toEqual([storedBinding]);
-  }
+  const operation = 'vault.grant-issue' as const;
+  const storedBinding: PolicyBindingV1 = {
+    ...binding,
+    id: `stored-${operation}`,
+    operation,
+    failure: 'error',
+    scope: vaultAdminScope,
+    inputDisclosure: vaultAdminScope,
+    lifetime: { anchor: workspaceContainer },
+  };
+  const validated = validatePolicyDocument({ schemaVersion: 1, statements: [storedBinding] });
+  expect(validated.statements).toEqual([storedBinding]);
+  expect(
+    selectPolicyBindings({
+      document: validated,
+      proposal: {
+        ...proposal,
+        operation,
+        resource: { kind: 'container', container: workspaceContainer },
+        capabilityCallId: null,
+        subject: { ...proposal.subject, process: null, credentialKind: 'session' },
+      },
+      stage: 'decide',
+      now: Date.parse('2026-10-18T01:00:00Z'),
+      authorCurrent: () => true,
+      anchorCurrent: () => true,
+    })
+  ).toEqual([storedBinding]);
   const vaultReadScope = { ...vaultAdminScope, actions: ['vault.read'] };
   expect(() =>
     validatePolicyDocument({

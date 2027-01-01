@@ -269,7 +269,6 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
       await expect(
         page.getByRole('heading', { name: 'Administration', exact: true })
       ).toBeVisible();
-      await expect(page.getByText(/retained Sandboxes/)).toBeVisible();
       await expect(page.getByText('Worker environment', { exact: true })).toHaveCount(0);
       const sandboxes = page.getByRole('heading', { name: 'Sandboxes', exact: true });
       if ((await sandboxes.count()) > 0) await expect(sandboxes).toBeVisible();
@@ -310,7 +309,7 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
     // has no toast for a same-thread send, so this check measures the toast
     // primitive in Appearance → All components and confirms a thread page queues none.
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto(`${stack!.webUrl}/tasks/${seeded.workspaceId}/${seeded.threadId}`);
+    await page.goto(`${stack!.webUrl}/w/${seeded.workspaceId}/t/${seeded.threadId}`);
     const composer = page.getByRole('textbox', { name: 'Message' });
     await expect(composer).toBeVisible();
     await expect(page.locator('.ok-toast')).toHaveCount(0);

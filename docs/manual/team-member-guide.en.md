@@ -13,10 +13,12 @@ This guide helps you sign in to your team's OpenKit server, join a Workspace, ru
 
 ## Sign In And Join A Workspace
 
-1. **Set up your account**: Open sign-up is off by default. Ask an administrator for an invitation ([account onboarding](../../skills/openkit-ops/references/nanocore-operations.en.md#onboard-and-look-up-accounts)). Open your `/?register=1` link to reach **Set up your account**, enter the 43-character **Setup code**, your **Name**, and a **New password** (8 to 128 characters), select **Finish setup**, and select **Sign in**. Use **Sign up** on **Account access** only when open sign-up is enabled, and never select **Use bootstrap token**.
-2. **Sign in**: On **Account access**, enter **Email** and **Password**, then select **Sign in**. Until you join a Workspace, **Needs you** shows **Welcome**.
-3. **Join from a link**: Open the `/invite/workspace?code=...` link from a teammate, check the Workspace on **Workspace invitation**, select **Accept**, and select **Open Workspace**.
+1. **Set up your account** with an invitation from an administrator ([account onboarding](../../skills/openkit-ops/references/nanocore-operations.en.md#onboard-and-look-up-accounts)). Open the setup address and paste the 43-character **Invitation code** if it is not already filled in. Enter your **Display name** and a **New password** (8 to 128 characters). Select **Finish setup** to create your account and sign in. Keep the invitation private.
+2. **Sign in** if prompted. Enter **Email** and **Password** on **Account access**, then select **Sign in**. Use **Sign up** only when open sign-up is enabled. Never select **Use bootstrap token**.
+3. **Choose which Workspaces to join.** Open each Workspace link you want to use. If you opened a Workspace link first, select **Set up your account** or **Sign in** to return to that offer. Check the Workspace and the account on **Workspace invitation**, select **Accept**, then select **Open Workspace**.
 4. **Or join from your account**: Select **Settings** beside your name in the sidebar to open **Account**, open **My invitations** under **Workspace access**, select **Accept**, select **Confirm**, select **Refresh access** if shown, and select **Open**.
+
+Administrators can open **Settings**, select **Administration**, then choose **Invite a person**. Enter the email address, select any Workspaces to offer, and choose **Create invitation**. Copy the text before closing the dialog and send it privately to that person. To take back an unused setup code, create another invitation for the same email address and do not send the replacement. For each Workspace link, open **Members** and choose **Revoke invitation**.
 
 ## Start A Chat, Task, Or Goal
 
@@ -70,7 +72,7 @@ For creating a Workspace, comparing candidates, adding imported items to convers
 
 | Refusal | Whom to ask | Action |
 | --- | --- | --- |
-| **Sign up** or setup code fails | **Deployment administrator** | Ask for a new `/?register=1` invitation ([account onboarding](../../skills/openkit-ops/references/nanocore-operations.en.md#onboard-and-look-up-accounts)). |
+| **Sign up** or invitation code fails | **Deployment administrator** | Ask for a new invitation ([account onboarding](../../skills/openkit-ops/references/nanocore-operations.en.md#onboard-and-look-up-accounts)). |
 | Workspace missing, `Workspace access denied.`, or link fails | **Active Workspace member** | Check your signed-in account, then ask for an invitation in **Account → Workspace access**. |
 | `This conversation can't be shown.` | **Teammate configuring Workspace, or author** | Check your account and Workspace; ask about access only for a restricted shared conversation (not someone else's Assistant chat), or ask the author for an Artifact they may share. |
 | Assistant refused, no model or local model is ready, or **Start Task** is unavailable | **Deployment administrator** | Ask your administrator to check Assistant Policy, connected models (including any local model), and Worker availability ([connect a working model](../../skills/openkit-ops/references/getting-started.en.md#connect-your-first-working-model)). |

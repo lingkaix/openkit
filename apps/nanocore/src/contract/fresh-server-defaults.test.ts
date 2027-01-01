@@ -1,9 +1,11 @@
 // openkit-test-platform: posix
+
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
@@ -20,6 +22,8 @@ import {
   openSession,
   type Person,
   readStandingConfig,
+  reviewStandingRemoval,
+  type StandingConfigHead,
   setUpAdministrator,
   startCore,
 } from '../test-support/core-process.js';
@@ -346,9 +350,9 @@ describe('fresh server defaults (Standard 9)', () => {
       expect(model.routes).toContainEqual(
         expect.objectContaining({ providerProfileId: 'openrouter', available: true })
       );
-    const beforeDelete = ok(await core.call('config.read', { key: providerKey }, operator)) as {
-      readonly targetGeneration: string;
-      readonly currentRevisionId: string;
+    const beforeDelete = ok(
+      await core.call('config.read', { key: providerKey }, operator)
+    ) as StandingConfigHead & {
       readonly document: Record<string, unknown>;
       readonly providerKeyBinding?: {
         readonly secretRef: string;
@@ -371,8 +375,7 @@ describe('fresh server defaults (Standard 9)', () => {
         {
           requestId: deleteRequestId,
           key: providerKey,
-          targetGeneration: beforeDelete.targetGeneration,
-          expectedRevisionId: beforeDelete.currentRevisionId,
+          expectedReadSet: await reviewStandingRemoval(core, operator, providerKey, beforeDelete),
           text: null,
           remove: true,
           expectedProviderKey: beforeDelete.providerKeyBinding,
@@ -628,6 +631,14 @@ describe('fresh server defaults (Standard 9)', () => {
       await core.call(
         'provider-subscription.account-create',
         {
+          expectedReadSet: (
+            await readStandingConfig(core, admin.session, {
+              scopeKind: 'server',
+              ownerId: 'server',
+              kind: 'subscription',
+              instanceId: formatSubscriptionInstanceId('xai', 'team-xai'),
+            })
+          ).readSet,
           subscriptionProviderId: 'xai',
           accountSlotId: 'team-xai',
           displayName: 'Team xAI',

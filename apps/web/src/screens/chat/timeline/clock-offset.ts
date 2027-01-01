@@ -1,3 +1,5 @@
+import { defineAccountState } from '../../account/generation';
+
 /**
  * Clock offset from one admitted `thread.dashboard` `serverTime` sample.
  * The sample is compared with the client round-trip midpoint. It does not
@@ -13,15 +15,17 @@ type ClockSample = {
   offsetMs: number | null;
 };
 
-const samples = new Map<string, ClockSample>();
-const listeners = new Set<() => void>();
+const clock = defineAccountState(() => ({
+  samples: new Map<string, ClockSample>(),
+  listeners: new Set<() => void>(),
+}));
 
 function sampleKey(workspaceId: string, threadId: string): string {
   return `${workspaceId}\0${threadId}`;
 }
 
 function emit(): void {
-  for (const listener of listeners) listener();
+  for (const listener of clock().listeners) listener();
 }
 
 /** Server instant minus the client round-trip midpoint, or null when the sample is absent. */
@@ -54,12 +58,12 @@ export function publishDashboardClockSample(input: {
   order: number;
 }): void {
   const key = sampleKey(input.workspaceId, input.threadId);
-  const previous = samples.get(key);
+  const previous = clock().samples.get(key);
   const order = input.order;
   if (previous && order < previous.order) return;
   const offsetMs = midpointOffsetMs(input);
   if (previous && previous.order === order && previous.offsetMs === offsetMs) return;
-  samples.set(key, { sentAtMs: input.sentAtMs, order, offsetMs });
+  clock().samples.set(key, { sentAtMs: input.sentAtMs, order, offsetMs });
   if (previous?.offsetMs !== offsetMs) emit();
 }
 
@@ -69,18 +73,18 @@ export function readDashboardClockOffset(
   threadId: string
 ): number | null {
   if (!workspaceId) return null;
-  return samples.get(sampleKey(workspaceId, threadId))?.offsetMs ?? null;
+  return clock().samples.get(sampleKey(workspaceId, threadId))?.offsetMs ?? null;
 }
 
 export function subscribeDashboardClock(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
+  clock().listeners.add(listener);
+  return () => clock().listeners.delete(listener);
 }
 
 /** Drop every sample. The next admitted read is the only source of an offset. */
 export function clearDashboardClockSamples(): void {
-  if (samples.size === 0) return;
-  samples.clear();
+  if (clock().samples.size === 0) return;
+  clock().samples.clear();
   emit();
 }
 

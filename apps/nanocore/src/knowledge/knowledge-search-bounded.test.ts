@@ -59,7 +59,7 @@ function setupNotebookMocks() {
     knowledgeBaseId: 'kb_00000000-0000-7000-8000-000000000001',
     notebookCommit: REVISION,
   };
-  mockReadHead.mockResolvedValue({ head });
+  mockReadHead.mockResolvedValue({ head, suppressions: [] });
   mockLoadNotebook.mockResolvedValue({
     workspaceId: WORKSPACE_ID,
     workspaceRoot: '/tmp/fake-workspace',
@@ -137,5 +137,83 @@ describe('searchWorkspaceKnowledge bounded authorization (L153)', () => {
         expect(num).toBeLessThan(110);
       }
     }
+  });
+
+  it('excludes actively suppressed pages through the suppression owner while keeping unmasked pages visible', async () => {
+    vi.clearAllMocks();
+    const head = {
+      knowledgeBaseId: 'kb_00000000-0000-7000-8000-000000000001',
+      notebookCommit: REVISION,
+    };
+    mockReadHead.mockResolvedValue({
+      head,
+      suppressions: [
+        {
+          suppressionId: 'sup_active',
+          pageId: 'masked-page',
+          pageDigest: `sha256:${'1'.repeat(64)}`,
+          sourceReferences: [`source:ks_1@sha256:${'2'.repeat(64)}`],
+          reason: 'Withdrawn.',
+          createdAt: '2026-05-15T05:00:00.000Z',
+          createdByUserId: 'usr_00000000-0000-7000-8000-000000000001',
+          liftedAt: null,
+          liftedByUserId: null,
+          liftReason: null,
+        },
+        {
+          suppressionId: 'sup_lifted',
+          pageId: 'returned-page',
+          pageDigest: `sha256:${'3'.repeat(64)}`,
+          sourceReferences: [],
+          reason: 'Temporarily withdrawn.',
+          createdAt: '2026-05-15T05:00:00.000Z',
+          createdByUserId: 'usr_00000000-0000-7000-8000-000000000001',
+          liftedAt: '2026-05-15T06:00:00.000Z',
+          liftedByUserId: 'usr_00000000-0000-7000-8000-000000000001',
+          liftReason: 'Restored.',
+        },
+      ],
+    });
+    mockLoadNotebook.mockResolvedValue({
+      workspaceId: WORKSPACE_ID,
+      workspaceRoot: '/tmp/fake-workspace',
+      head,
+      scopeSchemaText: '{}',
+      notebook: { path: '/tmp/fake-repo' },
+    });
+    mockSearchPages.mockResolvedValue([
+      {
+        id: 'masked-page',
+        title: 'Masked Page',
+        matched: true,
+        origins: { threadIds: ['th_masked'], turnIds: [], itemIds: [] },
+      },
+      {
+        id: 'returned-page',
+        title: 'Returned Page',
+        matched: true,
+        origins: { threadIds: ['th_returned'], turnIds: [], itemIds: [] },
+      },
+      {
+        id: 'citing-page',
+        title: 'Citing Page',
+        matched: true,
+        origins: { threadIds: ['th_citing'], turnIds: [], itemIds: [] },
+      },
+    ]);
+    mockMayRead.mockImplementation(async (_scope: unknown, origins: readonly unknown[]) =>
+      origins.map(() => true)
+    );
+
+    const search = searchWorkspaceKnowledge('/tmp/fake-root');
+    const result = await search({ workspaceId: WORKSPACE_ID, query: 'page', context: CONTEXT });
+
+    expect(result.items.map(({ id }) => id)).toEqual(['returned-page', 'citing-page']);
+    const checkedThreadIds = mockMayRead.mock.calls.flatMap((call) =>
+      (call[1] as readonly { readonly threadIds: readonly string[] }[]).flatMap(
+        (origin) => origin.threadIds
+      )
+    );
+    expect(checkedThreadIds).toEqual(['th_returned', 'th_citing']);
   });
 });

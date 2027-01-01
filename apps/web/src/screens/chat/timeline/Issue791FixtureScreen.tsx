@@ -96,10 +96,7 @@ export function Issue791FixtureScreen() {
     <main className="mx-auto flex w-full max-w-[760px] flex-col gap-6 px-6 py-8">
       <h1 className="text-title font-heading text-fg-strong">Issue 791 evidence fixture</h1>
       <section aria-label="Draft discard undo evidence">
-        <Composer
-          draftKey="issue-791-fixture"
-          initialDraft={{ input: 'Keep this exact draft', requestId: 'req_issue_791_fixture' }}
-        />
+        <Composer draftKey="issue-791-fixture" initialDraft={{ input: 'Keep this exact draft' }} />
       </section>
       <section aria-label="Inline output cap evidence">
         <ItemView item={LARGE_OUTPUT} />

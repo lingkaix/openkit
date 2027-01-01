@@ -7,6 +7,8 @@ import type {
   WorkspaceDataSourceCatalog,
   WorkspaceDataSourcesConfigV2,
 } from '@openkit/config-schema';
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
+import type { z } from 'zod';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSandboxNetwork } from '../agents/setup-resolver.js';
 import { auditAuthenticationFromActor } from '../auth/audit-attribution.js';
@@ -16,7 +18,7 @@ import {
   type RuntimeConfigSnapshot,
   resolveDefaultAgentId,
 } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
 import {
   type AdmittedOperationContext,
@@ -49,14 +51,13 @@ import {
 type RepositorySupplyView = NonNullable<OperationOutput<'workspace.read'>['repositorySupply']>;
 const configureAccess = { policyOperation: 'workspace.configure', mutating: true } as const;
 
-interface WorkspaceDataSourcesHeadState {
-  readonly missingAuthority: boolean;
-  readonly rawRevisionId: string | null;
-  readonly revision: string | null;
-  readonly targetGeneration: string;
-  readonly isUntouchedEmptySeed: boolean;
-  readonly catalog: WorkspaceDataSourceCatalog | null;
-}
+type WorkspaceDataSourcesHeadState =
+  | { readonly missingAuthority: true; readonly catalog: null; readonly readSet: null }
+  | {
+      readonly missingAuthority: false;
+      readonly catalog: WorkspaceDataSourceCatalog;
+      readonly readSet: z.output<typeof ExistingConfigReadSetSchema>;
+    };
 
 /** Reads the committed SQLite `workspace.data-sources/default` head and generation off Main. */
 async function readWorkspaceDataSourcesHeadOffMain(
@@ -83,22 +84,15 @@ async function readWorkspaceDataSourcesHeadOffMain(
   if (!selected || selected.removed || selected.document === null) {
     return {
       missingAuthority: true,
-      rawRevisionId: null,
-      revision: null,
-      targetGeneration: read.targetGeneration,
-      isUntouchedEmptySeed: false,
+      readSet: null,
       catalog: null,
     };
   }
   const doc = selected.document as WorkspaceDataSourcesConfigV2;
-  const isUntouchedEmptySeed = selected.origin === 'shipped-defaults' && doc.sources.length === 0;
   try {
     return {
       missingAuthority: false,
-      rawRevisionId: selected.revisionId,
-      revision: isUntouchedEmptySeed ? null : selected.revisionId,
-      targetGeneration: read.targetGeneration,
-      isUntouchedEmptySeed,
+      readSet: ExistingConfigReadSetSchema.parse(read.readSet),
       catalog: projectWorkspaceDataSourcesV2ToCatalog(doc),
     };
   } catch (cause) {
@@ -155,21 +149,22 @@ export function createWorkspaceRepositoryOperations(dependencies: {
   ): Promise<RepositorySupplyView | undefined> {
     if (!canConfigure(context, workspaceId)) return;
     try {
-      const { missingAuthority, catalog, revision } = await readWorkspaceDataSourcesHeadOffMain(
+      const { missingAuthority, catalog, readSet } = await readWorkspaceDataSourcesHeadOffMain(
         dataRoot,
         workspaceId,
         context.signal
       );
       if (missingAuthority) return { state: 'unavailable' };
-      if (!catalog?.sources.length) return { state: 'empty', revision };
+      if (!catalog?.sources.length)
+        return { state: 'empty', revision: readSet.expectedRevision, readSet };
       const source = workspaceRepositorySource(catalog);
-      if (!source || revision === null || catalog.sources.length !== 1)
-        return { state: 'unavailable' };
+      if (!source || catalog.sources.length !== 1) return { state: 'unavailable' };
       const locator = requireWorkspaceRepositoryLocator(source);
       return {
         state: 'configured',
         url: locator.url,
-        revision,
+        revision: readSet.expectedRevision,
+        readSet,
         active: isDeepStrictEqual(source, activeSource(workspaceId)),
       };
     } catch {
@@ -179,7 +174,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
 
   const operations = {
     'workspace.repository-supply': async (
-      { workspaceId, url, branch, expectedRevision },
+      { workspaceId, url, branch, expectedReadSet },
       context
     ) => {
       const repository = publicWorkspaceRepositoryUrl(url);
@@ -223,16 +218,6 @@ export function createWorkspaceRepositoryOperations(dependencies: {
             409
           );
         }
-        if (
-          initial.revision !== expectedRevision &&
-          !(initial.isUntouchedEmptySeed && expectedRevision === initial.rawRevisionId)
-        )
-          throw new OperationError(
-            'config_revision_conflict',
-            'The repository configuration changed. Reload it before saving.',
-            409
-          );
-
         const initialExisting = workspaceRepositorySource(initial.catalog ?? undefined);
         const initialLocator = initialExisting ? readRepositoryLocator(initialExisting) : undefined;
         if (
@@ -286,16 +271,6 @@ export function createWorkspaceRepositoryOperations(dependencies: {
               409
             );
           }
-          if (
-            current.revision !== expectedRevision &&
-            !(current.isUntouchedEmptySeed && expectedRevision === current.rawRevisionId)
-          )
-            throw new OperationError(
-              'config_revision_conflict',
-              'The repository configuration changed. Reload it before saving.',
-              409
-            );
-
           const existing = workspaceRepositorySource(current.catalog ?? undefined);
           const existingLocator = existing ? readRepositoryLocator(existing) : undefined;
           if (
@@ -310,10 +285,19 @@ export function createWorkspaceRepositoryOperations(dependencies: {
           }
 
           if (existingLocator?.commit === commit) {
+            // No publication follows this branch, so the post-fetch observation decides it.
+            if (!isDeepStrictEqual(current.readSet, expectedReadSet)) {
+              throw new OperationError(
+                'config_revision_conflict',
+                'The repository configuration changed. Reload it before saving.',
+                409
+              );
+            }
             return {
               state: 'configured',
               url: repository,
-              revision: current.revision!,
+              revision: current.readSet.expectedRevision,
+              readSet: current.readSet,
               active: isDeepStrictEqual(existing, activeSource(workspaceId)),
             } as const;
           }
@@ -332,9 +316,8 @@ export function createWorkspaceRepositoryOperations(dependencies: {
               actor: toStoragePolicyActor(actor),
               workspaceId,
               url: repository,
+              expectedReadSet,
               commit,
-              expectedRevision,
-              expectedTargetGeneration: current.targetGeneration,
               ...(authentication ? { authentication } : {}),
               dataRoot,
             },
@@ -351,7 +334,7 @@ export function createWorkspaceRepositoryOperations(dependencies: {
               workspaceId,
               context.signal
             );
-            if (reread.rawRevisionId !== published.value.revisionId) {
+            if (reread.readSet?.expectedRevision !== published.value.revisionId) {
               throw new Error('Source catalog changed.');
             }
             runtimeConfig.publishCommittedConfigRevision(
@@ -376,33 +359,30 @@ export function createWorkspaceRepositoryOperations(dependencies: {
             state: 'configured',
             url: repository,
             revision: published.value.revisionId,
+            readSet: { ...expectedReadSet, expectedRevision: published.value.revisionId },
             active,
           } as const;
         } finally {
           leaveWorkspace();
         }
       } catch (error) {
+        if (
+          (error instanceof OperationError &&
+            error.code === 'conflict' &&
+            (error.storageCheck === 'config-expected-revision-stale' ||
+              error.storageCheck === 'config-read-set-stale' ||
+              error.storageCheck === 'workspace-mutation-generation-mismatch')) ||
+          (error instanceof StorageOperationRefusalError && error.code === 'revision_conflict')
+        ) {
+          throw new OperationError(
+            'config_revision_conflict',
+            'The repository configuration changed. Reload it before saving.',
+            409,
+            { cause: error }
+          );
+        }
         if (error instanceof StorageOperationRefusalError) {
-          if (error.code === 'revision_conflict') {
-            throw new OperationError(
-              'config_revision_conflict',
-              'The repository configuration changed. Reload it before saving.',
-              409,
-              { cause: error }
-            );
-          }
           if (error.code === 'conflict') {
-            if (
-              error.diagnostic?.check === 'workspace-mutation-target-generation-mismatch' ||
-              error.diagnostic?.check === 'workspace-mutation-generation-mismatch'
-            ) {
-              throw new OperationError(
-                'config_revision_conflict',
-                'The Workspace generation changed before the repository configuration could be saved. Reload and retry.',
-                409,
-                { cause: error }
-              );
-            }
             throw new OperationError(
               'workspace_repository_unavailable',
               'This Workspace already has different source configuration.',
@@ -456,7 +436,7 @@ function hasGenericWorkerGitRead(
     genericAgents
   );
   if (!('id' in selected)) return false;
-  const binding = findWorkspaceConfig(snapshot, workspaceId)?.config.workspace.agents.find(
+  const binding = projectedWorkspaceSettings(snapshot, workspaceId)?.config.workspace.agents.find(
     (agent) => agent.agentId === selected.id
   );
   return admitsWorkspaceRepositoryGitRead(

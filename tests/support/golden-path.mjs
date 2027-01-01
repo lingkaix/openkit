@@ -25,7 +25,11 @@ import {
 } from './golden-path-restore.mjs';
 import { checkWorkerProof, createWorkerProof, VAULT_KEY_PATH } from './golden-path-worker.mjs';
 
-const root = path.join(process.env.RUNNER_TEMP ?? '/tmp', 'golden-path');
+const mode = process.argv[2];
+const temporary = process.env.RUNNER_TEMP ?? '/tmp';
+/** Each self-check has its own directory, because evidence is never overwritten. It stays after a failure. */
+const selfCheckRoot = mode === 'self-check' ? await newSelfCheckRoot() : null;
+const root = path.join(selfCheckRoot ?? temporary, 'golden-path');
 const evidence = `${root}-evidence`;
 const appPort = 18080;
 const appServer = loopbackAppServer(appPort);
@@ -45,6 +49,12 @@ let calls = 0;
 let waitingRequests = 0;
 const observedThreads = [];
 const observedTurns = [];
+
+/** Creates the directory of one self-check. */
+async function newSelfCheckRoot() {
+  await fs.mkdir(temporary, { recursive: true });
+  return fs.mkdtemp(path.join(temporary, 'golden-path-self-check-'));
+}
 
 /** Fail before any host effect outside a disposable GitHub-hosted runner. */
 function validate() {
@@ -673,29 +683,24 @@ async function applyConfig(key, change, reason, credentials) {
     `targetGeneration must be non-empty for ${key.kind}`
   );
   const text = JSON.stringify(change(current.document));
-  let expectedReadSet = current.readSet;
-  if (current.readSet) {
-    const checked = await operation(
-      'config.validate',
-      {
-        key,
-        expectedRevisionId: current.currentRevisionId,
-        text,
-        remove: false,
-      },
-      true,
-      credentials
-    );
-    expectedReadSet = selectReviewedWriteReadSet(current.readSet, checked);
-  }
+  const checked = await operation(
+    'config.validate',
+    {
+      key,
+      expectedRevisionId: current.currentRevisionId,
+      text,
+      remove: false,
+    },
+    true,
+    credentials
+  );
+  const expectedReadSet = selectReviewedWriteReadSet(current.readSet, checked);
   return operation(
     'config.apply',
     {
       requestId: randomUUID(),
       key,
-      targetGeneration: current.targetGeneration,
-      expectedRevisionId: current.currentRevisionId,
-      ...(expectedReadSet ? { expectedReadSet } : {}),
+      expectedReadSet,
       text,
       remove: false,
       reason,
@@ -1159,12 +1164,15 @@ async function workerSetup() {
   phase = 'worker-setup';
   await requireGrantedDestination(worker.granted);
   selector = await workspace('Golden path W3 with a whole setup');
-  const place = { data: path.join(root, 'data'), workspaceId: selector.workspaceId };
+  const place = {
+    data: path.join(root, 'data'),
+    workspaceId: selector.workspaceId,
+    operation,
+    ownerCredentials: { cookie: ownerCookie, origin: appOrigin },
+  };
   await worker.setUp({
     ...place,
     ownerUserId,
-    operation,
-    ownerCredentials: { cookie: ownerCookie, origin: appOrigin },
     hide: (value) => secrets.push(value),
   });
   const turnIds = [];
@@ -1186,7 +1194,7 @@ async function workerSetup() {
     assert.equal(exitCode, 0, 'The logs of both processes must be readable');
     logs.push(stdout, stderr);
   }
-  const proof = await worker.prove({ ...place, turnIds, logs });
+  const proof = await worker.prove({ ...place, threadId: selector.threadId, turnIds, logs });
   await save(path.join(evidence, 'worker-setup.json'), { status: 'passed', ...proof }, secrets);
 }
 
@@ -1254,10 +1262,7 @@ async function run() {
       administrationThreadId: administration.receivingThreadId,
       requestId: preparationRequestId,
       target: { kind: 'agent', agentId: 'agent_pi' },
-      configuration: {
-        targetGeneration: agentConfig.targetGeneration,
-        expectedRevision: agentConfig.currentRevisionId,
-      },
+      configuration: agentConfig.readSet,
       declaration: {
         kind: 'reference',
         ref: `ghcr.io/lingkaix/openkit-worker-runtimes@${process.env.WORKER_DIGEST}`,
@@ -2008,7 +2013,6 @@ async function selfCheck() {
   }
 }
 
-const mode = process.argv[2];
 if (mode === 'self-check') {
   await checkPreparationObservation();
   await checkTurnCaptureRetry();
@@ -2043,6 +2047,7 @@ if (mode === 'self-check') {
     },
   });
   await selfCheck();
+  await fs.rm(selfCheckRoot, { recursive: true });
 } else {
   validate();
   if (mode === 'package') await bundle();

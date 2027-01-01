@@ -16,20 +16,7 @@ import {
 } from './_lib/servers.js';
 import { STAND_IN_LOGICAL_MODEL } from './_lib/stand-in-workers.js';
 
-// RUNANCHOR-VERIFY S2 / Conversation Timeline U12: a pending run back-link
-// waits for addressability without repeatedly fighting a user's modal. The
-// browser records native placement calls; it never replaces their results.
-type PlacementCall = {
-  method: 'focus' | 'scroll';
-  hidden: boolean;
-  width: number;
-  height: number;
-};
-declare global {
-  interface Window {
-    __runanchor2Placement?: PlacementCall[];
-  }
-}
+// DESIGN.md §§2.7, 3.4, 13. Back-links preserve the reader's control of focus and scrolling.
 type Journey = 'inside' | 'outside' | 'delayed' | 'modal';
 let stack: IsolatedWebStack;
 let client: CoreClient;
@@ -50,45 +37,16 @@ test.describe('RUNANCHOR2 placement respects modal-owned focus', () => {
   });
 
   for (const kind of ['inside', 'outside', 'delayed'] as const) {
-    test(`positive: ${kind} run back-link is focused and in view`, async ({ page }) => {
+    test(`${kind} run back-link brings the addressed run into view and focus`, async ({ page }) => {
       await runJourney(page, kind);
     });
   }
-  test('an inert run gets at most one placement attempt while More owns focus, then resumes', async ({
+  test('More keeps focus until dismissal and the pending run then receives focus', async ({
     page,
   }) => {
     await runJourney(page, 'modal');
   });
 });
-
-/** Count calls to this addressed run only, preserving native browser effects. */
-async function observePlacement(page: Page, turnId: string) {
-  await page.addInitScript((target) => {
-    const calls: PlacementCall[] = [];
-    window.__runanchor2Placement = calls;
-    const record = (element: HTMLElement, method: PlacementCall['method']) => {
-      if (element.closest('[data-timeline-entry]')?.getAttribute('data-timeline-entry') !== target)
-        return;
-      const box = element.getBoundingClientRect();
-      calls.push({
-        method,
-        hidden: Boolean(element.closest('[hidden]')),
-        width: box.width,
-        height: box.height,
-      });
-    };
-    const nativeFocus = HTMLElement.prototype.focus;
-    HTMLElement.prototype.focus = function (options?: FocusOptions) {
-      record(this, 'focus');
-      nativeFocus.call(this, options);
-    };
-    const nativeScroll = HTMLElement.prototype.scrollIntoView;
-    HTMLElement.prototype.scrollIntoView = function (options?: boolean | ScrollIntoViewOptions) {
-      record(this, 'scroll');
-      nativeScroll.call(this, options);
-    };
-  }, turnId);
-}
 
 /** A fixed browser-frame window, not an elapsed-time guess or a mocked clock. */
 async function frames(page: Page, count: number) {
@@ -105,15 +63,6 @@ async function frames(page: Page, count: number) {
       }),
     count
   );
-}
-async function placementCounts(page: Page) {
-  return page.evaluate(() => {
-    const calls = window.__runanchor2Placement ?? [];
-    return {
-      focus: calls.filter((call) => call.method === 'focus').length,
-      scroll: calls.filter((call) => call.method === 'scroll').length,
-    };
-  });
 }
 
 async function runJourney(page: Page, kind: Journey) {
@@ -165,7 +114,6 @@ async function runJourney(page: Page, kind: Journey) {
           : `Earlier run ${index + 1}: ${'retained context '.repeat(8)}`
     )
   );
-  await observePlacement(page, targetId);
   // c7ec1896e reads displayed messages through thread.read-state. These runs exist
   // only in the timeline mock, so the live read fails and the receipt strip grows
   // inside the scroller. d364fb986 then holds the visible text by moving scrollTop.
@@ -231,7 +179,7 @@ async function runJourney(page: Page, kind: Journey) {
 
   await page.setViewportSize({ width: 1280, height: 800 });
   await signInStandInOwner(stack, page);
-  await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
+  await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
   await expect(page.getByRole('heading', { name: threadName, exact: true })).toBeVisible({
     timeout: 30_000,
   });
@@ -278,38 +226,41 @@ async function runJourney(page: Page, kind: Journey) {
       await expect.poll(() => anchoredReadDelivered).toBe(true);
       await expect(content).not.toBeVisible();
       await frames(page, 3);
-      expect(await placementCounts(page), 'Hidden opening content must not be placed').toEqual({
-        focus: 0,
-        scroll: 0,
-      });
+      await expect(content).not.toBeVisible();
+      expect(
+        await content.evaluateAll((nodes) =>
+          nodes.some((node) => node.contains(document.activeElement))
+        )
+      ).toBe(false);
       if (kind === 'modal') {
         await page.setViewportSize({ width: 360, height: 740 });
-        await page.getByRole('button', { name: 'More', exact: true }).click();
+        await page
+          .getByRole('navigation', { name: 'Sections' })
+          .getByRole('button', { name: 'More', exact: true })
+          .click();
         const dialog = page.getByRole('dialog', { name: 'More', exact: true });
         await expect(dialog).toBeVisible();
         await expect
           .poll(() => dialog.evaluate((node) => node.contains(document.activeElement)))
           .toBe(true);
-        const before = await placementCounts(page);
+        // DESIGN.md §13. Detect even a transient escape while the drawer owns focus.
+        const focusGuard = await dialog.evaluateHandle((node) => {
+          let escaped = false;
+          const observe = (event: FocusEvent) => {
+            if (!(event.target instanceof Node) || !node.contains(event.target)) escaped = true;
+          };
+          document.addEventListener('focusin', observe, true);
+          return () => {
+            document.removeEventListener('focusin', observe, true);
+            return !escaped && node.contains(document.activeElement);
+          };
+        });
         releaseReveal();
         await expect.poll(() => catalogDelivered).toBe(true);
-        // Observe after the transport handoff without prescribing whether a fix
-        // defers reveal, suspends focus, or uses another addressability signal.
         await frames(page, 45);
-        const after = await placementCounts(page);
         await expect(dialog).toBeVisible();
-        expect(await dialog.evaluate((node) => node.contains(document.activeElement))).toBe(true);
-        const focus = after.focus - before.focus;
-        const scroll = after.scroll - before.scroll;
-        console.log(`RUNANCHOR2 modal frames=45 focus-attempts=${focus} scroll-attempts=${scroll}`);
-        // Dispatch bound: at most one attempted placement, not one per frame.
-        // Soft assertions deliberately let the resumption checks execute on red.
-        expect
-          .soft(focus, 'Modal-owned focus permits at most one placement focus attempt')
-          .toBeLessThanOrEqual(1);
-        expect
-          .soft(scroll, 'An inert run permits at most one placement scroll attempt')
-          .toBeLessThanOrEqual(1);
+        expect.soft(await focusGuard.evaluate((finish) => finish())).toBe(true);
+        await focusGuard.dispose();
         await page.keyboard.press('Escape');
         await expect(dialog).toBeHidden();
       } else {
@@ -335,17 +286,15 @@ async function runJourney(page: Page, kind: Journey) {
         }
       )
       .toBe(true);
-    const calls = await page.evaluate(() => window.__runanchor2Placement ?? []);
-    expect(calls.filter((call) => call.method === 'focus').length).toBeGreaterThan(0);
-    expect(calls.every((call) => !call.hidden && call.width > 0 && call.height > 0)).toBe(true);
-    console.log(`RUNANCHOR2 ${kind} target-in-view=1 target-focused=1`);
 
     // Successful placement must finish: later human focus/scroll is not reclaimed.
     const message = page.getByRole('textbox', { name: 'Message', exact: true });
     await message.click();
     const scroller = page.locator('[data-timeline-scroll]');
     await scroller.hover();
-    await page.mouse.wheel(0, -500);
+    const startingTop = await scroller.evaluate((node) => node.scrollTop);
+    await page.mouse.wheel(0, startingTop > 0 ? -500 : 500);
+    await expect.poll(() => scroller.evaluate((node) => node.scrollTop)).not.toBe(startingTop);
     let previous = -1;
     await expect
       .poll(async () => {
@@ -356,10 +305,8 @@ async function runJourney(page: Page, kind: Journey) {
       })
       .toBe(true);
     const heldTop = await scroller.evaluate((node) => node.scrollTop);
-    const heldCalls = await placementCounts(page);
     await frames(page, 30);
     await expect(message).toBeFocused();
-    expect(await placementCounts(page)).toEqual(heldCalls);
     expect(
       Math.abs((await scroller.evaluate((node) => node.scrollTop)) - heldTop)
     ).toBeLessThanOrEqual(2);

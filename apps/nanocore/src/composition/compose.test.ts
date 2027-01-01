@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { type JsonOperationId, OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
 import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readiness.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -59,11 +59,7 @@ describe('Core composition and unwired operation startup check', () => {
           bootId,
           releaseIdentity: readBootReleaseIdentity().build,
           releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-          runtimeConfig: createRuntimeConfigManager({
-            dataRoot,
-            initialSnapshot: startup.initialSnapshot,
-            s2ConfigActive: startup.s2ConfigActive,
-          }),
+          runtimeConfig: startup.runtimeConfig,
           vault,
           fileAdmission: new FileStorageAdmission(dataRoot, () =>
             BigInt(DEFAULT_FILE_RESERVE_BYTES)

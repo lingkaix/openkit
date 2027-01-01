@@ -44,7 +44,6 @@ import {
   evaluateOwnedUserOperation,
   evaluateProductAuthorization,
   requireAdministratorOperation,
-  requireCurrentDeploymentAdmin,
 } from './operation-authorizer.js';
 import { describeWorkerEnvironmentMaintenanceGrant } from './operations-agent-policy.js';
 import {
@@ -53,7 +52,6 @@ import {
   type PolicyDecisionBinding,
   PolicyPublicationRefusalError,
   type PolicyWorkspaceRequirement,
-  recordProductPermissionDecision,
   type StoredPermissionDecisionRecord,
   toStoragePolicyActor,
 } from './permission-decisions.js';
@@ -64,15 +62,9 @@ import {
   policyResourceUser,
   policyResourceWorkspace,
   preparePolicyDocument,
-  retiredSwitchGroup,
   validatePolicyDocument,
 } from './statements.js';
-import {
-  buildEvaluatedRulesOrUndefined,
-  canPersonChangePolicy,
-  evaluatedRulesOfKernelDecision,
-  policyScopeContains,
-} from './workspace-access.js';
+import { canPersonChangePolicy, policyScopeContains } from './workspace-access.js';
 
 /** Container kinds where each Policy right actually occurs across declared operations and routes. */
 const POLICY_OPERATION_CONTAINERS: ReadonlyMap<
@@ -339,13 +331,6 @@ export async function preparePolicyConfiguration(input: {
       throw new OperationError(
         'policy_switch_not_offered',
         `The group "${group}" has no switch, because Core ends and recovers the work of agents through it. Leave the statement "${statement.id}" out.`,
-        409
-      );
-    const retired = changedIds.has(statement.id) ? retiredSwitchGroup(statement) : null;
-    if (retired)
-      throw new OperationError(
-        'policy_switch_not_offered',
-        `The group "${retired.group}" is retired; use "${retired.closes}" instead. Remove the statement "${statement.id}" to clear the old switch.`,
         409
       );
   }
@@ -780,96 +765,4 @@ export async function admitGovernedPolicyWrite(input: {
     },
     { signal: input.signal }
   );
-}
-
-/** Records the current human admission before the existing file writer can persist Policy. */
-export async function recordPolicyWriteDecision(input: {
-  readonly coreDb: AuthorityDataRoot;
-  readonly actor: Actor;
-  readonly candidate: { readonly artifactId: string; readonly contentDigest: string };
-  readonly proposal: z.infer<typeof PolicyWriteProposalV1Schema>;
-  readonly requestId: string;
-  readonly threadId: string;
-  readonly turnId: string;
-}) {
-  // The same current authority owns both preparation and the post-publication check.
-  const currentAuthorization = () => {
-    const administrator = requireCurrentDeploymentAdmin(input.coreDb, input.actor);
-    const kernel = evaluateProductAuthorization(
-      input.coreDb,
-      input.actor,
-      { kind: 'server' },
-      'workspace.configure',
-      true
-    );
-    return {
-      kernel,
-      authorizationRevision: policyDigest({
-        administrator,
-        credentialKind: input.actor.kind,
-        operation: 'workspace.configure',
-        kernel,
-      }),
-    };
-  };
-  const { kernel, authorizationRevision } = currentAuthorization();
-  const policyRevision = input.proposal.baseRevision;
-  const approval = {
-    proposalDigest: input.candidate.contentDigest,
-    policyRevision,
-    authorizationRevision,
-  };
-  const subject = {
-    principal: { kind: 'human' as const, id: input.actor.userId },
-    onBehalfOf: null,
-    actor: { kind: 'user' as const, id: input.actor.userId },
-    process: null,
-    credentialKind: input.actor.kind,
-    responsibleHumanId: input.actor.userId,
-  };
-  const decisionId = allocateEntityId('pd');
-  const evaluatedRules = buildEvaluatedRulesOrUndefined(evaluatedRulesOfKernelDecision(kernel));
-  await recordProductPermissionDecision({
-    coreDb: input.coreDb,
-    decisionId,
-    ownerScope: 'server',
-    action: 'workspace.configure',
-    result: kernel.effect,
-    reasonCode: kernel.effect === 'allow' ? 'granted' : 'not_granted',
-    policyEngineVersion: 'nanocore-policy:v1',
-    policySnapshotId: policyRevision,
-    subjectSummary: {
-      principal: subject.principal,
-      responsibleHumanId: subject.responsibleHumanId,
-    },
-    resourceSummary: {
-      kind: 'policy',
-      policyRevision: policyDigest(input.proposal.proposed),
-      candidateArtifactId: input.candidate.artifactId,
-    },
-    contextSummary: {
-      operation: 'policy.write',
-      requestId: input.requestId,
-      threadId: input.threadId,
-      turnId: input.turnId,
-    },
-    enforcementPoint: 'policy.write@decide',
-    ...(evaluatedRules !== undefined ? { evaluatedRules } : {}),
-    mediation: {
-      operation: 'policy.write',
-      stage: 'decide',
-      proposalDigest: approval.proposalDigest,
-      authorizationRevision: approval.authorizationRevision,
-      subject,
-      role: 'final',
-      kernel: { effect: kernel.effect, reason: kernel.reasons[0]?.code ?? 'not_granted' },
-      invocations: [],
-      consumedStatements: [],
-    },
-    auditActor: subject.actor,
-  });
-  if (kernel.effect !== 'allow') throw new Error('Policy write was not granted.');
-  if (currentAuthorization().authorizationRevision !== authorizationRevision)
-    throw new Error('Policy write was not granted.');
-  return { decisionId, approval };
 }

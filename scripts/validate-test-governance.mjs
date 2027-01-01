@@ -11,10 +11,12 @@ import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import ts from 'typescript6';
 import { changedFiles } from './changed-lines.mjs';
+import { rootNodeInventory } from './release-tests.mjs';
 
 const STORAGE_OWNER_TEST_ROOTS = ['apps/nanocore/src/storage/', 'packages/storage/'];
 const STORAGE_TEST_SUPPORT = 'apps/nanocore/src/storage/test-support/';
 const TEST_FILE = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
+const NODE_TEST_NAME = /\.[cm]?jsx?$/u;
 const NANOCORE_ROOT = 'apps/nanocore';
 // Shared NanoCore test setup: test-support directories, fixtures and storage test-support modules.
 const NANOCORE_SUPPORT_FILE =
@@ -98,6 +100,8 @@ export function validateTestGovernance(root) {
       hasExactPragma(text, PLATFORM_DIVERGENCE_PRAGMA);
     const osBindings = nodeOsBindings(source);
     const relativePath = relative(resolvedRoot, path).split('\\').join('/');
+    if (relativePath === 'apps/web/e2e/p6fix.spec.ts')
+      errors.push(`${path}: retired phone fixture. Use p6-accept.spec.ts. Allowed modules: []`);
     const storageOwner = STORAGE_OWNER_TEST_ROOTS.some((prefix) => relativePath.startsWith(prefix));
     if (!storageOwner) errors.push(...storageTestSupportImports(path, relativePath, source));
     visit(source, (node) => {
@@ -136,12 +140,55 @@ export function validateTestGovernance(root) {
   if (existsSync(chat)) {
     for (const file of sourceFiles(chat)) {
       const path = relative(chat, file).split('\\').join('/');
-      if (path === 'render-parent.test.tsx' || path === 'timeline/phone-stack.behavior.test.tsx') {
+      if (path === 'GenerativePresentationView.overlap.test.tsx') {
+        errors.push(
+          `${file}: retired presentation fixture. Use GenerativePresentationView.test.tsx. Allowed modules: []`
+        );
+      } else if (
+        path === 'render-parent.test.tsx' ||
+        path === 'timeline/phone-stack.behavior.test.tsx'
+      ) {
         errors.push(`${file}: retired synthetic timeline test. Allowed modules: []`);
       } else if (path.startsWith('timeline/')) {
+        const text = readFileSync(file, 'utf8');
+        const retiredExports =
+          path === 'timeline/__fixtures__/tw9verify.tsx'
+            ? ['Frame', 'queryOwner']
+            : path === 'timeline/__fixtures__/tw57fix.tsx'
+              ? ['deferred']
+              : [];
+        if (retiredExports.length) {
+          const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true);
+          for (const statement of source.statements) {
+            let names;
+            if (
+              ts.isExportDeclaration(statement) &&
+              statement.exportClause &&
+              ts.isNamedExports(statement.exportClause)
+            ) {
+              names = statement.exportClause.elements.map((entry) => entry.name);
+            } else if (statement.modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+              names = ts.isVariableStatement(statement)
+                ? statement.declarationList.declarations.map((entry) => entry.name)
+                : [statement.name];
+            } else continue;
+            for (const name of names) {
+              if (retiredExports.includes(name?.text)) {
+                errors.push(
+                  finding(
+                    file,
+                    source,
+                    name,
+                    `retired fixture export ${name.text}. Allowed modules: []`
+                  )
+                );
+              }
+            }
+          }
+        }
         const retired =
           /\b(?:textFrames|admissionGaps|settledOpeningAnchor|keepsUnreadMark|TIMELINE_READ_GAPS|classifyRunError|referenceTitle)\b/u.exec(
-            readFileSync(file, 'utf8')
+            text
           );
         if (retired)
           errors.push(`${file}: retired timeline helper ${retired[0]}. Allowed modules: []`);
@@ -752,6 +799,25 @@ function testFiles(root) {
   return files.sort();
 }
 
+/** Whether a source loads the Node test runner by a literal import, dynamic import or require. */
+function loadsNodeTest(source) {
+  return ts
+    .preProcessFile(source, true, true)
+    .importedFiles.some(({ fileName }) => fileName === 'node:test');
+}
+
+/** Refuses a Node test file that routine CI does not run exactly once. Vitest and Playwright select the other tests. */
+function nodeRunnerFindings(root) {
+  const { files, host } = rootNodeInventory(root);
+  const selected = [...files, ...host.map((entry) => entry.file)];
+  return relativeTestFiles(root)
+    .filter(
+      (file) => NODE_TEST_NAME.test(file) || loadsNodeTest(readFileSync(join(root, file), 'utf8'))
+    )
+    .filter((file) => selected.filter((entry) => entry === file).length !== 1)
+    .map((file) => `${file}: routine CI must run this Node test file exactly once`);
+}
+
 /** Visits every syntax node in source order. */
 function visit(node, callback) {
   callback(node);
@@ -1222,6 +1288,7 @@ function main(argv) {
   if (!argv.length) {
     const accepts = (path) => TEST_FILE.test(path) || NANOCORE_SUPPORT_FILE.test(path);
     for (const file of changedFiles(root, accepts)) errors.push(...setupFindings(file));
+    errors.push(...nodeRunnerFindings(root));
   }
   const trend = testFileLineTrend(root);
   // Stdout is the convergence ratchet's one-JSON-object protocol, so the trend line goes to

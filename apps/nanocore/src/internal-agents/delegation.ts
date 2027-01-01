@@ -15,10 +15,6 @@ import {
   TaskVerificationCheckSchema,
 } from './task-shapes.js';
 
-/** Stable attribution id for deterministic worker coordination decisions. */
-export const WORKER_COORDINATOR_AGENT_ID = 'worker-coordinator';
-
-export const WORKER_DELEGATION_DRAFT_SCHEMA_VERSION = 1;
 export const STRUCTURED_WORKER_DELEGATION_REQUEST_SCHEMA_VERSION = 1;
 export const STRUCTURED_WORKER_DELEGATION_MAX_CONTEXT_TOKENS = 240_000;
 
@@ -35,17 +31,6 @@ const ContextRefSchema = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('knowledge'), id: z.string().min(1) }).strict(),
   z.object({ kind: z.literal('item'), id: ItemIdSchema }).strict(),
 ]);
-const WorkerDelegationTargetSchema = z
-  .object({
-    agentId: z.string().min(1),
-    displayName: z.string().min(1),
-  })
-  .strict();
-const WorkerDelegationConstraintsSchema = z
-  .object({
-    maxWorkerIterations: z.literal(1),
-  })
-  .strict();
 const StructuredWorkerDelegationConstraintsSchema = z
   .object({
     maxContextTokens: z
@@ -144,80 +129,6 @@ export interface StructuredWorkerDelegationRequestInput {
   readonly escalationConditions: readonly string[];
   /** Resolved Goal Review context for a continuation, or null for an initial attempt. */
   readonly reviewContext: z.input<typeof StructuredWorkerDelegationReviewContextSchema> | null;
-}
-
-/**
- * Stable app-level worker delegation draft shape.
- */
-export const WorkerDelegationDraftSchema = z
-  .object({
-    schemaVersion: z.literal(WORKER_DELEGATION_DRAFT_SCHEMA_VERSION),
-    source: z.literal(WORKER_COORDINATOR_AGENT_ID),
-    mode: z.literal('automation'),
-    prompt: z.string().min(1),
-    workspaceId: WorkspaceIdSchema,
-    threadId: ThreadIdSchema,
-    target: WorkerDelegationTargetSchema,
-    constraints: WorkerDelegationConstraintsSchema,
-    contextRefs: z.array(ContextRefSchema).min(2),
-  })
-  .strict();
-
-/**
- * Stable app-level worker delegation draft.
- */
-export type WorkerDelegationDraft = z.infer<typeof WorkerDelegationDraftSchema>;
-
-/**
- * Input required to create a worker delegation draft.
- */
-export interface WorkerDelegationDraftInput {
-  /** User or planner prompt for the worker. */
-  readonly prompt: string;
-  /** Workspace id for the delegated work. */
-  readonly workspaceId: string;
-  /** Thread id for the delegated work. */
-  readonly threadId: string;
-  /** Selected worker target. */
-  readonly target: {
-    /** Worker agent id. */
-    readonly agentId: string;
-    /** Human-readable worker display name. */
-    readonly displayName: string;
-  };
-  /** Optional additional source references for the future context package. */
-  readonly contextRefs?: readonly DelegationContextRef[];
-}
-
-/**
- * Creates a stable worker delegation draft without enabling sustained iteration.
- *
- * @param input Draft source data.
- * @returns Parsed worker delegation draft.
- */
-export function createWorkerDelegationDraft(
-  input: WorkerDelegationDraftInput
-): WorkerDelegationDraft {
-  return WorkerDelegationDraftSchema.parse({
-    schemaVersion: WORKER_DELEGATION_DRAFT_SCHEMA_VERSION,
-    source: WORKER_COORDINATOR_AGENT_ID,
-    mode: 'automation',
-    prompt: input.prompt,
-    workspaceId: input.workspaceId,
-    threadId: input.threadId,
-    target: {
-      agentId: input.target.agentId,
-      displayName: input.target.displayName,
-    },
-    constraints: {
-      maxWorkerIterations: 1,
-    },
-    contextRefs: [
-      { kind: 'workspace', id: input.workspaceId },
-      { kind: 'thread', id: input.threadId },
-      ...(input.contextRefs ?? []),
-    ],
-  });
 }
 
 /**

@@ -6,10 +6,10 @@
 
 - `index.ts` starts and stops the process. [The bootstrap guide](bootstrap/README.md) gives the order.
 - `app.ts` builds the HTTP application: middleware, authentication and the registration of routes. Product handlers belong to the owner modules.
-- `operation-invocation.ts` and `operation-admission.ts` run every public operation: they check the input, the caller and the permission, and then call the owner. `operation-json-routes.ts` serves the operations over HTTP.
+- `operation-invocation.ts` runs a public operation whose binding is `json`. `operation-admission.ts` checks the input, the caller and the permission for that call and for `workspace.archive-download`. `operation-json-routes.ts` serves each operation whose binding is `json`. `workspace.archive-download` is `GET /api/app/workspaces/{workspaceId}/exports/{exportId}/archive`. `workspace/workspace-operations.ts` admits that route with `prepareOperation` and streams the archive.
 - `tool-input.ts` owns the model-facing JSON Schema projection (`modelToolInputSchema`, `io: 'input'` with `$schema` stripped and fail-closed top-level object check) and bounded Zod argument-validation error formatting (`formatToolInputError`, `boundErrorText`) shared across internal Agent Tools, Remote MCP, Worker MCP, and `operation-admission.ts`. Every Tool derives its published JSON Schema from its validating Zod schema without a separate hand-written copy, and invalid arguments report bounded field paths and Zod messages without echoing unknown keys, caller values, or custom refinement text.
 - `openapi.ts` holds the source catalog of the App API routes. The running server registers its routes from it, and [the OpenAPI document](../openapi/README.md) is generated from it.
-- `storage-worker-entry.ts` is the storage worker. It joins the operations that each owner registers in `storage-operations/`. `storage/file-worker-entry.ts` is the file worker.
+- `storage-worker-entry.ts` is the storage worker. It joins the operations that each owner registers in `storage-operations/`. `storage/file-worker-entry.ts` joins each owner's file handlers in the file worker.
 - `http-server-options.ts` holds the receive and idle deadlines of the App listener. The HTTP/2 listener for a NanoHost is separate (`nanohost-listener.ts`) and has no idle limit.
 - `telemetry.ts` records spans and durations of requests and process stages. `telemetry-local-exporter.ts` writes them to files that Core may drop, below `server/logs/`. They are never product records, audit or evidence, and low disk space stops them first.
 - `openkit-operator.ts` and `openkit-restore.ts` are the commands for a stopped server.
@@ -29,13 +29,13 @@
 ## Shared directories
 
 - `docker/` holds tests of the container images. [`test-support/`](test-support/README.md) holds fixtures that several tests share.
-- [`lib/`](lib/README.md) holds shared record-absence errors, text paging, loopback address checks and UUID functions. Put new behavior with its owner.
+- [`lib/`](lib/README.md) holds shared record-absence errors, text paging, loopback address checks, UUID functions and generic credential redaction. Put new behavior with its owner.
 - `contract/` holds contract tests that no single owner directory could hold.
 
 ## Rules
 
 - Protocol and App API schemas belong to `packages/protocol` and `packages/app-api-schemas`. NanoCore uses them and defines no second version of them.
-- Main does no database work and no file work after the start. Register a storage operation, or use the file worker; see [the storage guide](storage/README.md).
+- Main does no database work after the start. File workers run the registered product file operations. Main still writes local telemetry when it is on, and `work_artifact_submit` reads the captured file on Main before publication (`src/runtime/openkit-work-tools.ts`). Register a storage or file operation with its owner as described in [the storage guide](storage/README.md).
 - Do not add a layer (controller, service, repository, facade, container) that has no present need.
 - Read the `README.md` of a directory before you change it.
 

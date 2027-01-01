@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -10,22 +11,19 @@ import type {
 } from '@openkit/config-schema/action-declaration';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
-import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { findActionReceiptOffMain } from '../capability/gateway-storage.js';
 import {
   checkConnectorProposal,
   compileConnectorDeclaration,
 } from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
-import {
-  connectorCatalog,
-  loadResourceCatalog,
-  resourceCatalogDocumentPath,
-} from '../catalog/resource-catalog.js';
+import { connectorCatalog, resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
 import { evaluateSupplyRestrictionHold } from '../catalog/restriction-hold.js';
 import { projectCatalogToolResetInTx } from '../catalog/supply-copy.js';
 import {
   projectServerCatalogToolResetOffMain,
+  readServerCatalogOffMain,
   selectConnectorOffMain,
   stageConnectorOffMain,
 } from '../catalog/supply-storage.js';
@@ -49,7 +47,6 @@ import type { OperationAdmissionOwner } from '../operation-admission.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
-import { registerLoadedServerPolicy } from '../policy/admitted-document.js';
 import { OPENKIT_GENERATIVE_MCP_ID } from '../runtime/built-in-tool-servers.js';
 import { workerEntry } from '../runtime/worker-operation-entry.js';
 import { readWorkerConnectorSupply } from '../runtime/worker-supply.js';
@@ -59,6 +56,11 @@ import { workspaceTarget } from '../storage/workspace-target.js';
 import { seedActionRequesters } from '../test-support/action-requester.js';
 import { copyRoot, disposeCores } from '../test-support/core-process.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import {
+  publishStoppedServerCatalog,
+  readStoppedServerCatalog,
+} from '../test-support/stopped-supply-catalog.js';
+import { supplyAdministrator } from '../test-support/supply-administrator.js';
 import { createVaultUnlockState, type VaultUnlockState } from '../vault/vault-unlock-state.js';
 
 /**
@@ -346,15 +348,33 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
     // Stage A, preserve serving state until selected, verify A -> B -> A increments bindingRevision 1 -> 2 -> 3.
     const owner = { kind: 'server' as const };
-    const stageA = connectorCatalog.publishConnector({
-      dataRoot,
-      owner,
-      expectedRevision: 0,
-      entryId: 'issue-tracker',
-      kind: 'stage',
-      declaration: declA,
-    });
-    expect(loadResourceCatalog(dataRoot, owner).connectors?.entries[0]?.binding).toBeNull();
+    const readServerCatalog = () => readStoppedServerCatalog(dataRoot);
+    const publishServerConnector = (
+      step: (
+        baseCatalog: ReturnType<typeof readServerCatalog>
+      ) => ReturnType<typeof connectorCatalog.publishConnector>
+    ) => {
+      const next = step(readServerCatalog());
+      const catalog = publishStoppedServerCatalog({
+        dataRoot,
+        userId: team.administrator.userId as `usr_${string}`,
+        document: next,
+      });
+      return { ...catalog, versionDigest: next.versionDigest };
+    };
+
+    const stageA = publishServerConnector((baseCatalog) =>
+      connectorCatalog.publishConnector({
+        baseCatalog,
+        dataRoot,
+        owner,
+        expectedRevision: 0,
+        entryId: 'issue-tracker',
+        kind: 'stage',
+        declaration: declA,
+      })
+    );
+    expect(readServerCatalog().connectors?.entries[0]?.binding).toBeNull();
 
     const conn: ConnectorConnection = {
       kind: 'http-openapi',
@@ -367,78 +387,84 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       grants: {},
     };
 
-    const selectA1 = connectorCatalog.publishConnector({
-      dataRoot,
-      owner,
-      expectedRevision: stageA.revision,
-      entryId: 'issue-tracker',
-      kind: 'select',
-      versionDigest: digestA,
-      connection: conn,
-      authorize: () => true,
-      confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
-    });
-    expect(loadResourceCatalog(dataRoot, owner).connectors?.entries[0]?.binding?.revision).toBe(1);
-
-    const stageB = connectorCatalog.publishConnector({
-      dataRoot,
-      owner,
-      expectedRevision: selectA1.revision,
-      entryId: 'issue-tracker',
-      kind: 'stage',
-      declaration: declB,
-    });
-    // Serving version stays at A until B is explicitly selected.
-    expect(loadResourceCatalog(dataRoot, owner).connectors?.entries[0]?.currentDigest).toBe(
-      digestA
+    const selectA1 = publishServerConnector((baseCatalog) =>
+      connectorCatalog.publishConnector({
+        baseCatalog,
+        dataRoot,
+        owner,
+        expectedRevision: stageA.revision,
+        entryId: 'issue-tracker',
+        kind: 'select',
+        versionDigest: digestA,
+        connection: conn,
+        authorize: () => true,
+        confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
+      })
     );
+    expect(readServerCatalog().connectors?.entries[0]?.binding?.revision).toBe(1);
 
-    const selectB = connectorCatalog.publishConnector({
-      dataRoot,
-      owner,
-      expectedRevision: stageB.revision,
-      entryId: 'issue-tracker',
-      kind: 'select',
-      versionDigest: digestB,
-      connection: conn,
-      authorize: () => true,
-      confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-02' }],
-    });
-    expect(loadResourceCatalog(dataRoot, owner).connectors?.entries[0]?.binding?.revision).toBe(2);
+    const stageB = publishServerConnector((baseCatalog) =>
+      connectorCatalog.publishConnector({
+        baseCatalog,
+        dataRoot,
+        owner,
+        expectedRevision: selectA1.revision,
+        entryId: 'issue-tracker',
+        kind: 'stage',
+        declaration: declB,
+      })
+    );
+    // Serving version stays at A until B is explicitly selected.
+    expect(readServerCatalog().connectors?.entries[0]?.currentDigest).toBe(digestA);
 
-    connectorCatalog.publishConnector({
-      dataRoot,
-      owner,
-      expectedRevision: selectB.revision,
-      entryId: 'issue-tracker',
-      kind: 'select',
-      versionDigest: digestA,
-      connection: conn,
-      authorize: () => true,
-      confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
-    });
-    expect(loadResourceCatalog(dataRoot, owner).connectors?.entries[0]?.binding?.revision).toBe(3);
+    const selectB = publishServerConnector((baseCatalog) =>
+      connectorCatalog.publishConnector({
+        baseCatalog,
+        dataRoot,
+        owner,
+        expectedRevision: stageB.revision,
+        entryId: 'issue-tracker',
+        kind: 'select',
+        versionDigest: digestB,
+        connection: conn,
+        authorize: () => true,
+        confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-02' }],
+      })
+    );
+    expect(readServerCatalog().connectors?.entries[0]?.binding?.revision).toBe(2);
+
+    publishServerConnector((baseCatalog) =>
+      connectorCatalog.publishConnector({
+        baseCatalog,
+        dataRoot,
+        owner,
+        expectedRevision: selectB.revision,
+        entryId: 'issue-tracker',
+        kind: 'select',
+        versionDigest: digestA,
+        connection: conn,
+        authorize: () => true,
+        confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
+      })
+    );
+    expect(readServerCatalog().connectors?.entries[0]?.binding?.revision).toBe(3);
   });
 
   it('enforces Worker audience on zero-secret tools, mid-pagination revocation, unknown write after reopening storage, recovery without resend on identical or changed input, disclosure recheck, 412 precondition, and 302 redirect refusal', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
-    const { compiledServerPolicy } = (await openRuntimeConfig({ dataRoot })).current();
-    onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const digest = compileConnectorDeclaration(decl).digest;
 
     // Stage and select connector via real SQLite publication proof (workers=false first).
-    const adminSender = {
-      actor: { kind: 'user' as const, id: team.administrator.userId },
-    };
+    const admin = await supplyAdministrator(dataRoot, team.administrator.userId);
+    const initialSet = (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet;
     const stageRequestId = randomUUID();
     const staged = await stageConnectorOffMain(dataRoot, {
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'public-tracker',
-        expectedRevision: 0,
+        expectedReadSet: initialSet,
         requestId: stageRequestId,
         declaration: decl,
       },
@@ -446,12 +472,11 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     expect(staged.value.versionDigest).toBe(digest);
     // Lost-reply replay with same requestId returns exact result without duplicate mutation!
     const stagedReplay = await stageConnectorOffMain(dataRoot, {
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'public-tracker',
-        expectedRevision: 0,
+        expectedReadSet: initialSet,
         requestId: stageRequestId,
         declaration: decl,
       },
@@ -459,15 +484,14 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     expect(stagedReplay.replayed).toBe(true);
     expect(stagedReplay.value).toEqual(staged.value);
 
-    // Concurrent edit with stale expectedRevision (0 instead of 1) is refused!
+    // The same earlier set under a new request ID is stale.
     await expect(
       stageConnectorOffMain(dataRoot, {
-        caller: CORE_CALLER,
-        sender: adminSender,
+        ...admin,
         command: {
           catalogScope: { kind: 'server' },
           entryId: 'public-tracker',
-          expectedRevision: 0,
+          expectedReadSet: initialSet,
           requestId: randomUUID(),
           declaration: decl,
         },
@@ -484,15 +508,14 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       audiences: { people: true, workers: false },
       grants: {},
     };
-    const selectedPeopleOnly = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'public-tracker',
-        expectedRevision: staged.value.revision,
+        expectedReadSet: staged.value.readSet,
         requestId: randomUUID(),
         versionDigest: digest,
         connection: peopleOnlyConn,
@@ -587,13 +610,12 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     };
     await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'public-tracker',
-        expectedRevision: selectedPeopleOnly.value.revision,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         versionDigest: digest,
         connection: bothAudiencesConn,
@@ -835,13 +857,11 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
   it('cancels before send with zero external calls and invalidates pending consent on A -> B -> A version switch with zero stale sends', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
-    const { compiledServerPolicy } = (await openRuntimeConfig({ dataRoot })).current();
-    onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const declA = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const declB = makeDeclaration({ authKind: 'none', versionHeader: '2026-02' });
     const digestA = compileConnectorDeclaration(declA).digest;
     const digestB = compileConnectorDeclaration(declB).digest;
-    const adminSender = { actor: { kind: 'user' as const, id: team.administrator.userId } };
+    const admin = await supplyAdministrator(dataRoot, team.administrator.userId);
     const conn: ConnectorConnection = {
       kind: 'http-openapi',
       connectionId: 'conn-consent',
@@ -854,25 +874,23 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     };
 
     const stA = await stageConnectorOffMain(dataRoot, {
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'consent-tracker',
-        expectedRevision: 0,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         declaration: declA,
       },
     });
-    const selA1 = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'consent-tracker',
-        expectedRevision: stA.value.revision,
+        expectedReadSet: stA.value.readSet,
         requestId: randomUUID(),
         versionDigest: digestA,
         connection: conn,
@@ -975,25 +993,23 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
     // 3) Switch A (rev 1) -> B (rev 2) -> A (rev 3) while approval is pending!
     const stB = await stageConnectorOffMain(dataRoot, {
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'consent-tracker',
-        expectedRevision: selA1.value.revision,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         declaration: declB,
       },
     });
-    const selB = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'consent-tracker',
-        expectedRevision: stB.value.revision,
+        expectedReadSet: stB.value.readSet,
         requestId: randomUUID(),
         versionDigest: digestB,
         connection: conn,
@@ -1001,13 +1017,12 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     });
     await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'consent-tracker',
-        expectedRevision: selB.value.revision,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         versionDigest: digestA,
         connection: conn,
@@ -1024,33 +1039,29 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
 
   it('produces real Worker connector pins through readWorkerConnectorSupply -> AEP -> workerEntry and denies unpinned or stale pins', async () => {
     const dataRoot = await copyRoot(team.dataRoot);
-    const { compiledServerPolicy } = (await openRuntimeConfig({ dataRoot })).current();
-    onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
     const decl = makeDeclaration({ authKind: 'none', versionHeader: '2026-01' });
     const digest = compileConnectorDeclaration(decl).digest;
-    const adminSender = { actor: { kind: 'user' as const, id: team.administrator.userId } };
+    const admin = await supplyAdministrator(dataRoot, team.administrator.userId);
 
     // Install one Worker-enabled connector and one people-only connector in the Server catalog.
     const stWorker = await stageConnectorOffMain(dataRoot, {
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'worker-pinned-tracker',
-        expectedRevision: 0,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         declaration: decl,
       },
     });
-    const selWorker = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'worker-pinned-tracker',
-        expectedRevision: stWorker.value.revision,
+        expectedReadSet: stWorker.value.readSet,
         requestId: randomUUID(),
         versionDigest: digest,
         connection: {
@@ -1066,25 +1077,23 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
       },
     });
     const stPeople = await stageConnectorOffMain(dataRoot, {
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'people-only-tracker',
-        expectedRevision: selWorker.value.revision,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         declaration: decl,
       },
     });
-    const selPeople = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'people-only-tracker',
-        expectedRevision: stPeople.value.revision,
+        expectedReadSet: stPeople.value.readSet,
         requestId: randomUUID(),
         versionDigest: digest,
         connection: {
@@ -1237,13 +1246,12 @@ describe('M3 Action lifecycle end-to-end proofs', () => {
     // Negative 2: Catalog advances bindingRevision (1 -> 2) while Turn's frozen pin stays at 1 -> stale denied!
     await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender: adminSender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: { kind: 'server' },
         entryId: 'worker-pinned-tracker',
-        expectedRevision: selPeople.value.revision,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
         versionDigest: digest,
         connection: {

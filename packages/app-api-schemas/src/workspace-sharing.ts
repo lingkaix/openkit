@@ -60,6 +60,47 @@ export const WorkspaceDeletionStateSchema = z.discriminatedUnion('status', [
   }).strict(),
 ]);
 
+const SafeDisplayLabelSchema = z.string().min(1).nullable();
+const [ActiveWorkspaceMemberVariant, RemovedWorkspaceMemberVariant] = WorkspaceMemberSchema.options;
+const [
+  PendingWorkspaceInvitationVariant,
+  ExpiredWorkspaceInvitationVariant,
+  AcceptedWorkspaceInvitationVariant,
+  DeclinedWorkspaceInvitationVariant,
+  RevokedWorkspaceInvitationVariant,
+] = WorkspaceInvitationSchema.options;
+
+const AuthorizedInvitationLabelsShape = {
+  workspaceName: SafeDisplayLabelSchema.optional(),
+  inviterName: SafeDisplayLabelSchema.optional(),
+  inviteeName: SafeDisplayLabelSchema.optional(),
+};
+
+const ClearedInvitationLabelsShape = {
+  workspaceName: z.null().optional(),
+  inviterName: z.null().optional(),
+  inviteeName: z.null().optional(),
+};
+
+/** Public member list projection carrying an authorized display label for active members only. */
+export const WorkspaceMemberProjectionSchema = z.union([
+  ActiveWorkspaceMemberVariant.extend({
+    displayName: SafeDisplayLabelSchema.optional(),
+  }).strict(),
+  RemovedWorkspaceMemberVariant.extend({
+    displayName: z.null().optional(),
+  }).strict(),
+]);
+
+/** Public invitation list projection carrying authorized labels only on entitled active records. */
+export const WorkspaceInvitationProjectionSchema = z.union([
+  PendingWorkspaceInvitationVariant.extend(AuthorizedInvitationLabelsShape).strict(),
+  ExpiredWorkspaceInvitationVariant.extend(ClearedInvitationLabelsShape).strict(),
+  AcceptedWorkspaceInvitationVariant.extend(AuthorizedInvitationLabelsShape).strict(),
+  DeclinedWorkspaceInvitationVariant.extend(ClearedInvitationLabelsShape).strict(),
+  RevokedWorkspaceInvitationVariant.extend(ClearedInvitationLabelsShape).strict(),
+]);
+
 /** Response listing every Workspace authorized for the current caller. */
 export const ListAuthorizedWorkspacesResponseSchema = z
   .object({ items: z.array(AuthorizedWorkspaceSummarySchema) })
@@ -67,16 +108,17 @@ export const ListAuthorizedWorkspacesResponseSchema = z
 
 /** Response listing Workspace memberships visible to the current caller. */
 export const ListWorkspaceMembersResponseSchema = z
-  .object({ items: z.array(WorkspaceMemberSchema) })
+  .object({ items: z.array(WorkspaceMemberProjectionSchema) })
   .strict();
 
 /** Response listing Workspace invitations visible to the current caller. */
 export const ListWorkspaceInvitationsResponseSchema = z
-  .object({ items: z.array(WorkspaceInvitationSchema) })
+  .object({ items: z.array(WorkspaceInvitationProjectionSchema) })
   .strict();
 
 /** Only the addressee gets the reference for the existing decline operation. */
 export const WorkspaceInvitationPreviewResponseSchema = z.strictObject({
+  workspaceId: WorkspaceIdSchema,
   workspaceName: z.string().min(1).nullable(),
   inviterName: z.string().min(1).nullable(),
   membershipStatus: WorkspaceMembershipStatusSchema.nullable(),
@@ -194,6 +236,10 @@ export type WorkspaceDeletionState = z.infer<typeof WorkspaceDeletionStateSchema
 export type ListAuthorizedWorkspacesResponse = z.infer<
   typeof ListAuthorizedWorkspacesResponseSchema
 >;
+/** Public member list projection with optional authorized display label. */
+export type WorkspaceMemberProjection = z.infer<typeof WorkspaceMemberProjectionSchema>;
+/** Public invitation list projection with optional authorized display labels. */
+export type WorkspaceInvitationProjection = z.infer<typeof WorkspaceInvitationProjectionSchema>;
 /** Response listing Workspace memberships visible to the current caller. */
 export type ListWorkspaceMembersResponse = z.infer<typeof ListWorkspaceMembersResponseSchema>;
 /** Response listing Workspace invitations visible to the current caller. */

@@ -254,7 +254,9 @@ function settings(example: Example, listed = true) {
   async function open() {
     if (!screen.queryByRole('button', { name: /Verified backup/ })) {
       await user.click(await screen.findByRole('button', { name: /Workspace(?! not listed)/ }));
-      await user.click(await screen.findByRole('option', { name: example.name }));
+      await user.click(
+        await screen.findByRole('option', { name: `${example.name} (${workspaceId})` })
+      );
     }
     await user.click(await screen.findByRole('button', { name: /Verified backup/ }));
     await user.click(await screen.findByRole('option', { name: /daily/ }));

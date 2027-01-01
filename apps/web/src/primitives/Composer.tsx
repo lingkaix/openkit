@@ -7,6 +7,7 @@ import {
 import {
   type FormEvent,
   type KeyboardEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useId,
@@ -26,20 +27,16 @@ import {
   Text,
 } from 'react-aria-components';
 import { setUnsentDraft } from '../pwa/unsent-draft';
-import {
-  discardComposerSeed,
-  discardedDraftUndo,
-  restoreComposerSeed,
-  restoreDiscardedDraft,
-} from '../screens/chat/timeline/draft-undo';
-import { SteerOutcome } from '../screens/chat/timeline/SteerOutcome';
+import { discardedDraftUndo, restoreDiscardedDraft } from '../screens/chat/timeline/draft-undo';
 import { steerCopy } from '../screens/chat/timeline/steer';
+import { ActionButton } from './ActionButton';
 import { Button } from './Button';
 import { Dialog as ConfirmationDialog, DialogFooter, Modal } from './Dialog';
 import { Icon } from './Icon';
 import { Picker as FieldSelect } from './Picker';
+import { StopRunButton, type StopRunProps } from './StopRunButton';
 import { InlineAlert } from './states';
-import { useSteerController } from './steer-context';
+import { type SteerLiveMode, useSteerController } from './steer-context';
 import { appendTranscript, VoiceInputControl, type VoiceTranscribe } from './voice-input';
 
 /** New-Turn submit owned by the mounted Composer. It never follows the form into steer. */
@@ -94,7 +91,7 @@ export interface ComposerArtifactOption {
 export interface ComposerDraft {
   /** Unsent original selections stay in this client draft until the exact command succeeds. */
   files?: File[];
-  /** Existing handoff consent bound to this exact draft and its request identity. */
+  /** Existing handoff consent bound to this exact draft. */
   fileHandoffConfirmed?: true;
   input: string;
   targetRef: string;
@@ -102,7 +99,7 @@ export interface ComposerDraft {
   /** Explicit user or admitted-Turn preference; absence sends no effort override. */
   reasoningEffort?: ReasoningEffort;
   artifactRefs: Array<{ artifactId: string; artifactVersion: number }>;
-  requestId: string;
+
   workerStorageChoice?: {
     expectedRevision: number;
     kind: 'selected';
@@ -141,7 +138,7 @@ export interface ComposerWorkerEnvironments {
   threadId?: string | null;
 }
 
-/** Fields undo puts back. The request id is restored, not minted again. */
+/** Undo restores an unsent draft. A request starts at the next press. */
 interface DraftUndoSnapshot {
   draftKey: string;
   value: string;
@@ -152,7 +149,6 @@ interface DraftUndoSnapshot {
   selectedArtifacts: ComposerArtifactOption[];
   selectedEnvironment: SelectedEnvironment | null;
   files: File[];
-  requestId: string;
 }
 
 export interface ComposerProps {
@@ -164,10 +160,8 @@ export interface ComposerProps {
   isSubmitting?: boolean;
   /** Clears only a matching accepted request, preserving the current agent and model. */
   completedRequestId?: string;
-  /** The next explicit Send starts a new attempt only for this definitively cancelled request. */
-  cancelledRequestId?: string;
-  /** Exact request whose draft must not mutate while Web recovers its outcome or route. */
-  frozenRequestId?: string;
+  frozen?: boolean;
+  onDiscard?: () => void;
   placeholder?: string;
   disabledReason?: string;
   targetCatalog?: ConversationTargetCatalog | null;
@@ -187,33 +181,23 @@ export interface ComposerProps {
    * unresolved. The Assistant variant also blocks when no Assistant target is available.
    */
   holdSubmit?: string;
+  /** Private conversations reserve the Assistant state above the draft across catalog refreshes. */
+  assistantNotice?: ReactNode;
   onSubmit?: (draft: ComposerDraft) => unknown;
   /** Dictation. The mic is mounted only when transcribe is set and capture exists. */
   voice?: {
     transcribe?: VoiceTranscribe;
     unavailableReason?: string | null;
   };
-  /**
-   * Task run controls. Steer sends into the running run. Keep draft does not send.
-   * Absent means ordinary Send.
-   */
-  liveInput?: {
-    mode: 'steer' | 'keep-draft';
-    turnId: string;
-    consequence: string;
-    actionLabel: string;
-  };
+  liveInput?: SteerLiveMode;
   /** Phone-only controls for the current run. Task steering uses liveInput. */
-  phoneRun?: {
-    stop?: {
-      label: string;
-      pending: boolean;
-      consequence: string;
-      waitReason: string;
-      onStop: () => void;
-    };
-  };
+  phoneRun?: { stop?: StopRunProps };
 }
+
+const selectionRow = 'mt-2 flex min-w-0 gap-1.5 overflow-x-auto overflow-y-hidden border-0 p-0';
+const heldSelection = 'truncate rounded-full bg-overlay px-2 py-1 text-xs text-fg-muted';
+const removeSelection =
+  'flex max-w-full shrink-0 items-center gap-1 rounded-full bg-overlay px-2 py-1 text-xs text-fg outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus pointer-coarse:min-h-11';
 
 /** Shared target-aware Composer used by starter and active Thread surfaces. */
 export function Composer({
@@ -221,8 +205,8 @@ export function Composer({
   initialDraft,
   isSubmitting = false,
   completedRequestId,
-  cancelledRequestId,
-  frozenRequestId,
+  frozen: frozenRequest = false,
+  onDiscard,
   placeholder = 'Describe what you need — from a quick question to a whole project',
   disabledReason,
   targetCatalog,
@@ -232,6 +216,7 @@ export function Composer({
   workerEnvironments,
   variant,
   holdSubmit,
+  assistantNotice,
   onSubmit,
   voice,
   phoneRun,
@@ -245,12 +230,12 @@ export function Composer({
     logicalModelId: string;
     value?: ReasoningEffort;
   } | null>(() =>
-    initialDraft?.requestId || initialDraft?.reasoningEffort
+    initialDraft?.input || initialDraft?.reasoningEffort
       ? { logicalModelId: initialDraft.logicalModelId ?? '', value: initialDraft.reasoningEffort }
       : null
   );
   // Freeze both explicit effort and omission after dispatch, including restored uncertain requests.
-  const [effortSubmitted, setEffortSubmitted] = useState(Boolean(initialDraft?.requestId));
+  const [effortSubmitted, setEffortSubmitted] = useState(Boolean(initialDraft?.input));
   const [selectedArtifacts, setSelectedArtifacts] = useState<ComposerArtifactOption[]>(() =>
     (initialDraft?.artifactRefs ?? []).map(
       (ref) =>
@@ -275,7 +260,6 @@ export function Composer({
   const [fileHandoff, setFileHandoff] = useState<FileHandoffProposal | null>(null);
   const confirmedFileHandoff = useRef<Pick<FileHandoffProposal, 'draft' | 'workspaceId'> | null>(
     initialDraft?.fileHandoffConfirmed &&
-      initialDraft.requestId &&
       initialDraft.targetRef &&
       initialDraft.input !== undefined &&
       initialDraft.artifactRefs &&
@@ -284,13 +268,8 @@ export function Composer({
       : null
   );
   const [importFailed, setImportFailed] = useState(false);
-  const [requestId, setRequestId] = useState(() => initialDraft?.requestId ?? crypto.randomUUID());
   const valueRef = useRef(value);
-  const requestIdRef = useRef(requestId);
-  const sentDraftRef = useRef<{ requestId: string; input: string } | null>(null);
-  const sentDraftSettledRef = useRef(false);
   valueRef.current = value;
-  requestIdRef.current = requestId;
   const [draftUndo, setDraftUndo] = useState<ReturnType<
     typeof discardedDraftUndo<DraftUndoSnapshot>
   > | null>(null);
@@ -328,8 +307,9 @@ export function Composer({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const restoreMessageFocus = useRef(false);
   const confirmingFileHandoff = useRef(false);
-  const frozenRequest = frozenRequestId !== undefined && frozenRequestId === requestId;
-  const disabled = Boolean(disabledReason) || isSubmitting || pending || fileHandoff !== null;
+
+  const disabled =
+    frozenRequest || Boolean(disabledReason) || isSubmitting || pending || fileHandoff !== null;
 
   function dismissFileHandoff() {
     if (confirmingFileHandoff.current) {
@@ -374,16 +354,18 @@ export function Composer({
     );
   const submitHold = disabledReason
     ? undefined
-    : (holdSubmit ?? (assistantMissing ? 'The Assistant is not available.' : undefined));
+    : (holdSubmit ??
+      (assistantMissing && !assistantNotice ? 'The Assistant is not available.' : undefined));
   const assistantAdmitted = variant !== 'assistant' || selectedTarget?.kind === 'assistant';
+  const hasDraft = Boolean(value.trim() || selectedArtifacts.length || files.length);
   const canSubmit =
     !disabled &&
-    !voiceBusy &&
+    !(voice && voiceBusy) &&
     !submitHold &&
     !pending &&
     environmentReady &&
     assistantAdmitted &&
-    Boolean(value.trim() || selectedArtifacts.length || files.length) &&
+    hasDraft &&
     selectedTarget?.availability === 'available' &&
     (!logicalModelId || selectedTarget.logicalModels.some((model) => model.id === logicalModelId));
   const steerApi = useSteerController();
@@ -397,11 +379,12 @@ export function Composer({
   const canSteer =
     live?.mode === 'steer' &&
     !disabledReason &&
-    !voiceBusy &&
+    !(voice && voiceBusy) &&
     !fileHandoff &&
     !pending &&
     !isSubmitting &&
     !steerPending &&
+    !frozenRequest &&
     !steerExtras &&
     Boolean(value.trim());
 
@@ -411,8 +394,7 @@ export function Composer({
   }
 
   function discardCurrentDraft() {
-    const discardedRequestId = requestId;
-    discardComposerSeed(draftKey, discardedRequestId);
+    onDiscard?.();
     setDraftUndo(
       discardedDraftUndo(
         {
@@ -425,7 +407,6 @@ export function Composer({
           selectedArtifacts,
           selectedEnvironment,
           files,
-          requestId: discardedRequestId,
         },
         Date.now()
       )
@@ -437,7 +418,6 @@ export function Composer({
     setEffortChoice(null);
     setEffortSubmitted(false);
     setImportFailed(false);
-    setRequestId(crypto.randomUUID());
   }
 
   function undoDiscard() {
@@ -445,7 +425,6 @@ export function Composer({
     const draft = restoreDiscardedDraft(draftUndo, Date.now());
     setDraftUndo(null);
     if (!draft || draft.draftKey !== draftKey) return;
-    restoreComposerSeed(draftKey, draft.requestId);
     setValue(draft.value);
     setTargetRef(draft.targetRef);
     setLogicalModelId(draft.logicalModelId);
@@ -454,7 +433,6 @@ export function Composer({
     setSelectedArtifacts(draft.selectedArtifacts);
     setSelectedEnvironment(draft.selectedEnvironment);
     setFiles(draft.files);
-    setRequestId(draft.requestId);
   }
 
   function clearSteerExtras() {
@@ -465,47 +443,8 @@ export function Composer({
     setEffortSubmitted(false);
   }
 
-  /**
-   * Drops only the text that belonged to the resolved request.
-   * A transcript or edit that arrived after that request was captured stays.
-   */
-  const clearSentDraft = useCallback((expected?: { requestId: string; input: string }) => {
-    if (sentDraftSettledRef.current) return;
-    const submitted = expected ?? sentDraftRef.current;
-    if (submitted && !expected && submitted.requestId !== requestIdRef.current) {
-      return;
-    }
-    const liveValue = valueRef.current;
-    const retained =
-      submitted && liveValue !== submitted.input
-        ? liveValue.startsWith(submitted.input)
-          ? liveValue.slice(submitted.input.length).trimStart()
-          : liveValue
-        : '';
-    sentDraftSettledRef.current = true;
-    sentDraftRef.current = null;
-    confirmedFileHandoff.current = null;
-    setFileHandoff(null);
-    setSelectedArtifacts([]);
-    setFiles([]);
-    setImportFailed(false);
-    setSelectedEnvironment(null);
-    setEffortChoice(null);
-    setEffortSubmitted(false);
-    setDraftUndo(null);
-    const nextId = crypto.randomUUID();
-    requestIdRef.current = nextId;
-    valueRef.current = retained;
-    setValue(retained);
-    setRequestId(nextId);
-  }, []);
-
   useEffect(() => {
-    if (completedRequestId === requestId) clearSentDraft();
-  }, [clearSentDraft, completedRequestId, requestId]);
-
-  useEffect(() => {
-    if (!targetCatalog) return;
+    if (!targetCatalog || frozenRequest) return;
     if (variant === 'assistant') {
       const assistant = targetCatalog.targets.find(
         (target) => target.kind === 'assistant' && target.availability === 'available'
@@ -528,15 +467,7 @@ export function Composer({
     if (!initial) return;
     setTargetRef(initial.targetRef);
     setLogicalModelId(initial.defaultLogicalModelId ?? '');
-  }, [targetCatalog, targetRef, variant]);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: textarea scroll height changes after value renders.
-  useLayoutEffect(() => {
-    const textarea = textareaRef.current;
-    if (!textarea) return;
-    textarea.style.height = '0px';
-    textarea.style.height = `${Math.min(textarea.scrollHeight, Math.min(240, window.innerHeight * 0.4))}px`;
-  }, [value]);
+  }, [targetCatalog, targetRef, variant, frozenRequest]);
 
   function selectTarget(nextTargetRef: string) {
     if (frozenRequest) return;
@@ -561,65 +492,53 @@ export function Composer({
     setEffortSubmitted(false);
   }
 
-  function rememberSentDraft(sent: { requestId: string; input: string }) {
-    sentDraftSettledRef.current = false;
-    sentDraftRef.current = sent;
-    requestIdRef.current = sent.requestId;
-  }
-
-  /** Dispatches only the captured draft; a later catalog render cannot redirect confirmed bytes. */
-  async function dispatchDraft(
-    draft: ComposerDraft,
-    submitDraft: (draft: ComposerDraft) => unknown
-  ) {
-    const sent = { requestId: draft.requestId, input: draft.input };
-    rememberSentDraft(sent);
-    if (draft.requestId !== requestId) setRequestId(draft.requestId);
+  const consumed = useRef(completedRequestId);
+  const clearDraft = useCallback((submitted?: string) => {
+    const live = valueRef.current;
+    const retained =
+      submitted && live !== submitted
+        ? live.startsWith(submitted)
+          ? live.slice(submitted.length).trimStart()
+          : live
+        : '';
+    valueRef.current = retained;
+    setValue(retained);
+    confirmedFileHandoff.current = null;
+    setFileHandoff(null);
+    setSelectedArtifacts([]);
+    setFiles([]);
+    setImportFailed(false);
+    setSelectedEnvironment(null);
+    setEffortChoice(null);
+    setEffortSubmitted(false);
+    setDraftUndo(null);
+  }, []);
+  useEffect(() => {
+    if (completedRequestId && completedRequestId !== consumed.current) clearDraft();
+    consumed.current = completedRequestId;
+  }, [completedRequestId, clearDraft]);
+  async function dispatchDraft(draft: ComposerDraft, dispatch: (draft: ComposerDraft) => unknown) {
     setEffortChoice({ logicalModelId: draft.logicalModelId ?? '', value: draft.reasoningEffort });
     setEffortSubmitted(true);
     setPending(true);
     try {
-      await submitDraft(draft);
-      clearSentDraft(sent);
+      const accepted = await dispatch(draft);
+      if (accepted !== false) clearDraft(draft.input);
     } catch {
-      // The caller owns error presentation; retaining state here preserves exact retry identity.
+      // The originating surface reports the result. An unanswered draft stays here.
     } finally {
       setPending(false);
     }
   }
-
   async function submit(event?: FormEvent) {
     event?.preventDefault();
-    if (live?.mode === 'keep-draft') return;
-    if (live?.mode === 'steer') {
-      if (!canSteer) return;
-      const sent = { requestId, input: value };
-      rememberSentDraft(sent);
-      setPending(true);
-      try {
-        if (steerApi) {
-          await steerApi.submit({ turnId: live.turnId, requestId, text: value });
-        } else if (onSubmit) {
-          await onSubmit({
-            input: value,
-            targetRef,
-            requestId,
-            artifactRefs: [],
-          });
-        } else {
-          return;
-        }
-        clearSentDraft(sent);
-      } catch {
-        // The receipt or the failure line owns the result. The draft and request id stay.
-      } finally {
-        setPending(false);
-      }
-      return;
-    }
-    await submitNewTurn();
+    if (live?.mode !== 'steer') return submitNewTurn();
+    if (!canSteer) return;
+    const submit = steerApi
+      ? () => steerApi.submit({ turnId: live.turnId, text: value })
+      : onSubmit;
+    if (submit) await dispatchDraft({ input: value, targetRef, artifactRefs: [] }, submit);
   }
-
   /** New-Turn admission only. Steer stays on the explicit Steer control above. */
   async function submitNewTurn() {
     if (live?.mode === 'keep-draft' || live?.mode === 'steer') return;
@@ -634,7 +553,7 @@ export function Composer({
         artifactId: artifact.id,
         artifactVersion: artifact.version,
       })),
-      requestId: cancelledRequestId === requestId ? crypto.randomUUID() : requestId,
+
       ...(selectedEnvironment
         ? {
             workerStorageChoice: {
@@ -707,9 +626,18 @@ export function Composer({
   return (
     <form
       onSubmit={(event) => void submit(event)}
+      // Restoring the phone section bar before pointerup moves the pressed button away.
+      onMouseDownCapture={(event) => {
+        if (document.activeElement !== textareaRef.current || !(event.target instanceof Element))
+          return;
+        const button = event.target.closest('button');
+        if (button && event.currentTarget.contains(button)) event.preventDefault();
+      }}
       aria-disabled={disabled}
-      className="@container/composer relative flex min-w-0 flex-col rounded-ok-xl border border-border bg-card p-2 sm:p-3 has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-solid has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-focus"
+      data-held={frozenRequest}
+      className="@container/composer relative flex min-w-0 flex-col rounded-ok-xl border border-border bg-card p-2 data-[held=true]:bg-sunken data-[held=true]:border-transparent has-[textarea:focus-visible]:border-accent has-[textarea:focus-visible]:outline-2 has-[textarea:focus-visible]:outline-solid has-[textarea:focus-visible]:outline-offset-2 has-[textarea:focus-visible]:outline-focus"
     >
+      {!frozenRequest && assistantNotice}
       <textarea
         ref={textareaRef}
         value={value}
@@ -724,23 +652,9 @@ export function Composer({
         onKeyDown={handleKeyDown}
         placeholder={disabledReason ?? placeholder}
         aria-label="Message"
-        rows={2}
-        className="min-h-11 max-h-[min(15rem,40vh)] w-full resize-none overflow-y-auto bg-transparent px-1 text-base text-fg outline-none placeholder:text-fg-muted disabled:cursor-not-allowed"
+        rows={1}
+        className="field-sizing-content max-h-[min(15rem,35dvh)] min-h-control-md w-full resize-none overflow-y-auto bg-transparent px-1 text-base text-fg outline-none placeholder:text-fg-muted disabled:cursor-not-allowed disabled:text-fg-muted"
       />
-      {!isSubmitting &&
-      !pending &&
-      !steerPending &&
-      !frozenRequest &&
-      fileHandoff === null &&
-      (value.trim().length > 0 || files.length > 0 || selectedArtifacts.length > 0) ? (
-        <button
-          type="button"
-          className="min-h-11 self-start underline"
-          onClick={discardCurrentDraft}
-        >
-          Discard draft
-        </button>
-      ) : null}
       {draftUndo ? (
         <p className="flex flex-wrap items-center gap-2 text-base leading-normal">
           <span id={undoDescriptionId}>Draft discarded. Undo within 10 s.</span>
@@ -755,203 +669,235 @@ export function Composer({
         </p>
       ) : null}
       {selectedArtifacts.length ? (
-        <fieldset
-          className="mt-2 flex flex-wrap gap-1.5 border-0 p-0"
-          aria-label="Selected artifacts"
-        >
-          {selectedArtifacts.map((artifact) => (
-            <button
-              key={`${artifact.id}:${artifact.version}`}
-              type="button"
-              disabled={disabled || frozenRequest}
-              onClick={() => {
-                noteReplacementDraft();
-                setSelectedArtifacts((current) =>
-                  current.filter((candidate) => candidate.id !== artifact.id)
-                );
-              }}
-              className="rounded-full bg-overlay px-2 py-1 text-xs text-fg outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-              aria-label={`Remove ${artifact.label}`}
-            >
-              {artifact.label} ×
-            </button>
-          ))}
+        <fieldset className={selectionRow} aria-label="Selected artifacts">
+          {selectedArtifacts.map((artifact) =>
+            frozenRequest ? (
+              <span key={`${artifact.id}:${artifact.version}`} className={heldSelection}>
+                {artifact.label}
+              </span>
+            ) : (
+              <button
+                key={`${artifact.id}:${artifact.version}`}
+                type="button"
+                disabled={disabled}
+                onClick={() => {
+                  noteReplacementDraft();
+                  setSelectedArtifacts((current) =>
+                    current.filter((candidate) => candidate.id !== artifact.id)
+                  );
+                }}
+                className={removeSelection}
+                aria-label={`Remove ${artifact.label}`}
+              >
+                <span className="truncate">{artifact.label}</span>
+                {' ×'}
+              </button>
+            )
+          )}
         </fieldset>
       ) : null}
       {files.length ? (
-        <fieldset className="mt-2 flex flex-wrap gap-1.5 border-0 p-0" aria-label="Selected files">
-          {files.map((file, ordinal) => (
-            <AriaButton
-              // biome-ignore lint/suspicious/noArrayIndexKey: duplicate files retain distinct positions in the ordered draft.
-              key={ordinal}
-              type="button"
-              isDisabled={disabled || frozenRequest}
-              onPress={() => {
-                noteReplacementDraft();
-                setFiles((current) => current.filter((_, index) => index !== ordinal));
-              }}
-              className="rounded-full bg-overlay px-2 py-1 text-xs text-fg outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-              aria-label={`Remove file ${file.name}`}
-            >
-              {file.name} ×
-            </AriaButton>
-          ))}
+        <fieldset className={selectionRow} aria-label="Selected files">
+          {files.map((file, ordinal) =>
+            frozenRequest ? (
+              <span
+                // biome-ignore lint/suspicious/noArrayIndexKey: files keep their immutable order while held.
+                key={ordinal}
+                className={heldSelection}
+              >
+                {file.name}
+              </span>
+            ) : (
+              <AriaButton
+                // biome-ignore lint/suspicious/noArrayIndexKey: duplicate files retain distinct positions in the ordered draft.
+                key={ordinal}
+                type="button"
+                isDisabled={disabled || frozenRequest}
+                onPress={() => {
+                  noteReplacementDraft();
+                  setFiles((current) => current.filter((_, index) => index !== ordinal));
+                }}
+                className={removeSelection}
+                aria-label={`Remove file ${file.name}`}
+              >
+                <span className="truncate">{file.name}</span> ×
+              </AriaButton>
+            )
+          )}
         </fieldset>
       ) : null}
-      <div className="mt-2 flex items-center gap-0.5 @xs/composer:gap-2" data-composer-chips>
-        <DialogTrigger isOpen={attachmentsOpen} onOpenChange={setAttachmentsOpen}>
-          <AriaButton
-            type="button"
-            aria-label="Add artifact or upload attachment"
-            isDisabled={disabled || frozenRequest}
-            className="flex size-11 min-h-11 min-w-11 items-center justify-center rounded-full text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:text-disabled-fg"
-          >
-            <Icon name="add" />
-          </AriaButton>
-          <Popover placement="top start" className="ok-popover z-20 w-72 text-fg">
-            <Dialog aria-label="Attachments" className="outline-none">
-              <p className="px-2 py-1 text-xs font-bold text-fg-muted">Artifacts</p>
-              <div className="max-h-40 overflow-y-auto">
-                {artifacts.map((artifact) => (
-                  <button
-                    key={`${artifact.id}:${artifact.version}`}
-                    type="button"
-                    aria-pressed={selectedArtifacts.some(
-                      (candidate) => candidate.id === artifact.id
-                    )}
-                    onClick={() => {
-                      noteReplacementDraft();
-                      setSelectedArtifacts((current) =>
-                        current.some((candidate) => candidate.id === artifact.id)
-                          ? current.filter((candidate) => candidate.id !== artifact.id)
-                          : [...current, artifact]
-                      );
-                    }}
-                    className="block w-full rounded-ok px-2 py-1.5 text-left text-sm text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-                  >
-                    {artifact.label}
-                  </button>
-                ))}
-                {!artifacts.length ? (
-                  <p className="px-2 py-1.5 text-sm text-fg-muted">No existing Artifacts.</p>
-                ) : null}
-              </div>
-              {
-                <>
-                  {importFailed ? (
-                    <InlineAlert message="Selected files exceed the combined 1,000,000,000-byte limit." />
+      <div className="mt-1 flex items-center gap-1" data-composer-chips>
+        <div className={frozenRequest ? 'hidden' : 'contents'}>
+          <DialogTrigger isOpen={attachmentsOpen} onOpenChange={setAttachmentsOpen}>
+            <AriaButton
+              type="button"
+              aria-label="Add artifact or upload attachment"
+              className="flex size-control-md shrink-0 items-center justify-center rounded-full text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:text-disabled-fg"
+              isDisabled={disabled || frozenRequest}
+            >
+              <Icon name="add" />
+            </AriaButton>
+            <Popover placement="top start" className="ok-popover z-20 w-72 text-fg">
+              <Dialog aria-label="Attachments" className="outline-none">
+                <p className="px-2 py-1 text-xs font-bold text-fg-muted">Artifacts</p>
+                <div className="max-h-40 overflow-y-auto">
+                  {artifacts.map((artifact) => (
+                    <button
+                      key={`${artifact.id}:${artifact.version}`}
+                      type="button"
+                      aria-pressed={selectedArtifacts.some(
+                        (candidate) => candidate.id === artifact.id
+                      )}
+                      onClick={() => {
+                        noteReplacementDraft();
+                        setSelectedArtifacts((current) =>
+                          current.some((candidate) => candidate.id === artifact.id)
+                            ? current.filter((candidate) => candidate.id !== artifact.id)
+                            : [...current, artifact]
+                        );
+                      }}
+                      className="block w-full rounded-ok px-2 py-1.5 text-left text-sm text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+                    >
+                      {artifact.label}
+                    </button>
+                  ))}
+                  {!artifacts.length ? (
+                    <p className="px-2 py-1.5 text-sm text-fg-muted">No existing Artifacts.</p>
                   ) : null}
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    aria-label="Attach files"
-                    tabIndex={-1}
-                    disabled={disabled || frozenRequest}
-                    multiple
-                    className="sr-only"
-                    onChange={(event) => {
-                      selectFiles(Array.from(event.target.files ?? []));
+                </div>
+                {
+                  <>
+                    {importFailed ? (
+                      <InlineAlert message="Selected files exceed the combined 1,000,000,000-byte limit." />
+                    ) : null}
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      aria-label="Attach files"
+                      tabIndex={-1}
+                      disabled={disabled || frozenRequest}
+                      multiple
+                      className="sr-only"
+                      onChange={(event) => {
+                        selectFiles(Array.from(event.target.files ?? []));
+                      }}
+                    />
+                    <button
+                      type="button"
+                      disabled={disabled || frozenRequest}
+                      onClick={() => fileInputRef.current?.click()}
+                      className="mt-1 w-full rounded-ok border-t border-separator px-2 py-2 text-left text-sm font-medium text-accent-content outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+                    >
+                      Attach files
+                    </button>
+                  </>
+                }
+                {variant !== 'assistant' && (environmentApplicable || selectedEnvironment) ? (
+                  <WorkerEnvironmentPicker
+                    environments={workerEnvironments}
+                    selected={selectedEnvironment}
+                    onSelect={(environment) => {
+                      noteReplacementDraft();
+                      setSelectedEnvironment(environment);
                     }}
                   />
-                  <button
-                    type="button"
-                    disabled={disabled || frozenRequest}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="mt-1 w-full rounded-ok border-t border-separator px-2 py-2 text-left text-sm font-medium text-accent-content outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
+                ) : null}
+                {!isSubmitting &&
+                !pending &&
+                !steerPending &&
+                !frozenRequest &&
+                fileHandoff === null &&
+                (value.trim() || files.length || selectedArtifacts.length) ? (
+                  <ActionButton
+                    isQuiet
+                    onPress={() => {
+                      setAttachmentsOpen(false);
+                      discardCurrentDraft();
+                    }}
                   >
-                    Attach files
-                  </button>
-                </>
-              }
-              {variant !== 'assistant' && (environmentApplicable || selectedEnvironment) ? (
-                <WorkerEnvironmentPicker
-                  environments={workerEnvironments}
-                  selected={selectedEnvironment}
-                  onSelect={(environment) => {
-                    noteReplacementDraft();
-                    setSelectedEnvironment(environment);
-                  }}
-                />
-              ) : null}
-            </Dialog>
-          </Popover>
-        </DialogTrigger>
-        <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto @xs/composer:gap-2">
-          {variant === 'assistant' ? null : (
+                    Discard draft
+                  </ActionButton>
+                ) : null}
+              </Dialog>
+            </Popover>
+          </DialogTrigger>
+          <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto overflow-y-hidden pointer-coarse:min-h-11 @xs/composer:gap-2">
+            {variant === 'assistant' ? null : (
+              <InlineSelect
+                icon="agents"
+                isDisabled={disabled}
+                ariaLabel="Conversation agent"
+                selectedKey={targetRef}
+                placeholder="Agent"
+                items={targetCatalog?.targets ?? []}
+                onChange={selectTarget}
+              />
+            )}
             <InlineSelect
-              icon="agents"
+              icon="settings"
               isDisabled={disabled}
-              ariaLabel="Conversation agent"
-              selectedKey={targetRef}
-              placeholder="Agent"
-              items={targetCatalog?.targets ?? []}
-              onChange={selectTarget}
-            />
-          )}
-          <InlineSelect
-            icon="settings"
-            isDisabled={disabled}
-            ariaLabel="Model"
-            selectedKey={logicalModelId}
-            placeholder="Model"
-            items={(selectedTarget?.logicalModels ?? []).map((model) => ({
-              targetRef: model.id,
-              label: model.label,
-              availability: 'available' as const,
-              unavailableReason: null,
-            }))}
-            onChange={selectModel}
-          />
-          {effortLevels.length ? (
-            <InlineSelect
-              icon="generative"
-              isDisabled={disabled}
-              ariaLabel="Thinking"
-              selectedKey={reasoningEffort ?? ''}
-              placeholder="Thinking"
-              items={effortLevels.map((level) => ({
-                targetRef: level,
-                label: effortLabel(level),
+              ariaLabel="Model"
+              selectedKey={logicalModelId}
+              placeholder="Model"
+              items={(selectedTarget?.logicalModels ?? []).map((model) => ({
+                targetRef: model.id,
+                label: model.label,
                 availability: 'available' as const,
                 unavailableReason: null,
               }))}
-              onChange={(level) => {
-                if (!effortLevels.length || frozenRequest) return;
+              onChange={selectModel}
+            />
+            {effortLevels.length ? (
+              <InlineSelect
+                icon="generative"
+                isDisabled={disabled}
+                ariaLabel="Thinking"
+                selectedKey={reasoningEffort ?? ''}
+                placeholder="Thinking"
+                items={effortLevels.map((level) => ({
+                  targetRef: level,
+                  label: effortLabel(level),
+                  availability: 'available' as const,
+                  unavailableReason: null,
+                }))}
+                onChange={(level) => {
+                  if (!effortLevels.length || frozenRequest) return;
+                  noteReplacementDraft();
+                  setEffortChoice({ logicalModelId, value: level as ReasoningEffort });
+                  setEffortSubmitted(false);
+                }}
+              />
+            ) : null}
+          </div>
+          {voice && !frozenRequest && !isSubmitting && !pending && !steerPending ? (
+            <VoiceInputControl
+              transcribe={voice.transcribe}
+              unavailableReason={voice.unavailableReason}
+              onBusyChange={onVoiceBusy}
+              onText={(text) => {
                 noteReplacementDraft();
-                setEffortChoice({ logicalModelId, value: level as ReasoningEffort });
-                setEffortSubmitted(false);
+                setValue((current) => appendTranscript(current, text));
               }}
             />
           ) : null}
         </div>
-        {voice && !frozenRequest && !isSubmitting && !pending && !steerPending ? (
-          <VoiceInputControl
-            transcribe={voice.transcribe}
-            unavailableReason={voice.unavailableReason}
-            onBusyChange={onVoiceBusy}
-            onText={(text) => {
-              noteReplacementDraft();
-              setValue((current) => appendTranscript(current, text));
-            }}
-          />
-        ) : null}
+        {phoneRun?.stop ? <StopRunButton {...phoneRun.stop} /> : null}
         {live ? null : (
           <AriaButton
             type="submit"
             isDisabled={!canSubmit}
             aria-label="Send message"
-            // Keep Message focused through the press. On a phone, blurring it
-            // brings the sections bar back and moves this control before pointerup.
-            onMouseDown={(event) => {
-              event.preventDefault();
-            }}
-            className="flex size-11 min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent outline-none transition-colors hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
+            className="flex size-control-md shrink-0 items-center justify-center rounded-full bg-accent text-on-accent outline-none transition-colors hover:bg-accent-hover focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus disabled:bg-disabled-bg disabled:text-disabled-fg"
           >
-            <Icon name={pending || isSubmitting ? 'spinner' : 'send'} />
+            <Icon size="sm" name={pending || isSubmitting ? 'spinner' : 'send'} />
           </AriaButton>
         )}
       </div>
-      {live ? (
+      {frozenRequest ? null : live?.mode === 'keep-draft' ? (
+        <p className="mt-2 text-sm text-fg-muted">
+          {hasDraft ? live.consequence : 'You can send when this run ends.'}
+        </p>
+      ) : live ? (
         <div
           className="mt-2 flex max-w-full flex-wrap items-center justify-between gap-2 [&>p:first-child]:min-w-32 [&>p:first-child]:flex-1"
           data-composer-action={live.mode}
@@ -959,12 +905,17 @@ export function Composer({
           <p id="steer-consequence" className="text-sm text-fg-muted wrap-anywhere">
             {live.consequence}
           </p>
-          {live?.mode === 'steer' && steerExtras ? (
+          {steerExtras && !frozenRequest ? (
             <div className="flex flex-col items-start gap-2">
               <p id="steer-inapplicable" className="break-words text-base leading-normal">
                 {steerCopy.inapplicable}
               </p>
-              <button type="button" className="min-h-11 underline" onClick={clearSteerExtras}>
+              <button
+                type="button"
+                className="min-h-11 underline"
+                disabled={disabled}
+                onClick={clearSteerExtras}
+              >
                 {steerCopy.clearExtras}
               </button>
             </div>
@@ -974,61 +925,16 @@ export function Composer({
               {steerCopy.sending}
             </p>
           ) : null}
-          {steerApi?.failure && live?.mode === 'steer' ? (
-            <SteerOutcome
-              onReplay={steerApi.replay}
-              receipt={{
-                requestId: steerApi.failure.replay.requestId,
-                turnId: steerApi.failure.replay.turnId,
-                text: steerApi.failure.replay.text,
-                state: steerApi.failure.kind,
-                reason: steerApi.failure.reason,
-              }}
-            />
-          ) : null}
-          <div className="flex justify-end">
-            {live.mode === 'steer' ? (
-              <button
-                type="submit"
-                className="min-h-11 rounded-full bg-accent px-3 text-sm font-bold text-on-accent disabled:bg-disabled-bg disabled:text-disabled-fg"
-                disabled={!canSteer}
-                aria-describedby={steerExtras ? 'steer-inapplicable' : 'steer-consequence'}
-                // Keep Message focused through the press. On a phone, blurring it
-                // brings the sections bar back and moves this control before pointerup.
-                onMouseDown={(event) => {
-                  event.preventDefault();
-                }}
-              >
-                {live.actionLabel}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="min-h-11 rounded-full border border-border px-3 text-sm font-bold text-fg"
-                aria-describedby="steer-consequence"
-                onClick={() => textareaRef.current?.focus()}
-              >
-                {live.actionLabel}
-              </button>
-            )}
-          </div>
-        </div>
-      ) : null}
-      {phoneRun?.stop ? (
-        <div className="mt-2 flex items-center justify-between gap-2">
-          <p id="composer-stop-why" role="status" className="text-xs text-fg-muted">
-            {phoneRun.stop.pending ? phoneRun.stop.waitReason : phoneRun.stop.consequence}
-          </p>
-          <Button
-            variant="negative"
-            fillStyle="outline"
-            className="min-h-11 shrink-0"
-            isDisabled={phoneRun.stop.pending}
-            aria-describedby="composer-stop-why"
-            onPress={phoneRun.stop.onStop}
+          <button
+            type="submit"
+            className="min-h-11 rounded-full bg-accent px-3 text-sm font-bold text-on-accent disabled:bg-disabled-bg disabled:text-disabled-fg"
+            disabled={!canSteer}
+            aria-describedby={
+              steerExtras && !frozenRequest ? 'steer-inapplicable' : 'steer-consequence'
+            }
           >
-            {phoneRun.stop.label}
-          </Button>
+            {live.actionLabel}
+          </button>
         </div>
       ) : null}
       <Modal
@@ -1257,9 +1163,9 @@ function InlineSelect({
       className="min-w-11 max-w-full"
       data-composer-chip={ariaLabel}
     >
-      <AriaButton className="flex h-11 min-w-11 max-w-full items-center justify-center gap-1 rounded-ok text-sm text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus @md/composer:px-2">
+      <AriaButton className="flex h-control-md min-w-11 max-w-full items-center justify-center gap-1 rounded-ok text-sm text-fg outline-none hover:bg-overlay focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-focus @md/composer:px-2">
         <span
-          className="flex size-11 shrink-0 items-center justify-center @md/composer:hidden"
+          className="flex size-control-md shrink-0 items-center justify-center @md/composer:hidden"
           title={`${ariaLabel}: ${items.find((item) => item.targetRef === selectedKey)?.label ?? placeholder}`}
         >
           <Icon name={icon} />

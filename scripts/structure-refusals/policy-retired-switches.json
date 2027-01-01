@@ -1,0 +1,12 @@
+[
+  {
+    "scope": "production",
+    "symbol": "RETIRED_SWITCH_ALIASES",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "retiredSwitchGroup",
+    "allowedModules": []
+  }
+]

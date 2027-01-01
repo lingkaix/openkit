@@ -1,13 +1,12 @@
-import { ApiCallError } from '@openkit/core-client';
-import type { GoalView } from '@openkit/protocol/retained';
-import { useMutationState } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { usePersistentNavigation } from '../../app/AppShell';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { held, threadHome } from '../../app/sent-change';
 import {
   ActionButton,
-  ActionGroup,
   Button,
   Composer,
   type ComposerDraft,
@@ -20,26 +19,26 @@ import {
   Modal,
   Skeleton,
   StatusLight,
-  submitCurrentComposerDraft,
   TextField,
 } from '../../primitives';
-import { useSteerController } from '../../primitives/steer-context';
+import { StopRunButton } from '../../primitives/StopRunButton';
 import { useArtifacts, useArtifactVersion } from '../artifacts/data';
-import { useGoalView } from '../goal/data';
+import { type GoalView, useGoalView } from '../goal/data';
 import { PartOfGoal } from '../goal/PartOfGoal';
 import {
   CascadeImpactList,
   hasCascadePreviewSupport,
   useCascadePreview,
 } from './CascadeImpactList';
-import { AssistantGuidance } from './ChatStarter';
+import { MissingModel } from './ChatStarter';
 import {
-  chatKeys,
+  conversationDraft,
+  refreshActiveTimeline,
   threadPath,
   threadRouteState,
   useArchiveThread,
   useComposerWorkerEnvironments,
-  useConversationSubmission,
+  useConversationNavigation,
   useConversationTargets,
   useCurrentWorkspaceId,
   useInterruptTurn,
@@ -47,21 +46,18 @@ import {
   useSendTurn,
   useThread,
   useThreadDashboard,
+  useWorkspaceAcceptsChanges,
   useWorkspaces,
 } from './data';
 import type { GoalMentionDelivery } from './ItemView';
 import { ThreadStream } from './ThreadStream';
 import { timelineCopy } from './timeline/copy';
-import { classifySendFailure } from './timeline/degraded';
-import { composerDraftKey, seededComposerDraft } from './timeline/draft-undo';
-import { readStoredLens, writeStoredLens } from './timeline/lens-store';
+import { composerDraftKey } from './timeline/draft-undo';
 import { contentAdmitted, historyModeForHref, turnIdFromSearch } from './timeline/navigation-state';
-import { OwnerRunError } from './timeline/owner-error';
 import { useTimelineSheets } from './timeline/PhoneChrome';
+import { plainActorName } from './timeline/present';
 import { selectAgentProfile } from './timeline/profiles';
 import { SendFailure, SendPending } from './timeline/SendState';
-import { ShortcutToggleButton } from './timeline/shortcut-controls';
-import type { LensName } from './timeline/types';
 import {
   anchorFromSearch,
   provisionalOpeningAnchor,
@@ -69,7 +65,7 @@ import {
   timelineJump,
   wantsMeasuredOpening,
 } from './timeline/window';
-import { composerVoice } from './voice';
+import { composerVoice, voiceKey } from './voice';
 
 export interface ThreadScreenProps {
   /** Chat framing or task framing (board 02/03 vs 04). */
@@ -93,10 +89,8 @@ function focusComposerMessage(): void {
  * approval-card pattern (board 04) handled per-item. Honors the §9.13 states: skeleton stream,
  * inline send-failure banner, and — when the runtime is unreachable — a disabled
  * composer with a stated reason and read-only approvals (the global banner lives
- * in the shell). Rename, archive, interruption, and failed-Turn controls project
- * only the authoritative records returned by Core; a failed latest Turn shows its
- * recorded error in the header without retrying work. Earlier failed Turns keep
- * that same error beside their own stream messages. The active Turn shows its supplied
+ * in the shell). Each failed Turn shows its error in the timeline.
+ * Details of the run shows the active Turn's supplied
  * trigger actor with authorized participant labels, without deployment or identity inference.
  */
 export function ThreadScreen({ mode }: ThreadScreenProps) {
@@ -127,7 +121,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
       root.style.removeProperty('--ok-toast-bottom-offset');
     };
   }, [composerDock]);
-  const [chromeHost, setChromeHost] = useState<HTMLDivElement | null>(null);
+  const [chromeHost, setChromeHost] = useState<HTMLElement | null>(null);
   const { workspaceId: routeWorkspaceId = '', threadId = '' } = useParams();
   const workspaces = useWorkspaces();
   const workspaceId = useCurrentWorkspaceId(routeWorkspaceId);
@@ -136,16 +130,21 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   // without issuing goal.read on Chat visits.
   const parentGoalThreadId = mode === 'task' ? (thread.data?.parentThreadId ?? '') : '';
   const parentGoalView = useGoalView(workspaceId, parentGoalThreadId);
-  const taskMentionDeliveries =
+  const hasParentGoal =
     mode === 'task' &&
     parentGoalView.data?.goal?.threadId === parentGoalThreadId &&
-    parentGoalView.data.tasks.some((entry) => entry.threadId === threadId)
-      ? (
-          parentGoalView.data as GoalView & {
-            readonly mentionDeliveries?: readonly GoalMentionDelivery[];
-          }
-        ).mentionDeliveries
-      : undefined;
+    parentGoalView.data.tasks.some((entry) => entry.threadId === threadId);
+  const navigation = useConversationNavigation(hasParentGoal ? workspaceId : null);
+  const parentGoalName = hasParentGoal
+    ? (navigation.data?.find((row) => row.thread.id === parentGoalThreadId)?.thread.name ?? '')
+    : undefined;
+  const taskMentionDeliveries = hasParentGoal
+    ? (
+        parentGoalView.data as GoalView & {
+          readonly mentionDeliveries?: readonly GoalMentionDelivery[];
+        }
+      ).mentionDeliveries
+    : undefined;
   const draftKey = composerDraftKey(workspaceId ?? '', threadId);
   const dashboard = useThreadDashboard(workspaceId, threadId, true, true);
   const admissionMount = useRef<{ id: string; at: number; admitted: boolean } | null>(null);
@@ -192,13 +191,17 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   const trigger = activeTurn?.triggerActor;
   const triggerName =
     trigger &&
-    dashboard.data?.participants?.find(
-      (actor) => actor.kind === trigger.kind && actor.id === trigger.id
-    )?.displayName;
+    plainActorName(
+      dashboard.data?.participants?.find(
+        (actor) => actor.kind === trigger.kind && actor.id === trigger.id
+      )?.displayName,
+      trigger.kind === 'user' ? 'person' : trigger.kind === 'automation' ? 'automation' : 'agent'
+    );
   // Pending is the open Turn that is not running ("waiting"). It keeps today's 5s
   // items poll. A running Turn stays on the event stream. Terminal Turns do not poll.
   const waitingTurn = dashboard.data?.turns.some((turn) => turn.status === 'pending');
   const client = useCoreClient();
+  const queryClient = useQueryClient();
   const explicitAnchor = anchorFromSearch(location.search);
   const openingProfile = selectAgentProfile({
     entryPath: thread.data?.entryPath,
@@ -238,11 +241,46 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
   // The skeleton is the first visible paint. Keep the thread mounted so its
   // items observer shares this opening read instead of refetching when the
   // skeleton clears.
-  const openingShell = workspaces.isLoading || dashboard.isLoading || targets.isLoading;
+  const openingShell =
+    workspaces.isLoading || thread.isLoading || dashboard.isLoading || targets.isLoading;
   const workerEnvironments = useComposerWorkerEnvironments(workspaceId, threadId);
   const workspaceArtifacts = useArtifacts(workspaceId);
   const send = useSendTurn();
-  const submission = useConversationSubmission(workspaceId, threadId);
+  const submission = send.changes.get(draftKey);
+  const draft = conversationDraft(submission);
+  const rename = useRenameThread();
+  const archive = useArchiveThread();
+  const interrupt = useInterruptTurn();
+  const renameState = rename.state(workspaceId ?? '', threadId);
+  const archiveState = archive.state(workspaceId ?? '', threadId);
+  const interruptState = interrupt.state(workspaceId ?? '', threadId, activeTurn?.id ?? '');
+  useEffect(() => {
+    if (
+      submission?.phase !== 'confirmed' ||
+      !location.state?.submissionRequestId ||
+      location.state.submissionRequestId !== submission.requestId
+    )
+      return;
+    const received = submission.destination;
+    if (
+      received &&
+      (received.receivingWorkspaceId !== workspaceId || received.receivingThreadId !== threadId)
+    ) {
+      navigate(threadPath(received.receivingWorkspaceId, received.receivingThreadId), {
+        replace: true,
+        state: threadRouteState('task'),
+      });
+    } else navigate(location.pathname, { replace: true, state: null });
+  }, [submission, location.state, location.pathname, threadId, workspaceId, navigate]);
+  function submitConversation(draft: ComposerDraft) {
+    if (!acceptsChanges || !workspaceId) return false;
+    const result = send.mutateAsync({ workspaceId, threadId, draft });
+    navigate(location.pathname, {
+      replace: true,
+      state: { submissionRequestId: send.changes.get(draftKey)?.requestId },
+    });
+    return result;
+  }
   // An exact candidate handoff seeds only an unsent input; the existing submission stays immutable.
   const candidateInput = location.state?.candidateInput;
   const hasCandidateInput = candidateInput !== undefined;
@@ -255,7 +293,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
     candidateInput.artifactVersion > 0 &&
     typeof candidateInput?.contentDigest === 'string' &&
     /^sha256:[a-f0-9]{64}$/.test(candidateInput.contentDigest);
-  const unfinishedSubmission = submission?.status === 'pending' || submission?.status === 'error';
+  const unfinishedSubmission = held(submission) || submission?.phase === 'refused';
   const exactCandidate = useArtifactVersion(
     workspaceId ?? '',
     candidateContextMatches ? candidateInput.artifactId : '',
@@ -288,101 +326,14 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
           ],
         }
       : undefined;
-  const submissionFailureKind =
-    submission?.status === 'error'
-      ? classifySendFailure(submission.error, submission.variables?.draft.targetRef)
-      : undefined;
-  const newTurnHeld = useSteerController()?.live != null;
-  // Holds the unknown request across the pending Check. The mutation itself is pending
-  // then, so its error class cannot keep the freeze. A later unknown error restores it.
-  const [exactRetryRequestId, setExactRetryRequestId] = useState<string | null>(null);
-  const cancelledRequestId =
-    submission?.status === 'error' &&
-    submission.variables?.draft.targetRef === 'internal-role:assistant' &&
-    submission.error instanceof ApiCallError &&
-    submission.error.status === 499 &&
-    submission.error.code === 'provider_call_aborted'
-      ? submission.variables.draft.requestId
-      : undefined;
-  useEffect(() => {
-    if (
-      !submission ||
-      !location.state?.submissionRequestId ||
-      location.state.submissionRequestId !== submission?.variables?.draft.requestId ||
-      submission.status !== 'success' ||
-      !submission.data
-    )
-      return;
-    const response = submission.data;
-    if (response.receivingThreadId !== threadId || response.receivingWorkspaceId !== workspaceId) {
-      navigate(threadPath(response.receivingWorkspaceId, response.receivingThreadId), {
-        replace: true,
-        state: threadRouteState('task'),
-      });
-    } else {
-      // Consume this navigation intent so a later visit never replays an old handoff.
-      navigate(location.pathname, { replace: true, state: null });
-    }
-  }, [location.pathname, location.state, navigate, submission, threadId, workspaceId]);
-  const rename = useRenameThread();
-  const archive = useArchiveThread();
-  const interrupt = useInterruptTurn();
   const supportsCascadePreview = hasCascadePreviewSupport(client);
   const [archiveConfirmOpen, setArchiveConfirmOpen] = useState(false);
-  const renameState = useMutationState({
-    filters: { exact: true, mutationKey: chatKeys.renameMutation },
-    select: (mutation) => ({
-      status: mutation.state.status,
-      variables: mutation.state.variables as
-        | { workspaceId: string; threadId: string; name: string }
-        | undefined,
-    }),
-  }).findLast(
-    (state) => state.variables?.workspaceId === workspaceId && state.variables.threadId === threadId
-  );
-  const archiveState = useMutationState({
-    filters: { exact: true, mutationKey: chatKeys.archiveMutation },
-    select: (mutation) => ({
-      status: mutation.state.status,
-      variables: mutation.state.variables as { workspaceId: string; threadId: string } | undefined,
-    }),
-  }).findLast(
-    (state) => state.variables?.workspaceId === workspaceId && state.variables.threadId === threadId
-  );
-  const interruptState = useMutationState({
-    filters: { exact: true, mutationKey: chatKeys.interruptMutation },
-    select: (mutation) => ({
-      status: mutation.state.status,
-      variables: mutation.state.variables as
-        | { workspaceId: string; threadId: string; turnId: string }
-        | undefined,
-    }),
-  }).findLast(
-    (state) =>
-      state.variables?.workspaceId === workspaceId &&
-      state.variables.threadId === threadId &&
-      state.variables.turnId === activeTurn?.id
-  );
   const { failed: disconnected } = useConnection();
+  const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId);
   const panelHost = useRef<HTMLDivElement>(null);
   const phone = !usePersistentNavigation();
   const sheets = useTimelineSheets();
-  const [lens, setLens] = useState<LensName>(() =>
-    typeof window !== 'undefined' && window.matchMedia?.('(max-width: 799px)')?.matches
-      ? 'work'
-      : readStoredLens()
-  );
-  function chooseLens(choice: LensName) {
-    if (phone) {
-      const turnId = dashboard.data?.turns.at(-1)?.id;
-      if (choice === 'full' && turnId) sheets.open('steps', turnId);
-      else if (sheets.stepsTurnId) sheets.close();
-      return;
-    }
-    setLens(choice);
-    writeStoredLens(choice);
-  }
-  const renameButtonRef = useRef<HTMLButtonElement>(null);
+  const moreButtonRef = useRef<HTMLButtonElement>(null);
 
   const title = thread.data?.name ?? thread.data?.preview ?? (mode === 'task' ? 'Task' : 'Chat');
   const profile = openingProfile;
@@ -397,17 +348,26 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
     (draft) => draft.workspaceId === workspaceId && draft.threadId === threadId
   );
   const latestTurn = dashboard.data?.turns.at(-1);
-  /** Header chip and banner stay on the latest Turn, including when it has no Items. */
-  // Product projection that differs from sealed terminals: the failed header chip is failed-only.
   const archivePreview = useCascadePreview(
     workspaceId ? { workspaceId, action: 'thread.archive', threadId } : null,
     archiveConfirmOpen
   );
-  const failedTurn = latestTurn?.status === 'failed' ? latestTurn : undefined;
-  const failedTurnMessage =
-    failedTurn?.error?.message ?? (failedTurn ? timelineCopy.runFailed : null);
   const isGoalConversation = Boolean(
     targets.data?.targets.some((target) => target.kind === 'goal-coordinator')
+  );
+  const record =
+    thread.data?.entryPath === 'administration' || thread.data?.entryPath === 'knowledge-manager';
+  const assistantChat = mode === 'chat' && !isGoalConversation;
+  const privateAssistant =
+    assistantChat &&
+    thread.data?.entryPath === 'conversation' &&
+    thread.data.status === 'active' &&
+    thread.data.visibility === 'private';
+  const missingModel = targets.data?.targets.some(
+    (target) =>
+      target.kind === 'assistant' &&
+      target.availability === 'unavailable' &&
+      target.unavailableReason
   );
   const taskDefaultTarget =
     mode === 'task'
@@ -427,40 +387,20 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
           (target) => target.kind === 'goal-coordinator' && target.availability === 'available'
         );
 
-  const composerDisabledReason = disconnected
-    ? 'OpenKit needs a connection.'
-    : submissionFailureKind === 'kept' &&
-        (latestTurn?.status === 'running' || latestTurn?.status === 'pending')
-      ? timelineCopy.keepDraft
-      : targets.isError
-        ? "Couldn't load conversation agents."
-        : candidateUnavailable
-          ? 'The selected candidate is unavailable or has changed.'
-          : hasCandidateInput && !unfinishedSubmission && candidate.isFetching
-            ? 'Checking the selected candidate.'
-            : undefined;
-
-  async function submitConversation(draft: ComposerDraft) {
-    const original = submission?.variables?.draft;
-    const unknownRetry =
-      submissionFailureKind === 'unknown' && original?.requestId === draft.requestId;
-    const exactDraft = unknownRetry && original ? original : draft;
-    if (unknownRetry) setExactRetryRequestId(exactDraft.requestId);
-    const result = send.mutateAsync({
-      workspaceId: workspaceId ?? '',
-      threadId,
-      draft: exactDraft,
-    });
-    navigate(location.pathname, {
-      replace: true,
-      state: { submissionRequestId: exactDraft.requestId },
-    });
-    try {
-      await result;
-    } finally {
-      if (unknownRetry) setExactRetryRequestId(null);
-    }
-  }
+  const composerDisabledReason = !acceptsChanges
+    ? 'This Workspace is archived, read only.'
+    : disconnected
+      ? 'OpenKit needs a connection.'
+      : submission?.code === 'thread_busy' &&
+          (latestTurn?.status === 'running' || latestTurn?.status === 'pending')
+        ? timelineCopy.keepDraft
+        : targets.isError && !targets.data
+          ? "Couldn't load conversation agents."
+          : candidateUnavailable
+            ? 'The selected candidate is unavailable or has changed.'
+            : hasCandidateInput && !unfinishedSubmission && candidate.isFetching
+              ? 'Checking the selected candidate.'
+              : undefined;
 
   if (workspaces.isError && !openingShell) {
     return (
@@ -485,16 +425,31 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
     );
   }
 
+  const stop = activeTurn
+    ? {
+        turnId: activeTurn.id,
+        label: timelineCopy.stopRun,
+        pending: held(interruptState),
+        offline: disconnected,
+        consequence: timelineCopy.stopConsequence,
+        waitReason: `${timelineCopy.stopping} ${timelineCopy.waitForStop}`,
+        onStop: () => interrupt.mutate({ workspaceId, threadId, turnId: activeTurn.id }),
+      }
+    : undefined;
   return (
     <>
       {openingShell ? <Skeleton lines={5} className="m-6" /> : null}
       <div
         hidden={openingShell || undefined}
-        className="@container/thread relative isolate flex h-full min-h-0 min-w-0"
+        className="@container/thread relative isolate flex h-full min-h-0 min-w-0 overflow-clip"
+        data-thread-view=""
         data-agent-profile={profile.state === 'ready' ? profile.profile.id : 'error'}
       >
-        <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col">
-          <header className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-separator px-3 py-2 sm:px-6">
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          <header
+            ref={setChromeHost}
+            className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-separator px-3 py-2 sm:px-6"
+          >
             <div className="flex min-w-0 flex-1 items-center gap-2">
               {mode === 'task' ? (
                 <span className="shrink-0" title="Task">
@@ -511,49 +466,6 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   parentThreadId={thread.data?.parentThreadId}
                 />
               ) : null}
-              <ActionButton
-                ref={renameButtonRef}
-                size="sm"
-                isQuiet
-                aria-label="Rename thread"
-                title="Rename thread"
-                className="h-8 w-8 shrink-0 px-0!"
-                isDisabled={!workspaceId}
-                onPress={() => {
-                  rename.reset();
-                  if (workspaceId) {
-                    setRenameDrafts((drafts) => [
-                      ...drafts.filter(
-                        (draft) => draft.workspaceId !== workspaceId || draft.threadId !== threadId
-                      ),
-                      { workspaceId, threadId, name: title },
-                    ]);
-                  }
-                }}
-              >
-                <Icon name="edit" size="lg" />
-              </ActionButton>
-              <ActionButton
-                size="sm"
-                isQuiet
-                aria-label="Archive thread"
-                title="Archive thread"
-                className="h-8 w-8 shrink-0 px-0!"
-                isDisabled={
-                  !workspaceId ||
-                  archiveState?.status === 'pending' ||
-                  thread.data?.status === 'archived'
-                }
-                onPress={() => {
-                  if (supportsCascadePreview) {
-                    setArchiveConfirmOpen(true);
-                    return;
-                  }
-                  archive.mutate({ workspaceId: workspaceId ?? '', threadId });
-                }}
-              >
-                <Icon name="archive" size="lg" />
-              </ActionButton>
               {thread.data?.status === 'archived' ? (
                 <StatusLight tone="neutral">Archived</StatusLight>
               ) : null}
@@ -561,81 +473,8 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                 // Product projection that differs from sealed terminals: the interrupted header chip is interrupted-only.
                 <StatusLight tone="neutral">Interrupted</StatusLight>
               ) : null}
-              {failedTurn ? <StatusLight tone="negative">Failed</StatusLight> : null}
             </div>
-            {activeTurn && !phone ? (
-              <div className="order-last flex w-full items-center justify-end gap-3 text-xs text-fg-muted">
-                {triggerName ? (
-                  <p className="mr-auto min-w-0 truncate">
-                    Triggered by {triggerName}
-                    {trigger?.kind === 'user' && trigger.id === dashboard.data?.viewerUserId
-                      ? ' (You)'
-                      : ''}
-                  </p>
-                ) : trigger ? (
-                  <details className="mr-auto min-w-0 wrap-anywhere">
-                    <summary className="cursor-pointer">Trigger details</summary>
-                    <p>Triggered by {trigger.id}</p>
-                  </details>
-                ) : null}
-                <p id="stop-consequence">{timelineCopy.stopConsequence}</p>
-                {interruptState?.status === 'pending' ? (
-                  <p id="stop-wait" role="status">
-                    {timelineCopy.stopping} {timelineCopy.waitForStop}
-                  </p>
-                ) : null}
-                <Button
-                  size="sm"
-                  variant="negative"
-                  fillStyle="outline"
-                  isDisabled={!workspaceId || interruptState?.status === 'pending'}
-                  aria-describedby={
-                    interruptState?.status === 'pending' ? 'stop-wait' : 'stop-consequence'
-                  }
-                  onPress={() => {
-                    interrupt.mutate({
-                      workspaceId: workspaceId ?? '',
-                      threadId,
-                      turnId: activeTurn.id,
-                    });
-                  }}
-                >
-                  {timelineCopy.stopRun}
-                </Button>
-              </div>
-            ) : null}
-            <div className="ml-auto flex items-center gap-2">
-              {phone ? (
-                <Menu
-                  icon="view"
-                  label={`${timelineCopy.lensName}: ${sheets.stepsTurnId ? timelineCopy.lensFull : timelineCopy.lensWork}`}
-                  selectedKey={sheets.stepsTurnId ? 'full' : 'work'}
-                  items={[
-                    { id: 'work', label: timelineCopy.lensWork },
-                    { id: 'full', label: timelineCopy.lensFull },
-                  ]}
-                  onAction={(choice) => chooseLens(choice === 'full' ? 'full' : 'work')}
-                />
-              ) : (
-                <ActionGroup aria-label={timelineCopy.lensName} size="sm">
-                  {(['work', 'full'] as const).map((choice) => (
-                    <ShortcutToggleButton
-                      key={choice}
-                      size="sm"
-                      aria-label={
-                        choice === 'work' ? timelineCopy.lensWorkName : timelineCopy.lensFullName
-                      }
-                      isSelected={lens === choice}
-                      aria-keyshortcuts="Control+Shift+4"
-                      data-timeline-lens-choice={choice}
-                      onPress={() => chooseLens(choice)}
-                    >
-                      {choice === 'work' ? timelineCopy.lensWork : timelineCopy.lensFull}
-                    </ShortcutToggleButton>
-                  ))}
-                </ActionGroup>
-              )}
-            </div>
+            {stop && (!phone || record) ? <StopRunButton {...stop} /> : null}
           </header>
           {renameDraft ? (
             <div className="border-b border-separator bg-layer-1 px-6 py-3">
@@ -643,6 +482,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                 <div className="flex items-end gap-2">
                   <TextField
                     label="Thread name"
+                    isDisabled={held(renameState)}
                     value={renameDraft.name}
                     onChange={(name) =>
                       setRenameDrafts((drafts) =>
@@ -653,19 +493,18 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   <ActionButton
                     size="sm"
                     isQuiet
+                    isDisabled={held(renameState)}
                     onPress={() => {
-                      rename.reset();
+                      if (renameState) rename.changes.dismiss(renameState.key);
                       setRenameDrafts((drafts) => drafts.filter((draft) => draft !== renameDraft));
-                      renameButtonRef.current?.focus();
+                      moreButtonRef.current?.focus();
                     }}
                   >
                     Cancel
                   </ActionButton>
                   <Button
                     size="sm"
-                    isDisabled={
-                      renameState?.status === 'pending' || renameDraft.name.trim().length === 0
-                    }
+                    isDisabled={held(renameState) || renameDraft.name.trim().length === 0}
                     onPress={() =>
                       rename.mutate({
                         ...renameDraft,
@@ -676,52 +515,32 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     Save
                   </Button>
                 </div>
-                {renameState?.status === 'error' && renameState.variables ? (
-                  <InlineAlert
-                    message="Couldn't rename this thread."
-                    onRetry={() => rename.mutate(renameState.variables!)}
-                  />
-                ) : null}
               </div>
             </div>
           ) : null}
-          {!renameDraft && renameState?.status === 'error' && renameState.variables ? (
-            <div className="border-b border-separator px-6 py-3">
-              <InlineAlert
-                message="Couldn't rename this thread."
-                onRetry={() => rename.mutate(renameState.variables!)}
+          <div className="px-6">
+            <div className="ml-auto max-w-xl">
+              <ChangeStatus
+                changes={rename.changes}
+                state={renameState}
+                refresh={thread.refetch}
+                current={<p>Current name: {title}</p>}
               />
             </div>
-          ) : null}
-          {archiveState?.status === 'error' && archiveState.variables ? (
-            <div className="border-b border-separator px-6 py-3">
-              <InlineAlert
-                message="Couldn't archive this thread."
-                onRetry={() => archive.mutate(archiveState.variables!)}
-              />
-            </div>
-          ) : null}
-          {interruptState?.status === 'error' && interruptState.variables ? (
-            <div className="border-b border-separator px-6 py-3">
+          </div>
+          <ChangeStatus changes={archive.changes} state={archiveState} refresh={thread.refetch} />
+          <ChangeStatus
+            changes={interrupt.changes}
+            state={interruptState}
+            refresh={dashboard.refetch}
+            refused={
               <InlineAlert
                 message={timelineCopy.stopFailed}
-                onRetry={() => interrupt.mutate(interruptState.variables!)}
+                onRetry={disconnected ? undefined : stop?.onStop}
               />
-            </div>
-          ) : null}
-          {failedTurn?.error?.presentation ? (
-            <div className="border-b border-separator px-6 py-3">
-              <OwnerRunError presentation={failedTurn.error.presentation} />
-            </div>
-          ) : failedTurnMessage ? (
-            <div className="border-b border-separator px-6 py-3">
-              <InlineAlert message={failedTurnMessage} />
-            </div>
-          ) : null}
-
-          <div className="bg-layer-1">
-            <div ref={setChromeHost} className="mx-auto w-full max-w-[760px] px-6" />
-          </div>
+            }
+          />
+          <EarlierChanges changes={send.changes} home={threadHome(workspaceId, threadId)} />
           <div className="min-h-0 flex-1 overflow-y-auto" data-timeline-scroll>
             <div className="mx-auto w-full max-w-[760px] px-6 pb-4">
               {dashboard.isError && !dashboardAdmitted ? (
@@ -735,6 +554,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   threadId={threadId}
                   readOnly={disconnected}
                   mentionDeliveries={taskMentionDeliveries}
+                  parentGoalName={parentGoalName}
                   focusTurnId={turnIdFromSearch(new URLSearchParams(location.search))}
                   focusItemId={new URLSearchParams(location.search).get('item')}
                   anchor={windowAnchor}
@@ -778,22 +598,76 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                       { replace: true }
                     );
                   }}
-                  emptyTitle={mode === 'task' ? 'This task has no activity yet' : 'No messages yet'}
+                  emptyTitle={record ? 'No work recorded yet.' : undefined}
                   panelHost={panelHost}
-                  lens={lens}
-                  onLensChange={chooseLens}
                   mode={mode}
-                  stopPending={interruptState?.status === 'pending'}
+                  stopPending={held(interruptState)}
                   onOpen={(href) =>
                     navigate(href, {
                       replace: historyModeForHref(location.pathname, href) === 'replace',
                     })
                   }
-                  onFollowUp={focusComposerMessage}
+                  onFollowUp={record ? undefined : focusComposerMessage}
                   followUpUnavailableReason={composerDisabledReason}
                   sheets={sheets}
                   updatesHost={updatesHost}
                   chromeHost={chromeHost}
+                  renderMenu={(inspect, help, markAll) => (
+                    <Menu
+                      triggerRef={moreButtonRef}
+                      icon="more"
+                      label="More"
+                      items={[
+                        {
+                          id: 'rename',
+                          label: 'Rename thread',
+                          icon: 'edit',
+                          isDisabled: held(renameState),
+                        },
+                        ...(markAll
+                          ? [{ id: 'read', label: 'Mark read', isDisabled: markAll.pending }]
+                          : []),
+                        {
+                          id: 'archive',
+                          label: 'Archive thread',
+                          icon: 'archive',
+                          isDisabled: held(archiveState) || thread.data?.status === 'archived',
+                        },
+                        {
+                          id: 'inspect',
+                          label: 'Details of the run',
+                          isDisabled: !latestTurn,
+                          description: triggerName
+                            ? `Triggered by ${triggerName}${trigger?.kind === 'user' && trigger.id === dashboard.data?.viewerUserId ? ' (You)' : ''}`
+                            : undefined,
+                        },
+                        {
+                          id: 'help',
+                          label: 'Keyboard help',
+                          icon: 'keyboard',
+                          shortcut: 'Ctrl+Shift+5',
+                        },
+                      ]}
+                      onAction={(key) => {
+                        if (key === 'rename') {
+                          if (renameState) rename.changes.dismiss(renameState.key);
+                          setRenameDrafts((drafts) => [
+                            ...drafts.filter(
+                              (draft) =>
+                                draft.workspaceId !== workspaceId || draft.threadId !== threadId
+                            ),
+                            { workspaceId, threadId, name: title },
+                          ]);
+                        } else if (key === 'read') markAll?.run();
+                        else if (key === 'archive') {
+                          if (supportsCascadePreview) setArchiveConfirmOpen(true);
+                          else archive.mutate({ workspaceId, threadId });
+                        } else if (key === 'inspect' && latestTurn)
+                          inspect(latestTurn.id, moreButtonRef.current);
+                        else if (key === 'help') help();
+                      }}
+                    />
+                  )}
                 />
               )}
             </div>
@@ -801,43 +675,26 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
 
           <div ref={setUpdatesHost} data-new-updates-dock="bar" className="flex justify-center" />
 
-          <div
-            ref={setComposerDock}
-            data-composer-dock="true"
-            className="max-h-[50%] shrink-0 overflow-y-auto border-t border-separator bg-layer-1 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:pt-3"
-          >
+          <div ref={setComposerDock} data-composer-dock="true" className="shrink-0 bg-canvas py-1">
             <div className="mx-auto w-full max-w-[760px] px-2 sm:px-6">
-              {submission?.status === 'pending' ? <SendPending /> : null}
-              {submission?.status === 'error' ? (
-                cancelledRequestId ? (
-                  <p role="alert" className="mb-2 text-xs font-medium text-negative-fg">
-                    {timelineCopy.runStopped}
-                  </p>
-                ) : (
-                  <SendFailure
-                    error={submission.error}
-                    targetRef={submission.variables?.draft.targetRef}
-                    requestId={submission.variables?.draft.requestId}
-                    onRetry={
-                      submissionFailureKind === 'unknown'
-                        ? () => {
-                            const draft = submission.variables?.draft;
-                            if (draft) void submitConversation(draft);
-                          }
-                        : newTurnHeld
-                          ? undefined
-                          : () => {
-                              submitCurrentComposerDraft();
-                            }
-                    }
-                    onEdit={() => {
-                      document
-                        .querySelector<HTMLTextAreaElement>('textarea[name="message"], textarea')
-                        ?.focus();
-                    }}
-                  />
-                )
-              ) : null}
+              {submission?.phase === 'sending' ? <SendPending /> : null}
+              <ChangeStatus
+                changes={send.changes}
+                state={send.changes.get(voiceKey(workspaceId, threadId))}
+                refused={null}
+              />
+              <SendFailure
+                changes={send.changes}
+                state={submission}
+                refresh={() =>
+                  Promise.all([
+                    dashboard.refetch({ throwOnError: true }),
+                    targets.refetch({ throwOnError: true }),
+                    refreshActiveTimeline(queryClient, workspaceId, threadId),
+                  ])
+                }
+                onEdit={focusComposerMessage}
+              />
               {hasCandidateInput && unfinishedSubmission ? (
                 <p role="status" className="mb-2 text-sm text-fg-muted">
                   {timelineCopy.candidateNotAdded}
@@ -849,10 +706,19 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   onRetry={candidateContextMatches ? () => void candidate.refetch() : undefined}
                 />
               ) : null}
-              {mode === 'chat' && !isGoalConversation ? (
-                <AssistantGuidance catalog={targets.data} />
-              ) : null}
-              {candidateLoading ? (
+              {!thread.data ? (
+                <InlineAlert
+                  message="Couldn't load this thread."
+                  onRetry={() => void thread.refetch()}
+                />
+              ) : record ? (
+                <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 py-1 text-sm text-fg-muted">
+                  <p>This is a record of work OpenKit did. You can read it, but not reply here.</p>
+                  <Button size="sm" variant="secondary" onPress={() => navigate('/new')}>
+                    New conversation
+                  </Button>
+                </div>
+              ) : candidateLoading ? (
                 <p role="status" className="text-sm text-fg-muted">
                   Checking the selected candidate.
                 </p>
@@ -865,30 +731,20 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                   placeholder={mode === 'task' ? 'Message the worker…' : 'Message the Assistant…'}
                   draftKey={draftKey}
                   initialDraft={
-                    submission?.status === 'success'
-                      ? {
-                          targetRef: submission.variables?.draft.targetRef,
-                          logicalModelId: submission.variables?.draft.logicalModelId,
-                          ...candidateDraft,
-                        }
-                      : (seededComposerDraft(submission?.variables?.draft, draftKey) ??
-                        candidateDraft)
+                    draft ??
+                    (submission?.selection
+                      ? { ...submission.selection, ...candidateDraft }
+                      : candidateDraft)
                   }
-                  isSubmitting={submission?.status === 'pending'}
+                  frozen={held(submission)}
+                  isSubmitting={submission?.phase === 'sending'}
+                  onDiscard={() => send.changes.dismiss(draftKey)}
                   lastAdmittedEffort={
                     dashboard.data?.turns.findLast((turn) => turn.reasoningEffort !== undefined)
                       ?.reasoningEffort
                   }
-                  cancelledRequestId={cancelledRequestId}
-                  frozenRequestId={
-                    submissionFailureKind === 'unknown'
-                      ? submission?.variables?.draft.requestId
-                      : (exactRetryRequestId ?? undefined)
-                  }
                   completedRequestId={
-                    submission?.status === 'success'
-                      ? submission.variables?.draft.requestId
-                      : undefined
+                    submission?.phase === 'confirmed' ? submission.requestId : undefined
                   }
                   targetCatalog={
                     taskDefaultTarget && targets.data
@@ -907,7 +763,10 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                     version: artifact.version,
                     label: artifact.title,
                   }))}
-                  variant={mode === 'chat' && !isGoalConversation ? 'assistant' : undefined}
+                  variant={assistantChat ? 'assistant' : undefined}
+                  assistantNotice={
+                    privateAssistant ? <MissingModel unavailable={!!missingModel} /> : undefined
+                  }
                   workerEnvironments={workerEnvironments}
                   disabledReason={composerDisabledReason}
                   voice={composerVoice({
@@ -920,25 +779,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
                         : targets.data,
                   })}
                   onSubmit={submitConversation}
-                  phoneRun={
-                    phone && activeTurn
-                      ? {
-                          stop: {
-                            label: timelineCopy.stopRun,
-                            pending: interruptState?.status === 'pending',
-                            consequence: timelineCopy.stopConsequence,
-                            waitReason: `${timelineCopy.stopping} ${timelineCopy.waitForStop}`,
-                            onStop: () => {
-                              interrupt.mutate({
-                                workspaceId: workspaceId ?? '',
-                                threadId,
-                                turnId: activeTurn.id,
-                              });
-                            },
-                          },
-                        }
-                      : undefined
-                  }
+                  phoneRun={phone && stop ? { stop } : undefined}
                 />
               )}
             </div>
@@ -963,7 +804,7 @@ export function ThreadScreen({ mode }: ThreadScreenProps) {
               </Button>
               <Button
                 variant="negative"
-                isDisabled={!workspaceId || archiveState?.status === 'pending'}
+                isDisabled={!workspaceId || held(archiveState)}
                 onPress={() => {
                   archive.mutate({
                     workspaceId: workspaceId ?? '',

@@ -11,6 +11,7 @@ import type {
 import {
   ApplyAdministrationConfigurationResponseSchema,
   ConfigurationCandidateArtifactSchema,
+  sameConfigReadSet,
   WorkerEnvironmentAuthoredCandidateArtifactSchema,
   WorkerEnvironmentPrepareInputSchema,
   WorkerEnvironmentResolvedCandidateArtifactSchema,
@@ -42,13 +43,17 @@ import {
   TextAreaField,
   useObservedQuery,
 } from '../../primitives';
+import { InvitePerson } from '../account/InvitePerson';
+import { workspaceOfferText } from '../account/workspace-offer-label';
 import {
   callerQuickChatWorkspace,
   chatKeys,
+  resetWorkerEnvironments,
   useCurrentWorkspaceId,
   useThreadDashboard,
   useThreadItems,
   useThreads,
+  useWorkerEnvironments,
   useWorkspaceSummaries,
   useWorkspaces,
 } from '../chat/data';
@@ -56,6 +61,7 @@ import { ThreadStream } from '../chat/ThreadStream';
 import { timelineCopy } from '../chat/timeline/copy';
 import { OwnerRunError, recordedFailureText } from '../chat/timeline/owner-error';
 import { selectAgentProfile } from '../chat/timeline/profiles';
+import { timelineKey } from '../chat/timeline/window';
 import { useWorkspaceStore } from '../workspace-store';
 import {
   AdministrationConfigurationReview,
@@ -75,8 +81,6 @@ const administrationKeys = {
       candidate.artifactVersion,
       candidate.contentDigest,
     ] as const,
-  environments: (workspaceId: string) =>
-    ['settings', 'administration', 'worker-environments', workspaceId] as const,
 };
 
 interface PreparedCandidate {
@@ -125,24 +129,27 @@ function AdministratorWorkspaces() {
         </p>
       </div>
       <Card>
-        {foreign.map((item) => (
-          <ListRow key={item.workspace.id}>
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-sm font-bold text-fg-strong">{item.workspace.name}</p>
-              <p className="truncate text-xs text-fg-muted">Owner {item.ownerUserId}</p>
-            </div>
-            <Button
-              variant="secondary"
-              aria-label={`Open ${item.workspace.name} owned by ${item.ownerUserId}`}
-              onPress={() => {
-                setWorkspaceId(item.workspace.id);
-                navigate('/new');
-              }}
-            >
-              Open
-            </Button>
-          </ListRow>
-        ))}
+        {foreign.map((item) => {
+          const label = workspaceOfferText(item.workspace.name, item.workspace.id);
+          return (
+            <ListRow key={item.workspace.id}>
+              <div className="min-w-0 flex-1">
+                <p className="wrap-anywhere text-sm font-bold text-fg-strong">{label}</p>
+                <p className="truncate text-xs text-fg-muted">Owner {item.ownerUserId}</p>
+              </div>
+              <Button
+                variant="secondary"
+                aria-label={`Open ${label} owned by ${item.ownerUserId}`}
+                onPress={() => {
+                  setWorkspaceId(item.workspace.id);
+                  navigate('/new');
+                }}
+              >
+                Open
+              </Button>
+            </ListRow>
+          );
+        })}
       </Card>
     </section>
   );
@@ -300,7 +307,7 @@ export function AdministrationScreen() {
       setInput('');
       const receiver = [response.receivingWorkspaceId, response.receivingThreadId] as const;
       void queryClient.invalidateQueries({ queryKey: chatKeys.items(...receiver) });
-      void queryClient.invalidateQueries({ queryKey: ['thread-timeline', ...receiver] });
+      void queryClient.invalidateQueries({ queryKey: timelineKey(...receiver) });
       void queryClient.invalidateQueries({ queryKey: chatKeys.threads(receiver[0]) });
       // The request stays pending until the page knows whether its Turn still runs.
       return queryClient.invalidateQueries({ queryKey: chatKeys.dashboard(...receiver) });
@@ -342,7 +349,15 @@ export function AdministrationScreen() {
       <PageHeader
         eyebrow="Administration"
         title="Administration"
-        subtitle="Use a private administrator conversation to prepare technical changes, then inspect the retained Sandboxes for the selected Workspace."
+        subtitle="Invite people, prepare changes in a private conversation, or inspect Sandboxes."
+        actions={
+          access.isFetchedAfterMount && access.data && !denied ? (
+            <InvitePerson
+              workspaces={summaries.data ?? []}
+              checkAccess={currentAccess ? undefined : () => void access.refetch()}
+            />
+          ) : null
+        }
       />
       {!access.isFetchedAfterMount || access.isPending ? (
         <Skeleton lines={7} />
@@ -393,6 +408,7 @@ export function AdministrationScreen() {
                 administrationThread.isSuccess ? (
                   <Card className="max-h-[420px] overflow-y-auto">
                     <ThreadStream
+                      hostFailureTurnId={failedTurn?.id}
                       workspaceId={quickChat.id}
                       threadId={threadId}
                       readOnly={connection.failed}
@@ -518,15 +534,7 @@ function WorkerEnvironmentSection({
 }) {
   const client = useCoreClient();
   const queryClient = useQueryClient();
-  const environments = useQuery({
-    queryKey: administrationKeys.environments(workspaceId ?? ''),
-    queryFn: () =>
-      client.operations['worker-environment.list']({
-        workspaceId: workspaceId as string,
-        ...{ limit: 100 },
-      }),
-    enabled: Boolean(workspaceId),
-  });
+  const environments = useWorkerEnvironments(workspaceId);
   const purge = useMutation({
     mutationKey: ['settings', 'administration', 'purge-worker-environment', workspaceId],
     mutationFn: (input: { environment: WorkerEnvironmentSummary; requestId: string }) =>
@@ -555,9 +563,7 @@ function WorkerEnvironmentSection({
         });
         setInspectedStorageRef(null);
       }
-      void queryClient.invalidateQueries({
-        queryKey: administrationKeys.environments(workspaceId ?? ''),
-      });
+      resetWorkerEnvironments(queryClient, workspaceId);
     },
   });
   const [inspectedStorageRef, setInspectedStorageRef] = useState<string | null>(null);
@@ -587,7 +593,7 @@ function WorkerEnvironmentSection({
   useEffect(() => {
     if (!shownStatus || statusRetained || !inspectedStorageRef) return;
     void queryClient.invalidateQueries({
-      queryKey: administrationKeys.environments(workspaceId ?? ''),
+      queryKey: chatKeys.workerEnvironments(workspaceId ?? ''),
     });
     if (
       shownStatus.storage.state !== 'unknown' &&
@@ -834,10 +840,10 @@ function EnvironmentPreparation({
     agentConfig.data.key.instanceId === selectedAgentId &&
     agentConfig.data.selectedRevision &&
     !agentConfig.data.selectedRevision.removed &&
-    agentConfig.data.currentRevisionId
+    agentConfig.data.readSet.expectedRevision
       ? {
-          expectedRevision: agentConfig.data.currentRevisionId,
-          targetGeneration: agentConfig.data.targetGeneration,
+          ...agentConfig.data.readSet,
+          expectedRevision: agentConfig.data.readSet.expectedRevision,
         }
       : null;
   const replaceNow =
@@ -1316,9 +1322,7 @@ function PreparedCandidateReview({
         queryKey: ['settings', 'administration', 'agent-config'],
       });
       if (result.replaceNow) {
-        void queryClient.invalidateQueries({
-          queryKey: administrationKeys.environments(result.replaceNow.workspaceId),
-        });
+        resetWorkerEnvironments(queryClient, result.replaceNow.workspaceId);
       }
     },
   });
@@ -1848,8 +1852,7 @@ function prepareRequest(
 
 function candidateMatchesInput(candidate: EnvironmentCandidate, input: PrepareInput): boolean {
   return (
-    candidate.details.configuration.expectedRevision === input.configuration.expectedRevision &&
-    candidate.details.configuration.targetGeneration === input.configuration.targetGeneration &&
+    sameConfigReadSet(candidate.details.configuration, input.configuration) &&
     candidate.details.target.agentId === input.target.agentId &&
     JSON.stringify(candidate.details.replaceNow) === JSON.stringify(input.replaceNow)
   );
@@ -1858,8 +1861,7 @@ function candidateMatchesInput(candidate: EnvironmentCandidate, input: PrepareIn
 function samePrepareInput(left: PrepareInput, right: PrepareInput): boolean {
   return (
     left.administrationThreadId === right.administrationThreadId &&
-    left.configuration.expectedRevision === right.configuration.expectedRevision &&
-    left.configuration.targetGeneration === right.configuration.targetGeneration &&
+    sameConfigReadSet(left.configuration, right.configuration) &&
     left.target.agentId === right.target.agentId &&
     JSON.stringify(left.declaration) === JSON.stringify(right.declaration) &&
     JSON.stringify(left.replaceNow) === JSON.stringify(right.replaceNow)

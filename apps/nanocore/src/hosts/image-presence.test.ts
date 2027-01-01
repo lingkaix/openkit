@@ -1,6 +1,4 @@
 // openkit-test-platform: posix
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import {
@@ -10,12 +8,14 @@ import {
   HostImagePresenceResultSchema,
   type HostObjectStatus,
 } from '@openkit/worker-protocol';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { createWorkerEnvironmentRuntimeEffects } from '../runtime/worker-environment-runtime-effects.js';
-import { prepareDatabases } from '../storage/boot-preparation.js';
-import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
+import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
+import {
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+} from '../storage/core-write-entry.js';
 import { deadlineFromTimeoutMs } from '../storage/core-write-time.js';
 import { sealDataRootBackup } from '../workspace/data-root-backup.js';
 import { captureDataRoot } from '../workspace/data-root-capture.js';
@@ -25,17 +25,18 @@ import {
   readNanoHostDesiredSetOffMain,
 } from './nanohost-desired-objects-storage-ops.js';
 import { workerEnvironmentEffectRequestId } from './nanohost-effect-identity.js';
-import { mutateNanoHostRuntimeTargetOffMain } from './nanohost-lifecycle.js';
-import { createNanoHostObjectExchange } from './nanohost-object-exchange.js';
+import {
+  answeringHost,
+  closeImageHosts,
+  connectedHost,
+  digest,
+  imageHostRoot,
+  noAnswer,
+  targetId,
+} from './test-support/image-host.js';
 
-const roots: string[] = [];
-afterEach(async () => {
-  await shutdownAllCoreStorageClients();
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
-});
+afterEach(closeImageHosts);
 
-const targetId = 'archive-peer';
-const digest = `sha256:${'f'.repeat(64)}`;
 const presence = (objectId: string) => ({
   targetId,
   objectId,
@@ -50,84 +51,6 @@ const answer = (id: string): HostObjectStatus => ({
   result: { digest, presence: 'present' },
 });
 
-async function setup(loss?: AbortSignal) {
-  const root = mkdtempSync(join(tmpdir(), 'openkit-presence-'));
-  roots.push(root);
-  const dataRoot = join(root, 'source');
-  await prepareDatabases(dataRoot, {
-    freshInitialization: true,
-    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
-  });
-  const owner = { targetId, identityId: targetId, deploymentId: allocateEntityId('dep') };
-  const physicalEpoch = allocateEntityId('hepoch');
-  const receiptStoreId = 'e'.repeat(64);
-  let generation = 0;
-  let connection = {};
-  let seq = 0;
-  let appliedRevision = 0;
-  const session = () => ({ physicalEpoch, receiptStoreId, connectionGeneration: generation });
-  const readiness = () => ({ ...owner, ...session(), connectionId: `conn_${generation}` });
-  const connect = async () => {
-    generation++;
-    connection = {};
-    seq = 0;
-    const observedAt = new Date().toISOString();
-    await mutateNanoHostRuntimeTargetOffMain(dataRoot, { kind: 'allocate', ...owner, observedAt });
-    await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
-      kind: 'ready',
-      ...owner,
-      ...session(),
-      observedAt,
-      ready: true,
-      slotCount: 1,
-      hostSequence: generation,
-      freshEmpty: true,
-      predecessorFenced: true,
-      liveSandboxes: [],
-      liveMounts: [],
-    });
-  };
-  const exchange = createNanoHostObjectExchange({
-    now: () => new Date().toISOString(),
-    requireExchangeReadiness: readiness,
-    readCurrentReadiness: readiness,
-    ...(loss && {
-      readCurrentReadiness: () => (loss.aborted ? null : readiness()),
-      readHostLease: (target: string) =>
-        target === targetId ? { physicalEpoch, loss } : undefined,
-    }),
-    readFallbackTargetId: () => targetId,
-    readNativeStorage: () => undefined,
-    readCoreDb: () => ({ dataRoot }),
-    onReport: () => {},
-    readSettledPreparedImage: async () => null,
-    settlePreparedImage: async () => {
-      throw new Error('Unexpected prepared image settlement');
-    },
-  });
-  const sync = async (...objects: HostObjectStatus[]) => {
-    const reply = await exchange.exchange(
-      connection,
-      Buffer.from(
-        JSON.stringify({
-          schemaVersion: 1,
-          session: session(),
-          seq: ++seq,
-          appliedRevision,
-          health: { status: 'healthy', ownerReviewLagMs: 0 },
-          objects,
-        })
-      )
-    );
-    appliedRevision = reply.revision;
-    return reply.objects;
-  };
-  const read = (id: string) => exchange.readDesiredObject(targetId, id);
-  await connect();
-  await sync();
-  return { root, dataRoot, exchange, sync, connect, read, readiness };
-}
-
 // A-EVO-83 and FORMAT-02. Preserve the closed set recognized before the presence operation.
 const earlierImage = z.discriminatedUnion('operation', [
   HostImageAcquireSpecSchema,
@@ -136,7 +59,7 @@ const earlierImage = z.discriminatedUnion('operation', [
 ]);
 
 it('keeps earlier rows and requires the matching reader from the first presence write through Forget and whole-root restore', async () => {
-  const { root, dataRoot, exchange, sync, read } = await setup();
+  const { root, dataRoot, exchange, sync, read } = await connectedHost();
   const oldId = 'a'.repeat(64);
   await exchange.admitImageObject({
     targetId,
@@ -183,8 +106,7 @@ it('keeps earlier rows and requires the matching reader from the first presence 
   expect(old?.specDigest).toBe(prior?.specDigest);
   await shutdownAllCoreStorageClients();
   const backupRoot = join(root, 'backup');
-  const destination = mkdtempSync(join(tmpdir(), 'openkit-presence-restore-'));
-  roots.push(destination);
+  const destination = imageHostRoot();
   const restored = join(destination, 'restored');
   const captured = await captureDataRoot({ dataRoot, backupRoot, earlier: null, isHeld: true });
   await sealDataRootBackup({
@@ -204,7 +126,7 @@ it('keeps earlier rows and requires the matching reader from the first presence 
 });
 
 it('requires a fresh synchronized connection through acknowledged Forget and rejects replay in the next generation', async () => {
-  const { exchange, sync, connect, read } = await setup();
+  const { exchange, sync, connect, read } = await connectedHost();
   const id = 'd'.repeat(64);
   const running = exchange.runImageObject(presence(id));
   const refusal = expect(running).rejects.toMatchObject({ code: 'recovery_required' });
@@ -231,7 +153,7 @@ it('requires a fresh synchronized connection through acknowledged Forget and rej
 });
 
 it('withdraws a delivered probe after cancellation and never uses a late answer as an acquisition', async () => {
-  const { exchange, sync, read } = await setup();
+  const { exchange, sync, read } = await connectedHost();
   const id = '1'.repeat(64);
   const stop = new AbortController();
   const running = exchange.runImageObject({ ...presence(id), signal: stop.signal });
@@ -251,7 +173,7 @@ it('withdraws a delivered probe after cancellation and never uses a late answer 
 });
 
 it('rejects malformed read results and prepared metadata for a presence query', async () => {
-  const { exchange, read } = await setup();
+  const { exchange, read } = await connectedHost();
   const id = '2'.repeat(64);
   for (const result of [
     { digest },
@@ -271,7 +193,7 @@ it('rejects malformed read results and prepared metadata for a presence query', 
 });
 
 it('accepts a prepared identity on acquire and refuses it on presence before any write', async () => {
-  const { exchange, read } = await setup();
+  const { exchange, read } = await connectedHost();
   const prepared = {
     operation: 'image.acquire',
     authoredArtifactId: 'ar_00000000-0000-7ce7-b2d8-9d02176fb5b5',
@@ -307,7 +229,7 @@ it.each(['lost before delivery', 'lost after delivery', 'caller stopped'] as con
   async (scenario) => {
     const loss = new AbortController();
     const stop = new AbortController();
-    const { exchange, sync, read, readiness } = await setup(loss.signal);
+    const { exchange, sync, read, readiness } = await connectedHost(loss.signal);
     const id = '5'.repeat(64);
     const request = presence(id);
     const session = readiness();
@@ -357,7 +279,7 @@ for (const operation of ['image.acquire', 'image.inspect', 'storage.inspect'] as
   it.each(['unsent', 'queued'] as const)(
     `withdraws %s Worker preparation for ${operation}`,
     async (stage) => {
-      const { exchange, sync, read } = await setup();
+      const { exchange, sync, read } = await connectedHost();
       const effects = createWorkerEnvironmentRuntimeEffects({
         objectExchange: {
           ...exchange,
@@ -420,3 +342,176 @@ for (const operation of ['image.acquire', 'image.inspect', 'storage.inspect'] as
     }
   );
 }
+
+// A-FLT-95/96. An inspection has two requests to the Host, and each has one identity for good.
+/** The two requests of one inspection over the real exchange. `before` may throw instead of a request, `after` instead of its answer. */
+async function inspecting() {
+  const parts = await connectedHost();
+  const host = answeringHost(parts);
+  const fault = { before: '', after: '' };
+  const { inspectImage } = createWorkerEnvironmentRuntimeEffects(
+    {
+      objectExchange: {
+        ...parts.exchange,
+        runImageObject: async (request) => {
+          if (request.operation === fault.before) throw noAnswer();
+          const answered = await parts.exchange.runImageObject(request);
+          if (request.operation === fault.after) throw noAnswer();
+          return answered;
+        },
+      },
+    },
+    { imageAnswerMs: 10_000 }
+  );
+  const inspect = (imageDigest = digest, answerDeadline?: AbortSignal) =>
+    host.work(
+      inspectImage({
+        ...{ authorize: () => true, requestId: 'preparation', imageDigest, signal: undefined },
+        answerDeadline,
+      })
+    );
+  return { ...parts, fault, host, inspect };
+}
+
+it.each([
+  ['asks for the inspection', { before: 'image.inspect' }, ['acquire']],
+  ['has the inspection', { after: 'image.inspect' }, ['acquire', 'inspect']],
+] as const)(
+  'goes on with what the Host already did when storage gives no answer as Core %s',
+  async (_step, stop, done) => {
+    for (const dropped of [false, true]) {
+      const { fault, host, inspect, read } = await inspecting();
+      Object.assign(fault, stop);
+      await expect(inspect()).rejects.toMatchObject({ code: 'busy' });
+      expect(host.asked).toEqual(done);
+      // The stored request stays the same proof after the Host dropped the object.
+      if (dropped) await host.forgets();
+      const image = workerEnvironmentEffectRequestId('preparation', 'image.acquire');
+      const before = await read(image);
+      expect(before).toMatchObject({ want: 'forget', lastStatus: { phase: 'succeeded' } });
+
+      Object.assign(fault, { before: '', after: '' });
+      await expect(inspect()).resolves.toMatchObject({ imageDigest: digest });
+      // The Host does each part once, and what it has done stays as it was stored.
+      expect(host.asked).toEqual(['acquire', 'inspect']);
+      expect(await read(image)).toMatchObject({
+        ...{
+          want: 'forget',
+          desiredRevision: before?.desiredRevision,
+          settledAt: before?.settledAt,
+        },
+        lastStatus: before?.lastStatus,
+      });
+    }
+  }
+);
+
+it.each(['storage gives no answer', 'the Host is silent'] as const)(
+  'says in the error of a late image whether %s',
+  async (reason) => {
+    // A-FLT-39: the end of the time alone says nothing about storage, and storage nothing about the Host.
+    const { dataRoot, exchange, host, read } = await inspecting();
+    const id = workerEnvironmentEffectRequestId('preparation', 'image.acquire');
+    const { inspectImage } = createWorkerEnvironmentRuntimeEffects(
+      { objectExchange: exchange },
+      { imageAnswerMs: 2_000 }
+    );
+    const input = { authorize: () => true, requestId: 'preparation', imageDigest: digest };
+    const late = inspectImage({ ...input, signal: undefined }).catch((error: unknown) => error);
+    let waits = true;
+    void late.then(() => {
+      waits = false;
+    });
+    await expect.poll(() => read(id)).toMatchObject({ want: 'run' });
+    await host.exchange();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    if (reason === 'storage gives no answer') {
+      // Core stores that the Host has the image, and then cannot read it.
+      let failed = 0;
+      const client = getCoreStorageClient(dataRoot);
+      const ordinary = client.read.bind(client);
+      vi.spyOn(client, 'read').mockImplementation((async (...args: Parameters<typeof ordinary>) => {
+        if (args[1].op === 'hosts.desired-objects.get') {
+          failed += 1;
+          throw noAnswer();
+        }
+        return ordinary(...args);
+      }) as typeof client.read);
+      await host.exchange();
+      await expect.poll(() => failed).toBeGreaterThan(0);
+    }
+    expect(waits).toBe(true);
+    const causes: unknown[] = [];
+    for (let error = await late; error instanceof Error; error = error.cause) causes.push(error);
+    vi.restoreAllMocks();
+    expect(causes.length).toBeGreaterThan(0);
+    expect(causes.some((cause) => cause instanceof ControlStoreWorkerError)).toBe(
+      reason === 'storage gives no answer'
+    );
+  }
+);
+
+it('waits for the same request when the image is still on its way', async () => {
+  const { exchange, host, read } = await inspecting();
+  const id = workerEnvironmentEffectRequestId('preparation', 'image.acquire');
+  host.holds = 'acquire';
+  const { inspectImage } = createWorkerEnvironmentRuntimeEffects({ objectExchange: exchange });
+  const stop = new AbortController();
+  const input = { authorize: () => true, requestId: 'preparation', imageDigest: digest };
+  const first = inspectImage({ ...input, signal: stop.signal });
+  void first.catch(() => {});
+  await expect.poll(() => read(id)).toMatchObject({ want: 'run' });
+  await host.exchange();
+  await host.exchange();
+  expect(await read(id)).toMatchObject({ contactLevel: 2, lastStatus: { phase: 'queued' } });
+  stop.abort(new Error('Core stops'));
+  await expect(first).rejects.toThrow();
+  expect(await read(id)).toMatchObject({ want: 'run' });
+
+  const second = inspectImage({ ...input, signal: undefined });
+  host.holds = undefined;
+  await expect(host.work(second)).resolves.toMatchObject({ imageDigest: digest });
+  expect(host.asked).toEqual(['acquire', 'inspect']);
+});
+
+it('does not take what the Host did for one image as the answer for another one', async () => {
+  const { host, inspect } = await inspecting();
+  await inspect();
+  await expect(inspect(`sha256:${'0'.repeat(64)}`)).rejects.toThrow();
+  expect(host.asked).toEqual(['acquire', 'inspect']);
+});
+
+it('still uses what is stored after the time for the image, and asks for nothing new then', async () => {
+  // A-FLT-39, A-FLT-57
+  const over = () => AbortSignal.abort(new DOMException('The time is over.', 'TimeoutError'));
+  const complete = await inspecting();
+  complete.fault.after = 'image.inspect';
+  await expect(complete.inspect()).rejects.toMatchObject({ code: 'busy' });
+  complete.fault.after = '';
+  await expect(complete.inspect(digest, over())).resolves.toMatchObject({ imageDigest: digest });
+  expect(complete.host.asked).toEqual(['acquire', 'inspect']);
+
+  const half = await inspecting();
+  half.fault.before = 'image.inspect';
+  await expect(half.inspect()).rejects.toMatchObject({ code: 'busy' });
+  half.fault.before = '';
+  await expect(half.inspect(digest, over())).rejects.toMatchObject({
+    cause: { name: 'TimeoutError' },
+  });
+  await half.host.forgets();
+  expect(half.host.asked).toEqual(['acquire']);
+  const inspection = workerEnvironmentEffectRequestId('preparation', 'image.inspect');
+  expect(await half.read(inspection)).toBeNull();
+});
+
+it('does not take what an earlier process of the Host did as something that the present one has', async () => {
+  // A-FLT-95
+  const { fault, host, inspect, replaceProcess } = await inspecting();
+  fault.before = 'image.inspect';
+  await expect(inspect()).rejects.toMatchObject({ code: 'busy' });
+  await replaceProcess();
+  fault.before = '';
+  await expect(inspect()).rejects.toMatchObject({ code: 'recovery_required' });
+  await host.forgets();
+  expect(host.asked).toEqual(['acquire']);
+});

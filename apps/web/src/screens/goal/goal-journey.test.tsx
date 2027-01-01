@@ -1,5 +1,4 @@
 import type { CoreClient } from '@openkit/core-client';
-import type { GoalView } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -12,6 +11,8 @@ import {
   firstAssignment,
   selectedCard,
 } from '../../test/goal-fixtures';
+import { repeatChange, unknownOutcome } from '../../test/sent-change';
+import type { GoalView } from './data';
 import { GoalScreen } from './GoalScreen';
 
 vi.mock('../../app/core-client', async (original) => ({
@@ -273,18 +274,51 @@ it('creates one Goal with the origin Thread and retries the same command identit
     tasks: [],
     requests: [],
   } as unknown as ReturnType<typeof view>);
-  operations['goal.create'].mockRejectedValueOnce(new Error('Unknown transport result'));
+  operations['goal.create'].mockRejectedValueOnce(new TypeError('Unknown transport result'));
   const user = userEvent.setup();
   await user.type(await screen.findByRole('textbox', { name: 'Goal intent' }), 'Review a design');
   await user.click(screen.getByRole('button', { name: 'Create Goal' }));
   await waitFor(() => expect(operations['goal.create']).toHaveBeenCalledOnce());
-  await user.click(await screen.findByRole('button', { name: /try again/i }));
+  await screen.findByText(unknownOutcome.goal);
+  const first = structuredClone(operations['goal.create'].mock.calls[0]!);
+  expect(first[0].requestId).toEqual(expect.any(String));
+  await repeatChange(user);
   await waitFor(() => expect(operations['goal.create']).toHaveBeenCalledTimes(2));
-  expect(operations['goal.create'].mock.calls[0]![0]).toEqual(
-    operations['goal.create'].mock.calls[1]![0]
-  );
-  expect(operations['goal.create'].mock.calls[0]![0]).toMatchObject({
+  expect(operations['goal.create'].mock.calls[1]).toEqual(first);
+  expect(first[0]).toMatchObject({
     originThreadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
     intent: 'Review a design',
   });
+});
+
+it('moves focus to the accepted completion when the decision comes back', async () => {
+  const data = view();
+  const candidate = {
+    intentRevision: 0,
+    intent: data.goal!.intent,
+    evidence: [],
+    acceptedCards: [],
+    unresolvedWork: ['Publication remains'],
+    summary: 'Review release evidence',
+  };
+  const request: (typeof data.requests)[number] = {
+    ...boardRequest(),
+    operation: 'goal.completion.accept',
+    exactIntent: { candidate },
+  };
+  data.requests = [request];
+  const accepted = view();
+  accepted.goal!.disposition = {
+    kind: 'accepted',
+    actorId: data.goal!.responsibleUserId,
+    pendingRequestId: request.requestId,
+    at,
+    candidate,
+  };
+  const operations = mount(data);
+  const accept = await screen.findByRole('button', { name: 'Accept completion' });
+  operations['goal.completion.accept'].mockResolvedValue(accepted);
+  operations['goal.read'].mockResolvedValue(accepted);
+  await userEvent.click(accept);
+  expect(await screen.findByRole('heading', { name: 'Accepted completion' })).toHaveFocus();
 });

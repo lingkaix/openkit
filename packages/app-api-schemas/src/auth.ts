@@ -109,6 +109,35 @@ export type CompleteRegistrationRequest = z.infer<typeof CompleteRegistrationReq
 export const CompleteRegistrationResponseSchema = z.strictObject({ success: z.literal(true) });
 export type CompleteRegistrationResponse = z.infer<typeof CompleteRegistrationResponseSchema>;
 
+/** Body of the unsigned registration lookup. The code is never a URL field. */
+export const RegistrationLookupRequestSchema = z.strictObject({
+  code: RegistrationCodeSchema,
+});
+export type RegistrationLookupRequest = z.infer<typeof RegistrationLookupRequestSchema>;
+
+/** The invited email and the expiry already stored on that invitation. */
+export const RegistrationLookupResponseSchema = z.strictObject({
+  email: z.string().email(),
+  expiresAt: z.string().refine((value) => Number.isFinite(Date.parse(value))),
+});
+export type RegistrationLookupResponse = z.infer<typeof RegistrationLookupResponseSchema>;
+
+/** Unsigned answer for whether open sign-up is enabled. Nothing else. */
+export const RegistrationOpenResponseSchema = z.strictObject({
+  open: z.boolean(),
+});
+export type RegistrationOpenResponse = z.infer<typeof RegistrationOpenResponseSchema>;
+
+/** Name-only profile update. Email is not an input. */
+export const UpdateDisplayNameRequestSchema = z.strictObject({
+  name: HumanDisplayNameInputLimitSchema.trim().min(1),
+});
+export type UpdateDisplayNameRequest = z.infer<typeof UpdateDisplayNameRequestSchema>;
+export const UpdateDisplayNameResponseSchema = z.strictObject({
+  status: z.literal(true),
+});
+export type UpdateDisplayNameResponse = z.infer<typeof UpdateDisplayNameResponseSchema>;
+
 /** Better Auth user payload returned to the browser. */
 export const AuthUserSchema = z
   .object({

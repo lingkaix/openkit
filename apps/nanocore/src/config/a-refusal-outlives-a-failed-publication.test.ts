@@ -15,26 +15,23 @@ afterEach(() => rmSync(dataRoot, { recursive: true, force: true }));
 it('refuses Channels until the whole choice is stored, whether its publication fails or not', async () => {
   const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
   const manager = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
+  const key = {
+    scopeKind: 'workspace',
+    ownerId: workspaceId,
+    kind: 'workspace.settings',
+    instanceId: 'default',
+  } as const;
+  const document = { schemaVersion: 2, agents: [], internalRoles: [], roots: [] };
+  const ref = {
+    revisionId: `sha256:${'a'.repeat(64)}`,
+    documentDigest: `sha256:${'b'.repeat(64)}`,
+  };
   manager.blockChannels(workspaceId);
-  await expect(manager.publishWorkspaceChannels(workspaceId, 'on')).rejects.toThrow();
+  expect(() => manager.publishCommittedConfigRevision(key, document, false, ref)).toThrow();
   expect(manager.isBlockingChannels(workspaceId)).toBe(true);
 
-  manager.publishCommittedConfigRevision(
-    {
-      scopeKind: 'workspace',
-      ownerId: workspaceId,
-      kind: 'workspace.settings',
-      instanceId: 'default',
-    },
-    { schemaVersion: 2, agents: [], internalRoles: [], roots: [] },
-    false,
-    {
-      revisionId: `sha256:${'a'.repeat(64)}`,
-      documentDigest: `sha256:${'b'.repeat(64)}`,
-      workspaceName: 'Work',
-    }
-  );
-  await manager.publishWorkspaceChannels(workspaceId, 'on');
+  manager.publishCommittedConfigRevision(key, document, false, { ...ref, workspaceName: 'Work' });
+  manager.publishCommittedConfigRevision(key, document, false, ref);
   expect(manager.refusesChannels(workspaceId)).toBe(true);
   manager.unblockChannels(workspaceId);
   expect(manager.refusesChannels(workspaceId)).toBe(false);

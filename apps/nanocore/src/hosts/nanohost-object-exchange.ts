@@ -25,6 +25,7 @@ import {
   ControlStoreBusyError,
   ControlStoreNoSpaceError,
 } from '../storage/control-store-config.js';
+import { storageGaveNoAnswer } from '../storage/control-store-errors.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import {
@@ -479,7 +480,9 @@ export interface HostTransferAdmitRequest {
   readonly importPayload?: HostTransferImportPayload | undefined;
   readonly collectChecks?: HostTransferCollectChecks | undefined;
   readonly beforeDelivery?:
-    | (() => void | TransferDeliveryCheck | Promise<void | TransferDeliveryCheck>)
+    | ((
+        onHandoff?: (mark: () => void) => void
+      ) => void | TransferDeliveryCheck | Promise<void | TransferDeliveryCheck>)
     | undefined;
   readonly consumeResult?:
     | ((value: Readonly<Record<string, unknown>>) => Promise<void>)
@@ -764,15 +767,6 @@ export interface NanoHostObjectExchange {
     readonly revision: number;
     readonly objects: readonly HostDesiredObject[];
   }>;
-  /** Reads the latest bounded untracked Host census observation for one target on the current synced session (00:50Z/01:50Z, T25; null until first accepted Sync). */
-  readHostCensus(
-    targetId: string,
-    signal?: AbortSignal
-  ): Promise<{
-    readonly targetId: string;
-    readonly lastSync: StoredHostDesiredSyncCoordinates | null;
-    readonly untrackedObjects: readonly HostObjectStatus[];
-  } | null>;
   /** Awaits a matching status for an object ID, reading SQLite immediately and on each Sync. */
   waitForObjectStatus(
     targetId: string,
@@ -861,19 +855,6 @@ export function createNanoHostObjectExchange(
   const consumers = new Map<HostDesiredObject['kind'], HostObjectStatusConsumer[]>();
   const readyWaiters = new Set<() => void>();
   const commitListeners = new Set<() => void>();
-  const lastCensusByTarget = new Map<
-    string,
-    {
-      readonly targetId: string;
-      readonly lastSync: {
-        readonly epoch: string;
-        readonly generation: number;
-        readonly seq: number;
-        readonly digest: string;
-      };
-      readonly untrackedObjects: readonly HostObjectStatus[];
-    }
-  >();
   const lastAcceptedSyncSessionKeyByTarget = new Map<string, string>();
   const lastPressureByTarget = new Map<string, readonly HostPressureReasonToken[]>();
 
@@ -1153,6 +1134,7 @@ export function createNanoHostObjectExchange(
     const dataRoot = storage?.dataRoot ?? coreDb.dataRoot;
     const deadline = options?.deadline ?? deadlineFromTimeoutMs(EXCHANGE_WRITE_TIMEOUT_MS);
     const tenure = buildHostTenureBinding(effectiveReadiness);
+    let busy: ControlStoreWorkerError | undefined;
     for (;;) {
       if (options?.signal?.aborted || remainingTimeMs(deadline) <= 0) {
         // The Host ends its work at a 409, and the storage is only slow.
@@ -1166,7 +1148,8 @@ export function createNanoHostObjectExchange(
         throw new NanoHostObjectExchangeError(
           409,
           'nanohost_object_write_cancelled',
-          'Desired-object write was cancelled or expired before commit.'
+          'Desired-object write was cancelled or expired before commit.',
+          options?.signal?.aborted ? undefined : { cause: busy }
         );
       }
       try {
@@ -1182,13 +1165,6 @@ export function createNanoHostObjectExchange(
             ...(options?.signal ? { signal: options.signal } : {}),
           }
         );
-        if (result.kind === 'apply-sync') {
-          lastCensusByTarget.set(mutation.targetId, {
-            targetId: mutation.targetId,
-            lastSync: result.lastSync,
-            untrackedObjects: structuredClone(result.untrackedObjects),
-          });
-        }
         notifyDesiredCommit();
         return result;
       } catch (error) {
@@ -1197,6 +1173,7 @@ export function createNanoHostObjectExchange(
           (error.code === 'busy' || error.code === 'unavailable') &&
           error.commit === 'not-committed'
         ) {
+          busy = error;
           const left = remainingTimeMs(deadline);
           if (left > EXCHANGE_TEMPORARY_RETRY_DELAY_MS && !options?.signal?.aborted) {
             await new Promise<void>((resolve) => {
@@ -1371,28 +1348,6 @@ export function createNanoHostObjectExchange(
         { cause: error }
       );
     }
-  }
-
-  async function readHostCensus(
-    targetId: string,
-    _signal?: AbortSignal
-  ): Promise<{
-    readonly targetId: string;
-    readonly lastSync: StoredHostDesiredSyncCoordinates | null;
-    readonly untrackedObjects: readonly HostObjectStatus[];
-  } | null> {
-    const census = lastCensusByTarget.get(targetId);
-    if (!census) return null;
-    const current = resolveReadinessForTarget(targetId);
-    if (
-      current &&
-      current.targetId === targetId &&
-      (census.lastSync.epoch !== current.physicalEpoch ||
-        census.lastSync.generation !== current.connectionGeneration)
-    ) {
-      return null;
-    }
-    return structuredClone(census);
   }
 
   function readTargetPressureTokens(targetId: string): readonly HostPressureReasonToken[] {
@@ -1665,6 +1620,7 @@ export function createNanoHostObjectExchange(
           };
           let reading = false;
           let dirty = false;
+          let unread: unknown;
           const reloadFromCore = () => {
             if (settled) return;
             if (reading) {
@@ -1675,10 +1631,12 @@ export function createNanoHostObjectExchange(
             void readDesiredObject(targetId, objectId, waitSignal)
               .then(
                 (loaded) => {
+                  unread = undefined;
                   if (loaded) onRecord(loaded);
                 },
-                () => {
+                (error: unknown) => {
                   // A writer exit schedules another read when the same file reopens.
+                  if (!waitSignal?.aborted) unread = error;
                 }
               )
               .finally(() => {
@@ -1694,6 +1652,11 @@ export function createNanoHostObjectExchange(
             cleanup();
             if (loss?.aborted && !signal?.aborted) {
               resolve(null);
+              return;
+            }
+            // The time is over, but Core could not see what the Host did in it.
+            if (signal?.reason?.name === 'TimeoutError' && storageGaveNoAnswer(unread)) {
+              reject(unread);
               return;
             }
             reject(
@@ -1986,42 +1949,36 @@ export function createNanoHostObjectExchange(
     const tenure = buildHostTenureBinding(readiness);
     const barrier = readiness.nativeStorage?.publicationBarrier;
 
-    // The writer checks the durable Sync coordinate, receipt and Ready in that order.
-
-    const syncResult = await (async () => {
-      const reply = await mutateHostDesiredObjects(
-        coreDb,
-        {
-          kind: 'apply-sync',
-          targetId: readiness.targetId,
-          inventory,
-          observer: {
-            identityId: readiness.identityId,
-            deploymentId: readiness.deploymentId,
-            receiptStoreId: readiness.receiptStoreId,
-          },
+    const syncResult = await mutateHostDesiredObjects(
+      coreDb,
+      {
+        kind: 'apply-sync',
+        targetId: readiness.targetId,
+        inventory,
+        observer: {
+          identityId: readiness.identityId,
+          deploymentId: readiness.deploymentId,
+          receiptStoreId: readiness.receiptStoreId,
         },
-        { readiness, readinessFrozen: true, deadline: exchangeDeadline, observedAt }
+      },
+      { readiness, readinessFrozen: true, deadline: exchangeDeadline, observedAt }
+    ).catch(translateRefusal);
+    if (syncResult.kind === 'committed-reply-not-retained') {
+      throw new NanoHostObjectExchangeError(
+        409,
+        'nanohost_object_reply_not_retained',
+        'Host desired-object sync committed previously, but its reply payload was not retained.'
       );
-      if (reply.kind === 'committed-reply-not-retained') {
-        throw new NanoHostObjectExchangeError(
-          409,
-          'nanohost_object_reply_not_retained',
-          'Host desired-object sync committed previously, but its reply payload was not retained.'
-        );
-      }
-      if (reply.kind !== 'apply-sync') {
-        throw new NanoHostObjectExchangeError(
-          500,
-          'nanohost_object_protocol_fault',
-          'Unexpected desired-object mutation result for apply-sync.'
-        );
-      }
-      return reply;
-    })().catch((error) => translateRefusal(error));
+    }
+    if (syncResult.kind !== 'apply-sync') {
+      throw new NanoHostObjectExchangeError(
+        500,
+        'nanohost_object_protocol_fault',
+        'Unexpected desired-object mutation result for apply-sync.'
+      );
+    }
 
-    // SUP-W1-SYNC-REPLY-RULING-1215: The Sync reply is verbatim the snapshot committed and
-    // returned by `apply-sync`. Follow-up outbox settlement never alters reply revision or objects.
+    // Return the committed snapshot unchanged, even if a later handoff changes the desired set.
     const desired: HostDesiredSet = HostDesiredSetSchema.parse({
       schemaVersion: 1,
       session: {
@@ -2375,7 +2332,13 @@ export function createNanoHostObjectExchange(
       async (write) => {
         deps.requireExchangeReadiness(physicalConnection);
         recheckAdmission();
-        const postCheck = live.beforeDelivery ? await live.beforeDelivery() : undefined;
+        // Only the byte writer can mark a possible handoff. Admission checks the same permission.
+        let handoff: (() => void) | undefined;
+        const postCheck = live.beforeDelivery
+          ? await live.beforeDelivery((mark) => {
+              handoff = mark;
+            })
+          : undefined;
         if (typeof postCheck === 'function') {
           const checked = postCheck();
           if (checked) await checked;
@@ -2384,6 +2347,7 @@ export function createNanoHostObjectExchange(
         live.signal?.throwIfAborted();
         recheckAdmission();
         assertTransferDelivery(physicalConnection, readiness, objectId, live);
+        handoff?.();
         write();
         return true;
       },
@@ -3133,9 +3097,40 @@ export function createNanoHostObjectExchange(
     if (request.operation === 'image.presence') return runArchivePresence(request);
     if (request.operation === 'image.build' || request.settlementMeta || request.imageExecution)
       return admitAndWaitForImage(request);
-    return admitAndWaitForImage(request).catch((error: unknown) =>
-      withdrawInterruptedPreparation(request, error)
-    );
+    return admitAndWaitForImage(request)
+      .catch((error: unknown) => readImageOutcome(request, error))
+      .catch((error: unknown) => withdrawInterruptedPreparation(request, error));
+  }
+
+  /**
+   * A request that the Host finished is on its way out, so Core cannot ask for it again under its id.
+   * The stored row still tells its outcome. It counts only for the same image and for the process of
+   * the Host that did it, because each process starts with an empty store. Otherwise `error` stays.
+   */
+  async function readImageOutcome(
+    request: HostImageObjectRequest,
+    error: unknown
+  ): Promise<Record<string, unknown>> {
+    const readiness = resolveReadinessForTarget(request.targetId);
+    if (!readiness || storageGaveNoAnswer(error)) throw error;
+    const { objectId, spec } = request;
+    const { targetId, physicalEpoch } = readiness;
+    const record = await readDesiredObject(targetId, objectId);
+    const phase = committedStatusOf(record)?.phase;
+    if (
+      record?.kind !== 'image' ||
+      !isDeepStrictEqual(record.spec, spec) ||
+      (phase !== 'succeeded' && phase !== 'failed')
+    )
+      throw error;
+    if (record.originEpochId !== null && record.originEpochId !== physicalEpoch)
+      throw new NanoHostObjectExchangeError(
+        409,
+        'recovery_required',
+        'The process of the Host that did this image request is gone.',
+        { cause: error }
+      );
+    return waitForImageObject({ targetId, objectId });
   }
 
   async function admitAndWaitForImage(
@@ -3889,7 +3884,18 @@ export function createNanoHostObjectExchange(
         if (observed.phase === 'unknown') return !isDeepStrictEqual(observed, beforeStop);
         return observed.phase === 'absent';
       },
-      request.signal
+      request.signal,
+      () => {
+        // Core never asks another process of the Host to end this Sandbox, so no answer follows.
+        const ready = resolveReadinessForTarget(targetId);
+        return ready && ready.physicalEpoch !== request.originPhysicalEpoch
+          ? new NanoHostObjectExchangeError(
+              409,
+              'recovery_required',
+              'Another process of the Host replaced the one that ran this Sandbox.'
+            )
+          : null;
+      }
     );
     return projectSandboxStopStatus(
       stoppedAfterFailure ?? status,
@@ -4624,7 +4630,6 @@ export function createNanoHostObjectExchange(
     advanceDesiredWant,
     readDesiredObject,
     readDesiredSet,
-    readHostCensus,
     readTargetPressureTokens,
     isTargetSessionSyncReady,
     waitForObjectStatus,

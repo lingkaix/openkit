@@ -5,9 +5,14 @@ import {
   type ConfigKindId,
   type ConfigScopeKind,
 } from '@openkit/config-schema';
+import type {
+  ConfigReadSet,
+  ConfigReadSetDependency,
+} from '@openkit/config-schema/config-identity';
 import { type ActorRef, canonicalJsonText, RequestIdSchema } from '@openkit/protocol';
 import { OperationError } from '../operation-error-core.js';
 import type { ConfigRevisionOrigin } from '../storage/schema/config-spine.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import {
   type AutomaticRestoreConfigEffect,
   type ConfigKindDescriptor,
@@ -308,6 +313,68 @@ export function ensureConfigSpineSchema(tx: ConfigSqlHandle, scopeKind: ConfigSc
   }
 }
 
+type ConfigReader = Pick<ConfigSqlHandle, 'get'>;
+const spineTables = ['config_heads', 'config_revisions'] as const;
+
+function hasSpineTable(tx: ConfigReader, table: (typeof spineTables)[number]): boolean {
+  return !!tx.get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", table);
+}
+
+/** Some startup readers probe only for heads before selecting a document. */
+export function hasConfigHeadsTableInTx(tx: ConfigReader): boolean {
+  return hasSpineTable(tx, 'config_heads');
+}
+
+export function hasConfigTables(tx: ConfigReader): boolean {
+  return spineTables.every((table) => hasSpineTable(tx, table));
+}
+
+export function hasAnyConfigHeadInTx(tx: ConfigReader): boolean {
+  return !!tx.get('SELECT 1 FROM config_heads LIMIT 1');
+}
+
+/** A missing head cannot turn retained Server history into a fresh installation. */
+export function hasServerConfigHistoryInTx(tx: ConfigReader): boolean {
+  return spineTables.some(
+    (table) => !!tx.get(`SELECT 1 FROM ${table} WHERE scope_kind = 'server' LIMIT 1`)
+  );
+}
+
+/** Both active and historical rows must belong to this database. A singleton admits no other instance. */
+export function assertConfigDatabaseOwnerInTx(
+  tx: ConfigReader,
+  scope: Pick<ConfigEntityKey, 'scopeKind' | 'ownerId'>,
+  singleton?: ConfigKindId
+): void {
+  const { scopeKind, ownerId } = scope;
+  for (const table of spineTables) {
+    const foreign = tx.get<{ scope_kind: string; owner_id: string }>(
+      `SELECT scope_kind, owner_id FROM ${table} WHERE scope_kind <> ? OR owner_id <> ? LIMIT 1`,
+      scopeKind,
+      ownerId
+    );
+    if (foreign)
+      throw new OperationError(
+        'recovery_required',
+        singleton
+          ? `Database ownership mismatch in ${table} for ${singleton}: expected ${scopeKind}/${ownerId}, found ${foreign.scope_kind}/${foreign.owner_id}.`
+          : `Workspace ${ownerId} ${table} holds a row for another owner.`,
+        409
+      );
+    if (!singleton) continue;
+    const unexpected = tx.get<{ instance_id: string }>(
+      `SELECT instance_id FROM ${table} WHERE kind = ? AND instance_id <> 'default' LIMIT 1`,
+      singleton
+    );
+    if (unexpected)
+      throw new OperationError(
+        'recovery_required',
+        `Unexpected ${singleton} instance "${unexpected.instance_id}" in ${table}.`,
+        409
+      );
+  }
+}
+
 /** Raw SQLite projection of a `config_revisions` / `config_heads` row. */
 export interface RawRevisionRow {
   readonly scope_kind: ConfigScopeKind;
@@ -429,6 +496,72 @@ export function readConfigHeadIdInTx(tx: ConfigSqlHandle, key: ConfigEntityKey):
   return row?.revision_id ?? null;
 }
 
+/** Compare a live head and its immutable revision without hydrating a Turn's Agent body. */
+export function isActiveConfigRevisionInTx(
+  tx: ConfigReader,
+  key: ConfigEntityKey,
+  revisionId: string
+): boolean {
+  return !!tx.get(
+    `SELECT 1 FROM config_heads h JOIN config_revisions r
+     USING (scope_kind, owner_id, kind, instance_id, revision_id)
+     WHERE h.scope_kind = ? AND h.owner_id = ? AND h.kind = ? AND h.instance_id = ?
+       AND h.revision_id = ? AND r.removed = 0`,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId,
+    revisionId
+  );
+}
+
+export function countConfigRevisionsInTx(tx: ConfigReader, key: ConfigEntityKey): number {
+  const row = tx.get<{ count: number }>(
+    `SELECT COUNT(*) AS count FROM config_revisions
+     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ?`,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId
+  );
+  return Number(row?.count ?? 0);
+}
+
+/** A predecessor walk needs only the link and its proof, not the body or extension data. */
+export function readConfigRevisionLinkInTx(
+  tx: ConfigReader,
+  key: ConfigEntityKey,
+  revisionId: string
+) {
+  return tx.get<Pick<RawRevisionRow, 'predecessor_id' | 'audit_event_id'>>(
+    `SELECT predecessor_id, audit_event_id FROM config_revisions
+     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId,
+    revisionId
+  );
+}
+
+/** Body readers reconstruct extensions from the same revision that supplied the typed fields. */
+export function readRevisionExtensionsInTx(
+  tx: ConfigReader,
+  key: ConfigEntityKey,
+  revisionId: string
+): Record<string, unknown> | undefined {
+  const row = tx.get<Pick<RawRevisionRow, 'extensions_json'>>(
+    `SELECT extensions_json FROM config_revisions
+     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`,
+    key.scopeKind,
+    key.ownerId,
+    key.kind,
+    key.instanceId,
+    revisionId
+  );
+  return row?.extensions_json ? JSON.parse(row.extensions_json) : undefined;
+}
+
 /** Reads one immutable configuration revision (and verifies its digest against its relational body). */
 export function readConfigRevisionInTx<TDoc>(
   tx: ConfigSqlHandle,
@@ -546,14 +679,60 @@ export function listConfigRevisionsInTx<TDoc>(
   };
 }
 
-/** Finds an earlier publication by its unique `(K, request_key)` binding (survives receipt pruning). */
-export function findConfigRevisionByRequestKeyInTx<TDoc>(
-  tx: ConfigSqlHandle,
-  descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
+type RequestEvidence = Pick<
+  RawRevisionRow,
+  | 'scope_kind'
+  | 'owner_id'
+  | 'kind'
+  | 'instance_id'
+  | 'revision_id'
+  | 'predecessor_id'
+  | 'document_digest'
+  | 'removed'
+  | 'published_at'
+  | 'decision_id'
+  | 'audit_event_id'
+  | 'target_generation'
+  | 'request_key'
+  | 'input_hash'
+  | 'rollback_source_revision_id'
+>;
+
+/** Replay checks the entire original request in its exact scope, not only the keys in the retry. */
+export function listConfigRequestEvidenceInTx(
+  tx: Pick<ConfigSqlHandle, 'all'>,
+  scope: Pick<ConfigEntityKey, 'scopeKind' | 'ownerId'>,
+  operation: 'config.apply' | 'config.bundle-apply',
+  requestKey: string
+) {
+  const select = `SELECT scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
+      document_digest, removed, published_at, decision_id, audit_event_id,
+      target_generation, request_key, input_hash, rollback_source_revision_id
+    FROM config_revisions WHERE scope_kind = ? AND owner_id = ?`;
+  if (operation === 'config.apply')
+    return tx.all<RequestEvidence>(
+      `${select} AND request_key = ? ORDER BY kind, instance_id`,
+      scope.scopeKind,
+      scope.ownerId,
+      requestKey
+    );
+  const prefix = `${requestKey}:`;
+  return tx.all<RequestEvidence>(
+    `${select} AND substr(request_key, 1, ?) = ? ORDER BY request_key`,
+    scope.scopeKind,
+    scope.ownerId,
+    prefix.length,
+    prefix
+  );
+}
+
+/** Read the request binding before inspecting its decision or attempting body hydration. */
+export function findConfigRequestRowInTx(
+  tx: ConfigReader,
   key: ConfigEntityKey,
   requestKey: string
-): ConfigStoredRevision<TDoc> | null {
-  const row = tx.get<RawRevisionRow>(
+) {
+  return tx.get<RawRevisionRow>(
     `SELECT * FROM config_revisions
      WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND request_key = ?`,
     key.scopeKind,
@@ -562,8 +741,17 @@ export function findConfigRevisionByRequestKeyInTx<TDoc>(
     key.instanceId,
     requestKey
   );
-  if (!row) return null;
-  return hydrateRevisionRow(tx, descriptor, row);
+}
+
+/** Finds an earlier publication by its unique `(K, request_key)` binding (survives receipt pruning). */
+export function findConfigRevisionByRequestKeyInTx<TDoc>(
+  tx: ConfigSqlHandle,
+  descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
+  key: ConfigEntityKey,
+  requestKey: string
+): ConfigStoredRevision<TDoc> | null {
+  const row = findConfigRequestRowInTx(tx, key, requestKey);
+  return row ? hydrateRevisionRow(tx, descriptor, row) : null;
 }
 
 function extractDocumentExtensions(document: unknown): Readonly<Record<string, unknown>> | null {
@@ -667,6 +855,27 @@ export function initializeConfigRevisionInTx<TDoc>(
   };
 }
 
+/** Policy binds generation and the proposed edit in its review digest. Other kinds carry the resolved dependencies directly. */
+export function configReviewMismatch(
+  expected: ConfigReadSet | { expectedRevision: string; reviewContextDigest: string | undefined },
+  current: ConfigReadSet | { expectedRevision: string; reviewContextDigest: string }
+): 'head' | 'context' | undefined {
+  if (expected.expectedRevision !== current.expectedRevision) return 'head';
+  return isDeepStrictEqual(expected, current) ? undefined : 'context';
+}
+
+/** Check the resolved candidate, including any staged bundle members, before recording effects. */
+export function checkConfigReadSet(expected: ConfigReadSet, current: ConfigReadSet): void {
+  const mismatch = configReviewMismatch(expected, current);
+  if (mismatch) {
+    throw new StorageOperationRefusalError('conflict', {
+      owner: 'Entry',
+      check: mismatch === 'head' ? 'config-expected-revision-stale' : 'config-read-set-stale',
+      stage: 'execute',
+    });
+  }
+}
+
 /**
  * Publishes a new revision (create, replace, recreate after removal, or removal tombstone) with
  * strict compare-and-set head advancement and request-key idempotency (S2 §§4.6, 4.8).
@@ -676,13 +885,13 @@ export function publishConfigRevisionInTx<TDoc>(
   descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
   args: {
     readonly key: ConfigEntityKey;
-    readonly expectedRevisionId: string | null;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly resolvedDependencies: readonly ConfigReadSetDependency[];
     readonly document: TDoc | null;
     readonly remove?: boolean | undefined;
     readonly proposer: ActorRef;
     readonly reason: string;
-    readonly decisionId: string;
-    readonly auditEventId: string;
+    readonly recordDecision: () => { readonly decisionId: string; readonly auditEventId: string };
     readonly publishedAt: string;
     readonly targetGeneration: string;
     readonly requestKey: string;
@@ -694,14 +903,6 @@ export function publishConfigRevisionInTx<TDoc>(
   const key = ConfigEntityKeySchema.parse(args.key);
   const meta = requireConfigKindMeta(key.kind);
   const remove = Boolean(args.remove);
-
-  if (typeof args.decisionId !== 'string' || args.decisionId.trim().length === 0) {
-    throw new OperationError(
-      'invalid_request',
-      'Ordinary configuration publication requires a non-empty decision identifier.',
-      400
-    );
-  }
 
   if (remove && !meta.removable) {
     throw new OperationError(
@@ -738,27 +939,32 @@ export function publishConfigRevisionInTx<TDoc>(
     return { revision: prior, replayed: true };
   }
 
-  const currentHeadId = readConfigHeadIdInTx(tx, key);
-  if (args.expectedRevisionId === null) {
-    if (currentHeadId !== null) {
+  let currentHeadId: string | null;
+  if (remove) {
+    const head = readConfigHeadInTx(tx, descriptor, key);
+    if (!head || head.removed) {
       throw new OperationError(
         'config_revision_conflict',
-        `Configuration key ${key.kind}/${key.instanceId} already exists at revision ${currentHeadId}; explicit absence is only allowed for first creation.`,
+        'Cannot remove an absent configuration.',
         409
       );
     }
-    if (remove) {
-      throw new OperationError(
-        'config_revision_conflict',
-        `Cannot remove ${key.kind}/${key.instanceId} before it exists.`,
-        409
-      );
-    }
-  } else if (currentHeadId !== args.expectedRevisionId) {
+    currentHeadId = head.revisionId;
+  } else {
+    currentHeadId = readConfigHeadIdInTx(tx, key);
+  }
+  checkConfigReadSet(args.expectedReadSet, {
+    expectedRevision: currentHeadId,
+    targetGeneration: args.targetGeneration,
+    dependencies: [...args.resolvedDependencies],
+  });
+
+  const { decisionId, auditEventId } = args.recordDecision();
+  if (typeof decisionId !== 'string' || decisionId.trim().length === 0) {
     throw new OperationError(
-      'config_revision_conflict',
-      `Expected revision ${args.expectedRevisionId} for ${key.kind}/${key.instanceId}, but current head is ${currentHeadId ?? 'absent'}.`,
-      409
+      'invalid_request',
+      'Ordinary configuration publication requires a non-empty decision identifier.',
+      400
     );
   }
 
@@ -770,7 +976,7 @@ export function publishConfigRevisionInTx<TDoc>(
     key,
     targetGeneration: args.targetGeneration,
     predecessorId: currentHeadId,
-    decisionId: args.decisionId,
+    decisionId,
     documentDigest,
     removed: remove,
   });
@@ -800,8 +1006,8 @@ export function publishConfigRevisionInTx<TDoc>(
     proposerCols.id,
     proposerCols.responsibleUserId,
     args.reason,
-    args.decisionId,
-    args.auditEventId,
+    decisionId,
+    auditEventId,
     args.publishedAt,
     args.targetGeneration,
     args.requestKey,
@@ -857,8 +1063,8 @@ export function publishConfigRevisionInTx<TDoc>(
       origin: 'publication',
       proposer: args.proposer,
       reason: args.reason,
-      decisionId: args.decisionId,
-      auditEventId: args.auditEventId,
+      decisionId,
+      auditEventId,
       publishedAt: args.publishedAt,
       targetGeneration: args.targetGeneration,
       requestKey: args.requestKey,
@@ -1216,8 +1422,9 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
   descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>,
   args: {
     readonly key: ConfigEntityKey;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly resolvedDependencies: readonly ConfigReadSetDependency[];
     readonly restoreEffect: AutomaticRestoreConfigEffect;
-    readonly expectedRevisionId: string;
     readonly document: TDoc;
     readonly systemActor: AutomaticRestoreSystemActor;
     readonly restoreCause: string;
@@ -1247,13 +1454,6 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
       'invalid_request',
       'Automatic restore publication requires non-empty restoreCause and restoreRequestId.',
       400
-    );
-  }
-  if (args.expectedRevisionId.trim().length === 0) {
-    throw new OperationError(
-      'config_revision_conflict',
-      'Automatic restore narrowing publication requires a non-null predecessor expectedRevisionId.',
-      409
     );
   }
   const initiatingDecisionId = args.initiatingDecisionId ?? null;
@@ -1300,14 +1500,11 @@ export function publishAutomaticRestoreNarrowingInTx<TDoc>(
       409
     );
   }
-  if (currentHead.revisionId !== args.expectedRevisionId) {
-    throw new OperationError(
-      'config_revision_conflict',
-      `Expected revision ${args.expectedRevisionId} for ${key.kind}/${key.instanceId}, but current head is ${currentHead.revisionId}.`,
-      409
-    );
-  }
-
+  checkConfigReadSet(args.expectedReadSet, {
+    expectedRevision: currentHead.revisionId,
+    targetGeneration: args.targetGeneration,
+    dependencies: [...args.resolvedDependencies],
+  });
   const documentDigest = descriptor.computeDocumentDigest(args.document);
   if (documentDigest === currentHead.documentDigest) {
     throw new OperationError(

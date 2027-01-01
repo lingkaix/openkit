@@ -233,7 +233,12 @@ export type DesiredObjectDecideEvent =
       } | null;
       readonly reportFactsByObjectId: Readonly<Record<string, DesiredSyncReportFact>>;
       readonly priorEpochStops?: ReadonlySet<string>;
+      /** The Host sent its latest accepted report again, because it may not have the answer. */
+      readonly isExactRepeat?: boolean;
+      /** When the report arrived. What the Host reported counts from then. */
       readonly observedAt: string;
+      /** The clock of the write that stores this decision, when it differs from the arrival. */
+      readonly writtenAt?: string;
     }
   | {
       readonly kind: 'complete-handoff';
@@ -863,12 +868,6 @@ function judgeAbsenceProof(
     }
     // checkDesiredObjectStatus already required the Absent stamp for never_started.
     const absentSent = existing.meta.absentSentRevision!;
-    if (absentSent < existing.desiredRevision) {
-      return {
-        valid: false,
-        reason: `never_started refused because Absent revision ${existing.desiredRevision} for ${id} was never sent.`,
-      };
-    }
     if (report.appliedRevision < absentSent) {
       return {
         valid: false,
@@ -1940,14 +1939,19 @@ function decideStageTransfer(
   };
 }
 
-function earliestSentRevision(meta: StoredSettlementMeta): number | null {
-  let min: number | null = null;
-  for (const rev of [meta.runSentRevision, meta.absentSentRevision, meta.forgetSentRevision]) {
-    if (rev !== null && (min === null || rev < min)) {
-      min = rev;
-    }
-  }
-  return min;
+function sentRevisions(meta: StoredSettlementMeta): readonly number[] {
+  return [meta.runSentRevision, meta.absentSentRevision, meta.forgetSentRevision].filter(
+    (revision) => revision !== null
+  );
+}
+
+/**
+ * The first sent revision that covers the current desired state. Older stores can have a gap
+ * between an earlier stop and the answer that names the Sandbox again.
+ */
+function namedSinceRevision(row: DesiredObjectRecordState): number | null {
+  const current = sentRevisions(row.meta).filter((revision) => revision >= row.desiredRevision);
+  return current.length > 0 ? Math.min(...current) : null;
 }
 
 function decideApplySync(
@@ -1955,6 +1959,8 @@ function decideApplySync(
   event: Extract<DesiredObjectDecideEvent, { readonly kind: 'apply-sync' }>
 ): DesiredObjectDecideOutput {
   const { inventory, inventoryDigest, observer, observedAt } = event;
+  const writtenAt = event.writtenAt ?? observedAt;
+  const isExactRepeat = event.isExactRepeat === true;
   // 1. Verify 7-field authoritative Ready pin, inventory.session, and observer.
   const pinErr = verifyAuthoritativeReadyPin(
     state,
@@ -2026,7 +2032,7 @@ function decideApplySync(
           'Host inventory sequence regressed within the current session.'
         );
       }
-      if (inventory.seq === lastSync.seq) {
+      if (inventory.seq === lastSync.seq && !isExactRepeat) {
         return refusedOutput(
           state,
           'sync_rejected',
@@ -2078,7 +2084,7 @@ function decideApplySync(
   const activeById = new Map(state.activeObjects.map((row) => [row.objectId, row]));
   const historicalSet = new Set(state.historicalObjectIds);
   const closableOmittedIds = new Set<string>();
-  for (const row of state.activeObjects) {
+  for (const row of isExactRepeat ? [] : state.activeObjects) {
     const reported = reportedById.get(row.objectId);
     if (reported !== undefined) {
       continue;
@@ -2092,8 +2098,18 @@ function decideApplySync(
       closableOmittedIds.add(row.objectId);
       continue;
     }
-    const firstSent = earliestSentRevision(row.meta);
-    if (firstSent !== null && firstSent <= inventory.appliedRevision) {
+    // The process that replaced the origin of a Sandbox has nothing to report about it.
+    if (row.kind === 'sandbox' && row.originEpochId !== inventory.session.physicalEpoch) continue;
+    const sent = sentRevisions(row.meta);
+    const since = namedSinceRevision(row);
+    const isOwed =
+      row.kind === 'sandbox'
+        ? (row.lastObservedEpoch === inventory.session.physicalEpoch &&
+            !retainedReleaseEvidence(row)) ||
+          sent.includes(inventory.appliedRevision) ||
+          (since !== null && since <= inventory.appliedRevision)
+        : Math.min(...sent) <= inventory.appliedRevision;
+    if (isOwed) {
       return refusedOutput(
         state,
         'protocol_fault',
@@ -2175,6 +2191,8 @@ function decideApplySync(
       }
       continue;
     }
+    // Core already took this report in. Only the answer is due.
+    if (isExactRepeat) continue;
     const issue = checkDesiredObjectStatus(existing, status, inventory.session.physicalEpoch);
     if (issue?.kind === 'conflict') {
       return refusedOutput(state, 'protocol_fault', 'nanohost_object_protocol_fault', issue.reason);
@@ -2853,8 +2871,30 @@ function decideApplySync(
 
   // 7. Build emitted snapshot, stamp first-emission sent revisions and exposure (0 -> 1) in ONE pass.
   const remainingActive = [...workingById.values()]
-    .filter((row) => row.forgottenAt === null)
+    .filter(
+      (row) =>
+        row.forgottenAt === null &&
+        (row.kind !== 'sandbox' ||
+          row.want === 'forget' ||
+          row.originEpochId === null ||
+          row.originEpochId === ready.physicalEpoch)
+    )
     .sort((left, right) => compareCodeUnits(left.objectId, right.objectId));
+
+  // Older answers could omit a Sandbox after a stop. Restoring it changes the snapshot bytes.
+  if (
+    lastSync !== null &&
+    nextRevision === lastSync.sentRevision &&
+    remainingActive.some(
+      (row) =>
+        row.kind === 'sandbox' &&
+        row.desiredRevision <= lastSync.sentRevision &&
+        sentRevisions(row.meta).length > 0 &&
+        namedSinceRevision(row) === null
+    )
+  ) {
+    bumpRevisionOnce();
+  }
   const emittedWireObjects = remainingActive.map(toDesiredWireObject);
   const boundError = checkSnapshotBounds(emittedWireObjects);
   if (boundError !== null) {
@@ -2901,7 +2941,7 @@ function decideApplySync(
           absentSentRevision: nextAbsentSent,
           forgetSentRevision: nextForgetSent,
         },
-        updatedAt: observedAt,
+        updatedAt: writtenAt,
       };
       workingById.set(row.objectId, updated);
       mutatedIds.add(row.objectId);
@@ -2969,7 +3009,7 @@ function decideApplySync(
     state.targetRevision,
     nextRevision,
     nextLastSync,
-    observedAt
+    writtenAt
   );
 
   const reply: ControlNanoHostDesiredObjectsResult = {
@@ -2988,6 +3028,7 @@ function decideApplySync(
     coreSettledObjectIds,
     ...(pendingHandoffsOut.length > 0 ? { pendingNativeHandoffs: pendingHandoffsOut } : {}),
     ...(perObjectRefusals.length > 0 ? { perObjectRefusals } : {}),
+    ...(isExactRepeat ? { exactCursorReplay: true } : {}),
   };
 
   return {

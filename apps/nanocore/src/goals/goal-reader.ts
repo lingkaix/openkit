@@ -19,6 +19,7 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { SELECT_GATE_COLUMNS, selectGateRow } from '../history/gate-records.js';
+import type { HistoryReader } from '../history/history-events.js';
 import { listTurnRows, readItemDigest, readThreadRow } from '../history/history-records.js';
 import {
   defineOwnerStorageOperations,
@@ -67,7 +68,7 @@ import {
 } from './goal-evidence.js';
 import { goalResults } from './goal-results.js';
 import { returnAllowance } from './goal-retained-v1.js';
-import { visibleGoalInTx } from './goal-task-state.js';
+import { readTaskWorkState, tryReadTaskForGoalView, visibleGoalInTx } from './goal-task-state.js';
 
 export { visibleGoalInTx };
 
@@ -444,6 +445,9 @@ export function projectGoalInTx(
     readonly toModel?: boolean | undefined;
     readonly readableKnowledgePages?: readonly string[] | null | undefined;
     readonly workerTaskScope?: WorkerTaskReadScope | null | undefined;
+    readonly execution?:
+      | Pick<HistoryReader, 'coreTx' | 'nanohostTx' | 'nanohostUnavailable' | 'dataRoot' | 'now'>
+      | undefined;
   }
 ): GoalView {
   const {
@@ -453,6 +457,7 @@ export function projectGoalInTx(
     toModel = false,
     readableKnowledgePages = null,
     workerTaskScope = null,
+    execution,
   } = options;
   if (!row && inputAt) throw new StorageOperationRefusalError('not_found');
   if (!row) return { goal: null, cards: [], tasks: [], requests: [] };
@@ -493,6 +498,7 @@ export function projectGoalInTx(
       (!visibleCardIds || visibleCardIds.has(cid)) && availability.acceptedDeliveryOf(cid) !== null,
     isInputAvailable: availability.isInputAvailable,
     isKnowledgePageAvailable: availability.isKnowledgePageAvailable,
+    execution,
   });
 
   const projectDeliveryId = (deliveryItemId: string | null): string | null => {
@@ -754,6 +760,86 @@ export function projectGoalInTx(
               at: projectedDisposition.at,
             };
 
+  let cleanupSummary: GoalView['cleanupSummary'];
+  if (!workerTaskScope && goal.disposition?.kind === 'failed') {
+    const unresolvedTasks = [];
+    let hasUnreadableTask = false;
+    for (const { threadId: tid } of links) {
+      const taskRead = tryReadTaskForGoalView(tx, workspaceId, tid);
+      if (!taskRead.ok) {
+        hasUnreadableTask = true;
+      } else if (taskRead.task.fact.cleanup_unresolved) {
+        unresolvedTasks.push(taskRead.task);
+      }
+    }
+    const storedIds = goal.disposition.unresolvedIds ?? [];
+    const unconfirmedWorkerCount =
+      unresolvedTasks.length > 0 ? unresolvedTasks.length : storedIds.length > 0 ? 1 : 0;
+    if (unconfirmedWorkerCount > 0) {
+      const cancelAudit = tx.get<{ actorJson: string | null; createdAt: string }>(
+        `SELECT actor_json AS actorJson, created_at AS createdAt FROM audit_events
+         WHERE action = 'goal.cancel' AND resource = ?
+         ORDER BY created_at DESC, audit_event_id DESC LIMIT 1`,
+        goalId
+      );
+      let requestedEnd: 'cancelled' | 'accepted' | 'failed' | undefined;
+      let requestedByActorId: string | undefined;
+      let requestedAt: string | undefined;
+      if (cancelAudit?.actorJson) {
+        try {
+          const parsedActor = JSON.parse(cancelAudit.actorJson) as {
+            kind?: unknown;
+            id?: unknown;
+          };
+          if (parsedActor.kind === 'user' && typeof parsedActor.id === 'string') {
+            requestedEnd = 'cancelled';
+            requestedByActorId = parsedActor.id;
+            requestedAt = cancelAudit.createdAt;
+          }
+        } catch {
+          // Damaged audit actor must never fail an authorized Goal read (Condition 6).
+        }
+      }
+      if (!requestedEnd) {
+        const approvedCompletion = tx.get<{ actorId: string | null; updatedAt: string }>(
+          `SELECT deciding_actor_id AS actorId, updated_at AS updatedAt FROM pending_requests
+           WHERE workspace_id = ? AND thread_id = ? AND state = 'resolved' AND ending IS NULL
+             AND kind = 'approval' AND resolution = 'granted'
+             AND json_extract(governed_intent_json, '$.operation') = ?
+             AND json_extract(governed_intent_json, '$.goalId') = ?
+           ORDER BY updated_at DESC, request_id DESC LIMIT 1`,
+          workspaceId,
+          threadId,
+          COMPLETION_ACCEPTANCE,
+          goalId
+        );
+        if (approvedCompletion?.actorId) {
+          requestedEnd = 'accepted';
+          requestedByActorId = approvedCompletion.actorId;
+          requestedAt = approvedCompletion.updatedAt;
+        }
+      }
+      const barrierReader: HistoryReader = { tx, ...execution, owner, contentRoot };
+      const cleanupStillHeld =
+        hasUnreadableTask ||
+        unresolvedTasks.length === 0 ||
+        unresolvedTasks.some(
+          (task) =>
+            readTaskWorkState(barrierReader, task, {
+              onProofUnavailable: 'unknown',
+              includeExecutionForTerminal: true,
+            }).hasHeldClaims
+        );
+      cleanupSummary = {
+        unconfirmedWorkerCount,
+        ...(requestedEnd ? { requestedEnd } : {}),
+        ...(requestedByActorId ? { requestedByActorId } : {}),
+        ...(requestedAt ? { requestedAt } : {}),
+        cleanupStillHeld,
+      };
+    }
+  }
+
   return GoalViewSchema.parse({
     goal: {
       goalId: goal.goalId,
@@ -799,6 +885,7 @@ export function projectGoalInTx(
     ...(mentions ? { mentionDeliveries: mentions } : {}),
     tasks,
     requests,
+    ...(cleanupSummary ? { cleanupSummary } : {}),
     board: { cardStates: projectedBoard.cardStates, issues: projectedBoard.issues },
   });
 }
@@ -857,12 +944,18 @@ function readerOp<I extends z.ZodType<{ workspaceId: string; caller: StorageCall
   inputSchema: I,
   validateOutput: (value: unknown) => O,
   handler: (ctx: StorageReadContext, input: z.output<I>) => O,
-  authMode: 'workspace' | 'workspace-or-core' | 'core-only' = 'workspace'
+  authMode: 'workspace' | 'workspace-or-core' | 'core-only' = 'workspace',
+  options?: {
+    readonly readsCore?: true | undefined;
+    readonly readsNanoHost?: 'optional' | undefined;
+  }
 ) {
   return {
     kind: 'read' as const,
     op,
     families: ['workspace'] as const,
+    ...(options?.readsCore ? { readsCore: true as const } : {}),
+    ...(options?.readsNanoHost ? { readsNanoHost: options.readsNanoHost } : {}),
     bindSubject: (input: z.output<I>) => `workspace:${input.workspaceId}`,
     validateInput: (payload: unknown) => inputSchema.parse(payload),
     validateOutput,
@@ -947,7 +1040,16 @@ export const goalReaderOperations = defineOwnerStorageOperations('History', {
         toModel: input.toModel,
         readableKnowledgePages: input.readableKnowledgePages,
         workerTaskScope: input.workerTaskScope ?? null,
-      })
+        execution: {
+          coreTx: ctx.coreTx,
+          nanohostTx: ctx.nanohostTx,
+          nanohostUnavailable: ctx.nanohostUnavailable,
+          dataRoot: ctx.dataRoot,
+          now: ctx.now,
+        },
+      }),
+    'workspace',
+    { readsCore: true, readsNanoHost: 'optional' }
   ),
 
   taskContext: readerOp(

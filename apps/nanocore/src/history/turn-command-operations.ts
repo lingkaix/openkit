@@ -1,9 +1,13 @@
 import { type ConfigEntityKey, ConfigEntityKeySchema } from '@openkit/config-schema';
 import type { Item, Turn, UserMessageItemSchema } from '@openkit/protocol';
 import { deriveEntityId, responsibleUserIdForActor, TurnIdSchema } from '@openkit/protocol';
-import type { z } from 'zod';
+import { z } from 'zod';
 import type { CommittedConfigRevisionRef } from '../config/config-spine-contract.js';
-import { recordTurnConfigRefsInTx } from '../config/config-spine-sql.js';
+import {
+  hasConfigHeadsTableInTx,
+  isActiveConfigRevisionInTx,
+  recordTurnConfigRefsInTx,
+} from '../config/config-spine-sql.js';
 import type { GoalAuthorityReadContext } from '../goals/goal-decisions.js';
 import { continueGoalTask } from '../goals/goal-task-admission.js';
 import { requireTaskTakesWork, whyNoTaskWork } from '../goals/goal-task-state.js';
@@ -17,6 +21,7 @@ import {
   readyForWorker,
   recordDelivery,
   unconfirmed,
+  wakesWorker,
 } from '../runtime/worker-outcomes.js';
 import {
   ANSWERS_NO_RECORD,
@@ -30,10 +35,6 @@ import {
 import { readRevisionGenerationContextInTx } from '../storage/installation-audit.js';
 import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
-import {
-  reopenArchiveStoppedChatAgentEffects,
-  reopenArchiveStoppedChatAgentInThread,
-} from './agent-turns.js';
 import { workerInputId } from './core-run-turns.js';
 import { decidedGateEffect, type ShownOutcome } from './gate-outcomes.js';
 import type { HistoryReader, HistoryWriter } from './history-events.js';
@@ -153,36 +154,25 @@ function assertExpectedAgentConfigInTx(
       stage: 'load',
     });
   }
-  const hasHeads =
-    coreTx.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
-    )?.ok === 1;
-  if (!hasHeads) {
+  if (!hasConfigHeadsTableInTx(coreTx)) {
     throw new StorageOperationRefusalError('conflict', {
       owner: 'History',
       check: 'expected-agent-config-heads-missing',
       stage: 'load',
     });
   }
-  const head = coreTx.get<{ readonly revision_id: string; readonly removed: number }>(
-    `SELECT h.revision_id, r.removed
-     FROM config_heads h
-     JOIN config_revisions r
-       ON r.scope_kind = h.scope_kind
-      AND r.owner_id = h.owner_id
-      AND r.kind = h.kind
-      AND r.instance_id = h.instance_id
-      AND r.revision_id = h.revision_id
-     WHERE h.scope_kind = 'server' AND h.owner_id = 'server' AND h.kind = 'agent' AND h.instance_id = ?`,
-    expected.agentId
+  const active = isActiveConfigRevisionInTx(
+    coreTx,
+    {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'agent',
+      instanceId: expected.agentId,
+    },
+    expected.expectedRevisionId
   );
   const generation = readRevisionGenerationContextInTx(coreTx, []);
-  if (
-    !head ||
-    head.removed !== 0 ||
-    head.revision_id !== expected.expectedRevisionId ||
-    generation.generationDigest !== expected.targetGeneration
-  ) {
+  if (!active || generation.generationDigest !== expected.targetGeneration) {
     throw new StorageOperationRefusalError('conflict', {
       owner: 'History',
       check: 'expected-agent-config-stale',
@@ -281,7 +271,6 @@ export function admitWorkerTurnEffects(
   { agentId, text: message }: Pick<WorkerTurnFacts, 'agentId' | 'text'>
 ): LifecycleEffect[] {
   return [
-    ...reopenArchiveStoppedChatAgentEffects(reader, turn.threadId),
     { object: 'Turn', subjectKey: { id: turn.id }, endsIn: ['Queued'] },
     ...(message === null
       ? []
@@ -344,7 +333,6 @@ export function admitWorkerTurn(
     personOfOutcomes(facts.text, turn)
   );
   if (facts.text === null && outcomes.length === 0) refuse('invalid_request', 'worker-input');
-  reopenArchiveStoppedChatAgentInThread(writer, threadId);
   const row = createTurn(writer, thread, {
     turn: {
       ...turn,
@@ -448,7 +436,8 @@ function startCommand(command: StartCommand) {
     op: `history.turn-command.${command}`,
     families: ['workspace'],
     readsCore: true,
-    lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
+    readsNanoHost: 'optional',
+    lifecycleObjects: ['Turn', 'Item', 'Gate'],
     bindSubject: (input: StartTurnInput) => historyDbKey(input.owner),
     effects: ({ tx, coreTx, generation }: StorageReadContext, input: StartTurnInput) =>
       admitWorkerTurnEffects(
@@ -521,7 +510,12 @@ function startCommand(command: StartCommand) {
       if (command === 'task.start' && thread.thread.visibility !== 'workspace')
         refuse('shared_thread_required', 'task-thread');
       admitWorkerTurn(
-        writerOf(ctx, input),
+        {
+          ...writerOf(ctx, input),
+          nanohostTx: ctx.nanohostTx,
+          nanohostUnavailable: ctx.nanohostUnavailable,
+          dataRoot: ctx.dataRoot,
+        },
         thread,
         {
           id,
@@ -544,6 +538,8 @@ function startCommand(command: StartCommand) {
 
 /** A Turn that Core starts, because a Worker did not get the outcome of its request yet. */
 export interface StartForOutcomesInput extends HistoryRequest {
+  /** Another offer may have been refused since the Goal checked capacity. */
+  readonly capacityCheck?: boolean | undefined;
   readonly contentRoot: string;
   readonly threadId: string;
   readonly turnId: string;
@@ -569,7 +565,7 @@ function outcomesToStart(tx: StorageReadTx, input: StartForOutcomesInput): reado
   )
     return [];
   const ready = readyForWorker(tx, input.threadId, input.facts.agentId, input.userId);
-  return ready.some(({ gate }) => gate.invalidating_event !== 'turn_ended') ? ready : [];
+  return wakesWorker(ready, input.capacityCheck) ? ready : [];
 }
 
 /** The commands of a person on Worker Turns, each with its receipt and its Audit record. */
@@ -582,7 +578,8 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
     op: 'history.turn-command.start-for-outcomes',
     families: ['workspace'],
     readsCore: true,
-    lifecycleObjects: ['Turn', 'Item', 'Gate', 'Agent'],
+    readsNanoHost: 'optional',
+    lifecycleObjects: ['Turn', 'Item', 'Gate'],
     bindSubject: (input: StartForOutcomesInput) => historyDbKey(input.owner),
     authorize: authorizeHistoryCaller,
     receipt: { mode: 'none' },
@@ -598,6 +595,10 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
         threadId: text(payload, 'threadId'),
         turnId: TurnIdSchema.parse(text(payload, 'turnId')),
         userId,
+        capacityCheck: z
+          .boolean()
+          .optional()
+          .parse((payload as Partial<StartForOutcomesInput>).capacityCheck),
         facts: parseWorkerTurnFacts({
           ...(payload as Partial<StartForOutcomesInput>).facts,
           text: null,
@@ -621,7 +622,16 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
           )
         : [],
     handler: (
-      { tx, coreTx, dataRoot, coreMode, generation, now }: StorageWriteContext,
+      {
+        tx,
+        coreTx,
+        nanohostTx,
+        nanohostUnavailable,
+        dataRoot,
+        coreMode,
+        generation,
+        now,
+      }: StorageWriteContext,
       input: StartForOutcomesInput
     ): boolean => {
       const outcomes = outcomesToStart(tx, input);
@@ -631,6 +641,9 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
         {
           tx,
           coreTx,
+          nanohostTx,
+          nanohostUnavailable,
+          dataRoot,
           generation,
           now,
           owner: input.owner,

@@ -1,6 +1,15 @@
-import type { LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
-import type { AdmittedOperationContext, FamilyImplementations } from '../operation-contract.js';
+import {
+  type ConfigReadSet,
+  type LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS,
+  sameConfigReadSet,
+} from '@openkit/app-api-schemas';
+import {
+  type AdmittedOperationContext,
+  type FamilyImplementations,
+  publicOperationActor,
+} from '../operation-contract.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
+import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { StorageWriteOperationToken } from '../storage/core-write-operation-table.js';
@@ -13,7 +22,7 @@ const ops = definitionOperations.ops;
 type Catalog = typeof LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS;
 type Scope = { workspaceId: string };
 
-/** A catalog file can survive a failed Workspace commit. Inspect the revision, never reconstruct a receipt. */
+/** An unknown Workspace commit requires inspection of the original Supply read set. */
 export function createDefinitionOperations(dataRoot: string) {
   const client = () => getCoreStorageClient(dataRoot);
   async function target(input: Scope, context: AdmittedOperationContext, access: 'read' | 'write') {
@@ -38,30 +47,27 @@ export function createDefinitionOperations(dataRoot: string) {
       { input, caller: context.caller },
       { signal: context.signal }
     );
-  async function write<I extends Scope & { expectedRevision: number }, O>(
+  async function write<I extends Scope & { expectedReadSet: ConfigReadSet }, O>(
     op: StorageWriteOperationToken<string, 'Light Apps', 'workspace', SupplyWrite<I>, O>,
     input: I,
     context: AdmittedOperationContext
   ) {
     const db = await target(input, context, 'write');
-    // Admission has checked both entry ceilings. Carry the exact delegated credential, never its value.
-    const delegatedCredentialId =
-      context.kind === 'public' &&
-      context.actor.kind === 'token' &&
-      context.actor.tokenScope === 'server-admin'
-        ? (context.actor.tokenId ?? null)
-        : null;
     const payload = {
       caller: context.caller,
       sender: appSender(context),
       input,
-      delegatedCredentialId,
+      actor: toStoragePolicyActor(publicOperationActor(context)),
     };
     try {
       return (await client().write(db, op, payload, { signal: context.signal })).value;
     } catch (error) {
       if (error instanceof IdempotencyKeyConflictError) throw error;
-      const conflict = error instanceof OperationError && error.code === 'revision_conflict';
+      const conflict =
+        error instanceof OperationError &&
+        (error.code === 'revision_conflict' ||
+          error.storageCheck === 'config-expected-revision-stale' ||
+          error.storageCheck === 'config-read-set-stale');
       if (error instanceof OperationError && !conflict) throw error;
       const current = await list({ workspaceId: input.workspaceId }, context).catch(() => null);
       if (conflict) {
@@ -73,7 +79,7 @@ export function createDefinitionOperations(dataRoot: string) {
           { details: { revision: current.revision }, cause: error }
         );
       }
-      if (current?.revision === input.expectedRevision) throw error;
+      if (sameConfigReadSet(current?.readSet, input.expectedReadSet)) throw error;
       throw new ControlStoreWorkerError(
         'commit-unknown',
         'unknown',

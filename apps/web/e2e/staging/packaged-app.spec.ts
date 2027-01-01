@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
 import { createCoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
@@ -67,8 +68,7 @@ async function applySelectedProvider(
   const applyRequest = {
     requestId: randomUUID(),
     key,
-    targetGeneration: generation,
-    expectedRevisionId: prior.currentRevisionId,
+
     text: JSON.stringify({
       schemaVersion: 2,
       id: providerId,
@@ -89,9 +89,16 @@ async function applySelectedProvider(
     reason: 'Publish packaged UI selected Provider.',
     initialProviderApiKey: providerSecret,
   };
-  await client.operations['config.apply'](
-    applyRequest as Parameters<(typeof client.operations)['config.apply']>[0]
-  );
+  const checked = await client.operations['config.validate']({
+    key,
+    text: applyRequest.text,
+    expectedRevisionId: prior.currentRevisionId,
+    remove: false,
+  });
+  await client.operations['config.apply']({
+    ...applyRequest,
+    expectedReadSet: selectReviewedWriteReadSet(prior.readSet, checked),
+  });
 }
 
 test('loads packaged routes through first-owner sign-up without exposing the provider secret', async ({

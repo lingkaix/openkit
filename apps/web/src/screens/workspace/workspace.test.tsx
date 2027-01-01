@@ -1,10 +1,16 @@
 import {
+  type ConfigReadSet,
   KnowledgeDerivedIndexesResponseSchema,
   operationHttpPath,
   ThreadDashboardResponseSchema,
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { allocateEntityId, ProductTurnSchema, ThreadSchema } from '@openkit/protocol';
+import {
+  allocateEntityId,
+  deriveEntityId,
+  ProductTurnSchema,
+  ThreadSchema,
+} from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -13,16 +19,19 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { deferred } from '../../test/deferred';
+import {
+  knowledgeNotebookPageFixture,
+  knowledgeNotebookPageWithEdits,
+} from '../../test/knowledge-fixtures';
+import { coreFailure } from '../../test/operation-failure';
+import { leaveChange, repeatChange, unknownOutcome } from '../../test/sent-change';
 import { credentialsKey } from '../account/session';
 import { chatKeys } from '../chat/data';
 import { anchorFromSearch } from '../chat/timeline/window';
 import { useWorkspaceStore } from '../workspace-store';
-import { workspaceKeys } from './data';
+import { type WorkspaceCatalogSummary, workspaceKeys } from './data';
 import { patchKnowledgePageTitleBody } from './knowledge-okf';
-import {
-  knowledgeNotebookPageFixture,
-  knowledgeNotebookPageWithEdits,
-} from './knowledge-test-fixtures';
 
 const TIMESTAMP_OLD = '2026-07-21T10:00:00.000Z';
 const TIMESTAMP_NEW = '2026-07-21T11:00:00.000Z';
@@ -627,17 +636,6 @@ async function inspectKnowledgeProposal(user: ReturnType<typeof userEvent.setup>
 
 type MethodOverrides = Partial<Record<string, unknown>>;
 
-/** Creates a caller-controlled promise for proving pre-settlement UI state. */
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
-
 /** Build a fake CoreClient; per-test overrides replace individual methods. */
 function makeClient(
   overrides: { operations?: MethodOverrides; core?: MethodOverrides; app?: MethodOverrides } = {}
@@ -1175,7 +1173,7 @@ describe('Needs you (board 07)', () => {
   });
 
   it('waits for complete exact detail before enabling an attention grant', async () => {
-    const detail = createDeferred<unknown>();
+    const detail = deferred<unknown>();
     const effectDetail = JSON.stringify({
       operation: 'goal.change.propose',
       goalId: 'goal_report',
@@ -2378,7 +2376,7 @@ describe('Needs you (board 07)', () => {
     );
   });
 
-  it('retries a failed approval with the same request identity', async () => {
+  it('repeats an unanswered approval as the same request', async () => {
     const user = userEvent.setup();
     const respondApproval = vi
       .fn()
@@ -2399,21 +2397,21 @@ describe('Needs you (board 07)', () => {
       await screen.findByText('Scout asks to sign in to the vendor portal')
     ).toBeInTheDocument();
     await grantApproval(user);
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/couldn't confirm your decision/i);
-    expect(alert).not.toHaveTextContent('private-approval-failure');
-    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    await screen.findByText(unknownOutcome.approval);
+    expect(document.body).not.toHaveTextContent('private-approval-failure');
+    expect(respondApproval).toHaveBeenCalledOnce();
+    const first = structuredClone(respondApproval.mock.calls[0]!);
+    expect(requestIdFromCall(first)).toEqual(expect.any(String));
+    await repeatChange(user);
     await waitFor(() => expect(respondApproval).toHaveBeenCalledTimes(2));
-    expect(requestIdFromCall(respondApproval.mock.calls[0])).toEqual(
-      requestIdFromCall(respondApproval.mock.calls[1])
-    );
+    expect(respondApproval.mock.calls[1]).toEqual(first);
   });
 
   it('refreshes after a stale denial without sending a second request', async () => {
     const user = userEvent.setup();
     const respondApproval = vi
       .fn()
-      .mockRejectedValue(new ApiCallError(409, 'stale-private-denial', { code: 'stale' }));
+      .mockRejectedValue(await coreFailure(409, 'stale', 'stale-private-denial'));
     // The request is gone once the decision was refused, however often the list was read before.
     const listHumanAttention = vi.fn(async () => ({
       items: respondApproval.mock.calls.length === 0 ? [APPROVAL_ROW] : [],
@@ -2529,9 +2527,7 @@ describe('Needs you (board 07)', () => {
     const user = userEvent.setup();
     const respondApproval = vi
       .fn()
-      .mockRejectedValue(
-        new ApiCallError(403, 'private-denial', { code: 'workspace_access_denied' })
-      );
+      .mockRejectedValue(await coreFailure(403, 'workspace_access_denied', 'private-denial'));
     const other = {
       ...APPROVAL_ROW,
       id: 'other-approval',
@@ -2704,83 +2700,72 @@ describe('Needs you (board 07)', () => {
     expect(screen.queryByRole('button', { name: 'Abort goal' })).not.toBeInTheDocument();
   });
 
-  it.each(['plain', '/?#%', '%2F%3F%23%25'])(
-    'preserves the attention owner tuple through the Artifact review route for %s identifiers',
-    async (suffix) => {
-      const user = userEvent.setup();
-      const workspaceId = `ws_${suffix}`;
-      const threadId = `th_${suffix}`;
-      const artifactId = `ar_${suffix}`;
-      const row = {
-        ...ARTIFACT_INSPECTION_ROW,
-        workspaceId,
-        threadId,
-        artifactId,
-        source: { ...ARTIFACT_INSPECTION_ROW.source, workspaceId, threadId, artifactId },
-      };
-      const readArtifact = vi.fn().mockResolvedValue({
-        id: artifactId,
-        workspaceId,
-        threadId,
-        version: 1,
-        contentDigest: `sha256:${'a'.repeat(64)}`,
-        title: 'Exact worker output',
-        content: { format: 'text', body: 'Exact output bytes.' },
-      });
-      const readReviews = vi.fn().mockResolvedValue({
-        reviews: [
-          {
-            ...row.source,
-            sourceThreadId: threadId,
-            sourceTurnId: 'turn1',
-            contentDigest: `sha256:${'a'.repeat(64)}`,
-            decision: null,
-            materialProposal: null,
-          },
-        ],
-      });
-      const readGoal = vi.fn().mockResolvedValue({ goal: null });
-      const client = makeClient({
-        operations: {
-          'workspace.list': vi.fn().mockResolvedValue({
-            items: [
-              {
-                membershipStatus: 'active' as const,
-                accessCause: 'membership' as const,
-                workspace: { ...WORKSPACE_A, id: workspaceId },
-                isOwner: true,
-                membershipRevision: 1,
-                ownerUserId: 'user_local',
-                registryRevision: 1,
-              },
-            ],
-          }),
-          'attention.list': vi.fn().mockResolvedValue({ items: [row] }),
-          'artifact.read': readArtifact,
-          'artifact.review-list': readReviews,
-          'goal.read': readGoal,
+  it('shows the reviewed Artifact’s source Thread and returns to its Goal without deciding', async () => {
+    const user = userEvent.setup();
+    const { workspaceId, threadId, artifactId, artifactVersion } = ARTIFACT_INSPECTION_ROW;
+    const turnId = allocateEntityId('tu');
+    const reviewId = deriveEntityId('arev', [workspaceId, artifactId, artifactVersion]);
+    const row = {
+      ...ARTIFACT_INSPECTION_ROW,
+      id: `artifact-review:${reviewId}`,
+      reviewId,
+      turnId,
+      source: { ...ARTIFACT_INSPECTION_ROW.source, reviewId, turnId },
+    };
+    const contentDigest = `sha256:${'a'.repeat(64)}`;
+    const readArtifact = vi.fn().mockResolvedValue({
+      id: artifactId,
+      workspaceId,
+      threadId,
+      version: artifactVersion,
+      contentDigest,
+      title: 'Exact worker output',
+      content: { format: 'text', body: 'Exact output bytes.' },
+    });
+    const readReviews = vi.fn().mockResolvedValue({
+      reviews: [
+        {
+          workspaceId,
+          artifactId,
+          artifactVersion,
+          reviewId,
+          contentDigest,
+          sourceThreadId: threadId,
+          sourceTurnId: turnId,
+          decision: null,
+          materialProposal: null,
         },
-      });
-      useWorkspaceStore.setState({ currentWorkspaceId: workspaceId });
-      renderApp('/needs-you', client);
+      ],
+    });
+    const readGoal = vi.fn<CoreClient['operations']['goal.read']>().mockResolvedValue({
+      goal: null,
+      cards: [],
+      tasks: [],
+      requests: [],
+    });
+    const client = makeClient({
+      operations: {
+        'attention.list': vi.fn().mockResolvedValue({ items: [row] }),
+        'artifact.read': readArtifact,
+        'artifact.review-list': readReviews,
+        'goal.read': readGoal,
+      },
+    });
+    renderApp('/needs-you', client);
+    await user.click(await screen.findByRole('link', { name: 'Open goal' }));
 
-      await user.click(await screen.findByRole('link', { name: 'Open goal' }));
-
-      expect(await screen.findByText('Exact output bytes.')).toBeInTheDocument();
-      expect(readArtifact.mock.calls).toEqual([[{ workspaceId, artifactId }]]);
-      expect(readReviews.mock.calls).toEqual([[{ workspaceId, artifactId }]]);
-      expect(screen.getByRole('link', { name: /back to goal/i })).toHaveAttribute(
-        'href',
-        `/w/${encodeURIComponent(workspaceId)}/t/${encodeURIComponent(threadId)}?lens=plan`
-      );
-      const provenance = screen.getByRole('complementary', { name: 'Provenance and review' });
-      expect(within(provenance).getByText(threadId, { exact: true })).toBeInTheDocument();
-      expect(client.operations['artifact.review.decide']).not.toHaveBeenCalled();
-      await user.click(screen.getByRole('link', { name: /back to goal/i }));
-      expect(await screen.findByRole('heading', { name: 'Create Goal' })).toBeInTheDocument();
-      expect(readGoal.mock.calls).toEqual([[{ workspaceId, threadId }]]);
-    }
-  );
+    expect(await screen.findByText('Exact output bytes.')).toBeInTheDocument();
+    expect(readArtifact.mock.calls).toEqual([[{ workspaceId, artifactId }]]);
+    expect(readReviews.mock.calls).toEqual([[{ workspaceId, artifactId }]]);
+    const provenance = screen.getByRole('complementary', { name: 'Provenance and review' });
+    expect(within(provenance).getByText(threadId, { exact: true })).toBeInTheDocument();
+    const back = screen.getByRole('link', { name: /back to goal/i });
+    expect(back).toHaveAttribute('href', `/w/${workspaceId}/t/${threadId}?lens=plan`);
+    await user.click(back);
+    expect(await screen.findByRole('heading', { name: 'Create Goal' })).toBeInTheDocument();
+    expect(readGoal.mock.calls).toEqual([[{ workspaceId, threadId }]]);
+    expect(client.operations['artifact.review.decide']).not.toHaveBeenCalled();
+  });
 
   describe('across every Workspace the user belongs to (pilot scenario 1)', () => {
     const B_QUESTION_THREAD = 'th_00000000-0000-7c00-b9fc-382312fdf4b1';
@@ -3138,12 +3123,12 @@ describe('Needs you (board 07)', () => {
       }
     );
 
-    it('shows Workspace discovery failure with retry instead of indefinite loading', async () => {
+    it('offers a retry when Core cannot list Workspaces', async () => {
       const user = userEvent.setup();
       const listWorkspaces = vi
         .fn()
         .mockResolvedValueOnce(admissions([WORKSPACE_A]))
-        .mockRejectedValueOnce(new TypeError('network dropped'))
+        .mockRejectedValueOnce(operationFailed('Workspace list unavailable'))
         .mockResolvedValue(admissions([WORKSPACE_A]));
       const client = makeClient({
         operations: { 'workspace.list': listWorkspaces },
@@ -3158,6 +3143,27 @@ describe('Needs you (board 07)', () => {
       await user.click(screen.getByRole('button', { name: 'Try again' }));
       expect(await screen.findByText("You're all caught up")).toBeInTheDocument();
       expect(listWorkspaces).toHaveBeenCalledTimes(3);
+    });
+
+    it('keeps Needs you when the connection drops and the same person reconnects', async () => {
+      const listWorkspaces = vi
+        .fn()
+        .mockResolvedValueOnce(admissions([WORKSPACE_A]))
+        .mockRejectedValueOnce(new TypeError('network dropped'))
+        .mockResolvedValueOnce(admissions([WORKSPACE_A]));
+      const client = makeClient({
+        operations: { 'workspace.list': listWorkspaces },
+      });
+      const queryClient = renderApp('/needs-you', client);
+      expect(await screen.findByText("You're all caught up")).toBeVisible();
+
+      for (const call of [2, 3]) {
+        await act(() => queryClient.invalidateQueries({ queryKey: chatKeys.workspaces }));
+        expect(listWorkspaces).toHaveBeenCalledTimes(call);
+        expect(await screen.findByText("You're all caught up")).toBeVisible();
+        expect(screen.queryByText("Couldn't load workspaces.")).not.toBeInTheDocument();
+        expect(screen.queryByLabelText('Loading')).not.toBeInTheDocument();
+      }
     });
 
     function bothWorkspaceAttention(listAttention: ReturnType<typeof vi.fn>) {
@@ -3528,6 +3534,28 @@ async function changeLiveDirectoryFiles(input: HTMLInputElement, selected: File[
 }
 
 describe('Catalog', () => {
+  const reviewed: ConfigReadSet = {
+    expectedRevision: `sha256:${'1'.repeat(64)}`,
+    targetGeneration: `sha256:${'f'.repeat(64)}`,
+    dependencies: [
+      {
+        kind: 'policy',
+        target: 'server',
+        status: 'resolved',
+        revisionId: `sha256:${'e'.repeat(64)}`,
+      },
+    ],
+  };
+  const refreshed = { ...reviewed, expectedRevision: `sha256:${'2'.repeat(64)}` };
+  const emptyCatalog: WorkspaceCatalogSummary = {
+    revision: 2,
+    readSet: reviewed,
+    candidates: [],
+    skills: [],
+    mcp: [],
+    plugins: [],
+  };
+
   it('exposes whether Skill history is expanded', async () => {
     const user = userEvent.setup();
     const get = vi.fn().mockResolvedValue({
@@ -3562,9 +3590,7 @@ describe('Catalog', () => {
     const user = userEvent.setup();
     const importSkill = vi.fn().mockResolvedValue({});
     const selectSkill = vi.fn();
-    const get = vi
-      .fn()
-      .mockResolvedValue({ revision: 2, candidates: [], skills: [], mcp: [], plugins: [] });
+    const get = vi.fn<CoreClient['operations']['catalog.read']>().mockResolvedValue(emptyCatalog);
     renderApp(
       '/catalog',
       makeClient({
@@ -3596,7 +3622,7 @@ describe('Catalog', () => {
     expect(importSkill).toHaveBeenCalledWith({
       activate: false,
       displayName: 'Operations',
-      expectedRevision: 2,
+      expectedReadSet: reviewed,
       requestId: expect.any(String),
       source: 'https://github.com/lingkaix/openkit/tree/main/skills',
       sourceSkillName: 'openkit-ops',
@@ -3704,10 +3730,11 @@ describe('Catalog', () => {
       },
     });
     const get = vi
-      .fn()
-      .mockResolvedValueOnce({ revision: 2, candidates: [], skills: [], mcp: [], plugins: [] })
+      .fn<CoreClient['operations']['catalog.read']>()
+      .mockResolvedValueOnce(emptyCatalog)
       .mockResolvedValue({
         revision: 3,
+        readSet: refreshed,
         candidates: [],
         skills: [
           {
@@ -3717,7 +3744,13 @@ describe('Catalog', () => {
             displayName: 'Repo guidelines',
             id: 'repo-guidelines',
             pinDigest: null,
-            versions: [{ createdAt: TIMESTAMP_NEW, digest: `sha256:${'a'.repeat(64)}` }],
+            versions: [
+              {
+                contentState: 'retained',
+                createdAt: TIMESTAMP_NEW,
+                digest: `sha256:${'a'.repeat(64)}`,
+              },
+            ],
           },
         ],
         mcp: [],
@@ -3739,7 +3772,7 @@ describe('Catalog', () => {
     expect(importSkill.mock.calls[0]?.[0]).toMatchObject({
       activate: true,
       displayName: 'Repo guidelines',
-      expectedRevision: 2,
+      expectedReadSet: reviewed,
       tree: [
         expect.objectContaining({
           contentBase64: btoa('# Hello\n'),
@@ -3759,8 +3792,9 @@ describe('Catalog', () => {
     const select = vi.fn().mockResolvedValue({});
     const decide = vi.fn().mockResolvedValue({});
     const withdraw = vi.fn().mockResolvedValue({});
-    const catalog = {
+    const catalog: WorkspaceCatalogSummary = {
       revision: 7,
+      readSet: reviewed,
       skills: [
         {
           availability: 'available',
@@ -3770,8 +3804,8 @@ describe('Catalog', () => {
           displayName: 'Observed Skill',
           id: 'observed-skill',
           versions: [
-            { createdAt: TIMESTAMP_NEW, digest: currentDigest },
-            { createdAt: TIMESTAMP_NEW, digest: pinDigest },
+            { contentState: 'retained', createdAt: TIMESTAMP_NEW, digest: currentDigest },
+            { contentState: 'retained', createdAt: TIMESTAMP_NEW, digest: pinDigest },
           ],
         },
       ],
@@ -3784,6 +3818,9 @@ describe('Catalog', () => {
           summary: 'Observed candidate',
           createdAt: TIMESTAMP_NEW,
           disposition: 'proposed',
+          decision: null,
+          producer: { kind: 'agent', id: 'agent_scout' },
+          submitter: null,
         },
       ],
       mcp: [],
@@ -3808,7 +3845,7 @@ describe('Catalog', () => {
           workspaceId: WORKSPACE_A.id,
           skillId: 'observed-skill',
           digest: null,
-          expectedRevision: 7,
+          expectedReadSet: reviewed,
           expectedPinDigest: pinDigest,
         })
       )
@@ -3820,7 +3857,7 @@ describe('Catalog', () => {
           workspaceId: WORKSPACE_A.id,
           skillId: 'observed-skill',
           digest: pinDigest,
-          expectedRevision: 7,
+          expectedReadSet: reviewed,
           expectedCurrentDigest: currentDigest,
         })
       )
@@ -3830,7 +3867,7 @@ describe('Catalog', () => {
       expect(withdraw).toHaveBeenCalledWith({
         workspaceId: WORKSPACE_A.id,
         candidateId,
-        expectedRevision: 7,
+        expectedReadSet: reviewed,
         requestId: expect.any(String),
       })
     );
@@ -3841,7 +3878,7 @@ describe('Catalog', () => {
           workspaceId: WORKSPACE_A.id,
           candidateId,
           decision: 'promoted',
-          expectedRevision: 7,
+          expectedReadSet: reviewed,
           expectedCurrentDigest: currentDigest,
         })
       )
@@ -3853,8 +3890,9 @@ describe('Catalog', () => {
     const currentDigest = `sha256:${'a'.repeat(64)}`;
     const nextDigest = `sha256:${'b'.repeat(64)}`;
     const selectMcp = vi.fn().mockResolvedValue({});
-    const catalog = {
+    const catalog: WorkspaceCatalogSummary = {
       revision: 7,
+      readSet: reviewed,
       candidates: [],
       skills: [],
       plugins: [],
@@ -3898,7 +3936,7 @@ describe('Catalog', () => {
           workspaceId: WORKSPACE_A.id,
           mcpId: 'echo',
           digest: nextDigest,
-          expectedRevision: 7,
+          expectedReadSet: reviewed,
           expectedCurrentDigest: currentDigest,
         })
       )
@@ -3992,20 +4030,21 @@ describe('Catalog', () => {
       },
       revision: 4,
     });
-    const skillEntry = {
+    const skillEntry: WorkspaceCatalogSummary['skills'][number] = {
       availability: 'available',
       currentDigest: digest,
       description: null,
       displayName: 'Repo guidelines',
       id: 'repo-guidelines',
       pinDigest: null,
-      versions: [{ createdAt: TIMESTAMP_NEW, digest }],
+      versions: [{ contentState: 'retained', createdAt: TIMESTAMP_NEW, digest }],
     };
     const get = vi
-      .fn()
-      .mockResolvedValueOnce({ revision: 2, candidates: [], skills: [], mcp: [], plugins: [] })
+      .fn<CoreClient['operations']['catalog.read']>()
+      .mockResolvedValueOnce(emptyCatalog)
       .mockResolvedValue({
         revision: 3,
+        readSet: refreshed,
         candidates: [],
         skills: [skillEntry],
         mcp: [],
@@ -4038,7 +4077,7 @@ describe('Catalog', () => {
     expect(importSkill.mock.calls[0]?.[0]).toMatchObject({
       activate: true,
       displayName: 'Repo guidelines',
-      expectedRevision: 2,
+      expectedReadSet: reviewed,
     });
     expect(importSkill.mock.calls[0]?.[0].tree).toEqual([
       {
@@ -4070,7 +4109,7 @@ describe('Catalog', () => {
     expect(submitSkillCandidate.mock.calls[0]?.[0]?.skillId).toBe('repo-guidelines');
     expect(submitSkillCandidate.mock.calls[0]?.[0]).toMatchObject({
       baseDigest: digest,
-      expectedRevision: 3,
+      expectedReadSet: refreshed,
       summary: 'Clarify the rollback section.',
     });
     expect(submitSkillCandidate.mock.calls[0]?.[0]).not.toHaveProperty('activate');
@@ -4219,8 +4258,9 @@ describe('Catalog', () => {
     const user = userEvent.setup();
     const digest = `sha256:${'c'.repeat(64)}`;
     const updateMcpBinding = vi.fn().mockResolvedValue({ revision: 4 });
-    const get = vi.fn().mockResolvedValue({
+    const catalog: WorkspaceCatalogSummary = {
       revision: 3,
+      readSet: reviewed,
       candidates: [],
       skills: [],
       mcp: [
@@ -4239,7 +4279,8 @@ describe('Catalog', () => {
         },
       ],
       plugins: [],
-    });
+    };
+    const get = vi.fn<CoreClient['operations']['catalog.read']>().mockResolvedValue(catalog);
     renderApp(
       '/catalog',
       makeClient({ operations: { 'catalog.read': get, 'catalog.mcp-binding': updateMcpBinding } })
@@ -4250,6 +4291,7 @@ describe('Catalog', () => {
     expect(updateMcpBinding.mock.calls[0]?.[0]).toMatchObject({
       allowedTools: ['echo'],
       enabled: true,
+      expectedReadSet: reviewed,
     });
     const allowed = screen.getByRole('textbox', { name: 'Echo configured tools' });
     expect(allowed).toHaveValue('echo');
@@ -4263,7 +4305,7 @@ describe('Catalog', () => {
       allowedTools: ['read', 'send'],
       enabled: false,
       bindingRevision: 2,
-      expectedRevision: 3,
+      expectedReadSet: reviewed,
       schemaPolicy: 'tracking',
       timeoutMs: 60_000,
       requestId: expect.any(String),
@@ -4281,11 +4323,11 @@ describe('Catalog', () => {
       expect(screen.getByRole('button', { name: 'Refresh Echo tools' })).toBeEnabled()
     );
     expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeDisabled();
-    const current = await get.mock.results[0]?.value;
     get.mockResolvedValue({
-      ...current,
+      ...catalog,
       revision: 4,
-      mcp: current.mcp.map((server: (typeof current.mcp)[number]) => ({
+      readSet: refreshed,
+      mcp: catalog.mcp.map((server) => ({
         ...server,
         bindingRevision: 3,
         allowedTools: ['fresh-read'],
@@ -5192,7 +5234,7 @@ describe('Knowledge (board 14)', () => {
 
   it('keeps a new edit available when a discarded edit fails late', async () => {
     const user = userEvent.setup();
-    const pending = createDeferred<never>();
+    const pending = deferred<never>();
     renderApp(
       '/knowledge',
       makeClient({
@@ -5277,7 +5319,7 @@ describe('Knowledge (board 14)', () => {
 
   it('edits exact server bytes, submits only changed non-empty fields, and waits for the authoritative refetch', async () => {
     const user = userEvent.setup();
-    const authoritativeRead = createDeferred<{
+    const authoritativeRead = deferred<{
       knowledgeBaseId: string;
       notebookRevision: string;
       pages: (typeof KNOWLEDGE_LIST_PAGE)[];
@@ -5615,7 +5657,7 @@ describe('Knowledge (board 14)', () => {
 
   it('confirms removal and keeps the row until the authoritative refetch removes it', async () => {
     const user = userEvent.setup();
-    const authoritativeRead = createDeferred<{
+    const authoritativeRead = deferred<{
       knowledgeBaseId: string;
       notebookRevision: string;
       pages: (typeof KNOWLEDGE_LIST_PAGE)[];
@@ -5911,7 +5953,7 @@ describe('Knowledge (board 14)', () => {
   it('blocks a failed mutation retry while a different Knowledge mutation is pending', async () => {
     const user = userEvent.setup();
     const deleteKnowledge = vi.fn().mockRejectedValue(new Error('delete failed'));
-    const pendingUpdate = createDeferred<unknown>();
+    const pendingUpdate = deferred<unknown>();
     const updateKnowledge = vi.fn().mockReturnValue(pendingUpdate.promise);
     renderApp(
       '/knowledge',
@@ -5988,7 +6030,7 @@ describe('Knowledge (board 14)', () => {
     'disables all Knowledge writes while a %s mutation is pending',
     async (operation) => {
       const user = userEvent.setup();
-      const pending = createDeferred<unknown>();
+      const pending = deferred<unknown>();
       renderApp(
         '/knowledge',
         makeClient({
@@ -6069,7 +6111,7 @@ describe('Knowledge (board 14)', () => {
   });
 
   it('keeps a Loading skeleton visible until the attention read settles', async () => {
-    const attentionRead = createDeferred<{ items: [] }>();
+    const attentionRead = deferred<{ items: [] }>();
     renderApp(
       '/knowledge',
       makeClient({
@@ -6223,14 +6265,14 @@ describe('Knowledge (board 14)', () => {
 
   it('keeps proposal visibility authoritative until attention refetch settles', async () => {
     const user = userEvent.setup();
-    const authoritativeRead = createDeferred<{ items: (typeof KNOWLEDGE_PROPOSAL_ROW)[] }>();
-    const successfulRead = createDeferred<{ items: (typeof KNOWLEDGE_PROPOSAL_ROW)[] }>();
+    const authoritativeRead = deferred<{ items: (typeof KNOWLEDGE_PROPOSAL_ROW)[] }>();
+    const successfulRead = deferred<{ items: (typeof KNOWLEDGE_PROPOSAL_ROW)[] }>();
     const listHumanAttention = vi
       .fn()
       .mockResolvedValueOnce({ items: [KNOWLEDGE_PROPOSAL_ROW] })
       .mockReturnValueOnce(authoritativeRead.promise)
       .mockReturnValueOnce(successfulRead.promise);
-    const decisionPost = createDeferred<unknown>();
+    const decisionPost = deferred<unknown>();
     const submitKnowledgeProposalDecision = vi.fn().mockReturnValue(decisionPost.promise);
     renderApp(
       '/knowledge',
@@ -6412,7 +6454,7 @@ describe('Knowledge (board 14)', () => {
 
   it('registers a source from the Sources panel, refetches the list, and reads the selected source', async () => {
     const user = userEvent.setup();
-    const authoritativeSources = createDeferred<{ items: (typeof KNOWLEDGE_SOURCE)[] }>();
+    const authoritativeSources = deferred<{ items: (typeof KNOWLEDGE_SOURCE)[] }>();
     const listKnowledgeSources = vi
       .fn()
       .mockResolvedValueOnce({ items: [KNOWLEDGE_SOURCE] })
@@ -6791,7 +6833,7 @@ describe('Knowledge (board 14)', () => {
 
   it('does not compose a late Workspace A retrieval with Workspace B current content', async () => {
     const user = userEvent.setup();
-    const pending = createDeferred<typeof KNOWLEDGE_RETRIEVAL>();
+    const pending = deferred<typeof KNOWLEDGE_RETRIEVAL>();
     const collidingB = { ...KNOWLEDGE_LIST_PAGE_B, id: KNOWLEDGE_LIST_PAGE.id };
     const retrieveKnowledge = vi.fn().mockReturnValue(pending.promise);
     const queryClient = renderApp(
@@ -7309,7 +7351,7 @@ describe('Knowledge (board 14)', () => {
 
   it('keeps an in-flight Workspace A Knowledge write attributed to A without resetting Workspace B drafts', async () => {
     const user = userEvent.setup();
-    const pendingRegister = createDeferred<{
+    const pendingRegister = deferred<{
       source: typeof REGISTERED_SOURCE;
       derivedRepresentations: [];
     }>();
@@ -7417,8 +7459,8 @@ describe('Knowledge (board 14)', () => {
     'rereads only the Workspace A knowledge query when an in-flight A $operation completes in B',
     async (testCase) => {
       const user = userEvent.setup();
-      const pending = createDeferred<unknown>();
-      const authoritativeA = createDeferred<{
+      const pending = deferred<unknown>();
+      const authoritativeA = deferred<{
         knowledgeBaseId: string;
         notebookRevision: string;
         pages: (typeof KNOWLEDGE_LIST_PAGE)[];
@@ -7549,8 +7591,8 @@ describe('Knowledge (board 14)', () => {
 
   it('rereads only the Workspace A attention query when an in-flight A proposal decision completes in B', async () => {
     const user = userEvent.setup();
-    const pendingDecision = createDeferred<unknown>();
-    const authoritativeA = createDeferred<{ items: unknown[] }>();
+    const pendingDecision = deferred<unknown>();
+    const authoritativeA = deferred<{ items: unknown[] }>();
     let aReads = 0;
     const listHumanAttention = vi
       .fn()
@@ -7918,7 +7960,7 @@ describe('First run (board 18)', () => {
       canManageServerCredentials: false,
       canManageOperationsDelegation: false,
     };
-    const refresh = createDeferred<typeof member>();
+    const refresh = deferred<typeof member>();
     const list = vi.mocked(client.operations['credential.list']);
     list.mockClear().mockReturnValue(refresh.promise);
     await act(async () => {
@@ -7970,6 +8012,103 @@ describe('First run (board 18)', () => {
 });
 
 describe('Archived threads', () => {
+  it('a refused restore is not shown as a failed archive', async () => {
+    const user = userEvent.setup();
+    const thread = {
+      id: 'th_00000000-0000-70d8-aa77-6b797e35dbcf',
+      owner: { kind: 'workspace', workspaceId: WORKSPACE_A.id },
+      name: 'Launch notes',
+      preview: 'Earlier plans',
+      status: 'archived',
+      createdAt: TIMESTAMP_OLD,
+      updatedAt: TIMESTAMP_OLD,
+    };
+    const update = vi.fn().mockRejectedValue(await coreFailure(409, 'stale', 'Private refusal'));
+    const client = makeClient({
+      operations: {
+        'thread.read': vi.fn().mockResolvedValue(thread),
+        'thread.list': vi.fn().mockResolvedValue({ items: [thread] }),
+        'thread.items': vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+        'thread.update': update,
+      },
+    });
+    renderApp('/workspace/archived', client);
+    await user.click(await screen.findByRole('button', { name: 'Restore' }));
+    const refusal = await screen.findByRole('alert');
+    expect.soft(refusal).toHaveTextContent("Couldn't restore this thread.");
+    expect(screen.getByRole('button', { name: 'Restore' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: thread.name }));
+    await screen.findByRole('heading', { name: thread.name });
+    expect(screen.queryByText("Couldn't archive this thread.")).toBeNull();
+    expect(update).toHaveBeenCalledOnce();
+  });
+
+  it('a Thread whose archiving has no answer cannot be restored at the same time', async () => {
+    const user = userEvent.setup();
+    const thread = {
+      id: 'th_00000000-0000-70d8-aa77-6b797e35dbcf',
+      owner: { kind: 'workspace', workspaceId: WORKSPACE_A.id },
+      name: 'Launch notes',
+      preview: 'Launch notes',
+      status: 'active',
+      createdAt: TIMESTAMP_OLD,
+      updatedAt: TIMESTAMP_OLD,
+    };
+    const other = {
+      ...thread,
+      id: 'th_00000000-0000-7784-9997-974e92b22f7c',
+      name: 'Past conversation',
+      status: 'archived',
+    };
+    const archive = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+    const update = vi.fn().mockResolvedValue(thread);
+    const list = vi.fn(async () => ({
+      items: [archive.mock.calls.length ? { ...thread, status: 'archived' } : thread, other],
+    }));
+    const client = makeClient({
+      operations: {
+        'thread.read': vi.fn().mockResolvedValue(thread),
+        'thread.list': list,
+        'thread.items': vi.fn().mockResolvedValue({ items: [], nextCursor: null }),
+        'thread.archive': archive,
+        'thread.update': update,
+      },
+    });
+    renderApp(`/w/${WORKSPACE_A.id}/t/${thread.id}`, client);
+    await user.click(await screen.findByRole('button', { name: 'More' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Archive thread' }));
+    expect(await screen.findByText(unknownOutcome.archive)).toBeVisible();
+    const first = structuredClone(archive.mock.calls[0]![0]);
+    expect(first).toMatchObject({
+      workspaceId: WORKSPACE_A.id,
+      threadId: thread.id,
+      requestId: expect.any(String),
+    });
+    await user.click(screen.getByRole('button', { name: 'Market research options' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Archived threads' }));
+    await screen.findByRole('heading', { name: 'Archived threads' });
+    await screen.findByRole('button', { name: thread.name });
+    await screen.findByRole('button', { name: other.name });
+    const buttons = screen.getAllByRole('button', { name: 'Restore' });
+    expect(buttons).toHaveLength(2);
+    expect(buttons[0]).toBeDisabled();
+    expect(buttons[1]).toBeEnabled();
+    expect(update).not.toHaveBeenCalled();
+    await leaveChange(user);
+    const restore = screen.getAllByRole('button', { name: 'Restore' })[0]!;
+    expect(restore).toBeEnabled();
+    await user.click(restore);
+    await waitFor(() => expect(update).toHaveBeenCalledOnce());
+    expect(update.mock.calls[0]![0]).toMatchObject({
+      workspaceId: WORKSPACE_A.id,
+      threadId: thread.id,
+      status: 'active',
+      requestId: expect.any(String),
+    });
+    expect(update.mock.calls[0]![0].requestId).not.toBe(first.requestId);
+    expect(archive).toHaveBeenCalledOnce();
+  });
+
   it('lists selected-Workspace archived Threads and restores through updateThread', async () => {
     const user = userEvent.setup();
     const archivedThread = {
@@ -8014,6 +8153,7 @@ describe('Archived threads', () => {
       expect(updateThread).toHaveBeenCalledWith({
         workspaceId: WORKSPACE_A.id,
         threadId: archivedThread.id,
+        requestId: expect.any(String),
         status: 'active',
       })
     );
@@ -8042,5 +8182,116 @@ describe('New workspace (board 07)', () => {
     await waitFor(() =>
       expect(createWorkspace).toHaveBeenCalledWith(expect.objectContaining({ name: 'Launch prep' }))
     );
+  });
+});
+
+describe('Archived Workspace Knowledge read-only posture', () => {
+  it('withholds Add knowledge and page write controls on an archived Workspace while keeping reading, notebook history, and listed Source views available', async () => {
+    const user = userEvent.setup();
+    const archivedWorkspace = { ...WORKSPACE_A, status: 'archived' as const };
+    const archivedAdmission = {
+      items: [
+        {
+          membershipStatus: 'active' as const,
+          accessCause: 'membership' as const,
+          workspace: archivedWorkspace,
+          isOwner: true,
+          membershipRevision: 1,
+          ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+          registryRevision: 1,
+        },
+      ],
+    };
+
+    useWorkspaceStore.setState({ currentWorkspaceId: archivedWorkspace.id });
+    renderApp(
+      '/knowledge',
+      makeClient({
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue(archivedAdmission),
+        },
+      })
+    );
+    const main = await screen.findByRole('main', { name: 'Workspace' });
+    expect(await within(main).findByText('No notebook pages')).toBeInTheDocument();
+    expect(within(main).getByText('This Workspace is archived, read only.')).toBeInTheDocument();
+    expect(within(main).queryByText(/Add a notebook page/i)).not.toBeInTheDocument();
+    expect(within(main).queryByRole('button', { name: 'Add knowledge' })).not.toBeInTheDocument();
+    expect(within(main).getByRole('button', { name: 'Notebook history' })).toBeInTheDocument();
+
+    document.body.innerHTML = '';
+    useWorkspaceStore.setState({ currentWorkspaceId: archivedWorkspace.id });
+    const registerKnowledgeSource = vi.fn();
+    const readKnowledgeSource = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiCallError(500, 'Temporary source read failure.'))
+      .mockResolvedValueOnce({
+        source: KNOWLEDGE_SOURCE,
+        derivedRepresentations: [SOURCE_DERIVED_REPRESENTATION],
+      });
+    renderApp(
+      '/knowledge',
+      makeClient({
+        core: {
+          'knowledge.notebook.list': vi.fn().mockResolvedValue({
+            knowledgeBaseId: WORKSPACE_A_KNOWLEDGE_BASE_ID,
+            notebookRevision: 'notebook-fixture-revision',
+            pages: [KNOWLEDGE_LIST_PAGE],
+          }),
+        },
+        app: {
+          'knowledge.source.list': vi.fn().mockResolvedValue({ items: [KNOWLEDGE_SOURCE] }),
+          'knowledge.source.read': readKnowledgeSource,
+          'knowledge.source.register': registerKnowledgeSource,
+        },
+        operations: {
+          'workspace.list': vi.fn().mockResolvedValue(archivedAdmission),
+        },
+      })
+    );
+    const populatedMain = await screen.findByRole('main', { name: 'Workspace' });
+    expect(
+      await within(populatedMain).findByText('Write in English; keep answers concise')
+    ).toBeInTheDocument();
+    expect(
+      within(populatedMain).queryByRole('button', { name: 'Add knowledge' })
+    ).not.toBeInTheDocument();
+    expect(
+      within(populatedMain).queryByRole('button', { name: /^Edit /i })
+    ).not.toBeInTheDocument();
+    expect(
+      within(populatedMain).queryByRole('button', { name: /^Remove /i })
+    ).not.toBeInTheDocument();
+    expect(
+      within(populatedMain).getByRole('button', { name: /^Details for /i })
+    ).toBeInTheDocument();
+
+    openKnowledgeMaintain();
+    const sources = knowledgePanel('Sources');
+    expect(await within(sources).findByText(KNOWLEDGE_SOURCE.title)).toBeInTheDocument();
+    expect(within(sources).getByLabelText('Source title')).toBeDisabled();
+    expect(within(sources).getByLabelText('Source content')).toBeDisabled();
+    expect(within(sources).getByRole('button', { name: 'Register source' })).toBeDisabled();
+    expect(registerKnowledgeSource).not.toHaveBeenCalled();
+
+    const viewButton = within(sources).getByRole('button', {
+      name: `View ${KNOWLEDGE_SOURCE.title}`,
+    });
+    expect(viewButton).toBeEnabled();
+    await user.click(viewButton);
+    expect(await within(sources).findByText("Couldn't load that source.")).toBeInTheDocument();
+    const retryRead = within(sources).getByRole('button', { name: 'Try again' });
+    expect(retryRead).toBeEnabled();
+    await user.click(retryRead);
+    expect(await within(sources).findByText('Text')).toBeInTheDocument();
+    expect(readKnowledgeSource).toHaveBeenCalledTimes(2);
+    expect(readKnowledgeSource).toHaveBeenNthCalledWith(1, {
+      workspaceId: archivedWorkspace.id,
+      sourceId: KNOWLEDGE_SOURCE.id,
+    });
+    expect(readKnowledgeSource).toHaveBeenNthCalledWith(2, {
+      workspaceId: archivedWorkspace.id,
+      sourceId: KNOWLEDGE_SOURCE.id,
+    });
   });
 });

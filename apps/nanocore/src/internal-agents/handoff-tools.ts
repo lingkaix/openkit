@@ -3,10 +3,10 @@ import { type AssistantHandoff, AssistantHandoffSchema } from '@openkit/protocol
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { wordsOf } from '../history/assistant-handoff.js';
 import type { ProposedHandoff } from '../history/assistant-handoff-operations.js';
+import { redactInternalAgentText } from '../lib/redaction.js';
 import { OperationError } from '../operation-error.js';
 import type { AgentTool } from './internal-agent-loop.js';
 import { failed } from './operation-tool.js';
-import { redactInternalAgentText } from './redaction.js';
 
 const [Task, Goal] = AssistantHandoffSchema.options;
 const input = {

@@ -9,7 +9,9 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
-import { chatKeys } from '../chat/data';
+import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
+import { chatKeys, useComposerWorkerEnvironments } from '../chat/data';
 import { timelineFixture } from '../chat/timeline/tw4fix2-fixture';
 import { useWorkspaceStore } from '../workspace-store';
 import { AdministrationScreen } from './AdministrationScreen';
@@ -79,13 +81,15 @@ const AUTHORED_CANDIDATE = {
   artifactVersion: 1 as const,
   contentDigest: `sha256:${'e'.repeat(64)}`,
 };
+const configurationReview = {
+  expectedRevision: CONFIG_REVISION,
+  targetGeneration: TARGET_GENERATION,
+  dependencies: [],
+};
 const CANDIDATE_PAYLOAD = {
   affectedStorage: [{ storageRef: STORAGE_REF, expectedRevision: 2 }],
   authoredCandidate: AUTHORED_CANDIDATE,
-  configuration: {
-    expectedRevision: CONFIG_REVISION,
-    targetGeneration: TARGET_GENERATION,
-  },
+  configuration: configurationReview,
   image: {
     digest: `sha256:${'f'.repeat(64)}`,
     environmentDefaults: {
@@ -347,6 +351,21 @@ function LocationProbe() {
   return <output aria-label="Current path">{useLocation().pathname}</output>;
 }
 
+/** What the composer of a conversation offers under Sandbox. */
+function SandboxesOfTheComposer() {
+  const { items, onBrowse, status } = useComposerWorkerEnvironments(PROJECT.id, null);
+  return (
+    <>
+      <button type="button" onClick={onBrowse}>
+        Sandboxes
+      </button>
+      {status === 'ready' ? (
+        <p>Offered: {items.map(({ storageRef }) => storageRef).join(', ') || 'none'}</p>
+      ) : null}
+    </>
+  );
+}
+
 function renderScreen(
   client: CoreClient,
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
@@ -424,16 +443,20 @@ describe('Administration', () => {
     renderScreen(client);
 
     const others = await screen.findByRole('region', { name: 'Other workspaces' });
-    expect(within(others).getByText(foreignQuickChat.name)).toBeInTheDocument();
-    expect(within(others).queryByText(PROJECT.name)).not.toBeInTheDocument();
-    expect(within(others).queryByText(QUICK_CHAT.name, { exact: true })).not.toBeInTheDocument();
+    expect(others).toHaveTextContent(foreignQuickChat.name);
+    // Only the Workspace of another person is there.
+    expect(within(others).getAllByRole('button')).toHaveLength(1);
     await waitFor(() =>
       expect(client.operations['thread.list']).toHaveBeenCalledWith({ workspaceId: QUICK_CHAT.id })
     );
     expect(client.operations['thread.list']).not.toHaveBeenCalledWith({
       workspaceId: foreignQuickChat.id,
     });
-    await user.click(within(others).getByRole('button', { name: /Open Other Quick Chat/ }));
+    await user.click(
+      within(others).getByRole('button', {
+        name: `Open ${foreignQuickChat.name} (${foreignQuickChat.id}) owned by usr_00000000-0000-73d4-904a-d4c4b905df7c`,
+      })
+    );
     expect(useWorkspaceStore.getState().currentWorkspaceId).toBe(foreignQuickChat.id);
     expect(screen.getByLabelText('Current path')).toHaveTextContent('/new');
   });
@@ -907,6 +930,107 @@ describe('Administration', () => {
     expect(purgeWorkerEnvironment).toHaveBeenCalledTimes(1);
   });
 
+  it('offers the current Sandboxes after leaving Administration during deletion', async () => {
+    const user = userEvent.setup();
+    const reading = deferred<void>();
+    const deleting = deferred<void>();
+    const page = { items: [ENVIRONMENT], nextCursor: null };
+    const list = vi
+      .fn()
+      .mockResolvedValueOnce(page)
+      .mockImplementationOnce(async () => {
+        await reading.promise;
+        return page;
+      })
+      .mockResolvedValue({ items: [], nextCursor: null });
+    const purge = vi.fn(async () => {
+      await deleting.promise;
+      return {
+        environment: null,
+        outcome: 'purged' as const,
+        requestId: 'req_purge',
+        storageRef: STORAGE_REF,
+      };
+    });
+    const client = makeClient({
+      'worker-environment.list': list,
+      'worker-environment.purge': purge,
+    });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { staleTime: 5_000, retry: false } },
+    });
+    const administration = renderScreen(client, queryClient);
+    await screen.findByRole('button', { name: 'Delete' });
+    const refresh = queryClient.refetchQueries({
+      queryKey: chatKeys.workerEnvironments(PROJECT.id),
+      exact: true,
+    });
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    await user.click(screen.getByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete environment' }));
+    await waitFor(() => expect(purge).toHaveBeenCalledOnce());
+    administration.unmount();
+    await act(async () => deleting.resolve());
+    await act(async () => {
+      reading.resolve();
+      await refresh;
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <SandboxesOfTheComposer />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    await user.click(screen.getByRole('button', { name: 'Sandboxes' }));
+    expect(await screen.findByText('Offered: none')).toBeVisible();
+  });
+
+  it('does not offer a deleted Sandbox to the next message', async () => {
+    const user = userEvent.setup();
+    let items: (typeof ENVIRONMENT)[] = [ENVIRONMENT];
+    const client = makeClient({
+      'worker-environment.list': vi.fn(async () => ({ items, nextCursor: null })),
+      'worker-environment.purge': vi.fn(async () => {
+        items = [];
+        return {
+          ...{ environment: null, outcome: 'purged' as const },
+          ...{ requestId: 'req_purge', storageRef: STORAGE_REF },
+        };
+      }),
+    });
+    // As in the app: what was read a moment ago is shown again without a new read.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { staleTime: 5_000, retry: false } },
+    });
+    const composer = render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <SandboxesOfTheComposer />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    await user.click(screen.getByRole('button', { name: 'Sandboxes' }));
+    expect(await screen.findByText(`Offered: ${STORAGE_REF}`)).toBeInTheDocument();
+    composer.unmount();
+
+    const administration = renderScreen(client, queryClient);
+    await user.click(await screen.findByRole('button', { name: 'Delete' }));
+    await user.click(screen.getByRole('button', { name: 'Delete environment' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull());
+    administration.unmount();
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={client}>
+          <SandboxesOfTheComposer />
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    await user.click(screen.getByRole('button', { name: 'Sandboxes' }));
+    expect(await screen.findByText('Offered: none')).toBeInTheDocument();
+  });
+
   it.each([
     ['unknown', false],
     ['unchanged', false],
@@ -1084,6 +1208,7 @@ describe('Administration', () => {
               configuration: {
                 expectedRevision: CONFIG_REVISION,
                 targetGeneration: TARGET_GENERATION,
+                dependencies: [],
               },
               replaceNow: {
                 prompt: 'Continue from the retained files with the prepared environment.',
@@ -1098,6 +1223,7 @@ describe('Administration', () => {
             configuration: {
               expectedRevision: CONFIG_REVISION,
               targetGeneration: TARGET_GENERATION,
+              dependencies: [],
             },
             image: CANDIDATE_PAYLOAD.image,
             preparedAt: TIMESTAMP,
@@ -1143,6 +1269,11 @@ describe('Administration', () => {
           key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'codex' },
           targetGeneration: TARGET_GENERATION,
           currentRevisionId: CONFIG_REVISION,
+          readSet: {
+            expectedRevision: CONFIG_REVISION,
+            targetGeneration: TARGET_GENERATION,
+            dependencies: [],
+          },
           selectedRevision: {
             key: { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: 'codex' },
             revisionId: CONFIG_REVISION,
@@ -1211,6 +1342,7 @@ describe('Administration', () => {
       configuration: {
         expectedRevision: CONFIG_REVISION,
         targetGeneration: TARGET_GENERATION,
+        dependencies: [],
       },
       declaration: {
         kind: 'reference',
@@ -1237,6 +1369,7 @@ describe('Administration', () => {
       configuration: {
         expectedRevision: CONFIG_REVISION,
         targetGeneration: TARGET_GENERATION,
+        dependencies: [],
       },
       replaceNow: {
         prompt: 'Continue from the retained files with the prepared environment.',
@@ -1279,6 +1412,7 @@ describe('Administration', () => {
               configuration: {
                 expectedRevision: CONFIG_REVISION,
                 targetGeneration: OTHER_TARGET_GENERATION,
+                dependencies: [],
               },
               replaceNow: null,
               resolvedCandidate: RESOLVED_CANDIDATE,
@@ -1289,6 +1423,7 @@ describe('Administration', () => {
             configuration: {
               expectedRevision: CONFIG_REVISION,
               targetGeneration: TARGET_GENERATION,
+              dependencies: [],
             },
             image: CANDIDATE_PAYLOAD.image,
             preparedAt: TIMESTAMP,
@@ -1340,6 +1475,11 @@ describe('Administration', () => {
           key: agentSummary.key,
           targetGeneration: TARGET_GENERATION,
           currentRevisionId: CONFIG_REVISION,
+          readSet: {
+            expectedRevision: CONFIG_REVISION,
+            targetGeneration: TARGET_GENERATION,
+            dependencies: [],
+          },
           selectedRevision: agentSummary,
           document: {
             schemaVersion: 2,
@@ -1432,6 +1572,11 @@ describe('Administration', () => {
           key: agentSummary.key,
           targetGeneration: TARGET_GENERATION,
           currentRevisionId: CONFIG_REVISION,
+          readSet: {
+            expectedRevision: CONFIG_REVISION,
+            targetGeneration: TARGET_GENERATION,
+            dependencies: [],
+          },
           selectedRevision: agentSummary,
           document: {
             schemaVersion: 2,
@@ -2277,7 +2422,7 @@ describe('Administration', () => {
     let items: Array<typeof CONFIG_ITEM | typeof CONFIG_OUTCOME_ITEM> = [CONFIG_ITEM];
     const applyAdministrationConfiguration = vi.fn().mockImplementation(async () => {
       items = [CONFIG_ITEM, CONFIG_OUTCOME_ITEM];
-      throw new ApiCallError(409, reason, { code: 'config_revision_conflict' });
+      throw await coreFailure(409, 'config_revision_conflict', reason);
     });
     const refused = {
       ...CONFIG_OUTCOME_ARTIFACT,
@@ -2313,7 +2458,9 @@ describe('Administration', () => {
 
     const result = await screen.findByRole('alert', { name: 'Configuration command result' });
     expect(result).toHaveTextContent('The configuration was not written');
-    expect(result).toHaveTextContent(reason);
+    expect(result).toHaveTextContent('The configuration changed. Load it again.');
+    expect(document.body).not.toHaveTextContent(reason);
+    expect(applyAdministrationConfiguration).toHaveBeenCalledTimes(1);
     expect(result).toHaveTextContent('Prepare a new candidate');
     expect(screen.getByText('Not written')).toBeInTheDocument();
     expect(screen.queryByText(/could not be confirmed/)).not.toBeInTheDocument();

@@ -1,0 +1,77 @@
+[
+  {
+    "scope": "production",
+    "symbol": "readResourceCatalog",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "readResourceCatalogAt",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "parseLoadedResourceCatalogText",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "loadResourceCatalog",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "loadWorkspaceResourceCatalog",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "readWorkspaceResourceCatalog",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "publishResourceCatalog",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "publishResourceCatalogAt",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "publishWorkspaceResourceCatalog",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "composeWorkspaceMcpCatalog",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "replaceWorkspaceEffectiveMcpCatalog",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "catalogHasPublishedResidue",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "purgeWorkspaceSkillVersion",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "resolvePluginImportTargets",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "projectCatalogExport",
+    "allowedModules": []
+  }
+]

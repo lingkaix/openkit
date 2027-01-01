@@ -1,4 +1,6 @@
 import type {
+  ApiOperationId,
+  ApiOperationMetadata,
   OperationCrossing,
   OperationExposure,
   OperationInsertionPoints,
@@ -8,6 +10,7 @@ import type {
   OperationStage,
   OperationTarget,
 } from '@openkit/protocol/operations';
+import { OPERATION_METADATA } from '@openkit/protocol/operations';
 import type { z } from 'zod';
 
 export type {
@@ -85,6 +88,32 @@ export interface OperationDefinition extends OperationProjectionFacts {
   /** Promote this operation to its own public remote MCP tool instead of a fallback router. */
   readonly remoteMcp?: 'native';
   readonly inputSensitivity?: 'secret stdin';
+}
+
+type ApiImplementation = Omit<OperationDefinition, keyof ApiOperationMetadata> & {
+  readonly [K in keyof ApiOperationMetadata]?: never;
+};
+
+type ApiFamily<T> = {
+  readonly [Id in keyof T]: T[Id] &
+    Omit<(typeof OPERATION_METADATA)[Id & ApiOperationId], 'exactRepeat'>;
+};
+
+/** Join each transport declaration to its own Protocol facts before any family reader sees it. */
+export function defineApiOperations<const T extends Record<string, ApiImplementation>>(
+  implementations: T & Record<Exclude<keyof T, ApiOperationId>, never>
+): ApiFamily<T> {
+  return Object.fromEntries(
+    Object.entries<ApiImplementation>(implementations).map(([id, implementation]) => {
+      if (!Object.hasOwn(OPERATION_METADATA, id)) {
+        throw new Error(`Missing static operation metadata for ${id}.`);
+      }
+      // Exact repeat guides the caller only. It does not change the published operation.
+      const { exactRepeat: _exactRepeat, ...metadata }: ApiOperationMetadata =
+        OPERATION_METADATA[id as ApiOperationId];
+      return [id, { ...implementation, ...metadata }];
+    })
+  ) as ApiFamily<T>;
 }
 
 /** Concrete intersections preserve every included table's exact keys and signatures. */

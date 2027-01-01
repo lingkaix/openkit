@@ -22,6 +22,7 @@ test('package.json check:repo delegates to scripts/check-repo.mjs with a valid d
     'generate-doc-index',
     'generate-truth-index',
     'check-named-core-tests',
+    'check-doc-paths',
     'validate-agent-interface-reachability',
     'validate-agent-session-terminology',
     'validate-locale-ordering',

@@ -15,17 +15,16 @@ import {
 import { Focusable } from 'react-aria-components';
 import { createPortal } from 'react-dom';
 import { usePersistentNavigation } from '../../app/AppShell';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { useGenerativeSourceGroups } from '../../generative/source-groups';
 import {
   ActionButton,
-  ActionGroup,
   EmptyState,
   Icon,
   InlineAlert,
   ItemCard,
   Skeleton,
-  TurnSeparator,
   toastQueue,
   withTitle,
 } from '../../primitives';
@@ -44,7 +43,7 @@ import {
 } from './data';
 import { GenerativePresentationView } from './GenerativePresentationView';
 import { type GoalMentionDelivery, ItemView } from './ItemView';
-import { ThreadReadReceipts, useThreadUnreadIds } from './ThreadReadReceipts';
+import { ReadReceiptContext, ThreadReadReceipts, useThreadUnreadIds } from './ThreadReadReceipts';
 import { AlignmentHeader } from './timeline/AlignmentHeader';
 import { CatchUpDivider, EarlierMessages } from './timeline/CatchUpDivider';
 import {
@@ -54,7 +53,7 @@ import {
   type LocatedUnreadRef,
   unplacedUnreadIds,
 } from './timeline/catch-up';
-import { selectedRunLabel, timelineCopy } from './timeline/copy';
+import { selectedRunLabel, stepLabel, timelineCopy } from './timeline/copy';
 import { DecisionSheet } from './timeline/decision-sheet';
 import {
   freshnessCopy,
@@ -65,8 +64,7 @@ import {
 import { clearDisplayedTimeline, publishDisplayedTimeline } from './timeline/displayed-timeline';
 import { openDecisionIds, planEmphasis } from './timeline/emphasis';
 import { buildAlignment } from './timeline/header';
-import { Inspector } from './timeline/Inspector';
-import { readStoredLens, writeStoredLens } from './timeline/lens-store';
+import { Inspector, InspectorStep } from './timeline/Inspector';
 import { NeedsYouBar, useTimelineAttention } from './timeline/NeedsYouBar';
 import { NowLine } from './timeline/NowLine';
 import { readTimelineHistory, writeTimelineHistory } from './timeline/navigation-state';
@@ -82,15 +80,14 @@ import {
   toNeedsYouRow,
 } from './timeline/needs-you';
 import { nowFromThread, nowStepFromDashboard } from './timeline/now';
-import { OwnerRunError } from './timeline/owner-error';
 import { PhoneBar, PhoneSheetFrame, type TimelineSheets } from './timeline/PhoneChrome';
 import { shortenProgress } from './timeline/phone';
 import { isStepItem, plainActorName, runDurationMs, taskSpecObjective } from './timeline/present';
 import { selectAgentProfile } from './timeline/profiles';
 import { PreviewText, RunEntry } from './timeline/RunEntry';
-import { ShortcutActionButton, ShortcutToggleButton } from './timeline/shortcut-controls';
+import { ShortcutActionButton } from './timeline/shortcut-controls';
 import { type TimelineShortcutId, timelineShortcutForEvent } from './timeline/shortcuts';
-import { projectTimeline, runSeparatorCopy } from './timeline/source';
+import { projectTimeline, runError } from './timeline/source';
 import {
   bindScrollPadding,
   captureVisibleTextAnchor,
@@ -101,18 +98,14 @@ import {
 } from './timeline/TimelineScroll';
 import { TimelineShortcutHelp } from './timeline/TimelineShortcutHelp';
 import { PolicyBadge } from './timeline/tb7';
-import {
-  durationDateTime,
-  TimelineNowProvider,
-  useCorrectedTimelineNow,
-  useReducedMotion,
-} from './timeline/time';
-import type { LensName } from './timeline/types';
+import { TimelineNowProvider, useCorrectedTimelineNow, useReducedMotion } from './timeline/time';
 import {
   timelineReadAvailable,
   useCoalescedItems,
   useCoalescedQueryItems,
+  useEarlierMessages,
   useRunItemWindow,
+  useTimelineBodies,
   useTimelineWindow,
 } from './timeline/use-timeline-window';
 import {
@@ -124,7 +117,6 @@ import {
   itemAnchorHasLevel2,
   mergeDisplayedItems,
   mergeRuns,
-  type NarrativePreview,
   narrativePreviews,
   newContentExceedsScreen,
   openingInput,
@@ -136,22 +128,6 @@ import {
   type TimelineAnchorRequest,
   timelineJump,
 } from './timeline/window';
-
-/** The recorded body that replaces a truncated preview. */
-function itemBodyText(item: ThreadItem, field: NarrativePreview['field']): string | null {
-  switch (field) {
-    case 'text':
-      return 'text' in item ? item.text : null;
-    case 'output':
-      return item.type === 'command-execution' ? item.output : null;
-    case 'result':
-      return item.type === 'tool-call' ? item.result : null;
-    case 'content':
-      return item.type === 'reasoning' ? item.content.join('\n') : null;
-    case 'json':
-      return JSON.stringify(item);
-  }
-}
 
 /**
  * Narrative previews plus Level-2 and plan previews the run read kept beside them.
@@ -169,41 +145,6 @@ function displayedPreviews(
     seen.add(preview.id);
     return true;
   });
-}
-
-function policyRows(items: readonly TimelineItem[] | undefined) {
-  return (items ?? []).map((item) => ({ id: item.id, policy: item.policy ?? null }));
-}
-
-/**
- * Full loads one bounded step page per run. The parent window covers the open run.
- * Each other run uses the same Level-2 read.
- */
-function FullRunLevel2({
-  workspaceId,
-  threadId,
-  turnId,
-  enabled,
-  onItems,
-}: {
-  workspaceId: string | null;
-  threadId: string;
-  turnId: string;
-  enabled: boolean;
-  onItems: (turnId: string, items: readonly TimelineItem[]) => void;
-}) {
-  const level2 = useRunItemWindow({
-    workspaceId,
-    threadId,
-    turnId,
-    enabled,
-    placement: 'all',
-  });
-  const items = level2.data?.items;
-  useEffect(() => {
-    if (items) onItems(turnId, items);
-  }, [items, onItems, turnId]);
-  return null;
 }
 
 /**
@@ -270,7 +211,7 @@ function focusDialogItem(itemId: string): boolean {
   );
 }
 
-function mergeUnique(current: readonly ThreadItem[], extra: readonly ThreadItem[]): ThreadItem[] {
+function mergeUnique<T extends { id: string }>(current: readonly T[], extra: readonly T[]): T[] {
   const seen = new Set(current.map((item) => item.id));
   const merged = [...current];
   for (const item of extra) {
@@ -279,22 +220,6 @@ function mergeUnique(current: readonly ThreadItem[], extra: readonly ThreadItem[
     merged.push(item);
   }
   return merged;
-}
-
-function elapsedSeconds(startedAt: string, now: number): number {
-  const started = Date.parse(startedAt);
-  if (!Number.isFinite(started)) return 0;
-  return Math.max(0, Math.floor((now - started) / 1000));
-}
-
-/** The latest tool call that is still running, if this Turn has one. */
-function latestRunningStep(
-  items: readonly ThreadItem[]
-): Extract<ThreadItem, { type: 'tool-call' }> | undefined {
-  return items.findLast(
-    (item): item is Extract<ThreadItem, { type: 'tool-call' }> =>
-      item.type === 'tool-call' && item.status !== 'completed' && item.status !== 'failed'
-  );
 }
 
 /**
@@ -365,10 +290,6 @@ export interface ThreadStreamProps {
   focusTurnId?: string | null;
   /** Side slot owned by the thread screen. The Inspector portals here on desktop. */
   panelHost?: RefObject<HTMLDivElement | null>;
-  /** Header-owned lens. When omitted, the stream shows the switch and remembers it. */
-  lens?: LensName;
-  /** Controlled lens change. The parent applies the same behavior as its visible switch. */
-  onLensChange?: (lens: LensName) => void;
   /** Chat, task, or goal framing. Task adds the alignment header. */
   mode?: 'chat' | 'task' | 'goal';
   /** Stop was pressed and the run has not reached a final state. */
@@ -398,6 +319,8 @@ export interface ThreadStreamProps {
    * This stream does not add a second one, and it has no Steer control.
    */
   narrativeOnly?: boolean;
+  /** A decision made on the board takes precedence over the old history offset. */
+  restoreScroll?: boolean;
   /** URL-backed sheets. Desktop ignores the inspector here. Steps open on both. */
   sheets?: TimelineSheets;
   /** Host for the new-updates control, outside the scrolling entries. */
@@ -406,7 +329,13 @@ export interface ThreadStreamProps {
    * Chrome host above the timeline scroller.
    * A sticky bar inside that scroller covers the steps control once the bar grows.
    */
+  hostFailureTurnId?: string;
   chromeHost?: HTMLElement | null;
+  renderMenu?: (
+    inspect: (turnId: string, opener: HTMLButtonElement | null) => void,
+    help: () => void,
+    markAll?: { run: () => void; pending: boolean }
+  ) => ReactNode;
   /**
    * A stale dashboard is already cached. Hide runs until this mount's read succeeds.
    * A pending read with no cache still shows its own checking state.
@@ -414,6 +343,7 @@ export interface ThreadStreamProps {
   holdContent?: boolean;
   /** Sender-only role-mention delivery outcomes from GoalView when already loaded. */
   mentionDeliveries?: readonly GoalMentionDelivery[];
+  parentGoalName?: string;
 }
 
 /**
@@ -421,8 +351,7 @@ export interface ThreadStreamProps {
  *
  * Renders every applicable §9.13 state: a skeleton while the read model is in
  * flight, an inline error with retry, a calm empty block, or the populated stream
- * grouped by Turn (Thread → Turn → Item). Each durable failed Turn that is not the
- * latest keeps its recorded dashboard error beside that Turn, including Turns with no
+ * grouped by Turn (Thread → Turn → Item). Each durable failed Turn keeps its recorded dashboard error beside that Turn, including Turns with no
  * Items. A failed dashboard refresh is said on the page, with retry owned by the existing dashboard query. Unresolved approvals and non-secret input requests are
  * actionable inline unless read-only. Baseline readiness stays sticky only for the current
  * Workspace and Thread so later command refetches cannot tear down its live subscription.
@@ -436,8 +365,6 @@ export function ThreadStream({
   emptyTitle,
   focusTurnId,
   panelHost,
-  lens: lensProp,
-  onLensChange,
   mode,
   stopPending,
   focusItemId,
@@ -446,22 +373,22 @@ export function ThreadStream({
   pending,
   onJumpToLatest,
   onJumpToCatchUp,
+  onJumpToItem,
   measureOpening,
   onOpeningSettle,
   onOpen,
   narrativeOnly,
+  restoreScroll = true,
   sheets,
   updatesHost,
+  hostFailureTurnId,
   chromeHost,
+  renderMenu,
   holdContent = false,
   mentionDeliveries,
+  parentGoalName,
 }: ThreadStreamProps) {
   const phone = !usePersistentNavigation();
-  const [internalLens, setInternalLens] = useState<LensName>(() =>
-    typeof window !== 'undefined' && window.matchMedia?.('(max-width: 799px)')?.matches
-      ? 'work'
-      : readStoredLens()
-  );
   const client = useCoreClient();
   const timelineOn = timelineReadAvailable(client);
   const anchor = anchorProp ?? { kind: 'latest' as const };
@@ -490,10 +417,13 @@ export function ThreadStream({
         ? { kind: 'latest' }
         : (localSettled ?? (uncontrolledCatchUp ? { kind: 'catch-up' } : anchor));
   const windowAnchor = anchorOverride ?? baseAnchor;
+  // The inline narrative shares the board's scroll container. Follow only after a deliberate jump.
+  const openingBoard = mode === 'goal' && anchor.kind === 'latest' && !localJumped.current;
+  const followLatest = !openingBoard && windowAnchor.kind === 'latest';
   const measureOpeningActive = parentOpening ? Boolean(measureOpening) : uncontrolledCatchUp;
   const settleOpening = onOpeningSettle ?? setLocalSettled;
   const [followNew, setFollowNew] = useState({ count: 0, decision: false });
-  const following = useRef(windowAnchor.kind === 'latest');
+  const following = useRef(followLatest);
   const paintedRuns = useRef<TimelineRunEntry[] | null>(null);
   const retainedView = useRef<VisibleTextAnchor | null>(null);
   const retainArmed = useRef(false);
@@ -504,8 +434,6 @@ export function ThreadStream({
   const [localInspect, setLocalInspect] = useState<string | null>(null);
   const [sheetExpanded, setSheetExpanded] = useState(false);
   const phoneInspectId = phone ? (sheets?.inspectTurnId ?? localInspect) : null;
-  // On a phone only the sheet shows steps. Its URL, not a stored desktop lens, owns that state.
-  const lens = phone ? 'work' : (lensProp ?? internalLens);
   const historyScope = `${workspaceId ?? ''}:${threadId}`;
   const restoredScope = useRef<string | null>(null);
   const restoredNavigation = useRef<ReturnType<typeof readTimelineHistory>>(null);
@@ -534,7 +462,6 @@ export function ThreadStream({
     kind: 'latest' | 'divider';
     origin: HTMLElement | null;
   } | null>(null);
-  const pendingLensFocus = useRef(false);
   const shortcutReturnFocus = useRef<{ element: HTMLElement; selector: string | null } | null>(
     null
   );
@@ -545,7 +472,9 @@ export function ThreadStream({
   const inspectedSkillSupply =
     inspectedStarts.kind === 'observed' ? inspectedStarts.data.at(-1)?.skills : undefined;
   const inspectButtonRef = useRef<HTMLButtonElement>(null);
+  const inspectMenuRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLElement>(null);
+  const pointerFocus = useRef(false);
   const [portalNode, setPortalNode] = useState<HTMLElement | null>(null);
   const connection = useConnection();
   const queryClient = useQueryClient();
@@ -584,7 +513,8 @@ export function ThreadStream({
   }, []);
 
   useEffect(() => {
-    function cancelPendingFocus() {
+    function cancelPendingFocus(event: Event) {
+      pointerFocus.current = event.type === 'pointerdown';
       pendingTimelineFocus.current = null;
     }
     function onFocusIn(event: FocusEvent) {
@@ -600,16 +530,6 @@ export function ThreadStream({
       document.removeEventListener('focusin', onFocusIn);
     };
   }, []);
-
-  useLayoutEffect(() => {
-    if (!pendingLensFocus.current) return;
-    const control = document.querySelector<HTMLElement>(
-      `[data-timeline-lens-choice="${CSS.escape(lens)}"]`
-    );
-    if (!control) return;
-    pendingLensFocus.current = false;
-    control.focus();
-  });
 
   useLayoutEffect(() => {
     const pending = pendingTimelineFocus.current;
@@ -651,16 +571,26 @@ export function ThreadStream({
   const stepsSheetId = stepsTurnId ?? (underSheet?.kind === 'steps' ? underSheet.id : null);
   const stepsCovered = Boolean(stepsSheetId && !stepsTurnId);
   const anchoredWindow =
-    timelineWindow.data && itemAnchorHasLevel2(timelineWindow.data)
+    !timelineWindow.isPlaceholderData &&
+    timelineWindow.data &&
+    itemAnchorHasLevel2(timelineWindow.data)
       ? timelineWindow.data.itemWindow
       : null;
-  const fullTurnId =
-    lens === 'full'
-      ? (timelineWindow.data?.anchor?.turnId ?? timelineWindow.data?.runs.at(-1)?.id ?? null)
-      : null;
   const level2TurnId = timelineOn
-    ? (stepsSheetId ?? expandedTurnId ?? fullTurnId ?? anchoredWindow?.turnId ?? null)
+    ? (stepsSheetId ?? expandedTurnId ?? anchoredWindow?.turnId ?? null)
     : null;
+  const inspecting = timelineWindow.data?.runs.find((run) => run.id === activeInspectId);
+  const inspectorPage = useRunItemWindow({
+    workspaceId,
+    threadId,
+    turnId: activeInspectId,
+    anchor: windowAnchor,
+    enabled:
+      timelineOn &&
+      activeInspectId !== level2TurnId &&
+      Boolean(inspecting?.statistics.steps || inspecting?.statistics.coverage === 'partial'),
+    placement: 'step',
+  });
   const level2Seed = useMemo(
     () =>
       anchoredWindow && anchoredWindow.turnId === level2TurnId
@@ -668,9 +598,6 @@ export function ThreadStream({
         : null,
     [anchoredWindow, level2TurnId]
   );
-  const level2SeedId =
-    level2Seed && timelineWindow.data?.anchor?.itemId ? timelineWindow.data.anchor.itemId : null;
-  const level2Run = timelineWindow.data?.runs.find((run) => run.id === level2TurnId);
   const level2Placement = stepsSheetId || expandedTurnId ? 'step' : 'all';
   const level2 = useRunItemWindow({
     workspaceId,
@@ -678,21 +605,14 @@ export function ThreadStream({
     turnId: level2TurnId,
     enabled: timelineOn && timelineWindow.isFetched && Boolean(level2TurnId),
     placement: level2Placement,
-    cursor: level2Seed || level2Placement === 'step' ? null : (level2Run?.narrativeCursor ?? null),
     seed: level2Seed,
-    seedKey: level2SeedId,
+    anchor: windowAnchor,
   });
-  const [fullRunItems, setFullRunItems] = useState<Record<string, readonly TimelineItem[]>>({});
-  const acceptFullRunItems = useCallback((turnId: string, next: readonly TimelineItem[]) => {
-    setFullRunItems((current) =>
-      current[turnId] === next ? current : { ...current, [turnId]: next }
-    );
-  }, []);
   useLayoutEffect(() => {
     if (!measureOpeningActive || openingMeasured.current) return;
     if (!timelineWindow.isSuccess || !timelineWindow.data) return;
     const catchUp = timelineWindow.data.catchUpAnchor;
-    if (!catchUp) {
+    if (!catchUp || catchUpAtEnd) {
       openingMeasured.current = true;
       settleOpening({ kind: 'latest' });
       return;
@@ -727,28 +647,6 @@ export function ThreadStream({
     openingMeasured.current = true;
     settleOpening(longer ? { kind: 'catch-up' } : { kind: 'latest' });
   });
-  const [fullText, setFullText] = useState<Record<string, string | null>>({});
-  function withFullText(preview: NarrativePreview): NarrativePreview {
-    const text = fullText[preview.id];
-    if (text === null) return { ...preview, loadFailed: true };
-    return text === undefined ? preview : { ...preview, text, truncated: false };
-  }
-  function showFullText(turnId: string, preview: NarrativePreview) {
-    if (!workspaceId || fullText[preview.id] != null) return;
-    void client.operations['thread.item-body']({
-      workspaceId,
-      threadId,
-      turnId,
-      itemId: preview.id,
-    })
-      .then(({ item }) =>
-        item.id === preview.id && item.type === preview.type
-          ? itemBodyText(item, preview.field)
-          : null
-      )
-      .catch(() => null)
-      .then((text) => setFullText((current) => ({ ...current, [preview.id]: text })));
-  }
   const scopeKey = `${workspaceId ?? ''}:${threadId}`;
   const [seenScope, setSeenScope] = useState(scopeKey);
   if (seenScope !== scopeKey) {
@@ -757,15 +655,12 @@ export function ThreadStream({
     paintedRuns.current = null;
     retainedView.current = null;
     retainArmed.current = false;
-    following.current = windowAnchor.kind === 'latest';
+    following.current = followLatest;
     setFollowNew({ count: 0, decision: false });
-    setFullRunItems({});
-    setFullText({});
     setLocalSettled(null);
     localJumped.current = false;
     openingMeasured.current = false;
     pendingTimelineFocus.current = null;
-    pendingLensFocus.current = false;
   }
   useEffect(() => {
     if (!timelineOn) return;
@@ -888,15 +783,46 @@ export function ThreadStream({
     paintedRuns.current = null;
     retainedView.current = null;
     retainArmed.current = false;
-    following.current = windowAnchor.kind === 'latest';
+    following.current = followLatest;
   }
   // A reader who left the tail keeps runs a latest poll would otherwise slide off screen.
   if (!windowRuns || following.current) paintedRuns.current = windowRuns;
-  const shownRuns =
+  const visibleRuns =
     windowRuns && paintedRuns.current && !following.current
       ? mergeRuns(paintedRuns.current, windowRuns)
       : windowRuns;
-  if (shownRuns && !following.current) paintedRuns.current = shownRuns;
+  if (visibleRuns && !following.current) paintedRuns.current = visibleRuns;
+  const {
+    runs: loadedRuns,
+    byTurn: earlierMessages,
+    load: loadEarlierMessages,
+  } = useEarlierMessages(workspaceId, threadId, visibleRuns);
+  const anchorRows = timelineWindow.data?.itemWindow?.items ?? [];
+  const levelRows = level2.data?.items ?? [];
+  const inspectorRows = inspectorPage.data?.items ?? [];
+  const {
+    resolve: resolveBody,
+    preview: withReadState,
+    expand: showFullText,
+  } = useTimelineBodies(
+    workspaceId,
+    threadId,
+    [
+      ...inspectorRows,
+      ...levelRows,
+      ...anchorRows,
+      ...(loadedRuns ?? []).flatMap((run) =>
+        run.plan ? [...run.narrative, run.plan] : run.narrative
+      ),
+    ],
+    liveSnapshot
+  );
+  const shownRuns =
+    loadedRuns?.map((run) => ({
+      ...run,
+      narrative: run.narrative.map(resolveBody),
+      plan: run.plan && resolveBody(run.plan),
+    })) ?? null;
   const retainedOlder = Boolean(
     shownRuns?.length && windowRuns?.length && shownRuns[0]?.id !== windowRuns[0]?.id
   );
@@ -933,25 +859,21 @@ export function ThreadStream({
     const delta = scrollCorrection(saved.top, top);
     if (delta !== 0) scroller.scrollTop += delta;
   });
-  const anchoredItems = timelineWindow.data?.itemWindow
-    ? completeDetails(timelineWindow.data.itemWindow.items)
-    : [];
-  const historicalFullItems =
-    lens === 'full' && shownRuns
-      ? shownRuns.flatMap((run) =>
-          run.id === level2TurnId ? [] : completeDetails(fullRunItems[run.id] ?? [])
-        )
-      : [];
   const feedItems = shownRuns
-    ? mergeUnique(mergeDisplayedItems(shownRuns, liveSnapshot), [
-        ...anchoredItems,
-        ...level2.completeItems,
-        ...historicalFullItems,
-      ])
+    ? mergeUnique(
+        mergeDisplayedItems(shownRuns, liveSnapshot),
+        completeDetails([...anchorRows, ...levelRows].map(resolveBody))
+      )
     : (items.data ?? []);
   const sourceGroups = useGenerativeSourceGroups(feedItems);
   const groupedSourceIds = new Set([...sourceGroups.values()].map((item) => item.id));
-  const live = useLiveThreadItems(workspaceId, threadId, historySuccess, baselineReady);
+  const live = useLiveThreadItems(
+    workspaceId,
+    threadId,
+    historySuccess && !timelineWindow.isPlaceholderData,
+    baselineReady,
+    timelineOn ? windowAnchor : undefined
+  );
   const dashboard = live.data;
   const attention = useTimelineAttention(workspaceId);
   const reducedMotion = useReducedMotion();
@@ -998,7 +920,7 @@ export function ThreadStream({
         if (active && active !== document.body) return;
       }
     }
-    if (item && isStepItem(item) && lens !== 'full') {
+    if (item && isStepItem(item)) {
       if (phone) {
         if (stepsSheetId !== item.turnId) {
           if (openedAnchor.current !== anchoredItemId) {
@@ -1046,7 +968,6 @@ export function ThreadStream({
     expandedTurnId,
     feedItems,
     historyLoading,
-    lens,
     phone,
     stepsSheetId,
   ]);
@@ -1080,22 +1001,16 @@ export function ThreadStream({
     for (const id of unreadIds) marks.ids.add(id);
   }
   const stableUnread = readSuccess ? unreadIds : settledUnread.current;
-  useEffect(() => {
-    const onClick = (event: MouseEvent) => {
-      const target = event.target;
-      if (!(target instanceof Element)) return;
-      const button = target.closest('button');
-      if (!button || button.textContent?.trim() !== 'Mark read') return;
-      const current = visitMarks.current;
-      if (!current) return;
-      for (const id of current.ids) current.hidden.add(id);
-      setMarkHideVersion((version) => version + 1);
-    };
-    document.addEventListener('click', onClick, true);
-    return () => document.removeEventListener('click', onClick, true);
-  }, []);
   const catchUpRefs = catchUpItemRefs(windowRuns ?? [], timelineWindow.data?.itemWindow ?? null);
   const catchUp = timelineOn ? (timelineWindow.data?.catchUpAnchor ?? null) : null;
+  const catchUpAtEnd = Boolean(
+    parentOpening &&
+      catchUp?.itemId &&
+      catchUp.turnId === windowRuns?.at(-1)?.id &&
+      catchUp.itemId === catchUpRefs.at(-1)?.id &&
+      !timelineWindow.data?.afterCursor &&
+      !timelineWindow.data?.itemWindow?.afterCursor
+  );
   const hasUnreadAnswer = catchUpRefs.some(
     (item) => item.type === 'assistant-message' && stableUnread.has(item.id)
   );
@@ -1372,7 +1287,11 @@ export function ThreadStream({
     const openId = phone ? phoneInspectId : inspectedTurnId;
     if (!openId) return;
     if (!phone && panelHost && !portalNode) return;
-    panelRef.current?.focus();
+    const panel = panelRef.current;
+    if (panel) {
+      panel.toggleAttribute('data-pointer-focus', pointerFocus.current);
+      panel.focus();
+    }
   }, [inspectedTurnId, panelHost, phone, phoneInspectId, portalNode]);
   const chromeRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -1396,6 +1315,28 @@ export function ThreadStream({
   );
   const decisionWalk = attentionWalk(scoped, decisionItems);
   const openDecisionItemIds = openDecisionIds(feedItems).filter((id) => !endings.has(id));
+  const [visibleDecisions, setVisibleDecisions] = useState<ReadonlySet<string>>(new Set());
+  const observeDecision = useCallback((node: HTMLDivElement | null) => {
+    const id = node?.dataset.decision;
+    if (!node || !id || typeof IntersectionObserver === 'undefined') return;
+    const setVisible = (visible: boolean) =>
+      setVisibleDecisions((previous) => {
+        if (previous.has(id) === visible) return previous;
+        const next = new Set(previous);
+        if (visible) next.add(id);
+        else next.delete(id);
+        return next;
+      });
+    const observer = new IntersectionObserver((entries) =>
+      setVisible(!!entries.at(-1)?.isIntersecting)
+    );
+    observer.observe(node);
+    return () => {
+      observer.disconnect();
+      setVisible(false);
+    };
+  }, []);
+  const barRows = scoped.filter((row) => !row.itemId || !visibleDecisions.has(row.itemId));
   const openEntry =
     decisionId == null
       ? null
@@ -1525,19 +1466,18 @@ export function ThreadStream({
     );
   }
 
-  const latestTurnId = dashboard?.turns.at(-1)?.id;
   const timeline = shownRuns
     ? {
         groups: shownRuns.map((run) => ({
           turnId: run.id,
           items: feedItems.filter((item) => item.turnId === run.id),
         })),
-        entries: shownRuns.map((run) => entryFromRun(run)),
+        entries: shownRuns.map((run) => entryFromRun(run, windowAnchor)),
       }
     : projectTimeline({
         items: feedItems,
         turns: dashboard?.turns,
-        latestTurnId,
+        latestTurnId: hostFailureTurnId,
         focusTurnId: selectedTurn ? focusTurnId : null,
       });
   const groups = timeline.groups;
@@ -1572,7 +1512,7 @@ export function ThreadStream({
       status: turn.status,
       startedAt: turn.startedAt,
       completedAt: turn.completedAt,
-      // The failed Turn's banner already owns its exact error.
+      // The run already shows its recorded error.
       errorMessage: turn.status === 'failed' ? undefined : turn.error?.message,
       reasoningEffort: turn.reasoningEffort,
     })),
@@ -1613,15 +1553,24 @@ export function ThreadStream({
   function openSheet(
     kind: 'decision' | 'steps' | 'inspect',
     id: string,
-    mode?: 'push' | 'replace'
+    mode?: 'push' | 'replace',
+    opener?: HTMLButtonElement | null
   ) {
     if (sheets) {
-      sheets.open(kind, id, mode);
+      sheets.open(kind, id, mode, opener);
       return;
     }
     setLocalDecision(kind === 'decision' ? id : null);
     setLocalSteps(kind === 'steps' ? id : null);
     setLocalInspect(kind === 'inspect' ? id : null);
+  }
+  function inspectRun(turnId: string, opener: HTMLButtonElement | null = null, toggle = true) {
+    if (phone) {
+      openSheet('inspect', turnId, 'push', opener);
+    } else {
+      inspectMenuRef.current = opener;
+      setInspectedTurnId((current) => (toggle && current === turnId ? null : turnId));
+    }
   }
   function closeSheet() {
     setSheetExpanded(false);
@@ -1642,7 +1591,10 @@ export function ThreadStream({
   const nextWalk = remainingDecisions.nextKey
     ? decisionWalk.find((entry) => entry.key === remainingDecisions.nextKey)
     : undefined;
-  const barTarget = barDecisionTarget(decisionWalk, openDecisionItemIds);
+  const barTarget = barDecisionTarget(
+    attentionWalk(barRows, decisionItems),
+    openDecisionItemIds.filter((id) => !visibleDecisions.has(id))
+  );
 
   function openShortcutHelp() {
     if (!shortcutHelpOpen && document.activeElement instanceof HTMLElement) {
@@ -1674,19 +1626,6 @@ export function ThreadStream({
           : null;
       target?.focus();
     });
-  }
-
-  function applyLens(choice: LensName) {
-    if (lensProp === undefined) {
-      if (phone) {
-        if (choice === 'full' && latestTurnId) openSheet('steps', latestTurnId);
-        else if (stepsTurnId) closeSheet();
-      } else {
-        setInternalLens(choice);
-        writeStoredLens(choice);
-      }
-    }
-    onLensChange?.(choice);
   }
 
   function activateDecision(entry: (typeof decisionWalk)[number]): boolean {
@@ -1732,7 +1671,7 @@ export function ThreadStream({
   }
 
   function catchUpDividerAvailable() {
-    return showCatchUpDivider({ profile: profileId, catchUp, hasUnreadAnswer });
+    return !catchUpAtEnd && showCatchUpDivider({ profile: profileId, catchUp, hasUnreadAnswer });
   }
 
   function jumpToCatchUpDivider() {
@@ -1761,21 +1700,42 @@ export function ThreadStream({
     return true;
   }
 
-  function toggleLensFromShortcut() {
-    pendingLensFocus.current = true;
-    applyLens((phone ? stepsSheetId : lens === 'full') ? 'work' : 'full');
-    return true;
-  }
-
   shortcutActions.current = {
     'next-decision': focusNextDecision,
     'latest-entry': jumpToLatestEntry,
     'catch-up-divider': jumpToCatchUpDivider,
-    'toggle-lens': toggleLensFromShortcut,
     help: openShortcutHelp,
   };
 
-  const shortcutHelp = (
+  const liveHere =
+    latestTurn &&
+    groups.some((group) => group.turnId === latestTurn.id) &&
+    (latestTurn.status === 'running' || latestTurn.status === 'pending') &&
+    nowModel.kind !== 'hidden' &&
+    nowModel.kind !== 'ended';
+  const hideProgress =
+    liveHere ||
+    (latestIsMessage && nowModel.kind === 'hidden') ||
+    (nowModel.kind === 'ended' &&
+      (latestTurn?.status === 'failed' ||
+        runError(
+          latestTurn,
+          shownRuns?.find((run) => run.id === latestTurn?.id)
+        )?.class === 'unknown-outcome'));
+  const shortcutHelp = renderMenu ? (
+    <>
+      {!liveHere &&
+      nowModel.kind !== 'hidden' &&
+      nowModel.kind !== 'ended' &&
+      !(phone && decisionWalk.length) ? (
+        <NowLine model={nowModel} emphasize={emphasis.now} reducedMotion={reducedMotion} />
+      ) : null}
+      <ReadReceiptContext.Consumer>
+        {(receipt) => renderMenu(inspectRun, openShortcutHelp, receipt?.markAll)}
+      </ReadReceiptContext.Consumer>
+      <TimelineShortcutHelp isOpen={shortcutHelpOpen} onOpenChange={changeShortcutHelp} />
+    </>
+  ) : (
     <>
       {latestEntryAvailable() ? (
         <ShortcutActionButton
@@ -1815,8 +1775,7 @@ export function ThreadStream({
   );
   const chromeOutside = Boolean(chromeHost);
   function runPageFor(turnId: string) {
-    if (turnId === level2TurnId) return level2.data?.items;
-    return lens === 'full' ? fullRunItems[turnId] : undefined;
+    if (turnId === level2TurnId) return levelRows.map(resolveBody);
   }
   const earlier = timelineWindow.data?.earlierUnread;
   const oldest = earlier?.oldest?.itemId;
@@ -1835,9 +1794,7 @@ export function ThreadStream({
   ) : (
     <div
       ref={chromeRef}
-      className={`ok-timeline-chrome flex min-w-0 flex-col gap-2 bg-layer-1 py-2${
-        chromeOutside ? '' : ' sticky top-0 z-10'
-      }`}
+      className={`ok-timeline-chrome flex min-w-0 flex-col gap-2 empty:hidden ${chromeOutside ? 'order-last w-full' : 'sticky top-0 z-10 bg-layer-1'}`}
     >
       {phone ? (
         <>
@@ -1845,37 +1802,40 @@ export function ThreadStream({
           {alignment?.progress ? (
             <p className="ok-meta truncate">{shortenProgress(alignment.progress)}</p>
           ) : null}
-          <PhoneBar
-            now={latestIsMessage && nowModel.kind === 'hidden' ? { kind: 'hidden' } : nowModel}
-            needsCount={decisionWalk.length}
-            reducedMotion={reducedMotion}
-            unavailable={timelineWindow.data?.requestUnavailable === true}
-            onOpen={
-              barTarget
-                ? () => {
-                    openSheet('decision', barTarget);
-                  }
-                : undefined
-            }
-          />
+          {!chromeOutside || barRows.length || timelineWindow.data?.requestUnavailable ? (
+            <PhoneBar
+              now={hideProgress ? { kind: 'hidden' } : nowModel}
+              needsCount={barRows.length}
+              reducedMotion={reducedMotion}
+              unavailable={timelineWindow.data?.requestUnavailable === true}
+              onOpen={
+                barTarget
+                  ? () => {
+                      openSheet('decision', barTarget);
+                    }
+                  : undefined
+              }
+            />
+          ) : null}
         </>
       ) : (
         <>
-          <AlignmentHeader model={alignment} showStatus={nowModel.kind === 'hidden'} />
-          <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 empty:hidden">
-            {nowModel.kind !== 'ended' || latestTurn?.status !== 'failed' ? (
-              <NowLine model={nowModel} emphasize={emphasis.now} reducedMotion={reducedMotion} />
-            ) : null}
-            <NeedsYouBar
-              rows={scoped}
-              threadId={threadId}
-              emphasize={emphasis.bar}
-              reducedMotion={reducedMotion}
-              now={clock}
-              onOpen={onOpen}
-              unavailable={timelineWindow.data?.requestUnavailable === true}
-            />
-          </div>
+          <AlignmentHeader
+            model={alignment}
+            showStatus={!chromeOutside && nowModel.kind === 'hidden'}
+          />
+          {!chromeOutside && !hideProgress ? (
+            <NowLine model={nowModel} emphasize={emphasis.now} reducedMotion={reducedMotion} />
+          ) : null}
+          <NeedsYouBar
+            rows={barRows}
+            threadId={threadId}
+            emphasize={emphasis.bar}
+            reducedMotion={reducedMotion}
+            now={clock}
+            onOpen={onOpen}
+            unavailable={timelineWindow.data?.requestUnavailable === true}
+          />
         </>
       )}
       {earlierLink}
@@ -1884,34 +1844,10 @@ export function ThreadStream({
   const placedChrome =
     chromeOutside && chromeHost && chrome ? createPortal(chrome, chromeHost) : chrome;
 
-  const lensToolbar = (
-    <div className="flex flex-wrap items-center gap-2">
-      {lensProp === undefined ? (
-        <ActionGroup aria-label={timelineCopy.lensName} size="sm">
-          <ShortcutToggleButton
-            size="sm"
-            aria-label={timelineCopy.lensWorkName}
-            aria-keyshortcuts="Control+Shift+4"
-            data-timeline-lens-choice="work"
-            isSelected={lens === 'work'}
-            onPress={() => applyLens('work')}
-          >
-            {timelineCopy.lensWork}
-          </ShortcutToggleButton>
-          <ShortcutToggleButton
-            size="sm"
-            aria-label={timelineCopy.lensFullName}
-            aria-keyshortcuts="Control+Shift+4"
-            data-timeline-lens-choice="full"
-            isSelected={lens === 'full'}
-            onPress={() => applyLens('full')}
-          >
-            {timelineCopy.lensFull}
-          </ShortcutToggleButton>
-        </ActionGroup>
-      ) : null}
-      {shortcutHelp}
-    </div>
+  const shortcutToolbar = chromeHost ? (
+    createPortal(shortcutHelp, chromeHost)
+  ) : (
+    <div className="flex flex-wrap items-center gap-2">{shortcutHelp}</div>
   );
 
   if (catchUpNeeded) {
@@ -1919,13 +1855,8 @@ export function ThreadStream({
       <TimelineNowProvider now={clock}>
         {placedChrome}
         {renderDecisionSheet()}
-        <div
-          ref={timelineRoot}
-          className="ok-timeline flex flex-col gap-5"
-          data-timeline-lens={lens}
-          aria-busy="true"
-        >
-          {lensToolbar}
+        <div ref={timelineRoot} className="ok-timeline flex flex-col gap-5" aria-busy="true">
+          {shortcutToolbar}
           <div className="ok-run-skeleton" aria-hidden="true">
             <Skeleton lines={3} />
           </div>
@@ -1941,12 +1872,8 @@ export function ThreadStream({
       <TimelineNowProvider now={clock}>
         {placedChrome}
         {renderDecisionSheet()}
-        <div
-          ref={timelineRoot}
-          className="ok-timeline flex flex-col gap-5"
-          data-timeline-lens={lens}
-        >
-          {lensToolbar}
+        <div ref={timelineRoot} className="ok-timeline flex flex-col gap-5">
+          {shortcutToolbar}
           {behindRead === 'timeline' ? (
             <InlineAlert
               message="Couldn't load this thread."
@@ -1956,6 +1883,8 @@ export function ThreadStream({
                   : undefined
               }
             />
+          ) : !narrativeOnly && emptyTitle ? (
+            <EmptyState title={emptyTitle} />
           ) : (
             <EmptyState
               icon="chat"
@@ -1964,9 +1893,7 @@ export function ThreadStream({
                   ? (emptyTitle ?? timelineCopy.emptyGoalTitle)
                   : mode === 'task'
                     ? timelineCopy.emptyTaskTitle
-                    : mode === 'chat'
-                      ? timelineCopy.emptyChatTitle
-                      : (emptyTitle ?? timelineCopy.emptyChatTitle)
+                    : timelineCopy.emptyChatTitle
               }
               hint={
                 narrativeOnly
@@ -2047,7 +1974,7 @@ export function ThreadStream({
         failed={control.failed}
         unavailable={control.unavailable}
         holdReason={control.hold}
-        onRetry={control.retry}
+        outcome={control.outcome && <ChangeStatus {...control.outcome} />}
         onSubmitAnswers={control.onAnswer}
         onApprove={control.approve}
         onDeny={control.deny}
@@ -2079,7 +2006,7 @@ export function ThreadStream({
     return recorded ? plainActorName(recorded, 'worker') : undefined;
   }
 
-  function renderTimelineItem(item: ThreadItem): ReactNode {
+  function renderTimelineItem(item: ThreadItem, details?: ReactNode): ReactNode {
     if (groupedSourceIds.has(item.id)) return null;
     if (item.type === 'generative-ui-reference') {
       return (
@@ -2155,6 +2082,7 @@ export function ThreadStream({
         participantNames={participantNames}
         mentionDeliveries={mentionDeliveries}
         authorName={authorFor(item)}
+        details={details}
         requestObjective={matchedObjective ?? parsedObjective ?? undefined}
         readOnly={
           controlsReadOnly || (item.type === 'user-input-request' && !!control?.unavailable)
@@ -2193,8 +2121,14 @@ export function ThreadStream({
         pendingDecision={control?.action}
         holdReason={control?.hold ?? holdReason}
         approvalPending={control?.pending}
-        approvalError={control?.failed}
-        onRetryApproval={control?.retry}
+        decisionOutcome={
+          control?.outcome && (
+            <ChangeStatus
+              {...control.outcome}
+              allowRepeat={control.outcome.allowRepeat && !controlsReadOnly}
+            />
+          )
+        }
         canApprove={!!control?.approve}
         canDeny={!!control?.deny}
         onApprovalDecision={
@@ -2204,10 +2138,8 @@ export function ThreadStream({
         }
         onSubmitAnswers={control?.onAnswer}
         answerPending={control?.pending}
-        answerError={control?.failed}
         answerMessage={control?.unavailable}
         onWithdrawQuestion={control?.onWithdraw}
-        onRetryAnswers={control?.retry}
         onRefreshRequest={control?.refresh}
         emphasizePrimary={emphasized.has(item.id)}
         onFollowUp={onFollowUp}
@@ -2223,19 +2155,113 @@ export function ThreadStream({
       return;
     }
     setInspectedTurnId(null);
-    inspectButtonRef.current?.focus();
+    (inspectMenuRef.current ?? inspectButtonRef.current)?.focus();
   }
 
-  const inspectedItems = feedItems.filter((item) => item.turnId === activeInspectId);
+  function stepPages(page: typeof level2, content: ReactNode) {
+    if (!timelineOn) return content;
+    if (page.isError)
+      return <InlineAlert message="Couldn't load steps." onRetry={() => void page.refetch()} />;
+    if (page.isPending) return <p role="status">Loading steps…</p>;
+    return (
+      <>
+        {page.pageError ? (
+          <InlineAlert
+            message="Couldn't load more steps."
+            onRetry={page.pageError === 'before' ? page.pageEarlier : page.pageLater}
+          />
+        ) : null}
+        {page.data?.beforeCursor ? (
+          <ActionButton isQuiet size="sm" onPress={page.pageEarlier} isDisabled={page.paging}>
+            {timelineCopy.loadEarlier}
+          </ActionButton>
+        ) : null}
+        {content}
+        {page.data?.afterCursor ? (
+          <ActionButton isQuiet size="sm" onPress={page.pageLater} isDisabled={page.paging}>
+            {timelineCopy.loadLater}
+          </ActionButton>
+        ) : null}
+      </>
+    );
+  }
+  function stepsFor(turnId: string, page?: readonly TimelineItem[]) {
+    const liveSteps = (page ? liveSnapshot : feedItems).filter((item) => item.turnId === turnId);
+    return mergeUnique<TimelineItem | ThreadItem>(page ?? [], liveSteps).filter(isStepItem);
+  }
+  function workSteps(turnId: string) {
+    const steps = stepsFor(turnId, level2.data?.items);
+    return stepPages(
+      level2,
+      steps.length ? (
+        <ul className="flex min-w-0 flex-col">
+          {steps.map((item) => (
+            <li key={item.id} id={`timeline-item-${item.id}`} tabIndex={-1} className="ok-step">
+              <ActionButton
+                size="sm"
+                isQuiet
+                onPress={(event) => inspectRun(turnId, event.target as HTMLButtonElement, false)}
+              >
+                {stepLabel(item)}
+              </ActionButton>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p role="status">No steps to show for this run.</p>
+      )
+    );
+  }
+
   const inspectedTurn = dashboard?.turns.find((turn) => turn.id === activeInspectId);
-  const inspectedRun = windowRuns?.find((run) => run.id === activeInspectId);
+  const inspectedRun = shownRuns?.find((run) => run.id === activeInspectId);
+  const inspectedPage =
+    timelineOn &&
+    activeInspectId &&
+    (inspectedRun?.statistics.steps ||
+      inspectedRun?.statistics.coverage === 'partial' ||
+      activeInspectId === level2TurnId)
+      ? activeInspectId === level2TurnId
+        ? level2
+        : inspectorPage
+      : null;
+  const inspectedItems = mergeUnique(
+    feedItems.filter((item) => item.turnId === activeInspectId),
+    completeDetails((inspectedPage?.data?.items ?? []).map(resolveBody))
+  );
+  const bodies = new Map(inspectedItems.map((item) => [item.id, item]));
+  const rawSteps = activeInspectId
+    ? stepsFor(activeInspectId, inspectedPage?.data?.items).map((item, index) => {
+        const body = bodies.get(item.id);
+        return (
+          <fieldset className="min-w-0" aria-label={`Step ${index + 1}`} key={item.id}>
+            {body ? (
+              <InspectorStep item={body} />
+            ) : 'detail' in item && item.detail.kind === 'preview' ? (
+              <PreviewText
+                inInspector
+                preview={withReadState(narrativePreviews([item])[0]!)}
+                onShowFullText={showFullText}
+              />
+            ) : null}
+            {item.type === 'tool-call' && 'policy' in item && item.policy ? (
+              <PolicyBadge policy={item.policy} workspaceId={workspaceId} />
+            ) : null}
+          </fieldset>
+        );
+      })
+    : null;
+  const inspectedError = runError(inspectedTurn, inspectedRun);
+  const inspectorHost = phone ? document.body : portalNode;
   const inspector = activeInspectId ? (
     <Inspector
       turnId={activeInspectId}
       items={inspectedItems}
       workspaceId={workspaceId}
       threadId={threadId}
-      interrupted={inspectedTurn?.status === 'interrupted'}
+      interrupted={
+        inspectedTurn?.status === 'interrupted' && inspectedError?.class !== 'unknown-outcome'
+      }
       onClose={closeInspector}
       panelRef={panelRef}
       sheet={phone}
@@ -2243,39 +2269,14 @@ export function ThreadStream({
       onExpand={() => setSheetExpanded((open) => !open)}
       usage={inspectedRun?.usage}
       fallback={inspectedRun?.fallback}
-      presentation={inspectedTurn?.error?.presentation ?? inspectedRun?.error?.presentation ?? null}
+      presentation={inspectedError}
       skillSupply={inspectedSkillSupply}
+      runNumber={inspectedRun?.admissionOrder}
+      actorName={turnAuthors.get(activeInspectId)}
+      rawError={inspectedTurn?.error?.message ?? inspectedRun?.error?.message}
+      stepDetails={inspectedPage ? stepPages(inspectedPage, rawSteps) : rawSteps}
     />
   ) : null;
-  const stepSource =
-    timelineOn && stepsSheetId && level2TurnId === stepsSheetId && level2.completeItems.length > 0
-      ? level2.completeItems
-      : feedItems;
-  const stepItems = stepSource.filter((item) => item.turnId === stepsSheetId && isStepItem(item));
-  // The phone sheet owns the full view while the underlying Timeline stays in Summary.
-  const sheetPolicies = new Map(
-    stepsSheetId
-      ? [
-          ...(entryByTurn.get(stepsSheetId)?.policies ?? []),
-          ...(level2TurnId === stepsSheetId ? policyRows(level2.data?.items) : []),
-        ].map((row) => [row.id, row.policy] as const)
-      : []
-  );
-  const sheetPreviews = stepsSheetId
-    ? narrativePreviews(level2.data?.items ?? []).filter((preview) => preview.placement === 'step')
-    : [];
-  function sheetPreviewRows(turnId: string, afterItemId: string | null) {
-    return sheetPreviews
-      .filter((preview) => preview.afterItemId === afterItemId)
-      .map((preview) => (
-        <li key={preview.id}>
-          <PreviewText
-            preview={withFullText(preview)}
-            onShowFullText={(selected) => showFullText(turnId, selected)}
-          />
-        </li>
-      ));
-  }
   const runOrder = new Map((windowRuns ?? []).map((run) => [run.id, run.admissionOrder]));
   for (const item of locatedUnread) {
     if (!runOrder.has(item.turnId)) runOrder.set(item.turnId, item.admissionOrder);
@@ -2322,32 +2323,25 @@ export function ThreadStream({
         viewerUserId={dashboard?.viewerUserId}
         items={feedItems}
         disabled={controlsReadOnly || live.isError}
+        covered={Boolean(phoneInspectId || stepsSheetId || decisionId || shortcutHelpOpen)}
+        threadMenu={Boolean(renderMenu)}
+        jumpEarlier={
+          earlierOutside && earlier.count > 0 && oldest && onJumpToItem
+            ? () => onJumpToItem(oldest)
+            : undefined
+        }
+        onMarkAll={() => {
+          for (const id of marks.ids) marks.hidden.add(id);
+          setMarkHideVersion((version) => version + 1);
+        }}
       >
-        <div
-          ref={timelineRoot}
-          className="ok-timeline flex flex-col gap-5"
-          data-timeline-lens={lens}
-        >
-          {lens === 'full'
-            ? (windowRuns ?? [])
-                .filter((run) => run.id !== level2TurnId)
-                .map((run) => (
-                  <FullRunLevel2
-                    key={run.id}
-                    workspaceId={workspaceId}
-                    threadId={threadId}
-                    turnId={run.id}
-                    enabled={timelineWindow.isFetched}
-                    onItems={acceptFullRunItems}
-                  />
-                ))
-            : null}
+        <div ref={timelineRoot} className="ok-timeline flex flex-col gap-5">
           {fresh || retainedStale ? (
             <p role="status" className="ok-meta">
               {fresh ?? retainedStale}
             </p>
           ) : null}
-          {lensToolbar}
+          {shortcutToolbar}
           {!windowRuns && earlierCursor ? (
             <ActionButton
               isQuiet
@@ -2370,10 +2364,13 @@ export function ThreadStream({
           <TimelineFrame
             windowed={Boolean(windowRuns)}
             topEntryId={shownRuns?.[0]?.id ?? null}
-            initiallyFollowing={
-              windowAnchor.kind === 'latest' && restoredNavigation.current == null
+            initiallyFollowing={followLatest && restoredNavigation.current == null}
+            pinDivider={
+              !openingBoard &&
+              windowAnchor.kind === 'catch-up' &&
+              restoredNavigation.current == null
             }
-            restoreTop={restoredNavigation.current?.scrollTop ?? null}
+            restoreTop={restoreScroll ? (restoredNavigation.current?.scrollTop ?? null) : null}
             canEarlier={!retainedOlder && Boolean(timelineWindow.data?.beforeCursor)}
             canLater={Boolean(timelineWindow.data?.afterCursor)}
             paging={timelineWindow.paging}
@@ -2390,8 +2387,7 @@ export function ThreadStream({
             }}
             onCatchUp={jumpToLatestEntry}
             followRequest={followRequest}
-            reserveStickyScroll={phone}
-            pinDivider={windowAnchor.kind === 'catch-up' && restoredNavigation.current == null}
+            phone={phone}
             pinKey={scopeKey}
           >
             {groups.map((group, index) => {
@@ -2399,18 +2395,7 @@ export function ThreadStream({
               const isLastGroup =
                 groups.findLastIndex((candidate) => candidate.turnId === group.turnId) === index;
               const projected = entryByTurn.get(group.turnId);
-              const historicalFailure =
-                groupTurn?.status === 'failed' && groupTurn.id !== latestTurnId && isLastGroup
-                  ? (projected?.outcome?.text ?? timelineCopy.runFailed)
-                  : null;
-              const runningStep =
-                groupTurn?.status === 'running' ? latestRunningStep(group.items) : undefined;
               const timelineRun = shownRuns?.find((run) => run.id === group.turnId);
-              const agentId = groupTurn?.agentId ?? timelineRun?.agentId;
-              const actorName = plainActorName(
-                turnAuthors.get(group.turnId),
-                agentId ? 'worker' : 'agent'
-              );
               const trigger = groupTurn?.triggerActor ?? timelineRun?.triggerActor;
               const triggerName = trigger
                 ? plainActorName(
@@ -2424,18 +2409,9 @@ export function ThreadStream({
                         : 'agent'
                   )
                 : undefined;
-              const firstViewerMessage = group.items.find(
-                (item) =>
-                  item.type === 'user-message' &&
-                  item.actor.kind === 'user' &&
-                  item.actor.id === dashboard?.viewerUserId
-              );
-              const projectedEntry = projected ?? {
+              const entry = projected ?? {
                 turnId: group.turnId,
                 header: null,
-                narrative: [],
-                notes: [],
-                plan: null,
                 stats: {
                   stepCount: 0,
                   fileCount: 0,
@@ -2443,16 +2419,32 @@ export function ThreadStream({
                   failedStepCount: 0,
                 },
                 long: false,
-                stepWindow: [],
                 outcome: null,
               };
+              const history = earlierMessages.get(group.turnId);
+              const source = groupTurn?.triggerSource ?? timelineRun?.triggerSource;
+              const started =
+                trigger?.kind === 'automation' || source?.kind === 'automation'
+                  ? triggerName && triggerName !== timelineCopy.automationActor
+                    ? `Started by the automation ${triggerName}`
+                    : 'Started by an automation'
+                  : source?.kind === 'handoff' && parentGoalName !== undefined
+                    ? parentGoalName
+                      ? `Started from the Goal ${parentGoalName}`
+                      : 'Started from a Goal'
+                    : triggerName
+                      ? `Started by ${triggerName}`
+                      : undefined;
+              const error = runError(groupTurn, timelineRun);
+              const problem =
+                !isLastGroup || group.turnId === hostFailureTurnId
+                  ? null
+                  : error?.class === 'unknown-outcome'
+                    ? timelineCopy.unknownEnd
+                    : (groupTurn?.status ?? timelineRun?.status) === 'failed'
+                      ? (error?.summary ?? timelineCopy.runFailed)
+                      : null;
               const runPage = runPageFor(group.turnId);
-              const stepPolicies = policyRows(runPage);
-              const policies = new Map(
-                (projectedEntry.policies ?? []).map((row) => [row.id, row] as const)
-              );
-              for (const row of stepPolicies) policies.set(row.id, row);
-              const entry = { ...projectedEntry, policies: [...policies.values()] };
               const addressedHere =
                 addressedRunId === group.turnId &&
                 groups.findIndex((candidate) => candidate.turnId === group.turnId) === index;
@@ -2469,7 +2461,7 @@ export function ThreadStream({
 
               return (
                 <article
-                  key={group.turnId}
+                  key={group.items[0] && !timelineRun ? group.items[0].id : group.turnId}
                   data-timeline-entry={group.turnId}
                   data-run-status={timelineRun?.status ?? groupTurn?.status}
                   className="flex min-w-0 flex-col gap-2"
@@ -2480,51 +2472,83 @@ export function ThreadStream({
                     <p className="text-sm text-fg-muted">
                       {entry.header?.copyKey === 'message-recorded'
                         ? timelineCopy['message-recorded']
-                        : selectedRunLabel(selectedTurn?.status ?? timelineRun?.status)}
+                        : problem
+                          ? timelineCopy.selectedRun
+                          : selectedRunLabel(selectedTurn?.status ?? timelineRun?.status)}
                     </p>
                   ) : null}
-                  <div className={assistant ? 'relative mb-5 pointer-coarse:mb-11' : undefined}>
-                    <TurnSeparator
-                      label={runSeparatorCopy(timelineRun?.admissionOrder ?? index + 1)}
-                    />
-                    {staysNew ? (
-                      <p data-still-new="true" data-voice="fact" className="ok-voice-fact ok-meta">
-                        {timelineCopy.stillNew}
-                      </p>
-                    ) : null}
-                    {placement?.turnId === group.turnId && placement.afterItemId === null
-                      ? divider
-                      : null}
-                  </div>
+                  {staysNew ||
+                  (placement?.turnId === group.turnId && placement.afterItemId === null) ? (
+                    <div className={assistant ? 'relative mb-5 pointer-coarse:mb-11' : undefined}>
+                      {staysNew ? (
+                        <p
+                          data-still-new="true"
+                          data-voice="fact"
+                          className="ok-voice-fact ok-meta"
+                        >
+                          {timelineCopy.stillNew}
+                        </p>
+                      ) : null}
+                      {placement?.turnId === group.turnId && placement.afterItemId === null
+                        ? divider
+                        : null}
+                    </div>
+                  ) : null}
+                  {timelineRun?.narrativeCursor && (!history?.data || history.data.beforeCursor) ? (
+                    history?.isError ? (
+                      <InlineAlert
+                        message="Couldn't load earlier messages."
+                        onRetry={() => void history.refetch()}
+                      />
+                    ) : (
+                      <ActionButton
+                        size="sm"
+                        isQuiet
+                        isDisabled={history?.isFetching}
+                        onPress={() => loadEarlierMessages(group.turnId)}
+                      >
+                        {history?.isFetching ? 'Loading…' : timelineCopy.earlierMessages}
+                      </ActionButton>
+                    )
+                  ) : null}
                   <RunEntry
                     entry={entry}
                     items={group.items}
                     workspaceId={workspaceId}
                     threadId={threadId}
                     turn={groupTurn}
-                    lens={lens}
                     expanded={phone ? false : expandedTurnId === group.turnId}
-                    anchoredItemId={anchoredItemId}
                     stepsInSheet={phone}
                     stepsSheetOpen={stepsSheetId === group.turnId}
                     onStepsToggle={(open) => rememberExpanded(open ? group.turnId : null)}
                     onOpenSteps={() => openSheet('steps', group.turnId)}
                     onOpenAllSteps={() => openSheet('steps', group.turnId)}
-                    actorName={actorName}
-                    waiting={scoped.some((row) => row.turnId === group.turnId && row.blocking)}
-                    triggerName={triggerName}
-                    omitTrigger={Boolean(firstViewerMessage)}
+                    triggerName={started}
+                    steps={
+                      !phone && !stepsSheetId && expandedTurnId === group.turnId
+                        ? workSteps(group.turnId)
+                        : null
+                    }
+                    problem={problem}
+                    liveActivity={
+                      liveHere && group.turnId === latestTurn?.id ? nowModel.text : undefined
+                    }
                     durationMs={runDurationMs(groupTurn ?? timelineRun, clock)}
                     hiddenIds={groupedSourceIds}
-                    renderItem={(item) => {
-                      const node = renderTimelineItem(item);
+                    renderItem={(item, _voice, details) => {
+                      const node = renderTimelineItem(item, details);
                       if (node == null) return node;
                       const message =
                         item.type === 'assistant-message' || item.type === 'user-message';
+                      const decision =
+                        chromeHost &&
+                        (item.type === 'approval-request' || item.type === 'user-input-request');
                       const showMark = message && marks.ids.has(item.id);
                       const hidden = showMark && marks.hidden.has(item.id);
                       return (
                         <div
+                          data-decision={decision ? item.id : undefined}
+                          ref={decision ? observeDecision : undefined}
                           className={
                             assistant && message ? 'relative mb-5 pointer-coarse:mb-11' : 'relative'
                           }
@@ -2553,87 +2577,18 @@ export function ThreadStream({
                     }}
                     inspectRef={activeInspectId === group.turnId ? inspectButtonRef : undefined}
                     inspected={activeInspectId === group.turnId}
-                    onInspect={() => {
-                      if (phone) {
-                        openSheet('inspect', group.turnId);
-                        return;
-                      }
-                      setInspectedTurnId((current) =>
-                        current === group.turnId ? null : group.turnId
-                      );
-                    }}
-                    runningStatus={
-                      runningStep && groupTurn ? (
-                        <div role="status" className="ok-meta text-fg">
-                          <ActionButton
-                            isQuiet
-                            size="sm"
-                            onPress={() => {
-                              if (phone) openSheet('steps', group.turnId);
-                              else rememberExpanded(group.turnId);
-                            }}
-                          >
-                            <span>{actorName}</span>
-                            <span aria-hidden="true"> · </span>
-                            <span>running</span>
-                            <span aria-hidden="true"> · </span>
-                            <time
-                              dateTime={durationDateTime(
-                                elapsedSeconds(groupTurn.startedAt ?? '', clock) * 1000
-                              )}
-                            >
-                              {elapsedSeconds(groupTurn.startedAt ?? '', clock)} seconds
-                            </time>
-                            <span aria-hidden="true"> · </span>
-                            <span>{runningStep.tool}</span>
-                          </ActionButton>
-                        </div>
-                      ) : null
-                    }
+                    onInspect={() => inspectRun(group.turnId)}
                     previews={displayedPreviews(
                       timelineRun?.narrative ?? [],
                       timelineRun?.plan ?? null,
                       runPage ?? []
-                    ).map(withFullText)}
-                    onShowFullText={(preview) => showFullText(group.turnId, preview)}
+                    ).map(withReadState)}
+                    onShowFullText={showFullText}
                   />
-                  {groupTurn?.status === 'failed' &&
-                  isLastGroup &&
-                  groupTurn.error?.presentation ? (
-                    <OwnerRunError presentation={groupTurn.error.presentation} />
-                  ) : historicalFailure ? (
-                    <InlineAlert message={historicalFailure} />
-                  ) : null}
                   {windowRuns?.find((run) => run.id === group.turnId)?.restrictedReferences ||
                   windowRuns?.find((run) => run.id === group.turnId)?.interruptedBy.visibility ===
                     'restricted' ? (
                     <p className="ok-meta">{timelineCopy.restricted}</p>
-                  ) : null}
-                  {!stepsSheetId &&
-                  level2TurnId === group.turnId &&
-                  (expandedTurnId === group.turnId || lens === 'full') ? (
-                    <div className="flex gap-2">
-                      {level2.data?.beforeCursor ? (
-                        <ActionButton
-                          isQuiet
-                          size="sm"
-                          onPress={level2.pageEarlier}
-                          isDisabled={level2.paging}
-                        >
-                          {timelineCopy.loadEarlier}
-                        </ActionButton>
-                      ) : null}
-                      {level2.data?.afterCursor ? (
-                        <ActionButton
-                          isQuiet
-                          size="sm"
-                          onPress={level2.pageLater}
-                          isDisabled={level2.paging}
-                        >
-                          {timelineCopy.loadLater}
-                        </ActionButton>
-                      ) : null}
-                    </div>
                   ) : null}
                 </article>
               );
@@ -2641,7 +2596,6 @@ export function ThreadStream({
           </TimelineFrame>
         </div>
       </ThreadReadReceipts>
-      {inspector && !phone ? (portalNode ? createPortal(inspector, portalNode) : inspector) : null}
       {renderDecisionSheet()}
       {stepsSheetId ? (
         <PhoneSheetFrame
@@ -2652,65 +2606,15 @@ export function ThreadStream({
           onExpand={() => setSheetExpanded((open) => !open)}
           onClose={closeSheet}
         >
-          <ul className="flex flex-col gap-2">
-            {phone ? (
-              <li>
-                <ActionButton isQuiet size="sm" onPress={() => openSheet('inspect', stepsSheetId)}>
-                  {timelineCopy.inspectRun}
-                </ActionButton>
-              </li>
-            ) : null}
-            {level2.data?.beforeCursor ? (
-              <li>
-                <ActionButton
-                  isQuiet
-                  size="sm"
-                  onPress={level2.pageEarlier}
-                  isDisabled={level2.paging}
-                >
-                  {timelineCopy.loadEarlier}
-                </ActionButton>
-              </li>
-            ) : null}
-            {timelineOn && level2.isError ? (
-              <li>
-                <InlineAlert message="Couldn't load steps." onRetry={() => void level2.refetch()} />
-              </li>
-            ) : timelineOn && level2.isPending ? (
-              <li role="status">Loading steps…</li>
-            ) : stepItems.length === 0 &&
-              sheetPreviews.length === 0 &&
-              !level2.data?.beforeCursor &&
-              !level2.data?.afterCursor ? (
-              <li role="status">No steps to show for this run.</li>
-            ) : null}
-            {sheetPreviewRows(stepsSheetId, null)}
-            {stepItems.flatMap((item) => [
-              <li key={item.id} id={`timeline-item-${item.id}`} tabIndex={-1} className="ok-step">
-                {renderTimelineItem(item)}
-                <PolicyBadge
-                  policy={sheetPolicies.get(item.id) ?? null}
-                  workspaceId={workspaceId}
-                />
-              </li>,
-              ...sheetPreviewRows(stepsSheetId, item.id),
-            ])}
-            {level2.data?.afterCursor ? (
-              <li>
-                <ActionButton
-                  isQuiet
-                  size="sm"
-                  onPress={level2.pageLater}
-                  isDisabled={level2.paging}
-                >
-                  {timelineCopy.loadLater}
-                </ActionButton>
-              </li>
-            ) : null}
-          </ul>
+          {workSteps(stepsSheetId)}
+          {phone ? (
+            <ActionButton isQuiet size="sm" onPress={() => openSheet('inspect', stepsSheetId)}>
+              {timelineCopy.inspectRun}
+            </ActionButton>
+          ) : null}
         </PhoneSheetFrame>
       ) : null}
-      {phone && inspector}
+      {inspector && inspectorHost ? createPortal(inspector, inspectorHost) : inspector}
     </TimelineNowProvider>
   );
 }

@@ -1,7 +1,7 @@
 import { ThreadIdSchema, TurnIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import { HostIdSchema } from './nanohost.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** How many entries of one kind an answer names. The count beside a list covers all of them. */
 export const HOST_FENCE_LIST_LIMIT = 100;
@@ -75,10 +75,9 @@ const FencedHostSchema = z
   .strict();
 
 /** The decision that a NanoHost never comes back, and what it ends. */
-export const HOST_FENCE_OPERATION_DEFINITIONS = {
+export const HOST_FENCE_OPERATION_DEFINITIONS = defineApiOperations({
   'nanohost.fence-read': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
@@ -105,14 +104,10 @@ export const HOST_FENCE_OPERATION_DEFINITIONS = {
       })
       .strict(),
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'server' },
     target: { kind: 'deployment' },
-    policyOperation: 'api.call',
-    mutating: false,
   },
   'nanohost.fence': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
@@ -127,9 +122,6 @@ export const HOST_FENCE_OPERATION_DEFINITIONS = {
       .strict(),
     outputSchema: FencedHostSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'server' },
     target: { kind: 'deployment' },
-    policyOperation: 'api.call',
-    mutating: true,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

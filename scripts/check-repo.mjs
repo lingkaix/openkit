@@ -43,6 +43,11 @@ export const REPO_CHECKS = Object.freeze([
     deps: [],
   },
   {
+    name: 'check-doc-paths',
+    command: ['node', 'scripts/check-doc-paths.mjs'],
+    deps: [],
+  },
+  {
     name: 'validate-agent-session-terminology',
     command: ['node', 'scripts/validate-agent-session-terminology.mjs'],
     deps: [],

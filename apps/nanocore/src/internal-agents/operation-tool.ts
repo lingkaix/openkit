@@ -5,10 +5,10 @@ import {
 } from '@openkit/app-api-schemas';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { z } from 'zod';
+import { redactInternalAgentText } from '../lib/redaction.js';
 import { OperationError } from '../operation-error.js';
 import { formatToolInputError } from '../tool-input.js';
 import type { AgentTool, AgentToolResult } from './internal-agent-loop.js';
-import { redactInternalAgentText } from './redaction.js';
 
 const MAX_RESULT_BYTES = 64 * 1024;
 const operationToolSchemas = new Map<string, z.ZodObject>();

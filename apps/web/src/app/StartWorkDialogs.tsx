@@ -1,7 +1,6 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
 import { REASONING_EFFORT_LEVELS, type ReasoningEffort } from '@openkit/protocol';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
 import {
   ActionButton,
   Button,
@@ -10,28 +9,24 @@ import {
   InlineAlert,
   Modal,
   Picker,
+  TextAreaField,
   ToggleButton,
 } from '../primitives';
 import type { ComposerWorkerEnvironmentOption } from '../primitives/Composer';
 import { setUnsentDraft } from '../pwa/unsent-draft';
 import {
   type ConversationDraft,
-  threadPath,
-  threadRouteState,
+  conversationDraft,
   useComposerWorkerEnvironments,
   useConversationTargets,
-  useCreateThread,
-  useSendTurn,
+  useFirstMessage,
 } from '../screens/chat/data';
-import {
-  classifySendFailure,
-  isWorkerSetupRefusal,
-  sendFailureCopy,
-} from '../screens/chat/timeline/degraded';
-import { createGoalWithOptionalPermission, useGoalWorkspaceAgents } from '../screens/goal/data';
+import { SendFailure } from '../screens/chat/timeline/SendState';
+import { useCreateGoal, useGoalWorkspaceAgents } from '../screens/goal/data';
 import { GoalCreatePermissionPicker } from '../screens/goal/GoalPermissionPanel';
 import type { GoalDelegationProposal } from '../screens/goal/goal-authority';
-import { useCoreClient } from './core-client';
+import { ChangeStatus } from './ChangeStatus';
+import { held } from './sent-change';
 
 type ConversationTarget = ConversationTargetCatalog['targets'][number];
 
@@ -73,11 +68,6 @@ function StartDialog({
       </Dialog>
     </Modal>
   );
-}
-
-function retainedRequestId(slot: { current: string | null }): string {
-  if (!slot.current) slot.current = crypto.randomUUID();
-  return slot.current;
 }
 
 function effortLabel(effort: ReasoningEffort): string {
@@ -134,55 +124,46 @@ export function NewTaskDialog({
   workspaceLabel: string;
   opener?: StartDialogOpener;
 }) {
-  const navigate = useNavigate();
-  const client = useCoreClient();
-  const targets = useConversationTargets(workspaceId);
-  const environments = useComposerWorkerEnvironments(workspaceId, null);
-  const create = useCreateThread();
-  const send = useSendTurn();
-  const fileInput = useRef<HTMLInputElement>(null);
-  const alive = useRef(true);
-  const activeWorkspace = useRef(workspaceId);
-  activeWorkspace.current = workspaceId;
   const [ownOpen, setOwnOpen] = useState(false);
   const open = opener ? opener.open : ownOpen;
   const setOpen = opener ? opener.onOpenChange : setOwnOpen;
-  const [brief, setBrief] = useState('');
-  const [files, setFiles] = useState<File[]>([]);
-  const requestId = useRef<string | null>(null);
+  const {
+    state,
+    changes,
+    start: submit,
+  } = useFirstMessage(workspaceId, { task: true, open, close: () => setOpen(false) });
+  const retained = conversationDraft(state);
+  const draftLocked = held(state) || !!state?.opening;
+  const targets = useConversationTargets(workspaceId);
+  const environments = useComposerWorkerEnvironments(workspaceId, null);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [brief, setBrief] = useState(retained?.input ?? '');
+  const [files, setFiles] = useState<File[]>(retained?.files ?? []);
   const confirmed = useRef<{ workspaceId: string; draft: ConversationDraft } | null>(null);
-  const [createdThreadId, setCreatedThreadId] = useState<string | null>(null);
-  const [targetRef, setTargetRef] = useState('');
-  const [picked, setPicked] = useState(false);
+  const [targetRef, setTargetRef] = useState(retained?.targetRef ?? '');
+  const [picked, setPicked] = useState(!!retained);
   const [pickedLabel, setPickedLabel] = useState('');
-  const [logicalModelId, setLogicalModelId] = useState('');
-  const [effort, setEffort] = useState<ReasoningEffort | ''>('');
-  const [sandboxKey, setSandboxKey] = useState('fresh');
+  const [logicalModelId, setLogicalModelId] = useState(retained?.logicalModelId ?? '');
+  const [effort, setEffort] = useState<ReasoningEffort | ''>(retained?.reasoningEffort ?? '');
+  const [sandboxKey, setSandboxKey] = useState(
+    retained?.workerStorageChoice?.storageRef ?? 'fresh'
+  );
   const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState(false);
-  const [submissionHold, setSubmissionHold] = useState<{
-    kind: 'unknown' | 'accepted';
-    draft: ConversationDraft;
-  } | null>(null);
   const [handoff, setHandoff] = useState<ConversationDraft | null>(null);
   const [boundWorkspace, setBoundWorkspace] = useState(workspaceId);
   if (boundWorkspace !== workspaceId) {
     setBoundWorkspace(workspaceId);
-    setBrief('');
-    setFiles([]);
-    setCreatedThreadId(null);
-    setTargetRef('');
-    setPicked(false);
+    setBrief(retained?.input ?? '');
+    setFiles(retained?.files ?? []);
+    setTargetRef(retained?.targetRef ?? '');
+    setPicked(!!retained);
     setPickedLabel('');
-    setLogicalModelId('');
-    setEffort('');
-    setSandboxKey('fresh');
+    setLogicalModelId(retained?.logicalModelId ?? '');
+    setEffort(retained?.reasoningEffort ?? '');
+    setSandboxKey(retained?.workerStorageChoice?.storageRef ?? 'fresh');
     setError(null);
-    setPending(false);
-    setSubmissionHold(null);
     setHandoff(null);
     setOwnOpen(false);
-    requestId.current = null;
     confirmed.current = null;
   }
   const catalog = targets.data?.targets ?? [];
@@ -195,7 +176,7 @@ export function NewTaskDialog({
   // Reserve fallback for initial selection only — never silently retarget a deliberate Worker choice.
   const selected = picked ? chosen : (chosen ?? fallback);
   const unavailableNotice =
-    !selected && !submissionHold && targets.data !== undefined
+    !selected && !draftLocked && targets.data !== undefined
       ? picked
         ? matchedTarget
           ? matchedTarget.unavailableReason
@@ -214,13 +195,6 @@ export function NewTaskDialog({
   const workers = catalog.filter(
     (target) => target.kind === 'warm-worker' || target.kind === 'running-worker'
   );
-
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
 
   useEffect(() => {
     setUnsentDraft(brief.trim().length > 0 || files.length > 0);
@@ -247,75 +221,18 @@ export function NewTaskDialog({
     setEffort('');
   }
 
-  function stillHere(origin: string): boolean {
-    return alive.current && activeWorkspace.current === origin;
-  }
-
-  async function submitAdmitted(draft: ConversationDraft) {
-    const origin = workspaceId;
-    setPending(true);
+  function submitAdmitted(draft: ConversationDraft) {
     setError(null);
-    setSubmissionHold(null);
-    let phase: 'command' | 'route' = 'command';
-    try {
-      let threadId = createdThreadId;
-      if (!threadId) {
-        const thread = await create.mutateAsync({
-          workspaceId: origin,
-          draft,
-          visibility: 'workspace',
-        });
-        if (!stillHere(origin)) return;
-        threadId = thread.id;
-        setCreatedThreadId(threadId);
-      }
-      const response = await send.mutateAsync({ workspaceId: origin, threadId, draft });
-      if (!stillHere(origin)) return;
-      phase = 'route';
-      const listed = await client.operations['conversation.navigation']({
-        workspaceId: response.receivingWorkspaceId,
-      });
-      if (!stillHere(origin)) return;
-      const item = listed.items.find((row) => row.thread.id === response.receivingThreadId);
-      if (!item) {
-        setSubmissionHold({ kind: 'accepted', draft });
-        setError('The server did not classify that thread.');
-        return;
-      }
-      setBrief('');
-      setFiles([]);
-      requestId.current = null;
-      confirmed.current = null;
-      setCreatedThreadId(null);
-      setOpen(false);
-      navigate(threadPath(response.receivingWorkspaceId, response.receivingThreadId), {
-        state: threadRouteState(item.activity),
-      });
-    } catch (error) {
-      if (!stillHere(origin)) return;
-      if (phase === 'route') {
-        setSubmissionHold({ kind: 'accepted', draft });
-        setError("The task started, but OpenKit couldn't open it. Try again.");
-        return;
-      }
-      const kind = classifySendFailure(error, draft.targetRef);
-      setSubmissionHold(kind === 'unknown' ? { kind: 'unknown', draft } : null);
-      setError(
-        kind === 'unknown' || kind === 'refused' || isWorkerSetupRefusal(error)
-          ? sendFailureCopy(kind, error)
-          : "Couldn't start that task. Try again."
-      );
-    } finally {
-      if (stillHere(origin)) setPending(false);
-    }
+    submit(draft);
   }
-
+  useEffect(() => {
+    if (state?.operation !== 'conversation.submit' || state.phase !== 'confirmed') return;
+    setBrief('');
+    setFiles([]);
+    confirmed.current = null;
+  }, [state]);
   function start() {
-    if (pending || handoff) return;
-    if (submissionHold) {
-      void submitAdmitted(submissionHold.draft);
-      return;
-    }
+    if (draftLocked || handoff) return;
     if (!selected) return;
     const draft: ConversationDraft = {
       ...(files.length ? { files: [...files] } : {}),
@@ -324,7 +241,6 @@ export function NewTaskDialog({
       ...(logicalModelId ? { logicalModelId } : {}),
       ...(effort ? { reasoningEffort: effort } : {}),
       artifactRefs: [],
-      requestId: retainedRequestId(requestId),
       ...(shared
         ? {
             workerStorageChoice: {
@@ -352,7 +268,6 @@ export function NewTaskDialog({
     void submitAdmitted(admitted);
   }
 
-  const draftLocked = pending || submissionHold !== null;
   const sandboxItems = [
     { id: 'fresh', label: 'Fresh' },
     ...environments.items.map((item) => ({
@@ -369,19 +284,7 @@ export function NewTaskDialog({
         open={open}
         onOpenChange={setOpen}
       >
-        <label
-          className="flex flex-col gap-1 ok-field-label text-fg-muted"
-          htmlFor="new-task-brief"
-        >
-          Brief
-          <textarea
-            id="new-task-brief"
-            value={brief}
-            onChange={(event) => setBrief(event.target.value)}
-            disabled={draftLocked}
-            className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm font-normal text-fg outline-none focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-          />
-        </label>
+        <TextAreaField label="Brief" value={brief} onChange={setBrief} isDisabled={draftLocked} />
         <Picker
           label="Model"
           items={(selected?.logicalModels ?? []).map((item) => ({
@@ -458,28 +361,17 @@ export function NewTaskDialog({
           </div>
         </details>
         {unavailableNotice ? <InlineAlert variant="notice" message={unavailableNotice} /> : null}
-        {error ? (
-          <InlineAlert
-            message={error}
-            onRetry={submissionHold?.kind === 'unknown' ? undefined : () => void start()}
-            action={
-              submissionHold?.kind === 'unknown' ? (
-                <Button variant="secondary" size="sm" onPress={() => void start()}>
-                  Check
-                </Button>
-              ) : undefined
-            }
-          />
-        ) : null}
+        {error ? <InlineAlert message={error} /> : null}
+        <SendFailure
+          changes={changes}
+          state={state}
+          openingError="The task started, but OpenKit couldn't open it. Try again."
+        />
         <DialogFooter>
           <Button
             onPress={() => void start()}
             isDisabled={
-              pending ||
-              submissionHold !== null ||
-              handoff !== null ||
-              !selected ||
-              (!brief.trim() && files.length === 0)
+              draftLocked || handoff !== null || !selected || (!brief.trim() && files.length === 0)
             }
           >
             Start Task
@@ -540,36 +432,26 @@ export function NewGoalDialog({
   workspaceId: string;
   opener?: StartDialogOpener;
 }) {
-  const navigate = useNavigate();
-  const client = useCoreClient();
-  const alive = useRef(true);
-  const activeWorkspace = useRef(workspaceId);
-  activeWorkspace.current = workspaceId;
   const [ownOpen, setOwnOpen] = useState(false);
   const open = opener ? opener.open : ownOpen;
   const setOpen = opener ? opener.onOpenChange : setOwnOpen;
-  const [intent, setIntent] = useState('');
+  const create = useCreateGoal(workspaceId, { open, close: () => setOpen(false) });
+  const [intent, setIntent] = useState(create.draft?.intent ?? '');
   const [permission, setPermission] = useState<{
     readonly enabled: boolean;
     readonly delegation: GoalDelegationProposal | undefined;
     readonly valid: boolean;
   }>({ enabled: false, delegation: undefined, valid: true });
   const [pickerKey, setPickerKey] = useState(0);
-  const createSlot = useRef<{ signature: string; id: string } | null>(null);
-  const reviseSlot = useRef<{ signature: string; id: string } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState(false);
+  const pending = create.isPending;
   const [boundWorkspace, setBoundWorkspace] = useState(workspaceId);
   if (boundWorkspace !== workspaceId) {
     setBoundWorkspace(workspaceId);
-    setIntent('');
+    setIntent(create.draft?.intent ?? '');
     setPermission({ enabled: false, delegation: undefined, valid: true });
     setPickerKey((key) => key + 1);
-    setError(null);
-    setPending(false);
+
     setOwnOpen(false);
-    createSlot.current = null;
-    reviseSlot.current = null;
   }
 
   const workspaceAgents = useGoalWorkspaceAgents(workspaceId, open);
@@ -585,73 +467,21 @@ export function NewGoalDialog({
   );
 
   useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
     setUnsentDraft(intent.trim().length > 0);
     return () => setUnsentDraft(false);
   }, [intent]);
 
-  function stillHere(origin: string): boolean {
-    return alive.current && activeWorkspace.current === origin;
-  }
-
-  async function createGoal() {
+  // On the phone the trigger can outlive the dialog. Consume its intent even if the dialog closed.
+  useEffect(() => {
+    if (create.state?.phase !== 'confirmed' || !create.state.destination) return;
+    setIntent('');
+    setPermission({ enabled: false, delegation: undefined, valid: true });
+    setPickerKey((key) => key + 1);
+  }, [create.state]);
+  function createGoal() {
     if (pending || !intent.trim() || !permission.valid) return;
-    const origin = workspaceId;
-    setPending(true);
-    setError(null);
-    try {
-      const baseDelegation =
-        permission.enabled && permission.delegation ? permission.delegation : undefined;
-      const createSignature = JSON.stringify({ workspaceId: origin, intent });
-      if (createSlot.current?.signature !== createSignature) {
-        createSlot.current = { signature: createSignature, id: crypto.randomUUID() };
-      }
-      const reviseSignature = JSON.stringify({
-        workspaceId: origin,
-        intent,
-        delegation: baseDelegation,
-      });
-      if (reviseSlot.current?.signature !== reviseSignature) {
-        reviseSlot.current = { signature: reviseSignature, id: crypto.randomUUID() };
-      }
-      const result = await createGoalWithOptionalPermission(client, {
-        workspaceId: origin,
-        intent,
-        createRequestId: createSlot.current.id,
-        reviseRequestId: reviseSlot.current.id,
-        ...(baseDelegation ? { delegation: baseDelegation } : {}),
-      });
-      if (!stillHere(origin)) return;
-      const threadId = result.view.goal?.threadId;
-      if (!threadId) {
-        setError("Couldn't create that Goal. Try again.");
-        return;
-      }
-      setIntent('');
-      setPermission({ enabled: false, delegation: undefined, valid: true });
-      setPickerKey((key) => key + 1);
-      createSlot.current = null;
-      reviseSlot.current = null;
-      setOpen(false);
-      navigate(threadPath(origin, threadId), {
-        state: result.permissionGrantFailed
-          ? { ...threadRouteState('goal'), permissionGrantFailed: true }
-          : threadRouteState('goal'),
-      });
-    } catch {
-      if (!stillHere(origin)) return;
-      setError("Couldn't create that Goal. Try again.");
-    } finally {
-      if (stillHere(origin)) setPending(false);
-    }
+    create.mutate({ intent, delegation: permission.enabled ? permission.delegation : undefined });
   }
-
   return (
     <StartDialog
       triggerLabel={opener ? undefined : 'New Goal'}
@@ -659,17 +489,10 @@ export function NewGoalDialog({
       open={open}
       onOpenChange={setOpen}
     >
-      <label className="flex flex-col gap-1 ok-field-label text-fg-muted" htmlFor="new-goal-intent">
-        Goal intent
-        <textarea
-          id="new-goal-intent"
-          value={intent}
-          onChange={(event) => setIntent(event.target.value)}
-          className="min-h-20 rounded-ok border border-border bg-card px-3 py-2 text-sm font-normal text-fg outline-none focus:border-accent focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-focus"
-        />
-      </label>
+      <TextAreaField label="Goal intent" isDisabled={pending} value={intent} onChange={setIntent} />
       <GoalCreatePermissionPicker
         key={pickerKey}
+        initial={create.draft?.delegation}
         workspaceId={workspaceId}
         agents={workspaceAgents.agents}
         agentsLoading={workspaceAgents.isLoading}
@@ -678,7 +501,10 @@ export function NewGoalDialog({
         disabled={pending}
         onChange={handlePermissionChange}
       />
-      {error ? <InlineAlert message={error} onRetry={() => void createGoal()} /> : null}
+      <ChangeStatus changes={create.changes} state={create.state} />
+      {create.state?.phase === 'confirmed' && !create.state.opening && !create.state.destination ? (
+        <InlineAlert message="Couldn't create that Goal. Try again." />
+      ) : null}
       <DialogFooter>
         <Button
           onPress={() => void createGoal()}

@@ -55,8 +55,7 @@ async function protect(workspaceId: string, ...reviewRequiredPageIds: string[]) 
       {
         requestId,
         key,
-        targetGeneration: current.targetGeneration,
-        expectedRevisionId: current.currentRevisionId,
+        expectedReadSet: current.readSet,
         text: JSON.stringify(nextDocument),
         remove: false,
         reason: 'Configure review-required notebook pages',

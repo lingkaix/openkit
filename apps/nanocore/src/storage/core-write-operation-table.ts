@@ -238,6 +238,8 @@ export interface StorageReadContext {
   readonly dbKey: string;
   readonly scope: StorageScope;
   readonly generation: number | undefined;
+  /** Transaction clock ISO timestamp (`ctx.now`) shared across write effects and handlers. */
+  readonly now?: string | undefined;
   /** The active Workspace of a Light App, which holds the members that decide about its access. */
   readonly workspaceTx?: StorageReadTx | undefined;
   /** See `readsCore`. */
@@ -355,6 +357,8 @@ export interface StorageAnswerSource<TWritten = unknown> {
   /** What the handler returned. A receipted write has none: its first and repeated answers are equal. */
   readonly written: TWritten;
   readonly receipt: StoredIdempotencyReceipt | null;
+  /** Read context of the write transaction, for projections that read sibling owner views. */
+  readonly readCtx?: StorageReadContext | undefined;
 }
 
 /**
@@ -825,6 +829,7 @@ export function defineOwnerStorageOperations<
       owner === 'Vault' &&
       [
         'vault.claim',
+        'vault.material.read',
         'vault.share.create',
         'vault.share.list',
         'vault.grant.create',
@@ -839,6 +844,7 @@ export function defineOwnerStorageOperations<
       spec.readsCore &&
       !isVaultDecision &&
       !grantCommand &&
+      !(owner === 'Vault' && spec.kind === 'write' && spec.op === 'vault.reference.advance') &&
       (spec.families.length !== 1 || !['workspace', 'nanohost', 'user'].includes(spec.families[0]))
     ) {
       throw new Error(
@@ -1417,6 +1423,7 @@ function readRequestedKey(
 function buildAnswer(
   entry: RegisteredWriteEntry,
   readTx: StorageReadTx,
+  readCtx: StorageReadContext,
   payload: unknown,
   requested: string | null,
   source: StorageAnswerSource,
@@ -1424,7 +1431,7 @@ function buildAnswer(
   freshFieldValue?: unknown
 ): unknown {
   const projected = entry.answer.project
-    ? entry.answer.project(readTx, payload, source)
+    ? entry.answer.project(readTx, payload, { ...source, readCtx })
     : source.written;
   assertSynchronousValue(projected);
   let value = projected;
@@ -1637,6 +1644,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         dbKey,
         scope,
         generation,
+        now,
         workspaceTx,
         coreTx,
         nanohostTx,
@@ -1702,6 +1710,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
             const value = buildAnswer(
               entry,
               readTx,
+              readCtx,
               input,
               readRequestedKey(entry, readCtx, input, responseId),
               { written: undefined, receipt: existing },
@@ -1734,6 +1743,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
           const value = buildAnswer(
             entry,
             readTx,
+            readCtx,
             input,
             readRequestedKey(entry, readCtx, input, found.repeats),
             { written: undefined, receipt: null },
@@ -1822,6 +1832,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
         const value = buildAnswer(
           entry,
           readTx,
+          readCtx,
           input,
           requested,
           { written: undefined, receipt },
@@ -1853,6 +1864,7 @@ export function executeRegisteredStorageWrite<TResult = unknown>(
       const value = buildAnswer(
         entry,
         readTx,
+        readCtx,
         input,
         requested,
         { written, receipt: null },
@@ -1933,6 +1945,7 @@ export function executeRegisteredStorageRead<TResult = unknown>(
         dbKey,
         scope,
         generation,
+        now: new Date().toISOString(),
         workspaceTx: options?.workspaceTx,
         coreTx: options?.coreTx,
         nanohostTx: options?.nanohostTx,

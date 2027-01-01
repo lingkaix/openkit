@@ -10,6 +10,7 @@ import {
   ConfigApplyResponseSchema,
   ConfigProviderKeyBindingSchema,
   ConfigReadResponseSchema,
+  selectReviewedWriteReadSet,
 } from '@openkit/app-api-schemas';
 import { type ConfigEntityKey, formatSubscriptionInstanceId } from '@openkit/config-schema';
 import { createCoreClient } from '@openkit/core-client';
@@ -24,7 +25,7 @@ import { computeBootReadinessSnapshot, createBootId } from '../bootstrap/readine
 import { composeCore } from '../composition/compose.js';
 import { providerKindDescriptor } from '../config/config-kind-descriptors.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import {
   readBootReleaseIdentity,
   SOURCE_BUILD_WORKER_IMAGE,
@@ -34,6 +35,11 @@ import {
   createSubscriptionAccountOffMain,
   readSubscriptionAccountOffMain,
 } from '../llm/provider-subscription-sql.js';
+import {
+  readSubscriptionBase,
+  reviewConfigSet,
+  reviewConfigWrite,
+} from '../test-support/runtime-config.js';
 import { vaultSecretMaterialToString } from '../vault/vault-backend.js';
 import {
   advanceVaultReferenceOffMain,
@@ -53,7 +59,12 @@ import { admitDataRootForBoot } from './db.js';
 import { DEFAULT_FILE_RESERVE_BYTES } from './file-reserve.js';
 import { shutdownFileWorker } from './file-worker-client.js';
 import { coreDbPath, ensureLayout, ensureUserLayout } from './fs-layout.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 
 // Decision 9022 (SUP-PROVIDER-KEY-REMOVAL-1228); S2 §§4.7, 4.8; A-VLT-1; A-VLT-2; A-VLT-7; A-PRT-103..109.
 // Covers:
@@ -111,11 +122,7 @@ async function bootRealComposedCore(mode: 'local' | 'server' = 'local') {
       ...(mode === 'server' ? { BETTER_AUTH_SECRET: '0'.repeat(32) } : {}),
     },
   });
-  const runtimeConfig = createRuntimeConfigManager({
-    dataRoot,
-    initialSnapshot: startup.initialSnapshot,
-    s2ConfigActive: startup.s2ConfigActive,
-  });
+  const { runtimeConfig } = startup;
 
   const composition = composeCore(
     {
@@ -459,8 +466,11 @@ describe('Decision 9022 strict wire schema for ConfigProviderKeyBinding', () => 
     const validApply = ConfigApplyRequestSchema.safeParse({
       requestId: randomUUID(),
       key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'prov_1' },
-      targetGeneration: `sha256:${'b'.repeat(64)}`,
-      expectedRevisionId: `sha256:${'c'.repeat(64)}`,
+      expectedReadSet: {
+        expectedRevision: `sha256:${'c'.repeat(64)}`,
+        targetGeneration: `sha256:${'b'.repeat(64)}`,
+        dependencies: [],
+      },
       text: null,
       remove: true,
       reason: 'Remove provider with reviewed key binding',
@@ -471,8 +481,11 @@ describe('Decision 9022 strict wire schema for ConfigProviderKeyBinding', () => 
       ConfigApplyRequestSchema.safeParse({
         requestId: randomUUID(),
         key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'prov_1' },
-        targetGeneration: `sha256:${'b'.repeat(64)}`,
-        expectedRevisionId: `sha256:${'c'.repeat(64)}`,
+        expectedReadSet: {
+          expectedRevision: `sha256:${'c'.repeat(64)}`,
+          targetGeneration: `sha256:${'b'.repeat(64)}`,
+          dependencies: [],
+        },
         text: null,
         remove: true,
         reason: 'Unknown field on apply',
@@ -486,6 +499,11 @@ describe('Decision 9022 strict wire schema for ConfigProviderKeyBinding', () => 
         key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'prov_1' },
         targetGeneration: `sha256:${'b'.repeat(64)}`,
         currentRevisionId: `sha256:${'c'.repeat(64)}`,
+        readSet: {
+          expectedRevision: `sha256:${'c'.repeat(64)}`,
+          targetGeneration: `sha256:${'b'.repeat(64)}`,
+          dependencies: [],
+        },
         selectedRevision: null,
         document: null,
         providerKeyBinding: { secretRef, state: 'revoked' },
@@ -496,6 +514,11 @@ describe('Decision 9022 strict wire schema for ConfigProviderKeyBinding', () => 
         key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'prov_1' },
         targetGeneration: `sha256:${'b'.repeat(64)}`,
         currentRevisionId: null,
+        readSet: {
+          expectedRevision: null,
+          targetGeneration: `sha256:${'b'.repeat(64)}`,
+          dependencies: [],
+        },
         selectedRevision: null,
         document: null,
         providerKeyBinding: { secretRef, state: 'revoked', extra: 1 },
@@ -614,6 +637,8 @@ describe('Decision 9022 synchronous Core-tx Vault owner helpers', () => {
     const actorRef = { kind: 'user' as const, id: userId };
     const fixture = createStorageFixture([userId]);
     storageFixtures.push(fixture);
+    seedFixtureUsers(fixture);
+    initializeFixturePolicy(fixture);
     const vault = createVaultUnlockState(fixture);
     activeVaults.push(vault);
     await vault.unlock({ masterKey: randomBytes(32) });
@@ -707,6 +732,7 @@ describe('Decision 9022 synchronous Core-tx Vault owner helpers', () => {
     const pair = { subscriptionProviderId: 'openai-codex' as const, accountSlotId: 'owner-guard' };
     const subNowIso = new Date().toISOString();
     await createSubscriptionAccountOffMain(fixture.dataRoot, {
+      expectedReadSet: await readSubscriptionBase(fixture.dataRoot, pair),
       subscriptionProviderId: pair.subscriptionProviderId,
       accountSlotId: pair.accountSlotId,
       nowIso: subNowIso,
@@ -814,8 +840,11 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
         body: JSON.stringify({
           requestId: randomUUID(),
           key: providerKey,
-          targetGeneration: `sha256:${'a'.repeat(64)}`,
-          expectedRevisionId: null,
+          expectedReadSet: {
+            expectedRevision: null,
+            targetGeneration: `sha256:${'a'.repeat(64)}`,
+            dependencies: [],
+          },
           text: null,
           remove: true,
           reason: 'Unauthorized removal attempt',
@@ -840,15 +869,16 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     };
 
     const initialRead = await boot.client.operations['config.read']({ key: providerKey });
-    const created = await boot.client.operations['config.apply']({
-      key: providerKey,
-      expectedRevisionId: initialRead.currentRevisionId,
-      text: vaultKeyProviderText('prov_wire_strict', 'Strict Wire Provider', secretRef),
-      remove: false,
-      reason: 'Create provider for strict wire test',
-      requestId: randomUUID(),
-      targetGeneration: initialRead.targetGeneration,
-    });
+    const created = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: providerKey,
+        expectedReadSet: initialRead.readSet,
+        text: vaultKeyProviderText('prov_wire_strict', 'Strict Wire Provider', secretRef),
+        remove: false,
+        reason: 'Create provider for strict wire test',
+        requestId: randomUUID(),
+      })
+    );
     const postCreateRead = await boot.client.operations['config.read']({ key: providerKey });
     const badWireReqId = randomUUID();
     expect(postCreateRead.providerKeyBinding).toEqual({
@@ -866,8 +896,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
         },
         body: JSON.stringify({
           key: providerKey,
-          targetGeneration: postCreateRead.targetGeneration,
-          expectedRevisionId: postCreateRead.currentRevisionId,
+          expectedReadSet: postCreateRead.readSet,
           text: null,
           remove: true,
           reason: 'Send unknown field in expectedProviderKey',
@@ -930,15 +959,16 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     };
 
     const initialRead = await boot.client.operations['config.read']({ key: providerKey });
-    const created = await boot.client.operations['config.apply']({
-      key: providerKey,
-      expectedRevisionId: initialRead.currentRevisionId,
-      text: vaultKeyProviderText('prov_fileless', 'Fileless Provider', firstKey.secretRef),
-      remove: false,
-      reason: 'Create fileless S2 provider profile',
-      requestId: randomUUID(),
-      targetGeneration: initialRead.targetGeneration,
-    });
+    const created = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: providerKey,
+        expectedReadSet: initialRead.readSet,
+        text: vaultKeyProviderText('prov_fileless', 'Fileless Provider', firstKey.secretRef),
+        remove: false,
+        reason: 'Create fileless S2 provider profile',
+        requestId: randomUUID(),
+      })
+    );
 
     const providersDir = join(boot.dataRoot, 'config', 'providers');
     const providerFilesOnDisk = existsSync(providersDir) ? readdirSync(providersDir) : [];
@@ -962,19 +992,20 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
 
     // 2. Profile switches to secondKey: stale save for firstKey refuses at both public and write boundaries.
     const readBeforeSwitch = await boot.client.operations['config.read']({ key: providerKey });
-    const switched = await boot.client.operations['config.apply']({
-      key: providerKey,
-      expectedRevisionId: readBeforeSwitch.currentRevisionId,
-      text: vaultKeyProviderText(
-        'prov_fileless',
-        'Fileless Provider Switched',
-        secondKey.secretRef
-      ),
-      remove: false,
-      reason: 'Switch provider secretRef to second key',
-      requestId: randomUUID(),
-      targetGeneration: readBeforeSwitch.targetGeneration,
-    });
+    const switched = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: providerKey,
+        expectedReadSet: readBeforeSwitch.readSet,
+        text: vaultKeyProviderText(
+          'prov_fileless',
+          'Fileless Provider Switched',
+          secondKey.secretRef
+        ),
+        remove: false,
+        reason: 'Switch provider secretRef to second key',
+        requestId: randomUUID(),
+      })
+    );
 
     await expect(
       boot.client.operations['vault.provider-api-key-set']({
@@ -1064,16 +1095,17 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       state: 'active',
       materialVersion: 1,
     });
-    const removedProfile = await boot.client.operations['config.apply']({
-      key: providerKey,
-      expectedRevisionId: readBeforeRemove.currentRevisionId,
-      text: null,
-      remove: true,
-      reason: 'Remove provider before stale save',
-      requestId: randomUUID(),
-      targetGeneration: readBeforeRemove.targetGeneration,
-      expectedProviderKey: readBeforeRemove.providerKeyBinding,
-    });
+    const removedProfile = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: providerKey,
+        expectedReadSet: readBeforeRemove.readSet,
+        text: null,
+        remove: true,
+        reason: 'Remove provider before stale save',
+        requestId: randomUUID(),
+        expectedProviderKey: readBeforeRemove.providerKeyBinding,
+      })
+    );
     expect(removedProfile.removed).toBe(true);
     expect(removedProfile.externalErasure).toEqual({
       status: 'confirmed',
@@ -1214,33 +1246,36 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       instanceId: 'prov_aba',
     };
     const abaInit = await boot.client.operations['config.read']({ key: abaKey });
-    const rev1 = await boot.client.operations['config.apply']({
-      key: abaKey,
-      expectedRevisionId: abaInit.currentRevisionId,
-      text: vaultKeyProviderText('prov_aba', 'ABA v1', firstKey.secretRef),
-      remove: false,
-      reason: 'Create ABA provider rev 1 (A)',
-      requestId: randomUUID(),
-      targetGeneration: abaInit.targetGeneration,
-    });
-    const rev2 = await boot.client.operations['config.apply']({
-      key: abaKey,
-      expectedRevisionId: rev1.revisionId,
-      text: vaultKeyProviderText('prov_aba', 'ABA v2', secondKey.secretRef),
-      remove: false,
-      reason: 'Replace ABA provider rev 2 (B)',
-      requestId: randomUUID(),
-      targetGeneration: abaInit.targetGeneration,
-    });
-    const rev3 = await boot.client.operations['config.apply']({
-      key: abaKey,
-      expectedRevisionId: rev2.revisionId,
-      text: vaultKeyProviderText('prov_aba', 'ABA v3', firstKey.secretRef),
-      remove: false,
-      reason: 'Replace ABA provider rev 3 (back to A)',
-      requestId: randomUUID(),
-      targetGeneration: abaInit.targetGeneration,
-    });
+    const rev1 = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: abaKey,
+        expectedReadSet: abaInit.readSet,
+        text: vaultKeyProviderText('prov_aba', 'ABA v1', firstKey.secretRef),
+        remove: false,
+        reason: 'Create ABA provider rev 1 (A)',
+        requestId: randomUUID(),
+      })
+    );
+    const rev2 = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: abaKey,
+        expectedReadSet: rev1.readSet!,
+        text: vaultKeyProviderText('prov_aba', 'ABA v2', secondKey.secretRef),
+        remove: false,
+        reason: 'Replace ABA provider rev 2 (B)',
+        requestId: randomUUID(),
+      })
+    );
+    const rev3 = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: abaKey,
+        expectedReadSet: rev2.readSet!,
+        text: vaultKeyProviderText('prov_aba', 'ABA v3', firstKey.secretRef),
+        remove: false,
+        reason: 'Replace ABA provider rev 3 (back to A)',
+        requestId: randomUUID(),
+      })
+    );
 
     const firstBeforeStaleAba = await readVaultItem(
       boot.dataRoot,
@@ -1312,15 +1347,16 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       instanceId: 'prov_bad_id',
     };
     const badIdInit = await boot.client.operations['config.read']({ key: badIdKey });
-    const badIdRev = await boot.client.operations['config.apply']({
-      key: badIdKey,
-      expectedRevisionId: badIdInit.currentRevisionId,
-      text: vaultKeyProviderText('prov_bad_id', 'Bad ID Provider', thirdKey.secretRef),
-      remove: false,
-      reason: 'Create provider for provider_id mismatch check',
-      requestId: randomUUID(),
-      targetGeneration: badIdInit.targetGeneration,
-    });
+    const badIdRev = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: badIdKey,
+        expectedReadSet: badIdInit.readSet,
+        text: vaultKeyProviderText('prov_bad_id', 'Bad ID Provider', thirdKey.secretRef),
+        remove: false,
+        reason: 'Create provider for provider_id mismatch check',
+        requestId: randomUUID(),
+      })
+    );
     tamperProviderBodyIdWithMatchingDigest(
       boot.dataRoot,
       badIdKey,
@@ -1382,15 +1418,16 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       instanceId: 'prov_bad_digest',
     };
     const badDigestInit = await boot.client.operations['config.read']({ key: badDigestKey });
-    const badDigestRev = await boot.client.operations['config.apply']({
-      key: badDigestKey,
-      expectedRevisionId: badDigestInit.currentRevisionId,
-      text: vaultKeyProviderText('prov_bad_digest', 'Bad Digest Provider', fourthKey.secretRef),
-      remove: false,
-      reason: 'Create provider for digest mismatch check',
-      requestId: randomUUID(),
-      targetGeneration: badDigestInit.targetGeneration,
-    });
+    const badDigestRev = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: badDigestKey,
+        expectedReadSet: badDigestInit.readSet,
+        text: vaultKeyProviderText('prov_bad_digest', 'Bad Digest Provider', fourthKey.secretRef),
+        remove: false,
+        reason: 'Create provider for digest mismatch check',
+        requestId: randomUUID(),
+      })
+    );
     const intentionalBadDigest =
       'sha256:0000000000000000000000000000000000000000000000000000000000000000';
     tamperConfigRevisionDigest(
@@ -1534,15 +1571,16 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
 
     const createAndRead = async (key: ConfigEntityKey, displayName: string, secretRef: string) => {
       const init = await boot.client.operations['config.read']({ key });
-      const created = await boot.client.operations['config.apply']({
-        key,
-        expectedRevisionId: init.currentRevisionId,
-        text: vaultKeyProviderText(key.instanceId, displayName, secretRef),
-        remove: false,
-        reason: `Create ${key.instanceId}`,
-        requestId: randomUUID(),
-        targetGeneration: init.targetGeneration,
-      });
+      const created = await boot.client.operations['config.apply'](
+        await reviewConfigWrite(boot.client.operations, {
+          key,
+          expectedReadSet: init.readSet,
+          text: vaultKeyProviderText(key.instanceId, displayName, secretRef),
+          remove: false,
+          reason: `Create ${key.instanceId}`,
+          requestId: randomUUID(),
+        })
+      );
       const authorizedRead = await boot.client.operations['config.read']({ key });
       expect(authorizedRead.providerKeyBinding).toEqual({
         secretRef,
@@ -1608,12 +1646,11 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     try {
       const res = await boot.client.operations['config.apply']({
         key: removeDamagedProviderKey,
-        expectedRevisionId: removeDamaged.authorizedRead.currentRevisionId,
+        expectedReadSet: removeDamaged.authorizedRead.readSet,
         text: null,
         remove: true,
         reason: 'Attempt removal of matching-digest wrong provider_id body',
         requestId: badIdRemoveReqId,
-        targetGeneration: removeDamaged.authorizedRead.targetGeneration,
         expectedProviderKey: removeDamaged.authorizedRead.providerKeyBinding,
       });
       removeOutcome = { removed: true, externalErasure: res.externalErasure };
@@ -1716,16 +1753,17 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       materialVersion: 1,
     });
     const intactRemoved = ConfigApplyResponseSchema.parse(
-      await boot.client.operations['config.apply']({
-        key: intactProviderKey,
-        expectedRevisionId: intact.authorizedRead.currentRevisionId,
-        text: null,
-        remove: true,
-        reason: 'Remove intact control provider',
-        requestId: randomUUID(),
-        targetGeneration: intact.authorizedRead.targetGeneration,
-        expectedProviderKey: intact.authorizedRead.providerKeyBinding,
-      })
+      await boot.client.operations['config.apply'](
+        await reviewConfigWrite(boot.client.operations, {
+          key: intactProviderKey,
+          expectedReadSet: intact.authorizedRead.readSet,
+          text: null,
+          remove: true,
+          reason: 'Remove intact control provider',
+          requestId: randomUUID(),
+          expectedProviderKey: intact.authorizedRead.providerKeyBinding,
+        })
+      )
     );
     expect(intactRemoved.removed).toBe(true);
     expect(intactRemoved.externalErasure).toEqual({
@@ -1733,6 +1771,99 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       referenceId: intactKey.referenceId,
     });
     expect(await canOpenServerKey(boot.vault, intactKey.referenceId)).toBe(false);
+  });
+
+  it('keeps the authored route and withdraws the Provider key when external erasure is unknown', async () => {
+    const boot = await bootRealComposedCore('local');
+    const { referenceId, secretRef } = await storeServerKeyThroughOwner(boot);
+    const ops = boot.client.operations;
+    const key: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_erasure',
+    };
+    const initial = await ops['config.read']({ key });
+    await ops['config.apply'](
+      await reviewConfigWrite(ops, {
+        key,
+        expectedReadSet: initial.readSet,
+        text: vaultKeyProviderText(key.instanceId, 'Route Provider', secretRef),
+        remove: false,
+        reason: 'Bind the route Provider to its key.',
+        requestId: randomUUID(),
+      })
+    );
+    const gateway: ConfigEntityKey = { ...key, kind: 'gateway', instanceId: 'default' };
+    const base = await ops['config.read']({ key: gateway });
+    const route = { id: 'r1', providerProfileId: key.instanceId, providerModel: 'gpt-5' };
+    const candidate = {
+      key: gateway,
+      expectedRevisionId: base.currentRevisionId,
+      text: JSON.stringify({
+        schemaVersion: 1,
+        requiredFeatures: ['gateway.routing.v1'],
+        enabled: true,
+        logicalModels: [
+          {
+            id: 'core',
+            displayName: 'Core',
+            contextManagement: [{ type: 'compaction', compactThreshold: 120_000 }],
+            routes: [route],
+          },
+        ],
+      }),
+      remove: false,
+    };
+    const preview = await ops['config.validate'](candidate);
+    expect(preview.valid).toBe(true);
+    const published = await ops['config.apply']({
+      key: gateway,
+      text: candidate.text,
+      remove: false,
+      expectedReadSet: selectReviewedWriteReadSet(base.readSet, preview),
+      reason: 'Route Core through the bound Provider.',
+      requestId: randomUUID(),
+    });
+    const before = await ops['config.read']({ key });
+    expect(await canOpenServerKey(boot.vault, referenceId)).toBe(true);
+    const removal = await ops['config.validate']({
+      key,
+      expectedRevisionId: before.currentRevisionId,
+      text: null,
+      remove: true,
+    });
+    expect(removal.valid).toBe(true);
+    expect(removal.unavailableDependents).toEqual(['gateway.logicalModels.core.routes.r1']);
+    const erase = vi
+      .spyOn(boot.vault.backend(), 'erase')
+      .mockRejectedValueOnce(new Error('timeout'));
+    try {
+      const removed = await ops['config.apply']({
+        key,
+        expectedReadSet: selectReviewedWriteReadSet(before.readSet, removal),
+        expectedProviderKey: before.providerKeyBinding,
+        text: null,
+        remove: true,
+        reason: 'Retire the bound Provider.',
+        requestId: randomUUID(),
+      });
+      expect(removed.externalErasure).toEqual({ status: 'unknown', referenceId });
+      expect(await ops['config.read']({ key })).toMatchObject({
+        currentRevisionId: removed.revisionId,
+        selectedRevision: { removed: true },
+      });
+      expect(await canOpenServerKey(boot.vault, referenceId)).toBe(false);
+      expect(await ops['config.read']({ key: gateway })).toMatchObject({
+        currentRevisionId: published.revisionId,
+        document: { logicalModels: [{ id: 'core', routes: [route] }] },
+        readSet: {
+          dependencies: [{ kind: 'gateway-provider-route', status: 'retained-unavailable' }],
+        },
+      });
+    } finally {
+      erase.mockRestore();
+    }
   });
 
   it('binds config.read key version through real config.apply removal, refusing stale revision and completed rotation while withdrawing exact key once', async () => {
@@ -1750,40 +1881,53 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     };
 
     const initialRead = await boot.client.operations['config.read']({ key: providerKey });
-    const rev1 = await boot.client.operations['config.apply']({
-      key: providerKey,
-      expectedRevisionId: initialRead.currentRevisionId,
-      text: vaultKeyProviderText('prov_key_e2e', 'Bound Provider v1', secretRef),
-      remove: false,
-      reason: 'Create bound key provider rev 1',
-      requestId: randomUUID(),
-      targetGeneration: initialRead.targetGeneration,
-    });
+    const rev1 = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: providerKey,
+        expectedReadSet: initialRead.readSet,
+        text: vaultKeyProviderText('prov_key_e2e', 'Bound Provider v1', secretRef),
+        remove: false,
+        reason: 'Create bound key provider rev 1',
+        requestId: randomUUID(),
+      })
+    );
     const readRev1 = await boot.client.operations['config.read']({ key: providerKey });
 
-    const rev2 = await boot.client.operations['config.apply']({
+    const firstRemovalSet = await reviewConfigSet(boot.client.operations, {
       key: providerKey,
-      expectedRevisionId: readRev1.currentRevisionId,
-      text: vaultKeyProviderText('prov_key_e2e', 'Bound Provider v2', secretRef),
-      remove: false,
-      reason: 'Advance bound key provider to rev 2',
-      requestId: randomUUID(),
-      targetGeneration: readRev1.targetGeneration,
+      text: null,
+      remove: true,
+      expectedReadSet: readRev1.readSet,
     });
+    const rev2 = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: providerKey,
+        expectedReadSet: readRev1.readSet,
+        text: vaultKeyProviderText('prov_key_e2e', 'Bound Provider v2', secretRef),
+        remove: false,
+        reason: 'Advance bound key provider to rev 2',
+        requestId: randomUUID(),
+      })
+    );
     const readRev2V1 = await boot.client.operations['config.read']({ key: providerKey });
 
+    const secondRemovalSet = await reviewConfigSet(boot.client.operations, {
+      key: providerKey,
+      text: null,
+      remove: true,
+      expectedReadSet: readRev2V1.readSet,
+    });
     // 1. Stale revision (rev1) refusal using reviewed readRev1 pair+binding leaves head, Vault key, access, and receipt state intact.
     const staleRevReqId = randomUUID();
     let staleRevisionError: { readonly status?: unknown; readonly code?: unknown } | null = null;
     try {
       await boot.client.operations['config.apply']({
         key: providerKey,
-        expectedRevisionId: readRev1.currentRevisionId,
+        expectedReadSet: firstRemovalSet,
         text: null,
         remove: true,
         reason: 'Stale revision removal',
         requestId: staleRevReqId,
-        targetGeneration: readRev1.targetGeneration,
         ...(readRev1.providerKeyBinding
           ? { expectedProviderKey: readRev1.providerKeyBinding }
           : {}),
@@ -1828,7 +1972,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       })
     );
 
-    expect(staleRevisionError).toMatchObject({ status: 409, code: 'conflict' });
+    expect(staleRevisionError).toMatchObject({ status: 409, code: 'config_revision_conflict' });
     expect(headAfterStaleRev.currentRevisionId).toBe(rev2.revisionId);
     expect(headAfterStaleRev.selectedRevision?.removed).toBe(false);
     expect(vaultAfterStaleRev?.reference.status).toBe('active');
@@ -1877,12 +2021,11 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     await expect(
       boot.client.operations['config.apply']({
         key: providerKey,
-        expectedRevisionId: readRev2V1.currentRevisionId,
+        expectedReadSet: secondRemovalSet,
         text: null,
         remove: true,
         reason: 'Omit mandatory expectedProviderKey on vault-key removal',
         requestId: missingBindingReqId,
-        targetGeneration: readRev2V1.targetGeneration,
       })
     ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
 
@@ -1890,12 +2033,11 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     await expect(
       boot.client.operations['config.apply']({
         key: providerKey,
-        expectedRevisionId: readRev2V1.currentRevisionId,
+        expectedReadSet: secondRemovalSet,
         text: null,
         remove: true,
         reason: 'Removal with stale reviewed materialVersion v1 after rotation to v2',
         requestId: staleMatReqId,
-        targetGeneration: readRev2V1.targetGeneration,
         expectedProviderKey: readRev2V1.providerKeyBinding,
       })
     ).rejects.toMatchObject({ status: 409, code: 'conflict' });
@@ -1919,16 +2061,21 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       state: 'active',
       materialVersion: 2,
     });
+    const winningRemovalSet = await reviewConfigSet(boot.client.operations, {
+      key: providerKey,
+      text: null,
+      remove: true,
+      expectedReadSet: readRev2V2.readSet,
+    });
     const winningReqId = randomUUID();
     const removed = ConfigApplyResponseSchema.parse(
       await boot.client.operations['config.apply']({
         key: providerKey,
-        expectedRevisionId: readRev2V2.currentRevisionId,
+        expectedReadSet: winningRemovalSet,
         text: null,
         remove: true,
         reason: 'Winning removal with reviewed v2 key binding',
         requestId: winningReqId,
-        targetGeneration: readRev2V2.targetGeneration,
         expectedProviderKey: readRev2V2.providerKeyBinding,
       })
     );
@@ -2030,23 +2177,23 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       actorRef: boot.actorRef,
     });
     const readTombstone = await boot.client.operations['config.read']({ key: providerKey });
-    await boot.client.operations['config.apply']({
-      key: providerKey,
-      expectedRevisionId: readTombstone.currentRevisionId,
-      text: vaultKeyProviderText('prov_key_e2e', 'Recreated Provider', laterKey.secretRef),
-      remove: false,
-      reason: 'Recreate provider with fresh key',
-      requestId: randomUUID(),
-      targetGeneration: readTombstone.targetGeneration,
-    });
+    await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: providerKey,
+        expectedReadSet: readTombstone.readSet,
+        text: vaultKeyProviderText('prov_key_e2e', 'Recreated Provider', laterKey.secretRef),
+        remove: false,
+        reason: 'Recreate provider with fresh key',
+        requestId: randomUUID(),
+      })
+    );
     const replayed = await boot.client.operations['config.apply']({
       key: providerKey,
-      expectedRevisionId: readRev2V2.currentRevisionId,
+      expectedReadSet: winningRemovalSet,
       text: null,
       remove: true,
       reason: 'Winning removal with reviewed v2 key binding',
       requestId: winningReqId,
-      targetGeneration: readRev2V2.targetGeneration,
       expectedProviderKey: readRev2V2.providerKeyBinding,
     });
     expect(replayed.replayed).toBe(true);
@@ -2070,15 +2217,16 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       instanceId: 'prov_joined_rollback',
     };
     const initialRead = await boot.client.operations['config.read']({ key: providerKey });
-    const created = await boot.client.operations['config.apply']({
-      key: providerKey,
-      expectedRevisionId: initialRead.currentRevisionId,
-      text: vaultKeyProviderText('prov_joined_rollback', 'Joined Rollback Provider', secretRef),
-      remove: false,
-      reason: 'Create provider for joined Core tx rollback witness',
-      requestId: randomUUID(),
-      targetGeneration: initialRead.targetGeneration,
-    });
+    const created = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: providerKey,
+        expectedReadSet: initialRead.readSet,
+        text: vaultKeyProviderText('prov_joined_rollback', 'Joined Rollback Provider', secretRef),
+        remove: false,
+        reason: 'Create provider for joined Core tx rollback witness',
+        requestId: randomUUID(),
+      })
+    );
     const readActive = await boot.client.operations['config.read']({ key: providerKey });
     expect(readActive.providerKeyBinding).toEqual({
       secretRef,
@@ -2087,16 +2235,15 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     });
 
     const abortReqId = randomUUID();
-    const removeInput = {
+    const removeInput = await reviewConfigWrite(boot.client.operations, {
       key: providerKey,
-      expectedRevisionId: readActive.currentRevisionId,
+      expectedReadSet: readActive.readSet,
       text: null,
       remove: true,
       reason: 'Remove provider with simulated receipt insert abort',
       requestId: abortReqId,
-      targetGeneration: readActive.targetGeneration,
       expectedProviderKey: readActive.providerKeyBinding,
-    } as const;
+    });
     const triggerDb = new Database(coreDbPath(boot.dataRoot));
     try {
       // Trigger fires ONLY when tombstone revision, head, decision, Audit, Vault revocation,
@@ -2241,19 +2388,20 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       instanceId: 'prov_already_revoked',
     };
     const initialRead = await boot.client.operations['config.read']({ key: providerKey });
-    await boot.client.operations['config.apply']({
-      key: providerKey,
-      expectedRevisionId: initialRead.currentRevisionId,
-      text: vaultKeyProviderText(
-        'prov_already_revoked',
-        'Already Revoked Key Provider',
-        revokedBound.secretRef
-      ),
-      remove: false,
-      reason: 'Create provider before key revocation',
-      requestId: randomUUID(),
-      targetGeneration: initialRead.targetGeneration,
-    });
+    await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: providerKey,
+        expectedReadSet: initialRead.readSet,
+        text: vaultKeyProviderText(
+          'prov_already_revoked',
+          'Already Revoked Key Provider',
+          revokedBound.secretRef
+        ),
+        remove: false,
+        reason: 'Create provider before key revocation',
+        requestId: randomUUID(),
+      })
+    );
 
     await revokeVaultReferenceOffMain(boot.dataRoot, {
       referenceId: revokedBound.referenceId,
@@ -2286,16 +2434,17 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
 
     const removeReqId = randomUUID();
     const removed = ConfigApplyResponseSchema.parse(
-      await boot.client.operations['config.apply']({
-        key: providerKey,
-        expectedRevisionId: readRevoked.currentRevisionId,
-        text: null,
-        remove: true,
-        reason: 'Remove selected already-revoked provider profile',
-        requestId: removeReqId,
-        targetGeneration: readRevoked.targetGeneration,
-        expectedProviderKey: readRevoked.providerKeyBinding,
-      })
+      await boot.client.operations['config.apply'](
+        await reviewConfigWrite(boot.client.operations, {
+          key: providerKey,
+          expectedReadSet: readRevoked.readSet,
+          text: null,
+          remove: true,
+          reason: 'Remove selected already-revoked provider profile',
+          requestId: removeReqId,
+          expectedProviderKey: readRevoked.providerKeyBinding,
+        })
+      )
     );
     expect(removed.removed).toBe(true);
     expect(removed.externalErasure).toBeUndefined();
@@ -2329,19 +2478,20 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       instanceId: 'prov_proved_absent',
     };
     const initialRead = await boot.client.operations['config.read']({ key: providerKey });
-    await boot.client.operations['config.apply']({
-      key: providerKey,
-      expectedRevisionId: initialRead.currentRevisionId,
-      text: vaultKeyProviderText(
-        'prov_proved_absent',
-        'Proved Absent Key Provider',
-        initiallyBound.secretRef
-      ),
-      remove: false,
-      reason: 'Create provider before simulating clean Vault absence',
-      requestId: randomUUID(),
-      targetGeneration: initialRead.targetGeneration,
-    });
+    await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: providerKey,
+        expectedReadSet: initialRead.readSet,
+        text: vaultKeyProviderText(
+          'prov_proved_absent',
+          'Proved Absent Key Provider',
+          initiallyBound.secretRef
+        ),
+        remove: false,
+        reason: 'Create provider before simulating clean Vault absence',
+        requestId: randomUUID(),
+      })
+    );
 
     // Cleanly remove both Vault rows and backend material to prove absent state.
     const cleanAbsentDb = new Database(coreDbPath(boot.dataRoot));
@@ -2369,34 +2519,36 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     // Stale active binding refuses 409 conflict with zero effects.
     const staleAbsentReqId = randomUUID();
     await expect(
-      boot.client.operations['config.apply']({
-        key: providerKey,
-        expectedRevisionId: readAbsent.currentRevisionId,
-        text: null,
-        remove: true,
-        reason: 'Refuse stale active binding against proved-absent key',
-        requestId: staleAbsentReqId,
-        targetGeneration: readAbsent.targetGeneration,
-        expectedProviderKey: {
-          secretRef: initiallyBound.secretRef,
-          state: 'active',
-          materialVersion: 1,
-        },
-      })
+      boot.client.operations['config.apply'](
+        await reviewConfigWrite(boot.client.operations, {
+          key: providerKey,
+          expectedReadSet: readAbsent.readSet,
+          text: null,
+          remove: true,
+          reason: 'Refuse stale active binding against proved-absent key',
+          requestId: staleAbsentReqId,
+          expectedProviderKey: {
+            secretRef: initiallyBound.secretRef,
+            state: 'active',
+            materialVersion: 1,
+          },
+        })
+      )
     ).rejects.toMatchObject({ status: 409, code: 'conflict' });
 
     const removeReqId = randomUUID();
     const removed = ConfigApplyResponseSchema.parse(
-      await boot.client.operations['config.apply']({
-        key: providerKey,
-        expectedRevisionId: readAbsent.currentRevisionId,
-        text: null,
-        remove: true,
-        reason: 'Remove selected proved-absent provider profile',
-        requestId: removeReqId,
-        targetGeneration: readAbsent.targetGeneration,
-        expectedProviderKey: readAbsent.providerKeyBinding,
-      })
+      await boot.client.operations['config.apply'](
+        await reviewConfigWrite(boot.client.operations, {
+          key: providerKey,
+          expectedReadSet: readAbsent.readSet,
+          text: null,
+          remove: true,
+          reason: 'Remove selected proved-absent provider profile',
+          requestId: removeReqId,
+          expectedProviderKey: readAbsent.providerKeyBinding,
+        })
+      )
     );
     expect(removed.removed).toBe(true);
     expect(removed.externalErasure).toBeUndefined();
@@ -2455,12 +2607,11 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     try {
       const created = await boot.client.operations['config.apply']({
         key: providerKey,
-        expectedRevisionId: initialRead.currentRevisionId,
+        expectedReadSet: initialRead.readSet,
         text: vaultKeyProviderText('prov_wrong_kind', 'Wrong Kind Provider', wrongKind.secretRef),
         remove: false,
         reason: 'Attempt binding non-provider api-key reference',
         requestId: wrongKindReqId,
-        targetGeneration: initialRead.targetGeneration,
       });
       createOutcome = { accepted: true, revisionPresent: Boolean(created.revisionId) };
     } catch (error) {
@@ -2536,19 +2687,20 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       instanceId: 'prov_damaged_material',
     };
     const initialRead = await boot.client.operations['config.read']({ key: providerKey });
-    const created = await boot.client.operations['config.apply']({
-      key: providerKey,
-      expectedRevisionId: initialRead.currentRevisionId,
-      text: vaultKeyProviderText(
-        'prov_damaged_material',
-        'Damaged Material Provider',
-        damaged.secretRef
-      ),
-      remove: false,
-      reason: 'Create provider before simulating missing vault_material',
-      requestId: randomUUID(),
-      targetGeneration: initialRead.targetGeneration,
-    });
+    const created = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: providerKey,
+        expectedReadSet: initialRead.readSet,
+        text: vaultKeyProviderText(
+          'prov_damaged_material',
+          'Damaged Material Provider',
+          damaged.secretRef
+        ),
+        remove: false,
+        reason: 'Create provider before simulating missing vault_material',
+        requestId: randomUUID(),
+      })
+    );
 
     // Capture authorized post-create read BEFORE simulating Vault damage and prove active binding.
     const readBeforeDamage = await boot.client.operations['config.read']({ key: providerKey });
@@ -2588,12 +2740,11 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     try {
       const removed = await boot.client.operations['config.apply']({
         key: providerKey,
-        expectedRevisionId: readBeforeDamage.currentRevisionId,
+        expectedReadSet: readBeforeDamage.readSet,
         text: null,
         remove: true,
         reason: 'Attempt removal with damaged active Vault state',
         requestId: damagedRemoveReqId,
-        targetGeneration: readBeforeDamage.targetGeneration,
         expectedProviderKey: readBeforeDamage.providerKeyBinding,
       });
       removeOutcome = { removed: true, revisionPresent: Boolean(removed.revisionId) };
@@ -2661,6 +2812,91 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     }
   });
 
+  it('requires account deletion to remove a subscription with a live observation', async () => {
+    const boot = await bootRealComposedCore();
+    const ops = boot.client.operations;
+    const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'managed' } as const;
+    const key = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'subscription',
+      instanceId: formatSubscriptionInstanceId(pair.subscriptionProviderId, pair.accountSlotId),
+    } as const;
+    const expectedReadSet = (await ops['config.read']({ key })).readSet;
+    await ops['provider-subscription.account-create']({ ...pair, expectedReadSet });
+    const { readSet } = await ops['config.read']({ key });
+    const removal = { key, remove: true, text: null } as const;
+    await expect(
+      ops['config.apply']({
+        ...removal,
+        expectedReadSet: readSet,
+        requestId: randomUUID(),
+        reason: 'Remove account outside the account owner',
+      })
+    ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+    expect(
+      (await ops['config.validate']({ ...removal, expectedRevisionId: readSet.expectedRevision }))
+        .valid
+    ).toBe(false);
+    const provider = { subscriptionProviderId: pair.subscriptionProviderId };
+    const { accounts } = await ops['provider-subscription.account-list'](provider);
+    const account = accounts.find((item) => item.accountSlotId === pair.accountSlotId);
+    expect(account?.readSet).toEqual(readSet);
+    await ops['provider-subscription.account-delete']({
+      ...pair,
+      expectedReadSet: account!.readSet,
+    });
+    expect((await ops['config.read']({ key })).selectedRevision?.removed).toBe(true);
+  });
+
+  it('refuses a held Provider edit after a removed local backend is recreated and removed again', async () => {
+    const {
+      client: { operations: ops },
+    } = await bootRealComposedCore();
+    const scope = { scopeKind: 'server', ownerId: 'server' } as const;
+    const backend = { ...scope, kind: 'local-ai', instanceId: 'llama-cpp' } as const;
+    const provider = { ...scope, kind: 'provider', instanceId: 'local_review' } as const;
+    const backendText = JSON.stringify({
+      schemaVersion: 1,
+      backendId: backend.instanceId,
+      enabled: true,
+      selectedModelId: 'qwen-local',
+      threads: 4,
+      licenseAcceptance: { acceptedAt: new Date().toISOString(), modelId: 'qwen-local' },
+    });
+    const profile = {
+      schemaVersion: 2,
+      id: provider.instanceId,
+      kind: 'local',
+      displayName: 'Local',
+      models: ['qwen-local'],
+      credentialSource: { kind: 'local-backend', backendId: backend.instanceId },
+    };
+    async function review(key: typeof provider | typeof backend, text: string | null) {
+      return reviewConfigWrite(ops, {
+        key,
+        text,
+        remove: text === null,
+        expectedReadSet: (await ops['config.read']({ key })).readSet,
+        requestId: randomUUID(),
+        reason: 'Review local backend dependency',
+      });
+    }
+    await ops['config.apply'](await review(backend, backendText));
+    await ops['config.apply'](await review(provider, JSON.stringify(profile)));
+    await ops['config.apply'](await review(backend, null));
+    const held = await review(provider, JSON.stringify({ ...profile, displayName: 'Renamed' }));
+    await ops['config.apply'](await review(backend, backendText));
+    await ops['config.apply'](await review(backend, null));
+    await expect(ops['config.apply'](held)).rejects.toMatchObject({
+      status: 409,
+      code: 'config_read_set_conflict',
+    });
+    expect((await ops['config.read']({ key: provider })).readSet.expectedRevision).toBe(
+      held.expectedReadSet.expectedRevision
+    );
+  });
+
   it('refuses absent key on create and leaves subscription and local-backend profiles separate', async () => {
     const boot = await bootRealComposedCore('local');
 
@@ -2678,14 +2914,13 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     await expect(
       boot.client.operations['config.apply']({
         key: absentKey,
-        expectedRevisionId: absentRead.currentRevisionId,
+        expectedReadSet: absentRead.readSet,
         text: vaultKeyProviderText('prov_absent_create', 'Absent Key', `vault://${absentRefId}`),
         remove: false,
         reason: 'Refuse absent key on create',
         requestId: absentReqId,
-        targetGeneration: absentRead.targetGeneration,
       })
-    ).rejects.toMatchObject({ status: 409, code: 'conflict' });
+    ).rejects.toMatchObject({ status: 409, code: 'config_dependency_unavailable' });
     const absentAfter = await boot.client.operations['config.read']({ key: absentKey });
     expect(absentAfter.currentRevisionId).toBeNull();
     const absentCheckDb = new Database(coreDbPath(boot.dataRoot), { readonly: true });
@@ -2731,6 +2966,7 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
     );
     const subNowIso = new Date().toISOString();
     await createSubscriptionAccountOffMain(boot.dataRoot, {
+      expectedReadSet: await readSubscriptionBase(boot.dataRoot, pair),
       subscriptionProviderId: pair.subscriptionProviderId,
       accountSlotId: pair.accountSlotId,
       nowIso: subNowIso,
@@ -2771,44 +3007,46 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       instanceId: 'prov_sub_separate',
     };
     const subProvInitial = await boot.client.operations['config.read']({ key: subProvKey });
-    await boot.client.operations['config.apply']({
-      key: subProvKey,
-      expectedRevisionId: subProvInitial.currentRevisionId,
-      text: JSON.stringify(
-        {
-          schemaVersion: 2,
-          id: 'prov_sub_separate',
-          kind: 'oauth',
-          vendor: 'openai-codex',
-          displayName: 'Subscription Provider',
-          models: ['gpt-5-codex'],
-          credentialSource: {
-            kind: 'subscription',
-            subscriptionProviderId: pair.subscriptionProviderId,
-            accountSlotId: pair.accountSlotId,
+    await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: subProvKey,
+        expectedReadSet: subProvInitial.readSet,
+        text: JSON.stringify(
+          {
+            schemaVersion: 2,
+            id: 'prov_sub_separate',
+            kind: 'oauth',
+            vendor: 'openai-codex',
+            displayName: 'Subscription Provider',
+            models: ['gpt-5-codex'],
+            credentialSource: {
+              kind: 'subscription',
+              subscriptionProviderId: pair.subscriptionProviderId,
+              accountSlotId: pair.accountSlotId,
+            },
           },
-        },
-        null,
-        2
-      ),
-      remove: false,
-      reason: 'Create subscription provider',
-      requestId: randomUUID(),
-      targetGeneration: subProvInitial.targetGeneration,
-    });
+          null,
+          2
+        ),
+        remove: false,
+        reason: 'Create subscription provider',
+        requestId: randomUUID(),
+      })
+    );
     const subProvRead = await boot.client.operations['config.read']({ key: subProvKey });
     expect(subProvRead.providerKeyBinding).toBeUndefined();
 
     const subProvRemoved = ConfigApplyResponseSchema.parse(
-      await boot.client.operations['config.apply']({
-        key: subProvKey,
-        expectedRevisionId: subProvRead.currentRevisionId,
-        text: null,
-        remove: true,
-        reason: 'Remove subscription provider',
-        requestId: randomUUID(),
-        targetGeneration: subProvRead.targetGeneration,
-      })
+      await boot.client.operations['config.apply'](
+        await reviewConfigWrite(boot.client.operations, {
+          key: subProvKey,
+          expectedReadSet: subProvRead.readSet,
+          text: null,
+          remove: true,
+          reason: 'Remove subscription provider',
+          requestId: randomUUID(),
+        })
+      )
     );
     expect(subProvRemoved.removed).toBe(true);
     expect(subProvRemoved.externalErasure).toBeUndefined();
@@ -2837,29 +3075,30 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       instanceId: 'llama-cpp',
     };
     const localAiInitial = await boot.client.operations['config.read']({ key: localAiKey });
-    await boot.client.operations['config.apply']({
-      key: localAiKey,
-      expectedRevisionId: localAiInitial.currentRevisionId,
-      text: JSON.stringify(
-        {
-          schemaVersion: 1,
-          backendId: 'llama-cpp',
-          enabled: true,
-          selectedModelId: 'qwen-local',
-          threads: 4,
-          licenseAcceptance: {
-            acceptedAt: new Date().toISOString(),
-            modelId: 'qwen-local',
+    await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: localAiKey,
+        expectedReadSet: localAiInitial.readSet,
+        text: JSON.stringify(
+          {
+            schemaVersion: 1,
+            backendId: 'llama-cpp',
+            enabled: true,
+            selectedModelId: 'qwen-local',
+            threads: 4,
+            licenseAcceptance: {
+              acceptedAt: new Date().toISOString(),
+              modelId: 'qwen-local',
+            },
           },
-        },
-        null,
-        2
-      ),
-      remove: false,
-      reason: 'Create local-ai backend',
-      requestId: randomUUID(),
-      targetGeneration: localAiInitial.targetGeneration,
-    });
+          null,
+          2
+        ),
+        remove: false,
+        reason: 'Create local-ai backend',
+        requestId: randomUUID(),
+      })
+    );
 
     const localProvKey: ConfigEntityKey = {
       scopeKind: 'server',
@@ -2868,42 +3107,44 @@ describe('Decision 9022 real composed CoreClient end-to-end controls', () => {
       instanceId: 'prov_local_separate',
     };
     const localProvInitial = await boot.client.operations['config.read']({ key: localProvKey });
-    await boot.client.operations['config.apply']({
-      key: localProvKey,
-      expectedRevisionId: localProvInitial.currentRevisionId,
-      text: JSON.stringify(
-        {
-          schemaVersion: 2,
-          id: 'prov_local_separate',
-          kind: 'local',
-          displayName: 'Local Backend Provider',
-          models: ['qwen-local'],
-          credentialSource: {
-            kind: 'local-backend',
-            backendId: 'llama-cpp',
+    await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        key: localProvKey,
+        expectedReadSet: localProvInitial.readSet,
+        text: JSON.stringify(
+          {
+            schemaVersion: 2,
+            id: 'prov_local_separate',
+            kind: 'local',
+            displayName: 'Local Backend Provider',
+            models: ['qwen-local'],
+            credentialSource: {
+              kind: 'local-backend',
+              backendId: 'llama-cpp',
+            },
           },
-        },
-        null,
-        2
-      ),
-      remove: false,
-      reason: 'Create local-backend provider',
-      requestId: randomUUID(),
-      targetGeneration: localProvInitial.targetGeneration,
-    });
+          null,
+          2
+        ),
+        remove: false,
+        reason: 'Create local-backend provider',
+        requestId: randomUUID(),
+      })
+    );
     const localProvRead = await boot.client.operations['config.read']({ key: localProvKey });
     expect(localProvRead.providerKeyBinding).toBeUndefined();
 
     const localProvRemoved = ConfigApplyResponseSchema.parse(
-      await boot.client.operations['config.apply']({
-        key: localProvKey,
-        expectedRevisionId: localProvRead.currentRevisionId,
-        text: null,
-        remove: true,
-        reason: 'Remove local-backend provider',
-        requestId: randomUUID(),
-        targetGeneration: localProvRead.targetGeneration,
-      })
+      await boot.client.operations['config.apply'](
+        await reviewConfigWrite(boot.client.operations, {
+          key: localProvKey,
+          expectedReadSet: localProvRead.readSet,
+          text: null,
+          remove: true,
+          reason: 'Remove local-backend provider',
+          requestId: randomUUID(),
+        })
+      )
     );
     expect(localProvRemoved.removed).toBe(true);
     expect(localProvRemoved.externalErasure).toBeUndefined();
@@ -3031,6 +3272,115 @@ describe('Atomic initial provider creation with Vault API key', () => {
     }
   }
 
+  /** Non-vacuous persisted-row secret check: requires exact revision, body, decision, Audit, and receipt rows before checking negative substrings. */
+  function expectNonVacuousPersistedSecretFree(
+    dataRoot: string,
+    args: {
+      readonly providerId: string;
+      readonly revisionId: string;
+      readonly decisionId: string;
+      readonly auditEventId: string;
+      readonly requestId: string;
+      readonly secret: string;
+      readonly secretSha256: string;
+    }
+  ): void {
+    const checkDb = new Database(coreDbPath(dataRoot), { readonly: true });
+    try {
+      const revisions = checkDb
+        .prepare(`SELECT * FROM config_revisions WHERE instance_id = ? AND revision_id = ?`)
+        .all(args.providerId, args.revisionId);
+      const bodies = checkDb
+        .prepare(`SELECT * FROM config_provider_bodies WHERE provider_id = ? AND revision_id = ?`)
+        .all(args.providerId, args.revisionId);
+      const decisions = checkDb
+        .prepare(`SELECT * FROM permission_decisions WHERE decision_id = ?`)
+        .all(args.decisionId);
+      const audits = checkDb
+        .prepare(`SELECT * FROM audit_events WHERE audit_event_id = ?`)
+        .all(args.auditEventId);
+      const receipts = checkDb
+        .prepare(`SELECT * FROM idempotency_requests WHERE request_id = ?`)
+        .all(args.requestId);
+      expect(revisions).toHaveLength(1);
+      expect(bodies).toHaveLength(1);
+      expect(decisions).toHaveLength(1);
+      expect(audits).toHaveLength(1);
+      expect(receipts).toHaveLength(1);
+      const persistedDump = JSON.stringify({ revisions, bodies, decisions, audits, receipts });
+      expect(persistedDump).not.toContain(args.secret);
+      expect(persistedDump).not.toContain(args.secretSha256);
+    } finally {
+      checkDb.close();
+    }
+  }
+
+  interface ZeroWriteEffectSnapshot {
+    readonly headRevisionId: string | null;
+    readonly revisionCount: number;
+    readonly decisionCount: number;
+    readonly auditCount: number;
+    readonly receiptCount: number;
+  }
+
+  function snapshotConfigWriteCounts(
+    dataRoot: string,
+    providerId: string
+  ): ZeroWriteEffectSnapshot {
+    const checkDb = new Database(coreDbPath(dataRoot), { readonly: true });
+    try {
+      const head = checkDb
+        .prepare(
+          `SELECT revision_id FROM config_heads WHERE scope_kind = 'server' AND owner_id = 'server' AND kind = 'provider' AND instance_id = ?`
+        )
+        .get(providerId) as { revision_id: string | null } | undefined;
+      const rev = checkDb
+        .prepare(`SELECT COUNT(*) AS count FROM config_revisions WHERE instance_id = ?`)
+        .get(providerId) as { count: number };
+      const dec = checkDb.prepare(`SELECT COUNT(*) AS count FROM permission_decisions`).get() as {
+        count: number;
+      };
+      const aud = checkDb.prepare(`SELECT COUNT(*) AS count FROM audit_events`).get() as {
+        count: number;
+      };
+      const rec = checkDb.prepare(`SELECT COUNT(*) AS count FROM idempotency_requests`).get() as {
+        count: number;
+      };
+      return {
+        headRevisionId: head?.revision_id ?? null,
+        revisionCount: rev.count,
+        decisionCount: dec.count,
+        auditCount: aud.count,
+        receiptCount: rec.count,
+      };
+    } finally {
+      checkDb.close();
+    }
+  }
+
+  async function expectZeroConfigWriteEffects(
+    dataRoot: string,
+    providerId: string,
+    before: ZeroWriteEffectSnapshot,
+    args: { readonly requestId: string; readonly candidateVaultRefId?: string }
+  ): Promise<void> {
+    expect(snapshotConfigWriteCounts(dataRoot, providerId)).toEqual(before);
+    const checkDb = new Database(coreDbPath(dataRoot), { readonly: true });
+    try {
+      const receipts = checkDb
+        .prepare(`SELECT * FROM idempotency_requests WHERE request_id = ?`)
+        .all(args.requestId);
+      expect(receipts).toHaveLength(0);
+    } finally {
+      checkDb.close();
+    }
+    if (args.candidateVaultRefId !== undefined) {
+      expect(
+        await readVaultItem(dataRoot, { ownerScope: 'server' }, args.candidateVaultRefId)
+      ).toBeUndefined();
+    }
+  }
+
   it('creates a new key-backed provider and its Vault API key atomically on a fresh Server, proves usable and secret-free evidence, and supports rotation and removal', async () => {
     const boot = await bootRealComposedCore('server');
     const bootstrap = await ensureServerBootstrapTokenForStartup({ dataRoot: boot.dataRoot });
@@ -3092,8 +3442,11 @@ describe('Atomic initial provider creation with Vault API key', () => {
           body: JSON.stringify({
             requestId: unauthReqId,
             key: providerKey,
-            targetGeneration: `sha256:${'a'.repeat(64)}`,
-            expectedRevisionId: null,
+            expectedReadSet: {
+              expectedRevision: null,
+              targetGeneration: `sha256:${'a'.repeat(64)}`,
+              dependencies: [],
+            },
             text: vaultKeyProviderText('prov_fresh_server', 'Fresh OpenAI', secretRef),
             remove: false,
             reason: 'Unauthenticated initial provider create',
@@ -3125,8 +3478,11 @@ describe('Atomic initial provider creation with Vault API key', () => {
         await rawAdminTokenClient.operations['config.apply']({
           requestId: bearerReqId,
           key: providerKey,
-          targetGeneration: `sha256:${'a'.repeat(64)}`,
-          expectedRevisionId: null,
+          expectedReadSet: {
+            expectedRevision: null,
+            targetGeneration: `sha256:${'a'.repeat(64)}`,
+            dependencies: [],
+          },
           text: vaultKeyProviderText('prov_fresh_server', 'Fresh OpenAI', secretRef),
           remove: false,
           reason: 'Raw server-admin token cannot publish provider supply',
@@ -3162,16 +3518,17 @@ describe('Atomic initial provider creation with Vault API key', () => {
     const createReqId = randomUUID();
     const appliedObserved = await observeEmittedLogs(async () =>
       ConfigApplyResponseSchema.parse(
-        await adminClient.operations['config.apply']({
-          requestId: createReqId,
-          key: providerKey,
-          targetGeneration: beforeRead.targetGeneration,
-          expectedRevisionId: null,
-          text: vaultKeyProviderText('prov_fresh_server', 'Fresh OpenAI', secretRef),
-          remove: false,
-          reason: 'Add initial OpenAI provider with API key',
-          initialProviderApiKey: initialApiKey,
-        })
+        await adminClient.operations['config.apply'](
+          await reviewConfigWrite(adminClient.operations, {
+            requestId: createReqId,
+            key: providerKey,
+            expectedReadSet: beforeRead.readSet,
+            text: vaultKeyProviderText('prov_fresh_server', 'Fresh OpenAI', secretRef),
+            remove: false,
+            reason: 'Add initial OpenAI provider with API key',
+            initialProviderApiKey: initialApiKey,
+          })
+        )
       )
     );
     const applied = appliedObserved.result;
@@ -3215,34 +3572,15 @@ describe('Atomic initial provider creation with Vault API key', () => {
     expect(boot.vault.backend().knownSecrets().get(referenceId)?.refusal).toBeNull();
 
     // Persisted config, decision, Audit, and receipt records carry zero secret material or key digest.
-    const checkDb = new Database(coreDbPath(boot.dataRoot), { readonly: true });
-    try {
-      const revisions = checkDb
-        .prepare(`SELECT * FROM config_revisions WHERE instance_id = ?`)
-        .all('prov_fresh_server');
-      const bodies = checkDb
-        .prepare(`SELECT * FROM config_provider_bodies WHERE provider_id = ?`)
-        .all('prov_fresh_server');
-      const decisions = checkDb
-        .prepare(`SELECT * FROM permission_decisions WHERE decision_id = ?`)
-        .all(applied.decisionId);
-      const audits = checkDb
-        .prepare(`SELECT * FROM audit_events WHERE audit_event_id = ?`)
-        .all(applied.auditEventId);
-      const receipts = checkDb
-        .prepare(`SELECT * FROM idempotency_requests WHERE request_id = ?`)
-        .all(createReqId);
-      expect(revisions).toHaveLength(1);
-      expect(bodies).toHaveLength(1);
-      expect(decisions).toHaveLength(1);
-      expect(audits).toHaveLength(1);
-      expect(receipts).toHaveLength(1);
-      const persistedDump = JSON.stringify({ revisions, bodies, decisions, audits, receipts });
-      expect(persistedDump).not.toContain(initialApiKey);
-      expect(persistedDump).not.toContain(initialKeySha256);
-    } finally {
-      checkDb.close();
-    }
+    expectNonVacuousPersistedSecretFree(boot.dataRoot, {
+      providerId: 'prov_fresh_server',
+      revisionId: applied.revisionId,
+      decisionId: applied.decisionId,
+      auditEventId: applied.auditEventId,
+      requestId: createReqId,
+      secret: initialApiKey,
+      secretSha256: initialKeySha256,
+    });
 
     // Normal rotation through vault.provider-api-key-set and atomic removal through config.apply keep working.
     const rotatedKey = `prov-rotated-material-${randomUUID()}`;
@@ -3269,16 +3607,17 @@ describe('Atomic initial provider creation with Vault API key', () => {
     if (openedV2 instanceof Uint8Array) openedV2.fill(0);
 
     const removed = ConfigApplyResponseSchema.parse(
-      await adminClient.operations['config.apply']({
-        requestId: randomUUID(),
-        key: providerKey,
-        targetGeneration: postRotateRead.targetGeneration,
-        expectedRevisionId: postRotateRead.currentRevisionId,
-        text: null,
-        remove: true,
-        reason: 'Remove freshly provisioned provider after rotation',
-        expectedProviderKey: postRotateRead.providerKeyBinding,
-      })
+      await adminClient.operations['config.apply'](
+        await reviewConfigWrite(adminClient.operations, {
+          requestId: randomUUID(),
+          key: providerKey,
+          expectedReadSet: postRotateRead.readSet,
+          text: null,
+          remove: true,
+          reason: 'Remove freshly provisioned provider after rotation',
+          expectedProviderKey: postRotateRead.providerKeyBinding,
+        })
+      )
     );
     expect(removed.removed).toBe(true);
     expect(removed.externalErasure).toEqual({ status: 'confirmed', referenceId });
@@ -3291,8 +3630,11 @@ describe('Atomic initial provider creation with Vault API key', () => {
       ConfigApplyRequestSchema.safeParse({
         requestId: randomUUID(),
         key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'p1' },
-        targetGeneration: `sha256:${'a'.repeat(64)}`,
-        expectedRevisionId: null,
+        expectedReadSet: {
+          expectedRevision: null,
+          targetGeneration: `sha256:${'a'.repeat(64)}`,
+          dependencies: [],
+        },
         text: '{}',
         remove: false,
         reason: 'Empty key rejected',
@@ -3303,8 +3645,11 @@ describe('Atomic initial provider creation with Vault API key', () => {
       ConfigApplyRequestSchema.safeParse({
         requestId: randomUUID(),
         key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'p1' },
-        targetGeneration: `sha256:${'a'.repeat(64)}`,
-        expectedRevisionId: null,
+        expectedReadSet: {
+          expectedRevision: null,
+          targetGeneration: `sha256:${'a'.repeat(64)}`,
+          dependencies: [],
+        },
         text: '{}',
         remove: false,
         reason: 'Oversized key rejected',
@@ -3352,8 +3697,7 @@ describe('Atomic initial provider creation with Vault API key', () => {
       boot.client.operations['config.apply']({
         requestId: randomUUID(),
         key: gwKey,
-        targetGeneration: gwRead.targetGeneration,
-        expectedRevisionId: gwRead.currentRevisionId,
+        expectedReadSet: gwRead.readSet,
         text: JSON.stringify(gwRead.document),
         remove: false,
         reason: 'Reject non-provider kind',
@@ -3366,8 +3710,7 @@ describe('Atomic initial provider creation with Vault API key', () => {
       boot.client.operations['config.apply']({
         requestId: randomUUID(),
         key: provKey,
-        targetGeneration: provRead.targetGeneration,
-        expectedRevisionId: null,
+        expectedReadSet: provRead.readSet,
         text: JSON.stringify({
           schemaVersion: 2,
           id: 'prov_guard_target',
@@ -3387,8 +3730,7 @@ describe('Atomic initial provider creation with Vault API key', () => {
       boot.client.operations['config.apply']({
         requestId: randomUUID(),
         key: provKey,
-        targetGeneration: provRead.targetGeneration,
-        expectedRevisionId: null,
+        expectedReadSet: provRead.readSet,
         text: null,
         remove: true,
         reason: 'Reject remove with initial key',
@@ -3403,8 +3745,7 @@ describe('Atomic initial provider creation with Vault API key', () => {
       boot.client.operations['config.apply']({
         requestId: lockedReqId,
         key: provKey,
-        targetGeneration: provRead.targetGeneration,
-        expectedRevisionId: null,
+        expectedReadSet: provRead.readSet,
         text: vaultKeyProviderText('prov_guard_target', 'Locked Vault', secretRef),
         remove: false,
         reason: 'Locked vault must refuse',
@@ -3423,23 +3764,23 @@ describe('Atomic initial provider creation with Vault API key', () => {
 
     // Unlock, create once, then prove non-null expectedRevisionId replace refuses 400 invalid_request.
     await boot.vault.unlock({ masterKey: boot.masterKey });
-    const created = await boot.client.operations['config.apply']({
-      requestId: randomUUID(),
-      key: provKey,
-      targetGeneration: provRead.targetGeneration,
-      expectedRevisionId: null,
-      text: vaultKeyProviderText('prov_guard_target', 'Created Once', secretRef),
-      remove: false,
-      reason: 'Create once',
-      initialProviderApiKey: 'first-valid-secret',
-    });
+    const created = await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        requestId: randomUUID(),
+        key: provKey,
+        expectedReadSet: provRead.readSet,
+        text: vaultKeyProviderText('prov_guard_target', 'Created Once', secretRef),
+        remove: false,
+        reason: 'Create once',
+        initialProviderApiKey: 'first-valid-secret',
+      })
+    );
     const nextRefId = allocateEntityId('vault');
     await expect(
       boot.client.operations['config.apply']({
         requestId: randomUUID(),
         key: provKey,
-        targetGeneration: provRead.targetGeneration,
-        expectedRevisionId: created.revisionId,
+        expectedReadSet: created.readSet!,
         text: vaultKeyProviderText('prov_guard_target', 'Attempt Replace', `vault://${nextRefId}`),
         remove: false,
         reason: 'Reject update with initialProviderApiKey',
@@ -3469,13 +3810,12 @@ describe('Atomic initial provider creation with Vault API key', () => {
       boot.client.operations['config.apply']({
         requestId: keylessReqId,
         key: provKey,
-        targetGeneration: initialRead.targetGeneration,
-        expectedRevisionId: null,
+        expectedReadSet: initialRead.readSet,
         text: vaultKeyProviderText('prov_atomic_conflict', 'Keyless', `vault://${keylessRefId}`),
         remove: false,
         reason: 'Keyless create stays refused',
       })
-    ).rejects.toMatchObject({ status: 409, code: 'conflict' });
+    ).rejects.toMatchObject({ status: 409, code: 'config_dependency_unavailable' });
     expect(
       countSideEffects(boot.dataRoot, 'prov_atomic_conflict', keylessRefId, keylessReqId)
     ).toEqual({
@@ -3491,18 +3831,36 @@ describe('Atomic initial provider creation with Vault API key', () => {
     // 2. Stale targetGeneration refuses 409 conflict with zero effects.
     const staleGenRefId = allocateEntityId('vault');
     const staleGenReqId = randomUUID();
+    const staleText = vaultKeyProviderText(
+      'prov_atomic_conflict',
+      'Stale Gen',
+      `vault://${staleGenRefId}`
+    );
+    const held = await reviewConfigSet(boot.client.operations, {
+      key: provKey,
+      text: staleText,
+      remove: false,
+      expectedReadSet: initialRead.readSet,
+    });
+    expect(held.dependencies).toEqual([
+      {
+        kind: 'provider-vault-key',
+        target: `vault://${staleGenRefId}`,
+        status: 'initial-provision',
+        detail: 'v1',
+      },
+    ]);
     await expect(
       boot.client.operations['config.apply']({
         requestId: staleGenReqId,
         key: provKey,
-        targetGeneration: `sha256:${'f'.repeat(64)}`,
-        expectedRevisionId: null,
-        text: vaultKeyProviderText('prov_atomic_conflict', 'Stale Gen', `vault://${staleGenRefId}`),
+        expectedReadSet: { ...held, targetGeneration: `sha256:${'f'.repeat(64)}` },
+        text: staleText,
         remove: false,
         reason: 'Stale generation conflict',
         initialProviderApiKey: 'stale-gen-secret',
       })
-    ).rejects.toMatchObject({ status: 409, code: 'conflict' });
+    ).rejects.toMatchObject({ status: 409, code: 'config_read_set_conflict' });
     expect(
       countSideEffects(boot.dataRoot, 'prov_atomic_conflict', staleGenRefId, staleGenReqId)
     ).toEqual({
@@ -3526,8 +3884,7 @@ describe('Atomic initial provider creation with Vault API key', () => {
       boot.client.operations['config.apply']({
         requestId: activeReqId,
         key: provKey,
-        targetGeneration: initialRead.targetGeneration,
-        expectedRevisionId: null,
+        expectedReadSet: initialRead.readSet,
         text: vaultKeyProviderText('prov_atomic_conflict', 'Active Ref', activeKey.secretRef),
         remove: false,
         reason: 'Refuse overwriting active Vault reference',
@@ -3557,8 +3914,7 @@ describe('Atomic initial provider creation with Vault API key', () => {
       boot.client.operations['config.apply']({
         requestId: randomUUID(),
         key: provKey,
-        targetGeneration: initialRead.targetGeneration,
-        expectedRevisionId: null,
+        expectedReadSet: initialRead.readSet,
         text: vaultKeyProviderText('prov_atomic_conflict', 'Revoked Ref', revokedKey.secretRef),
         remove: false,
         reason: 'Refuse reusing revoked Vault reference',
@@ -3581,8 +3937,7 @@ describe('Atomic initial provider creation with Vault API key', () => {
       boot.client.operations['config.apply']({
         requestId: randomUUID(),
         key: provKey,
-        targetGeneration: initialRead.targetGeneration,
-        expectedRevisionId: null,
+        expectedReadSet: initialRead.readSet,
         text: vaultKeyProviderText('prov_atomic_conflict', 'Wrong Kind', wrongKindKey.secretRef),
         remove: false,
         reason: 'Refuse wrong secret_kind',
@@ -3597,20 +3952,34 @@ describe('Atomic initial provider creation with Vault API key', () => {
     //    permission_decisions, audit_events, vault_references, and vault_material v1 ALL wrote inside the
     //    SAME Core SQLite transaction, rolling back every table together with zero secret escape in logs.
     const abortRefId = allocateEntityId('vault');
+    const loserRefId = allocateEntityId('vault');
+    const loserReqId = randomUUID();
+    const loserInput = await reviewConfigWrite(boot.client.operations, {
+      requestId: loserReqId,
+      key: provKey,
+      expectedReadSet: initialRead.readSet,
+      text: vaultKeyProviderText(
+        'prov_atomic_conflict',
+        'Competing Create',
+        `vault://${loserRefId}`
+      ),
+      remove: false,
+      reason: 'Competing create after existing head must conflict',
+      initialProviderApiKey: 'competing-loser-secret',
+    });
     const abortSecretRef = `vault://${abortRefId}`;
     const abortReqId = randomUUID();
     const abortApiKey = `aborted-tx-secret-${randomUUID()}`;
     const abortApiKeySha256 = createHash('sha256').update(abortApiKey).digest('hex');
-    const abortInput = {
+    const abortInput = await reviewConfigWrite(boot.client.operations, {
       requestId: abortReqId,
       key: provKey,
-      targetGeneration: initialRead.targetGeneration,
-      expectedRevisionId: null,
+      expectedReadSet: initialRead.readSet,
       text: vaultKeyProviderText('prov_atomic_conflict', 'Abort Atomic', abortSecretRef),
       remove: false,
       reason: 'Mid-tx abort must roll back all tables',
       initialProviderApiKey: abortApiKey,
-    } as const;
+    });
     const triggerDb = new Database(coreDbPath(boot.dataRoot));
     try {
       triggerDb.exec(
@@ -3721,24 +4090,10 @@ describe('Atomic initial provider creation with Vault API key', () => {
     expect(vaultSecretMaterialToString(openedAfterRetry)).toBe(abortApiKey);
     if (openedAfterRetry instanceof Uint8Array) openedAfterRetry.fill(0);
 
-    const loserRefId = allocateEntityId('vault');
-    const loserReqId = randomUUID();
-    await expect(
-      boot.client.operations['config.apply']({
-        requestId: loserReqId,
-        key: provKey,
-        targetGeneration: initialRead.targetGeneration,
-        expectedRevisionId: null,
-        text: vaultKeyProviderText(
-          'prov_atomic_conflict',
-          'Competing Create',
-          `vault://${loserRefId}`
-        ),
-        remove: false,
-        reason: 'Competing create after existing head must conflict',
-        initialProviderApiKey: 'competing-loser-secret',
-      })
-    ).rejects.toMatchObject({ status: 409, code: 'conflict' });
+    await expect(boot.client.operations['config.apply'](loserInput)).rejects.toMatchObject({
+      status: 409,
+      code: 'config_revision_conflict',
+    });
     expect(
       await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, loserRefId)
     ).toBeUndefined();
@@ -3757,14 +4112,19 @@ describe('Atomic initial provider creation with Vault API key', () => {
     const before = await boot.client.operations['config.read']({ key: provKey });
     const reqId = randomUUID();
     const providerText = vaultKeyProviderText('prov_replay_check', 'Replay Provider', secretRef);
+    const initialCreateSet = await reviewConfigSet(boot.client.operations, {
+      key: provKey,
+      text: providerText,
+      remove: false,
+      expectedReadSet: before.readSet,
+    });
     const originalSecret = `replay-secret-a-${randomUUID()}`;
 
     const first = ConfigApplyResponseSchema.parse(
       await boot.client.operations['config.apply']({
         requestId: reqId,
         key: provKey,
-        targetGeneration: before.targetGeneration,
-        expectedRevisionId: null,
+        expectedReadSet: initialCreateSet,
         text: providerText,
         remove: false,
         reason: 'Initial create for replay proof',
@@ -3778,8 +4138,7 @@ describe('Atomic initial provider creation with Vault API key', () => {
       await boot.client.operations['config.apply']({
         requestId: reqId,
         key: provKey,
-        targetGeneration: before.targetGeneration,
-        expectedRevisionId: null,
+        expectedReadSet: initialCreateSet,
         text: providerText,
         remove: false,
         reason: 'Initial create for replay proof',
@@ -3805,8 +4164,7 @@ describe('Atomic initial provider creation with Vault API key', () => {
       boot.client.operations['config.apply']({
         requestId: reqId,
         key: provKey,
-        targetGeneration: before.targetGeneration,
-        expectedRevisionId: null,
+        expectedReadSet: initialCreateSet,
         text: providerText,
         remove: false,
         reason: 'Initial create for replay proof',
@@ -3819,8 +4177,7 @@ describe('Atomic initial provider creation with Vault API key', () => {
       boot.client.operations['config.apply']({
         requestId: reqId,
         key: provKey,
-        targetGeneration: before.targetGeneration,
-        expectedRevisionId: null,
+        expectedReadSet: initialCreateSet,
         text: providerText,
         remove: false,
         reason: 'Initial create for replay proof',
@@ -3845,8 +4202,7 @@ describe('Atomic initial provider creation with Vault API key', () => {
       boot.client.operations['config.apply']({
         requestId: reqId,
         key: provKey,
-        targetGeneration: before.targetGeneration,
-        expectedRevisionId: null,
+        expectedReadSet: initialCreateSet,
         text: providerText,
         remove: false,
         reason: 'Initial create for replay proof',
@@ -3861,4 +4217,846 @@ describe('Atomic initial provider creation with Vault API key', () => {
     expect(vaultSecretMaterialToString(stillV2)).toBe(rotatedSecret);
     if (stillV2 instanceof Uint8Array) stillV2.fill(0);
   });
+
+  it('gives an active keyless API-key provider its first Vault key atomically without changing models, metadata, or routes, and refuses stale revisions and non-API-key profiles', async () => {
+    const boot = await bootRealComposedCore('local');
+    const provKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_keyless_later',
+    };
+    const gwKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'gateway',
+      instanceId: 'default',
+    };
+    const initialProvRead = await boot.client.operations['config.read']({ key: provKey });
+    const keylessDocument = {
+      schemaVersion: 2,
+      id: 'prov_keyless_later',
+      kind: 'custom',
+      vendor: 'openrouter',
+      displayName: 'Keyless First Provider',
+      baseUrl: 'https://openrouter.example/v1',
+      models: ['custom/model-a', 'custom/model-b'],
+      defaultModel: 'custom/model-a',
+      modelMetadata: {
+        'custom/model-a': {
+          limit: { context: 131_072, output: 8_192 },
+          modalities: { input: ['text'], output: ['text'] },
+        },
+      },
+      credentialSource: { kind: 'none' },
+    } as const;
+    const keylessApply = ConfigApplyResponseSchema.parse(
+      await boot.client.operations['config.apply'](
+        await reviewConfigWrite(boot.client.operations, {
+          requestId: randomUUID(),
+          key: provKey,
+          expectedReadSet: initialProvRead.readSet,
+          text: JSON.stringify(keylessDocument),
+          remove: false,
+          reason: 'Save keyless provider before adding key',
+        })
+      )
+    );
+    expect(keylessApply.warnings).toContainEqual(
+      expect.objectContaining({
+        path: 'credentialSource',
+        key: 'credentialSource',
+        message: expect.stringMatching(/config\.apply/i),
+      })
+    );
+
+    // Attach a Gateway route pointing at this keyless provider and record both documents before adding the key.
+    const gwBefore = await boot.client.operations['config.read']({ key: gwKey });
+    const gwDocWithRoute = {
+      ...(gwBefore.document as Record<string, unknown>),
+      logicalModels: [
+        ...((gwBefore.document as { logicalModels?: unknown[] }).logicalModels ?? []),
+        {
+          id: 'keyless-route-tier',
+          displayName: 'Keyless Route Tier',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: [
+            {
+              id: 'primary-keyless',
+              providerProfileId: 'prov_keyless_later',
+              providerModel: 'custom/model-a',
+            },
+          ],
+        },
+      ],
+    };
+    await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        requestId: randomUUID(),
+        key: gwKey,
+        expectedReadSet: gwBefore.readSet,
+        text: JSON.stringify(gwDocWithRoute),
+        remove: false,
+        reason: 'Route logical model to keyless provider',
+      })
+    );
+    const gwPinnedBefore = await boot.client.operations['config.read']({ key: gwKey });
+    const keylessRead = ConfigReadResponseSchema.parse(
+      await boot.client.operations['config.read']({ key: provKey })
+    );
+    expect(keylessRead.currentRevisionId).toBe(keylessApply.revisionId);
+    expect(keylessRead.providerKeyBinding).toBeUndefined();
+
+    // Give the keyless provider its first key atomically through config.validate + config.apply.
+    const refId = allocateEntityId('vault');
+    const secretRef = `vault://${refId}`;
+    const firstKeyText = JSON.stringify({
+      ...(keylessRead.document as Record<string, unknown>),
+      credentialSource: { kind: 'vault-key', secretRef },
+    });
+    const reviewed = await reviewConfigSet(boot.client.operations, {
+      key: provKey,
+      text: firstKeyText,
+      remove: false,
+      expectedReadSet: keylessRead.readSet,
+    });
+    expect(reviewed.expectedRevision).toBe(keylessApply.revisionId);
+    expect(reviewed.dependencies).toContainEqual({
+      kind: 'provider-vault-key',
+      target: secretRef,
+      status: 'initial-provision',
+      detail: 'v1',
+    });
+    expect(reviewed.dependencies).toContainEqual(
+      expect.objectContaining({
+        kind: 'provider-gateway-route-bound',
+        status: 'resolved',
+      })
+    );
+
+    const firstApiKey = `prov-first-key-after-keyless-${randomUUID()}`;
+    const firstKeySha256 = createHash('sha256').update(firstApiKey).digest('hex');
+    const firstKeyReqId = randomUUID();
+    const appliedObserved = await observeEmittedLogs(async () =>
+      ConfigApplyResponseSchema.parse(
+        await boot.client.operations['config.apply']({
+          requestId: firstKeyReqId,
+          key: provKey,
+          expectedReadSet: reviewed,
+          text: firstKeyText,
+          remove: false,
+          reason: 'Add first Vault API key to keyless provider',
+          initialProviderApiKey: firstApiKey,
+        })
+      )
+    );
+    const applied = appliedObserved.result;
+    expect(applied.replayed).toBe(false);
+    expect(applied.predecessorId).toBe(keylessApply.revisionId);
+    expect(JSON.stringify(applied)).not.toContain(firstApiKey);
+    expect(JSON.stringify(applied)).not.toContain(firstKeySha256);
+    expect(appliedObserved.output).not.toContain(firstApiKey);
+    expect(appliedObserved.output).not.toContain(firstKeySha256);
+
+    // Every non-credential field and the Gateway document/revision stay byte-identical.
+    const afterRead = ConfigReadResponseSchema.parse(
+      await boot.client.operations['config.read']({ key: provKey })
+    );
+    const { credentialSource: _beforeCred, ...beforeOtherFields } = keylessRead.document as Record<
+      string,
+      unknown
+    >;
+    const { credentialSource: afterCred, ...afterOtherFields } = afterRead.document as Record<
+      string,
+      unknown
+    >;
+    expect(afterOtherFields).toEqual(beforeOtherFields);
+    expect(afterCred).toEqual({ kind: 'vault-key', secretRef });
+    expect(afterRead.providerKeyBinding).toEqual({
+      secretRef,
+      state: 'active',
+      materialVersion: 1,
+    });
+    const gwAfter = await boot.client.operations['config.read']({ key: gwKey });
+    expect(gwAfter.currentRevisionId).toBe(gwPinnedBefore.currentRevisionId);
+    expect(gwAfter.document).toEqual(gwPinnedBefore.document);
+
+    // Live runtime snapshot and Vault material are active together; persisted rows hold no secret or digest.
+    expect(boot.runtimeConfig.current().providerRegistry.get('prov_keyless_later')?.secretRef).toBe(
+      secretRef
+    );
+    const opened = await boot.vault.backend().resolve({
+      referenceId: refId,
+      owner: { ownerScope: 'server' },
+    });
+    expect(vaultSecretMaterialToString(opened)).toBe(firstApiKey);
+    if (opened instanceof Uint8Array) opened.fill(0);
+    expect(boot.vault.backend().knownSecrets().get(refId)?.refusal).toBeNull();
+
+    expectNonVacuousPersistedSecretFree(boot.dataRoot, {
+      providerId: 'prov_keyless_later',
+      revisionId: applied.revisionId,
+      decisionId: applied.decisionId,
+      auditEventId: applied.auditEventId,
+      requestId: firstKeyReqId,
+      secret: firstApiKey,
+      secretSha256: firstKeySha256,
+    });
+
+    // Stale pre-key revision on the keyless path conflicts 409 with zero new Vault rows.
+    const staleRefId = allocateEntityId('vault');
+    await expect(
+      boot.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: provKey,
+        expectedReadSet: reviewed,
+        text: JSON.stringify({
+          ...(keylessRead.document as Record<string, unknown>),
+          credentialSource: { kind: 'vault-key', secretRef: `vault://${staleRefId}` },
+        }),
+        remove: false,
+        reason: 'Stale revision on keyless first-key path',
+        initialProviderApiKey: 'stale-keyless-secret',
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'config_revision_conflict' });
+    expect(
+      await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, staleRefId)
+    ).toBeUndefined();
+  });
+
+  it('recreates a previously removed provider with its removal revision as predecessor and a fresh Vault API key atomically', async () => {
+    const boot = await bootRealComposedCore('local');
+    const provKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'prov_removed_recreate',
+    };
+    const before = await boot.client.operations['config.read']({ key: provKey });
+    await boot.client.operations['config.apply'](
+      await reviewConfigWrite(boot.client.operations, {
+        requestId: randomUUID(),
+        key: provKey,
+        expectedReadSet: before.readSet,
+        text: JSON.stringify({
+          schemaVersion: 2,
+          id: 'prov_removed_recreate',
+          kind: 'custom',
+          displayName: 'Initial Keyless',
+          models: ['gpt-5.1'],
+          credentialSource: { kind: 'none' },
+        }),
+        remove: false,
+        reason: 'Create provider before removal',
+      })
+    );
+    const activeRead = await boot.client.operations['config.read']({ key: provKey });
+    const removed = ConfigApplyResponseSchema.parse(
+      await boot.client.operations['config.apply'](
+        await reviewConfigWrite(boot.client.operations, {
+          requestId: randomUUID(),
+          key: provKey,
+          expectedReadSet: activeRead.readSet,
+          text: null,
+          remove: true,
+          reason: 'Remove provider before recreating with key',
+        })
+      )
+    );
+    expect(removed.removed).toBe(true);
+
+    const removedRead = ConfigReadResponseSchema.parse(
+      await boot.client.operations['config.read']({ key: provKey })
+    );
+    expect(removedRead.currentRevisionId).toBe(removed.revisionId);
+    expect(removedRead.selectedRevision?.removed).toBe(true);
+
+    const refId = allocateEntityId('vault');
+    const secretRef = `vault://${refId}`;
+    const recreateText = vaultKeyProviderText(
+      'prov_removed_recreate',
+      'Recreated With Key',
+      secretRef
+    );
+
+    // Omitting the observed removal revision (expectedRevision: null) conflicts 409.
+    await expect(
+      boot.client.operations['config.apply']({
+        requestId: randomUUID(),
+        key: provKey,
+        expectedReadSet: {
+          expectedRevision: null,
+          targetGeneration: removedRead.targetGeneration,
+          dependencies: [
+            {
+              kind: 'provider-vault-key',
+              target: secretRef,
+              status: 'initial-provision',
+              detail: 'v1',
+            },
+          ],
+        },
+        text: recreateText,
+        remove: false,
+        reason: 'Null expected revision must fail on removal tombstone',
+        initialProviderApiKey: 'stale-null-secret',
+      })
+    ).rejects.toMatchObject({ status: 409, code: 'config_revision_conflict' });
+    expect(await readVaultItem(boot.dataRoot, { ownerScope: 'server' }, refId)).toBeUndefined();
+
+    const reviewed = await reviewConfigSet(boot.client.operations, {
+      key: provKey,
+      text: recreateText,
+      remove: false,
+      expectedReadSet: removedRead.readSet,
+    });
+    expect(reviewed.expectedRevision).toBe(removed.revisionId);
+
+    const recreatedKey = `prov-recreated-key-${randomUUID()}`;
+    const recreatedKeySha256 = createHash('sha256').update(recreatedKey).digest('hex');
+    const recreateReqId = randomUUID();
+    const recreated = ConfigApplyResponseSchema.parse(
+      await boot.client.operations['config.apply']({
+        requestId: recreateReqId,
+        key: provKey,
+        expectedReadSet: reviewed,
+        text: recreateText,
+        remove: false,
+        reason: 'Recreate previously removed provider with first API key',
+        initialProviderApiKey: recreatedKey,
+      })
+    );
+    expect(recreated.removed).toBe(false);
+    expect(recreated.predecessorId).toBe(removed.revisionId);
+    expectNonVacuousPersistedSecretFree(boot.dataRoot, {
+      providerId: 'prov_removed_recreate',
+      revisionId: recreated.revisionId,
+      decisionId: recreated.decisionId,
+      auditEventId: recreated.auditEventId,
+      requestId: recreateReqId,
+      secret: recreatedKey,
+      secretSha256: recreatedKeySha256,
+    });
+    expect(
+      boot.runtimeConfig.current().providerRegistry.get('prov_removed_recreate')?.secretRef
+    ).toBe(secretRef);
+    const opened = await boot.vault.backend().resolve({
+      referenceId: refId,
+      owner: { ownerScope: 'server' },
+    });
+    expect(vaultSecretMaterialToString(opened)).toBe(recreatedKey);
+    if (opened instanceof Uint8Array) opened.fill(0);
+    expect(boot.vault.backend().knownSecrets().get(refId)?.refusal).toBeNull();
+  });
+
+  it.each([
+    'fresh create',
+    'live keyless',
+    'tombstone',
+    'unassigned reference positive and exact replay',
+  ] as const)(
+    'enforces unused reference ownership across first-key provisioning (%s)',
+    async (scenario) => {
+      const boot = await bootRealComposedCore('local');
+      const openaiKey: ConfigEntityKey = {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'provider',
+        instanceId: 'openai',
+      };
+      const openaiBefore = ConfigReadResponseSchema.parse(
+        await boot.client.operations['config.read']({ key: openaiKey })
+      );
+      const assignedSecretRef = (
+        openaiBefore.document as { credentialSource: { kind: string; secretRef: string } }
+      ).credentialSource.secretRef;
+      const assignedRefId = assignedSecretRef.slice('vault://'.length);
+      expect(openaiBefore.providerKeyBinding).toEqual({
+        secretRef: assignedSecretRef,
+        state: 'absent',
+      });
+
+      const targetId = `prov_unused_${scenario.replaceAll(' ', '_')}`;
+      const targetKey: ConfigEntityKey = {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'provider',
+        instanceId: targetId,
+      };
+      const makeKeylessTarget = async () => {
+        const init = await boot.client.operations['config.read']({ key: targetKey });
+        await boot.client.operations['config.apply'](
+          await reviewConfigWrite(boot.client.operations, {
+            requestId: randomUUID(),
+            key: targetKey,
+            expectedReadSet: init.readSet,
+            text: JSON.stringify({
+              schemaVersion: 2,
+              id: targetId,
+              kind: 'custom',
+              displayName: 'Target Provider',
+              models: ['gpt-5.1'],
+              credentialSource: { kind: 'none' },
+            }),
+            remove: false,
+            reason: 'Create keyless target for unused-ref scenario',
+          })
+        );
+      };
+
+      if (
+        scenario === 'live keyless' ||
+        scenario === 'unassigned reference positive and exact replay'
+      ) {
+        await makeKeylessTarget();
+      } else if (scenario === 'tombstone') {
+        await makeKeylessTarget();
+        const active = await boot.client.operations['config.read']({ key: targetKey });
+        await boot.client.operations['config.apply'](
+          await reviewConfigWrite(boot.client.operations, {
+            requestId: randomUUID(),
+            key: targetKey,
+            expectedReadSet: active.readSet,
+            text: null,
+            remove: true,
+            reason: 'Remove target before tombstone unused-ref check',
+          })
+        );
+      }
+
+      const targetBefore = ConfigReadResponseSchema.parse(
+        await boot.client.operations['config.read']({ key: targetKey })
+      );
+
+      if (scenario === 'unassigned reference positive and exact replay') {
+        const ownRefId = allocateEntityId('vault');
+        const ownSecretRef = `vault://${ownRefId}`;
+        const ownText = vaultKeyProviderText(targetId, 'Target With Own Key', ownSecretRef);
+        const preview = await boot.client.operations['config.validate']({
+          key: targetKey,
+          expectedRevisionId: targetBefore.currentRevisionId,
+          text: ownText,
+          remove: false,
+        });
+        expect(preview.valid).toBe(true);
+        expect(preview.readSet?.dependencies).toContainEqual({
+          kind: 'provider-vault-key',
+          target: ownSecretRef,
+          status: 'initial-provision',
+          detail: 'v1',
+        });
+        const expectedReadSet = preview.readSet ?? preview.currentReadSet;
+        expect(expectedReadSet).toBeDefined();
+        const ownReqId = randomUUID();
+        const ownSecret = `own-first-key-${randomUUID()}`;
+        const committed = ConfigApplyResponseSchema.parse(
+          await boot.client.operations['config.apply']({
+            requestId: ownReqId,
+            key: targetKey,
+            expectedReadSet: expectedReadSet!,
+            text: ownText,
+            remove: false,
+            reason: 'Commit unassigned reference',
+            initialProviderApiKey: ownSecret,
+          })
+        );
+        expect(committed.replayed).toBe(false);
+        const replayed = ConfigApplyResponseSchema.parse(
+          await boot.client.operations['config.apply']({
+            requestId: ownReqId,
+            key: targetKey,
+            expectedReadSet: expectedReadSet!,
+            text: ownText,
+            remove: false,
+            reason: 'Commit unassigned reference',
+            initialProviderApiKey: ownSecret,
+          })
+        );
+        expect(replayed.replayed).toBe(true);
+        expect(replayed.revisionId).toBe(committed.revisionId);
+        await expect(
+          boot.client.operations['vault.provider-api-key-set']({
+            providerId: 'openai',
+            expectedSecretRef: assignedSecretRef,
+            apiKey: 'openai-normal-save-after-first-key',
+          })
+        ).resolves.toEqual({ configured: true, providerId: 'openai' });
+        return;
+      }
+
+      const borrowText = vaultKeyProviderText(targetId, 'Borrow Assigned Ref', assignedSecretRef);
+      const preview = await boot.client.operations['config.validate']({
+        key: targetKey,
+        expectedRevisionId: targetBefore.currentRevisionId,
+        text: borrowText,
+        remove: false,
+      });
+      expect(preview.valid).toBe(false);
+      expect(preview.errors.join('\n')).toContain('config-initial-provider-key-already-exists');
+      expect(
+        preview.readSet?.dependencies.some((dep) => dep.status === 'initial-provision') ?? false
+      ).toBe(false);
+      const expectedReadSet = preview.readSet ?? preview.currentReadSet;
+      expect(expectedReadSet).toBeDefined();
+
+      const beforeApplyCounts = snapshotConfigWriteCounts(boot.dataRoot, targetId);
+      const refusedReqId = randomUUID();
+      await expect(
+        boot.client.operations['config.apply']({
+          requestId: refusedReqId,
+          key: targetKey,
+          expectedReadSet: expectedReadSet!,
+          text: borrowText,
+          remove: false,
+          reason: 'Refuse reusing another live Server provider reference',
+          initialProviderApiKey: 'stolen-ref-secret',
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'conflict' });
+
+      await expectZeroConfigWriteEffects(boot.dataRoot, targetId, beforeApplyCounts, {
+        requestId: refusedReqId,
+        candidateVaultRefId: assignedRefId,
+      });
+      expect(
+        ConfigReadResponseSchema.parse(
+          await boot.client.operations['config.read']({ key: openaiKey })
+        ).providerKeyBinding
+      ).toEqual(openaiBefore.providerKeyBinding);
+    }
+  );
+
+  it.each([
+    'tombstone recreated as local',
+    'tombstone recreated as oauth/subscription',
+    'keyless API-key predecessor changed to local',
+    'active local predecessor given direct candidate with first key',
+    'OAuth-like predecessor given direct candidate with first key',
+    'API-key candidate without a valid vault-key',
+    'keyless API-key predecessor with valid vault-key positive control',
+  ] as const)(
+    'enforces widened first-key kind limits in preview and apply (%s)',
+    async (scenario) => {
+      const boot = await bootRealComposedCore('local');
+      const targetId = `prov_kind_${scenario.replace(/[^a-z0-9]+/gi, '_').toLowerCase()}`;
+      const targetKey: ConfigEntityKey = {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'provider',
+        instanceId: targetId,
+      };
+      const init = await boot.client.operations['config.read']({ key: targetKey });
+      const initialKind =
+        scenario === 'OAuth-like predecessor given direct candidate with first key'
+          ? 'oauth'
+          : scenario === 'active local predecessor given direct candidate with first key'
+            ? 'local'
+            : 'custom';
+      await boot.client.operations['config.apply'](
+        await reviewConfigWrite(boot.client.operations, {
+          requestId: randomUUID(),
+          key: targetKey,
+          expectedReadSet: init.readSet,
+          text: JSON.stringify({
+            schemaVersion: 2,
+            id: targetId,
+            kind: initialKind,
+            displayName: 'Initial Predecessor',
+            models: ['gpt-5.1'],
+            credentialSource: { kind: 'none' },
+          }),
+          remove: false,
+          reason: 'Create predecessor for kind-limit check',
+        })
+      );
+      if (scenario.startsWith('tombstone')) {
+        const active = await boot.client.operations['config.read']({ key: targetKey });
+        await boot.client.operations['config.apply'](
+          await reviewConfigWrite(boot.client.operations, {
+            requestId: randomUUID(),
+            key: targetKey,
+            expectedReadSet: active.readSet,
+            text: null,
+            remove: true,
+            reason: 'Remove predecessor for tombstone kind-limit check',
+          })
+        );
+      }
+
+      const before = ConfigReadResponseSchema.parse(
+        await boot.client.operations['config.read']({ key: targetKey })
+      );
+      const freshRefId = allocateEntityId('vault');
+      const freshSecretRef = `vault://${freshRefId}`;
+
+      if (scenario === 'keyless API-key predecessor with valid vault-key positive control') {
+        const validText = vaultKeyProviderText(targetId, 'Valid Key Candidate', freshSecretRef);
+        const preview = await boot.client.operations['config.validate']({
+          key: targetKey,
+          expectedRevisionId: before.currentRevisionId,
+          text: validText,
+          remove: false,
+        });
+        expect(preview.valid).toBe(true);
+        expect(preview.readSet?.dependencies).toContainEqual({
+          kind: 'provider-vault-key',
+          target: freshSecretRef,
+          status: 'initial-provision',
+          detail: 'v1',
+        });
+        const expectedReadSet = preview.readSet ?? preview.currentReadSet;
+        expect(expectedReadSet).toBeDefined();
+        const committed = ConfigApplyResponseSchema.parse(
+          await boot.client.operations['config.apply']({
+            requestId: randomUUID(),
+            key: targetKey,
+            expectedReadSet: expectedReadSet!,
+            text: validText,
+            remove: false,
+            reason: 'Positive control through validate-then-apply flow',
+            initialProviderApiKey: `valid-kind-control-${randomUUID()}`,
+          })
+        );
+        expect(committed.replayed).toBe(false);
+        expect(committed.predecessorId).toBe(before.currentRevisionId);
+        return;
+      }
+
+      const candidates: readonly {
+        readonly text: string;
+        readonly expectInvalidPreview: boolean;
+        readonly expectedPreviewErrorPattern?: RegExp;
+      }[] =
+        scenario === 'tombstone recreated as local' ||
+        scenario === 'keyless API-key predecessor changed to local'
+          ? [
+              {
+                text: JSON.stringify({
+                  schemaVersion: 2,
+                  id: targetId,
+                  kind: 'local',
+                  displayName: 'Local Candidate',
+                  models: ['local-chat'],
+                  credentialSource: { kind: 'vault-key', secretRef: freshSecretRef },
+                }),
+                expectInvalidPreview: true,
+                expectedPreviewErrorPattern: /config-dependency-unavailable/,
+              },
+            ]
+          : scenario === 'tombstone recreated as oauth/subscription'
+            ? [
+                {
+                  text: JSON.stringify({
+                    schemaVersion: 2,
+                    id: targetId,
+                    kind: 'oauth',
+                    vendor: 'openai_codex',
+                    displayName: 'OAuth Candidate',
+                    models: ['gpt-5.1'],
+                    credentialSource: {
+                      kind: 'subscription',
+                      subscriptionProviderId: 'openai-codex',
+                      accountSlotId: 'primary',
+                    },
+                  }),
+                  expectInvalidPreview: true,
+                  expectedPreviewErrorPattern: /config-dependency-unavailable/,
+                },
+              ]
+            : scenario === 'active local predecessor given direct candidate with first key' ||
+                scenario === 'OAuth-like predecessor given direct candidate with first key'
+              ? [
+                  {
+                    text: vaultKeyProviderText(targetId, 'Direct Candidate', freshSecretRef),
+                    expectInvalidPreview: true,
+                    expectedPreviewErrorPattern: /config-dependency-unavailable/,
+                  },
+                ]
+              : [
+                  {
+                    text: JSON.stringify({
+                      schemaVersion: 2,
+                      id: targetId,
+                      kind: 'custom',
+                      displayName: 'No Vault Key',
+                      models: ['gpt-5.1'],
+                      credentialSource: { kind: 'none' },
+                    }),
+                    expectInvalidPreview: false,
+                  },
+                  {
+                    text: JSON.stringify({
+                      schemaVersion: 2,
+                      id: targetId,
+                      kind: 'custom',
+                      displayName: 'Malformed Vault Key',
+                      models: ['gpt-5.1'],
+                      credentialSource: { kind: 'vault-key', secretRef: 'not-a-vault-ref' },
+                    }),
+                    expectInvalidPreview: true,
+                    expectedPreviewErrorPattern: /provider-key-secret-ref-invalid/,
+                  },
+                ];
+
+      for (const candidate of candidates) {
+        const preview = await boot.client.operations['config.validate']({
+          key: targetKey,
+          expectedRevisionId: before.currentRevisionId,
+          text: candidate.text,
+          remove: false,
+        });
+        expect(preview.valid).toBe(!candidate.expectInvalidPreview);
+        if (candidate.expectedPreviewErrorPattern) {
+          expect(preview.errors.join('\n')).toMatch(candidate.expectedPreviewErrorPattern);
+        }
+        expect(
+          preview.readSet?.dependencies.some((dep) => dep.status === 'initial-provision') ?? false
+        ).toBe(false);
+        const expectedReadSet = preview.readSet ?? preview.currentReadSet ?? before.readSet;
+
+        const beforeApplyCounts = snapshotConfigWriteCounts(boot.dataRoot, targetId);
+        const refusedReqId = randomUUID();
+        await expect(
+          boot.client.operations['config.apply']({
+            requestId: refusedReqId,
+            key: targetKey,
+            expectedReadSet,
+            text: candidate.text,
+            remove: false,
+            reason: `Refuse widened first-key kind limit (${scenario})`,
+            initialProviderApiKey: 'refused-kind-limit-secret',
+          })
+        ).rejects.toMatchObject({ status: 400, code: 'invalid_request' });
+
+        await expectZeroConfigWriteEffects(boot.dataRoot, targetId, beforeApplyCounts, {
+          requestId: refusedReqId,
+          candidateVaultRefId: freshRefId,
+        });
+      }
+    }
+  );
+
+  it.each(['active Vault reference', 'shipped-absent Vault reference'] as const)(
+    'refuses initialProviderApiKey on a provider that already has an %s (409 stale first, then 400 naming vault.provider-api-key-set with zero effects)',
+    async (mode) => {
+      const boot = await bootRealComposedCore('local');
+      let provKey: ConfigEntityKey;
+      let existingSecretRef: string;
+      let currentRead: ReturnType<typeof ConfigReadResponseSchema.parse>;
+
+      if (mode === 'active Vault reference') {
+        provKey = {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'provider',
+          instanceId: 'prov_already_active_ref',
+        };
+        const before = await boot.client.operations['config.read']({ key: provKey });
+        const initRefId = allocateEntityId('vault');
+        existingSecretRef = `vault://${initRefId}`;
+        await boot.client.operations['config.apply'](
+          await reviewConfigWrite(boot.client.operations, {
+            requestId: randomUUID(),
+            key: provKey,
+            expectedReadSet: before.readSet,
+            text: vaultKeyProviderText('prov_already_active_ref', 'Active Ref', existingSecretRef),
+            remove: false,
+            reason: 'Create active key-backed provider',
+            initialProviderApiKey: 'existing-active-secret',
+          })
+        );
+        currentRead = ConfigReadResponseSchema.parse(
+          await boot.client.operations['config.read']({ key: provKey })
+        );
+        expect(currentRead.providerKeyBinding?.state).toBe('active');
+      } else {
+        provKey = {
+          scopeKind: 'server',
+          ownerId: 'server',
+          kind: 'provider',
+          instanceId: 'openai',
+        };
+        currentRead = ConfigReadResponseSchema.parse(
+          await boot.client.operations['config.read']({ key: provKey })
+        );
+        existingSecretRef = (
+          currentRead.document as { credentialSource: { kind: string; secretRef: string } }
+        ).credentialSource.secretRef;
+        expect(currentRead.providerKeyBinding?.state).toBe('absent');
+      }
+
+      const freshRefId = allocateEntityId('vault');
+      const freshSecretRef = `vault://${freshRefId}`;
+      const candidateWithFreshRef = JSON.stringify({
+        ...(currentRead.document as Record<string, unknown>),
+        credentialSource: { kind: 'vault-key', secretRef: freshSecretRef },
+      });
+
+      // Stale revision check runs BEFORE the already-has-key-reference 400 refusal.
+      const beforeStaleCounts = snapshotConfigWriteCounts(boot.dataRoot, provKey.instanceId);
+      const staleReqId = randomUUID();
+      await expect(
+        boot.client.operations['config.apply']({
+          requestId: staleReqId,
+          key: provKey,
+          expectedReadSet: {
+            ...currentRead.readSet,
+            expectedRevision: `sha256:${'d'.repeat(64)}`,
+          },
+          text: candidateWithFreshRef,
+          remove: false,
+          reason: 'Stale revision must conflict before key-reference refusal',
+          initialProviderApiKey: 'stale-refused-secret',
+        })
+      ).rejects.toMatchObject({ status: 409, code: 'config_revision_conflict' });
+      await expectZeroConfigWriteEffects(boot.dataRoot, provKey.instanceId, beforeStaleCounts, {
+        requestId: staleReqId,
+        candidateVaultRefId: freshRefId,
+      });
+
+      // Exact current revision refuses 400 invalid_request naming vault.provider-api-key-set
+      // both with a fresh secretRef and with the profile's existing secretRef, with zero effects.
+      for (const candidateSecretRef of [freshSecretRef, existingSecretRef]) {
+        const candidateText = JSON.stringify({
+          ...(currentRead.document as Record<string, unknown>),
+          credentialSource: { kind: 'vault-key', secretRef: candidateSecretRef },
+        });
+        const preview = await boot.client.operations['config.validate']({
+          key: provKey,
+          expectedRevisionId: currentRead.currentRevisionId,
+          text: candidateText,
+          remove: false,
+        });
+        expect(
+          preview.readSet?.dependencies.some((dep) => dep.status === 'initial-provision') ?? false
+        ).toBe(false);
+        const beforeRefusedCounts = snapshotConfigWriteCounts(boot.dataRoot, provKey.instanceId);
+        const refusedReqId = randomUUID();
+        await expect(
+          boot.client.operations['config.apply']({
+            requestId: refusedReqId,
+            key: provKey,
+            expectedReadSet: preview.readSet ?? preview.currentReadSet ?? currentRead.readSet,
+            text: candidateText,
+            remove: false,
+            reason: 'Refuse initialProviderApiKey on profile that already has a key reference',
+            initialProviderApiKey: 'refused-second-key-secret',
+          })
+        ).rejects.toMatchObject({
+          status: 400,
+          code: 'invalid_request',
+          message: expect.stringMatching(/vault\.provider-api-key-set/i),
+        });
+        await expectZeroConfigWriteEffects(boot.dataRoot, provKey.instanceId, beforeRefusedCounts, {
+          requestId: refusedReqId,
+          ...(candidateSecretRef === freshSecretRef ? { candidateVaultRefId: freshRefId } : {}),
+        });
+      }
+
+      const afterRead = ConfigReadResponseSchema.parse(
+        await boot.client.operations['config.read']({ key: provKey })
+      );
+      expect(afterRead.currentRevisionId).toBe(currentRead.currentRevisionId);
+      expect(afterRead.providerKeyBinding).toEqual(currentRead.providerKeyBinding);
+    }
+  );
 });

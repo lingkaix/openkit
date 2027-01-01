@@ -255,10 +255,18 @@ describe('operations agent Policy Kernel evaluation (A-POL-64)', () => {
       },
     ]);
 
-    // When a pinned statement is removed from Policy, evaluatedRules is empty (never names the gone rule).
-    const emptyDoc = doc();
+    // Another rule that would allow the operation does not replace the pinned one that is gone.
+    const otherRule = doc(
+      maintenanceStatement({
+        id: 'another-rule',
+        agentOperations: [...OPERATIONS_AGENT_OPERATIONS],
+      })
+    );
+    expect(
+      evaluateOperationsAgentOperation(otherRule, AGENT_ID, 'status', NOW, () => true).effect
+    ).toBe('allow');
     const removedDecision = evaluateOperationsAgentOperation(
-      emptyDoc,
+      otherRule,
       AGENT_ID,
       'status',
       NOW,
@@ -272,7 +280,8 @@ describe('operations agent Policy Kernel evaluation (A-POL-64)', () => {
     expect(removedDecision.effect).toBe('deny');
     expect(removedDecision.evaluatedRules?.entries).toEqual([]);
 
-    for (const bad of [[], ['status', 'status'], ['status', 'image-diff', 'unknown-op']]) {
+    const start = ['status', 'image-diff', 'failed-step'];
+    for (const bad of [[], [...start, 'status'], [...start, 'unknown-op']]) {
       const malformed = doc(maintenanceStatement({ agentOperations: bad }));
       expect(evaluateOperationsAgentStart(malformed, AGENT_ID, NOW, () => true).effect).toBe(
         'deny'
@@ -443,6 +452,18 @@ describe('operations agent Policy Kernel evaluation (A-POL-64)', () => {
       addedKeys: [],
       removedKeys: [],
       changedKeys: [],
+    });
+    expect(
+      compareEnvironmentDefaults(
+        { LANG: 'C.UTF-8', OLD: '1', SAME: 'x' },
+        { LANG: 'en_US.UTF-8', NEW: '1', SAME: 'x' }
+      )
+    ).toEqual({
+      status: 'compared',
+      changed: true,
+      addedKeys: ['NEW'],
+      removedKeys: ['OLD'],
+      changedKeys: ['LANG'],
     });
     expect(compareEnvironmentDefaults(null, { LANG: 'C.UTF-8' })).toMatchObject({
       status: 'unavailable',

@@ -5,6 +5,11 @@ import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  openHistoryReaderInTx,
+  readItemInTx,
+  readSteerMembersInTx,
+} from '../history/history-tx.js';
+import {
   type Core,
   disposeCores,
   ok,
@@ -12,6 +17,7 @@ import {
   removeMember,
   startCore,
 } from '../test-support/core-process.js';
+import { restrictThread } from '../test-support/governed-change.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
@@ -30,6 +36,7 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { openOperator } from '../test-support/stored-credentials.js';
+import { withReadOnlyTxInWorker } from './migrate.js';
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
@@ -173,7 +180,7 @@ it('takes work and an instruction also from a program with a Token of the person
 
 it('takes an instruction only from a person who sees the Task and may run work in it', async () => {
   // Live steer: public operation and actors.
-  const { outsider, owner } = seed.team;
+  const { outsider, owner, member } = seed.team;
   const task = await runningTask();
   const asked = delivered().length;
   const [hidden, missing] = [
@@ -182,6 +189,15 @@ it('takes an instruction only from a person who sees the Task and may run work i
   ];
   expect([403, 404]).toContain(hidden.status);
   expect(missing.status).toBe(404);
+  await restrictThread(core, task.workspaceId, owner, {
+    target: task.threadId,
+    readers: [owner, member],
+    actions: ['thread.read'],
+  });
+  expect((await readTask(core, task, member)).status).toBe('running');
+  expect(await steer(task, 'From a reader', randomUUID(), member)).toMatchObject(
+    refusedAs('not_found', 404)
+  );
   expect(delivered()).toHaveLength(asked);
   accepted(await (await workerTurn(host, task)).finish());
   await endOfTask(core, host, task, owner);
@@ -318,7 +334,7 @@ describe('one instruction on its way', () => {
     try {
       storage.exec('BEGIN IMMEDIATE');
       release();
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      await expect.poll(() => host.unstoredResults, { timeout: 20_000 }).toContain(carrierOf(text));
       expect(await steer(task, 'Another one')).toMatchObject(refusedAs('steer_busy'));
       expect(host.settled).not.toContain(carrierOf(text));
     } finally {
@@ -380,14 +396,20 @@ describe('one instruction on its way', () => {
     await expect
       .poll(async () => (await runningWorker(task, owner))?.steerAvailability)
       .toBe('busy');
+    const beforeStop = host.commands.length;
     const stopping = core.call('turn.interrupt', { workspaceId, threadId, turnId }, owner.session);
     expect(await waiting).toMatchObject(refusedAs('steer_target_stale'));
     await host.connect();
     ok(await stopping);
     // The Harness still takes the commands that follow the one that Core took back.
     await expect
-      .poll(() => host.commands.some(({ operation }) => operation === 'turn.interrupt'))
-      .toBe(true);
+      .poll(() => host.commands.slice(beforeStop))
+      .toContainEqual(
+        expect.objectContaining({
+          operation: 'turn.interrupt',
+          body: expect.objectContaining({ turnId }),
+        })
+      );
     accepted(await (await workerTurn(host, task)).finish(CANCELLED));
     expect((await endOfTask(core, host, task, owner)).status).toBe('interrupted');
     expect(delivered()).not.toContain('Never sent');
@@ -425,25 +447,29 @@ it('names the exact command that carried it, also when Core was lost before any 
       executionId: body.leaseId,
       inputDigest: body.inputDigest,
     };
-    const stored = () => {
-      const storage = new Database(databaseOf(lost.core, workspaceId), { readonly: true });
-      try {
-        const row = storage
-          .prepare(
-            "SELECT content_json AS content FROM control_product_entries WHERE kind='item' AND id=? AND is_current=1"
-          )
-          .get(body.inputItemId) as { content: string };
-        return JSON.parse(JSON.parse(row.content).reference.body);
-      } finally {
-        storage.close();
-      }
-    };
-    expect(stored()).toMatchObject({ text, status: 'in_progress', steerDelivery });
+    // The timeline omits the Harness command. Read the Item and its delivery from stopped History.
+    const { dataRoot } = lost.core;
+    const stored = () =>
+      withReadOnlyTxInWorker(databaseOf(lost.core, workspaceId), (tx) => {
+        const reader = openHistoryReaderInTx(
+          { tx, dataRoot, generation: undefined },
+          { owner: { kind: 'workspace', workspaceId } }
+        );
+        return {
+          item: readItemInTx(reader, body.inputItemId),
+          ...readSteerMembersInTx(reader, body.inputItemId),
+        };
+      });
+    expect(stored()).toMatchObject({ item: { text, status: 'in_progress' }, steerDelivery });
     // The end of the Turn adds no result, and it does not lose the command.
-    await startCore({ dataRoot: lost.core.dataRoot, mode: 'server', identified: true });
-    await expect.poll(() => stored().status, { timeout: 30_000 }).toBe('failed');
-    expect(stored()).toMatchObject({ text, steerDelivery });
-    expect(stored()).not.toHaveProperty('steerDisposition');
+    const restarted = await startCore({ dataRoot, mode: 'server', identified: true });
+    await expect
+      .poll(async () => (await readTask(restarted, task, owner)).items, { timeout: 30_000 })
+      .toContainEqual(expect.objectContaining({ id: body.inputItemId, status: 'failed' }));
+    await restarted.stop();
+    const ended = stored();
+    expect(ended).toMatchObject({ item: { text, status: 'failed' }, steerDelivery });
+    expect(ended).not.toHaveProperty('steerDisposition');
   } finally {
     releaseSteer();
   }

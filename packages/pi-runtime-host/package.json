@@ -3,6 +3,9 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "files": [
+    "dist"
+  ],
   "bin": {
     "openkit-pi-runtime-host": "./dist/bin/openkit-pi-runtime-host.js"
   },

@@ -156,6 +156,7 @@ test('accepted preparation stays inside the ordinary call bound without replay',
     configuration: {
       expectedRevision: 'sha256:' + 'a'.repeat(64),
       targetGeneration: 'sha256:' + 'c'.repeat(64),
+      dependencies: [],
     },
     declaration: {
       kind: 'reference',

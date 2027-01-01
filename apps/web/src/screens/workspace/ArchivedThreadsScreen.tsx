@@ -1,4 +1,6 @@
 import { useNavigate } from 'react-router-dom';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { held } from '../../app/sent-change';
 import {
   ActionButton,
   EmptyState,
@@ -22,7 +24,6 @@ export function ArchivedThreadsScreen() {
   const threads = useThreads(workspaceId);
   const restore = useRestoreThread();
   const archived = (threads.data ?? []).filter((thread) => thread.status === 'archived');
-  const failedRestore = restore.isError ? restore.variables : undefined;
 
   return (
     <Page>
@@ -47,12 +48,6 @@ export function ArchivedThreadsScreen() {
         />
       ) : (
         <div className="flex flex-col gap-6">
-          {failedRestore && failedRestore.workspaceId === workspaceId ? (
-            <InlineAlert
-              message="Couldn't restore that thread."
-              onRetry={() => restore.mutate(failedRestore)}
-            />
-          ) : null}
           <section className="flex flex-col gap-1">
             {archived.map((thread) => (
               <div key={thread.id} className="flex items-center gap-2">
@@ -63,10 +58,15 @@ export function ArchivedThreadsScreen() {
                     onPress={() => workspaceId && navigate(threadPath(workspaceId, thread.id))}
                   />
                 </div>
+                <ChangeStatus
+                  changes={restore.changes}
+                  state={restore.state(workspaceId, thread.id)}
+                  refresh={threads.refetch}
+                />
                 <ActionButton
                   size="sm"
                   isQuiet
-                  isDisabled={!workspaceId || restore.isPending}
+                  isDisabled={!workspaceId || held(restore.state(workspaceId, thread.id))}
                   onPress={() =>
                     restore.mutate({ workspaceId: workspaceId ?? '', threadId: thread.id })
                   }

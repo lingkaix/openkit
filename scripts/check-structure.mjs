@@ -117,6 +117,7 @@ export function analyzeStructure(repoRoot, options = {}) {
 
   if (resolve(repoRoot) === resolve(REPO_ROOT) && !options.scopeRoots) ctx.refusals.assertScopes();
   const uncheckedOwners = checkModuleEntries(directories, sources, ctx.moduleImports);
+  checkWebChanges(sources, findings);
   checkGoalRecordBoundary(sources);
   checkMcpCredentialOpening(sources);
   const parsedSet = new Set(parsed);
@@ -226,6 +227,7 @@ export function findMissingBaselinePaths(repoRoot, baseline) {
 }
 
 const modulePath = z.string().regex(/^(?:apps|packages)\/(?:[\w@-][\w.@-]*\/)*[\w@-][\w.@-]*$/u);
+const namedScopePath = z.union([modulePath, z.literal('skills/openkit-operations.mjs')]);
 const productionPath = modulePath.refine(
   (path) => isProduction(path) && !path.split('/').some((dir) => SKIP_DIRS.has(dir))
 );
@@ -235,7 +237,7 @@ const productionScope = z.union([
   z.string().regex(/^(?:apps|packages)\/(?:[\w@-][\w.@-]*\/)*$/u),
 ]);
 const textRule = {
-  scope: z.union([productionScope, z.array(modulePath).nonempty()]),
+  scope: z.union([productionScope, z.array(namedScopePath).nonempty()]),
   allowedModules: z.array(modulePath),
   message: z.string().trim().min(1).optional(),
 };
@@ -453,6 +455,86 @@ function isProduction(name) {
   if (!name.endsWith('.ts') && !name.endsWith('.tsx')) return false;
   if (/\.(?:test|fixture|spec)\.tsx?$/.test(name)) return false;
   return true;
+}
+
+// Read the same operation table the Web uses. Count references so assigning a
+// command to a callback cannot turn it into an untracked write.
+function checkWebChanges(sources, findings) {
+  const protocol = sources.get('packages/protocol/src/operations.ts');
+  const writes = new Set();
+  const bindings = new Map();
+  for (const statement of protocol?.statements ?? []) {
+    if (!ts.isVariableStatement(statement)) continue;
+    for (const declaration of statement.declarationList.declarations) {
+      bindings.set(propText(declaration.name), unwrap(declaration.initializer));
+      if (propText(declaration.name) !== 'OPERATION_METADATA') continue;
+      const table = unwrap(declaration.initializer.arguments[0]);
+      for (const field of table.properties) {
+        const value = unwrap(field.initializer);
+        const definition = ts.isIdentifier(value) ? bindings.get(value.text) : value;
+        if (
+          definition.properties.some(
+            (p) => propText(p.name) === 'binding' && literalText(p.initializer) === 'native'
+          )
+        )
+          continue;
+        const flag = definition.properties.find((p) => propText(p.name) === 'mutating');
+        if (!flag) throw new Error(`Missing mutating flag for ${propText(field.name)}`);
+        if (flag.initializer.kind === ts.SyntaxKind.TrueKeyword) writes.add(propText(field.name));
+      }
+    }
+  }
+  if (protocol && !writes.size) throw new Error('Cannot read Protocol write metadata');
+  const member = (node) =>
+    ts.isPropertyAccessExpression(node)
+      ? node.name.text
+      : ts.isElementAccessExpression(node)
+        ? literalText(node.argumentExpression)
+        : null;
+  for (const [rel, source] of sources) {
+    if (
+      !rel.startsWith('apps/web/src/') ||
+      rel === 'apps/web/src/app/sent-change.ts' ||
+      rel.startsWith('apps/web/src/test/')
+    )
+      continue;
+    function report(node, name) {
+      bump(
+        findings.D1,
+        `${rel} :: ${name} :: web-change`,
+        site(rel, lineOf(source, node), 1, 'Use apps/web/src/app/sent-change.ts')
+      );
+    }
+    function visit(node) {
+      if (ts.isTypeNode(node)) return;
+      if (ts.isIdentifier(node) && node.text === 'createRequestId' && !isTypeOnlyPosition(node))
+        report(node, node.text);
+      if (ts.isBindingElement(node) && propText(node.propertyName ?? node.name) === 'operations')
+        report(node, 'dynamic');
+      const surface = member(node);
+      if (
+        surface &&
+        ['operations', 'conversationFiles', 'artifactFiles', 'email'].includes(surface)
+      ) {
+        const next = node.parent;
+        const name = member(next);
+        if (surface === 'operations') {
+          if (ts.isElementAccessExpression(next) && (name === null || writes.has(name)))
+            report(node, name ?? 'dynamic');
+          else if (ts.isVariableDeclaration(next) || ts.isParameter(next)) report(node, 'dynamic');
+        } else if (surface === 'email') {
+          if (
+            member(node.expression) === 'auth' &&
+            !['registrationOpen', 'lookupRegistration', 'getSession'].includes(name)
+          )
+            report(node, `auth.${name}`);
+        } else if (!['download', 'browserDownloadUrl'].includes(name))
+          report(node, `${surface}.${name}`);
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+  }
 }
 
 function inspectFile(source, rel, ctx) {

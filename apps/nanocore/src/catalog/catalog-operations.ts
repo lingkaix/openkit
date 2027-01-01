@@ -1,4 +1,4 @@
-import { CATALOG_OPERATION_DEFINITIONS } from '@openkit/app-api-schemas';
+import { CATALOG_OPERATION_DEFINITIONS, sameConfigReadSet } from '@openkit/app-api-schemas';
 import { type ResourceCatalogDocument, ResourceCatalogIdSchema } from '@openkit/config-schema';
 import { z } from 'zod';
 import { publishedErrorMessage } from '../api-errors.js';
@@ -15,6 +15,7 @@ import {
   currentAccessTokenActor,
   isWorkspaceOperationAuthorized,
 } from '../policy/operation-authorizer.js';
+import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { isPersonActionGrantEligible } from '../runtime/team-tool-credentials.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { isActionMcpCapabilityId } from '../vault/server-mcp-authority.js';
@@ -93,11 +94,13 @@ export interface SupplyOperationDependencies {
   readonly vaultUnlockState?: VaultUnlockState | undefined;
 }
 
-function commandSender(context: AdmittedOperationContext): SupplyCommandSender {
+/** Carry the actual credential and its Audit attribution through the same command. */
+export function commandSender(context: AdmittedOperationContext): SupplyCommandSender {
   const actor = publicOperationActor(context);
   const authentication = context.authentication ?? auditAuthenticationFromActor(actor);
   return {
     actor: context.actorRef,
+    policyActor: toStoragePolicyActor(actor),
     ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
     ...(authentication ? { authentication } : {}),
   };
@@ -427,7 +430,7 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
                   ],
                 }
           );
-          if (currentCatalog.revision !== input.expectedRevision) {
+          if (!sameConfigReadSet(currentCatalog.readSet, input.expectedReadSet)) {
             throw new CatalogConflictError();
           }
           const acquired = await acquireRemoteEcosystemSkill({
@@ -1010,12 +1013,13 @@ export function createCatalogOperationImplementations(dependencies: SupplyOperat
 }
 
 /** Builds the redacted catalog summary. */
-function summarizeCatalog(catalog: ResourceCatalogDocument) {
+function summarizeCatalog(catalog: Awaited<ReturnType<typeof readWorkspaceCatalogOffMain>>) {
   return {
     candidates: catalog.skills.candidates.map(publicSkillCandidate),
     mcp: mcpEntries(catalog),
     plugins: pluginEntries(catalog),
     revision: catalog.revision,
+    readSet: catalog.readSet,
     skills: catalog.skills.entries.map((entry) => {
       const pin = catalog.skills.pins.find((item) => item.entryId === entry.id);
       return {

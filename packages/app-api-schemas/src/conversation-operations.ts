@@ -7,7 +7,7 @@ import {
   SubmitConversationResponseSchema,
 } from './chat-mode.js';
 import { ConversationNavigationResponseSchema } from './dashboard.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import {
   StartTaskModeRequestSchema,
   StartTaskModeResponseSchema,
@@ -28,24 +28,19 @@ const workspaceSelector = { workspaceId: WorkspaceIdSchema };
 const threadSelector = { ...workspaceSelector, threadId: ThreadIdSchema };
 
 /** Conversation discovery and submission preserve their existing bounded domain owners. */
-export const CONVERSATION_OPERATION_DEFINITIONS = {
+export const CONVERSATION_OPERATION_DEFINITIONS = defineApiOperations({
   'conversation.targets': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'List context-sensitive conversation targets.',
     inputSchema: z.object({ ...workspaceSelector, threadId: ThreadIdSchema.optional() }).strict(),
     outputSchema: ConversationTargetCatalogSchema,
     credentials: publicCredentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'optional-addressed-thread', threadField: 'threadId' },
-    policyOperation: 'thread.read',
-    mutating: false,
   },
   'conversation.navigation': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'List visible Workspace conversation activity for navigation.',
@@ -58,14 +53,10 @@ export const CONVERSATION_OPERATION_DEFINITIONS = {
       .strict(),
     outputSchema: ConversationNavigationResponseSchema,
     credentials: publicCredentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'workspace.read',
-    mutating: false,
   },
   'conversation.submit': {
     stability: 'settled',
-    binding: 'json',
     binaryRequestBody: {
       mediaType: CONVERSATION_FILE_MEDIA_TYPE,
       description:
@@ -77,43 +68,32 @@ export const CONVERSATION_OPERATION_DEFINITIONS = {
     inputSchema: SubmitConversationRequestSchema.safeExtend(threadSelector),
     outputSchema: SubmitConversationResponseSchema,
     credentials: publicCredentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'addressed-thread', threadField: 'threadId' },
-    policyOperation: 'turn.run',
-    mutating: true,
     successStatuses: [200, 202],
   },
-} as const satisfies Record<string, OperationDefinition>;
+});
 
 /** Ordinary bounded Task admission and replay, without a new Task lifecycle. */
-export const TASK_OPERATION_DEFINITIONS = {
+export const TASK_OPERATION_DEFINITIONS = defineApiOperations({
   'task.steer': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     description: 'Submit text for native processing during one exact running Task Turn.',
     inputSchema: SteerTaskRequestSchema,
     outputSchema: SteerTaskResponseSchema,
     credentials: publicCredentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'addressed-thread', threadField: 'threadId' },
-    policyOperation: 'turn.run',
-    mutating: true,
     successStatus: 200,
   },
   'task.start': {
     remoteMcp: 'native',
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     description: 'Start one bounded Task Mode delegation.',
     inputSchema: StartTaskModeRequestSchema.extend(threadSelector),
     outputSchema: StartTaskModeResponseSchema,
     credentials: publicCredentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'addressed-thread', threadField: 'threadId' },
-    policyOperation: 'turn.run',
-    mutating: true,
     successStatus: 202,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

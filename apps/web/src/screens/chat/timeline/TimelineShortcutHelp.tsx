@@ -7,7 +7,6 @@ function rows() {
     { id: 'next-decision' as const, label: timelineCopy.shortcutNextDecision },
     { id: 'latest-entry' as const, label: timelineCopy.shortcutLatestEntry },
     { id: 'catch-up-divider' as const, label: timelineCopy.shortcutCatchUpDivider },
-    { id: 'toggle-lens' as const, label: timelineCopy.shortcutToggleLens },
     { id: 'help' as const, label: timelineCopy.shortcutHelp },
   ];
 }

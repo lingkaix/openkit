@@ -127,6 +127,7 @@ describe('a Turn starts under the current Policy', () => {
     const endedDirect = await endOfTask(core, host, directTask, owner);
     const endedPlanned = await endOfTask(core, host, plannedTask, owner);
 
+    // [C-G4]
     expect(host.turns).toHaveLength(0);
     expect(host.commands).toHaveLength(0);
     expect(host.given).toHaveLength(0);
@@ -444,9 +445,7 @@ describe('a Turn starts under the current Policy', () => {
     expect(
       host.desiredObjects.filter(({ kind, want }) => kind === 'sandbox' && want === 'run')
     ).toHaveLength(0);
-    expect(
-      host.desiredObjects.some(({ kind, want }) => kind === 'sandbox' && want === 'absent')
-    ).toBe(true);
+    expect(host.stopOrders).not.toEqual([]);
     expect(host.failure).toBeUndefined();
 
     await restrictThread(core, workspaceId, owner, {

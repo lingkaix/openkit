@@ -6,10 +6,10 @@ import {
   fileWorkerReadAepSnapshotById,
   fileWorkerRecordAepSnapshot,
 } from '../storage/file-worker-client.js';
-import type { SerializedAepSnapshotRecord } from '../storage/file-worker-protocol.js';
 import type {
   AgentEnvironmentPackageSnapshotReadRecord,
   AgentEnvironmentPackageSnapshotRecord,
+  SerializedAepSnapshotRecord,
 } from './aep-snapshot-worker-ops.js';
 import {
   AgentEnvironmentSnapshotPreparationError,

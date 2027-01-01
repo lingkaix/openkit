@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { isRecord } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import type { z } from 'zod';
+import { redactInternalAgentText } from '../lib/redaction.js';
 import { formatToolInputError, modelToolInputSchema } from '../tool-input.js';
-import { redactInternalAgentText } from './redaction.js';
 
 /** JSON Schema supplied to a model-visible internal Tool. */
 export type JsonSchema = Record<string, unknown>;

@@ -35,12 +35,14 @@ function makeClient(overrides: {
   consume?: ReturnType<typeof vi.fn>;
   signIn?: ReturnType<typeof vi.fn>;
   signUp?: ReturnType<typeof vi.fn>;
+  registrationOpen?: ReturnType<typeof vi.fn>;
 }) {
   const consume = overrides.consume ?? vi.fn();
   const client = {
     auth: {
       email: {
         getSession: vi.fn(),
+        registrationOpen: overrides.registrationOpen ?? vi.fn().mockResolvedValue({ open: true }),
         signIn: overrides.signIn ?? vi.fn(),
         signOut: vi.fn(),
         signUp: overrides.signUp ?? vi.fn(),
@@ -54,12 +56,21 @@ function makeClient(overrides: {
   return { client, consume };
 }
 
+/** Registration closed while the page was open: nobody can sign up on it any more. */
+async function expectNoSignUp(signUp: ReturnType<typeof vi.fn>) {
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Sign up' })).toBeNull());
+  expect(screen.getByText('Registration is by invitation.')).toBeVisible();
+  expect(screen.queryByLabelText('Display name')).toBeNull();
+  for (const form of screen.queryAllByRole('form')) fireEvent.submit(form);
+  expect(signUp).not.toHaveBeenCalled();
+}
+
 async function revealBootstrapField(signUp: ReturnType<typeof vi.fn>) {
   const user = userEvent.setup();
   await screen.findByRole('form', { name: /account access/i });
   expect(screen.queryByLabelText('Bootstrap token')).not.toBeInTheDocument();
-  await user.click(screen.getByRole('button', { name: 'Sign up' }));
-  await user.type(screen.getByRole('textbox', { name: 'Name' }), NAME);
+  await user.click(await screen.findByRole('button', { name: 'Sign up' }));
+  await user.type(screen.getByRole('textbox', { name: 'Display name' }), NAME);
   await user.type(screen.getByRole('textbox', { name: 'Email' }), EMAIL);
   await user.type(screen.getByLabelText('Password'), PASSWORD);
   await user.click(screen.getByRole('button', { name: 'Sign up' }));
@@ -127,6 +138,57 @@ describe('server bootstrap sign-up', () => {
     sessionStorage.clear();
   });
 
+  it('takes the sign-up form away when registration closes while it is open', async () => {
+    const signUp = vi.fn();
+    let open = true;
+    const registrationOpen = vi.fn(async () => ({ open }));
+    const { client } = makeClient({ signUp, registrationOpen });
+    const { queryClient } = renderGate(client);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Sign up' }));
+    await user.type(screen.getByRole('textbox', { name: 'Display name' }), NAME);
+    await user.type(screen.getByRole('textbox', { name: 'Email' }), EMAIL);
+    await user.type(screen.getByLabelText('Password'), PASSWORD);
+    open = false;
+    await queryClient.invalidateQueries({ queryKey: ['auth', 'registration-open'] });
+    await expectNoSignUp(signUp);
+  });
+
+  it('takes the sign-up form away when it can no longer read whether registration is open', async () => {
+    const signUp = vi.fn();
+    const registrationOpen = vi
+      .fn()
+      .mockResolvedValueOnce({ open: true })
+      .mockRejectedValueOnce(new Error('unread'));
+    const { client } = makeClient({ signUp, registrationOpen });
+    const { queryClient } = renderGate(client);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole('button', { name: 'Sign up' }));
+    await user.type(screen.getByRole('textbox', { name: 'Display name' }), NAME);
+    await user.type(screen.getByRole('textbox', { name: 'Email' }), EMAIL);
+    await user.type(screen.getByLabelText('Password'), PASSWORD);
+    await queryClient.invalidateQueries({ queryKey: ['auth', 'registration-open'] });
+    await expectNoSignUp(signUp);
+  });
+
+  it('still creates the owner when registration cannot be read', async () => {
+    const consume = vi.fn().mockResolvedValue({ record: {}, token: ADMIN_TOKEN });
+    const signUp = vi.fn();
+    const registrationOpen = vi.fn().mockRejectedValue(new Error('unread'));
+    const { client } = makeClient({ consume, signUp, registrationOpen });
+    renderGate(client);
+    const user = userEvent.setup();
+    expect(await screen.findByText('Registration is by invitation.')).toBeVisible();
+    await user.click(screen.getByRole('button', { name: 'Use bootstrap token' }));
+    await user.type(screen.getByRole('textbox', { name: 'Display name' }), NAME);
+    await user.type(screen.getByRole('textbox', { name: 'Email' }), EMAIL);
+    await user.type(screen.getByLabelText('Password'), PASSWORD);
+    await user.type(screen.getByLabelText('Bootstrap token'), BOOTSTRAP_TOKEN);
+    await user.click(screen.getByRole('button', { name: 'Create owner' }));
+    expect(signUp).not.toHaveBeenCalled();
+    expect(consume).toHaveBeenCalledTimes(1);
+  });
+
   it('opens first-server bootstrap directly without a failed sign-up', async () => {
     const consume = vi.fn().mockResolvedValue({ record: {}, token: ADMIN_TOKEN });
     const signUp = vi.fn();
@@ -141,7 +203,7 @@ describe('server bootstrap sign-up', () => {
     );
     expect(screen.queryByLabelText('Bootstrap token')).not.toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: 'Use bootstrap token' }));
-    await user.type(screen.getByRole('textbox', { name: 'Name' }), NAME);
+    await user.type(screen.getByRole('textbox', { name: 'Display name' }), NAME);
     await user.type(screen.getByRole('textbox', { name: 'Email' }), EMAIL);
     await user.type(screen.getByLabelText('Password'), PASSWORD);
     await user.type(screen.getByLabelText('Bootstrap token'), BOOTSTRAP_TOKEN);
@@ -166,8 +228,8 @@ describe('server bootstrap sign-up', () => {
 
     const user = userEvent.setup();
     await screen.findByRole('form', { name: /account access/i });
-    await user.click(screen.getByRole('button', { name: 'Sign up' }));
-    await user.type(screen.getByRole('textbox', { name: 'Name' }), NAME);
+    await user.click(await screen.findByRole('button', { name: 'Sign up' }));
+    await user.type(screen.getByRole('textbox', { name: 'Display name' }), NAME);
     await user.type(screen.getByRole('textbox', { name: 'Email' }), EMAIL);
     await user.type(screen.getByLabelText('Password'), PASSWORD);
     await user.click(screen.getByRole('button', { name: 'Sign up' }));
@@ -196,8 +258,8 @@ describe('server bootstrap sign-up', () => {
 
     const user = userEvent.setup();
     await screen.findByRole('form', { name: /account access/i });
-    await user.click(screen.getByRole('button', { name: 'Sign up' }));
-    await user.type(screen.getByRole('textbox', { name: 'Name' }), NAME);
+    await user.click(await screen.findByRole('button', { name: 'Sign up' }));
+    await user.type(screen.getByRole('textbox', { name: 'Display name' }), NAME);
     await user.type(screen.getByRole('textbox', { name: 'Email' }), EMAIL);
     await user.type(screen.getByLabelText('Password'), PASSWORD);
     await user.click(screen.getByRole('button', { name: 'Sign up' }));

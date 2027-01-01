@@ -133,3 +133,139 @@ test('refuses direct deletion of an Active Workspace after exact confirmation an
     await stack?.stop();
   }
 });
+
+/** End-to-end Workspace archive, archived list disclosure, read-only banner, and reopen flow. */
+test('archives a Workspace from General settings, groups it under Archived Workspaces, shows read-only notice, and reopens it', async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  let stack: IsolatedWebStack | null = null;
+  try {
+    stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+    const demo = stack.demo;
+    if (!demo) throw new Error('The local stack created no Demo Workspace.');
+    await page.addInitScript(
+      ([workspaceId, personalWorkspaceId]) => {
+        localStorage.setItem(
+          'openkit-workspace',
+          JSON.stringify({
+            state: { currentWorkspaceId: workspaceId, selectionUserKey: personalWorkspaceId },
+            version: 0,
+          })
+        );
+      },
+      [demo.workspaceId, demo.personalWorkspaceId]
+    );
+    // Initialize the notebook while active so archived Knowledge opens on an empty read-only notebook.
+    const notebookInit = await fetch(
+      `${stack.coreUrl}/api/app/operations/knowledge.notebook.list`,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ workspaceId: demo.workspaceId, limit: 50 }),
+      }
+    );
+    expect(notebookInit.status, await notebookInit.text()).toBe(200);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${stack.webUrl}/settings/general`);
+
+    const displayName = page.getByLabel('Display name');
+    await expect(displayName).toHaveValue(demo.workspaceName);
+
+    const lifecycle = page.getByRole('region', { name: 'Lifecycle' });
+    await lifecycle.getByRole('button', { name: 'Archive Workspace' }).click();
+    const archiveDialog = page.getByRole('dialog', { name: 'Archive Workspace' });
+    await expect(archiveDialog).toBeVisible();
+    await expect(
+      archiveDialog.getByText('Nothing is running in this Workspace right now.')
+    ).toBeVisible();
+    await expect(
+      archiveDialog.getByText(
+        /archived, read only.*earlier Threads, Knowledge pages, and Artifacts/i
+      )
+    ).toBeVisible();
+
+    const archiveResponse = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === '/api/app/operations/workspace.archive' &&
+        response.request().method() === 'POST'
+    );
+    await archiveDialog.getByRole('button', { name: 'Archive Workspace' }).click();
+    const archived = await archiveResponse;
+    expect(archived.status()).toBe(200);
+    expect(archived.request().postDataJSON()).toMatchObject({
+      workspaceId: demo.workspaceId,
+      confirmCascadeDigest: expect.stringMatching(/^sha256:[0-9a-f]{64}$/),
+    });
+
+    await expect(lifecycle.getByText('Archived, read only')).toBeVisible();
+    await expect(page.getByLabel('Display name')).toBeDisabled();
+    await expect(page.getByLabel('Repository URL')).toBeDisabled();
+    await expect(page.getByLabel('Branch')).toBeDisabled();
+    const banner = page.getByRole('region', { name: 'Archived Workspace' });
+    await expect(banner).toContainText(`${demo.workspaceName} is archived, read only.`);
+    await expect(banner.getByRole('button', { name: 'Reopen' })).toBeVisible();
+
+    await page.getByRole('button', { name: 'Back to app' }).click();
+    const nav = page.getByRole('navigation', { name: 'Primary workspace navigation' });
+    const archivedToggle = nav.getByRole('button', { name: 'Archived Workspaces (1)' });
+    await expect(archivedToggle).toBeVisible();
+    await expect(archivedToggle).toHaveAttribute('aria-expanded', 'true');
+    await archivedToggle.click();
+    await expect(archivedToggle).toHaveAttribute('aria-expanded', 'false');
+    await expect(nav.getByRole('region', { name: demo.workspaceName })).toHaveCount(0);
+
+    await page.goto(`${stack.webUrl}/knowledge`);
+    const knowledgeBanner = page.getByRole('region', { name: 'Archived Workspace' });
+    await expect(knowledgeBanner).toContainText(`${demo.workspaceName} is archived, read only.`);
+    await expect(page.getByRole('button', { name: 'Add knowledge' })).toHaveCount(0);
+    await expect(page.getByText('This Workspace is archived, read only.')).toBeVisible();
+    await knowledgeBanner.getByRole('button', { name: 'Reopen' }).click();
+    const reopenDialog = page.getByRole('dialog', { name: 'Reopen Workspace' });
+    await expect(reopenDialog).toBeVisible();
+    await expect(
+      reopenDialog.getByText(/Runs missed while archived do not all run at once\./)
+    ).toBeVisible();
+    await expect(reopenDialog.getByRole('link', { name: 'Open Automations' })).toBeVisible();
+
+    const unarchiveResponse = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === '/api/app/operations/workspace.unarchive' &&
+        response.request().method() === 'POST'
+    );
+    await reopenDialog.getByRole('button', { name: 'Reopen Workspace' }).click();
+    expect((await unarchiveResponse).status()).toBe(200);
+    await expect(page.getByRole('region', { name: 'Archived Workspace' })).toHaveCount(0);
+    await expect(nav.getByRole('button', { name: /Archived Workspaces/ })).toHaveCount(0);
+    await expect(nav.getByRole('region', { name: demo.workspaceName })).toBeVisible();
+  } finally {
+    await stack?.stop();
+  }
+});
+
+test('keeps the chosen Workspace across reloads and tabs for the same person', async ({ page }) => {
+  const stack = await startIsolatedWebStack({ mode: 'local', useSimulator: true });
+  try {
+    const demo = stack.demo;
+    if (!demo) throw new Error('The local stack created no Demo Workspace.');
+    await page.goto(stack.webUrl);
+    await page.getByRole('button', { name: `${demo.workspaceName} options`, exact: true }).click();
+    await page.getByRole('menuitem', { name: 'Workspace settings', exact: true }).click();
+    const displayName = page.getByLabel('Display name');
+    await expect(displayName).toHaveValue(demo.workspaceName);
+
+    await page.reload();
+    await expect(displayName).toHaveValue(demo.workspaceName);
+    const tab = await page.context().newPage();
+    await tab.goto(`${stack.webUrl}/settings/general`);
+    await expect(tab.getByLabel('Display name')).toHaveValue(demo.workspaceName);
+    await tab.close();
+
+    // A browser that predates the account marker still has the person's Workspace choice.
+    await page.evaluate(() => localStorage.removeItem('openkit-account'));
+    await page.reload();
+    await expect(displayName).toHaveValue(demo.workspaceName);
+  } finally {
+    await stack.stop();
+  }
+});

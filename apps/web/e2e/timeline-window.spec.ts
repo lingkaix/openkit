@@ -2,6 +2,8 @@ import { mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  OPERATION_DEFINITIONS,
+  operationHttpPath,
   ThreadTimelineResponseSchema,
   type TimelineItem,
   type TimelineRunEntry,
@@ -341,6 +343,27 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
         body: JSON.stringify(payload),
       });
     });
+    // Only this window's synthetic messages are absent from Core.
+    const messageIds = new Set(turns.map(({ itemId }) => itemId));
+    await page.route(`**${operationHttpPath('thread.read-state')}`, async (route) => {
+      const definition = OPERATION_DEFINITIONS['thread.read-state'];
+      const input = definition.inputSchema.parse(route.request().postDataJSON());
+      if (
+        input.workspaceId !== workspaceId ||
+        input.threadId !== threadId ||
+        !input.itemIds?.length ||
+        !input.itemIds.every((id) => messageIds.has(id))
+      ) {
+        return route.fallback();
+      }
+      await route.fulfill({
+        json: definition.outputSchema.parse({
+          scope: 'window',
+          readItemIds: input.itemIds,
+          unreadItemIds: [],
+        }),
+      });
+    });
     await page.route('**/api/app/operations/thread.dashboard', async (route) => {
       const response = await route.fetch();
       const text = await response.text();
@@ -434,7 +457,7 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
     await mkdir(shotsDir, { recursive: true });
     await armLayoutShift(page);
     await armEarlierRequestSample(page);
-    const prefix = `${stack.webUrl}/chat/${workspaceId}/${threadId}`;
+    const prefix = `${stack.webUrl}/w/${workspaceId}/t/${threadId}`;
 
     await signInStandInOwner(stack, page);
     for (const viewport of [
@@ -445,7 +468,7 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
       await page.goto(prefix);
       await expect(page.locator('[data-timeline-entry]').first()).toBeVisible({ timeout: 20_000 });
-      const nodes = await page.locator('[data-timeline-lens] *').count();
+      const nodes = await page.locator('[data-timeline-scroll] *').count();
       console.log(`timeline-dom ${viewport.name}=${nodes}`);
       expect(nodes).toBeLessThanOrEqual(3_000);
       await page.screenshot({
@@ -454,6 +477,47 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
       });
 
       const scroller = page.locator('[data-timeline-scroll]');
+      await test.step('Only the timeline scrolls and the composer shrinks at the bottom', async () => {
+        const message = page.getByRole('textbox', { name: 'Message', exact: true });
+        const height = () => message.evaluate((node) => node.getBoundingClientRect().height);
+        await message.fill('One');
+        const single = await height();
+        await message.fill('One\nTwo\nThree\nFour');
+        expect(await height()).toBeGreaterThan(single);
+        await message.fill('One');
+        expect(await height()).toBe(single);
+        await message.fill('');
+        await message.blur();
+        await settleFontsAndFrames(page);
+        const sections = page.getByRole('navigation', { name: 'Sections' });
+        const bottom =
+          viewport.name === 'phone'
+            ? await sections.evaluate((nav) => nav.getBoundingClientRect().top)
+            : viewport.height;
+        const dock = page.locator('[data-composer-dock]');
+        expect(await dock.evaluate((node) => node.getBoundingClientRect().bottom)).toBe(bottom);
+        // Neither boundary may start scrolling when a longer draft or a notice arrives.
+        for (const boundary of [page.getByRole('main'), dock]) {
+          expect(await boundary.evaluate((node) => getComputedStyle(node).overflowY)).not.toMatch(
+            /auto|scroll/
+          );
+        }
+        expect(
+          await page
+            .getByRole('main')
+            .evaluate((main) =>
+              [document.documentElement, main, ...main.querySelectorAll('*')]
+                .filter(
+                  (node) =>
+                    node.clientHeight > 0 &&
+                    node.scrollHeight > node.clientHeight + 1 &&
+                    (node === document.documentElement ||
+                      /auto|scroll/.test(getComputedStyle(node).overflowY))
+                )
+                .map((node) => node.hasAttribute('data-timeline-scroll'))
+            )
+        ).toEqual([true]);
+      });
       const earlier = page.getByRole('button', { name: 'Load earlier' });
       await expect(earlier).toBeVisible();
       await settleFontsAndFrames(page);
@@ -590,7 +654,9 @@ test('pages the timeline window and keeps a scrolled reader still', async ({ pag
       expect(p95).toBeLessThan(50);
       await page.screenshot({ path: join(shotsDir, `${viewport.name}-new.png`), fullPage: false });
 
-      const openAll = page.getByRole('button', { name: 'Open all steps' });
+      const openAll = page.getByRole('button', {
+        name: viewport.width === 360 ? /\b501 steps\b/ : 'Open all steps',
+      });
       await openAll.focus();
       await page.keyboard.press('Enter');
       await expect(page.getByRole('dialog', { name: 'Steps' })).toBeVisible();

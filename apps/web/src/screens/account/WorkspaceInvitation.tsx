@@ -1,12 +1,14 @@
 import type { OperationOutput } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useId, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { operationFailure } from '../../app/operation-failure';
 import { Button, Card, InlineAlert, Skeleton } from '../../primitives';
 import { callerQuickChatWorkspace, chatKeys, workspaceBelongsToCaller } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
+import { AccountScope } from './AccountScope';
+import { notSentMessage } from './account-visit';
 import { AccountBoundary, AccountFrame } from './SignInScreen';
 import {
   accountAdmissionKey,
@@ -16,6 +18,7 @@ import {
   useAccountIdentity,
   useAccountMutation,
 } from './session';
+import { workspaceOfferText } from './workspace-offer-label';
 
 const unavailable = new Error(
   'This link may already be used, expired or revoked. It may also be for another account. Check who you’re signed in as or ask for a new invitation.'
@@ -42,7 +45,11 @@ export function WorkspaceInvitationRoute() {
   }, [hash, navigate, pathname, search]);
 
   if (search || hash) return null;
-  return <InvitationVisit code={code} />;
+  return (
+    <AccountScope>
+      <InvitationVisit code={code} />
+    </AccountScope>
+  );
 }
 
 /** A new link unmounts this visit. Retrying admission only remounts the protected content. */
@@ -50,6 +57,7 @@ function InvitationVisit({ code }: { code: string | undefined }) {
   const decision = useInvitationDecision(code);
   return (
     <AccountBoundary
+      inlineSetup={!!code}
       readFailureMessage={
         decision.data?.workspaceId
           ? 'Invitation accepted. We couldn’t refresh your Workspace access.'
@@ -81,19 +89,14 @@ type Decision =
 /** Keep transport diagnostics out of both the screen and the cache. */
 function invitationFailure(error: unknown, stage: 'preview' | 'decision') {
   if (error === unavailable) return unavailable;
+  const local = notSentMessage(error);
+  if (local) return new Error(local);
   if (isUnauthenticated(error)) return new Error('Sign in again to check this invitation.');
-  if (
-    error instanceof ApiCallError &&
-    ([400, 403, 404, 410].includes(error.status) ||
-      error.code === 'invitation_not_pending' ||
-      error.code === 'revision_conflict')
-  )
-    return unavailable;
-  return stage === 'preview'
-    ? retryPreview
-    : new Error(
-        'We couldn’t confirm your decision. Check your Workspaces and invitations before trying again.'
-      );
+  if (operationFailure(error).kind === 'refused') return unavailable;
+  if (stage === 'preview') return retryPreview;
+  return new Error(
+    'We couldn’t confirm your decision. Check your Workspaces and invitations before trying again.'
+  );
 }
 
 /** The code stays in this visit's closure, outside mutation variables and query keys. */
@@ -228,7 +231,9 @@ function Invitation({
         <>
           <div aria-live="polite">
             <h2 className="text-lg font-heading text-fg-strong">
-              {offer.workspaceName ?? 'Shared Workspace'}
+              {offer.workspaceId
+                ? workspaceOfferText(offer.workspaceName, offer.workspaceId)
+                : (offer.workspaceName ?? offer.workspaceId)}
             </h2>
             <p className="mt-1 text-sm text-fg-muted">
               {offer.inviterName ? `Invited by ${offer.inviterName}` : 'Inviter name unavailable'}
@@ -307,17 +312,17 @@ function Invitation({
             <Button
               size="sm"
               variant="secondary"
-              isDisabled={busy}
+              isDisabled={decision.isPending || account.isPending}
               onPress={() =>
                 account.mutate({ operation: 'signOut', email: '', password: '', name: '' })
               }
             >
-              Switch account
+              {account.waitingToSignOut ? 'Waiting to sign out…' : 'Switch account'}
             </Button>
           )}
         </div>
       )}
-      {account.isPending && <p role="status">Signing out…</p>}
+      {account.isPending && !account.waitingToSignOut && <p role="status">Signing out…</p>}
       {account.isError && <InlineAlert message={account.error.message} />}
     </>
   );

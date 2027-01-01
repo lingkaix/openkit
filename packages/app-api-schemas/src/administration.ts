@@ -1,3 +1,4 @@
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import {
   ArtifactIdSchema,
   ConfigurationCandidateFields as CandidateFields,
@@ -10,9 +11,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-
 import { SubmitConversationResponseSchema } from './chat-mode.js';
-import { ConfigReadSetSchema } from './runtime-config.js';
 
 /** Request body for one turn in the current user's private administration entry. */
 export const SubmitAdministrationConversationRequestSchema = z
@@ -51,7 +50,7 @@ const CatalogConfigurationProposalSchema = z
     targetFamily: z.enum(['gateway', 'provider']),
     targetId: z.string().min(1),
     expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    readSet: ConfigReadSetSchema.optional(),
+    readSet: ExistingConfigReadSetSchema.optional(),
     changes: z.record(z.string(), z.unknown()),
   })
   .strict();
@@ -71,7 +70,7 @@ export const WorkerGitReadConfigurationProposalSchema = z
     targetFamily: z.literal('agent'),
     targetId: z.string().min(1),
     expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    readSet: ConfigReadSetSchema.optional(),
+    readSet: ExistingConfigReadSetSchema.optional(),
     failure: ConfigurationGitFailureRefSchema,
     changes: z
       .object({
@@ -106,7 +105,7 @@ const ProviderConfigurationCandidateArtifactSchema = z
     targetFamily: z.literal('provider'),
     targetId: z.string().min(1),
     expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    readSet: ConfigReadSetSchema.optional(),
+    readSet: ExistingConfigReadSetSchema.optional(),
     changes: z.record(z.string(), z.unknown()),
     ...CandidateFields,
   })
@@ -118,7 +117,7 @@ const GatewayModelPresetsCandidateArtifactSchema = z
     targetId: z.literal('model-presets'),
     fileId: z.literal('model-presets.jsonc'),
     expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    readSet: ConfigReadSetSchema.optional(),
+    readSet: ExistingConfigReadSetSchema.optional(),
     changes: z.record(z.string(), z.unknown()),
     ...CandidateFields,
   })
@@ -134,7 +133,7 @@ const GatewayRoutingCandidateArtifactSchema = z
         message: 'Gateway model-presets candidates require fileId "model-presets.jsonc".',
       }),
     expectedRevision: z.string().regex(/^sha256:[0-9a-f]{64}$/),
-    readSet: ConfigReadSetSchema.optional(),
+    readSet: ExistingConfigReadSetSchema.optional(),
     changes: z.record(z.string(), z.unknown()),
     ...CandidateFields,
   })

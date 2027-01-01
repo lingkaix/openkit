@@ -28,6 +28,7 @@ import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { readConfigHeadInTx } from '../config/config-spine-sql.js';
 import { KnowledgeNotebook } from '../knowledge/notebook.js';
 import { parseScopeKnowledgeSchema } from '../knowledge/okf.js';
+import { assertWorkspacePolicyOwnerInTx } from '../policy/policy-head-read.js';
 import { evaluateThreadVisibility } from '../policy/policy-port.js';
 import {
   readPolicyHeadIdInTx,
@@ -308,20 +309,7 @@ export function readScopedWorkspacePolicyForRestoreInTx(tx: StorageReadTx, works
       throw new Error(`Workspace Policy table missing: ${table}`);
     }
   }
-  const foreignHead = tx.get(
-    "SELECT 1 FROM policy_heads WHERE scope_kind <> 'workspace' OR scope_id <> ? LIMIT 1",
-    workspaceId
-  );
-  if (foreignHead) {
-    throw new Error('Workspace database holds a policy_heads row for another scope.');
-  }
-  const foreignRevision = tx.get(
-    "SELECT 1 FROM policy_revisions WHERE scope_kind <> 'workspace' OR scope_id <> ? LIMIT 1",
-    workspaceId
-  );
-  if (foreignRevision) {
-    throw new Error('Workspace database holds a policy_revisions row for another scope.');
-  }
+  assertWorkspacePolicyOwnerInTx(tx, workspaceId);
   const scope = { kind: 'workspace' as const, workspaceId };
   const headId = readPolicyHeadIdInTx(tx, scope);
   if (!headId) {

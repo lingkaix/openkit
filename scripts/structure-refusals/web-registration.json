@@ -1,0 +1,12 @@
+[
+  {
+    "scope": "apps/web/src/",
+    "symbol": "InvitationFragmentScrub",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/web/src/screens/account/",
+    "literal": "Check the invitation again",
+    "allowedModules": []
+  }
+]

@@ -5,7 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
-import { deferred } from '../chat/timeline/__fixtures__/tw57fix';
+import { deferred } from '../../test/deferred';
 import { InvitationsPanel } from './InvitationsPanel';
 import { myInvitationsKey } from './session';
 
@@ -50,13 +50,32 @@ async function openInvitations() {
   async function confirm(action: 'Accept' | 'Decline') {
     await user.click(screen.getByRole('button', { name: action }));
     const dialog = screen.getByRole('dialog');
-    expect(dialog.textContent?.includes(pending.workspaceId)).toBe(false);
+    expect(dialog.textContent?.includes(pending.workspaceId)).toBe(true);
     await user.click(within(dialog).getByRole('button', { name: 'Confirm' }));
   }
   return { user, operations, confirm, queryClient };
 }
 
 describe('workspace.my-invitation-accept and workspace.my-invitation-decline · pending revision', () => {
+  it('offers the joined Workspace even when another membership has the same name', async () => {
+    const { operations, user, confirm } = await openInvitations();
+    await confirm('Accept');
+    operations['workspace.my-invitation-list'].mockResolvedValue({ items: [accepted] });
+    operations['workspace.list'].mockResolvedValue({
+      items: [
+        {
+          workspace: { id: 'ws_00000000-0000-7288-a428-32334d5b78c6', name: 'Research' },
+          membershipStatus: 'active',
+        },
+        joined,
+      ],
+    });
+    await user.click(await screen.findByRole('button', { name: 'Refresh access' }));
+    expect(
+      await screen.findByRole('button', { name: `Open Research (${pending.workspaceId})` })
+    ).toBeVisible();
+  });
+
   it('cancels a stale confirmation and requires a new choice on the refreshed revision', async () => {
     const { user, operations, confirm, queryClient } = await openInvitations();
     expect(screen.getByText(/Expires/)).toBeVisible();
@@ -141,9 +160,52 @@ describe('workspace.my-invitation-accept and workspace.my-invitation-decline · 
       expect(screen.queryByRole('button', { name: /Open/ })).toBeNull();
       list.mockResolvedValueOnce({ items: [accepted] });
       await user.click(screen.getByRole('button', { name: 'Refresh access' }));
-      expect(await screen.findByRole('button', { name: 'Open Research' })).toBeVisible();
+      expect(
+        await screen.findByRole('button', { name: `Open Research (${accepted.workspaceId})` })
+      ).toBeVisible();
       expect(operations['workspace.list']).toHaveBeenCalled();
       expect(list).toHaveBeenCalledTimes(3);
     }
   );
+
+  it('displays Core-projected Workspace and inviter names on an unfamiliar pending invitation and retains them after accepting', async () => {
+    const projectedPending = {
+      ...pending,
+      workspaceName: 'Trail Team',
+      inviterName: 'Ada Lovelace',
+    };
+    const operations = {
+      'workspace.my-invitation-list': vi.fn().mockResolvedValue({ items: [projectedPending] }),
+      'workspace.my-invitation-accept': vi.fn().mockResolvedValue({ invitation: accepted }),
+      'workspace.my-invitation-decline': vi.fn(),
+      'workspace.list': vi.fn().mockResolvedValue({ items: [] }),
+    };
+    const client = {
+      operations,
+      core: { meta: vi.fn().mockResolvedValue({}) },
+    } as unknown as CoreClient;
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={queryClient}>
+          <CoreClientProvider client={client}>
+            <InvitationsPanel />
+          </CoreClientProvider>
+        </QueryClientProvider>
+      </MemoryRouter>
+    );
+    const user = userEvent.setup();
+    const offer = `Trail Team (${pending.workspaceId})`;
+    expect(await screen.findByText(offer)).toBeVisible();
+    expect(screen.getByText('Invited by Ada Lovelace')).toBeVisible();
+
+    await user.click(screen.getByRole('button', { name: 'Accept' }));
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveTextContent(`Join ${offer} as a full member?`);
+    await user.click(within(dialog).getByRole('button', { name: 'Confirm' }));
+
+    expect(await screen.findByText('accepted')).toBeVisible();
+    expect(screen.getByText(`Trail Team (${pending.workspaceId})`)).toBeVisible();
+    expect(screen.getByText('Invited by Ada Lovelace')).toBeVisible();
+  });
 });

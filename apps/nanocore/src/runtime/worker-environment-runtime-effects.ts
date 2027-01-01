@@ -23,6 +23,7 @@ import type {
   HostImageObjectRequest,
   NanoHostObjectExchange,
 } from '../hosts/nanohost-object-exchange.js';
+import { storageGaveNoAnswer } from '../storage/control-store-errors.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import {
   type AbsoluteMonotonicDeadline,
@@ -147,6 +148,8 @@ export interface WorkerEnvironmentRuntimeEffects {
     readonly authorize: () => boolean | Promise<boolean>;
     readonly imageDigest: string;
     readonly requestId: string;
+    /** Ends the time that an earlier attempt of the same request began. */
+    readonly answerDeadline?: AbortSignal | undefined;
     readonly targetId?: string | undefined;
     readonly signal: AbortSignal | undefined;
   }): Promise<PreparedWorkerEnvironmentImage>;
@@ -317,10 +320,12 @@ export function createWorkerEnvironmentRuntimeEffects(
       const preparationDeadline = input.placement
         ? (input.placement.allowance ?? deadlineFromTimeoutMs(imageAnswerMs))
         : undefined;
-      const late = input.placement?.deadline ?? AbortSignal.timeout(imageAnswerMs);
+      const late =
+        input.placement?.deadline ?? input.answerDeadline ?? AbortSignal.timeout(imageAnswerMs);
       const signal = input.signal ? AbortSignal.any([input.signal, late]) : late;
       const requireCurrent = () => {
-        signal.throwIfAborted();
+        // What the Host already did for a preparation counts also when its time is over.
+        (input.placement ? signal : input.signal)?.throwIfAborted();
         if (input.placement && (!input.targetId || !input.placement.isCurrent())) {
           throw new Error('The Worker image Host connection changed.');
         }
@@ -336,7 +341,9 @@ export function createWorkerEnvironmentRuntimeEffects(
           })
           .catch((cause: unknown) => {
             if (!late.aborted || input.signal?.aborted) throw cause;
-            throw new Error('The Host did not make the Worker image ready in time.', { cause });
+            throw new Error('The Host did not make the Worker image ready in time.', {
+              cause: storageGaveNoAnswer(cause) ? cause : late.reason,
+            });
           });
         requireCurrent();
         return response;
@@ -373,6 +380,7 @@ export function createWorkerEnvironmentRuntimeEffects(
       );
       if (acquired !== imageDigest)
         throw new Error('NanoHost image acquisition returned a different digest.');
+      await deliveryAuthority(input.authorize)();
       const inspection = parseNanoHostImageInspection(
         await ask({
           objectId: effectRequestId(input.requestId, 'image.inspect'),
@@ -460,7 +468,6 @@ export function createWorkerEnvironmentRuntimeEffects(
         proof.objectId !== objectId ||
         proof.storageRef !== input.binding.storageRef ||
         proof.attachmentGeneration !== input.binding.attachmentGeneration ||
-        proof.physicalEpoch !== input.volumeTarget.physicalEpoch ||
         proof.receiptStoreId !== input.volumeTarget.hostStoreId
       ) {
         return null;

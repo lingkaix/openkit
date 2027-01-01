@@ -173,12 +173,12 @@ NanoCore-managed supply and the upward interface remain Gateway-mediated; separa
 
 The Gateway owns member selection, retry, and failover for a Logical Model. The capability mediation component in a worker environment does not own them. The Logical Model and its contract stay fixed for the owning internal-role run or worker Turn.
 
-- The Gateway MUST be the only owner of member selection, retry, and failover for a Logical Model. A Provider, an adapter, a runtime, or a worker MUST NOT add a second fallback path for inference that Core manages. (`A-MED-19`; tier 2; enforced by: review)
+- The Gateway MUST be the only owner of member selection, retry, and failover for a Logical Model. A Provider, an adapter, a runtime, or a worker MUST NOT add a second fallback path for inference that Core manages. (`A-MED-19`; tier 2; enforced by: `apps/nanocore/src/contract/a-turn-says-when-its-model-cannot.test.ts` case "a Worker and the Assistant explain HTTP %i to the administrator and a member", `apps/nanocore/src/contract/m6-provider-refusal-restart.test.ts` case "A-MED-19, A-MED-20 (#900): preserves closed provider refusal codes and safe presentation across real Core process restart", review)
 - Where a route enables failover, the Gateway MAY move to another eligible member only before it releases output of the attempt to the caller ([Fault Tolerance](fault-tolerance.md#rules-by-fault-source)). The other member MUST satisfy the same fixed contract. (`A-MED-20`; tier 1; enforced by: `apps/nanocore/src/llm/gateway-execution.test.ts` case "does not repeat an already committed attempt", review)
 
 Member availability is a current projection. Core computes it again for discovery, for each call, and after restart. A member whose supply is absent is unavailable. That state is not a configuration error, and it does not rewrite the route. A Logical Model with no available member stays a valid reference, and a request for it fails with a typed unavailable result.
 
-- Core MUST NOT replace an unavailable Logical Model with a different one. (`A-MED-21`; tier 1; enforced by: review)
+- Core MUST NOT replace an unavailable Logical Model with a different one. (`A-MED-21`; tier 1; enforced by: `apps/nanocore/src/contract/fresh-server-defaults.test.ts` cases "never guesses a model for a custom or local provider (A-MED-21, A-MED-41)", "keeps the same reason when a member reads a Worker failure after admission (A-MED-21)" and "checks a requested name before the Agent allowance and keeps the Gateway default when disabled (A-MED-21)", `apps/nanocore/src/internal-agents/profile-resolver.test.ts` case "keeps an exact choice beside a compatible model when supply changes (A-MED-21)", review)
 
 The `CapabilityCall` of the logical invocation retains the route lineage: each member that was unavailable at selection and each attempt. Product discovery shows the Logical Model only. Provider Profile, provider-native model, account, and member identity stay out of product discovery.
 
@@ -237,15 +237,15 @@ The gateway is the enforcement point for capability rate limits, usage budgets, 
 
 `Budget` is an authored limit on measured consumption inside one attributable scope, such as one capability route or one Turn. A Budget names its scope, its unit, and its limit. It uses the units and the attribution that [Evidence](evidence.md#usage-and-metering) owns.
 
-- A Budget MUST have one scope, one unit, and one limit that Core owns. Core MUST NOT evaluate a Budget in one unit against a measurement in another unit. (`A-MED-33`; tier 1; enforced by: review)
-- Core MUST be the only authority for a Budget. An executor, an external platform, an adapter, or a worker MUST NOT set, raise, or reset one ([Architecture](architecture.md#compute-and-harness-neutrality)). (`A-MED-34`; tier 1; enforced by: review)
+- A Budget MUST have one scope, one unit, and one limit that Core owns. Core MUST NOT evaluate a Budget in one unit against a measurement in another unit. (`A-MED-33`; tier 1; enforced by: `apps/nanocore/src/storage/m8-accounting-and-evidence.contract.test.ts` case "A-MED-16/33/34/36, A-EVD-8/20: enforces Workspace llm.decision 2,000/UTC-day last-unit admission, replay at capacity, restart durability, UTC rollover, and Server fail-closed refusal", review)
+- Core MUST be the only authority for a Budget. An executor, an external platform, an adapter, or a worker MUST NOT set, raise, or reset one ([Architecture](architecture.md#compute-and-harness-neutrality)). (`A-MED-34`; tier 1; enforced by: `apps/nanocore/src/storage/m8-accounting-and-evidence.contract.test.ts` case "A-MED-16/33/34/36, A-EVD-8/20: enforces Workspace llm.decision 2,000/UTC-day last-unit admission, replay at capacity, restart durability, UTC rollover, and Server fail-closed refusal", review)
 
 Enforcement is a Policy projection at the mediation boundary. [Policy](policy.md) owns that authority.
 
 Each Budget's owning contract states the unit, the scope, the measuring producer, the enforcement point, the missing-measurement behavior, and the restart durability. The owning contract states whether new consumption is refused while its measurement is missing. The raw model output bound of a Turn refuses further inference. The owning contract states whether the measurement survives restart. A process-local counter is allowed.
 
-- A missing or unknown measurement MUST NOT produce a claim of exhaustion or a reading of zero. (`A-MED-35`; tier 1; enforced by: review)
-- Core MUST NOT present a measurement that does not survive a restart as a durable limit. (`A-MED-36`; tier 1; enforced by: review)
+- A missing or unknown measurement MUST NOT produce a claim of exhaustion or a reading of zero. (`A-MED-35`; tier 1; enforced by: `apps/nanocore/src/storage/m8-accounting-and-evidence.contract.test.ts` case "A-MED-16/17/35/36, A-EVD-14/20: verifies Worker raw-output exact last byte, +1 overflow, crash/restart unknown authority refusal, unmetered completion, and idempotent replay across restart", review)
+- Core MUST NOT present a measurement that does not survive a restart as a durable limit. (`A-MED-36`; tier 1; enforced by: `apps/nanocore/src/storage/m8-accounting-and-evidence.contract.test.ts` case "A-MED-16/33/34/36, A-EVD-8/20: enforces Workspace llm.decision 2,000/UTC-day last-unit admission, replay at capacity, restart durability, UTC rollover, and Server fail-closed refusal", review)
 
 An exhausted Budget does not change accepted results. More work needs a new decision through [Human Attention](work-model.md#human-attention). A choice of scope, priority, or a permitted model is an Elicitation Gate. A decision that authorizes more spending is an Approval Gate. A retry after exhaustion is a new authorized request.
 

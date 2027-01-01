@@ -17,7 +17,7 @@ Standing Supply configuration lives in SQLite under the unified `supply.catalog/
 
 The admission summary and completion summary carry the command input digest.
 
-For connector selection, MCP version and binding changes, and shared MCP access, Main reads admitted Policy after admission. Supply checks the Policy write count and the catalog revision before publication. A local MCP entry keeps hiding the shared server after removal.
+For connector selection, MCP version and binding changes, and shared MCP access, Main reads admitted Policy after admission. Supply and generic catalog edits compare the reviewed catalog head, installation generation and Server Policy revision before publication. The Policy write count is for display only. A local MCP entry keeps hiding the shared server after removal.
 
 After a change of an MCP entry Core loads it for the running server. The answer says separately whether the entry is saved and whether it is active.
 

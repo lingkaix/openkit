@@ -7,11 +7,12 @@ import {
   parseHistoryRequest,
 } from '../history/history-operations.js';
 import { readActiveTurnRow } from '../history/history-records.js';
-import { hasOutcomeForWorker } from '../runtime/worker-outcomes.js';
+import { waitingGate } from '../runtime/worker-outcomes.js';
 import {
   ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
   type StorageAuthorityDecision,
+  StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
   type StorageWriteContext,
@@ -21,7 +22,7 @@ import type { LifecycleEffect } from '../storage/lifecycle-commit-p03.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { openGoalIds } from './goal-cards.js';
 import { settleGoal, settleGoalEffects } from './goal-stop.js';
-import { openTasks, whyNoTaskWork } from './goal-task-state.js';
+import { openTasks, taskHasLiveWork, whyNoTaskWork } from './goal-task-state.js';
 
 /*
  * What Core still has to do after somebody stopped a Goal, a card or a Worker.
@@ -33,6 +34,7 @@ import { openTasks, whyNoTaskWork } from './goal-task-state.js';
 interface UnsettledRequest extends HistoryRequest {
   /** The Thread of a Goal or of one of its Tasks, or null for every Goal of the Workspace. */
   readonly threadId: string | null;
+  readonly deliverWaiting: boolean;
 }
 interface SettleRequest extends HistoryRequest {
   readonly goalId: string;
@@ -57,8 +59,24 @@ const authorize = (
     ? { allowed: true, grant: caller }
     : { allowed: false, refusal: 'forbidden' };
 
-const reader = (tx: StorageReadTx, { owner }: HistoryRequest, contentRoot: string | null) =>
-  ({ tx, owner, contentRoot }) satisfies HistoryReader;
+const readerOf = (
+  ctx: Pick<
+    StorageReadContext,
+    'tx' | 'coreTx' | 'nanohostTx' | 'nanohostUnavailable' | 'dataRoot'
+  > & { readonly now?: string | undefined },
+  { owner }: HistoryRequest,
+  contentRoot: string | null
+) =>
+  ({
+    tx: ctx.tx,
+    coreTx: ctx.coreTx,
+    nanohostTx: ctx.nanohostTx,
+    nanohostUnavailable: ctx.nanohostUnavailable,
+    dataRoot: ctx.dataRoot,
+    now: ctx.now,
+    owner,
+    contentRoot,
+  }) satisfies HistoryReader;
 
 const goalOf = (tx: StorageReadTx, { owner }: HistoryRequest, goalId: string): GoalRow | null =>
   owner.kind === 'workspace' ? readGoal(tx, { workspaceId: owner.workspaceId, goalId }) : null;
@@ -68,38 +86,53 @@ export const goalSettleOperations = defineOwnerStorageOperations('History', {
     kind: 'read',
     op: 'history.goal.unsettled',
     families: ['workspace'],
+    readsCore: true,
+    readsNanoHost: 'optional',
     bindSubject: (input: UnsettledRequest) => historyDbKey(input.owner),
     authorize,
     validateInput: (payload: unknown): UnsettledRequest => ({
       ...parseHistoryRequest(payload),
-      threadId: z.looseObject({ threadId: ThreadIdSchema.nullable() }).parse(payload).threadId,
+      ...z
+        .object({ threadId: ThreadIdSchema.nullable(), deliverWaiting: z.boolean() })
+        .parse(payload),
     }),
     validateOutput: (value: unknown) => unsettled.parse(value),
-    handler: ({ tx }: StorageReadContext, input: UnsettledRequest): UnsettledGoals => {
+    handler: (ctx: StorageReadContext, input: UnsettledRequest): UnsettledGoals => {
+      const { tx } = ctx;
       const rows = openGoalIds(tx, input.threadId).flatMap((id) => goalOf(tx, input, id) ?? []);
+      const scanReader = readerOf(ctx, input, null);
+      const isSettleable = (row: GoalRow): boolean => {
+        try {
+          return settleGoalEffects(scanReader, row).length > 0;
+        } catch (error) {
+          if (error instanceof StorageOperationRefusalError && error.code === 'recovery_required')
+            return false;
+          throw error;
+        }
+      };
       return {
-        goalIds: rows
-          .filter((row) => settleGoalEffects(reader(tx, input, null), row).length > 0)
-          .map(({ goal }) => goal.goalId),
+        goalIds: rows.filter(isSettleable).map(({ goal }) => goal.goalId),
         running: rows.flatMap(({ goal }) =>
           openTasks(tx, goal).flatMap(({ fact: { state, threadId } }) => {
             const turn = state === 'Stopping' && readActiveTurnRow(tx, input.owner, threadId);
             return turn ? [{ threadId, turnId: turn.turn.id }] : [];
           })
         ),
-        // An event of the Task Thread itself already offers the outcome.
+        // Only a Task's own events or recovery can offer an outcome that a Turn already showed.
         waiting: rows
-          .filter(({ goal }) => input.threadId === null || input.threadId === goal.threadId)
-          .flatMap(({ goal: { workspaceId, goalId } }) =>
-            openTasks(tx, { workspaceId, goalId }).map(({ fact }) => fact.threadId)
-          )
           .filter(
-            (threadId) =>
-              hasOutcomeForWorker(tx, threadId) &&
-              !readActiveTurnRow(tx, input.owner, threadId) &&
+            ({ goal }) =>
+              input.deliverWaiting && (input.threadId === null || input.threadId === goal.threadId)
+          )
+          .flatMap(({ goal: { workspaceId, goalId } }) => openTasks(tx, { workspaceId, goalId }))
+          .filter(
+            (task) =>
+              waitingGate(tx, task.fact.threadId, true) &&
+              !taskHasLiveWork(scanReader, task, { onProofUnavailable: 'unknown' }) &&
               input.owner.kind === 'workspace' &&
-              !whyNoTaskWork(tx, input.owner.workspaceId, threadId)
-          ),
+              !whyNoTaskWork(tx, input.owner.workspaceId, task.fact.threadId)
+          )
+          .map(({ fact }) => fact.threadId),
       };
     },
   },
@@ -107,6 +140,8 @@ export const goalSettleOperations = defineOwnerStorageOperations('History', {
     kind: 'write',
     op: 'history.goal.settle',
     families: ['workspace'],
+    readsCore: true,
+    readsNanoHost: 'optional',
     lifecycleObjects: ['Goal', 'Task', 'Turn', 'Item', 'Gate'],
     bindSubject: (input: SettleRequest) => historyDbKey(input.owner),
     authorize,
@@ -119,14 +154,29 @@ export const goalSettleOperations = defineOwnerStorageOperations('History', {
         .parse(payload),
     }),
     validateOutput: (value: unknown) => z.null().parse(value),
-    effects: ({ tx }: StorageReadContext, input: SettleRequest): LifecycleEffect[] => {
-      const row = goalOf(tx, input, input.goalId);
-      return row ? settleGoalEffects(reader(tx, input, input.contentRoot), row) : [];
+    effects: (ctx: StorageReadContext, input: SettleRequest): LifecycleEffect[] => {
+      const row = goalOf(ctx.tx, input, input.goalId);
+      return row ? settleGoalEffects(readerOf(ctx, input, input.contentRoot), row) : [];
     },
-    handler: ({ tx, now, generation }: StorageWriteContext, input: SettleRequest): null => {
-      const row = goalOf(tx, input, input.goalId);
+    handler: (ctx: StorageWriteContext, input: SettleRequest): null => {
+      const row = goalOf(ctx.tx, input, input.goalId);
       const { owner, contentRoot } = input;
-      if (row) settleGoal({ tx, now, owner, contentRoot, requestId: null, generation }, row);
+      if (row)
+        settleGoal(
+          {
+            tx: ctx.tx,
+            coreTx: ctx.coreTx,
+            nanohostTx: ctx.nanohostTx,
+            nanohostUnavailable: ctx.nanohostUnavailable,
+            dataRoot: ctx.dataRoot,
+            now: ctx.now,
+            owner,
+            contentRoot,
+            requestId: null,
+            generation: ctx.generation,
+          },
+          row
+        );
       return null;
     },
   },

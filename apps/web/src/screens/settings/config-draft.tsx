@@ -1,5 +1,10 @@
-import { sameConfigReadSet, selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import {
+  formatSubscriptionInstanceId,
+  ProviderSubscriptionAccountSlotIdSchema,
+  sameConfigReadSet,
+  selectReviewedWriteReadSet,
+} from '@openkit/app-api-schemas';
+import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
 import { type QueryKey, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ParseError, parse as parseJsonc } from 'jsonc-parser';
 import {
@@ -10,6 +15,7 @@ import {
   useState,
   useSyncExternalStore,
 } from 'react';
+import { sha256DigestOfUtf8 } from '../../app/content-digest';
 import { Button, Card, InlineAlert, TextField } from '../../primitives';
 import { redactSecretShapedText } from './secret-safe';
 
@@ -57,14 +63,6 @@ export function workspaceConfigKey(
   return { scopeKind: 'workspace', ownerId: workspaceId, kind, instanceId };
 }
 
-export function userConfigKey(
-  userId: string,
-  kind: ConfigKindId,
-  instanceId = 'default'
-): ConfigEntityKey {
-  return { scopeKind: 'user', ownerId: userId, kind, instanceId };
-}
-
 export function configKeyId(key: ConfigEntityKey): string {
   return `${key.scopeKind}:${key.ownerId}:${key.kind}:${key.instanceId}`;
 }
@@ -81,10 +79,6 @@ export function sameConfigKey(
       left.kind === right.kind &&
       left.instanceId === right.instanceId
   );
-}
-
-export function configBundleMemberKey(key: Pick<ConfigEntityKey, 'kind' | 'instanceId'>): string {
-  return `${key.kind}/${key.instanceId}`;
 }
 
 export function configKindLabel(kind: ConfigKindId): string {
@@ -141,13 +135,6 @@ export function configScopeLabel(scopeKind: ConfigScopeKind): string {
     case 'user':
       return 'Personal';
   }
-}
-
-function createConfigRequestId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID();
-  }
-  return `cfg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
 }
 
 export function configDocumentVersion(kind: ConfigKindId): 1 | 2 {
@@ -288,85 +275,130 @@ export async function readConfigSources(
   return sources;
 }
 
+/** Read the named slot before the person approves creation or recreation. */
+export function useSubscriptionCreationBase(
+  client: CoreClient,
+  provider: 'openai-codex' | 'xai',
+  slot: string,
+  enabled: boolean
+) {
+  const valid = ProviderSubscriptionAccountSlotIdSchema.safeParse(slot).success;
+  const review = useQuery({
+    queryKey: ['settings', 'subscription-create', provider, slot],
+    enabled: enabled && valid,
+    gcTime: 0,
+    retry: false,
+    queryFn: async () => {
+      const key = serverConfigKey('subscription', formatSubscriptionInstanceId(provider, slot));
+      const [source] = await readConfigSources(client, [key]);
+      if (!source || source.exists) throw new Error('The account slot already exists.');
+      return reviewedBase(source);
+    },
+  });
+  return review;
+}
+
 export interface ReviewedConfigEntry {
   readonly key: ConfigEntityKey;
-  readonly expectedRevisionId: string | null;
-  readonly expectedReadSet?: ConfigReadSet;
   readonly remove: boolean;
   readonly text: string | null;
   readonly expectedProviderKey?: ConfigProviderKeyBinding;
   readonly source: ConfigSource;
+  readonly expectedReadSet?: ConfigReadSet;
 }
 
-interface ReviewedConfigWrite {
-  readonly scopeKind: ConfigScopeKind;
-  readonly ownerId: string;
-  readonly targetGeneration: string;
-  readonly entries: readonly ReviewedConfigEntry[];
-  readonly reason: string;
+type SingleInput = Parameters<CoreClient['operations']['config.apply']>[0];
+type BundleInput = Parameters<CoreClient['operations']['config.bundle-apply']>[0];
+type PreparedWrite =
+  | { kind: 'single'; input: Omit<SingleInput, 'initialProviderApiKey'> }
+  | { kind: 'bundle'; input: BundleInput };
+
+function reviewedBase(source: ConfigSource) {
+  if (!source.readSet)
+    throw new InvalidConfigSource('Refresh the current configuration before saving.');
+  return source.readSet;
 }
 
-type ReviewedWriteCommitResult =
-  | { readonly kind: 'single'; readonly applied: ConfigApplyResult }
-  | { readonly kind: 'bundle'; readonly applied: ConfigBundleApplyResult };
-
-/**
- * Commits an already-reviewed single or bundled configuration write without re-reading heads.
- * Guarantees what is sent matches the exact reviewed targets, revisions, generation, and content.
- */
-async function commitReviewedWrite(
+/** Resolve changed references against the displayed base exactly once before a live write. */
+async function prepareReviewedWrite(
   client: CoreClient,
-  write: ReviewedConfigWrite,
-  options?: {
-    readonly initialProviderApiKey?: string;
-    readonly requestId?: string;
-  }
-): Promise<ReviewedWriteCommitResult> {
-  if (write.entries.length === 0) {
-    throw new Error('Reviewed configuration write has no entries.');
-  }
-  if (write.entries.length === 1) {
-    const entry = write.entries[0]!;
-    const expectedReadSet = entry.remove
-      ? undefined
-      : (entry.expectedReadSet ?? entry.source.readSet);
-    const applied = await client.operations['config.apply']({
-      requestId: options?.requestId ?? createConfigRequestId(),
-      key: entry.key,
-      targetGeneration: write.targetGeneration,
-      expectedRevisionId: entry.expectedRevisionId,
-      ...(expectedReadSet ? { expectedReadSet } : {}),
-      text: entry.remove ? null : entry.text,
-      remove: entry.remove,
-      reason: write.reason,
-      ...(entry.remove && entry.expectedProviderKey
-        ? { expectedProviderKey: entry.expectedProviderKey }
-        : {}),
-      ...(!entry.remove && options?.initialProviderApiKey
-        ? { initialProviderApiKey: options.initialProviderApiKey }
-        : {}),
-    });
-    return { kind: 'single', applied };
-  }
-  const members: BundleMemberDraft[] = write.entries.map((entry) => {
-    if (entry.remove || entry.text === null) {
-      throw new Error('Bundled configuration writes require non-removal text for every entry.');
+  change: Extract<FrozenSettingsChange, { kind: 'config-write' }>
+): Promise<PreparedWrite> {
+  const { entries, requestId, reason, scopeKind, ownerId } = change;
+  if (!entries.length)
+    throw new InvalidConfigSource('Reviewed configuration write has no entries.');
+  if (entries.length === 1) {
+    const entry = entries[0]!;
+    const { key, remove, source } = entry;
+    const text = remove ? null : entry.text;
+    const base = reviewedBase(source);
+    let expectedReadSet = entry.expectedReadSet;
+    if (!expectedReadSet) {
+      const checked = await client.operations['config.validate']({
+        key,
+        remove,
+        text,
+        expectedRevisionId: base.expectedRevision,
+      });
+      expectedReadSet = selectReviewedWriteReadSet(base, checked);
     }
     return {
-      key: entry.key,
-      expectedRevisionId: entry.expectedRevisionId,
-      text: entry.text,
+      kind: 'single',
+      input: {
+        requestId,
+        reason,
+        key,
+        remove,
+        text,
+        expectedReadSet,
+        ...(remove && entry.expectedProviderKey
+          ? { expectedProviderKey: entry.expectedProviderKey }
+          : {}),
+      },
     };
+  }
+  const documents = [];
+  const files: Record<string, string> = {};
+  const expectedReadSets: Record<string, ConfigReadSet> = {};
+  for (const entry of entries) {
+    if (entry.remove || entry.text === null)
+      throw new InvalidConfigSource('A bundle requires text for every entry.');
+    const { kind, instanceId } = entry.key;
+    const id = `${kind}/${instanceId}`;
+    const path = `${id}.json`;
+    documents.push({
+      kind,
+      instanceId,
+      path,
+      documentVersion: configDocumentVersion(kind),
+      ...(await sha256DigestOfUtf8(entry.text)),
+    });
+    files[path] = entry.text;
+    expectedReadSets[id] = reviewedBase(entry.source);
+  }
+  const input = {
+    requestId,
+    scopeKind,
+    ownerId,
+    reason,
+    manifest: { schemaVersion: 1 as const, requiredFeatures: [], scopeKind, documents },
+    files,
+    bindings: { credentials: {}, principals: {}, resources: {} },
+  };
+  const preview = await client.operations['config.bundle-apply']({
+    ...input,
+    expectedReadSets,
+    dryRun: true,
   });
-  const applied = await applyConfigBundle(client, {
-    scopeKind: write.scopeKind,
-    ownerId: write.ownerId,
-    targetGeneration: write.targetGeneration,
-    members,
-    reason: write.reason,
-    ...(options?.requestId ? { requestId: options.requestId } : {}),
-  });
-  return { kind: 'bundle', applied };
+  if (!preview.reviewDigest)
+    throw new InvalidConfigSource('Resolve missing bindings before applying this bundle.');
+  const sets = Object.fromEntries(
+    preview.results.map(({ key, readSet }) => [`${key.kind}/${key.instanceId}`, readSet])
+  );
+  return {
+    kind: 'bundle',
+    input: { ...input, expectedReadSets: sets, reviewDigest: preview.reviewDigest, dryRun: false },
+  };
 }
 
 export type SettingsChangeNoticeScope = 'gateway' | 'configuration';
@@ -377,7 +409,7 @@ export type FrozenSettingsChange =
       readonly requestId: string;
       readonly scopeKind: ConfigScopeKind;
       readonly ownerId: string;
-      readonly targetGeneration: string;
+      readonly prepared?: PreparedWrite;
       readonly entries: readonly ReviewedConfigEntry[];
       readonly reason: string;
       readonly requiresInitialKey: boolean;
@@ -500,7 +532,7 @@ export type SettingsChangeEvent =
       readonly message: string;
       readonly reviewedCurrentSources?: readonly ConfigSource[];
     }
-  | { readonly type: 'REPLY_LOST' }
+  | { readonly type: 'REPLY_LOST'; readonly prepared?: PreparedWrite }
   | {
       readonly type: 'READ_OBSERVED_WHILE_UNKNOWN';
       readonly observedSources: readonly ConfigSource[];
@@ -709,7 +741,10 @@ export function transitionSettingsChange(
       if (state.phase !== 'sending') return state;
       return {
         phase: 'unknown',
-        change: state.change,
+        change:
+          state.change.kind === 'config-write' && event.prepared
+            ? { ...state.change, prepared: event.prepared }
+            : state.change,
         attemptCount: state.attemptCount,
       };
 
@@ -856,6 +891,7 @@ function summarizeSources(sources: readonly ConfigSource[]): string {
 interface SettingsChangeStoreSnapshot {
   readonly states: ReadonlyMap<string, SettingsChangeState>;
   readonly notices: readonly SettingsChangeNotice[];
+  readonly commitCounts: ReadonlyMap<string, number>;
 }
 
 /**
@@ -864,17 +900,20 @@ interface SettingsChangeStoreSnapshot {
  */
 export class SettingsChangeStore {
   private readonly states = new Map<string, SettingsChangeState>();
+  private readonly commitCounts = new Map<string, number>();
   private notices: SettingsChangeNotice[] = [];
   private readonly listeners = new Set<() => void>();
   private snapshot: SettingsChangeStoreSnapshot = {
     states: new Map(),
     notices: [],
+    commitCounts: new Map(),
   };
 
   private emit() {
     this.snapshot = {
       states: new Map(this.states),
       notices: [...this.notices],
+      commitCounts: new Map(this.commitCounts),
     };
     for (const listener of this.listeners) listener();
   }
@@ -944,6 +983,9 @@ export class SettingsChangeStore {
   dispatch(changeId: string, event: SettingsChangeEvent): SettingsChangeState {
     const prev = this.getState(changeId);
     const next = transitionSettingsChange(prev, event);
+    if (next.phase === 'committed' && prev.phase !== 'committed') {
+      this.commitCounts.set(changeId, (this.commitCounts.get(changeId) ?? 0) + 1);
+    }
     if (next.phase === 'editing') this.states.delete(changeId);
     else this.states.set(changeId, next);
     this.emit();
@@ -960,7 +1002,7 @@ export class SettingsChangeStore {
       throw new UnfinishedSettingsChangeError(changeId, prev.change.label);
     }
     const frozen: FrozenSettingsChange =
-      input.kind === 'config-write' ? { ...input, requestId: createConfigRequestId() } : input;
+      input.kind === 'config-write' ? { ...input, requestId: createRequestId() } : input;
     const unfinished = this.findUnfinishedChangeForKeys(targetKeysForChange(frozen));
     if (unfinished) {
       throw new UnfinishedSettingsChangeError(unfinished.changeId, unfinished.label);
@@ -1047,9 +1089,7 @@ export class SettingsChangeStore {
         throw new UnfinishedSettingsChangeError(unfinished.changeId, unfinished.label);
       }
     }
-    const started = this.dispatch(changeId, { type: 'SEND_START' });
-    if (started.phase !== 'sending') return started;
-    return this.executeChange(changeId, client, started.change, started.attemptCount, options);
+    return this.executeChange(changeId, client, 'SEND_START', options);
   }
 
   async reviewAndSend(
@@ -1078,10 +1118,7 @@ export class SettingsChangeStore {
       readonly onRefused?: (state: Extract<SettingsChangeState, { phase: 'refused' }>) => void;
     }
   ): Promise<SettingsChangeState> {
-    this.clearRepeatNoticesFor(changeId);
-    const started = this.dispatch(changeId, { type: 'REPEAT_SEND_START' });
-    if (started.phase !== 'sending') return started;
-    return this.executeChange(changeId, client, started.change, started.attemptCount, options);
+    return this.executeChange(changeId, client, 'REPEAT_SEND_START', options);
   }
 
   /** Reads current head while remaining Unknown (never settles Unknown; used e.g. for key-set version display). */
@@ -1120,8 +1157,7 @@ export class SettingsChangeStore {
   private async executeChange(
     changeId: string,
     client: CoreClient,
-    change: FrozenSettingsChange,
-    attemptCount: number,
+    type: 'SEND_START' | 'REPEAT_SEND_START',
     options?: {
       readonly initialProviderApiKey?: string;
       readonly apiKey?: string;
@@ -1129,6 +1165,13 @@ export class SettingsChangeStore {
       readonly onRefused?: (state: Extract<SettingsChangeState, { phase: 'refused' }>) => void;
     }
   ): Promise<SettingsChangeState> {
+    const current = this.getState(changeId);
+    if (current.phase === 'sending') return current;
+    if (type === 'REPEAT_SEND_START') this.clearRepeatNoticesFor(changeId);
+    const started = this.dispatch(changeId, { type });
+    if (started.phase !== 'sending') return started;
+    const { change, attemptCount } = started;
+    let prepared: PreparedWrite | undefined;
     try {
       if (change.kind === 'provider-key-set') {
         await client.operations['vault.provider-api-key-set']({
@@ -1149,22 +1192,22 @@ export class SettingsChangeStore {
         return committed;
       }
 
-      const committedResult = await commitReviewedWrite(
-        client,
-        {
-          scopeKind: change.scopeKind,
-          ownerId: change.ownerId,
-          targetGeneration: change.targetGeneration,
-          entries: change.entries,
-          reason: change.reason,
-        },
-        {
-          requestId: change.requestId,
-          ...(options?.initialProviderApiKey
-            ? { initialProviderApiKey: options.initialProviderApiKey }
-            : {}),
-        }
-      );
+      prepared = change.prepared ?? (await prepareReviewedWrite(client, change));
+      const committedResult =
+        prepared.kind === 'single'
+          ? {
+              kind: 'single' as const,
+              applied: await client.operations['config.apply']({
+                ...prepared.input,
+                ...(options?.initialProviderApiKey
+                  ? { initialProviderApiKey: options.initialProviderApiKey }
+                  : {}),
+              }),
+            }
+          : {
+              kind: 'bundle' as const,
+              applied: await client.operations['config.bundle-apply'](prepared.input),
+            };
 
       let replayed = false;
       const revisionIds: Record<string, string | null> = {};
@@ -1261,8 +1304,8 @@ export class SettingsChangeStore {
       if (nextState.phase === 'committed') options?.onCommitted?.(nextState);
       return nextState;
     } catch (error) {
-      if (isConfigUnknownOutcome(error)) {
-        return this.dispatch(changeId, { type: 'REPLY_LOST' });
+      if ((prepared || change.kind === 'provider-key-set') && isConfigUnknownOutcome(error)) {
+        return this.dispatch(changeId, { type: 'REPLY_LOST', ...(prepared ? { prepared } : {}) });
       }
       const { refusalKind, message } = classifyRefusal(change, error);
       const fromRepeat = attemptCount > 1;
@@ -1331,7 +1374,8 @@ export function useSettingsChange(client: CoreClient, changeId: string | null) {
   const state = changeId
     ? (snapshot.states.get(changeId) ?? INITIAL_SETTINGS_CHANGE_STATE)
     : INITIAL_SETTINGS_CHANGE_STATE;
-  return { store, state };
+  const commitCount = changeId ? (snapshot.commitCounts.get(changeId) ?? 0) : 0;
+  return { store, state, commitCount };
 }
 
 /**
@@ -1463,7 +1507,7 @@ export function SettingsChangeNotices({
                 value={typedKey}
                 onChange={(value) => setEntryKeys((current) => ({ ...current, [changeId]: value }))}
                 isDisabled={disconnected || isRepeating}
-                description={`Applies only to the pending creation of provider ${frozenProviderId}; never shared with the form below.`}
+                description={`Applies only to the pending API-key change for provider ${frozenProviderId}; never shared with the form below.`}
               />
             ) : null}
             <div className="flex flex-wrap gap-2">
@@ -1664,7 +1708,7 @@ export function configSourceFromRead(
     selectedRevision: read.selectedRevision,
     document: exists ? read.document : null,
     ...(read.providerKeyBinding ? { providerKeyBinding: read.providerKeyBinding } : {}),
-    ...(read.readSet ? { readSet: read.readSet } : {}),
+    readSet: read.readSet,
     content,
     exists,
   };
@@ -1681,80 +1725,6 @@ export function isConfigUnknownOutcome(error: unknown): boolean {
 
 export function isConfigConflictError(error: unknown): boolean {
   return error instanceof ApiCallError && (error.status === 409 || error.status === 404);
-}
-
-async function sha256DigestOfUtf8(text: string): Promise<{
-  readonly digest: string;
-  readonly byteLength: number;
-}> {
-  const bytes = new TextEncoder().encode(text);
-  const hashBuffer = await crypto.subtle.digest('SHA-256', bytes);
-  const hex = Array.from(new Uint8Array(hashBuffer), (b) => b.toString(16).padStart(2, '0')).join(
-    ''
-  );
-  return { digest: `sha256:${hex}`, byteLength: bytes.byteLength };
-}
-
-interface BundleMemberDraft {
-  readonly key: ConfigEntityKey;
-  readonly expectedRevisionId: string | null;
-  readonly text: string;
-}
-
-/**
- * Commits multiple related standing configuration entities atomically through `config.bundle-apply`.
- * Never chains separate `config.apply` calls or performs client-side repair.
- */
-async function applyConfigBundle(
-  client: CoreClient,
-  input: {
-    readonly scopeKind: ConfigScopeKind;
-    readonly ownerId: string;
-    readonly targetGeneration: string;
-    readonly members: readonly BundleMemberDraft[];
-    readonly reason: string;
-    readonly requestId?: string;
-    readonly dryRun?: boolean;
-  }
-): Promise<ConfigBundleApplyResult> {
-  const documents = [];
-  const files: Record<string, string> = {};
-  const expectedRevisions: Record<string, string | null> = {};
-  for (const member of input.members) {
-    const { digest, byteLength } = await sha256DigestOfUtf8(member.text);
-    const path = `${member.key.kind}/${member.key.instanceId}.json`;
-    documents.push({
-      kind: member.key.kind,
-      instanceId: member.key.instanceId,
-      path,
-      documentVersion: configDocumentVersion(member.key.kind),
-      byteLength,
-      digest,
-    });
-    files[path] = member.text;
-    expectedRevisions[configBundleMemberKey(member.key)] = member.expectedRevisionId;
-  }
-  return client.operations['config.bundle-apply']({
-    requestId: input.requestId ?? createConfigRequestId(),
-    scopeKind: input.scopeKind,
-    ownerId: input.ownerId,
-    targetGeneration: input.targetGeneration,
-    expectedRevisions,
-    manifest: {
-      schemaVersion: 1,
-      requiredFeatures: [],
-      scopeKind: input.scopeKind,
-      documents,
-    },
-    files,
-    bindings: {
-      credentials: {},
-      principals: {},
-      resources: {},
-    },
-    dryRun: input.dryRun ?? false,
-    reason: input.reason,
-  });
 }
 
 /**
@@ -1831,19 +1801,18 @@ export function useConfigDraft<T>(
 
   const latest = read.isSuccess ? read.data : null;
   const current = activeHeld ?? latest;
-  const dependencyChanged = Boolean(
-    latest &&
-      activeHeld &&
-      activeHeld.base.readSet &&
-      latest.base.readSet &&
-      !sameConfigReadSet(activeHeld.base.readSet, latest.base.readSet)
-  );
-  const changed =
+  const headChanged =
     latest &&
     activeHeld &&
     (latest.base.currentRevisionId !== activeHeld.base.currentRevisionId ||
-      latest.base.targetGeneration !== activeHeld.base.targetGeneration ||
-      dependencyChanged);
+      latest.base.targetGeneration !== activeHeld.base.targetGeneration);
+  const dependencyChanged = Boolean(
+    !headChanged &&
+      activeHeld?.base.readSet &&
+      latest?.base.readSet &&
+      !sameConfigReadSet(activeHeld.base.readSet, latest.base.readSet)
+  );
+  const changed = headChanged || dependencyChanged;
   const removedWhileEditing = Boolean(activeHeld?.base.exists && latest && !latest.base.exists);
   if (
     activeHeld &&
@@ -1873,16 +1842,16 @@ export function useConfigDraft<T>(
         void cache.cancelQueries({ queryKey, exact: true });
         cache.setQueryData<ConfigReadResult>(queryKey, (observed) => {
           if (!observed || observed.currentRevisionId !== base.currentRevisionId) return undefined;
-          const { readSet: _observedReadSet, ...observedWithoutReadSet } = observed;
+          if (!nextBase.readSet) return undefined;
           return {
-            ...observedWithoutReadSet,
+            ...observed,
             currentRevisionId: applied.revisionId,
             selectedRevision: nextBase.selectedRevision,
             document: tryParseObject(submittedText) ?? observed.document,
-            ...(nextBase.readSet ? { readSet: nextBase.readSet } : {}),
+            readSet: nextBase.readSet,
           };
         });
-        if (base.readSet && !nextBase.readSet) {
+        if (!nextBase.readSet) {
           void cache.invalidateQueries({ queryKey, exact: true });
         }
         setIssue(null);
@@ -1936,7 +1905,7 @@ export function useConfigDraft<T>(
           };
         }
       }
-      const expectedReadSet = selectReviewedWriteReadSet(base.readSet, checked);
+      const expectedReadSet = selectReviewedWriteReadSet(reviewedBase(base), checked);
       const result = await store.reviewAndSend(
         changeId,
         client,
@@ -1944,15 +1913,13 @@ export function useConfigDraft<T>(
           kind: 'config-write',
           scopeKind: base.key.scopeKind,
           ownerId: base.key.ownerId,
-          targetGeneration: base.targetGeneration,
           entries: [
             {
               key: base.key,
-              expectedRevisionId: base.currentRevisionId,
-              ...(expectedReadSet ? { expectedReadSet } : {}),
               remove: false,
               text,
               source: base,
+              expectedReadSet,
             },
           ],
           reason: defaultReason,
@@ -2004,7 +1971,7 @@ export function useConfigDraft<T>(
     }
     const entry = changeState.change.entries[0];
     if (!entry || !sameConfigKey(activeHeld.base.key, changeState.applied.key)) return;
-    if (activeHeld.base.currentRevisionId !== entry.expectedRevisionId) return;
+    if (!sameConfigReadSet(activeHeld.base.readSet, entry.source.readSet)) return;
     if (encode(activeHeld.base.content, activeHeld.value, activeHeld.base) !== entry.text) return;
     setHeld(null);
     setIssue(null);
@@ -2023,6 +1990,7 @@ export function useConfigDraft<T>(
   const blocked =
     !current ||
     !latest ||
+    !current.base.readSet ||
     read.isFetching ||
     isSending ||
     Boolean(effectiveIssue) ||

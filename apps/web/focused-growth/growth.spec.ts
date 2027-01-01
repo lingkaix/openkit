@@ -61,35 +61,57 @@ test('focused actual TimelineScroll growth, native available and unavailable; no
             content:
               '[data-timeline-scroll], [data-timeline-scroll] * {overflow-anchor:none!important}',
           });
+        await page.evaluate(async () => {
+          await document.fonts.ready;
+        });
         await page.locator('[data-timeline-scroll]').evaluate((n) => {
           n.scrollTop = 650;
         });
-        await page.waitForTimeout(200);
         const before = await page.evaluate(() =>
           (window as unknown as { __p7Harness: BrowserProbe }).__p7Harness.settleAnchor(
             'focused-growth'
           )
         );
+        if (
+          !before.valid ||
+          !before.entry ||
+          !before.point ||
+          !before.viewport ||
+          before.scrollTop === null
+        )
+          throw new Error(`Invalid reading anchor: ${before.reason ?? 'missing geometry'}`);
+        const baselineY = before.point.y;
         const mode = await page.locator('[data-timeline-scroll]').evaluate((n) => ({
           computed: getComputedStyle(n).overflowAnchor,
           distanceFromEnd: n.scrollHeight - n.scrollTop - n.clientHeight,
         }));
-        await page.evaluate(() => window.growAbove());
+        const trace = await page.locator('[data-growth-prefix]').evaluate(async (prefix) => {
+          const probe = (window as unknown as { __p7Harness: BrowserProbe }).__p7Harness;
+          const deadline = performance.now() + 5_000;
+          let grownAt: number | undefined;
+          window.growAbove();
+          while (performance.now() < deadline) {
+            await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+            const sample = probe.record('focused:after-react-layout');
+            if (!sample) throw new Error('The original reading anchor was lost');
+            if (getComputedStyle(prefix).height === '637px') {
+              grownAt ??= sample.at;
+              if (sample.at - grownAt >= 350) return probe.snapshot().anchorTrace;
+            }
+          }
+          throw new Error('Growth observation did not complete within 5s');
+        });
         await expect(page.locator('[data-growth-prefix]')).toHaveCSS('height', '637px');
-        await page.waitForTimeout(350);
-        const after = await page.evaluate(() =>
-          (window as unknown as { __p7Harness: BrowserProbe }).__p7Harness.record(
-            'focused:after-react-layout'
-          )
-        );
+        const after = trace.at(-1);
         const result = {
           unavailable,
           mode,
           before,
           after,
-          outerRunMovement: after!.entry!.y - before.entry!.y,
-          visibleTextMovement: after!.point!.y - before.point!.y,
-          scrollTopChange: after!.scrollTop! - before.scrollTop!,
+          trace,
+          outerRunMovement: after?.entry ? after.entry.y - before.entry.y : null,
+          visibleTextMovement: after?.point ? after.point.y - baselineY : null,
+          scrollTopChange: after?.scrollTop == null ? null : after.scrollTop - before.scrollTop,
         };
         cases.push(result);
         await writeFile(
@@ -104,14 +126,17 @@ test('focused actual TimelineScroll growth, native available and unavailable; no
         expect.soft(after?.valid).toBe(true);
         expect.soft(mode.computed).toBe(unavailable ? 'none' : 'auto');
         expect.soft(mode.distanceFromEnd).toBeGreaterThan(200);
-        expect.soft(before.entry!.y).toBeLessThan(before.viewport!.y);
-        // Existing normative2px bound is retained. Native-unavailable failure is evidence, not a raised bound.
-        expect
-          .soft(
-            Math.abs(result.visibleTextMovement),
-            unavailable ? 'manual fallback' : 'native baseline'
-          )
-          .toBeLessThanOrEqual(2);
+        expect.soft(before.entry.y).toBeLessThan(before.viewport.y);
+        // DESIGN §12 and the existing focused-growth 2px reading-position bound.
+        const violation = trace.find(
+          (sample) =>
+            !sample.valid ||
+            sample.generation !== before.generation ||
+            sample.entryId !== before.entryId ||
+            !sample.point ||
+            !(Math.abs(sample.point.y - baselineY) <= 2)
+        );
+        expect.soft(violation, unavailable ? 'manual fallback' : 'native baseline').toBeUndefined();
       } finally {
         await context.close();
       }

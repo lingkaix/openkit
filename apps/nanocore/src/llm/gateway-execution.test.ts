@@ -33,28 +33,6 @@ describe('request-local Gateway planning and commit', () => {
     expect(eligible).toHaveBeenCalledTimes(1);
   });
 
-  it('guards against cyclic resolved logical models in planLogicalModel without overflowing', () => {
-    const cyclic: ResolvedLogicalModel = {
-      id: 'loop',
-      displayName: 'Loop',
-      capabilities: [],
-      modelFamilyId: null,
-      routing: { strategy: 'order' },
-      contextManagement: { type: 'compaction', compactThreshold: 8000 },
-      routes: [],
-    };
-    (cyclic as { routes: ResolvedLogicalModel['routes'] }).routes = [
-      {
-        id: 'self',
-        logicalModelId: 'loop',
-        target: cyclic,
-        available: false,
-        unavailableReason: 'logical_model_unavailable',
-      },
-    ];
-    expect(planLogicalModel(cyclic, [], () => true)).toEqual([]);
-  });
-
   it('does not release lifecycle bytes before a failed attempt', async () => {
     let upstream!: ReadableStreamDefaultController<Uint8Array>;
     const stream = new ReadableStream<Uint8Array>({

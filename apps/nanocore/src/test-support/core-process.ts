@@ -1,6 +1,7 @@
 // openkit-test-platform: posix
 import { type ChildProcess, spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import {
   type Dirent,
   existsSync,
@@ -26,7 +27,11 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { type ConfigReadSetLike, selectReviewedWriteReadSet } from '@openkit/app-api-schemas';
+import {
+  type ConfigReadSet,
+  type OperationOutput,
+  selectReviewedWriteReadSet,
+} from '@openkit/app-api-schemas';
 import { parse as parseJsonc } from 'jsonc-parser';
 import { reportEnvironment, reportOfProcess, testBuildDirectory } from './coverage-reports.js';
 import { releaseHostPorts } from './host-port.js';
@@ -479,12 +484,12 @@ export const SERVER_RUNTIME_KEY: StandingConfigKey = {
 
 /** Public standing configuration head returned by `config.read`. */
 export interface StandingConfigHead {
+  readonly readSet: ConfigReadSet;
   readonly targetGeneration: string;
   readonly currentRevisionId: string | null;
   // biome-ignore lint/suspicious/noExplicitAny: Standing configuration bodies vary by kind.
   readonly document: any;
   readonly selectedRevision?: { readonly origin?: string } | null;
-  readonly readSet?: ConfigReadSetLike;
 }
 
 /** Returns the ports specified in Boot for this root. */
@@ -584,15 +589,51 @@ export async function readStandingConfig(
   return current;
 }
 
+export async function reviewBundle(
+  core: Core,
+  caller: Caller,
+  input: Readonly<Record<string, unknown>>
+) {
+  const requestId = randomUUID();
+  const preview = ok(
+    await core.call('config.bundle-apply', { ...input, requestId, dryRun: true }, caller, requestId)
+  ) as OperationOutput<'config.bundle-apply'>;
+  return {
+    preview,
+    command: {
+      ...input,
+      dryRun: false,
+      reviewDigest: preview.reviewDigest,
+      expectedReadSets: Object.fromEntries(
+        preview.results.map(({ key, readSet }) => [`${key.kind}/${key.instanceId}`, readSet])
+      ),
+    },
+  };
+}
+
+export async function reviewStandingRemoval(
+  core: Core,
+  caller: Caller,
+  key: StandingConfigKey,
+  prior: StandingConfigHead
+): Promise<ConfigReadSet> {
+  const checked = ok(
+    await core.call(
+      'config.validate',
+      { key, expectedRevisionId: prior.currentRevisionId, text: null, remove: true },
+      caller
+    )
+  );
+  return selectReviewedWriteReadSet(prior.readSet, checked);
+}
+
 /** Publishes one standing configuration document through public `config.validate` and `config.apply` bound to the reviewed generation, revision, and readSet. */
 export async function applyStandingConfig(
   core: Core,
   caller: Caller,
   key: StandingConfigKey,
   document: Readonly<Record<string, unknown>>,
-  prior: Pick<StandingConfigHead, 'targetGeneration' | 'currentRevisionId'> & {
-    readonly readSet?: ConfigReadSetLike;
-  },
+  prior: Pick<StandingConfigHead, 'currentRevisionId' | 'readSet'>,
   reason: string
 ): Promise<StandingConfigHead> {
   const text = JSON.stringify(document);
@@ -609,8 +650,8 @@ export async function applyStandingConfig(
   const validatedBody = validated.body as
     | {
         readonly valid?: boolean;
-        readonly currentReadSet?: ConfigReadSetLike;
-        readonly readSet?: ConfigReadSetLike;
+        readonly currentReadSet?: ConfigReadSet;
+        readonly readSet?: ConfigReadSet;
       }
     | undefined;
   if (validated.status < 200 || validated.status >= 300 || validatedBody?.valid !== true) {
@@ -618,18 +659,13 @@ export async function applyStandingConfig(
       `Expected valid config.validate (2xx, valid: true) for ${key.scopeKind}/${key.kind}/${key.instanceId}, got HTTP ${validated.status}: ${validated.raw}`
     );
   }
-  const expectedReadSet = prior.readSet
-    ? selectReviewedWriteReadSet(prior.readSet, validatedBody)
-    : undefined;
   const requestId = randomUUID();
   const applyReply = await core.call(
     'config.apply',
     {
       requestId,
       key,
-      targetGeneration: prior.targetGeneration,
-      expectedRevisionId: prior.currentRevisionId,
-      ...(expectedReadSet ? { expectedReadSet } : {}),
+      expectedReadSet: selectReviewedWriteReadSet(prior.readSet, validatedBody),
       text,
       remove: false,
       reason,
@@ -766,11 +802,18 @@ export interface CoreStart {
   readonly daysLater?: number;
   /** Divides every timer over this length, so that a case sees the end of a wait that takes hours. Clocks stay. */
   readonly shorterWaits?: { readonly overMs: number; readonly by: number };
+  /** Lets the case move the time of this process ahead with `passTime`. */
+  readonly movableClock?: boolean;
   /** Resolves once the HTTP listener is open instead of waiting for `/api/health` to answer ok. */
   readonly waitFor?: 'healthy' | 'listening';
   /** Optional replacement `drizzle/` directory (e.g. shipped journals plus an additive test migration). */
   readonly drizzleDir?: string;
 }
+
+/** For the helpers that start a Core for a case. */
+export const MOVABLE_CLOCK: Pick<CoreStart, 'movableClock' | 'shorterWaits'> = {
+  movableClock: true,
+};
 
 /**
  * Environment of one Core process. When this run counts coverage, Node also counts this process.
@@ -783,6 +826,7 @@ export function coreProcessEnv(
   const before = [
     ...(options.daysLater ? [laterClock(options.daysLater)] : []),
     ...(options.shorterWaits ? [shorterWaits(options.shorterWaits)] : []),
+    ...(options.movableClock ? [new URL('./core-clock.mjs', import.meta.url).href] : []),
   ];
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
@@ -792,13 +836,19 @@ export function coreProcessEnv(
     OPENKIT_CORE_MODE: options.mode ?? 'local',
     OPENKIT_BIND_HOST: '127.0.0.1',
     PORT: String(port),
+    // Code from this cache is counted less exactly, so a process that counts coverage compiles its own.
+    ...(report ? {} : { NODE_COMPILE_CACHE: join(tmpdir(), 'core-compile-cache') }),
     ...(options.mode === 'server'
       ? { BETTER_AUTH_SECRET: 'core-process-fixture-only-secret-at-least-32-characters' }
       : {}),
-    ...(before.length > 0
-      ? { NODE_OPTIONS: before.map((module) => `--import=${module}`).join(' ') }
-      : {}),
     ...options.env,
+    ...(before.length > 0
+      ? {
+          NODE_OPTIONS: [options.env?.NODE_OPTIONS, ...before.map((module) => `--import=${module}`)]
+            .filter(Boolean)
+            .join(' '),
+        }
+      : {}),
   };
   return { ...env, ...reportEnvironment(report, env.NODE_OPTIONS) };
 }
@@ -821,7 +871,7 @@ export async function startCore(options: CoreStart) {
   const child = spawn(process.execPath, [entry], {
     cwd: app,
     env: coreProcessEnv(options, port, report),
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', options.movableClock ? 'ipc' : 'ignore'],
   });
   const wrote: Written = {
     output: '',
@@ -831,7 +881,7 @@ export async function startCore(options: CoreStart) {
   };
   written.add(wrote);
   for (const stream of [child.stdout, child.stderr])
-    stream.on('data', (chunk) => {
+    stream?.on('data', (chunk) => {
       wrote.output += String(chunk);
       if (stream === child.stderr) wrote.errors += String(chunk);
     });
@@ -853,6 +903,7 @@ export async function startCore(options: CoreStart) {
   } catch {
     // A Core that a hook starts belongs to no single case.
   }
+  let passedMs = 0;
   let ended = false;
   const exited = new Promise<number | null>((resolve) => {
     child.once('close', (code, signal) => {
@@ -917,6 +968,21 @@ export async function startCore(options: CoreStart) {
     },
     /** Ends the process through its ordinary shutdown. */
     stop: () => end('SIGTERM'),
+    /**
+     * Moves the time of a Core with `movableClock` ahead, as when nothing happened for that long.
+     *
+     * The clock of the test does not move. After this call, compare no time of Core with `Date.now()`
+     * or with a deadline that the test computed from it; use `now()` of this Core.
+     */
+    passTime: async (ms: number): Promise<void> => {
+      if (!options.movableClock) throw new Error('This Core was started without movableClock.');
+      const passed = once(child, 'message');
+      child.send({ passTime: ms });
+      await passed;
+      passedMs += ms;
+    },
+    /** The time that this process has now. */
+    now: () => Date.now() + (options.daysLater ?? 0) * 86_400_000 + passedMs,
     /** Calls one public JSON operation; every call is a new request unless the case names one. */
     call: async (
       operation: string,

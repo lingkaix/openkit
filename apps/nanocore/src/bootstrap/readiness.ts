@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import type { BootReadinessSnapshot } from '@openkit/app-api-schemas';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { BootConfigError } from '../config/mode.js';
-import { OperationError } from '../operation-error-core.js';
+import { isSqliteLockError, OperationError } from '../operation-error-core.js';
 import type { WaitingResults } from '../runtime/turn-execution.js';
 import {
   ControlStoreNoSpaceError,
@@ -59,7 +59,7 @@ const SCOPE_CATEGORY_DISPOSITION: Record<ScopeFailureCategory, 'unavailable' | '
 
 /** Derives the closed ScopeFailureCategory from a typed storage or boot cause without loading a native SQLite driver. */
 export function deriveScopeFailureCategory(cause: unknown): ScopeFailureCategory | undefined {
-  if (isControlStoreUnavailableError(cause)) return 'unavailable';
+  if (isControlStoreUnavailableError(cause) || isSqliteLockError(cause)) return 'unavailable';
   if (cause instanceof ControlStoreNoSpaceError) return 'full';
   if (cause instanceof BootConfigError) {
     if (
@@ -182,18 +182,14 @@ export function refuseScope(dataRoot: string, failure: ScopeAdmissionFailure): v
   }
   const key = `${failure.scope}:${failure.id}:${failure.check === 'index' ? 'index' : 'authority'}`;
   if (failure.check === 'retired' || !failures.has(key)) {
-    const derivedCategory =
-      failure.reasonCategory === undefined &&
-      failure.check !== 'index' &&
-      failure.check !== 'retired'
-        ? deriveScopeFailureCategory(failure.cause)
-        : failure.reasonCategory;
-    failures.set(
-      key,
-      derivedCategory !== undefined && failure.reasonCategory === undefined
-        ? { ...failure, reasonCategory: derivedCategory }
-        : failure
-    );
+    let reasonCategory = failure.reasonCategory;
+    if (failure.check !== 'index' && failure.check !== 'retired') {
+      // Storage that was busy, or that gave no certain result, says nothing about the data. No
+      // category of the failed step turns that into damage.
+      const derived = deriveScopeFailureCategory(failure.cause);
+      reasonCategory = derived === 'unavailable' ? derived : (reasonCategory ?? derived);
+    }
+    failures.set(key, reasonCategory === undefined ? failure : { ...failure, reasonCategory });
   }
 }
 
@@ -347,7 +343,9 @@ export function withScopeAdmissionReadiness(
           failure.detail === 'unpublished-candidate-kept'
             ? failure.reasonCategory === 'unsupported'
               ? ' A Workspace that was being created could not be checked because it uses a newer storage format; its files are kept.'
-              : ' A Workspace that was being created could not be checked because its files could not be read; its files are kept. Make the files readable, then start Core again.'
+              : failure.reasonCategory === 'unavailable'
+                ? ' A Workspace that was being created could not be checked because storage was busy or gave no certain result; its files are kept. Start Core again.'
+                : ' A Workspace that was being created could not be checked because its files could not be read; its files are kept. Make the files readable, then start Core again.'
             : '';
         return {
           code:

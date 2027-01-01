@@ -1,7 +1,9 @@
 import { workspaceSyncReviewPatchBytes } from '@openkit/protocol/retained';
 import { type ReactNode, useEffect, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { held } from '../../app/sent-change';
 import {
   Badge,
   Button,
@@ -26,8 +28,8 @@ import {
   isWorkspaceSyncEligible,
   recoveryDecisionText,
   useCurrentWorkspaceId,
+  useReviewDecision,
   useSubmitWorkspaceRecoveryDecision,
-  useSubmitWorkspaceSyncReviewDecision,
   useWorkspaceSyncProjection,
   useWorkspaces,
   type WorkspaceRecoveryDecision,
@@ -76,7 +78,7 @@ export function WorkspaceChangesScreen() {
     workspaces.data?.find((candidate) => candidate.id === currentWorkspaceId) ?? null;
   const syncEligible = Boolean(workspace) && isWorkspaceSyncEligible(workspace);
   const projection = useWorkspaceSyncProjection(syncEligible && workspace ? workspace.id : null);
-  const submitReview = useSubmitWorkspaceSyncReviewDecision();
+
   const submitRecovery = useSubmitWorkspaceRecoveryDecision();
   const { failed: disconnected } = useConnection();
 
@@ -113,31 +115,15 @@ export function WorkspaceChangesScreen() {
   }
 
   const workspaceId = workspace.id;
-  const reviewBound = submitReview.variables?.workspaceId === workspaceId;
   const recoveryBound = submitRecovery.variables?.workspaceId === workspaceId;
-  const reviewPending = Boolean(submitReview.isPending && reviewBound);
   const recoveryPending = Boolean(submitRecovery.isPending && recoveryBound);
   const settling = projection.isFetching;
-  const reviewBusy = reviewPending || settling || disconnected;
+  const reviewBusy = settling || disconnected;
   const recoveryBusy = recoveryPending || settling || disconnected;
-  const reviewError =
-    submitReview.error && reviewBound
-      ? workspaceSyncCommandError(submitReview.error, "Couldn't submit that review decision.")
-      : null;
   const recoveryError =
     submitRecovery.error && recoveryBound
       ? workspaceSyncCommandError(submitRecovery.error, "Couldn't submit that recovery decision.")
       : null;
-
-  /** Submits one review decision for this Workspace, then refetches authoritative rows. */
-  async function decideReview(reviewId: string, decision: WorkspaceSyncReviewDecision) {
-    try {
-      await submitReview.mutateAsync({ workspaceId, reviewId, decision });
-      await projection.refetch();
-    } catch {
-      // TanStack Query retains the typed error for an explicit read-only retry.
-    }
-  }
 
   /** Submits one recovery decision for this Workspace, then refetches authoritative rows. */
   async function decideRecovery(
@@ -150,12 +136,6 @@ export function WorkspaceChangesScreen() {
     } catch {
       // TanStack Query retains the typed error for an explicit read-only retry.
     }
-  }
-
-  /** Refetches authoritative rows without replaying a failed review command. */
-  async function retryReview() {
-    await projection.refetch();
-    if (submitReview.variables?.workspaceId === workspaceId) submitReview.reset();
   }
 
   /** Refetches authoritative rows without replaying a failed recovery command. */
@@ -179,13 +159,12 @@ export function WorkspaceChangesScreen() {
         <WorkspaceSyncSections
           data={projection.data}
           recoveryId={recoveryId}
-          reviewError={reviewError}
+          workspaceId={workspaceId}
           recoveryError={recoveryError}
           reviewBusy={reviewBusy}
           recoveryBusy={recoveryBusy}
-          onReview={(reviewId, decision) => void decideReview(reviewId, decision)}
           onRecovery={(recordId, decision) => void decideRecovery(recordId, decision)}
-          onRetryReview={() => void retryReview()}
+          onRetryReview={() => projection.refetch()}
           onRetryRecovery={() => void retryRecovery()}
         />
       ) : null}
@@ -201,27 +180,27 @@ export function WorkspaceChangesScreen() {
 function WorkspaceSyncSections({
   data,
   recoveryId,
-  reviewError,
+  workspaceId,
   recoveryError,
   reviewBusy,
   recoveryBusy,
-  onReview,
+
   onRecovery,
   onRetryReview,
   onRetryRecovery,
 }: {
   data: WorkspaceSyncProjection;
   recoveryId: string | null;
-  reviewError: string | null;
+  workspaceId: string;
   recoveryError: string | null;
   reviewBusy: boolean;
   recoveryBusy: boolean;
-  onReview: (reviewId: string, decision: WorkspaceSyncReviewDecision) => void;
   onRecovery: (reconciliationRecordId: string, decision: WorkspaceRecoveryDecision) => void;
   onRetryReview: () => void;
   onRetryRecovery: () => void;
 }) {
   const client = useCoreClient();
+  const review = useReviewDecision(workspaceId);
   const recoveryFocus = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!recoveryId || !data.recovery.some((record) => record.id === recoveryId)) return;
@@ -233,7 +212,8 @@ function WorkspaceSyncSections({
     <>
       <section className="flex flex-col gap-3" aria-label="Reviews">
         <Eyebrow>Reviews</Eyebrow>
-        {reviewError ? <InlineAlert message={reviewError} onRetry={onRetryReview} /> : null}
+        <EarlierChanges home={review.home} changes={review.changes} refresh={onRetryReview} />
+
         {data.reviews.length === 0 ? (
           <EmptyState
             icon="file"
@@ -243,6 +223,7 @@ function WorkspaceSyncSections({
         ) : (
           <Card className="py-0">
             {data.reviews.map((item) => {
+              const actionState = review.state(item.review.id);
               const noticeableChecks = item.review.validation.filter(
                 (check) => check.status !== 'passed'
               );
@@ -260,6 +241,14 @@ function WorkspaceSyncSections({
                       </StatusLight>
                     </div>
                     <p className="text-sm text-fg">{item.review.riskSummary}</p>
+                    <ChangeStatus
+                      changes={review.changes}
+                      state={actionState}
+                      refresh={onRetryReview}
+                      current={
+                        <p>Current review: {workspaceSyncStatusLabel(item.review.status)}</p>
+                      }
+                    />
                     {noticeableChecks.map((check) => (
                       <p key={`${check.command}:${check.status}`} className="text-sm text-fg">
                         {check.command} {check.status}
@@ -333,8 +322,8 @@ function WorkspaceSyncSections({
                               size="sm"
                               variant={action.decision === 'accepted' ? 'accent' : 'secondary'}
                               aria-label={`${action.label} ${item.review.id}`}
-                              isDisabled={reviewBusy}
-                              onPress={() => onReview(item.review.id, action.decision)}
+                              isDisabled={reviewBusy || held(actionState)}
+                              onPress={() => review.decide(item.review.id, action.decision)}
                             >
                               {action.label}
                             </Button>

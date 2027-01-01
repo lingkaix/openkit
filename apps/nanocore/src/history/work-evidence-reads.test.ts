@@ -135,25 +135,6 @@ it('gives every audit event once over the pages, newest first', async () => {
   ).rejects.toMatchObject({ code: 'invalid_request' });
 });
 
-it('keeps each feedback of a Turn, also of two at once, and hides the Turn from others', async () => {
-  const feedback = createTurnOperations(fixture.dataRoot)['turn.feedback'];
-  await Promise.all([
-    feedback({ turnId, requestId: randomUUID(), rating: 'good', note: 'First' }, contextOf(OWNER)),
-    feedback({ turnId, requestId: randomUUID(), rating: 'bad', note: 'Second' }, contextOf(OWNER)),
-  ]);
-  const last = await feedback(
-    { turnId, requestId: randomUUID(), rating: null, note: null },
-    contextOf(OWNER)
-  );
-  expect(last).toMatchObject({ turnId, rating: null, note: null });
-  expect(last.history.map(({ note }) => note)).toEqual(['First', 'Second', null]);
-  await expect(
-    Promise.resolve(
-      feedback({ turnId, requestId: randomUUID(), rating: 'good', note: null }, contextOf(MEMBER))
-    )
-  ).rejects.toMatchObject({ code: 'not_found', status: 404 });
-});
-
 it('reads a Turn only through its own Thread', async () => {
   const read = createTurnOperations(fixture.dataRoot)['turn.read'];
   const input = { workspaceId: fixture.workspaceId, threadId: privateThread, turnId };

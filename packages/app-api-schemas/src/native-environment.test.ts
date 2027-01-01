@@ -7,14 +7,16 @@ import { WorkerEnvironmentImageInspectionSchema } from './worker-environment.js'
 
 const digest = `sha256:${'a'.repeat(64)}`;
 const identity = { imageDigest: digest, defaultsDigest: digest, values: { PUBLIC: '' } };
+const readSet = { expectedRevision: digest, targetGeneration: digest, dependencies: [] };
 const request = {
+  expectedReadSet: readSet,
   agentId: 'agent',
-  expectedRevision: digest,
   imageDigest: digest,
   defaultsDigest: digest,
   environment: { PUBLIC: null },
 };
 const response = {
+  readSet,
   agentId: 'agent',
   persistedRevision: digest,
   defaults: { PUBLIC: '' },

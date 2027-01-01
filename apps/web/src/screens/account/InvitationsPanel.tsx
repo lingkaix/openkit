@@ -15,6 +15,7 @@ import { chatKeys } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
 import { useMyWorkspaceInvitations } from './data';
 import { useAccountAdmission } from './session';
+import { workspaceOfferText } from './workspace-offer-label';
 
 /** Account-level current-user invitation lifecycle across Workspaces. */
 export function InvitationsPanel() {
@@ -35,17 +36,12 @@ function CallerInvitations() {
     connection.failed || decision.isPending || invitations.isFetching || admission.isFetching;
   const accepted = decision.data?.invitation;
   const [checkedId, setCheckedId] = useState<string>();
+
   const joined =
     accepted?.effectiveStatus === 'accepted' &&
     checkedId === accepted.invitationId &&
     authorizedWorkspaces.find(
-      (item) =>
-        item.workspace.id === accepted.workspaceId &&
-        item.membershipStatus === 'active' &&
-        item.workspace.name.trim() &&
-        authorizedWorkspaces.filter(
-          (other) => other.workspace.name.trim() === item.workspace.name.trim()
-        ).length === 1
+      (item) => item.workspace.id === accepted.workspaceId && item.membershipStatus === 'active'
     );
 
   async function refreshAccess() {
@@ -92,7 +88,7 @@ function CallerInvitations() {
                     navigate('/new');
                   }}
                 >
-                  Open {joined.workspace.name}
+                  Open {workspaceOfferText(joined.workspace.name, joined.workspace.id)}
                 </Button>
               ) : (
                 <Button variant="secondary" isDisabled={busy} onPress={() => void refreshAccess()}>
@@ -126,33 +122,31 @@ function CallerInvitations() {
             >
               <tbody>
                 {myInvitations.invitations.data.items.map((invitation) => {
-                  const authorizedName = authorizedWorkspaces.find(
-                    (item) => item.workspace.id === invitation.workspaceId
-                  )?.workspace.name;
-                  const workspaceName =
-                    authorizedName && authorizedName.trim() !== '' ? authorizedName : null;
+                  const workspaceName = invitation.workspaceName?.trim() || null;
+                  const inviterName = invitation.inviterName?.trim() || null;
                   return (
                     <tr
                       key={JSON.stringify([
                         invitation.invitationId,
                         invitation.revision,
                         workspaceName,
+                        inviterName,
                       ])}
                       className="align-top"
                     >
                       <td className="min-w-0 py-3 pr-3">
                         <p className="text-sm font-bold text-fg-strong">
-                          {workspaceName ?? invitation.workspaceId}
+                          {workspaceOfferText(workspaceName, invitation.workspaceId)}
                         </p>
-                        {workspaceName ? (
-                          <p className="mt-1 text-xs text-fg-muted">{invitation.workspaceId}</p>
-                        ) : null}
                         <div className="mt-2 flex flex-wrap items-center gap-2">
                           <StatusLight
                             tone={invitation.effectiveStatus === 'pending' ? 'notice' : 'neutral'}
                           >
                             {invitation.effectiveStatus}
                           </StatusLight>
+                          {inviterName ? (
+                            <span className="text-xs text-fg-muted">Invited by {inviterName}</span>
+                          ) : null}
                           <span className="text-xs text-fg-muted">Full member access</span>
                           <span className="text-xs text-fg-muted">
                             Expires{' '}
@@ -186,9 +180,14 @@ function CallerInvitations() {
                                   >
                                     <p className="wrap-anywhere">
                                       {accepting
-                                        ? `Join ${workspaceName ?? 'this Workspace'} as a full member?`
-                                        : `Decline this invitation to ${workspaceName ?? 'the Workspace'}? You will need another invitation to join.`}
+                                        ? `Join ${workspaceOfferText(workspaceName, invitation.workspaceId)} as a full member?`
+                                        : `Decline this invitation to ${workspaceOfferText(workspaceName, invitation.workspaceId)}? You will need another invitation to join.`}
                                     </p>
+                                    {inviterName ? (
+                                      <p className="text-sm text-fg-muted">
+                                        Invited by {inviterName}
+                                      </p>
+                                    ) : null}
                                     <p>Expires {new Date(invitation.expiresAt).toLocaleString()}</p>
                                     <DialogFooter>
                                       <Button variant="secondary" slot="close">

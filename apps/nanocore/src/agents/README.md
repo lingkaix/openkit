@@ -1,10 +1,10 @@
 # Agents
 
-This directory answers which Agents a Workspace can use, and turns an authored Agent into a setup that a Worker can start with. `../config/` loads the files, `../providers/` owns the configured providers, and `../runtime/` runs the setup. The Assistant and the Coordinator belong to `../internal-agents/`.
+This directory answers which Agents a Workspace can use, and turns an authored Agent into a setup that a Worker can start with. `../config/` validates the standing Agent documents, and `../config/runtime-config.ts` installs them into the runtime snapshot. A new Data Root initializes those documents from the shipped templates (`../config/fresh-core-defaults.ts`). Files under `config/agents/` are not the active settings. `../providers/` owns the configured providers, and `../runtime/` runs the setup. The Assistant and the Coordinator belong to `../internal-agents/`.
 
 - `catalog-projection.ts` shows the Agents of the current configuration. An Agent without an authored readiness has the health `unknown`; it stays visible.
 - `readiness.ts` says whether a launch may use an Agent. An Agent that its author disabled never starts.
-- `selector.ts` chooses the Agent when a request names none.
+- `selector.ts` chooses the Agent for an ordinary Turn when the request names none. With no request and no default it returns `agent_not_configured`. A Task uses `task.start`. When `agentId` is set, `../turns/turn-admission.ts` uses that Agent and fails when it is not ready (`packages/app-api-schemas/src/task-mode.ts`). Only an omitted `agentId` tries the default Agent first and the other ready Agents in ID order.
 - `setup-resolver.ts` makes the setup. It asks the model Gateway whether each logical model has selectable supply now across its authored route layers and per-layer `routing.strategy` (`order`, `manual`, `rotate`, `smart`), enforcing `allowedLogicalModelIds` across nested hops as well as direct names. Declared logical models with empty or currently unavailable routes stay valid references in an explicit allowlist and are hidden until supply returns; without supply for the selected model the setup is not ready. Models whose contributing members lack text input or share no common input kind refuse Worker start when selected and are excluded from the Worker's admitted route set when another compatible model is selected.
 - `worker-list.ts` lists the Workers that exist now, for the Threads that the caller may see.
 

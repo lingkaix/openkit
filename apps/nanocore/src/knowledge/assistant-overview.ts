@@ -9,7 +9,7 @@ import {
   workspaceHistory,
 } from '../history/work-history.js';
 import type { AgentMessage } from '../internal-agents/internal-agent-loop.js';
-import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { redactInternalAgentText } from '../lib/redaction.js';
 import { admitRequest, callableOperations } from '../operation-admission.js';
 import { OperationError } from '../operation-error.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';

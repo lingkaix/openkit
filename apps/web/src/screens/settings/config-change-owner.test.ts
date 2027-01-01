@@ -21,7 +21,7 @@ import {
   UnfinishedSettingsChangeError,
 } from './config-draft';
 
-const GEN_1 = 'gen_019f0000-0000-7000-8000-000000000001';
+const GEN_1 = `sha256:${'f'.repeat(64)}`;
 const REV_1 = `sha256:${'1'.repeat(64)}`;
 const REV_2 = `sha256:${'2'.repeat(64)}`;
 const REV_3 = `sha256:${'3'.repeat(64)}`;
@@ -46,7 +46,11 @@ function makeRead(
     key,
     targetGeneration: options?.targetGeneration ?? GEN_1,
     currentRevisionId: revisionId,
-    ...(options?.readSet ? { readSet: options.readSet } : {}),
+    readSet: options?.readSet ?? {
+      expectedRevision: revisionId,
+      targetGeneration: options?.targetGeneration ?? GEN_1,
+      dependencies: [],
+    },
     selectedRevision: revisionId
       ? {
           key,
@@ -94,6 +98,41 @@ function makeApply(
   };
 }
 
+function bundleOperation(
+  providerKey: ConfigEntityKey,
+  gatewayKey: ConfigEntityKey,
+  live: CoreClient['operations']['config.bundle-apply']
+) {
+  const preview: ConfigBundleApplyResult = {
+    dryRun: true,
+    scopeKind: 'server',
+    ownerId: 'server',
+    missingBindings: [],
+    reviewDigest: REV_3,
+    results: [
+      {
+        key: providerKey,
+        revisionId: null,
+        readSet: { expectedRevision: null, targetGeneration: GEN_1, dependencies: [] },
+        documentDigest: REV_2,
+        horizons: [],
+        warnings: [],
+      },
+      {
+        key: gatewayKey,
+        revisionId: REV_1,
+        readSet: { expectedRevision: REV_1, targetGeneration: GEN_1, dependencies: [] },
+        documentDigest: REV_2,
+        horizons: [],
+        warnings: [],
+      },
+    ],
+  };
+  return vi.fn<CoreClient['operations']['config.bundle-apply']>(async (input) =>
+    input.dryRun ? preview : live(input)
+  );
+}
+
 function makeMockClient(overrides?: {
   'config.read'?: CoreClient['operations']['config.read'];
   'config.apply'?: CoreClient['operations']['config.apply'];
@@ -103,6 +142,7 @@ function makeMockClient(overrides?: {
   return {
     operations: {
       'config.read': overrides?.['config.read'] ?? vi.fn(),
+      'config.validate': vi.fn().mockResolvedValue({ valid: true }),
       'config.apply': overrides?.['config.apply'] ?? vi.fn(),
       'config.bundle-apply': overrides?.['config.bundle-apply'] ?? vi.fn(),
       'vault.provider-api-key-set': overrides?.['vault.provider-api-key-set'] ?? vi.fn(),
@@ -117,11 +157,9 @@ const SAMPLE_FROZEN: FrozenSettingsChange = {
   requestId: 'req-1',
   scopeKind: 'server',
   ownerId: 'server',
-  targetGeneration: GEN_1,
   entries: [
     {
       key: SAMPLE_KEY,
-      expectedRevisionId: REV_1,
       remove: false,
       text: '{"schemaVersion":1,"changed":true}\n',
       source: SAMPLE_SOURCE,
@@ -358,6 +396,41 @@ describe('SettingsChangeOwner state transition table (cleanroom-web-settings-wri
     const next = transitionSettingsChange(from, event);
     expect(next.phase).toBe(expectedPhase);
   });
+
+  // Web AGENTS.md: repeated input cannot duplicate a pending action.
+  it.each(['send', 'repeatUnknown'] as const)(
+    'submits the reviewed revision only once while %s is pending',
+    async (method) => {
+      const store = new SettingsChangeStore();
+      const apply = vi.fn().mockResolvedValue(makeApply(SAMPLE_KEY, REV_2));
+      const client = makeMockClient({
+        'config.apply': apply,
+        'config.read': vi
+          .fn()
+          .mockResolvedValue(makeRead(SAMPLE_KEY, REV_2, { schemaVersion: 1, changed: true })),
+      });
+      const id = 'edit:runtime';
+      store.review(id, SAMPLE_FROZEN, 'v1');
+      if (method === 'repeatUnknown') {
+        apply.mockRejectedValueOnce(new TypeError('Failed to fetch'));
+        expect((await store.send(id, client)).phase).toBe('unknown');
+      }
+      const first = store[method](id, client);
+      const second = store[method](id, client);
+      await Promise.allSettled([first, second]);
+      expect((await first).phase).toBe('committed');
+      expect(apply).toHaveBeenCalledTimes(method === 'send' ? 1 : 2);
+      expect(apply.mock.calls[0]![0]).toMatchObject({
+        key: SAMPLE_KEY,
+        expectedReadSet: { expectedRevision: REV_1, targetGeneration: GEN_1, dependencies: [] },
+        text: SAMPLE_FROZEN.entries[0]!.text,
+        requestId: expect.any(String),
+      });
+      if (method === 'repeatUnknown') {
+        expect(apply.mock.calls[1]).toEqual(apply.mock.calls[0]);
+      }
+    }
+  );
 });
 
 describe('SettingsChangeStore consultant sequences 1–12', () => {
@@ -377,7 +450,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: SAMPLE_FROZEN.entries,
         reason: 'Write A',
         requiresInitialKey: false,
@@ -399,7 +471,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
           kind: 'config-write',
           scopeKind: 'server',
           ownerId: 'server',
-          targetGeneration: GEN_1,
           entries: SAMPLE_FROZEN.entries,
           reason: 'Bypass attempt',
           requiresInitialKey: false,
@@ -454,25 +525,22 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
           : makeRead(providerKey, null, null)
       );
     const bundleClient = makeMockClient({
-      'config.bundle-apply': bundleApply,
+      'config.bundle-apply': bundleOperation(providerKey, gatewayKey, bundleApply),
       'config.read': bundleRead,
     });
     const bundleInput = {
       kind: 'config-write' as const,
       scopeKind: 'server' as const,
       ownerId: 'server',
-      targetGeneration: GEN_1,
       entries: [
         {
           key: providerKey,
-          expectedRevisionId: null,
           remove: false,
           text: '{"schemaVersion":2,"id":"denied-p"}\n',
           source: configSourceFromRead(makeRead(providerKey, null, null)),
         },
         {
           key: gatewayKey,
-          expectedRevisionId: REV_1,
           remove: false,
           text: '{"schemaVersion":1,"logicalModels":[]}\n',
           source: configSourceFromRead(makeRead(gatewayKey, REV_1, { schemaVersion: 1 })),
@@ -526,7 +594,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: SAMPLE_FROZEN.entries,
         reason: 'Write A',
         requiresInitialKey: false,
@@ -550,7 +617,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
           kind: 'config-write',
           scopeKind: 'server',
           ownerId: 'server',
-          targetGeneration: GEN_1,
           entries: SAMPLE_FROZEN.entries,
           reason: 'Bypass attempt',
           requiresInitialKey: false,
@@ -588,7 +654,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: SAMPLE_FROZEN.entries,
         reason: 'Edit runtime',
         requiresInitialKey: false,
@@ -617,7 +682,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
           kind: 'config-write',
           scopeKind: 'server',
           ownerId: 'server',
-          targetGeneration: GEN_1,
           entries: SAMPLE_FROZEN.entries,
           reason: 'Second attempt on same id',
           requiresInitialKey: false,
@@ -634,7 +698,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
           kind: 'config-write',
           scopeKind: 'server',
           ownerId: 'server',
-          targetGeneration: GEN_1,
           entries: SAMPLE_FROZEN.entries,
           reason: 'Competing screen on same target',
           requiresInitialKey: false,
@@ -667,18 +730,15 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: '{"id":"p-local"}\n',
             source: providerSource,
           },
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             remove: false,
             text: '{"schemaVersion":1,"enabled":true,"logicalModels":[]}\n',
             source: gatewaySource,
@@ -699,11 +759,9 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: '{"id":"p-local","kind":"oauth"}\n',
             source: providerSource,
@@ -748,7 +806,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: SAMPLE_FROZEN.entries,
         reason: 'Edit runtime',
         requiresInitialKey: false,
@@ -778,7 +835,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: SAMPLE_FROZEN.entries,
         reason: 'Edit runtime',
         requiresInitialKey: false,
@@ -800,7 +856,8 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
     const bundleApply = vi
       .fn()
       .mockRejectedValueOnce(new ApiCallError(409, 'gateway/default revision mismatch'));
-    const client = makeMockClient({ 'config.bundle-apply': bundleApply });
+    const operation = bundleOperation(providerKey, gatewayKey, bundleApply);
+    const client = makeMockClient({ 'config.bundle-apply': operation });
 
     const refused = await store.reviewAndSend(
       'provider:create',
@@ -809,18 +866,15 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: '{"schemaVersion":2,"id":"local-1"}\n',
             source: configSourceFromRead(makeRead(providerKey, null, null)),
           },
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             remove: false,
             text: '{"schemaVersion":1,"requiredFeatures":["gateway.routing.v1"],"logicalModels":[]}\n',
             source: configSourceFromRead(makeRead(gatewayKey, REV_1, { schemaVersion: 1 })),
@@ -836,9 +890,15 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
     expect(refused.phase).toBe('refused');
     if (refused.phase === 'refused') expect(refused.refusalKind).toBe('conflict');
     expect(bundleApply).toHaveBeenCalledTimes(1);
-    expect(bundleApply.mock.calls[0]?.[0]?.expectedRevisions).toEqual({
-      'provider/local-1': null,
-      'gateway/default': REV_1,
+    const expectedReadSets = {
+      'provider/local-1': { expectedRevision: null, targetGeneration: GEN_1, dependencies: [] },
+      'gateway/default': { expectedRevision: REV_1, targetGeneration: GEN_1, dependencies: [] },
+    };
+    expect(operation.mock.calls[0]?.[0]).toMatchObject({ dryRun: true, expectedReadSets });
+    expect(bundleApply.mock.calls[0]?.[0]).toMatchObject({
+      dryRun: false,
+      expectedReadSets,
+      reviewDigest: REV_3,
     });
   });
 
@@ -863,11 +923,9 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: `{"schemaVersion":2,"id":"openrouter","credentialSource":{"kind":"vault-key","secretRef":"${SECRET_REF}"}}\n`,
             source: configSourceFromRead(makeRead(providerKey, null, null)),
@@ -924,11 +982,9 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: `{"schemaVersion":2,"id":"openrouter","credentialSource":{"kind":"vault-key","secretRef":"${SECRET_REF}"}}\n`,
             source: configSourceFromRead(makeRead(providerKey, null, null)),
@@ -991,11 +1047,9 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: REV_1,
             remove: true,
             text: null,
             expectedProviderKey: binding,
@@ -1051,11 +1105,9 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: '{"schemaVersion":2,"id":"reborn"}\n',
             source: configSourceFromRead(makeRead(providerKey, null, null)),
@@ -1069,7 +1121,11 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
       'absent-create'
     );
     expect(refused.phase).toBe('refused');
-    expect(apply.mock.calls[0]?.[0]?.expectedRevisionId).toBeNull();
+    expect(apply.mock.calls[0]?.[0]?.expectedReadSet).toEqual({
+      expectedRevision: null,
+      targetGeneration: GEN_1,
+      dependencies: [],
+    });
 
     // Review sees removed head REV_REMOVED; Sequence 10 recreate names REV_REMOVED (not null).
     const reviewed = await store.reviewCurrentStateForRefusal('provider:create', client);
@@ -1086,11 +1142,9 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: removedSource!.currentRevisionId,
             remove: false,
             text: '{"schemaVersion":2,"id":"reborn"}\n',
             source: removedSource!,
@@ -1104,7 +1158,11 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
       'recreate'
     );
     expect(committed.phase).toBe('committed');
-    expect(apply.mock.calls[1]?.[0]?.expectedRevisionId).toBe(REV_REMOVED);
+    expect(apply.mock.calls[1]?.[0]?.expectedReadSet).toEqual({
+      expectedRevision: REV_REMOVED,
+      targetGeneration: GEN_1,
+      dependencies: [],
+    });
   });
 
   it('Sequence 11: while unknown, editing draft text does not alter frozen repeat payload or requestId', async () => {
@@ -1125,7 +1183,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: SAMPLE_FROZEN.entries,
         reason: 'Original text',
         requiresInitialKey: false,
@@ -1160,7 +1217,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: SAMPLE_FROZEN.entries,
         reason: 'Edit runtime',
         requiresInitialKey: false,
@@ -1207,7 +1263,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: SAMPLE_FROZEN.entries,
         reason: 'Edit runtime',
         requiresInitialKey: false,
@@ -1266,6 +1321,7 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
       results: [
         {
           key: providerKey,
+          readSet: { expectedRevision: null, targetGeneration: GEN_1, dependencies: [] },
           revisionId: REV_2,
           documentDigest: REV_2,
           horizons: [],
@@ -1273,6 +1329,7 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         },
         {
           key: gatewayKey,
+          readSet: { expectedRevision: REV_1, targetGeneration: GEN_1, dependencies: [] },
           revisionId: REV_2,
           documentDigest: REV_2,
           horizons: [],
@@ -1291,7 +1348,8 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
           ? makeRead(gatewayKey, REV_3, { schemaVersion: 1 })
           : makeRead(providerKey, REV_2, { schemaVersion: 2, id: 'local-2' })
       );
-    const client = makeMockClient({ 'config.bundle-apply': bundleApply, 'config.read': read });
+    const operation = bundleOperation(providerKey, gatewayKey, bundleApply);
+    const client = makeMockClient({ 'config.bundle-apply': operation, 'config.read': read });
 
     await store.reviewAndSend(
       'provider:create',
@@ -1300,18 +1358,15 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: '{"schemaVersion":2,"id":"local-2"}\n',
             source: configSourceFromRead(makeRead(providerKey, null, null)),
           },
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             remove: false,
             text: '{"schemaVersion":1,"requiredFeatures":["gateway.routing.v1"],"logicalModels":[]}\n',
             source: configSourceFromRead(makeRead(gatewayKey, REV_1, { schemaVersion: 1 })),
@@ -1324,8 +1379,11 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
       },
       'bundle-v2'
     );
+    const lost = structuredClone(bundleApply.mock.calls[0]?.[0]);
     const committed = await store.repeatUnknown('provider:create', client);
     expect(committed.phase).toBe('committed');
+    expect(bundleApply.mock.calls[1]?.[0]).toEqual(lost);
+    expect(operation.mock.calls.filter(([input]) => input.dryRun)).toHaveLength(1);
     expect(bundleApply.mock.calls[1]?.[0]?.requestId).toBe(
       bundleApply.mock.calls[0]?.[0]?.requestId
     );
@@ -1366,7 +1424,7 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
           : makeRead(providerKey, REV_2, { schemaVersion: 2, id: 'local-2' })
       );
     const removedClient = makeMockClient({
-      'config.bundle-apply': removedBundleApply,
+      'config.bundle-apply': bundleOperation(providerKey, gatewayKey, removedBundleApply),
       'config.read': removedRead,
     });
     await removedStore.reviewAndSend(
@@ -1376,18 +1434,15 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: providerKey,
-            expectedRevisionId: null,
             remove: false,
             text: '{"schemaVersion":2,"id":"local-2"}\n',
             source: configSourceFromRead(makeRead(providerKey, null, null)),
           },
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             remove: false,
             text: '{"schemaVersion":1,"requiredFeatures":["gateway.routing.v1"],"logicalModels":[]}\n',
             source: configSourceFromRead(makeRead(gatewayKey, REV_1, { schemaVersion: 1 })),
@@ -1433,7 +1488,6 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: SAMPLE_FROZEN.entries,
         reason: 'Edit runtime',
         requiresInitialKey: false,
@@ -1546,11 +1600,9 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             expectedReadSet: reviewedReadSet,
             remove: false,
             text: '{"schemaVersion":1,"models":[]}\n',
@@ -1599,11 +1651,9 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             expectedReadSet: reviewedReadSet,
             remove: false,
             text: '{"schemaVersion":1,"models":[]}\n',
@@ -1648,11 +1698,9 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             expectedReadSet: newRouteReadSet,
             remove: false,
             text: '{"schemaVersion":1,"models":[]}\n',
@@ -1693,11 +1741,9 @@ describe('SettingsChangeStore consultant sequences 1–12', () => {
         kind: 'config-write',
         scopeKind: 'server',
         ownerId: 'server',
-        targetGeneration: GEN_1,
         entries: [
           {
             key: gatewayKey,
-            expectedRevisionId: REV_1,
             remove: false,
             text: '{"schemaVersion":1,"models":[]}\n',
             source: gatewaySource,

@@ -14,6 +14,7 @@ import {
   TextField,
 } from '../../primitives';
 import { accountGeneration } from '../account/generation';
+import { workspaceOfferText } from '../account/workspace-offer-label';
 import {
   canPausePair,
   canRestorePairAuthority,
@@ -27,6 +28,7 @@ import {
   grantsForWorkspace,
   hasMemberPause,
   isPairPaused,
+  memberNameCounts,
   named,
   offerLabel,
   type PairDialogTarget,
@@ -40,7 +42,6 @@ import {
   valuesOf,
   type WorkspaceMember,
   when,
-  workspaceLabel,
 } from './my-channels-model';
 
 export interface CredentialsState {
@@ -80,18 +81,29 @@ function WorkspaceText({ id, view }: { readonly id: string; readonly view: View 
 
 function PersonText({
   userId,
+  displayName,
   viewerId,
   viewerName,
 }: {
   readonly userId: string;
+  readonly displayName?: string | null;
   readonly viewerId: string;
   readonly viewerName: string | null;
 }) {
   if (userId === viewerId) {
+    const ownName = displayName?.trim() || viewerName?.trim() || null;
     return (
       <span className="break-all">
-        {viewerName ? `${viewerName} (you)` : 'You'}{' '}
+        {ownName ? `${ownName} (you)` : 'You'}{' '}
         <span className="font-mono text-fg-muted">({userId})</span>
+      </span>
+    );
+  }
+  const peerName = displayName?.trim() || null;
+  if (peerName) {
+    return (
+      <span className="break-words text-fg-strong">
+        <bdi>{peerName}</bdi> <span className="break-all font-mono text-fg-muted">({userId})</span>
       </span>
     );
   }
@@ -179,7 +191,12 @@ export function DesktopPairFacts({
         <div>
           <dt className="inline font-bold">Your account: </dt>
           <dd className="inline">
-            <PersonText userId={mine.user} viewerId={view.user} viewerName={viewerName} />
+            <PersonText
+              userId={mine.user}
+              displayName={mine.displayName}
+              viewerId={view.user}
+              viewerName={viewerName}
+            />
           </dd>
         </div>
         <div>
@@ -191,7 +208,12 @@ export function DesktopPairFacts({
         <div>
           <dt className="inline font-bold">Other member: </dt>
           <dd className="inline">
-            <PersonText userId={other.user} viewerId={view.user} viewerName={viewerName} />
+            <PersonText
+              userId={other.user}
+              displayName={other.displayName}
+              viewerId={view.user}
+              viewerName={viewerName}
+            />
           </dd>
         </div>
         <div>
@@ -269,7 +291,12 @@ export function DesktopOfferFacts({
         <div>
           <dt className="inline font-bold">Proposing member: </dt>
           <dd className="inline">
-            <PersonText userId={offer.first.user} viewerId={view.user} viewerName={viewerName} />
+            <PersonText
+              userId={offer.first.user}
+              displayName={offer.first.displayName}
+              viewerId={view.user}
+              viewerName={viewerName}
+            />
           </dd>
         </div>
         <div>
@@ -285,7 +312,12 @@ export function DesktopOfferFacts({
         <div>
           <dt className="inline font-bold">Other member: </dt>
           <dd className="inline">
-            <PersonText userId={offer.peerUser} viewerId={view.user} viewerName={viewerName} />
+            <PersonText
+              userId={offer.peerUser}
+              displayName={offer.second?.displayName ?? offer.peerDisplayName}
+              viewerId={view.user}
+              viewerName={viewerName}
+            />
           </dd>
         </div>
         <div>
@@ -576,6 +608,7 @@ export function DesktopPairFields({
   const peerMembers = (membersQuery.data ?? []).filter(
     (member) => member.status === 'active' && member.userId !== view.user
   );
+  const duplicatePeerCounts = memberNameCounts(peerMembers);
   const limitTyped = values.sendLimit.trim() !== '';
   const limitValid = parseSendLimit(values.sendLimit) !== null;
 
@@ -781,11 +814,14 @@ export function DesktopPairFields({
               })
             }
             isDisabled={frozen}
-            items={view.workspaces.map((workspace) => ({
-              id: workspace.id,
-              label: workspaceLabel(workspace.id, view),
-              content: <WorkspaceText id={workspace.id} view={view} />,
-            }))}
+            items={view.workspaces.map((workspace) => {
+              const offer = workspaceOfferText(workspace.name, workspace.id);
+              return {
+                id: workspace.id,
+                label: offer,
+                content: offer,
+              };
+            })}
           />
         )
       ) : null}
@@ -810,10 +846,37 @@ export function DesktopPairFields({
             value={values.peerUserId}
             onChange={(peerUserId) => onEnter({ peerUserId })}
             isDisabled={frozen}
-            items={peerMembers.map((member) => ({
-              id: member.userId,
-              label: member.isOwner ? `${member.userId} (Owner)` : member.userId,
-            }))}
+            items={peerMembers.map((member) => {
+              const peerName = member.displayName?.trim() || null;
+              const duplicate = duplicatePeerCounts.get(member.userId);
+              if (!peerName) {
+                return {
+                  id: member.userId,
+                  label: member.isOwner ? `${member.userId} (Owner)` : member.userId,
+                };
+              }
+              const accessibleLabel = [
+                named('member', duplicate, peerName),
+                member.isOwner ? '(Owner)' : null,
+                `(${member.userId})`,
+              ]
+                .filter(Boolean)
+                .join(' ');
+              return {
+                id: member.userId,
+                label: accessibleLabel,
+                content: (
+                  <span className="inline-flex min-w-0 flex-wrap items-center gap-1.5">
+                    {duplicate ? <Tag>{`${duplicate} with this name`}</Tag> : null}
+                    <bdi className="min-w-0 break-words font-medium text-fg-strong">{peerName}</bdi>
+                    {member.isOwner ? <span className="text-xs text-fg-muted">(Owner)</span> : null}
+                    <span className="break-all font-mono text-xs text-fg-muted">
+                      ({member.userId})
+                    </span>
+                  </span>
+                ),
+              };
+            })}
           />
         )
       ) : null}

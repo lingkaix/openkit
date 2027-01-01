@@ -87,12 +87,33 @@ export function readyForWorker(
     .map((gate) => ({ gate, ...unshownParts(tx, gate), unusedBecause: null }));
 }
 
-/** Whether an idle Worker of this Thread has an outcome that wakes it now. */
-export const hasOutcomeForWorker = (tx: StorageReadTx, threadId: string): boolean =>
-  !!tx.get(
-    `SELECT 1 FROM pending_requests WHERE thread_id = ? AND ${WAKES_WORKER} LIMIT 1`,
+/**
+ * A capacity check can start work that never got a Turn. A refused Turn already showed its
+ * outcomes and results, so they wait for another event. Check the same batch again at admission.
+ */
+export function wakesWorker(ready: readonly ShownOutcome[], capacityCheck = false): boolean {
+  return ready.some(
+    ({ gate, outcome, result }) =>
+      gate.invalidating_event !== 'turn_ended' && (!capacityCheck || outcome || result)
+  );
+}
+
+/** The first request that can wake a Worker in this Thread. */
+export function waitingGate(
+  tx: StorageReadTx,
+  threadId: string,
+  capacityCheck = false
+): StoredGateRow | undefined {
+  const gate = tx.get<StoredGateRow>(
+    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
+     WHERE thread_id = ? AND agent_id IS NOT NULL AND ${WAKES_WORKER}
+     ORDER BY coalesce(decided_at, ended_at), request_id LIMIT 1`,
     threadId
   );
+  if (!capacityCheck || !gate?.agent_id) return gate;
+  const ready = readyForWorker(tx, threadId, gate.agent_id, gate.responsible_user_id);
+  return wakesWorker(ready, capacityCheck) ? gate : undefined;
+}
 
 /** Lifecycle subjects of `freezeOutcomes`. */
 export function freezeOutcomesEffects(

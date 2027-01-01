@@ -1,4 +1,9 @@
-import { type Connection, createChannelHost, type InboxReader } from '@openkit/channels';
+import {
+  type Connection,
+  connectedChannelIdsForWorkspace,
+  createChannelHost,
+  type InboxReader,
+} from '@openkit/channels';
 import { CHANNEL_FRAME_BYTES } from '@openkit/protocol/channel';
 import type { ExtensionKeys } from '../auth/credential-operations.js';
 import { OperationError } from '../operation-error.js';
@@ -36,10 +41,16 @@ async function readFrame(request: Request, signal: AbortSignal) {
   }
 }
 
+/** Reads confirmed Channel IDs connected to one Workspace through the single Channel extension owner, returning `null` when unavailable. */
+export type WorkspaceConnectedChannelsReader = (
+  workspaceId: string
+) => Promise<readonly string[] | null>;
+
 /** One extension worker owns the records and sessions for both the App and the program address. */
-export function createChannelsModule(
-  services: CoreServices
-): CoreModule & { readonly keys: ExtensionKeys } {
+export function createChannelsModule(services: CoreServices): CoreModule & {
+  readonly keys: ExtensionKeys;
+  readonly readWorkspaceConnectedChannels: WorkspaceConnectedChannelsReader;
+} {
   const { admission, dataRoot, shutdown } = services;
   const allowed = async (connection: Connection): Promise<boolean> =>
     (await management.allowed(connection)) &&
@@ -55,8 +66,19 @@ export function createChannelsModule(
   const management = createChannelManagementModule(services, host.manage);
   const inbox = createInboxReader(services, host.manage, allowed);
   const unwatch = getCoreStorageClient(dataRoot).onPendingRequest(host.wake);
+  const readWorkspaceConnectedChannels: WorkspaceConnectedChannelsReader = async (
+    workspaceId: string
+  ) => {
+    try {
+      const { channels } = await host.manage('configuration', null);
+      return connectedChannelIdsForWorkspace(channels, workspaceId);
+    } catch {
+      return null;
+    }
+  };
   return {
     ...management,
+    readWorkspaceConnectedChannels,
     stop: async () => {
       unwatch();
       await host.close();

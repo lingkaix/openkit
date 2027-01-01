@@ -1,3 +1,5 @@
+import { DrizzleError } from 'drizzle-orm/errors';
+
 /** Safe fields explicitly authored by the failure owner; causal failures remain private. */
 export interface OperationErrorOptions extends ErrorOptions {
   readonly details?: unknown;
@@ -42,4 +44,21 @@ export class WorkspaceCaptureAdmissionError extends OperationError {
       },
     });
   }
+}
+
+/** True when `error` is a SQLite driver error (`SqliteError` with a `SQLITE_*` code), without importing a native driver on Main. */
+export function isSqliteError(error: unknown): error is Error & { readonly code: string } {
+  if (!(error instanceof Error) || error.name !== 'SqliteError') return false;
+  const code = (error as Error & { readonly code?: unknown }).code;
+  return typeof code === 'string' && code.startsWith('SQLITE_');
+}
+
+/**
+ * True when SQLite says that another connection holds the database. A retry can succeed, and the
+ * error says nothing about the condition of the file. Drizzle puts its own error around the one of
+ * the driver; no other wrapper is opened, because it can stand for a different failure.
+ */
+export function isSqliteLockError(error: unknown): boolean {
+  const failure = error instanceof DrizzleError ? error.cause : error;
+  return isSqliteError(failure) && /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(failure.code);
 }

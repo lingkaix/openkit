@@ -61,9 +61,11 @@ export function UserMessage({ author, isSelf, time, bodyRef, children }: UserMes
           name={author}
           size="sm"
         />
-        <span className="min-w-0 font-bold text-fg">{author}</span>
-        {isSelf && author !== 'You' ? <span>You</span> : null}
-        {time}
+        <span className="min-w-0 break-words font-bold text-fg">{author}</span>
+        {isSelf && author !== 'You' ? (
+          <span className="shrink-0 whitespace-nowrap">You</span>
+        ) : null}
+        {time ? <span className="shrink-0 whitespace-nowrap">{time}</span> : null}
       </div>
       <div
         ref={bodyRef}
@@ -84,6 +86,7 @@ export interface AssistantMessageProps {
   author: string;
   /** Relative time, e.g. "2m ago". */
   time?: ReactNode;
+  details?: ReactNode;
   /** Origin channel; renders a quiet "via …" tag when set. */
   via?: string;
   /** The actual body element; Markdown rendering and author metadata remain separate. */
@@ -102,6 +105,7 @@ export function AssistantMessage({
   initials,
   author,
   time,
+  details,
   via,
   bodyRef,
   children,
@@ -117,9 +121,10 @@ export function AssistantMessage({
     >
       <div className="flex max-w-full items-center gap-2 text-xs text-fg-muted">
         <Avatar hue={hue} initials={initials} name={author} size="sm" />
-        <span className="min-w-0 font-bold text-fg">{author}</span>
-        {time ? <span>{time}</span> : null}
+        <span className="min-w-0 break-words font-bold text-fg">{author}</span>
+        {time ? <span className="shrink-0 whitespace-nowrap">{time}</span> : null}
         {via ? <ChannelTag channel={via} /> : null}
+        {details}
       </div>
       {report === null ? (
         <div

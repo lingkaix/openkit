@@ -61,8 +61,8 @@ test('keeps the step fold in place on desktop and at 360px', async ({ page }) =>
       { width: 360, height: 740 },
     ]) {
       await page.setViewportSize(viewport);
-      await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
-      const control = page.getByRole('button', { name: /^\d+ steps$/ });
+      await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
+      const control = page.getByRole('button', { name: /\d+ steps?$/ });
       await expect(control).toBeVisible({ timeout: 15_000 });
       let seen = '';
       await expect
@@ -76,58 +76,38 @@ test('keeps the step fold in place on desktop and at 360px', async ({ page }) =>
           { timeout: 20_000 }
         )
         .toBe(true);
-      const place = (element: HTMLElement) => {
-        const scroller = element.closest('.overflow-y-auto') ?? document.documentElement;
-        return (
-          element.getBoundingClientRect().top -
-          scroller.getBoundingClientRect().top +
-          scroller.scrollTop
-        );
-      };
+      // DESIGN.md §§3.4, 9.3, 12. Opening work preserves the reader's position.
       await control.scrollIntoViewIfNeeded();
-      const before = await control.evaluate(place);
-      const screenBefore = await control.evaluate((element) => element.getBoundingClientRect().top);
+      await expect(control).toBeInViewport();
+      const before = await control.boundingBox();
+      expect(before).not.toBeNull();
       await control.click();
-      await expect(control).toHaveAttribute('aria-expanded', 'true');
-      const after = await control.evaluate(place);
-      const screenAfter = await control.evaluate((element) => element.getBoundingClientRect().top);
-      expect(Math.abs(after - before)).toBeLessThanOrEqual(2);
       if (viewport.width === 360) {
-        const pageWidth = await page.evaluate(() => {
-          const timeline = document.querySelector('.ok-timeline');
-          const scrollport =
-            timeline instanceof HTMLElement ? timeline.closest('[data-timeline-scroll]') : null;
-          const column = timeline instanceof HTMLElement ? timeline.closest('.px-6') : null;
-          const columnPad =
-            column instanceof HTMLElement
-              ? Number.parseFloat(getComputedStyle(column).paddingLeft) +
-                Number.parseFloat(getComputedStyle(column).paddingRight)
-              : null;
-          return {
-            scroll: document.documentElement.scrollWidth,
-            client: document.documentElement.clientWidth,
-            scrollportClient: scrollport instanceof HTMLElement ? scrollport.clientWidth : null,
-            scrollportScroll: scrollport instanceof HTMLElement ? scrollport.scrollWidth : null,
-            timelineClient: timeline instanceof HTMLElement ? timeline.clientWidth : null,
-            timelineScroll: timeline instanceof HTMLElement ? timeline.scrollWidth : null,
-            columnPad,
-          };
-        });
-        // The document and the timeline scrollport are the 360 px viewport.
-        // .ok-timeline sits inside the thread column's px-6, so its content box
-        // is that viewport minus the column padding, with no horizontal scroll.
-        expect(pageWidth.client).toBe(360);
-        expect(pageWidth.scroll).toBeLessThanOrEqual(360);
-        expect(pageWidth.scrollportClient).toBe(360);
-        expect(pageWidth.scrollportScroll).toBeLessThanOrEqual(360);
-        expect(pageWidth.columnPad).toBe(48);
-        expect(pageWidth.timelineClient).toBe(360 - 48);
-        expect(pageWidth.timelineScroll).toBeLessThanOrEqual(pageWidth.timelineClient ?? 0);
-        console.log(
-          `width360 document=${pageWidth.client}/${pageWidth.scroll} scrollport=${pageWidth.scrollportClient}/${pageWidth.scrollportScroll} timeline=${pageWidth.timelineClient}/${pageWidth.timelineScroll} pad=${pageWidth.columnPad}`
-        );
+        const sheet = page.getByRole('dialog', { name: 'Steps', exact: true });
+        await expect(sheet).toBeVisible();
+        await page.goBack();
+        await expect(sheet).toBeHidden();
+        await expect(control).toBeFocused();
       } else {
-        expect(Math.abs(screenAfter - screenBefore)).toBeLessThanOrEqual(2);
+        await expect(control).toHaveAttribute('aria-expanded', 'true');
+      }
+      await expect(control).toBeInViewport();
+      const after = await control.boundingBox();
+      expect(after).not.toBeNull();
+      expect(Math.abs(after!.y - before!.y)).toBeLessThanOrEqual(2);
+      if (viewport.width === 360) {
+        for (const region of [
+          page.locator('html'),
+          page.locator('[data-timeline-scroll]'),
+          page.getByRole('feed'),
+        ]) {
+          const width = await region.evaluate((node) => ({
+            client: node.clientWidth,
+            scroll: node.scrollWidth,
+          }));
+          expect(width.client).toBeGreaterThan(0);
+          expect(width.scroll).toBeLessThanOrEqual(width.client);
+        }
       }
     }
   } finally {

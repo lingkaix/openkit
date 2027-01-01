@@ -1,8 +1,8 @@
 import type { ApprovalEffectPreview } from '@openkit/app-api-schemas';
 import { responsibleUserIdForActor } from '@openkit/protocol';
-import type { ReactNode } from 'react';
+import { type ReactNode, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { AssistantMessage, Button, InlineAlert, ItemCard, UserMessage } from '../../primitives';
+import { ActionButton, AssistantMessage, Button, ItemCard, UserMessage } from '../../primitives';
 import {
   capInlineOutput,
   outputExceedsInlineOutputCap,
@@ -23,6 +23,45 @@ import { SteerOutcome } from './timeline/SteerOutcome';
 import { contextSummaryCopy } from './timeline/source';
 import { TimelineTime } from './timeline/TimelineTime';
 import { durationDateTime, formatDuration } from './timeline/time';
+
+export function MessageText({ text }: { text: string }) {
+  const paragraph = useRef<HTMLParagraphElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [long, setLong] = useState(false);
+  useLayoutEffect(() => {
+    const node = paragraph.current;
+    if (!node || expanded) return;
+    const measure = () =>
+      setLong(text.split('\n').length > 12 || node.scrollHeight > node.clientHeight);
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [expanded, text]);
+  return (
+    <>
+      <p
+        ref={paragraph}
+        className={
+          expanded ? 'ok-prose whitespace-pre-wrap' : 'ok-prose whitespace-pre-wrap line-clamp-[12]'
+        }
+      >
+        {text}
+      </p>
+      {long ? (
+        <ActionButton
+          size="sm"
+          isQuiet
+          aria-expanded={expanded}
+          onPress={() => setExpanded(!expanded)}
+        >
+          {expanded ? 'Show less' : 'Show more'}
+        </ActionButton>
+      ) : null}
+    </>
+  );
+}
 
 /** Role mention target carried by `GoalView.mentionDeliveries`. */
 export type GoalRoleMention =
@@ -48,6 +87,7 @@ export type GoalMentionDelivery =
     };
 
 export interface ItemViewProps {
+  details?: ReactNode;
   /** Item projected by the authoritative Thread stream. */
   item: ThreadItem;
   /** Authenticated viewer from the authorized dashboard; absent while loading. */
@@ -82,23 +122,17 @@ export interface ItemViewProps {
   onWithdrawApproval?: (requestId: string) => void;
   /** Whether this request's decision is being submitted or refreshed. */
   approvalPending?: boolean;
-  /** Whether this request's decision failed. */
-  approvalError?: boolean;
-  /** Retry the retained decision command with the same request id. */
-  onRetryApproval?: () => void;
+  decisionOutcome?: ReactNode;
   /** When true, decision actions are hidden (e.g. runtime disconnected). */
   readOnly?: boolean;
   /** Submit one complete non-secret answer map for the pending user-input request. */
   onSubmitAnswers?: (userInputRequestId: string, answers: Record<string, [string]>) => void;
   /** Whether this item's answer command is awaiting settlement. */
   answerPending?: boolean;
-  /** Whether this item's latest answer command failed. */
-  answerError?: boolean;
+
   answerMessage?: string;
   onWithdrawQuestion?: () => void;
   onRefreshRequest?: () => void;
-  /** Retry the exact answer command retained by its mutation owner. */
-  onRetryAnswers?: () => void;
   /** Dashboard initiating-request objective for this Item id, when the verified trace supplied one. */
   requestObjective?: string;
   /**
@@ -128,12 +162,9 @@ interface UserInputRequestViewProps {
   readOnly: boolean;
   /** Whether the current answer submission is pending. */
   pending: boolean;
-  /** Whether the current answer submission failed. */
-  failed: boolean;
+  outcome?: ReactNode;
   /** Submit the complete answer map. */
   onSubmit?: (userInputRequestId: string, answers: Record<string, [string]>) => void;
-  /** Retry the exact previously submitted answer map. */
-  onRetry?: () => void;
   /** Whether Submit may take an emphasis slot. */
   emphasizePrimary?: boolean;
 }
@@ -148,13 +179,13 @@ function UserInputRequestView({
   item,
   readOnly,
   pending,
-  failed,
+  outcome,
   onSubmit,
   holdReason,
   message,
   onRefresh,
   onWithdraw,
-  onRetry,
+
   emphasizePrimary,
 }: UserInputRequestViewProps) {
   const form = useQuestionForm({
@@ -170,12 +201,7 @@ function UserInputRequestView({
         <div className="flex flex-col gap-4">
           <div className="flex min-w-0 flex-col gap-3 [overflow-wrap:anywhere]">{form?.body}</div>
           {message ? <p>{message}</p> : null}
-          {failed && !message ? (
-            <InlineAlert
-              message="Couldn't submit answers. Check the request before retrying."
-              onRetry={readOnly ? undefined : onRetry}
-            />
-          ) : null}
+          {outcome}
           <div className="flex flex-col items-start gap-2">
             {form?.submit}
             {onRefresh ? (
@@ -286,6 +312,7 @@ function formatMentionDeliveryState(
 
 export function ItemView({
   item,
+  details,
   viewerUserId,
   participantNames,
   mentionDeliveries,
@@ -301,16 +328,15 @@ export function ItemView({
   approvalEffect,
   onWithdrawApproval,
   approvalPending,
-  approvalError,
-  onRetryApproval,
+  decisionOutcome,
   readOnly,
   onSubmitAnswers,
   answerPending,
-  answerError,
+
   answerMessage,
   onWithdrawQuestion,
   onRefreshRequest,
-  onRetryAnswers,
+
   requestObjective,
   emphasizePrimary,
   pendingDecision,
@@ -322,37 +348,40 @@ export function ItemView({
   const withholdReceipt = (text: string) => outputExceedsInlineOutputCap(utf8ByteLength(text));
   const steer = useSteerController();
   const steerReceipt = steer?.receipt(item.id) ?? null;
+  const earlier =
+    steerReceipt?.state === 'not-delivered' ? steer?.retryFor(steerReceipt) : undefined;
   switch (item.type) {
     case 'user-message': {
       // Core retains exact outcome input for S39 verification; S59 publishes its human decision separately.
       if (item.actor.kind === 'system' && item.actor.id === 'nanocore-pending-request') return null;
       const shown = requestObjective ?? item.text;
       const body = requestObjective
-        ? capInlineOutput(
-            utf8ByteLength(requestObjective),
-            <p className="ok-prose">{requestObjective}</p>
-          )
+        ? capInlineOutput(utf8ByteLength(requestObjective), <MessageText text={requestObjective} />)
         : item.actor.kind === 'user'
-          ? capInlineOutput(utf8ByteLength(item.text), <p className="ok-prose">{item.text}</p>)
+          ? capInlineOutput(utf8ByteLength(item.text), <MessageText text={item.text} />)
           : capInlineOutput(utf8ByteLength(item.text), item.text);
       const receiptRef = withholdReceipt(shown) ? undefined : bodyRef;
       return item.actor.kind === 'user' ? (
         <>
           <UserMessage
-            author={authorName ?? item.actor.id}
+            author={authorName ?? timelineCopy.someone}
             isSelf={item.actor.id === viewerUserId}
             time={<TimelineTime iso={item.createdAt} />}
             bodyRef={receiptRef}
           >
             {body}
           </UserMessage>
-          {steerReceipt ? <SteerOutcome onReplay={steer?.replay} receipt={steerReceipt} /> : null}
+          {steerReceipt ? (
+            <SteerOutcome onLook={steer?.look} onRetry={earlier?.send} receipt={steerReceipt} />
+          ) : null}
+          {earlier?.status}
         </>
       ) : (
         <AssistantMessage
           hue="scout"
           initials="AI"
-          author={authorName ?? item.actor.id}
+          author={authorName ?? 'Agent'}
+          details={details}
           time={<TimelineTime iso={item.createdAt} />}
           bodyRef={receiptRef}
         >
@@ -367,6 +396,7 @@ export function ItemView({
           hue="scout"
           initials="AI"
           author={authorName ?? 'Agent'}
+          details={details}
           time={<TimelineTime iso={item.createdAt} />}
           bodyRef={item.text && withholdReceipt(item.text) ? undefined : bodyRef}
         >
@@ -544,12 +574,7 @@ export function ItemView({
                 Refresh
               </Button>
             ) : null}
-            {approvalError && open && !approvalUnavailableReason ? (
-              <InlineAlert
-                message="Couldn't submit this decision. Check the request before retrying."
-                onRetry={readOnly || approvalUnavailableReason ? undefined : onRetryApproval}
-              />
-            ) : null}
+            {decisionOutcome}
           </ItemCard>
         </div>
       );
@@ -575,9 +600,8 @@ export function ItemView({
           onRefresh={onRefreshRequest}
           onWithdraw={onWithdrawQuestion}
           pending={Boolean(answerPending)}
-          failed={Boolean(answerError)}
+          outcome={decisionOutcome}
           onSubmit={onSubmitAnswers}
-          onRetry={onRetryAnswers}
           emphasizePrimary={emphasizePrimary}
         />
       );

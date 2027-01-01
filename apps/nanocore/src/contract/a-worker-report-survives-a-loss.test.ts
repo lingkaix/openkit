@@ -1,6 +1,12 @@
 // openkit-test-platform: posix
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import {
+  type Core,
+  disposeCores,
+  MOVABLE_CLOCK,
+  ok,
+  startCore,
+} from '../test-support/core-process.js';
 import { dispatchFor, openGoal, patient } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
@@ -47,28 +53,29 @@ const answering = async (turn: WorkerTurn) => {
 };
 
 const again = (core: Core) =>
-  startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
+  startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true, ...MOVABLE_CLOCK });
+
+const readTurn = async (core: Core, task: WorkerTask) =>
+  ok(await core.call('turn.read', { ...task }, seed.team.owner.session));
 
 const answers = (turn: { items: { type: string; text?: string }[] }) =>
   turn.items.filter(({ type }) => type === 'assistant-message').map(({ text }) => text);
 
-const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-/** Keeps the first question for the answer of a Worker open until the case lets it go without the answer. */
+/** Keeps the next question for the answer of a Worker open until the case lets it go, with the answer or without. */
 function holdTheAnswer(host: OutsideHost) {
   const ordinary = host.exported;
   let asked = () => {};
   const isAsked = new Promise<void>((resolve) => {
     asked = resolve;
   });
-  let letGo = () => {};
-  const isLetGo = new Promise<null>((resolve) => {
-    letGo = () => resolve(null);
+  let letGo = (_withAnswer: boolean) => {};
+  const isLetGo = new Promise<boolean>((resolve) => {
+    letGo = resolve;
   });
-  host.exported = () => {
+  host.exported = async (path, turn) => {
     host.exported = ordinary;
     asked();
-    return isLetGo;
+    return (await isLetGo) ? ordinary(path, turn) : null;
   };
   return { isAsked, letGo };
 }
@@ -131,10 +138,10 @@ async function loseCoreAfterTheReport(moment: Moment, count = 1) {
   await host.disconnect();
   return {
     ...{ core, host, task, losses: () => losses },
-    /** Starts Core again, and its Host connects when the case says so. */
-    restart: async (away = 0) => {
+    /** Starts Core again, and connects its Host when the case did what it has to do before. */
+    restart: async (beforeTheHost: (core: Core) => Promise<void> = async () => {}) => {
       running = await again(core);
-      await pause(away);
+      await beforeTheHost(running);
       await host.connect();
       return running;
     },
@@ -166,7 +173,11 @@ describe('a Worker that reported its end before Core died', () => {
   it('has completed its Turn also when the Host comes back later than Core', async () => {
     // A-FLT-48, A-FLT-57
     const { host, task, restart } = await loseCoreAfterTheReport('nothing of its files is here');
-    await expectTheReportedEnd(await restart(15_000), host, task);
+    const next = await restart(async (core) => {
+      await core.passTime(45_000);
+      expect((await readTurn(core, task)).completedAt).toBeNull();
+    });
+    await expectTheReportedEnd(next, host, task);
   }, 180_000);
 
   it('has completed its Turn also when Core dies again while it gets the answer', async () => {
@@ -185,9 +196,15 @@ describe('a Worker that reported its end before Core died', () => {
     // A-FLT-48, A-FLT-57
     const { workspaceId, owner } = seed.team;
     const { host, task, restart } = await loseCoreAfterTheReport('nothing of its files is here');
-    host.reads = true;
+    const { isAsked, letGo } = holdTheAnswer(host);
     const core = await restart();
+    await isAsked;
     const other = await startTask(core, workspaceId, owner);
+    await expect
+      .poll(async () => (await readTurn(core, other)).startWait?.reason, patient)
+      .toBe('host_places_in_use');
+    expect(host.turns).toHaveLength(1);
+    letGo(true);
     const turn = await endOfTask(core, host, task, owner);
     expect(turn).toMatchObject({ status: 'completed', error: null });
     expect(answers(turn)).toEqual([ANSWER]);
@@ -201,8 +218,7 @@ describe('a Worker that reported its end before Core died', () => {
     const next = await again(core);
     await host.restart();
     const turn = await endOfTask(next, host, task, owner);
-    expect(turn.status).toBe('failed');
-    expect(turn.error.code).not.toBe('worker_outcome_unknown');
+    expect(turn).toMatchObject({ status: 'failed', error: { code: 'worker_answer_unavailable' } });
     expect(answers(turn)).toEqual([]);
     expect(host.turns).toHaveLength(1);
   }, 180_000);
@@ -218,14 +234,16 @@ describe('a Worker that reported its end before Core died', () => {
       const task = await startTask(core, workspaceId, owner);
       await isAsked;
       await (loss === 'a crash' ? core.kill() : core.stop());
-      letGo();
+      letGo(false);
       await host.disconnect();
 
       const next = await again(core);
-      await pause(45_000);
+      await next.passTime(61_000);
       const turn = await endOfTask(next, host, task, owner);
-      expect(turn.status).toBe('failed');
-      expect(turn.error.code).not.toBe('worker_outcome_unknown');
+      expect(turn).toMatchObject({
+        status: 'failed',
+        error: { code: 'worker_answer_unavailable' },
+      });
       expect(answers(turn)).toEqual([]);
     },
     240_000
@@ -335,11 +353,13 @@ describe('a Worker that reported its end before its Host died', () => {
     const task = await startTask(core, workspaceId, owner);
     await isAsked;
     const restarted = host.restart();
-    letGo();
+    letGo(false);
     await restarted;
     const turn = await endOfTask(core, host, task, owner);
-    expect(turn.status).toBe('failed');
-    expect(turn.error.code).not.toBe('worker_outcome_unknown');
+    expect(turn).toMatchObject({
+      status: 'failed',
+      error: { code: 'worker_transcript_transfer_failed' },
+    });
     expect(answers(turn)).toEqual([]);
   }, 180_000);
 });

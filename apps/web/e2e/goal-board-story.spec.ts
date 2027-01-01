@@ -1,6 +1,6 @@
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { GoalViewSchema } from '@openkit/protocol/retained';
-import { expect, test } from '@playwright/test';
+import { expect, type Page, test } from '@playwright/test';
 import {
   lastToolResult,
   type ModelProvider,
@@ -651,7 +651,7 @@ test('non-responsible Workspace member proposes a card and posts a note; respons
       timeout: 20_000,
     });
     await memberPage.getByRole('button', { name: 'Sign up' }).click();
-    await memberPage.getByRole('textbox', { name: 'Name' }).fill(MEMBER.name);
+    await memberPage.getByRole('textbox', { name: 'Display name' }).fill(MEMBER.name);
     await memberPage.getByRole('textbox', { name: 'Email' }).fill(MEMBER.email);
     await memberPage.getByLabel('Password').fill(PASSWORD);
     await memberPage.getByRole('button', { name: 'Sign up' }).last().click();
@@ -749,4 +749,85 @@ test('non-responsible Workspace member proposes a card and posts a note; respons
       }),
     ])
   );
+});
+
+async function openPhoneGoal(page: Page, answer: ModelProvider['answer']) {
+  await page.setViewportSize({ width: 360, height: 800 });
+  stack = await startWorkerWebStack();
+  const { demo, provider } = stack;
+  if (!demo || !provider) throw new Error('Expected Demo Workspace and stand-in ModelProvider.');
+  provider.answer = answer;
+  await signInStandInOwner(stack, page);
+  await page.goto(`${stack.webUrl}/`);
+  await page.waitForURL((url) => url.pathname !== '/');
+  await page
+    .getByRole('navigation', { name: 'Sections' })
+    .getByRole('button', { name: 'More', exact: true })
+    .click();
+  await page.getByRole('button', { name: `${demo.workspaceName} options` }).click();
+  await page.getByRole('menuitem', { name: 'New Goal' }).click();
+  const dialog = page.getByRole('dialog', { name: 'New Goal' });
+  await dialog.getByLabel('Goal intent').fill('Publish a guide');
+  await dialog.getByRole('button', { name: 'Create Goal' }).click();
+}
+
+test('keeps the Goal heading in view when the Coordinator replies on a phone', async ({ page }) => {
+  await openPhoneGoal(page, () => ({ text: 'Ready to plan the guide.' }));
+  await expect(page.getByText('Ready to plan the guide.', { exact: true })).toBeVisible({
+    timeout: 30_000,
+  });
+  await expect(page.getByRole('heading', { name: 'Publish a guide', level: 1 })).toBeInViewport();
+});
+
+test('keeps the accepted result in view when the narrative loads after the decision', async ({
+  page,
+}) => {
+  let proposed = false;
+  await openPhoneGoal(page, (request) => {
+    if (!proposed && toolNames(request).includes('goal_completion_accept')) {
+      proposed = true;
+      return {
+        toolCalls: [
+          {
+            name: 'goal_completion_accept',
+            arguments: {
+              candidate: {
+                intent: 'Publish a guide',
+                intentRevision: 0,
+                evidence: [],
+                unresolvedWork: [],
+                summary: 'Guide complete.',
+              },
+            },
+          },
+        ],
+      };
+    }
+    return { text: 'The guide is ready to review.' };
+  });
+  const reply = page.getByText('The guide is ready to review.', { exact: true });
+  await expect(reply).toBeVisible({ timeout: 30_000 });
+  await page.mouse.move(160, 320);
+  await page.mouse.wheel(0, 220);
+  await expect(
+    page.getByRole('heading', { name: 'Publish a guide', level: 1 })
+  ).not.toBeInViewport();
+
+  const narrative = Promise.withResolvers<void>();
+  await page.route('**/api/app/operations/thread.timeline', async (route) => {
+    await narrative.promise;
+    await route.continue();
+  });
+  const acceptedHeading = page.getByRole('heading', { name: 'Accepted completion', level: 2 });
+  try {
+    await page.reload();
+    await page
+      .getByRole('button', { name: 'Accept completion', exact: true })
+      .click({ timeout: 15000 });
+    await expect(acceptedHeading).toBeVisible({ timeout: 15000 });
+  } finally {
+    narrative.resolve();
+  }
+  await expect(reply).toBeVisible({ timeout: 15000 });
+  await expect(acceptedHeading).toBeInViewport();
 });

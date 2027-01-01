@@ -6,6 +6,7 @@ import {
   ConfigApplyResponseSchema,
   ConfigBundleApplyResponseSchema,
 } from '@openkit/app-api-schemas';
+import { createCoreClient } from '@openkit/core-client';
 import { expect, type Page, type Response, test } from '@playwright/test';
 import {
   type IsolatedWebStack,
@@ -107,13 +108,39 @@ async function configureBrowserOriginOnFreshServer(
   await reader.operations['config.apply']({
     requestId: randomUUID(),
     key: SERVER_RUNTIME_KEY,
-    targetGeneration: current.targetGeneration,
-    expectedRevisionId: current.currentRevisionId,
+    expectedReadSet: current.readSet,
     text: `${JSON.stringify(nextDoc, null, 2)}\n`,
     remove: false,
     reason: 'Trust isolated Playwright web origin on fresh S2 server',
   });
 }
+
+test('saves configuration and sends a message without crypto.randomUUID', async ({ page }) => {
+  stack = await startIsolatedWebStack({ mode: 'local', withAssistant: true });
+  const client = createCoreClient({ baseUrl: stack.coreUrl });
+  const { items } = await client.operations['workspace.list']({});
+  const workspaceId = items.find(({ workspace }) => workspace.kind === 'personal')!.workspace.id;
+  const thread = await client.operations['thread.create']({ workspaceId, name: 'Assistant' });
+  await page.addInitScript(() => {
+    Object.defineProperty(crypto, 'randomUUID', { value: undefined });
+  });
+
+  await page.goto(`${stack.webUrl}/settings/configuration`);
+  const editor = page.getByRole('textbox', { name: 'Server runtime source', exact: true });
+  const current = JSON.parse(await editor.inputValue());
+  await editor.fill(JSON.stringify({ ...current, workDataCapture: { value: 'off' } }));
+  const applied = page.waitForResponse(operation('config.apply'));
+  await page.getByRole('button', { name: 'Save settings', exact: true }).click();
+  expect.soft((await applied).status()).toBe(200);
+
+  await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
+  const message = page.getByRole('textbox', { name: 'Message' });
+  await expect(message).toBeVisible();
+  await message.fill('Please reply to this message.');
+  const submitted = page.waitForResponse(operation('conversation.submit'));
+  await page.getByRole('button', { name: 'Send message', exact: true }).click();
+  expect(await (await submitted).json()).toMatchObject({ outcome: 'answered' });
+});
 
 test('manages providers, keys, routes, persistence across reload, and conflicting saves on a fresh S2 Server', async ({
   page,
@@ -245,8 +272,12 @@ test('manages providers, keys, routes, persistence across reload, and conflictin
     .getByRole('textbox', { name: 'Model setup display name (optional)', exact: true })
     .fill(FRESH_MODEL_NAME);
 
+  const previewed = page.waitForResponse(
+    (response) => operationName(response.url()) === 'config.bundle-apply' && isPreview(response)
+  );
   const bundled = page.waitForResponse(operation('config.bundle-apply'));
   await page.getByRole('button', { name: 'Create provider profile', exact: true }).click();
+  const previewResponse = await previewed;
   const bundleResponse = await bundled;
   expect(bundleResponse.status()).toBe(200);
   const bundleBody = ConfigBundleApplyResponseSchema.parse(await bundleResponse.json());
@@ -254,9 +285,13 @@ test('manages providers, keys, routes, persistence across reload, and conflictin
     `provider/${LOCAL_PROVIDER_ID}`,
     'gateway/default',
   ]);
-  const bundleRequestText = bundleResponse.request().postData() ?? '';
-  expect(bundleRequestText).not.toContain(SYNTHETIC_API_KEY);
-  expect(bundleRequestText).not.toContain(SYNTHETIC_ROTATED_KEY);
+  // Neither the preview nor the save carries a key. A failure must not print the request.
+  for (const response of [previewResponse, bundleResponse]) {
+    const text = response.request().postData() ?? '';
+    expect(text.length).toBeGreaterThan(0);
+    expect(text.includes(SYNTHETIC_API_KEY)).toBe(false);
+    expect(text.includes(SYNTHETIC_ROTATED_KEY)).toBe(false);
+  }
 
   // Provider and model setup become live immediately without any reload step.
   const providerCard = page.getByRole('region', { name: LOCAL_PROVIDER_NAME, exact: true });
@@ -334,8 +369,7 @@ test('manages providers, keys, routes, persistence across reload, and conflictin
   const concurrentSaved = await reader.operations['config.apply']({
     requestId: randomUUID(),
     key: SERVER_RUNTIME_KEY,
-    targetGeneration: currentServer.targetGeneration,
-    expectedRevisionId: currentServer.currentRevisionId,
+    expectedReadSet: currentServer.readSet,
     text: `${JSON.stringify(concurrentDoc, null, 2)}\n`,
     remove: false,
     reason: 'Concurrent test update to trigger conflict',
@@ -422,8 +456,7 @@ test('only a signed-in administrator can remove standing configuration from the 
   const created = await client.operations['config.apply']({
     requestId: randomUUID(),
     key: providerKey,
-    targetGeneration: existingProvider.targetGeneration,
-    expectedRevisionId: existingProvider.currentRevisionId,
+    expectedReadSet: existingProvider.readSet,
     text: `${JSON.stringify(
       {
         schemaVersion: 2,
@@ -465,8 +498,7 @@ test('only a signed-in administrator can remove standing configuration from the 
     {
       requestId: randomUUID(),
       key: providerKey,
-      targetGeneration: existingProvider.targetGeneration,
-      expectedRevisionId: created.revisionId,
+      expectedReadSet: created.readSet,
       text: null,
       remove: true,
       reason: 'Unauthorized removal attempt',
@@ -525,6 +557,7 @@ function trackOperations(
   });
   page.on('response', (response) => {
     if (response.request().method() !== 'POST' || response.status() !== 200) return;
+    if (isPreview(response)) return;
     const name = operationName(response.url());
     if (name === 'config.validate') counts.validate += 1;
     if (name === 'config.apply') counts.apply += 1;
@@ -533,9 +566,17 @@ function trackOperations(
   });
 }
 
+/** Matches the answer to one operation that changes something, not to the preview before it. */
 function operation(name: string): (response: Response) => boolean {
   return (response) =>
-    response.request().method() === 'POST' && operationName(response.url()) === name;
+    response.request().method() === 'POST' &&
+    operationName(response.url()) === name &&
+    !isPreview(response);
+}
+
+/** Whether the browser only asked what a save would change. It does so before each reviewed save. */
+function isPreview(response: Response): boolean {
+  return response.request().postDataJSON()?.dryRun === true;
 }
 
 function operationName(url: string): string {

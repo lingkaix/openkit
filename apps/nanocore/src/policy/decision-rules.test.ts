@@ -1,6 +1,5 @@
 import {
   buildPolicyEvaluatedRules,
-  POLICY_EVALUATED_RULES_MAX_ENTRIES,
   type PolicyDocumentV1,
   type PolicyEvaluatedRulesV1,
 } from '@openkit/protocol';
@@ -193,7 +192,7 @@ describe('comparePermissionDecisionRules', () => {
     ).toEqual({ rules: [], rulesTruncated: false });
 
     // Truncated list of 64 entries -> rulesTruncated: true.
-    const statements = Array.from({ length: POLICY_EVALUATED_RULES_MAX_ENTRIES + 2 }, (_, index) =>
+    const statements = Array.from({ length: 66 }, (_, index) =>
       makeProhibition(`rule-${String(index).padStart(2, '0')}`, 'vault.use', 'server')
     );
     const fullServerDoc: PolicyDocumentV1 = { schemaVersion: 1, statements };
@@ -210,7 +209,7 @@ describe('comparePermissionDecisionRules', () => {
       { server: fullServerDoc, workspace: serverDoc }
     );
     expect(compared.rulesTruncated).toBe(true);
-    expect(compared.rules).toHaveLength(POLICY_EVALUATED_RULES_MAX_ENTRIES);
+    expect(compared.rules).toHaveLength(64);
     expect(compared.rules?.every((rule) => rule.state === 'same' && rule.role === 'decided')).toBe(
       true
     );

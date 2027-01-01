@@ -40,6 +40,7 @@ import {
   type SyncValue,
 } from './control-store.js';
 import { configureOwnedSqlite } from './control-store-config.js';
+import { isTemporaryStorageRefusal } from './control-store-errors.js';
 import type { CoreDb, UserDb, WorkspaceDb } from './db.js';
 import { StorageOperationRefusalError } from './storage-operation-refusal.js';
 import type { StorageOwner, StorageUnavailable } from './storage-owner.js';
@@ -678,6 +679,10 @@ export function applyNativeScopeMigrations(
       throw new ServerOwnerAdmissionError('full');
     if (error instanceof BootConfigError && error.code === `migration_unsupported_${scope}`)
       throw error;
+    // A lock with nothing left behind says that the database is in use, not that the migration failed.
+    // Core has no scope that could stay closed alone, so its start stops with the migration named.
+    if (scope !== 'core' && rollbackCode === undefined && isTemporaryStorageRefusal(error))
+      throw error;
     const message = error instanceof Error ? error.message : '';
     if (
       (error instanceof BootConfigError && error.code === 'migration_missing') ||
@@ -1242,6 +1247,7 @@ export function inspectExistingWorkspaceGeneration(
       { exclusive: options?.exclusive ?? true }
     );
   } catch (error) {
+    if (isTemporaryStorageRefusal(error)) throw error;
     if (isProvenIncompleteWorkspaceDbError(error)) return { status: 'incomplete' };
     if (
       error instanceof BootConfigError &&
@@ -1725,6 +1731,8 @@ export function withReadOnlyTxInWorker<T>(sqlitePath: string, fn: (tx: StorageRe
   return withReadOnlySqliteInWorker(sqlitePath, (sqlite) => fn(createStagingReadTx(sqlite)));
 }
 
+const SQLITE_HEADER_MAGIC = Buffer.from('SQLite format 3\0', 'utf8');
+
 /**
  * Reads the database of a closed Workspace copy.
  *
@@ -1742,7 +1750,18 @@ export async function readWorkspaceCopyDatabase<T>(
       let migrated: Database.Database | undefined;
       try {
         if (restoreNeedsMigration(sqlite, 'workspace')) {
-          migrated = new Database(sqlite.serialize());
+          const serialized = sqlite.serialize();
+          // sqlite3_deserialize rejects WAL (2/2) with SQLITE_CANTOPEN; set rollback (1/1) in memory.
+          if (
+            serialized.byteLength >= 100 &&
+            serialized.subarray(0, 16).equals(SQLITE_HEADER_MAGIC) &&
+            serialized[18] === 2 &&
+            serialized[19] === 2
+          ) {
+            serialized[18] = 1;
+            serialized[19] = 1;
+          }
+          migrated = new Database(serialized);
           applyNativeScopeMigrations(migrated, 'workspace');
           sqlite = migrated;
         }

@@ -104,6 +104,20 @@ export function handIn({ goal }: ReturnType<typeof recordOf>, itemId: string) {
 }
 
 const scripts = new Map<string, CoordinatorScript>();
+/** The answers of a model provider that already follow these scripts. */
+const following = new WeakSet<ModelProvider['answer']>();
+
+/** Lets the Coordinator of each Goal follow its script, and everybody else the answers of before. */
+function followScripts(provider: ModelProvider): void {
+  const others = provider.answer;
+  if (following.has(others)) return;
+  provider.answer = (request: ModelRequest) => {
+    const record = coordinatorRecord(request);
+    const own = record && scripts.get(record.goal.goalId);
+    return own ? own({ record, results: resultsOf(request) }) : others(request);
+  };
+  following.add(provider.answer);
+}
 
 /** Repeats a command that needs an idle Thread while the Coordinator has its Turn. */
 export async function whenIdle<T extends { body: { code?: string } }>(
@@ -118,25 +132,26 @@ export async function whenIdle<T extends { body: { code?: string } }>(
   return answer;
 }
 
-/** Opens a Goal whose Coordinator follows a script, on a Core with a Host. A Worker runs until the case ends it. */
+/**
+ * Opens a Goal whose Coordinator follows a script, on a Core with a Host. A Worker runs until the case ends it.
+ *
+ * @param shared The deployment of a group of cases, whose Host keeps its own script. Only a case that starts
+ * Core again, changes a setting or counts something for the whole deployment opens another one.
+ */
 export async function openGoal(
   seed: WorkerSeed,
   provider: ModelProvider,
   script: CoordinatorScript,
   person: Person = seed.team.owner,
-  rights: Parameters<typeof workerDelegation>[2] = {}
+  rights: Parameters<typeof workerDelegation>[2] = {},
+  shared?: Awaited<ReturnType<typeof openWorkers>>
 ) {
-  const opened = await openWorkers(seed);
+  const opened = shared ?? (await openWorkers(seed));
   const { host } = opened;
   let { core } = opened;
   const { workspaceId } = seed.team;
-  host.worker = (turn) => turn.start();
-  const others = provider.answer;
-  provider.answer = (request: ModelRequest) => {
-    const record = coordinatorRecord(request);
-    const own = record && scripts.get(record.goal.goalId);
-    return own ? own({ record, results: resultsOf(request) }) : others(request);
-  };
+  if (!shared) host.worker = (turn) => turn.start();
+  followScripts(provider);
   const as =
     ({ session }: Person) =>
     (name: string, input: object = {}, requestId = randomUUID()) =>

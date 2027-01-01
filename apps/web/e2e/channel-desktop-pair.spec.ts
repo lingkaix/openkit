@@ -24,7 +24,7 @@ test.afterEach(async () => {
 async function signUp(page: Page, account: { email: string; name: string }): Promise<string> {
   await expect(page.getByRole('heading', { name: 'Account access' })).toBeVisible();
   await page.getByRole('button', { name: 'Sign up' }).click();
-  await page.getByRole('textbox', { name: 'Name' }).fill(account.name);
+  await page.getByRole('textbox', { name: 'Display name' }).fill(account.name);
   await page.getByRole('textbox', { name: 'Email' }).fill(account.email);
   await page.getByLabel('Password').fill(PASSWORD);
   const response = page.waitForResponse(
@@ -263,7 +263,7 @@ test('connects two desktop agents in My channels, handles lost confirm reply, ex
     await expect(aliceDialog.getByRole('button', { name: 'Propose pair' })).toBeDisabled();
 
     const workspaceRadio = aliceDialog.getByRole('radio', {
-      name: `Workspace named ${WORKSPACE_NAME}`,
+      name: `${WORKSPACE_NAME} (${workspaceId})`,
     });
     await workspaceRadio.locator('xpath=ancestor::label[1]').click();
     await expect(workspaceRadio).toBeChecked();

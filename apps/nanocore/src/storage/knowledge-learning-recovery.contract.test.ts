@@ -94,15 +94,14 @@ async function say(input: string) {
   if (Buffer.byteLength(input) <= 65536)
     return ok(await call('thread.message-append', { threadId, text: input })).turnId as string;
   // The message of a failed Turn is still a statement from its author.
-  expect(
-    (
-      await call('conversation.submit', {
-        threadId,
-        input,
-        targetRef: 'internal-role:knowledge-manager',
-      })
-    ).status
-  ).toBe(502);
+  const refused = ok(
+    await call('conversation.submit', {
+      threadId,
+      input,
+      targetRef: 'internal-role:knowledge-manager',
+    })
+  );
+  expect(refused).toMatchObject({ outcome: 'refused', turn: { status: 'failed' } });
   return ok(await call('thread.items', { threadId })).items.find(
     (item: { type: string }) => item.type === 'user-message'
   ).turnId as string;

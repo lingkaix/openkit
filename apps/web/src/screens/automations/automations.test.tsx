@@ -264,6 +264,22 @@ it('creates a paused fixed-interval schedule in the selected Workspace and exist
   expect(screen.getByText('Automation created paused.')).toBeInTheDocument();
 });
 
+it('keeps the lines of Worker input when a schedule is edited and reopened', async () => {
+  const user = userEvent.setup();
+  fixture();
+  await user.click(await screen.findByRole('button', { name: 'Edit Poll status' }));
+  const input = screen.getByLabelText('Edit worker input');
+  await user.clear(input);
+  await user.type(input, 'Inspect status{Enter}{Enter}List changes{Enter}');
+  await user.click(screen.getByRole('button', { name: 'Save changes' }));
+  await screen.findByText('Automation updated.');
+  await user.click(screen.getByRole('button', { name: 'Close edit' }));
+  await user.click(await screen.findByRole('button', { name: 'Edit Poll status' }));
+  expect(screen.getByLabelText('Edit worker input')).toHaveValue(
+    'Inspect status\n\nList changes\n'
+  );
+});
+
 it('edits paused bytes, resumes at an explicit UTC instant, pauses, then confirms deletion using current revisions', async () => {
   const user = userEvent.setup();
   const { operations } = fixture();
@@ -795,4 +811,40 @@ it('shows runsForUserId beside responsibleUserId, warns before resume, and suppo
   expect(
     screen.getByText(/Starting this schedule makes you the person it runs for/)
   ).toBeInTheDocument();
+});
+
+it('withholds automation creation and schedule write actions on an archived Workspace while keeping history inspection available', async () => {
+  const archivedList = vi.fn<CoreClient['operations']['workspace.list']>().mockResolvedValue({
+    items: [
+      {
+        workspace: { ...workspace, status: 'archived' },
+        isOwner: true,
+        membershipStatus: 'active',
+        accessCause: 'membership',
+        membershipRevision: 1,
+        ownerUserId: 'user_creator',
+        registryRevision: 1,
+      },
+    ],
+  });
+
+  fixture({ 'workspace.list': archivedList }, []);
+  expect(await screen.findByText('No automations')).toBeInTheDocument();
+  expect(screen.getByText('This Workspace is archived, read only.')).toBeInTheDocument();
+  expect(screen.queryByText(/Create a paused schedule/i)).toBeNull();
+  expect(screen.queryByRole('button', { name: 'Create paused automation' })).toBeNull();
+  cleanup();
+
+  fixture({ 'workspace.list': archivedList }, [
+    original,
+    { ...original, id: 'auto_two', status: 'active' },
+  ]);
+  expect(await screen.findAllByText('Inspect the build')).toHaveLength(2);
+  expect(screen.queryByRole('button', { name: 'Create paused automation' })).toBeNull();
+  expect(screen.queryByRole('button', { name: /Pause Poll status/i })).toBeNull();
+  expect(screen.queryByRole('button', { name: /Resume Poll status/i })).toBeNull();
+  expect(screen.queryByRole('button', { name: /Edit Poll status/i })).toBeNull();
+  expect(screen.queryByRole('button', { name: /Delete Poll status/i })).toBeNull();
+  expect(screen.getByRole('button', { name: 'Refresh automations' })).toBeEnabled();
+  expect(screen.getAllByRole('button', { name: 'History Poll status' }).length).toBeGreaterThan(0);
 });

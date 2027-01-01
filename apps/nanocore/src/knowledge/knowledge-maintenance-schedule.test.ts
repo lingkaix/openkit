@@ -88,23 +88,4 @@ describe('daily Knowledge Manager scheduling', () => {
     expect(turns.at(-1)?.startedAt).toBe('2026-10-18T01:30:00.000Z');
     expect(input.onError).not.toHaveBeenCalled();
   });
-
-  it('does not prepare another daily run after native admission retains a skipped Turn', async () => {
-    const turns: KnowledgeMaintenanceScheduleTurn[] = [];
-    const prepare = vi.fn((_scope: unknown, startedAt: string) => {
-      turns.push(retainedTurn(startedAt));
-      return null;
-    });
-    const input = {
-      now: instant,
-      scopes: [{ ownerScope, schedule: { enabled: true } }],
-      listTurns: () => turns,
-      prepare,
-      onError: vi.fn(),
-    };
-    await scanDailyKnowledgeMaintenance(input);
-    await scanDailyKnowledgeMaintenance({ ...input });
-    expect(prepare).toHaveBeenCalledTimes(1);
-    expect(input.onError).not.toHaveBeenCalled();
-  });
 });

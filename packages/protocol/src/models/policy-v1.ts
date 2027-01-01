@@ -867,19 +867,6 @@ export function policyGroupMemberSet(
 }
 
 /**
- * Single owner of Policy group membership lookup: fails closed if a statement names a group that
- * is absent from the evaluated document.
- */
-export function policyGroupMembers(
-  groups: readonly PolicyGroupV1[] | undefined,
-  groupId: string
-): readonly string[] {
-  const group = groups?.find((candidate) => candidate.id === groupId);
-  if (!group) throw new Error(`Policy statement references unknown group "${groupId}".`);
-  return group.members;
-}
-
-/**
  * Single owner of human-to-subject matching across Policy evaluation, self-widening checks,
  * lockout prevention, Tool/Action conditions, and Sandbox sharing parity.
  */

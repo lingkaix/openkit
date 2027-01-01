@@ -2,9 +2,7 @@ import type { TimelineItem, TimelineRunEntry } from '@openkit/app-api-schemas';
 import { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ActionButton } from '../../../primitives';
-import type { ThreadItem } from '../data';
-import { ItemView } from '../ItemView';
-import { fillCopy, timelineCopy } from './copy';
+import { fillCopy, stepLabel, timelineCopy } from './copy';
 import { finishedIntervalView } from './interval-members';
 import { hrefOf, resolve } from './resolve';
 import type { TimelineEntry } from './source';
@@ -68,18 +66,19 @@ function sameAdmission(left: StepAdmission, right: StepAdmission): boolean {
 function IntervalStepPage({
   workspaceId,
   threadId,
-  turnId,
+  run,
   onPage,
 }: {
   workspaceId: string;
   threadId: string;
-  turnId: string;
+  run: AdmittedRun;
   onPage: (page: StepAdmission) => void;
 }) {
   const page = useRunItemWindow({
     workspaceId,
     threadId,
-    turnId,
+    turnId: run.id,
+    anchor: run.anchor,
     enabled: true,
     placement: 'step',
   });
@@ -103,12 +102,6 @@ function IntervalStepPage({
     page.paging,
   ]);
   return null;
-}
-
-function IntervalMemberRow({ item }: { item: TimelineItem }) {
-  if (item.detail.kind === 'preview') return <p>{item.detail.text}</p>;
-  if (item.detail.kind !== 'complete' || item.detail.value == null) return null;
-  return <ItemView item={item.detail.value as ThreadItem} readOnly />;
 }
 
 /**
@@ -194,7 +187,7 @@ export function PlanSegments({
         <IntervalStepPage
           workspaceId={workspaceId}
           threadId={threadId}
-          turnId={admittedRun.id}
+          run={admittedRun}
           onPage={onStepPage}
         />
       ) : null}
@@ -226,7 +219,7 @@ export function PlanSegments({
                   <ul data-plan-members>
                     {view.members.map((member) => (
                       <li key={member.id} data-plan-member={member.id}>
-                        <IntervalMemberRow item={member.item} />
+                        {stepLabel(member.item)}
                       </li>
                     ))}
                   </ul>

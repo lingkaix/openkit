@@ -1,10 +1,9 @@
 import { createHash } from 'node:crypto';
 import { SubmitConversationResponseSchema } from '@openkit/app-api-schemas';
-import { createCoreClient, createRequestId } from '@openkit/core-client';
+import { createCoreClient } from '@openkit/core-client';
 import { ThreadSchema } from '@openkit/protocol';
-import { CandidateSetRecordSchema, JudgementRecordSchema } from '@openkit/protocol/retained';
 import { expect, test } from '@playwright/test';
-import { importRetainedArtifact } from './_lib/capture-fence.js';
+import { comparisonReport, labelHandoffSource, stageOriginal } from './_lib/retained-artifact.js';
 import { startIsolatedWebStack } from './_lib/servers.js';
 
 /** Real UI comparison keeps an older selected version in the ordinary explicit Send command. */
@@ -22,40 +21,7 @@ test('compares two retained versions and sends the selected older candidate expl
       submissions.push(request.postDataJSON());
   });
   try {
-    const workspace = (await client.operations['workspace.list']({})).items.find(
-      ({ workspace }) => workspace.id === stack.demo?.workspaceId
-    )?.workspace;
-    if (!workspace) throw new Error('The isolated stack has no Demo Workspace.');
-    const thread = await client.operations['thread.create']({
-      workspaceId: workspace.id,
-      name: 'Candidate continuation',
-      visibility: 'workspace',
-    });
-    const original = '# First exact candidate\n';
-    const contentDigest = `sha256:${createHash('sha256').update(original).digest('hex')}`;
-    const bytes = new Blob([original]);
-    const imported = await importRetainedArtifact(
-      client,
-      {
-        workspaceId: workspace.id,
-        requestId: createRequestId(),
-        title: 'Comparison report',
-        mediaType: 'text/markdown',
-        byteLength: bytes.size,
-        contentDigest,
-      },
-      bytes
-    );
-    await client.operations['artifact.version-commit']({
-      workspaceId: workspace.id,
-      artifactId: imported.artifactId,
-      threadId: thread.id,
-      expectedArtifactVersion: 1,
-      title: 'Comparison report',
-      summary: null,
-      content: { format: 'markdown', body: '# Newer candidate head\n' },
-      requestId: createRequestId(),
-    });
+    const { workspace, contentDigest, imported, revised } = await comparisonReport(client, stack);
     await page.goto(
       `${stack.webUrl}/artifacts?workspaceId=${workspace.id}&artifact=${imported.artifactId}`
     );
@@ -115,6 +81,8 @@ test('compares two retained versions and sends the selected older candidate expl
         { timeout: 15_000 }
       )
       .toBe('task');
+    await labelHandoffSource(client, workspace.id, createdThread.id);
+    const submitsBeforeReview = submissions.length;
     await page.goto(
       `${stack.webUrl}/artifacts?workspaceId=${workspace.id}&artifact=${imported.artifactId}`
     );
@@ -124,75 +92,37 @@ test('compares two retained versions and sends the selected older candidate expl
     await history.getByRole('button', { name: 'View version 1', exact: true }).click();
     await history.getByRole('button', { name: 'Details', exact: true }).click();
     await expect(history.getByText(contentDigest, { exact: true })).toBeVisible();
-    const assessment = history.getByRole('region', { name: 'Artifact version assessments' });
-    await assessment.getByRole('button', { name: 'Assess exact version' }).click();
-    await assessment.getByRole('textbox', { name: 'Assessment note' }).fill('Keep this original.');
-    const assessing = page.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === '/api/app/operations/evaluation.judgement-add'
+    const { judgement, createdSet, record } = await stageOriginal(
+      page,
+      workspace.id,
+      handoff.receivingThreadId,
+      submissions,
+      submitsBeforeReview
     );
-    await assessment.getByRole('button', { name: 'Record accept assessment' }).click();
-    const assessed = await assessing;
-    expect(assessed.status()).toBe(201);
-    const judgement = JudgementRecordSchema.parse((await assessed.json()).judgement);
-    expect(judgement.target).toEqual({
-      kind: 'artifact-version',
-      artifactId: imported.artifactId,
-      artifactVersion: 1,
-      contentDigest,
-    });
+    // A-WRK-32/33. Comparison and selection preserve the exact ordered versions.
+    const older = { artifactId: imported.artifactId, artifactVersion: 1, contentDigest };
+    expect(judgement.target).toEqual({ kind: 'artifact-version', ...older });
     expect(judgement.actor.kind).toBe('user');
-    await expect(
-      assessment
-        .getByRole('list', { name: 'Judgement history' })
-        .getByText('Keep this original.', { exact: true })
-    ).toBeVisible();
-    await history.getByRole('button', { name: 'Add exact version to comparison' }).click();
-    const comparison = page.getByRole('region', { name: 'Artifact comparisons' });
-    const creating = page.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === '/api/app/operations/evaluation.candidate-set-create'
-    );
-    await comparison.getByRole('button', { name: 'Create comparison', exact: true }).click();
-    const created = await creating;
-    expect(created.status()).toBe(201);
-    expect(CandidateSetRecordSchema.parse(await created.json()).candidates).toHaveLength(2);
-    await comparison.getByRole('button', { name: /Candidate choice/ }).click();
-    await page.getByRole('option', { name: /Comparison report · version 1/ }).click();
-    await comparison
-      .getByRole('textbox', { name: 'Choice note' })
-      .fill('Continue the first exact result.');
-    const choosing = page.waitForResponse(
-      (response) =>
-        new URL(response.url()).pathname === '/api/app/operations/evaluation.candidate-set-select'
-    );
-    await comparison.getByRole('button', { name: 'Record choice', exact: true }).click();
-    const chosen = await choosing;
-    expect(chosen.status()).toBe(200);
-    const record = CandidateSetRecordSchema.parse(await chosen.json());
+    const revisedDigest = `sha256:${createHash('sha256').update(revised).digest('hex')}`;
+    const members = [
+      { artifactId: imported.artifactId, artifactVersion: 2, contentDigest: revisedDigest },
+      older,
+    ];
+    expect(createdSet.workspaceId).toBe(workspace.id);
+    expect(createdSet.candidates).toEqual(members);
+    expect(record.candidateSetId).toBe(createdSet.candidateSetId);
+    expect(record.candidates).toEqual(members);
     const selection = record.judgements.filter((entry) => entry.kind === 'select').at(-1);
-    expect(selection?.choice).toEqual({
-      artifactId: imported.artifactId,
-      artifactVersion: 1,
-      contentDigest,
-    });
-    await comparison.getByRole('button', { name: /Next conversation/ }).click();
-    const receivingOption = page.locator(
-      `[role="option"][data-key="${handoff.receivingThreadId}"]`
-    );
-    await expect(receivingOption).toHaveCount(1);
-    await expect(receivingOption).toHaveAccessibleName('Candidate handoff');
-    await receivingOption.click();
-    const submitsBeforeUse = submissions.length;
-    await comparison
-      .getByRole('button', { name: 'Use selected in next Turn', exact: true })
-      .click();
-    await expect(page).toHaveURL(new RegExp(`/w/${workspace.id}/t/${handoff.receivingThreadId}$`));
-    await expect(page.getByRole('button', { name: 'Remove Comparison report' })).toBeVisible();
-    expect(submissions).toHaveLength(submitsBeforeUse);
+    expect(selection?.actor.kind).toBe('user');
+    expect(selection?.choice).toEqual(older);
     await page
       .getByRole('textbox', { name: 'Message' })
       .fill('Continue from the selected exact version.');
+    const catalog = await client.operations['conversation.targets']({
+      workspaceId: workspace.id,
+      threadId: handoff.receivingThreadId,
+    });
+    expect(submissions).toHaveLength(submitsBeforeReview);
     const sending = page.waitForResponse(
       (response) => new URL(response.url()).pathname === '/api/app/operations/conversation.submit'
     );
@@ -200,12 +130,14 @@ test('compares two retained versions and sends the selected older candidate expl
     const sent = await sending;
     expect(sent.status()).toBe(202);
     const payload = sent.request().postDataJSON();
-    expect(payload.artifactRefs).toEqual([{ artifactId: imported.artifactId, artifactVersion: 1 }]);
-    const catalog = await client.operations['conversation.targets']({
+    expect(payload).toMatchObject({
       workspaceId: workspace.id,
       threadId: handoff.receivingThreadId,
+      input: 'Continue from the selected exact version.',
     });
+    expect(payload.artifactRefs).toEqual([{ artifactId: imported.artifactId, artifactVersion: 1 }]);
     const admitted = catalog.targets.find((target) => target.targetRef === payload.targetRef);
+    expect(admitted?.availability).toBe('available');
     expect(['new-task-worker', 'warm-worker', 'running-worker']).toContain(admitted?.kind);
     expect(runtimeErrors).toEqual([]);
   } finally {

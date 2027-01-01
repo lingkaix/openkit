@@ -1173,8 +1173,9 @@ describe('Real Core operations run with owner-scope triggers in place (scope-mov
         outcome: 'succeeded',
         summary: 'Worker used shared Server secret.',
       });
+      const useId = allocateEntityId('vu');
       await createVaultUseRecordOffMain(dataRoot, {
-        useId: allocateEntityId('vu'),
+        useId,
         ownerScope: 'server',
         workspaceId: null,
         vaultReferenceId,
@@ -1187,6 +1188,20 @@ describe('Real Core operations run with owner-scope triggers in place (scope-mov
         usedAt: NOW,
         audit: linkedAudit,
       });
+      const coreDb = new Database(coreDbPath(dataRoot), { readonly: true });
+      try {
+        expect(
+          coreDb
+            .prepare(
+              `SELECT u.use_id AS useId, a.workspace_id AS workspaceId, a.resource
+               FROM vault_use_records u JOIN audit_events a ON a.audit_event_id = u.audit_event_id
+               WHERE u.use_id = ?`
+            )
+            .get(useId)
+        ).toEqual({ useId, workspaceId, resource: `vault:${vaultReferenceId}` });
+      } finally {
+        coreDb.close();
+      }
     } finally {
       await shutdownCoreStorageClient(dataRoot);
     }

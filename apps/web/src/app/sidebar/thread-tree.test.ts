@@ -105,8 +105,8 @@ describe('threadIndicator', () => {
     );
   });
 
-  it('reads an activity this build does not know as Needs repair', () => {
+  it('reads an activity this build does not know as a conversation', () => {
     const odd = row('odd', 'later-kind' as ConversationRow['activity']);
-    expect(threadRowDescription(odd, false, null)).toBe('Needs repair · Idle');
+    expect(threadRowDescription(odd, false, null)).toBe('Conversation · Idle');
   });
 });

@@ -313,14 +313,9 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
     const userId = allocateEntityId('usr');
     seedUser(userId, 'session-owner@example.invalid');
 
-    const { initialSnapshot } = loadStartupBootAndConfig({
+    const { initialSnapshot, runtimeConfig } = loadStartupBootAndConfig({
       dataRoot,
       env: { OPENKIT_CORE_MODE: 'server', BETTER_AUTH_SECRET: 's'.repeat(32) },
-      hasActiveS2Config: true,
-    });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot,
     });
     let publishCalls = 0;
     let activePublishes = 0;
@@ -578,6 +573,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
       kind: 'registry',
       workspaceId: unstagedReserved.value.workspaceId,
     });
+    // [C-W3]
     expect(unstagedAfter).toMatchObject({
       kind: 'registry',
       record: {
@@ -717,11 +713,11 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         );
         expect(readiness.subsystems.storage.state).toBe('degraded');
 
-        for (const [candidate, expectedCategory] of [
-          [unreadableDb, 'unreadable'],
-          [busyDb, 'unreadable'],
-          [journalDb, 'unreadable'],
-          [newerDb, 'unsupported'],
+        for (const [candidate, expectedCategory, expectedCode] of [
+          [unreadableDb, 'unreadable', 'storage.scope-quarantined'],
+          [busyDb, 'unavailable', 'storage.scope-unavailable'],
+          [journalDb, 'unreadable', 'storage.scope-quarantined'],
+          [newerDb, 'unsupported', 'storage.scope-quarantined'],
         ] as const) {
           const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
             kind: 'registry',
@@ -737,7 +733,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
           expect(failure?.reasonCategory).toBe(expectedCategory);
           const reason = readiness.subsystems.storage.reasons.find(
             (entry) =>
-              entry.code === 'storage.scope-quarantined' &&
+              entry.code === expectedCode &&
               entry.blocks.includes(`workspace:${candidate.workspaceId}`)
           );
           expect(reason).toBeDefined();
@@ -1368,6 +1364,7 @@ describe('Workspace lifecycle binding and off-Main provisioning (CLEAN-BASE-1222
         expectedRegistryRevision: w7.value.registryRevision,
       },
     });
+    // [C-W2]
     expect(aborted.value.lifecycleState).toBe('archived');
     expect(aborted.value.activeDbGeneration).toBe(1);
     expect(existsSync(gen1Path)).toBe(true);

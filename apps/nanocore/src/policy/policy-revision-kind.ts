@@ -4,7 +4,6 @@ import {
   ApprovalRequestIdSchema,
   ArtifactIdSchema,
   allocateEntityId,
-  isEntityId,
   PolicyDigestV1Schema,
   type PolicyDocumentV1,
   PolicyDocumentV1Schema,
@@ -31,13 +30,14 @@ import {
   isCredentialUsableInTx,
   isCurrentDeploymentAdministratorInTx,
   resolveSessionDeploymentAdminTokenIdInTx,
+  txAuthorityReader,
 } from '../auth/identity-tx.js';
 import { loadBootConfig } from '../config/boot-config.js';
 import {
   type ConfigurationRevisionKind,
   defineConfigurationRevisionKind,
   type OfflineApplyConfirmation,
-  parseStrictRevisionJsonc,
+  parseStrictConfigJsonc,
   type RevisionScope,
   type StoredRevisionRecord,
 } from '../config/index.js';
@@ -57,10 +57,12 @@ import {
   authorizeServerCaller,
   authorizeWorkspaceCaller,
   CORE_CALLER,
+  readActiveMemberRevision,
 } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
-import { RETIRED_SWITCH_ALIASES } from './compiled-policy.js';
+import { isServerPolicyAuthorEligible } from './authority-evaluator.js';
 import {
+  delegatedRefreshAllowance,
   isPolicyRestriction,
   isServerUserProhibitionStatement,
   type PolicyStatement,
@@ -94,32 +96,17 @@ import {
   toRuntimeActor,
 } from './policy-storage.js';
 import { verifyResourcePolicyGrantInTx } from './resource-policy-edit.js';
+import { groupWithoutSwitch } from './statements.js';
 import {
   buildEvaluatedRulesOrUndefined,
   canPersonChangePolicy,
   evaluatedRulesOfKernelDecision,
   evaluatePolicyKernel,
+  type ProductAccessTarget,
   policyScopeContains,
 } from './workspace-access.js';
 
 const EMPTY_POLICY_DOCUMENT: PolicyDocumentV1 = { schemaVersion: 1, statements: [] };
-const GROUPS_WITHOUT_SWITCH = new Set(['worker-control', 'nanohost']);
-
-function forbiddenSwitchGroup(statement: PolicyDocumentV1['statements'][number]): string | null {
-  for (const resource of statement.scope.resources) {
-    if (
-      resource.kind === 'container' &&
-      resource.container.owner.kind === 'server' &&
-      resource.container.kind === 'route-group-switch' &&
-      (GROUPS_WITHOUT_SWITCH.has(resource.container.id) ||
-        Object.hasOwn(RETIRED_SWITCH_ALIASES, resource.container.id))
-    ) {
-      return resource.container.id;
-    }
-  }
-  return null;
-}
-
 const MAX_POLICY_TEXT_BYTES = 512 * 1024;
 const SHIPPED_TEMPLATE_VERSION = 'openkit-policy-defaults-v1';
 
@@ -275,28 +262,53 @@ function preservesRestriction(
   );
 }
 
-function parsePolicyTextForScope(scope: RevisionScope, text: string): PolicyDocumentV1 {
-  // Only submitted text crosses this validation boundary. A failed retained read is not bad input.
-  let cause: unknown;
-  try {
-    const raw = parseStrictRevisionJsonc(text, MAX_POLICY_TEXT_BYTES, 'Policy JSONC');
-    if (scope.kind === 'server') return parsePolicyDocumentForScope(scope, raw);
+function parseSubmittedPolicyDocument(scope: RevisionScope, raw: unknown): PolicyDocumentV1 {
+  if (scope.kind === 'workspace') {
     const checked = checkWorkspacePolicyDocument(scope.workspaceId, raw);
     if (!(checked instanceof Error)) return checked;
-    cause = checked;
-  } catch (error) {
-    if (
-      !(error instanceof z.ZodError) &&
-      !(error instanceof OperationError && error.code === 'invalid_request')
-    )
-      throw error;
-    cause = error;
+    throw new StorageOperationRefusalError(
+      'invalid_request',
+      { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
+      { cause: checked }
+    );
   }
-  throw new StorageOperationRefusalError(
-    'invalid_request',
-    { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
-    { cause }
-  );
+  let parsed: PolicyDocumentV1;
+  try {
+    parsed = parsePolicyDocumentForScope(scope, raw);
+  } catch (error) {
+    if (!(error instanceof z.ZodError)) throw error;
+    throw new StorageOperationRefusalError(
+      'invalid_request',
+      { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
+      { cause: error }
+    );
+  }
+  try {
+    for (const statement of parsed.statements) groupWithoutSwitch(statement);
+  } catch (error) {
+    throw new StorageOperationRefusalError(
+      'invalid_request',
+      { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
+      { cause: error }
+    );
+  }
+  return parsed;
+}
+
+function parsePolicyTextForScope(scope: RevisionScope, text: string): PolicyDocumentV1 {
+  // Only submitted text crosses this validation boundary. A failed retained read is not bad input.
+  let raw: Record<string, unknown>;
+  try {
+    raw = parseStrictConfigJsonc(text, MAX_POLICY_TEXT_BYTES, 'Policy JSONC');
+  } catch (error) {
+    if (!(error instanceof OperationError && error.code === 'invalid_request')) throw error;
+    throw new StorageOperationRefusalError(
+      'invalid_request',
+      { owner: 'Policy', check: 'policy-submitted-document', stage: 'validate' },
+      { cause: error }
+    );
+  }
+  return parseSubmittedPolicyDocument(scope, raw);
 }
 
 function resolveProposedDocument(
@@ -305,7 +317,7 @@ function resolveProposedDocument(
 ): PolicyDocumentV1 {
   return typeof proposed === 'string'
     ? parsePolicyTextForScope(scope, proposed)
-    : parsePolicyDocumentForScope(scope, proposed);
+    : parseSubmittedPolicyDocument(scope, proposed);
 }
 
 function collectPrincipals(document: PolicyDocumentV1): readonly string[] {
@@ -785,7 +797,7 @@ function assertNoForbiddenRouteGroupSwitches(
   const touched = new Set([...diff.addedStatementIds, ...diff.changedStatementIds]);
   for (const statement of proposedDoc.statements) {
     if (!touched.has(statement.id)) continue;
-    const forbidden = forbiddenSwitchGroup(statement);
+    const forbidden = groupWithoutSwitch(statement);
     if (forbidden) {
       throw new StorageOperationRefusalError('conflict', {
         owner: 'Policy',
@@ -1573,6 +1585,9 @@ function createPolicyRevisionKindDefinition(
           input.origin === 'shipped-defaults'
             ? parsePolicyDocumentForScope(scope, input.document ?? EMPTY_POLICY_DOCUMENT)
             : parsePolicyDocumentForScope(scope, input.document);
+        if (scope.kind === 'server') {
+          for (const statement of document.statements) groupWithoutSwitch(statement);
+        }
         const contentDigest = policyDigest(document);
         const sourceIdentity = buildPolicyInitialSourceIdentity({
           scope,
@@ -1873,6 +1888,109 @@ export function readActiveCompiledPolicyInTx(
   };
 }
 
-/** Ensures a plain `isEntityId('aud', ...)` check is re-exported for Policy tests if needed. */
-export const isPolicyInstallationAuditId = (value: unknown): value is string =>
-  isEntityId('aud', value);
+/** A private grant requires a current human. Later program uses recheck that human without retaining a credential. */
+export function requireVaultReplacementAuthorityInTx(
+  ctx: StorageReadContext,
+  owner: {
+    ownerScope: 'server' | 'workspace' | 'user';
+    workspaceId?: string | null | undefined;
+    userId?: string | null | undefined;
+  },
+  humanId: string,
+  evidence: { kind: 'grant'; actor: StoragePolicyActor } | { kind: 'use' }
+) {
+  function denied(): never {
+    throw new StorageOperationRefusalError('forbidden', {
+      owner: 'Policy',
+      check: 'vault-replacement-authority',
+      stage: 'authorize',
+    });
+  }
+  const core = ctx.scope === 'core' ? ctx.tx : ctx.coreTx;
+  if (!core) denied();
+  const reader = txAuthorityReader(core);
+  if (!reader.isUserActive(humanId)) denied();
+  const now = new Date();
+  const authorCurrent = (id: string) => isServerPolicyAuthorEligible(reader, id, now);
+  const actor = evidence.kind === 'grant' ? evidence.actor : null;
+  if (actor) {
+    if (
+      actor.kind === 'token' ||
+      actor.userId !== humanId ||
+      (actor.kind === 'session' && !actor.sessionId)
+    )
+      denied();
+    verifyLocalActor(core, actor, ctx.coreMode !== 'local');
+    if (!isCredentialUsableInTx(core, toRuntimeActor(actor), now)) denied();
+  }
+  const administrator = actor
+    ? isCurrentDeploymentAdministratorInTx(core, toRuntimeActor(actor), now)
+    : authorCurrent(humanId);
+  const document = readActiveCompiledPolicyInTx(core, { kind: 'server' }).revision.document;
+  const serverPolicy = { document, now: now.getTime() };
+  const facts = {
+    userId: humanId,
+    activeUser: true,
+    administrator,
+    credential: {
+      kind: actor?.kind ?? 'retained-author',
+      current: true,
+      workspaceBound: true,
+      readOnly: false,
+    },
+  } as const;
+  let target: ProductAccessTarget;
+  if (owner.ownerScope === 'workspace') {
+    const id = owner.workspaceId;
+    if (!id || ctx.scope !== 'workspace' || ctx.dbKey !== `workspace:${id}`) denied();
+    verifyOwningWorkspaceInTx(core, ctx.tx, id);
+    const [workspace] = readRevisionGenerationContextInTx(core, [id]).workspaces;
+    if (
+      !workspace ||
+      workspace.activeDbGeneration !== ctx.generation ||
+      readActiveMemberRevision(ctx.tx, id, humanId) === null ||
+      readActiveMemberRevision(ctx.tx, id, workspace.ownerUserId) === null
+    )
+      denied();
+    target = {
+      kind: 'workspace',
+      workspaceId: id,
+      active: true,
+      membership: workspace.ownerUserId === humanId ? 'owner' : 'member',
+    };
+    const delegatedRefresh = delegatedRefreshAllowance(
+      document,
+      id,
+      serverPolicy.now,
+      authorCurrent
+    );
+    if (
+      evaluatePolicyKernel({
+        facts,
+        target,
+        operation: 'vault.delegate-refresh',
+        mutating: true,
+        serverPolicy,
+        delegatedRefresh,
+      }).effect !== 'allow'
+    )
+      denied();
+  } else if (owner.ownerScope === 'user') {
+    if (ctx.scope !== 'user' || owner.userId !== humanId) denied();
+    target = { kind: 'user', active: true };
+  } else {
+    if (ctx.scope !== 'core' || !administrator) denied();
+    target = { kind: 'server', family: 'mcp' };
+  }
+  const operation =
+    owner.ownerScope === 'user'
+      ? 'vault.write'
+      : owner.ownerScope === 'server'
+        ? 'api.call'
+        : 'vault.admin';
+  if (
+    evaluatePolicyKernel({ facts, target, operation, mutating: true, serverPolicy }).effect !==
+    'allow'
+  )
+    denied();
+}

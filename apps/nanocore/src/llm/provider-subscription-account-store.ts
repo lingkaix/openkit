@@ -1,4 +1,5 @@
 import { type SubscriptionProviderId, SubscriptionProviderIdSchema } from '@openkit/config-schema';
+import type { ConfigReadSet } from '@openkit/config-schema/config-identity';
 import type { ActorRef } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import {
@@ -116,6 +117,7 @@ export class SubscriptionAccountStore {
 
   async create(input: {
     readonly pair: ProviderSubscriptionAccountPair;
+    readonly expectedReadSet: ConfigReadSet;
     readonly nowIso: string;
     readonly displayName?: string | undefined;
     readonly actor?: ActorRef | undefined;
@@ -124,6 +126,7 @@ export class SubscriptionAccountStore {
       const created = await createSubscriptionAccountOffMain(this.#dataRoot, {
         subscriptionProviderId: input.pair.subscriptionProviderId,
         accountSlotId: input.pair.accountSlotId,
+        expectedReadSet: input.expectedReadSet,
         nowIso: input.nowIso,
         ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
         ...(input.actor !== undefined ? { actor: input.actor } : {}),
@@ -138,6 +141,7 @@ export class SubscriptionAccountStore {
 
   async updateStanding(input: {
     readonly pair: ProviderSubscriptionAccountPair;
+    readonly expectedReadSet: SubscriptionAccountRuntimeRecord['readSet'];
     readonly nowIso: string;
     readonly displayName?: string | undefined;
     readonly codexSettings?: CodexSubscriptionSettings | undefined;
@@ -148,6 +152,7 @@ export class SubscriptionAccountStore {
       const updated = await updateSubscriptionStandingOffMain(this.#dataRoot, {
         subscriptionProviderId: input.pair.subscriptionProviderId,
         accountSlotId: input.pair.accountSlotId,
+        expectedReadSet: input.expectedReadSet,
         nowIso: input.nowIso,
         ...(input.displayName !== undefined ? { displayName: input.displayName } : {}),
         ...(input.codexSettings?.codexAutoUseWeeklyReset !== undefined
@@ -198,6 +203,12 @@ export class SubscriptionAccountStore {
 
   async remove(input: {
     readonly pair: ProviderSubscriptionAccountPair;
+    readonly expectedReadSet: SubscriptionAccountRuntimeRecord['readSet'];
+    readonly credential: Parameters<typeof deleteSubscriptionAccountOffMain>[1]['credential'];
+    readonly authentication?: Parameters<
+      typeof deleteSubscriptionAccountOffMain
+    >[1]['authentication'];
+    readonly requestId?: string | null | undefined;
     readonly nowIso: string;
     readonly actor?: ActorRef | undefined;
   }): Promise<void> {
@@ -205,6 +216,10 @@ export class SubscriptionAccountStore {
       await deleteSubscriptionAccountOffMain(this.#dataRoot, {
         subscriptionProviderId: input.pair.subscriptionProviderId,
         accountSlotId: input.pair.accountSlotId,
+        expectedReadSet: input.expectedReadSet,
+        credential: input.credential,
+        authentication: input.authentication,
+        requestId: input.requestId,
         nowIso: input.nowIso,
         ...(input.actor !== undefined ? { actor: input.actor } : {}),
       });

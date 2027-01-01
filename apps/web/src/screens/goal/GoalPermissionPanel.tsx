@@ -1,4 +1,3 @@
-import type { GoalCard, GoalRecord } from '@openkit/protocol/retained';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button, InlineAlert, RadioGroup, TextField } from '../../primitives';
 import {
@@ -8,8 +7,10 @@ import {
   cardTitle,
   formatGoalTimestamp,
   type GoalAgentChoice,
+  type GoalCard,
   type GoalDelegationProposal,
   type GoalPermissionAction,
+  type GoalRecord,
   parseOptionalFutureTimestamp,
   summarizeCoordinatorPermission,
 } from './goal-authority';
@@ -223,6 +224,7 @@ function PermissionGrantControls({
  * Nothing is preselected by default; without permission the person is told no work starts yet.
  */
 export function GoalCreatePermissionPicker({
+  initial,
   workspaceId,
   agents,
   agentsLoading,
@@ -237,16 +239,23 @@ export function GoalCreatePermissionPicker({
   readonly agentsError: boolean;
   readonly onRetryAgents?: () => void;
   readonly disabled: boolean;
+  readonly initial?: GoalDelegationProposal;
   readonly onChange: (state: {
     readonly enabled: boolean;
     readonly delegation: GoalDelegationProposal | undefined;
     readonly valid: boolean;
   }) => void;
 }) {
-  const [enabled, setEnabled] = useState(false);
-  const [selectedAgents, setSelectedAgents] = useState<string[]>([]);
-  const [selectedActions, setSelectedActions] = useState<GoalPermissionAction[]>([]);
-  const [notAfterRaw, setNotAfterRaw] = useState('');
+  const [enabled, setEnabled] = useState(!!initial);
+  const [selectedAgents, setSelectedAgents] = useState<string[]>(
+    () => initial?.scope.subjects.flatMap((s) => (s.kind === 'agent' ? [s.id] : [])) ?? []
+  );
+  const [selectedActions, setSelectedActions] = useState<GoalPermissionAction[]>(() =>
+    COORDINATOR_PERMISSION_ACTIONS.filter(({ action }) =>
+      initial?.scope.actions.includes(action)
+    ).map(({ action }) => action)
+  );
+  const [notAfterRaw, setNotAfterRaw] = useState(initial?.notAfter ?? '');
 
   const timeCheck = parseOptionalFutureTimestamp(notAfterRaw);
   const notAfterValue = timeCheck.ok ? timeCheck.value : undefined;

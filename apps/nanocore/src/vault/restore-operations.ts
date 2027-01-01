@@ -5,7 +5,6 @@ import { SubscriptionAccountStore } from '../llm/provider-subscription-account-s
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { readVaultReferenceId } from '../providers/vault-credential-resolver.js';
-import { emitDelayedHoldersStoppedAuditOffMain } from './vault-stop-wishes.js';
 import {
   confirmWholeRestore,
   declareEarlierPlace,
@@ -96,9 +95,8 @@ export function restoreReview(root: string | undefined, runtime: RuntimeConfigMa
         placeId,
         matches[0]?.owner ?? null
       );
-      const endedStopWishUses = [];
       for (const { owner, useIds } of matches) {
-        const result = await markVaultHolderEndedOffMain(
+        await markVaultHolderEndedOffMain(
           dataRoot,
           !owner
             ? { ownerScope: 'server' }
@@ -107,9 +105,7 @@ export function restoreReview(root: string | undefined, runtime: RuntimeConfigMa
               : { ownerScope: 'workspace', workspaceId: owner.workspaceId },
           { mode: 'use-ids', useIds, proof: { kind: 'declared', by }, endedAt: at }
         );
-        endedStopWishUses.push(...result.endedStopWishUses);
       }
-      await emitDelayedHoldersStoppedAuditOffMain(dataRoot, { endedStopWishUses });
       return { restoreId, placeId };
     },
   };

@@ -1,15 +1,9 @@
-export type TimelineShortcutId =
-  | 'next-decision'
-  | 'latest-entry'
-  | 'catch-up-divider'
-  | 'toggle-lens'
-  | 'help';
+export type TimelineShortcutId = 'next-decision' | 'latest-entry' | 'catch-up-divider' | 'help';
 
 export const TIMELINE_SHORTCUT_KEY_TEXT: Record<TimelineShortcutId, string> = {
   'next-decision': 'Ctrl+Shift+1',
   'latest-entry': 'Ctrl+Shift+2',
   'catch-up-divider': 'Ctrl+Shift+3',
-  'toggle-lens': 'Ctrl+Shift+4',
   help: 'Ctrl+Shift+5',
 };
 
@@ -17,7 +11,6 @@ const CODE_SHORTCUTS: Record<string, TimelineShortcutId> = {
   Digit1: 'next-decision',
   Digit2: 'latest-entry',
   Digit3: 'catch-up-divider',
-  Digit4: 'toggle-lens',
   Digit5: 'help',
 };
 

@@ -2,7 +2,8 @@ import {
   ProviderApiKeyProfileIdSchema,
   type ProviderRegistryEntry,
 } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
+import { allocateEntityId } from '@openkit/protocol';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { applyEdits, getNodeValue, modify, type ParseError, parse, parseTree } from 'jsonc-parser';
 import {
@@ -36,6 +37,7 @@ import {
   ActivationNotices,
   type ConfigApplyResult,
   type ConfigProviderKeyBinding,
+  type ConfigReadSet,
   type ConfigSource,
   formatConfigDocument,
   formatProviderKeyBinding,
@@ -45,6 +47,7 @@ import {
   UnfinishedSettingsChangeError,
   useConfigDraft,
   useSettingsChange,
+  useSubscriptionCreationBase,
 } from './config-draft';
 import type { ConnectedAppProviderRow } from './data';
 import { settingsKeys } from './data';
@@ -69,19 +72,6 @@ function isConcreteGatewayRoute(
   route: GatewayRouteMember
 ): route is Extract<GatewayRouteMember, { providerProfileId: string }> {
   return 'providerProfileId' in route && typeof route.providerProfileId === 'string';
-}
-
-/** Computes disclosure from active ordered routes, without changing their eligibility or order. */
-export function affectedLogicalModels(gateway: Gateway | null, providerIds: string[]): string[] {
-  return (
-    gateway?.models
-      .filter((model) =>
-        model.routes?.some(
-          (route) => isConcreteGatewayRoute(route) && providerIds.includes(route.providerProfileId)
-        )
-      )
-      .map((model) => model.displayName) ?? []
-  );
 }
 
 type GatewayModel = NonNullable<Gateway>['models'][number];
@@ -438,11 +428,9 @@ export function ProfileRemoval({
           kind: 'config-write',
           scopeKind: 'server',
           ownerId: 'server',
-          targetGeneration: selected.targetGeneration,
           entries: [
             {
               key,
-              expectedRevisionId: selected.currentRevisionId,
               remove: true,
               text: null,
               ...(selected.providerKeyBinding
@@ -514,15 +502,31 @@ export function ProfileRemoval({
   );
 }
 
-function readProviderSecretRef(document: Record<string, unknown> | null): string | null {
-  const source = document?.credentialSource;
-  if (source && typeof source === 'object' && !Array.isArray(source)) {
-    const record = source as Record<string, unknown>;
-    if (record.kind === 'vault-key' && typeof record.secretRef === 'string') {
-      return record.secretRef;
-    }
+const API_KEY_PROVIDER_KINDS = new Set(['direct', 'llm-gateway', 'custom']);
+
+type ProviderKeyMode =
+  | { readonly kind: 'vault-key'; readonly secretRef: string }
+  | { readonly kind: 'keyless-api-key' }
+  | { readonly kind: 'unsupported' };
+
+function inspectProviderKeyMode(document: Record<string, unknown> | null): ProviderKeyMode {
+  if (!document) return { kind: 'unsupported' };
+  const source = document.credentialSource;
+  if (!source || typeof source !== 'object' || Array.isArray(source)) {
+    return { kind: 'unsupported' };
   }
-  return null;
+  const record = source as Record<string, unknown>;
+  if (record.kind === 'vault-key' && typeof record.secretRef === 'string') {
+    return { kind: 'vault-key', secretRef: record.secretRef };
+  }
+  if (
+    record.kind === 'none' &&
+    typeof document.kind === 'string' &&
+    API_KEY_PROVIDER_KINDS.has(document.kind)
+  ) {
+    return { kind: 'keyless-api-key' };
+  }
+  return { kind: 'unsupported' };
 }
 
 async function readProviderConfigSource(
@@ -530,10 +534,18 @@ async function readProviderConfigSource(
   providerId: string
 ): Promise<ConfigSource | null> {
   const [source] = await readConfigSources(client, [serverConfigKey('provider', providerId)]);
-  return source && source.exists ? source : null;
+  return source ?? null;
 }
 
-/** Submit-only API-key replacement at the current Vault reference via `SettingsChangeStore`. */
+function providerKeyReferenceValue(source: ConfigSource | null): string | null {
+  if (!source || !source.exists || !source.document) return null;
+  const mode = inspectProviderKeyMode(source.document);
+  if (mode.kind === 'keyless-api-key') return 'none';
+  if (mode.kind === 'vault-key') return mode.secretRef;
+  return null;
+}
+
+/** Submit-only API-key save (first key via `config.apply` or rotation via `vault.provider-api-key-set`) through `SettingsChangeStore`. */
 export function KeyProviderCard({
   client,
   profile,
@@ -549,14 +561,22 @@ export function KeyProviderCard({
   onChanged: () => void;
   retained?: boolean;
 }) {
+  const queryClient = useQueryClient();
   const [key, setKey] = useState('');
+  const [refChangeNotice, setRefChangeNotice] = useState<string | null>(null);
   const feedback = useContext(ProviderWriteFeedback);
   const changeId = `provider:key-set:${profile.id}`;
-  const { store, state: changeState } = useSettingsChange(client, changeId);
+  const { store, state: changeState, commitCount } = useSettingsChange(client, changeId);
 
-  const acceptsKey = ['direct', 'llm-gateway', 'custom'].includes(profile.kind);
+  const acceptsKey = API_KEY_PROVIDER_KINDS.has(profile.kind);
+  const sourceQueryKey = [
+    ...settingsKeys.aiInterface,
+    'provider-source',
+    profile.id,
+    commitCount,
+  ] as const;
   const sourceQuery = useQuery({
-    queryKey: [...settingsKeys.aiInterface, 'provider-source', profile.id],
+    queryKey: sourceQueryKey,
     queryFn: () => readProviderConfigSource(client, profile.id),
     enabled: acceptsKey && !disconnected,
     staleTime: Infinity,
@@ -566,6 +586,11 @@ export function KeyProviderCard({
   });
   const current = sourceQuery.data ?? null;
   const [draft, setDraft] = useState<ConfigSource | null>(null);
+  const activeSource = draft ?? current;
+  const keyMode = inspectProviderKeyMode(activeSource?.document ?? null);
+  const awaitingPostCommitRead = commitCount > 0 && current === null;
+  const postCommitLoading =
+    awaitingPostCommitRead && (sourceQuery.isPending || sourceQuery.isFetching);
 
   const isSending = changeState.phase === 'sending';
   const isUnknown = changeState.phase === 'unknown';
@@ -576,33 +601,104 @@ export function KeyProviderCard({
   const isRefused = changeState.phase === 'refused';
   const referenceRemoved = isRefused && changeState.refusalKind === 'reference-removed';
   const conflictNeedsReload = isRefused && changeState.refusalKind === 'conflict';
+  const isKeyReplayRefusal =
+    isRefused &&
+    (changeState.refusalKind === 'initial-key-mismatch' ||
+      changeState.refusalKind === 'initial-key-unverifiable');
   const refusedNeedsReview =
-    isRefused && !referenceRemoved && changeState.reviewedCurrentSources === undefined;
+    isRefused &&
+    !referenceRemoved &&
+    (changeState.reviewedCurrentSources === undefined || isKeyReplayRefusal);
   const bindingChanged =
     conflictNeedsReload &&
     changeState.error instanceof ApiCallError &&
     changeState.error.code === 'provider_api_key_reference_changed';
 
   useEffect(() => {
-    if (reloadedUnknown) {
-      setDraft(null);
-    }
+    if (reloadedUnknown) setDraft(null);
   }, [reloadedUnknown]);
 
+  useEffect(() => {
+    if (commitCount === 0) return;
+    setDraft(null);
+    setKey('');
+    setRefChangeNotice(null);
+  }, [commitCount]);
+
+  useEffect(() => {
+    if (!draft || !current) return;
+    if (providerKeyReferenceValue(draft) === providerKeyReferenceValue(current)) return;
+    setDraft(null);
+    setKey('');
+    if (current.exists) {
+      setRefChangeNotice(
+        'This provider’s API-key reference changed. The typed key was cleared; enter a key for the current provider to save.'
+      );
+    }
+  }, [draft, current]);
+
   async function submitKeyReplacement() {
-    if (store.getState(changeId).phase === 'sending' || refusedNeedsReview || unfinishedElsewhere) {
+    if (
+      store.getState(changeId).phase === 'sending' ||
+      refusedNeedsReview ||
+      unfinishedElsewhere ||
+      awaitingPostCommitRead
+    ) {
       return;
     }
     const submittedKey = key;
     if (!submittedKey.trim()) return;
     const target = draft ?? current;
-    if (!target) return;
+    if (!target || !target.document) return;
+    const targetMode = inspectProviderKeyMode(target.document);
+    if (targetMode.kind === 'unsupported') return;
     setKey('');
     if (isUnknown && reloadedUnknown) {
       store.leaveUnknown(changeId, { recordNotice: false });
     }
     feedback?.setRefusal(profile.id, null);
     try {
+      if (targetMode.kind === 'keyless-api-key') {
+        const secretRef = `vault://${allocateEntityId('vault')}`;
+        const nextDocument: Record<string, unknown> = {
+          ...target.document,
+          credentialSource: { kind: 'vault-key', secretRef },
+        };
+        await store.reviewAndSend(
+          changeId,
+          client,
+          {
+            kind: 'config-write',
+            scopeKind: 'server',
+            ownerId: 'server',
+            entries: [
+              {
+                key: serverConfigKey('provider', profile.id),
+                remove: false,
+                text: formatConfigDocument(nextDocument),
+                source: target,
+              },
+            ],
+            reason: `Add initial API key for provider ${profile.id}`,
+            requiresInitialKey: true,
+            label: `API key for ${profile.displayName}`,
+            noticeScope: 'gateway',
+          },
+          `first-key:${target.currentRevisionId ?? 'none'}`,
+          {
+            initialProviderApiKey: submittedKey.trim(),
+            onCommitted: () => {
+              onChanged();
+            },
+            onRefused: (refusedState) => {
+              if (refusedState.refusalKind === 'denied') {
+                feedback?.setRefusal(profile.id, 'The API key was not saved. Access denied.');
+              }
+            },
+          }
+        );
+        return;
+      }
       await store.reviewAndSend(
         changeId,
         client,
@@ -610,7 +706,7 @@ export function KeyProviderCard({
           kind: 'provider-key-set',
           requestId: null,
           providerId: profile.id,
-          expectedSecretRef: readProviderSecretRef(target.document),
+          expectedSecretRef: targetMode.secretRef,
           ...(target.providerKeyBinding ? { priorBinding: target.providerKeyBinding } : {}),
           targetGeneration: target.targetGeneration,
           expectedRevisionId: target.currentRevisionId,
@@ -621,8 +717,6 @@ export function KeyProviderCard({
         {
           apiKey: submittedKey,
           onCommitted: () => {
-            setDraft(null);
-            void sourceQuery.refetch();
             onChanged();
           },
           onRefused: (refusedState) => {
@@ -640,7 +734,10 @@ export function KeyProviderCard({
 
   async function reloadProvider() {
     if (!refusedNeedsReview) return;
-    const reviewed = await store.reviewCurrentStateForRefusal(changeId, client);
+    const reviewed =
+      changeState.phase === 'refused' && changeState.reviewedCurrentSources !== undefined
+        ? changeState
+        : await store.reviewCurrentStateForRefusal(changeId, client);
     const result = await sourceQuery.refetch();
     if (result.isError) return;
     if (reviewed.phase === 'refused' && reviewed.reviewedCurrentSources) {
@@ -655,7 +752,31 @@ export function KeyProviderCard({
       <section aria-label={profile.displayName} className="flex min-w-0 flex-col gap-3">
         <ProviderHeader profile={profile} retained={retained} />
         <p className="text-sm text-fg">Used by: {affected.join(', ') || 'None'}</p>
-        {acceptsKey && !current && !draft ? (
+        {acceptsKey && awaitingPostCommitRead ? (
+          <>
+            {postCommitLoading ? (
+              <p role="status" className="text-xs text-fg-muted">
+                Loading updated provider configuration...
+              </p>
+            ) : (
+              <InlineAlert message="Could not read the updated provider configuration. Reload the provider before saving another API key." />
+            )}
+            <div className="flex flex-wrap gap-2">
+              <Button
+                size="sm"
+                variant="secondary"
+                isDisabled={disconnected}
+                onPress={() => {
+                  void queryClient
+                    .cancelQueries({ queryKey: sourceQueryKey, exact: true })
+                    .then(() => sourceQuery.refetch());
+                }}
+              >
+                Reload provider
+              </Button>
+            </div>
+          </>
+        ) : acceptsKey && !current && !draft ? (
           sourceQuery.isPending ? (
             <Skeleton />
           ) : (
@@ -664,6 +785,14 @@ export function KeyProviderCard({
               onRetry={() => void sourceQuery.refetch()}
             />
           )
+        ) : acceptsKey && current && !current.exists ? (
+          <InlineAlert variant="notice" message={`Provider ${profile.id} was removed.`} />
+        ) : acceptsKey && keyMode.kind === 'unsupported' ? (
+          <InlineAlert
+            variant="notice"
+            message="This provider configuration does not accept an API key here. Reload the provider or inspect its credentialSource in Configuration."
+            onRetry={() => void sourceQuery.refetch()}
+          />
         ) : acceptsKey ? (
           <>
             <TextField
@@ -671,9 +800,15 @@ export function KeyProviderCard({
               type="password"
               autoComplete="off"
               value={key}
+              description={
+                keyMode.kind === 'keyless-api-key'
+                  ? 'This provider has no API key yet. Saving assigns a new Vault reference and stores the key together without changing models or routes.'
+                  : undefined
+              }
               onChange={(value) => {
-                if (!draft && current) setDraft(current);
+                if (!draft && current?.exists) setDraft(current);
                 setKey(value);
+                setRefChangeNotice(null);
                 feedback?.setRefusal(profile.id, null);
                 if (changeState.phase === 'committed') {
                   store.acceptReviewedState(changeId);
@@ -684,9 +819,11 @@ export function KeyProviderCard({
                 isSending ||
                 (isUnknown && !reloadedUnknown) ||
                 conflictNeedsReload ||
+                isKeyReplayRefusal ||
                 referenceRemoved
               }
             />
+            {refChangeNotice ? <InlineAlert variant="notice" message={refChangeNotice} /> : null}
             {unfinishedElsewhere ? (
               <InlineAlert
                 variant="notice"
@@ -694,6 +831,8 @@ export function KeyProviderCard({
               />
             ) : bindingChanged ? (
               <InlineAlert message={changeState.message} />
+            ) : isKeyReplayRefusal ? (
+              <InlineAlert variant="notice" message={changeState.message} />
             ) : referenceRemoved ? (
               <InlineAlert
                 message={`The API-key Vault reference for provider ${profile.id} was removed and cannot be reused. Remove this provider and create a new provider with an API key.`}
@@ -702,9 +841,15 @@ export function KeyProviderCard({
               <InlineAlert message={failureMessage(changeState.error, 'API-key replacement')} />
             ) : null}
             {changeState.phase === 'committed' ? (
-              <p role="status" className="text-xs text-positive-fg">
-                API key saved.
-              </p>
+              <>
+                <p role="status" className="text-xs text-positive-fg">
+                  API key saved.
+                </p>
+                <ActivationNotices
+                  horizons={changeState.horizons}
+                  warnings={changeState.warnings}
+                />
+              </>
             ) : null}
             <div className="flex flex-wrap gap-2">
               {refusedNeedsReview ? (
@@ -717,7 +862,7 @@ export function KeyProviderCard({
                   Reload provider
                 </Button>
               ) : null}
-              {!referenceRemoved && !conflictNeedsReload ? (
+              {!referenceRemoved && !conflictNeedsReload && !isKeyReplayRefusal ? (
                 <Button
                   size="sm"
                   isDisabled={
@@ -749,6 +894,7 @@ export function KeyProviderCard({
 
 const VENDORS = { 'openai-codex': 'openai_codex', xai: 'xai' } as const;
 type SetupRequest = {
+  slotBase?: ConfigReadSet;
   provider: keyof typeof VENDORS;
   id: string;
   slot: string;
@@ -798,6 +944,12 @@ export function GuidedSubscriptionSetup({
   const [models, setModels] = useState('');
   const [existing, setExisting] = useState(false);
   const [request, setRequest] = useState<SetupRequest | null>(null);
+  const slotReview = useSubscriptionCreationBase(
+    client,
+    provider,
+    slot.trim(),
+    !request && !existing && !disconnected
+  );
   const profileChangeId = request ? `guided-setup:profile:${request.id}` : null;
   const { store: profileStore, state: profileChangeState } = useSettingsChange(
     client,
@@ -833,6 +985,7 @@ export function GuidedSubscriptionSetup({
           }
           if (!input.existing) {
             await client.operations['provider-subscription.account-create']({
+              expectedReadSet: input.slotBase!,
               subscriptionProviderId: input.provider,
               accountSlotId: input.slot,
             });
@@ -862,11 +1015,9 @@ export function GuidedSubscriptionSetup({
               kind: 'config-write',
               scopeKind: 'server',
               ownerId: 'server',
-              targetGeneration: base.targetGeneration,
               entries: [
                 {
                   key: providerKey,
-                  expectedRevisionId: base.currentRevisionId,
                   remove: false,
                   text: formatConfigDocument(buildSubscriptionProviderDocument(input)),
                   source: base,
@@ -1112,6 +1263,12 @@ export function GuidedSubscriptionSetup({
             Retry {STEP_NAMES[failedStep]!.toLowerCase()}
           </Button>
         ) : null}
+        {!request && !existing && slotReview.isError ? (
+          <InlineAlert
+            message="Could not confirm an available account slot."
+            onRetry={() => void slotReview.refetch()}
+          />
+        ) : null}
         {!request ? (
           <Button
             size="sm"
@@ -1119,6 +1276,7 @@ export function GuidedSubscriptionSetup({
               disconnected ||
               !ProviderApiKeyProfileIdSchema.safeParse(id.trim()).success ||
               !slot.trim() ||
+              (!existing && (!slotReview.isSuccess || slotReview.isFetching)) ||
               !models.trim()
             }
             onPress={() => {
@@ -1131,6 +1289,7 @@ export function GuidedSubscriptionSetup({
                   .map((model) => model.trim())
                   .filter(Boolean),
                 existing,
+                ...(!existing && slotReview.data ? { slotBase: slotReview.data } : {}),
               };
               profileOnlyAfterRefusalRef.current = false;
               setEndedAtUnknown(false);
@@ -1264,7 +1423,7 @@ function parseStrictPresetTier(content: string, tier: string): StructuredPresetR
     const displayProvider = String(projectSafeValue(rawProvider));
     const displayModel = String(projectSafeValue(rawModel));
     rows.push({
-      key: crypto.randomUUID(),
+      key: createRequestId(),
       rawProvider,
       rawModel,
       displayProvider,
@@ -1389,7 +1548,7 @@ function PresetTierEditor({
             onChange([
               ...rows,
               {
-                key: crypto.randomUUID(),
+                key: createRequestId(),
                 rawProvider: '',
                 rawModel: '',
                 displayProvider: '',
@@ -1440,7 +1599,7 @@ function RouteChainEditor({
   // moves with it, and is not written into the route JSON.
   const keysFor = (count: number) => {
     const keys = rowKeys.current;
-    while (keys.length < count) keys.push(crypto.randomUUID());
+    while (keys.length < count) keys.push(createRequestId());
     if (keys.length > count) keys.splice(count);
     return keys;
   };
@@ -1542,7 +1701,7 @@ function RouteChainEditor({
           variant="secondary"
           isDisabled={disabled}
           onPress={() => {
-            keysFor(routes.length).push(crypto.randomUUID());
+            keysFor(routes.length).push(createRequestId());
             commit([...routes, { id: '', providerProfileId: '', providerModel: '' }]);
           }}
         >

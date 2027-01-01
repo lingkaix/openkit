@@ -3,15 +3,16 @@ import {
   ProviderSubscriptionAccountsResponseSchema,
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { QueryClient } from '@tanstack/react-query';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { CoreClientProvider } from '../../app/core-client';
-import { AiInterfaceScreen } from './AiInterfaceScreen';
+import { deferred } from '../../test/deferred';
+import { deniedCommands } from '../../test/observed-commands';
+import { coreFailure } from '../../test/operation-failure';
 import type { ConfigEntityKey, ConfigFieldHorizon } from './config-draft';
 import { settingsKeys } from './data';
+import { renderScreen } from './gateway-test-support';
 
 const TIMESTAMP = '2026-08-30T00:00:00.000Z';
 const REFRESHED_AT = '2026-08-30T01:00:00.000Z';
@@ -21,6 +22,9 @@ const REV_1 = 'sha256:1111111111111111111111111111111111111111111111111111111111
 const REV_2 = 'sha256:2222222222222222222222222222222222222222222222222222222222222222';
 const REV_GATEWAY = 'sha256:3333333333333333333333333333333333333333333333333333333333333333';
 const REV_PROVIDER = 'sha256:4444444444444444444444444444444444444444444444444444444444444444';
+function baseSet(expectedRevision: string | null) {
+  return { expectedRevision, targetGeneration: TARGET_GEN, dependencies: [] };
+}
 
 function makeRevision(key: ConfigEntityKey, revisionId: string, removed = false) {
   const version = key.kind === 'provider' || key.kind === 'agent' ? 2 : 1;
@@ -53,6 +57,7 @@ function configRead(
   return {
     key,
     targetGeneration: TARGET_GEN,
+    readSet: baseSet(revisionId),
     currentRevisionId: revisionId,
     selectedRevision: revisionId ? makeRevision(key, revisionId, false) : null,
     document,
@@ -73,6 +78,7 @@ function configApplyResult(
 ) {
   return {
     outcome: 'active' as const,
+    readSet: baseSet(revisionId),
     key,
     revisionId,
     predecessorId: REV_1,
@@ -106,6 +112,7 @@ const PROVIDERS = {
   ],
 };
 const CODEX_ACCOUNT = {
+  readSet: baseSet(REV_1),
   subscriptionProviderId: 'openai-codex' as const,
   accountSlotId: 'primary',
   displayName: 'Codex primary',
@@ -449,22 +456,6 @@ function observationState(root: HTMLElement, label: string) {
     .closest('[data-observed-state]');
   expect(node).not.toBeNull();
   return node as HTMLElement;
-}
-
-function renderScreen(
-  client: CoreClient,
-  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-) {
-  const rendered = render(
-    <QueryClientProvider client={queryClient}>
-      <CoreClientProvider client={client}>
-        <MemoryRouter>
-          <AiInterfaceScreen />
-        </MemoryRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
-  return { ...rendered, queryClient };
 }
 
 beforeEach(() => {
@@ -1023,10 +1014,14 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(within(codex).getByText('Add account slot'));
     await user.type(within(codex).getByLabelText('Account slot id'), 'secondary');
     await user.type(within(codex).getByLabelText('Display name'), 'Codex secondary');
+    await waitFor(() =>
+      expect(within(codex).getByRole('button', { name: 'Create account slot' })).toBeEnabled()
+    );
     await user.click(within(codex).getByRole('button', { name: 'Create account slot' }));
 
     await waitFor(() =>
       expect(client.operations['provider-subscription.account-create']).toHaveBeenCalledWith({
+        expectedReadSet: baseSet(null),
         subscriptionProviderId: 'openai-codex',
         ...{
           accountSlotId: 'secondary',
@@ -1042,6 +1037,7 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(within(codex).getByRole('button', { name: 'Rename account' }));
     await waitFor(() =>
       expect(client.operations['provider-subscription.account-update']).toHaveBeenCalledWith({
+        expectedReadSet: baseSet(REV_1),
         subscriptionProviderId: 'openai-codex',
         accountSlotId: 'primary',
         ...{ displayName: 'Renamed Codex' },
@@ -1052,11 +1048,89 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(within(codex).getByRole('button', { name: 'Remove account' }));
     await waitFor(() =>
       expect(client.operations['provider-subscription.account-delete']).toHaveBeenCalledWith({
+        expectedReadSet: baseSet(REV_1),
         subscriptionProviderId: 'openai-codex',
         accountSlotId: 'primary',
       })
     );
   });
+
+  it.each(['rename', 'delete', 'settings'] as const)(
+    'keeps the reviewed account through %s and refreshes on conflict without another write',
+    async (action) => {
+      const user = userEvent.setup();
+      const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' };
+      const updated = {
+        ...LOGGED_IN_ACCOUNT,
+        displayName: 'Renamed elsewhere',
+        readSet: baseSet(REV_2),
+      };
+      const status = vi.fn().mockResolvedValue(LOGGED_IN_ACCOUNT);
+      const serverText = 'Review the account again.';
+      const submit = vi
+        .fn()
+        .mockRejectedValue(await coreFailure(409, 'config_revision_conflict', serverText));
+      if (action === 'settings') submit.mockRejectedValueOnce(new ApiCallError(503, 'Unavailable'));
+      const client = makeConnectedClient({
+        operations: {
+          'provider-subscription.account-status': status,
+          'provider-subscription.account-update': submit,
+          'provider-subscription.account-delete': submit,
+          'provider-subscription.codex-settings': submit,
+        },
+      });
+      const { queryClient } = renderScreen(client);
+      const card = within(await screen.findByRole('region', { name: 'OpenAI Codex' }));
+      await user.click(card.getByText('Account settings'));
+      const name = card.getByLabelText('Account display name');
+      await waitFor(() => expect(name).toHaveValue('Codex primary'));
+      const key = [
+        ...settingsKeys.aiInterface,
+        'status',
+        pair.subscriptionProviderId,
+        pair.accountSlotId,
+      ];
+      const review = { ...pair, expectedReadSet: baseSet(REV_1) };
+      const retry = async () => user.click(await card.findByRole('button', { name: 'Try again' }));
+      if (action === 'rename') {
+        await user.clear(name);
+        await user.type(name, 'My draft');
+        act(() => {
+          queryClient.setQueryData(key, updated);
+        });
+        await user.type(name, ' name');
+        await user.click(card.getByRole('button', { name: 'Rename account' }));
+        expect(submit).toHaveBeenCalledExactlyOnceWith({ ...review, displayName: 'My draft name' });
+      } else if (action === 'delete') {
+        vi.spyOn(window, 'confirm').mockImplementation(() => {
+          queryClient.setQueryData(key, updated);
+          return true;
+        });
+        await user.click(card.getByRole('button', { name: 'Remove account' }));
+        expect(submit).toHaveBeenCalledExactlyOnceWith(review);
+      } else {
+        const change = { ...review, settings: { codexUseCredits: true } };
+        await user.click(card.getByRole('switch', { name: 'Use credits' }));
+        expect(submit).toHaveBeenCalledExactlyOnceWith(change);
+        act(() => {
+          queryClient.setQueryData(key, updated);
+        });
+        await waitFor(() => expect(name).toHaveValue(updated.displayName));
+        await retry();
+        expect(submit).toHaveBeenNthCalledWith(2, change);
+      }
+      expect(
+        await card.findByText('The configuration changed. Load it again.')
+      ).toBeInTheDocument();
+      expect(document.body).not.toHaveTextContent(serverText);
+      status.mockClear().mockResolvedValue(updated);
+      await retry();
+      await waitFor(() => expect(status).toHaveBeenCalledExactlyOnceWith(pair));
+      await waitFor(() => expect(name).toHaveValue(updated.displayName));
+      expect(card.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
+      expect(submit).toHaveBeenCalledTimes(action === 'settings' ? 2 : 1);
+    }
+  );
 
   it('starts device-code login, shows the verification URL and user code, polls status, and can cancel', async () => {
     const user = userEvent.setup();
@@ -1134,7 +1208,7 @@ describe('Gateway deployment-admin workflow', () => {
     await waitFor(() => expect(getAccountStatus).toHaveBeenCalledTimes(2));
   });
 
-  it('logs out and refreshes quota without swallowing a failed mutation', async () => {
+  it('asks the person to check the account after an unconfirmed logout and retries only on request', async () => {
     const user = userEvent.setup();
     const logoutAccount = vi
       .fn()
@@ -1160,7 +1234,12 @@ describe('Gateway deployment-admin workflow', () => {
     expect(within(codex).queryByRole('button', { name: 'Start login' })).not.toBeInTheDocument();
     await user.click(within(codex).getByText('Account settings'));
     await user.click(within(codex).getByRole('button', { name: 'Log out' }));
-    expect(await screen.findByText(/Couldn't log out this account/i)).toBeInTheDocument();
+    expect(
+      await within(codex).findByText(
+        "Couldn't confirm the change. Check the account status before trying again."
+      )
+    ).toBeInTheDocument();
+    expect(logoutAccount).toHaveBeenCalledTimes(1);
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(logoutAccount).toHaveBeenCalledTimes(2));
   });
@@ -1281,8 +1360,8 @@ describe('Gateway deployment-admin workflow', () => {
     expect(within(card).queryByText('Fresh')).not.toBeInTheDocument();
     expect(card.querySelector('time')?.getAttribute('dateTime')).toBe(first);
 
-    vi.mocked(client.operations['local-ai.enable']).mockRejectedValueOnce(
-      new ApiCallError(403, 'denied')
+    vi.mocked(client.operations['local-ai.enable']).mockImplementationOnce(
+      deniedCommands(queryClient, new ApiCallError(403, 'denied'))['local-ai.enable']
     );
     localStatus.mockRejectedValueOnce(new ApiCallError(403, 'denied'));
     await user.click(within(card).getByRole('switch', { name: 'I accept the model license' }));
@@ -1318,10 +1397,13 @@ describe('Gateway deployment-admin workflow', () => {
             },
           ],
         }),
-        'local-ai.disable': vi.fn().mockRejectedValue(new ApiCallError(403, 'private llm denial')),
+        'local-ai.disable': vi.fn(),
       },
     });
-    renderScreen(client);
+    const { queryClient } = renderScreen(client);
+    vi.mocked(client.operations['local-ai.disable']).mockImplementation(
+      deniedCommands(queryClient, new ApiCallError(403, 'private llm denial'))['local-ai.disable']
+    );
     await screen.findByText('Local Small LLM');
     const card = screen.getByText('Local Small LLM').parentElement as HTMLElement;
     expect(await within(card).findByText(/ready/)).toBeInTheDocument();
@@ -1372,8 +1454,7 @@ describe('Gateway deployment-admin workflow', () => {
     const created = vi.mocked(client.operations['config.apply']).mock.calls[0]?.[0];
     expect(created).toMatchObject({
       key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'codex-work' },
-      targetGeneration: TARGET_GEN,
-      expectedRevisionId: null,
+      expectedReadSet: baseSet(null),
       remove: false,
     });
     const doc = JSON.parse(created!.text!);
@@ -1463,7 +1544,7 @@ describe('Gateway deployment-admin workflow', () => {
     const created = vi.mocked(client.operations['config.apply']).mock.calls[0]?.[0];
     expect(created).toMatchObject({
       key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: 'openrouter' },
-      expectedRevisionId: null,
+      expectedReadSet: baseSet(null),
       remove: false,
       initialProviderApiKey: API_KEY,
     });
@@ -1585,6 +1666,100 @@ describe('Gateway deployment-admin workflow', () => {
     const removedRev = `sha256:${'9'.repeat(64)}`;
     const afterCoreRemovalRev = `sha256:${'e'.repeat(64)}`;
     let gatewayReadMode: 'live-preset' | 'core-removed' | 'absent' | 'removed' = 'live-preset';
+    const bundleOperation = vi.mocked(client.operations['config.bundle-apply']);
+    const publish = vi.fn<CoreClient['operations']['config.bundle-apply']>(
+      bundleOperation.getMockImplementation()!
+    );
+    const routeReviews = [
+      ['bundled-local', 'core', REV_GATEWAY],
+      ['absent-gw-local', 'bundled-tier', null],
+      ['removed-gw-local', 'restored-tier', removedRev],
+      ['stale-preset-local', 'core', REV_GATEWAY],
+      ['stale-preset-local', 'core', afterCoreRemovalRev],
+    ] as const;
+    const previews = vi.fn<CoreClient['operations']['config.bundle-apply']>();
+    for (const [provider, model, revision] of routeReviews) {
+      previews.mockResolvedValueOnce({
+        dryRun: true,
+        scopeKind: 'server',
+        ownerId: 'server',
+        missingBindings: [],
+        reviewDigest: REV_2,
+        results: [
+          {
+            key: { scopeKind: 'server', ownerId: 'server', kind: 'provider', instanceId: provider },
+            readSet: baseSet(null),
+            revisionId: null,
+            documentDigest: REV_PROVIDER,
+            horizons: [],
+            warnings: [],
+          },
+          {
+            key: { scopeKind: 'server', ownerId: 'server', kind: 'gateway', instanceId: 'default' },
+            readSet: {
+              ...baseSet(revision),
+              dependencies: [
+                {
+                  kind: 'gateway-provider-route',
+                  target: JSON.stringify([
+                    'logicalModels',
+                    model,
+                    `${provider}-llama-3`,
+                    provider,
+                    'llama-3',
+                  ]),
+                  status: 'resolved',
+                  revisionId: null,
+                  digest: REV_PROVIDER,
+                },
+              ],
+            },
+            revisionId: revision,
+            documentDigest: REV_GATEWAY,
+            horizons: [],
+            warnings: [],
+          },
+        ],
+      });
+    }
+    bundleOperation.mockImplementation((input) =>
+      input.dryRun ? previews(input) : publish(input)
+    );
+    function checkPair(previewIndex: number, liveIndex: number) {
+      const [provider, model, revision] = routeReviews[previewIndex]!;
+      const bases = {
+        [`provider/${provider}`]: baseSet(null),
+        'gateway/default': baseSet(revision),
+      };
+      const preview = previews.mock.calls[previewIndex]![0];
+      expect(preview.expectedReadSets).toEqual(bases);
+      expect(publish.mock.calls[liveIndex]![0]).toEqual({
+        ...preview,
+        dryRun: false,
+        expectedReadSets: {
+          ...bases,
+          'gateway/default': {
+            ...baseSet(revision),
+            dependencies: [
+              {
+                kind: 'gateway-provider-route',
+                target: JSON.stringify([
+                  'logicalModels',
+                  model,
+                  `${provider}-llama-3`,
+                  provider,
+                  'llama-3',
+                ]),
+                status: 'resolved',
+                revisionId: null,
+                digest: REV_PROVIDER,
+              },
+            ],
+          },
+        },
+        reviewDigest: REV_2,
+      });
+    }
     vi.mocked(client.operations['config.read']).mockImplementation(async ({ key }) => {
       if (key.kind === 'gateway') {
         if (gatewayReadMode === 'absent') {
@@ -1602,6 +1777,7 @@ describe('Gateway deployment-admin workflow', () => {
           return {
             key,
             targetGeneration: TARGET_GEN,
+            readSet: baseSet(removedRev),
             currentRevisionId: removedRev,
             selectedRevision: {
               key,
@@ -1668,13 +1844,10 @@ describe('Gateway deployment-admin workflow', () => {
     );
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
-    await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(publish).toHaveBeenCalledTimes(1));
     expect(client.operations['config.apply']).not.toHaveBeenCalled();
-    const presetReplaceReq = vi.mocked(client.operations['config.bundle-apply']).mock.calls[0]![0];
-    expect(presetReplaceReq.expectedRevisions).toEqual({
-      'provider/bundled-local': null,
-      'gateway/default': REV_GATEWAY,
-    });
+    const presetReplaceReq = publish.mock.calls[0]![0];
+    checkPair(0, 0);
     const replacedGatewayDoc = JSON.parse(presetReplaceReq.files['gateway/default.json']!);
     expect(replacedGatewayDoc.logicalModels[0]).toMatchObject({
       id: 'core',
@@ -1701,12 +1874,9 @@ describe('Gateway deployment-admin workflow', () => {
     await user.type(screen.getByLabelText('Model setup display name (optional)'), 'Bundled Tier');
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
-    await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(2));
-    const absentGwReq = vi.mocked(client.operations['config.bundle-apply']).mock.calls[1]![0];
-    expect(absentGwReq.expectedRevisions).toEqual({
-      'provider/absent-gw-local': null,
-      'gateway/default': null,
-    });
+    await waitFor(() => expect(publish).toHaveBeenCalledTimes(2));
+    const absentGwReq = publish.mock.calls[1]![0];
+    checkPair(1, 1);
     const absentGwDoc = JSON.parse(absentGwReq.files['gateway/default.json']!);
     expect(absentGwDoc.requiredFeatures).toEqual(['gateway.routing.v1']);
     expect(absentGwDoc.logicalModels).toContainEqual(
@@ -1730,12 +1900,9 @@ describe('Gateway deployment-admin workflow', () => {
     await user.type(screen.getByLabelText('Add to model setup id (optional)'), 'restored-tier');
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
-    await waitFor(() => expect(client.operations['config.bundle-apply']).toHaveBeenCalledTimes(3));
-    const removedGwReq = vi.mocked(client.operations['config.bundle-apply']).mock.calls[2]![0];
-    expect(removedGwReq.expectedRevisions).toEqual({
-      'provider/removed-gw-local': null,
-      'gateway/default': removedRev,
-    });
+    await waitFor(() => expect(publish).toHaveBeenCalledTimes(3));
+    const removedGwReq = publish.mock.calls[2]![0];
+    checkPair(2, 2);
     expect(JSON.parse(removedGwReq.files['gateway/default.json']!).requiredFeatures).toEqual([
       'gateway.routing.v1',
     ]);
@@ -1744,7 +1911,7 @@ describe('Gateway deployment-admin workflow', () => {
     //    by a 409 conflict on repeat still requires reviewing current state and MUST show the
     //    reviewed removal summary at the decision point before enabling Create.
     gatewayReadMode = 'live-preset';
-    const staleBundleApply = vi.mocked(client.operations['config.bundle-apply']);
+    const staleBundleApply = publish;
     staleBundleApply
       .mockRejectedValueOnce(new TypeError('Failed to fetch'))
       .mockRejectedValueOnce(
@@ -1802,16 +1969,16 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
 
     await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(4));
-    expect(staleBundleApply.mock.calls[3]![0].expectedRevisions).toEqual({
-      'provider/stale-preset-local': null,
-      'gateway/default': REV_GATEWAY,
-    });
+    checkPair(3, 3);
+    const unanswered = structuredClone(staleBundleApply.mock.calls[3]![0]);
     // First reply lost -> repeat from the above-list notice returns 409 conflict.
     await user.click(await screen.findByRole('button', { name: 'Try the same change again' }));
     await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(5));
     expect(staleBundleApply.mock.calls[4]![0].requestId).toBe(
       staleBundleApply.mock.calls[3]![0].requestId
     );
+    expect(staleBundleApply.mock.calls[4]![0]).toEqual(unanswered);
+    expect(previews).toHaveBeenCalledTimes(4);
     expect(
       await screen.findByText(
         /The repeated provider creation was refused, so the original outcome cannot be confirmed\. Review the current state below\./i
@@ -1855,10 +2022,8 @@ describe('Gateway deployment-admin workflow', () => {
     gatewayReadMode = 'absent';
     await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
     await waitFor(() => expect(staleBundleApply).toHaveBeenCalledTimes(6));
-    expect(staleBundleApply.mock.calls[5]![0].expectedRevisions).toEqual({
-      'provider/stale-preset-local': null,
-      'gateway/default': afterCoreRemovalRev,
-    });
+    checkPair(4, 5);
+    expect(previews).toHaveBeenCalledTimes(5);
   });
 
   it('rejects provider ids that cannot form a writable redacted API-key profile', async () => {
@@ -2032,17 +2197,12 @@ describe('Gateway deployment-admin workflow', () => {
         'vault.provider-api-key-set': save,
       },
     });
-    const { queryClient } = renderScreen(client);
+    renderScreen(client);
     const input = await screen.findByLabelText('Provider API key');
     const submit = () =>
       user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
     await user.type(input, API_KEY);
     secretRef = other;
-    await act(async () => {
-      await queryClient.invalidateQueries({
-        queryKey: [...settingsKeys.aiInterface, 'provider-source', providerId],
-      });
-    });
     await submit();
     expect(await screen.findByText(conflict)).toBeVisible();
     expect(save.mock.calls.at(-1)![0].expectedSecretRef).toBe(original);
@@ -2086,6 +2246,623 @@ describe('Gateway deployment-admin workflow', () => {
     expect(screen.queryByRole('button', { name: 'Save as a new key' })).not.toBeInTheDocument();
     expect(configApply).not.toHaveBeenCalled();
     expect(document.body.textContent).not.toContain(API_KEY);
+  });
+
+  it('adds a first API key to a keyless API-key provider card via one config.apply preserving other fields and clearing the input before send', async () => {
+    const user = userEvent.setup();
+    const providerKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'provider_demo',
+    };
+    const keylessDoc = {
+      schemaVersion: 2,
+      id: 'provider_demo',
+      displayName: 'Demo provider',
+      kind: 'custom',
+      vendor: 'openrouter',
+      baseUrl: 'https://openrouter.example/v1',
+      models: ['gpt-demo', 'gpt-backup'],
+      defaultModel: 'gpt-demo',
+      modelMetadata: {
+        'gpt-demo': { limit: { context: 131_072, output: 8_192 } },
+      },
+      credentialSource: { kind: 'none' },
+    };
+    let resolveApply!: (value: ReturnType<typeof configApplyResult>) => void;
+    const applyPending = new Promise<ReturnType<typeof configApplyResult>>((resolve) => {
+      resolveApply = resolve;
+    });
+    const configApply = vi.fn().mockReturnValueOnce(applyPending);
+    const providerApiKeySet = vi.fn();
+    const client = makeClient({
+      operations: {
+        'config.read': withGateway(async (key) => configRead(key, REV_PROVIDER, keylessDoc)),
+        'config.apply': configApply,
+        'vault.provider-api-key-set': providerApiKeySet,
+      },
+    });
+    const { queryClient } = renderScreen(client);
+
+    const keyField = await screen.findByLabelText('Provider API key');
+    await user.type(keyField, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
+
+    await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+    expect(keyField).toHaveValue('');
+    expect(providerApiKeySet).not.toHaveBeenCalled();
+    expect(
+      JSON.stringify(
+        queryClient
+          .getMutationCache()
+          .getAll()
+          .map((mutation) => mutation.state.variables)
+      )
+    ).not.toContain(API_KEY);
+    expect(document.body.textContent).not.toContain(API_KEY);
+
+    const sent = configApply.mock.calls[0]![0];
+    expect(sent).toMatchObject({
+      key: providerKey,
+      expectedReadSet: baseSet(REV_PROVIDER),
+      remove: false,
+      initialProviderApiKey: API_KEY,
+    });
+    expect(sent.text).not.toContain(API_KEY);
+    const parsedSent = JSON.parse(sent.text!) as Record<string, unknown>;
+    const { credentialSource: _beforeCred, ...expectedPreserved } = keylessDoc;
+    const { credentialSource: sentCred, ...actualPreserved } = parsedSent;
+    expect(actualPreserved).toEqual(expectedPreserved);
+    expect(sentCred).toEqual({
+      kind: 'vault-key',
+      secretRef: expect.stringMatching(
+        /^vault:\/\/vault_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+      ),
+    });
+
+    await act(async () => {
+      resolveApply(configApplyResult(providerKey, REV_2));
+    });
+    expect(await screen.findByText('API key saved.')).toBeVisible();
+  });
+
+  it.each([
+    'slow then failed then reloaded read after first commit',
+    'older keyless read started before commit ignored after commit',
+    'confirmed repeat from notice finishes only after post-commit read',
+    'cancelled post-commit read returning late cannot open card when reload fails',
+  ] as const)(
+    'finishes a provider key commit only after a read started after commit succeeds (%s)',
+    async (scenario) => {
+      const user = userEvent.setup();
+      const providerKey: ConfigEntityKey = {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'provider',
+        instanceId: 'provider_demo',
+      };
+      const baseDoc = {
+        schemaVersion: 2,
+        id: 'provider_demo',
+        displayName: 'Demo provider',
+        kind: 'custom',
+        models: ['gpt-demo'],
+        defaultModel: 'gpt-demo',
+      };
+      let committedSecretRef: string | null = null;
+      let holdPostCommitReads = true;
+      let skipRepeatHeadVerifyRead =
+        scenario === 'confirmed repeat from notice finishes only after post-commit read';
+      let releaseOlderRead: (() => void) | null = null;
+      let holdNextPreCommitRead = false;
+      let postCommitReadCount = 0;
+      const postCommitHandles: Array<{
+        readonly id: number;
+        readonly resolve: (outcome: 'ok' | 'fail') => void;
+      }> = [];
+
+      const keylessRead = (key: ConfigEntityKey) =>
+        configRead(key, REV_PROVIDER, { ...baseDoc, credentialSource: { kind: 'none' } });
+      const keyBackedRead = (key: ConfigEntityKey) =>
+        configRead(key, REV_2, {
+          ...baseDoc,
+          credentialSource: { kind: 'vault-key', secretRef: committedSecretRef! },
+        });
+
+      const configReadMock = withGateway(async (key) => {
+        if (!committedSecretRef) {
+          if (holdNextPreCommitRead) {
+            holdNextPreCommitRead = false;
+            await new Promise<void>((resolve) => {
+              releaseOlderRead = resolve;
+            });
+          }
+          return keylessRead(key);
+        }
+        if (skipRepeatHeadVerifyRead) {
+          skipRepeatHeadVerifyRead = false;
+          return keyBackedRead(key);
+        }
+        postCommitReadCount += 1;
+        const readId = postCommitReadCount;
+        if (holdPostCommitReads) {
+          const outcome = await new Promise<'ok' | 'fail'>((resolve) => {
+            postCommitHandles.push({ id: readId, resolve });
+          });
+          if (outcome === 'fail') throw new Error('Provider read failed after commit');
+          return keyBackedRead(key);
+        }
+        return keyBackedRead(key);
+      });
+
+      const commitFirstKey = async (input: { text?: string | null }) => {
+        const parsed = JSON.parse(input.text!) as {
+          credentialSource: { kind: 'vault-key'; secretRef: string };
+        };
+        committedSecretRef = parsed.credentialSource.secretRef;
+        return configApplyResult(providerKey, REV_2, {
+          replayed:
+            scenario === 'confirmed repeat from notice finishes only after post-commit read',
+        });
+      };
+
+      const configApply =
+        scenario === 'confirmed repeat from notice finishes only after post-commit read'
+          ? vi
+              .fn()
+              .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+              .mockImplementationOnce(commitFirstKey)
+          : vi.fn().mockImplementation(commitFirstKey);
+
+      const providerApiKeySet = vi
+        .fn()
+        .mockResolvedValue({ configured: true, providerId: 'provider_demo' });
+
+      const client = makeClient({
+        operations: {
+          'config.read': configReadMock,
+          'config.apply': configApply,
+          'vault.provider-api-key-set': providerApiKeySet,
+        },
+      });
+      const { queryClient } = renderScreen(client);
+      const demoCard = await screen.findByRole('region', { name: 'Demo provider' });
+      const initialField = await within(demoCard).findByLabelText('Provider API key');
+      await user.type(initialField, API_KEY);
+
+      if (scenario === 'older keyless read started before commit ignored after commit') {
+        holdNextPreCommitRead = true;
+        void queryClient.invalidateQueries({
+          queryKey: [...settingsKeys.aiInterface, 'provider-source', 'provider_demo'],
+        });
+        await waitFor(() => expect(releaseOlderRead).not.toBeNull());
+      }
+
+      const rotatedKey = ['rotated', 'provider', 'key', 'value'].join('-');
+      await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
+
+      if (scenario === 'confirmed repeat from notice finishes only after post-commit read') {
+        await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+        const noticeKeyField = await screen.findByLabelText('API key for provider_demo');
+        await user.type(noticeKeyField, API_KEY);
+        await user.click(screen.getByRole('button', { name: 'Try the same change again' }));
+        await waitFor(() => expect(configApply).toHaveBeenCalledTimes(2));
+      } else {
+        await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+      }
+      expect(committedSecretRef).toBeTruthy();
+
+      // Until a read started after commit succeeds, field and Save button are closed and Reload provider is present.
+      await waitFor(() => expect(postCommitHandles.length).toBeGreaterThan(0));
+      expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+      expect(
+        within(demoCard).queryByRole('button', { name: 'Save or Replace API key' })
+      ).not.toBeInTheDocument();
+      expect(within(demoCard).getByText(/Loading updated provider configuration/i)).toBeVisible();
+      expect(within(demoCard).getByRole('button', { name: 'Reload provider' })).toBeEnabled();
+      expect(providerApiKeySet).not.toHaveBeenCalled();
+
+      if (scenario === 'slow then failed then reloaded read after first commit') {
+        await act(async () => {
+          const handles = postCommitHandles.splice(0, postCommitHandles.length);
+          for (const handle of handles) handle.resolve('fail');
+        });
+        expect(
+          await within(demoCard).findByText(/Could not read the updated provider configuration/i)
+        ).toBeVisible();
+        expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(
+          within(demoCard).queryByRole('button', { name: 'Save or Replace API key' })
+        ).not.toBeInTheDocument();
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+
+        holdPostCommitReads = false;
+        await user.click(within(demoCard).getByRole('button', { name: 'Reload provider' }));
+      } else if (
+        scenario === 'cancelled post-commit read returning late cannot open card when reload fails'
+      ) {
+        // Settle any extra pre-click invalidation read from the previous query key, leaving only named read A pending.
+        await act(async () => {
+          await Promise.resolve();
+        });
+        const readA = postCommitHandles.at(-1)!;
+        const preClickExtras = postCommitHandles.filter((h) => h.id !== readA.id);
+        if (preClickExtras.length > 0) {
+          await act(async () => {
+            for (const extra of preClickExtras) extra.resolve('ok');
+          });
+        }
+        expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(within(demoCard).getByText(/Loading updated provider configuration/i)).toBeVisible();
+
+        // Record count at the Reload press and require a fresh read B strictly after the press.
+        const countBeforeReloadB = postCommitReadCount;
+        await user.click(within(demoCard).getByRole('button', { name: 'Reload provider' }));
+        await waitFor(() => expect(postCommitReadCount).toBe(countBeforeReloadB + 1));
+        const readB = postCommitHandles.at(-1)!;
+        expect(readB.id).toBeGreaterThan(readA.id);
+
+        // Resolve A by its own handle with keyed R2 while B is still pending: card must stay closed.
+        await act(async () => {
+          readA.resolve('ok');
+        });
+        expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(
+          within(demoCard).queryByRole('button', { name: 'Save or Replace API key' })
+        ).not.toBeInTheDocument();
+        expect(within(demoCard).getByText(/Loading updated provider configuration/i)).toBeVisible();
+        expect(configApply).toHaveBeenCalledTimes(1);
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+
+        // Fail B by its own handle: failure and Reload shown, card still closed.
+        await act(async () => {
+          readB.resolve('fail');
+        });
+        expect(
+          await within(demoCard).findByText(/Could not read the updated provider configuration/i)
+        ).toBeVisible();
+        expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(
+          within(demoCard).queryByRole('button', { name: 'Save or Replace API key' })
+        ).not.toBeInTheDocument();
+        expect(configApply).toHaveBeenCalledTimes(1);
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+
+        // Further Reload starts fresh read C (count rises again) and succeeds with R2.
+        const countBeforeReloadC = postCommitReadCount;
+        await user.click(within(demoCard).getByRole('button', { name: 'Reload provider' }));
+        await waitFor(() => expect(postCommitReadCount).toBe(countBeforeReloadC + 1));
+        const readC = postCommitHandles.at(-1)!;
+        expect(readC.id).toBeGreaterThan(readB.id);
+        await act(async () => {
+          readC.resolve('ok');
+        });
+      } else if (scenario === 'older keyless read started before commit ignored after commit') {
+        // Resolve the older keyless read that started before commit; it must be ignored.
+        await act(async () => {
+          releaseOlderRead?.();
+          releaseOlderRead = null;
+        });
+        expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(within(demoCard).getByText(/Loading updated provider configuration/i)).toBeVisible();
+        expect(configApply).toHaveBeenCalledTimes(1);
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+
+        // Now resolve the read started after commit with the new vault-key reference.
+        holdPostCommitReads = false;
+        await act(async () => {
+          const handles = postCommitHandles.splice(0, postCommitHandles.length);
+          for (const handle of handles) handle.resolve('ok');
+        });
+      } else {
+        holdPostCommitReads = false;
+        await act(async () => {
+          const handles = postCommitHandles.splice(0, postCommitHandles.length);
+          for (const handle of handles) handle.resolve('ok');
+        });
+      }
+
+      // After the post-commit read succeeds, the field opens for vault-key replacement and sends only on press.
+      const reopenedField = await within(demoCard).findByLabelText('Provider API key');
+      expect(reopenedField).toBeEnabled();
+      expect(reopenedField).toHaveValue('');
+      expect(providerApiKeySet).not.toHaveBeenCalled();
+
+      await user.type(reopenedField, rotatedKey);
+      expect(providerApiKeySet).not.toHaveBeenCalled();
+      await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
+      await waitFor(() => expect(providerApiKeySet).toHaveBeenCalledTimes(1));
+      expect(providerApiKeySet).toHaveBeenCalledWith({
+        providerId: 'provider_demo',
+        expectedSecretRef: committedSecretRef,
+        apiKey: rotatedKey,
+      });
+      expect(configApply).toHaveBeenCalledTimes(
+        scenario === 'confirmed repeat from notice finishes only after post-commit read' ? 2 : 1
+      );
+    }
+  );
+
+  it.each([
+    'models-only refresh keeps typed key and draft on same reference',
+    'other reference on refresh clears typed key and draft with notice and sends nothing',
+    'removed provider on refresh states removed with no key field',
+    'keyless foreign edit without client refresh conflicts on old revision, drops key, and offers Reload',
+    'ordinary keyless refresh keeps typed key until Save is pressed',
+  ] as const)(
+    'binds typed provider key edits to the shown reference across later refreshes (%s)',
+    async (scenario) => {
+      const user = userEvent.setup();
+      const providerKey: ConfigEntityKey = {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'provider',
+        instanceId: 'provider_demo',
+      };
+      const baseDoc = {
+        schemaVersion: 2,
+        id: 'provider_demo',
+        displayName: 'Demo provider',
+        kind: 'custom',
+        models: ['gpt-demo'],
+        defaultModel: 'gpt-demo',
+      };
+      const rev3 = `sha256:${'3'.repeat(64)}`;
+      const otherRef = 'vault://vault_019f0000-0000-7000-8000-000000000033';
+      let committedSecretRef: string | null = null;
+      let serverRevision: string = REV_PROVIDER;
+      let phase: 'initial' | 'after-commit' | 'later' = 'initial';
+
+      const configReadMock = withGateway(async (key) => {
+        if (phase === 'initial') {
+          return configRead(key, serverRevision, {
+            ...baseDoc,
+            credentialSource: { kind: 'none' },
+          });
+        }
+        if (phase === 'after-commit') {
+          return configRead(key, REV_2, {
+            ...baseDoc,
+            credentialSource: { kind: 'vault-key', secretRef: committedSecretRef! },
+          });
+        }
+        if (scenario === 'models-only refresh keeps typed key and draft on same reference') {
+          return configRead(key, rev3, {
+            ...baseDoc,
+            models: ['gpt-demo', 'gpt-next'],
+            credentialSource: { kind: 'vault-key', secretRef: committedSecretRef! },
+          });
+        }
+        if (
+          scenario ===
+          'other reference on refresh clears typed key and draft with notice and sends nothing'
+        ) {
+          return configRead(key, rev3, {
+            ...baseDoc,
+            credentialSource: { kind: 'vault-key', secretRef: otherRef },
+          });
+        }
+        if (scenario === 'removed provider on refresh states removed with no key field') {
+          return {
+            key,
+            targetGeneration: TARGET_GEN,
+            readSet: baseSet(rev3),
+            currentRevisionId: rev3,
+            selectedRevision: makeRevision(key, rev3, true),
+            document: null,
+          };
+        }
+        return configRead(key, serverRevision, {
+          ...baseDoc,
+          models: serverRevision === rev3 ? ['gpt-demo', 'gpt-foreign'] : ['gpt-demo'],
+          credentialSource: { kind: 'none' },
+        });
+      });
+
+      const configApply = vi
+        .fn()
+        .mockImplementation(
+          async (input: {
+            text?: string | null;
+            expectedReadSet?: { expectedRevision?: string | null };
+          }) => {
+            if (input.expectedReadSet?.expectedRevision !== serverRevision) {
+              throw new ApiCallError(409, 'The configuration revision changed.', {
+                code: 'config_revision_conflict',
+              });
+            }
+            const parsed = JSON.parse(input.text!) as {
+              credentialSource: { kind: 'vault-key'; secretRef: string };
+            };
+            committedSecretRef = parsed.credentialSource.secretRef;
+            serverRevision = REV_2;
+            phase = 'after-commit';
+            return configApplyResult(providerKey, REV_2);
+          }
+        );
+      const providerApiKeySet = vi
+        .fn()
+        .mockResolvedValue({ configured: true, providerId: 'provider_demo' });
+      const client = makeClient({
+        operations: {
+          'config.read': configReadMock,
+          'config.apply': configApply,
+          'vault.provider-api-key-set': providerApiKeySet,
+        },
+      });
+      const { queryClient } = renderScreen(client);
+      const demoCard = await screen.findByRole('region', { name: 'Demo provider' });
+      const invalidateProvider = () =>
+        act(async () => {
+          await queryClient.invalidateQueries({
+            queryKey: [...settingsKeys.aiInterface, 'provider-source', 'provider_demo'],
+          });
+        });
+
+      if (
+        scenario === 'ordinary keyless refresh keeps typed key until Save is pressed' ||
+        scenario ===
+          'keyless foreign edit without client refresh conflicts on old revision, drops key, and offers Reload'
+      ) {
+        const keyField = await within(demoCard).findByLabelText('Provider API key');
+        await user.type(keyField, API_KEY);
+
+        if (
+          scenario ===
+          'keyless foreign edit without client refresh conflicts on old revision, drops key, and offers Reload'
+        ) {
+          // Another administrator moves the server head to R3 with NO client read or invalidation.
+          serverRevision = rev3;
+          phase = 'later';
+        } else {
+          // Ordinary refresh returns the same R1 revision; typed key and draft stay.
+          await invalidateProvider();
+          expect(keyField).toHaveValue(API_KEY);
+        }
+        expect(configApply).not.toHaveBeenCalled();
+
+        await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
+        await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+        expect(configApply.mock.calls[0]![0].expectedReadSet).toEqual(baseSet(REV_PROVIDER));
+        expect(keyField).toHaveValue('');
+
+        if (
+          scenario ===
+          'keyless foreign edit without client refresh conflicts on old revision, drops key, and offers Reload'
+        ) {
+          expect(await within(demoCard).findByText(/source revision changed/i)).toBeVisible();
+          const reloadBtn = within(demoCard).getByRole('button', { name: 'Reload provider' });
+          expect(reloadBtn).toBeEnabled();
+          await user.click(reloadBtn);
+          await waitFor(() => expect(keyField).toBeEnabled());
+        } else {
+          expect(await within(demoCard).findByLabelText('Provider API key')).toBeEnabled();
+        }
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+        return;
+      }
+
+      // First commit gives the provider a Vault key and finishes via its post-commit read.
+      const initialField = await within(demoCard).findByLabelText('Provider API key');
+      await user.type(initialField, API_KEY);
+      await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
+      await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+      const keyField = await within(demoCard).findByLabelText('Provider API key');
+      expect(keyField).toHaveValue('');
+      expect(committedSecretRef).toBeTruthy();
+
+      const nextKey = ['replacement', 'key', 'value'].join('-');
+      await user.type(keyField, nextKey);
+      expect(providerApiKeySet).not.toHaveBeenCalled();
+
+      phase = 'later';
+      await invalidateProvider();
+
+      if (scenario === 'models-only refresh keeps typed key and draft on same reference') {
+        expect(keyField).toHaveValue(nextKey);
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+        await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
+        await waitFor(() => expect(providerApiKeySet).toHaveBeenCalledTimes(1));
+        expect(providerApiKeySet).toHaveBeenCalledWith({
+          providerId: 'provider_demo',
+          expectedSecretRef: committedSecretRef,
+          apiKey: nextKey,
+        });
+        expect(configApply).toHaveBeenCalledTimes(1);
+      } else if (
+        scenario ===
+        'other reference on refresh clears typed key and draft with notice and sends nothing'
+      ) {
+        await waitFor(() => expect(keyField).toHaveValue(''));
+        expect(
+          await within(demoCard).findByText(/API-key reference changed.*typed key was cleared/i)
+        ).toBeVisible();
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+        expect(configApply).toHaveBeenCalledTimes(1);
+
+        const freshKey = ['fresh', 'other', 'ref', 'key'].join('-');
+        await user.type(keyField, freshKey);
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+        await user.click(within(demoCard).getByRole('button', { name: 'Save or Replace API key' }));
+        await waitFor(() => expect(providerApiKeySet).toHaveBeenCalledTimes(1));
+        expect(providerApiKeySet).toHaveBeenCalledWith({
+          providerId: 'provider_demo',
+          expectedSecretRef: otherRef,
+          apiKey: freshKey,
+        });
+        expect(configApply).toHaveBeenCalledTimes(1);
+      } else {
+        expect(
+          await within(demoCard).findByText(/Provider provider_demo was removed/i)
+        ).toBeVisible();
+        expect(within(demoCard).queryByLabelText('Provider API key')).not.toBeInTheDocument();
+        expect(
+          within(demoCard).queryByRole('button', { name: 'Save or Replace API key' })
+        ).not.toBeInTheDocument();
+        expect(providerApiKeySet).not.toHaveBeenCalled();
+        expect(configApply).toHaveBeenCalledTimes(1);
+      }
+    }
+  );
+
+  it('recreates a previously removed key-backed provider profile using its observed removal revision and initialProviderApiKey', async () => {
+    const user = userEvent.setup();
+    const removedRev = `sha256:${'8'.repeat(64)}`;
+    const recreatedKey: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: 'removed-provider',
+    };
+    const configApply = vi.fn().mockResolvedValue(configApplyResult(recreatedKey, REV_2));
+    const client = makeClient({
+      operations: {
+        'config.read': withGateway(async (key) => {
+          if (key.kind === 'provider' && key.instanceId === 'removed-provider') {
+            return {
+              key,
+              targetGeneration: TARGET_GEN,
+              readSet: baseSet(removedRev),
+              currentRevisionId: removedRev,
+              selectedRevision: makeRevision(key, removedRev, true),
+              document: null,
+            };
+          }
+          return configRead(key, null, null);
+        }),
+        'config.apply': configApply,
+      },
+    });
+    renderScreen(client);
+
+    await user.click(await screen.findByText('Add a Provider profile manually'));
+    await user.type(screen.getByLabelText('Provider id'), 'removed-provider');
+    await user.type(screen.getByLabelText('Provider display name'), 'Recreated Provider');
+    await user.type(screen.getByLabelText('Vendor'), 'openrouter');
+    await user.type(screen.getByLabelText('Base URL'), 'https://openrouter.example/v1');
+    await user.type(screen.getByLabelText('Provider models'), 'openai/gpt-5.1');
+    await user.type(screen.getByLabelText('Default model'), 'openai/gpt-5.1');
+    const initialKeyInput = screen.getByLabelText('Initial API key');
+    await user.type(initialKeyInput, API_KEY);
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+
+    await waitFor(() => expect(configApply).toHaveBeenCalledTimes(1));
+    expect(initialKeyInput).toHaveValue('');
+    const sent = configApply.mock.calls[0]![0];
+    expect(sent).toMatchObject({
+      key: recreatedKey,
+      expectedReadSet: baseSet(removedRev),
+      remove: false,
+      initialProviderApiKey: API_KEY,
+    });
+    expect(JSON.parse(sent.text!).credentialSource).toEqual({
+      kind: 'vault-key',
+      secretRef: expect.stringMatching(
+        /^vault:\/\/vault_[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+      ),
+    });
+    expect(await screen.findByText(new RegExp(`Provider saved.*${REV_2}`))).toBeVisible();
   });
 
   it('surfaces non-blocking Worker model metadata warnings returned at Web route save', async () => {
@@ -2422,6 +3199,7 @@ describe('Gateway deployment-admin workflow', () => {
     await user.click(within(codex).getByRole('switch', { name: 'Use credits' }));
     await waitFor(() =>
       expect(updateCodexSettings).toHaveBeenCalledExactlyOnceWith({
+        expectedReadSet: baseSet(REV_1),
         subscriptionProviderId: 'openai-codex',
         accountSlotId: 'primary',
         settings: { codexUseCredits: true },
@@ -2958,6 +3736,7 @@ describe('Unified Gateway acceptance', () => {
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     await user.click(within(card).getByRole('button', { name: 'Remove account' }));
     expect(client.operations['provider-subscription.account-delete']).toHaveBeenCalledWith({
+      expectedReadSet: baseSet(REV_1),
       subscriptionProviderId: 'openai-codex',
       accountSlotId: 'primary',
     });
@@ -3082,7 +3861,7 @@ describe('Unified Gateway acceptance', () => {
         }),
       },
     });
-    const firstRender = renderScreen(client);
+    const { remountInSameSession } = renderScreen(client);
     const idField = await screen.findByLabelText('Setup Provider id');
     const slotField = screen.getByLabelText('Setup account slot');
     const modelsField = screen.getByLabelText('Setup models');
@@ -3113,7 +3892,7 @@ describe('Unified Gateway acceptance', () => {
     expect(screen.getByText(`Profile saved revision: ${REV_2}`)).toBeInTheDocument();
     expect(screen.getByText('Device login: not started')).toBeInTheDocument();
     expect(screen.getByText(/account card.*sign in if needed/i)).toBeVisible();
-    expect(apply.mock.calls[1]?.[0]?.expectedRevisionId).toBe(removedRev);
+    expect(apply.mock.calls[1]?.[0]?.expectedReadSet).toEqual(baseSet(removedRev));
     expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
     expect(client.operations['provider-subscription.account-status']).not.toHaveBeenCalledWith(
       expect.objectContaining({ accountSlotId: 'secondary' })
@@ -3148,26 +3927,6 @@ describe('Unified Gateway acceptance', () => {
     // codex-pending on retained slot primary is refused BEFORE slot creation, and repeating
     // codex-pending from the notice above commits it without launching login for primary.
     pendingHeadMode = 'absent';
-    const remountInSameSession = () => {
-      firstRender.rerender(
-        <QueryClientProvider client={firstRender.queryClient}>
-          <CoreClientProvider client={client}>
-            <MemoryRouter>
-              <div>other page</div>
-            </MemoryRouter>
-          </CoreClientProvider>
-        </QueryClientProvider>
-      );
-      firstRender.rerender(
-        <QueryClientProvider client={firstRender.queryClient}>
-          <CoreClientProvider client={client}>
-            <MemoryRouter>
-              <AiInterfaceScreen />
-            </MemoryRouter>
-          </CoreClientProvider>
-        </QueryClientProvider>
-      );
-    };
     remountInSameSession();
     await user.type(await screen.findByLabelText('Setup Provider id'), 'codex-pending');
     await user.click(screen.getByRole('switch', { name: 'Use a retained account slot' }));
@@ -3405,8 +4164,7 @@ describe('Unified Gateway acceptance', () => {
         expect(apply).toHaveBeenCalledWith(
           expect.objectContaining({
             key: providerKey,
-            targetGeneration: TARGET_GEN,
-            expectedRevisionId: REV_PROVIDER,
+            expectedReadSet: baseSet(REV_PROVIDER),
             text: null,
             remove: true,
             expectedProviderKey: {
@@ -3476,7 +4234,7 @@ describe('Unified Gateway acceptance', () => {
     await waitFor(() => expect(apply).toHaveBeenCalled());
     const request = apply.mock.calls[0]![0];
     expect(request.key).toEqual(catalogKey);
-    expect(request.expectedRevisionId).toBeNull();
+    expect(request.expectedReadSet).toEqual(baseSet(null));
     expect(request.text).toContain('"gpt-demo"');
     expect(request.text).toContain('"input": 0');
     expect(client.operations['config.validate']).toHaveBeenCalledBefore(apply);
@@ -3500,8 +4258,9 @@ describe('Gateway save feedback during verification', () => {
         return PROVIDERS;
       });
     const client = makeClient({ listProviders, operations });
-    renderScreen(client);
+    const { queryClient } = renderScreen(client);
     return {
+      queryClient,
       user: userEvent.setup(),
       listProviders,
       resume,
@@ -3517,11 +4276,25 @@ describe('Gateway save feedback during verification', () => {
     };
   }
 
+  function setupRefusedApply(operations: Record<string, unknown> = {}) {
+    const apply = vi.fn();
+    const page = setup({ ...operations, 'config.apply': apply });
+    apply.mockImplementation(
+      deniedCommands(page.queryClient, new ApiCallError(403, 'private diagnostic'))['config.apply']
+    );
+    return { ...page, apply };
+  }
+
   it.each([401, 403])(
     'reports a rejected key save after HTTP %s without retaining or resending the value',
     async (status) => {
-      const save = vi.fn().mockRejectedValue(new ApiCallError(status, 'private diagnostic'));
-      const { user, verify } = setup({ 'vault.provider-api-key-set': save });
+      const save = vi.fn();
+      const { user, verify, queryClient } = setup({ 'vault.provider-api-key-set': save });
+      save.mockImplementation(
+        deniedCommands(queryClient, new ApiCallError(status, 'private diagnostic'))[
+          'vault.provider-api-key-set'
+        ]
+      );
       const input = await screen.findByLabelText('Provider API key');
       await user.type(input, 'synthetic-input');
       await user.click(screen.getByRole('button', { name: 'Save or Replace API key' }));
@@ -3539,12 +4312,10 @@ describe('Gateway save feedback during verification', () => {
   );
 
   it('reserves a key submission before another press can reuse the same input', async () => {
-    let refuse!: (error: Error) => void;
-    const pending = new Promise<never>((_, reject) => {
-      refuse = reject;
-    });
-    const save = vi.fn().mockReturnValue(pending);
-    const { user, verify } = setup({ 'vault.provider-api-key-set': save });
+    const { promise, resolve: refuse } = deferred<ApiCallError>();
+    const save = vi.fn();
+    const { user, verify, queryClient } = setup({ 'vault.provider-api-key-set': save });
+    save.mockImplementation(deniedCommands(queryClient, promise)['vault.provider-api-key-set']);
     await user.type(await screen.findByLabelText('Provider API key'), 'synthetic-input');
     const button = screen.getByRole('button', { name: 'Save or Replace API key' });
     await act(async () => {
@@ -3559,12 +4330,9 @@ describe('Gateway save feedback during verification', () => {
   });
 
   it('restores each refused save to its own Provider row after one verification', async () => {
-    let refuse!: (error: Error) => void;
-    const pending = new Promise<never>((_, reject) => {
-      refuse = reject;
-    });
-    const save = vi.fn().mockReturnValue(pending);
-    const { user, listProviders, resume } = setup({
+    const { promise, resolve: refuse } = deferred<ApiCallError>();
+    const save = vi.fn();
+    const { user, listProviders, resume, queryClient } = setup({
       'vault.provider-api-key-set': save,
       'diagnostics.app': vi.fn().mockResolvedValue({
         ...DIAGNOSTICS,
@@ -3577,6 +4345,7 @@ describe('Gateway save feedback during verification', () => {
         },
       }),
     });
+    save.mockImplementation(deniedCommands(queryClient, promise)['vault.provider-api-key-set']);
     const rows = ['Demo provider', 'Second'];
     for (const name of rows) {
       const row = within(await screen.findByRole('region', { name }));
@@ -3615,8 +4384,7 @@ describe('Gateway save feedback during verification', () => {
       kind: 'gateway',
       instanceId: 'default',
     };
-    const apply = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
-    const { user, verify } = setup({
+    const { user, verify, apply } = setupRefusedApply({
       'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
       'config.read': vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) =>
         key.kind === 'gateway'
@@ -3627,7 +4395,6 @@ describe('Gateway save feedback during verification', () => {
             })
           : defaultProviderRead(key)
       ),
-      'config.apply': apply,
     });
     await user.click(await screen.findByRole('button', { name: 'Edit route' }));
     const routes = await screen.findByLabelText('Ordered routes JSON');
@@ -3655,8 +4422,7 @@ describe('Gateway save feedback during verification', () => {
       kind: 'gateway',
       instanceId: 'default',
     };
-    const apply = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
-    const { user, verify } = setup({
+    const { user, verify, apply } = setupRefusedApply({
       'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
       'config.read': vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) =>
         key.kind === 'gateway'
@@ -3667,7 +4433,6 @@ describe('Gateway save feedback during verification', () => {
             })
           : defaultProviderRead(key)
       ),
-      'config.apply': apply,
     });
     await user.click(await screen.findByRole('button', { name: /Title model/ }));
     await user.click(await screen.findByRole('option', { name: 'Tier' }));
@@ -3723,15 +4488,13 @@ describe('Gateway save feedback during verification', () => {
     expect(save).toBeEnabled();
     await user.click(save);
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
-    expect(apply.mock.calls[1]?.[0].expectedRevisionId).toBe(REV_2);
+    expect(apply.mock.calls[1]?.[0].expectedReadSet).toEqual(baseSet(REV_2));
     expect(JSON.parse(apply.mock.calls[1]?.[0].text)).not.toHaveProperty('titleLogicalModelId');
   });
 
   it('shows a refused removal on the original provider after verification', async () => {
-    const apply = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
-    const { user, verify } = setup({
+    const { user, verify, apply } = setupRefusedApply({
       'diagnostics.app': vi.fn().mockResolvedValue(GATEWAY_DIAGNOSTICS),
-      'config.apply': apply,
     });
     const card = await screen.findByRole('region', { name: 'Demo provider' });
     vi.spyOn(window, 'confirm').mockReturnValue(true);
@@ -3744,8 +4507,7 @@ describe('Gateway save feedback during verification', () => {
   });
 
   it('keeps an unsaved provider draft after its creation is refused', async () => {
-    const apply = vi.fn().mockRejectedValue(new ApiCallError(403, 'private diagnostic'));
-    const { user, verify } = setup({ 'config.apply': apply });
+    const { user, verify, apply } = setupRefusedApply();
     await user.click(await screen.findByText('Add a Provider profile manually'));
     await user.type(screen.getByLabelText('Provider id'), 'sample');
     await user.type(screen.getByLabelText('Provider display name'), 'Sample provider');
@@ -3849,7 +4611,7 @@ describe('Authored Gateway settings (A-STO-43, DESIGN §9.12)', () => {
       const request = apply.mock.calls[0]![0];
       expect(request).toMatchObject({
         key: gatewayKey,
-        expectedRevisionId: REV_1,
+        expectedReadSet: baseSet(REV_1),
       });
       expect(JSON.parse(request.text)).toEqual(expected);
     }
@@ -3947,7 +4709,7 @@ describe('Authored Gateway settings (A-STO-43, DESIGN §9.12)', () => {
       await user.click(save);
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
       const request = apply.mock.calls[0]![0];
-      expect(request.expectedRevisionId).toBe(REV_1);
+      expect(request.expectedReadSet).toEqual(baseSet(REV_1));
       expect(JSON.parse(request.text)).toEqual(
         authored ? original : { ...original, titleLogicalModelId: 'off' }
       );
@@ -4026,8 +4788,7 @@ describe('Gateway dependency and routing completion', () => {
       const request = apply.mock.calls[0]![0];
       expect(request).toMatchObject({
         key: gatewayKey,
-        expectedRevisionId: REV_1,
-        targetGeneration: TARGET_GEN,
+        expectedReadSet: baseSet(REV_1),
       });
       expect(JSON.parse(request.text).logicalModels[0]).toMatchObject({
         routes: edited,
@@ -4174,7 +4935,7 @@ describe('Gateway dependency and routing completion', () => {
     await waitFor(() => expect(apply).toHaveBeenCalled());
     expect(apply.mock.calls[0]![0]).toMatchObject({
       key: presetKey,
-      expectedRevisionId: REV_1,
+      expectedReadSet: baseSet(REV_1),
     });
     const savedPreset = JSON.parse(apply.mock.calls[0]![0].text);
     expect(savedPreset.tiers.core).toEqual([
@@ -4225,6 +4986,7 @@ describe('Gateway dependency and routing completion', () => {
             return {
               key: presetKey,
               targetGeneration: TARGET_GEN,
+              readSet: baseSet(headRevisionId),
               currentRevisionId: headRevisionId,
               selectedRevision: {
                 key: presetKey,
@@ -4255,8 +5017,7 @@ describe('Gateway dependency and routing completion', () => {
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
       expect(apply.mock.calls[0]![0]).toMatchObject({
         key: presetKey,
-        targetGeneration: TARGET_GEN,
-        expectedRevisionId: headRevisionId,
+        expectedReadSet: baseSet(headRevisionId),
         remove: false,
       });
       expect(JSON.parse(apply.mock.calls[0]![0].text).tiers.core).toEqual([
@@ -4450,11 +5211,11 @@ describe('Gateway dependency and routing completion', () => {
         expect(readPreset).toHaveBeenCalledTimes(observation === 'automatic read' ? 2 : 3)
       );
       expect(apply).toHaveBeenCalledTimes(1);
-      expect(apply.mock.calls[0]![0].expectedRevisionId).toBe(revA);
+      expect(apply.mock.calls[0]![0].expectedReadSet).toEqual(baseSet(revA));
       expect(JSON.parse(apply.mock.calls[0]![0].text).tiers.core).toEqual([backup, first]);
       await waitFor(() => expect(screen.getByRole('dialog')).toHaveTextContent(revC));
       await user.click(save());
-      expect(apply.mock.calls.map(([request]) => request.expectedRevisionId)).toEqual([revA]);
+      expect(apply.mock.calls.map(([request]) => request.expectedReadSet)).toEqual([baseSet(revA)]);
       expect(save()).toBeDisabled();
       expect(screen.getByLabelText('Provider, Primary')).toHaveValue(backup.provider);
       expect(screen.getByLabelText('Model, Primary')).toHaveValue(backup.model);
@@ -4473,7 +5234,7 @@ describe('Gateway dependency and routing completion', () => {
       await user.click(save());
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
       const saved = apply.mock.calls[1]![0];
-      expect(saved.expectedRevisionId).toBe(revC);
+      expect(saved.expectedReadSet).toEqual(baseSet(revC));
       expect(JSON.parse(saved.text).tiers).toEqual({
         core: [{ ...other, model: 'gemini-4-neon' }],
         pro: [backup],
@@ -4525,7 +5286,7 @@ describe('Gateway dependency and routing completion', () => {
     readCatalog.mockResolvedValue(source(readRev2, 350000));
     await user.click(save());
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
-    expect(apply.mock.calls[0]![0].expectedRevisionId).toBe(readRev1);
+    expect(apply.mock.calls[0]![0].expectedReadSet).toEqual(baseSet(readRev1));
     expect(JSON.parse(apply.mock.calls[0]![0].text).providers).toEqual({
       openai: { models: { 'gpt-demo': JSON.parse(draft) } },
       other: { models: { 'other-model': { limit: { context: 150000 } } } },
@@ -4548,7 +5309,7 @@ describe('Gateway dependency and routing completion', () => {
     await user.paste('{"reasoning":false}');
     await user.click(save());
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
-    expect(apply.mock.calls[1]![0].expectedRevisionId).toBe(readRev2);
+    expect(apply.mock.calls[1]![0].expectedReadSet).toEqual(baseSet(readRev2));
     expect(JSON.parse(apply.mock.calls[1]![0].text).providers).toEqual({
       openai: { models: { 'gpt-demo': { reasoning: false } } },
       other: { models: { 'other-model': { limit: { context: 350000 } } } },
@@ -4617,7 +5378,7 @@ describe('Gateway dependency and routing completion', () => {
     await user.click(save);
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
     const submitted = apply.mock.calls[0]![0];
-    expect(submitted.expectedRevisionId).toBe(REV_1);
+    expect(submitted.expectedReadSet).toEqual(baseSet(REV_1));
     expect(JSON.parse(submitted.text)).toEqual({
       schemaVersion: 1,
       requiredFeatures: ['openkit.gateway-routing.v1'],
@@ -4703,7 +5464,7 @@ describe('Gateway dependency and routing completion', () => {
       await user.click(save());
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
       const saved = apply.mock.calls[0]![0];
-      expect(saved.expectedRevisionId).toBe(REV_2);
+      expect(saved.expectedReadSet).toEqual(baseSet(REV_2));
       const expected = structuredClone(source(REV_2, 'replacement').document!);
       (routing
         ? (expected.logicalModels as Array<{ routes: unknown }>)[0]!
@@ -5022,6 +5783,7 @@ describe('Round 2 Gateway dependency recovery', () => {
     expect(within(absentCard).getByRole('button', { name: 'Remove Provider' })).toBeEnabled();
     expect(within(absentCard).getByRole('button', { name: 'Retry account slots' })).toBeEnabled();
     expect(deleteAccount).toHaveBeenCalledExactlyOnceWith({
+      expectedReadSet: baseSet(REV_1),
       subscriptionProviderId: 'openai-codex',
       accountSlotId: 'primary',
     });
@@ -5091,4 +5853,28 @@ describe('Round 2 Gateway dependency recovery', () => {
     expect(screen.queryByText(invitation)).not.toBeInTheDocument();
     expect(screen.queryByText(/No model is chosen/)).not.toBeInTheDocument();
   });
+});
+
+it.each([
+  [
+    'account-quota',
+    'Refresh quota',
+    'provider_subscription_provider_unanswered',
+    'The provider did not answer. Wait and try later.',
+  ],
+  [
+    'account-use-reset',
+    'Use reset',
+    'provider_subscription_quota_unanswered',
+    'The quota service did not answer. No reset was used.',
+  ],
+] as const)('explains the confirmed refusal of %s', async (operation, label, code, reason) => {
+  const user = userEvent.setup();
+  const failed = vi.fn().mockRejectedValue(await coreFailure(503, code, reason));
+  renderScreen(
+    makeConnectedClient({ operations: { [`provider-subscription.${operation}`]: failed } })
+  );
+  const card = within(await screen.findByRole('region', { name: 'OpenAI Codex' }));
+  await user.click(await card.findByRole('button', { name: label }));
+  expect(await card.findByText(reason)).toBeVisible();
 });

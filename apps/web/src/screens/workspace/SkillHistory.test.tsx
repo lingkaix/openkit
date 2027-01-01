@@ -8,6 +8,11 @@ import { CoreClientProvider } from '../../app/core-client';
 import { SkillHistory } from './SkillHistory';
 
 const workspaceId = allocateEntityId('ws');
+const listSet = {
+  expectedRevision: `sha256:${'7'.repeat(64)}`,
+  targetGeneration: `sha256:${'f'.repeat(64)}`,
+  dependencies: [],
+};
 const digest = `sha256:${'a'.repeat(64)}`;
 const olderDigest = `sha256:${'b'.repeat(64)}`;
 const version = {
@@ -55,7 +60,12 @@ function fixture(
   render(
     <QueryClientProvider client={queryClient}>
       <CoreClientProvider client={client}>
-        <SkillHistory workspaceId={workspaceId} skillId="research" revision={7} blocked={blocked} />
+        <SkillHistory
+          workspaceId={workspaceId}
+          skillId="research"
+          readSet={listSet}
+          blocked={blocked}
+        />
       </CoreClientProvider>
     </QueryClientProvider>
   );
@@ -98,7 +108,7 @@ describe('Skill retained history', () => {
       expect(operations['catalog.skill-remove']).toHaveBeenCalledWith({
         workspaceId,
         skillId: 'research',
-        expectedRevision: 7,
+        expectedReadSet: { ...listSet },
         requestId: expect.any(String),
       })
     );
@@ -110,7 +120,7 @@ describe('Skill retained history', () => {
         workspaceId,
         skillId: 'research',
         digest,
-        expectedRevision: 7,
+        expectedReadSet: { ...listSet },
         requestId: expect.any(String),
       })
     );

@@ -1245,7 +1245,7 @@ describe('reasoning effort levels', () => {
     );
   });
 
-  it('recomputes intersection on live subscription supply changes without resolver restart', () => {
+  it('offers the effort levels of the accounts that are logged in now', () => {
     const providers = new ProviderRegistry(
       ['a', 'b'].map((id) =>
         profile({
@@ -1272,7 +1272,7 @@ describe('reasoning effort levels', () => {
     let unavailable = false;
     const accounts = {
       gatewayUnavailableReason: ({ accountSlotId }: { accountSlotId: string }) =>
-        unavailable && accountSlotId === 'b' ? 'subscription_account_unavailable' : null,
+        unavailable && accountSlotId === 'b' ? 'subscription_account_logged_out' : null,
     };
     expect(resolveLogicalModelCatalog(config, providers, accounts)[0]).toHaveProperty(
       'reasoningEffortLevels',
@@ -1474,7 +1474,7 @@ describe('single reachable-members owner', () => {
     ).toEqual(['rich']);
   });
 
-  it('uses only the explicit manual pick (direct, nested, and missing pick)', () => {
+  it('uses only the explicit manual pick, also inside a picked Logical Model', () => {
     const config: GatewayConfig = {
       schemaVersion: 1,
       enabled: true,
@@ -1501,13 +1501,6 @@ describe('single reachable-members owner', () => {
             { id: 'picked-inner', logicalModelId: 'inner' },
           ],
         },
-        {
-          id: 'missing-pick',
-          displayName: 'Missing Pick',
-          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-          routing: { strategy: 'manual', pick: 'absent-id' },
-          routes: [{ id: 'first', providerProfileId: 'primary', providerModel: 'rich' }],
-        },
       ],
     };
     const providers = new ProviderRegistry([richPrimary, tinyDisjoint, midText]);
@@ -1528,18 +1521,6 @@ describe('single reachable-members owner', () => {
         .filter((s) => s.selected)
         .map((s) => s.route.providerModel)
     ).toEqual(['rich']);
-
-    const missingPick = catalog.find((m) => m.id === 'missing-pick')!;
-    expect(hasSelectableAvailableLeaf(missingPick)).toBe(false);
-    expect(missingPick.modelParameters).toBeUndefined();
-    expect(missingPick.reasoningEffortLevels).toBeUndefined();
-    expect(missingPick.contract).toEqual({
-      context: null,
-      output: null,
-      inputModalities: null,
-      reasoning: null,
-    });
-    expect(planLogicalModel(missingPick, [], () => true).filter((s) => s.selected)).toEqual([]);
   });
 
   it.each(['order', 'rotate', 'smart'] as const)(

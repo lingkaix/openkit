@@ -236,8 +236,10 @@ describe('published operations deny by default', () => {
 
   it('refuses every change through a read-only credential of the Workspace owner', async () => {
     // A-IDN-5, A-POL-79: the credential restricts its owner, whatever the owner may do.
-    for (const { operation, input, marker } of content)
-      expect(ok(await core.call(operation, input, readOnly)) && marker).toBeTruthy();
+    for (const { name, operation, input, marker } of content) {
+      const { status, raw } = await core.call(operation, input, readOnly);
+      expect([status, raw.includes(marker)], name).toEqual([200, true]);
+    }
     const operations = PUBLISHED_OPERATIONS.filter(
       (operation) => namesWorkspace(operation) && CATALOG[operation.id]?.mutating
     );

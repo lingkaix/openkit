@@ -13,10 +13,7 @@ import {
 } from '../bootstrap/readiness.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
 import { OperationError } from '../operation-error.js';
-import {
-  readAdmittedPolicyDocumentOffMain,
-  resolveLoadedServerPolicy,
-} from '../policy/admitted-document.js';
+import { resolveLoadedServerPolicy } from '../policy/admitted-document.js';
 import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -28,10 +25,6 @@ import {
   fileWorkerSwapWorkspaceRestoreRoots,
   fileWorkerVerifyPlacedWorkspaceRestore,
 } from '../storage/file-worker-client.js';
-import type {
-  FileWorkerKeptWorkspace,
-  FileWorkerRestoredWorkspaceSqlConfigResult,
-} from '../storage/file-worker-protocol.js';
 import { workspaceRestoreSlotDir } from '../storage/fs-layout.js';
 import {
   CORE_CALLER,
@@ -46,6 +39,10 @@ import {
   workspaceRestoreW7OriginalKey,
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
+import type {
+  FileWorkerKeptWorkspace,
+  FileWorkerRestoredWorkspaceSqlConfigResult,
+} from './file-operations.js';
 import type { RestoreServerAuthority } from './workspace-restore-inventory.js';
 
 /**
@@ -93,14 +90,11 @@ export async function admittedServerPolicyWithHead(
     signal?.throwIfAborted();
     const loaded = resolveLoadedServerPolicy(dataRoot);
     if (loaded?.invalidError) return { document: { unreadable: true }, headRevisionId: null };
-    const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER).catch(() => null);
+    const active = await readActiveServerPolicyOffMain(dataRoot, CORE_CALLER);
     signal?.throwIfAborted();
-    if (active?.initialized && active.headRevisionId && active.document) {
-      return { document: active.document, headRevisionId: active.headRevisionId };
-    }
-    const document = await readAdmittedPolicyDocumentOffMain(dataRoot);
-    signal?.throwIfAborted();
-    return { document, headRevisionId: null };
+    return active.initialized && active.headRevisionId && active.document
+      ? { document: active.document, headRevisionId: active.headRevisionId }
+      : { document: { unreadable: true }, headRevisionId: null };
   } catch (error) {
     if (signal?.aborted) throw error;
     return { document: { unreadable: true }, headRevisionId: null };

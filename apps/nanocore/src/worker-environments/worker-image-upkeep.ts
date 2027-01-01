@@ -125,7 +125,7 @@ export function createWorkerImageUpkeep(input: Upkeep) {
         history,
         authorize: async (requested) => {
           signal.throwIfAborted();
-          return currentWorkerMaintenance({ dataRoot, runtimeConfig }, agent.id, requested);
+          return currentWorkerMaintenance({ dataRoot }, agent.id, requested);
         },
         selected: async () => {
           const live = current(agent);
@@ -214,7 +214,10 @@ export function createWorkerImageUpkeep(input: Upkeep) {
             { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: agent.id },
             selected.document,
             false,
-            { revisionId: selected.revisionId, documentDigest: selected.documentDigest }
+            {
+              revisionId: selected.readSet.expectedRevision,
+              documentDigest: selected.documentDigest,
+            }
           );
           return true;
         },

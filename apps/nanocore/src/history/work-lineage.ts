@@ -143,6 +143,8 @@ export const LocalCascadeAffectedSummarySchema = z
     totalAffectedCount: z.number().int().nonnegative(),
     runningCount: z.number().int().nonnegative(),
     hasRunningDescendants: z.boolean(),
+    enabledAutomationCount: z.number().int().nonnegative().optional(),
+    connectedChannelCount: z.number().int().nonnegative().optional(),
     hiddenWorkNotice: z.string().min(1).optional(),
   })
   .strict();
@@ -159,6 +161,7 @@ const LocalCascadePreviewResponseSchema = z
 
 const CascadePreviewOpInputSchema = LocalCascadePreviewRequestSchema.extend({
   caller: z.unknown().transform(parseStorageCaller),
+  connectedChannelIds: z.array(z.string().min(1)).nullable().optional(),
 }).strict();
 
 type CascadePreviewOpInput = z.output<typeof CascadePreviewOpInputSchema>;
@@ -198,7 +201,8 @@ export interface UnfilteredCascadePlan {
  */
 export function planUnfilteredCascadeInTx(
   tx: StorageReadTx,
-  input: CascadePreviewRequest
+  input: CascadePreviewRequest,
+  options?: { readonly connectedChannelIds?: readonly string[] | null | undefined }
 ): UnfilteredCascadePlan {
   const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
   const reader = { tx, owner, contentRoot: null };
@@ -487,6 +491,21 @@ export function planUnfilteredCascadeInTx(
     workers.length +
     pendingRequests.length;
 
+  const isWorkspaceAction =
+    input.action === 'workspace.archive' || input.action === 'workspace.delete';
+  let enabledAutomationIds: readonly string[] = [];
+  const connectedChannelIds: readonly string[] | null = isWorkspaceAction
+    ? (options?.connectedChannelIds ?? null)
+    : null;
+  if (isWorkspaceAction) {
+    enabledAutomationIds = tx
+      .all<{ readonly id: string }>(
+        `SELECT id FROM recurring_schedules WHERE workspace_id = ? AND status = 'active' ORDER BY id`,
+        input.workspaceId
+      )
+      .map((row) => row.id);
+  }
+
   const affected: CascadeAffectedSummary = {
     goals,
     cards,
@@ -498,8 +517,20 @@ export function planUnfilteredCascadeInTx(
     totalAffectedCount,
     runningCount,
     hasRunningDescendants,
+    ...(isWorkspaceAction
+      ? {
+          enabledAutomationCount: enabledAutomationIds.length,
+          ...(connectedChannelIds !== null
+            ? { connectedChannelCount: connectedChannelIds.length }
+            : {}),
+        }
+      : {}),
   };
-  const confirmationDigest = computeCascadeConfirmationDigest(input.action, affected);
+  const confirmationDigest = computeCascadeConfirmationDigest(
+    input.action,
+    affected,
+    isWorkspaceAction ? { enabledAutomationIds, connectedChannelIds } : undefined
+  );
   const confirmationRequired =
     input.action === 'workspace.delete'
       ? true
@@ -611,6 +642,12 @@ export function projectCascadeForCaller(
     totalAffectedCount,
     runningCount,
     hasRunningDescendants: full.hasRunningDescendants,
+    ...(full.enabledAutomationCount !== undefined
+      ? { enabledAutomationCount: full.enabledAutomationCount }
+      : {}),
+    ...(full.connectedChannelCount !== undefined
+      ? { connectedChannelCount: full.connectedChannelCount }
+      : {}),
     ...(hasHiddenWork ? { hiddenWorkNotice: HIDDEN_CASCADE_WORK_NOTICE } : {}),
   };
 
@@ -631,7 +668,8 @@ export function projectCascadeForCaller(
 export function planAndProjectCascadeInTx(
   tx: StorageReadTx,
   input: CascadePreviewRequest,
-  caller: StorageCaller
+  caller: StorageCaller,
+  options?: { readonly connectedChannelIds?: readonly string[] | null | undefined }
 ): CascadePreviewResponse {
   const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
   if (input.action === 'goal.cancel' || input.action === 'goal.card.cancel') {
@@ -651,7 +689,7 @@ export function planAndProjectCascadeInTx(
     }
   }
 
-  const plan = planUnfilteredCascadeInTx(tx, input);
+  const plan = planUnfilteredCascadeInTx(tx, input, options);
   return projectCascadeForCaller(tx, input.workspaceId, plan, caller);
 }
 
@@ -818,8 +856,8 @@ export const workLineageOperations = defineOwnerStorageOperations('History', {
     authorize: (ctx: StorageReadContext, input: CascadePreviewOpInput) =>
       authorizeWorkspaceCaller(ctx, input.workspaceId, input.caller),
     handler: (ctx: StorageReadContext, input: CascadePreviewOpInput) => {
-      const { caller, ...request } = input;
-      return planAndProjectCascadeInTx(ctx.tx, request, caller);
+      const { caller, connectedChannelIds, ...request } = input;
+      return planAndProjectCascadeInTx(ctx.tx, request, caller, { connectedChannelIds });
     },
   },
   listTurnOutcomes: {
@@ -910,7 +948,8 @@ export async function previewCascadeImpact(
   dataRoot: string,
   input: CascadePreviewRequest,
   caller: StorageCaller,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  options?: { readonly connectedChannelIds?: readonly string[] | null | undefined }
 ): Promise<CascadePreviewResponse> {
   const target = await workspaceTarget(dataRoot, input.workspaceId, {
     access: 'read',
@@ -919,7 +958,16 @@ export async function previewCascadeImpact(
   return getCoreStorageClient(dataRoot).read(
     target,
     workLineageOperations.ops.previewCascade,
-    { ...input, caller },
+    {
+      ...input,
+      caller,
+      ...(options?.connectedChannelIds !== undefined
+        ? {
+            connectedChannelIds:
+              options.connectedChannelIds === null ? null : [...options.connectedChannelIds],
+          }
+        : {}),
+    },
     { signal }
   );
 }
@@ -930,9 +978,14 @@ export async function previewCascadeImpact(
  */
 export function computeCascadeConfirmationDigest(
   action: CascadeAction,
-  affected: CascadeAffectedSummary
+  affected: CascadeAffectedSummary,
+  workspaceBindings?: {
+    readonly enabledAutomationIds: readonly string[];
+    readonly connectedChannelIds: readonly string[] | null;
+  }
 ): string {
   const sorted = (values: readonly string[]) => [...new Set(values)].sort();
+  const isWorkspaceAction = action === 'workspace.archive' || action === 'workspace.delete';
   return `sha256:${sha256CanonicalJson({
     action,
     goalIds: sorted(affected.goals.map((g) => g.goalId)),
@@ -943,6 +996,16 @@ export function computeCascadeConfirmationDigest(
       affected.workers.map((w) => `${w.role}:${w.threadId}:${w.turnId ?? ''}:${w.workerId}`)
     ),
     requestIds: sorted(affected.pendingRequests.map((r) => r.requestId)),
+    ...(isWorkspaceAction
+      ? {
+          enabledAutomationIds: sorted(workspaceBindings?.enabledAutomationIds ?? []),
+          connectedChannelIds:
+            workspaceBindings?.connectedChannelIds === null ||
+            workspaceBindings?.connectedChannelIds === undefined
+              ? 'unavailable'
+              : sorted(workspaceBindings.connectedChannelIds),
+        }
+      : {}),
   })}`;
 }
 
@@ -980,7 +1043,9 @@ export function formatCascadeConfirmationRefusal(input: {
   const impact = parts.join(' ');
   const message =
     action === 'workspace.archive'
-      ? `Cannot archive Workspace yet: ${impact} Stop that running work first and archive then.`
+      ? affected.runningCount === 0 && !affected.hiddenWorkNotice
+        ? 'Workspace Automations or Channels changed since the preview. Review the updated summary and confirm again.'
+        : `Cannot archive Workspace yet: ${impact} Stop that running work first and archive then.`
       : isModelCaller
         ? `Refused ${action}: ${impact} Ask the person to confirm in OpenKit.`
         : `Confirmation required before ${action}: ${impact} Confirm in OpenKit to proceed.`;

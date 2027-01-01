@@ -6,7 +6,7 @@ import {
   JudgementRecordSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const [accept, reject, , , rate] = JudgementRecordSchema.options;
 const serverFields = {
@@ -50,36 +50,28 @@ const credentials = [
 ] as const;
 
 /** Exact human judgements and the existing Material correction effect use ordinary Workspace admission. */
-export const EVALUATION_JUDGEMENT_OPERATION_DEFINITIONS = {
+export const EVALUATION_JUDGEMENT_OPERATION_DEFINITIONS = defineApiOperations({
   'evaluation.judgement-add': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 201,
     description: 'Record an attributable human assessment of an exact output or candidate set.',
     inputSchema: RecordEvaluationJudgementRequestSchema,
     outputSchema: RecordEvaluationJudgementResponseSchema,
     credentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'workspace.write',
-    mutating: true,
   },
   'material.range-correct': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 201,
     description: 'Apply or reject one replacement on an exact original Material revision range.',
     inputSchema: CorrectMaterialRangeRequestSchema,
     outputSchema: RecordEvaluationJudgementResponseSchema,
     credentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'workspace.write',
-    mutating: true,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});
 
 /** Caller-authored assessment of an exact retained target. */
 export type RecordEvaluationJudgementRequest = z.infer<

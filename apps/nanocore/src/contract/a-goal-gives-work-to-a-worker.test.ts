@@ -1,9 +1,19 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
-import { setTimeout } from 'node:timers/promises';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { allocateEntityId } from '@openkit/protocol';
+import { type HostObjectStatus, NANOHOST_OBJECT_EXCHANGE_PATH } from '@openkit/worker-protocol';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
+import { readSandboxTokenFenceOffMain } from '../runtime/execution-turn-storage-ops.js';
+import { shutdownAllCoreStorageClients } from '../storage/core-write-entry.js';
 import { reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
-import { disposeCores, ok, removeMember } from '../test-support/core-process.js';
+import {
+  disposeCores,
+  MOVABLE_CLOCK,
+  ok,
+  openSession,
+  removeMember,
+  startCore,
+} from '../test-support/core-process.js';
 import {
   type CoordinatorView,
   confirmCascade,
@@ -23,10 +33,13 @@ import {
   CANCELLED,
   completeTurn,
   eventually,
+  holdAnswer,
+  openWorkers,
   seedWorkers,
   startTask,
   type WorkerSeed,
   type WorkerTask,
+  type WorkerTurn,
 } from '../test-support/outside-host.js';
 import { reportOf, SUBMIT, useTool } from '../test-support/worker-tools.js';
 
@@ -44,6 +57,7 @@ beforeAll(async () => {
   seed = await seedWorkers(provider);
 }, 300_000);
 afterAll(async () => {
+  await shutdownAllCoreStorageClients();
   await disposeCores();
   await provider.close();
 });
@@ -54,6 +68,22 @@ const oneTask = (view: CoordinatorView) =>
   view.record.tasks.length + view.results.length === 0
     ? dispatchFor(view.record, 'Write the guide.')
     : { text: 'Given.' };
+
+async function expiringDelegation() {
+  const deployment = await openWorkers(seed, undefined, MOVABLE_CLOCK);
+  const { core, host } = deployment;
+  host.worker = (turn) => turn.start();
+  const expires = core.now() + 30_000;
+  return {
+    deployment,
+    grant: { notAfter: new Date(expires).toISOString() },
+    async expire() {
+      const remaining = expires - core.now();
+      expect(remaining).toBeGreaterThan(0);
+      await core.passTime(remaining + 1);
+    },
+  };
+}
 
 describe('the Coordinator of a Goal', () => {
   it('starts under the human delegation alone and preserves the exact accepted result on restore', async () => {
@@ -460,7 +490,12 @@ describe('the Coordinator of a Goal', () => {
       await goal.host.connect();
       const again = await goal.worker();
       expect(again.lineage.threadId).not.toBe(threadId);
-      expect(goal.host.turns).toEqual([again]);
+      const replacement = (await goal.read()).tasks.find(
+        (task: { threadId: string }) => task.threadId !== threadId
+      );
+      expect(goal.host.turns.map(({ lineage }) => lineage.turnId)).toEqual([
+        replacement.turns[0].turnId,
+      ]);
       expect(await goal.turn(threadId, turns[0].turnId)).toMatchObject({
         status: 'failed',
         error: {
@@ -570,8 +605,10 @@ describe('the Coordinator of a Goal', () => {
     const admitted = await goal.worker();
     expect(admitted.lineage.threadId).not.toBe(threadId);
     expect(admitted.input).toContain('Write the guide.');
-    expect(host.turns).toEqual([admitted]);
-    expect((await goal.read()).tasks).toContainEqual(
+    const { tasks } = await goal.read();
+    const replacement = tasks.find((task: { threadId: string }) => task.threadId !== threadId);
+    expect(host.turns.map(({ lineage }) => lineage.turnId)).toEqual([replacement.turns[0].turnId]);
+    expect(tasks).toContainEqual(
       expect.objectContaining({
         cardId: selected.cards[0].cardId,
         intentRevision: 2,
@@ -586,22 +623,21 @@ describe('the Coordinator of a Goal', () => {
   ])(
     'starts no Worker when the delegation expired while %s',
     async (_when, isPlaced) => {
-      const notAfter = new Date(Date.now() + 30_000).toISOString();
-      const untilOver = () => setTimeout(Math.max(0, Date.parse(notAfter) - Date.now()));
-      const goal = await openGoal(seed, provider, oneTask, seed.team.owner, { notAfter });
-      const { host } = goal;
-      host.answer = async ({ operation }) => {
-        if (operation === 'session.open') await untilOver();
-        return undefined;
-      };
+      const { deployment, grant, expire } = await expiringDelegation();
+      const goal = await openGoal(seed, provider, oneTask, seed.team.owner, grant, deployment);
+      const { host } = deployment;
+      const opening = isPlaced ? holdAnswer(host, 'session.open') : undefined;
       if (!isPlaced) await host.disconnect();
       await goal.selectCard();
       const { threadId, turns } = await goal.shows('the Task', ({ tasks }) => tasks[0]);
       const { turnId } = turns[0];
-      if (!isPlaced) {
-        await untilOver();
-        await host.connect();
+      try {
+        if (opening) await opening.asked;
+        await expire();
+      } finally {
+        opening?.letGo();
       }
+      if (!isPlaced) await host.connect();
       await expect
         .poll(async () => (await goal.turn(threadId, turnId)).completedAt, patient)
         .not.toBeNull();
@@ -630,28 +666,30 @@ describe('the Coordinator of a Goal', () => {
     ],
     [
       'after delegation expiry',
-      () => ({ notAfter: new Date(Date.now() + 30_000).toISOString() }),
+      () => ({ expires: true }),
       (workspaceId: string) => [toolResource(workspaceId)],
     ],
   ])(
     'gives no work %s',
     async (_when, rights, resources) => {
       const refusals: unknown[] = [];
-      const grant: { agentId?: string; notAfter?: string } = rights();
+      const grant: { agentId?: string; expires?: boolean } = rights();
+      const timed = grant.expires ? await expiringDelegation() : undefined;
       const goal = await openGoal(
         seed,
         provider,
-        async (view) => {
+        (view) => {
           const { record, results } = view;
           refusals.push(...results.slice(refusals.length).map(({ code }) => code));
-          if (grant.notAfter) await setTimeout(Date.parse(grant.notAfter) - Date.now());
           return results.length === 0
             ? dispatchFor(record, 'Write the guide.', {}, resources(seed.team.workspaceId))
             : { text: 'Refused.' };
         },
         seed.team.owner,
-        grant
+        timed?.grant ?? grant,
+        timed?.deployment
       );
+      await timed?.expire();
       await goal.selectCard();
       await expect
         .poll(async () => (await goal.items(goal.address.threadId)).at(-1)?.text, patient)
@@ -696,20 +734,35 @@ describe('the Coordinator of a Goal', () => {
 
   it('reads the Tasks of its own Goal only', async () => {
     const answers: unknown[] = [];
-    let foreign = { threadId: '', artifactId: '' };
+    let foreign = { threadId: '', artifactId: '', importedId: '' };
     const goal = await openGoal(seed, provider, (view) => {
-      const { threadId, artifactId } = foreign;
+      const { threadId, artifactId, importedId } = foreign;
       answers.splice(0, answers.length, ...view.results.map(({ code }) => code));
       const next = [
         { name: 'thread_items', arguments: { threadId } },
         { name: 'artifact_read', arguments: { artifactId } },
+        { name: 'artifact_read', arguments: { artifactId: importedId } },
       ][view.results.length];
       return next ? { toolCalls: [next] } : { text: 'Nothing to read.' };
     });
-    const { id: threadId } = ok(
-      await goal.call('thread.create', { name: 'Other work', visibility: 'workspace' })
+    const other = await openGoal(
+      seed,
+      provider,
+      oneTask,
+      seed.team.owner,
+      {},
+      { core: goal.core(), host: goal.host }
     );
-    const { artifactId } = ok(
+    await other.selectCard('Report on another route');
+    const worker = await other.worker();
+    const { threadId } = worker.lineage;
+    expect(await useTool(worker, SUBMIT, reportOf(worker))).not.toHaveProperty('code');
+    const { artifactId } = (await other.items(threadId)).find(
+      ({ type }: { type: string }) => type === 'artifact-reference'
+    );
+    expect(artifactId).toEqual(expect.any(String));
+    // An imported Workspace file has no Task Thread.
+    const { artifactId: importedId } = ok(
       await goal.call('artifact.import-inline', {
         title: 'Other file',
         mediaType: 'text/plain',
@@ -718,12 +771,12 @@ describe('the Coordinator of a Goal', () => {
         contentBase64: Buffer.from('world').toString('base64'),
       })
     );
-    foreign = { threadId, artifactId };
+    foreign = { threadId, artifactId, importedId };
     await goal.selectCard();
     await expect
       .poll(async () => (await goal.items(goal.address.threadId)).at(-1)?.text, patient)
       .toBe('Nothing to read.');
-    expect(answers).toEqual(['not_found', 'not_found']);
+    expect(answers).toEqual(['not_found', 'not_found', 'not_found']);
   }, 180_000);
 
   it.each([
@@ -770,45 +823,315 @@ describe('the Coordinator of a Goal', () => {
   );
 });
 
+async function assignedGoal(title: string, deployment?: Awaited<ReturnType<typeof openWorkers>>) {
+  const prevAnswer = provider.answer;
+  onTestFinished(() => {
+    provider.answer = prevAnswer;
+  });
+  const replies: { threadId: string; turnId: string; code?: string }[] = [];
+  let asked = false;
+  const goal = await openGoal(
+    seed,
+    provider,
+    ({ record, results }) => {
+      if (results.length) {
+        replies.push(...results);
+        return { text: results[0].code ? 'Refused.' : 'Given.' };
+      }
+      if (!asked && record.tasks.length === 0) {
+        asked = true;
+        return dispatchFor(record, title);
+      }
+      return { text: 'Nothing new.' };
+    },
+    seed.team.owner,
+    {},
+    deployment
+  );
+  const { address, host } = goal;
+  const startsBefore = host.turns.length;
+  await goal.selectCard(title);
+  await expect.poll(() => replies.length, patient).toBeGreaterThan(0);
+  expect(replies[0]?.code).toBeUndefined();
+  const worker = await goal.worker();
+  // A later Turn can see the Task too. Only the Turn that handed it off can confirm it.
+  const items = await eventually(
+    'the answer after dispatch',
+    async () => {
+      const entries = await goal.items(address.threadId);
+      return entries.some(
+        (item: { type: string; status: string; text?: string }) =>
+          item.type === 'assistant-message' && item.status === 'completed' && item.text === 'Given.'
+      )
+        ? entries
+        : undefined;
+    },
+    host
+  );
+  const handoffs = items.filter(({ type }: { type: string }) => type === 'agent-handoff');
+  expect(handoffs).toHaveLength(1);
+  expect(items).toContainEqual(
+    expect.objectContaining({
+      type: 'assistant-message',
+      status: 'completed',
+      text: 'Given.',
+      turnId: handoffs[0].turnId,
+    })
+  );
+  expect(replies).toHaveLength(1);
+  const { threadId, turnId } = replies[0]!;
+  expect(worker.lineage).toMatchObject({ threadId, turnId });
+  expect(host.turns).toHaveLength(startsBefore + 1);
+  return { goal, worker };
+}
+
+async function cancelWorker(goal: OpenGoal, worker: WorkerTurn, reason: string) {
+  const before = (await goal.read()).goal;
+  const { goal: stopping } = ok(
+    await confirmCascade({
+      call: goal.call,
+      operation: 'goal.cancel',
+      address: goal.address,
+      input: { reason, expectedRevision: before.changeRevision },
+      unchanged: async () => expectGoalNotCancelling((await goal.read()).goal),
+    })
+  );
+  expect(stopping).toMatchObject({
+    disposition: null,
+    stopping: { reason, target_terminal: 'Cancelled' },
+  });
+  await eventually(
+    'the stop of the Worker',
+    async () =>
+      goal.host.commands.find(
+        ({ operation, body }) =>
+          operation === 'turn.interrupt' && body.turnId === worker.lineage.turnId
+      ),
+    goal.host
+  );
+}
+
+async function waitForClosing(goal: OpenGoal, sandboxId: string) {
+  await expect
+    .poll(
+      async () =>
+        ok(
+          await goal.core().call('administration.cleanup-read', {}, seed.team.administrator.session)
+        ).items.find(
+          (item: { source: string; target?: { sandboxRuntimeId?: string } }) =>
+            item.source === 'sandbox-runtime' && item.target?.sandboxRuntimeId === sandboxId
+        )?.state?.lifecycleState,
+      patient
+    )
+    .toBe('closing');
+}
+
 describe('a Goal that a person cancels while a Worker works', () => {
   it('stops the Worker, and ends when the Worker has ended', async () => {
-    const goal = await openGoal(seed, provider, oneTask);
-    await goal.selectCard();
-    const worker = await goal.worker();
-    await expect
-      .poll(async () => (await goal.items(goal.address.threadId)).at(-1)?.text, patient)
-      .toBe('Given.');
-    const { goal: before } = await goal.read();
-    const { goal: stopping } = ok(
-      await confirmCascade({
-        call: goal.call,
-        operation: 'goal.cancel',
-        address: goal.address,
-        input: {
-          reason: 'It is not needed any more.',
-          expectedRevision: before.changeRevision,
-        },
-        unchanged: async () => {
-          expectGoalNotCancelling((await goal.read()).goal);
-        },
-      })
-    );
-    expect(stopping).toMatchObject({ disposition: null, stopping: { reason: expect.any(String) } });
+    const { goal, worker } = await assignedGoal('Write the file');
+    await cancelWorker(goal, worker, 'It is not needed any more.');
     // Nothing new starts meanwhile, and the Goal says that it stops as long as the Worker runs.
     const { threadId } = worker.lineage;
     expect(await goal.call('task.start', { threadId, input: 'Go on.' })).toMatchObject({
       status: 409,
       body: { code: 'task_ended' },
     });
-    await eventually(
-      'the stop of the Worker',
-      async () => goal.host.commands.find(({ operation }) => operation === 'turn.interrupt'),
-      goal.host
-    );
     await worker.finish(CANCELLED);
     expect(await ended(goal, worker)).toMatchObject({ status: 'interrupted' });
     await expect
       .poll(async () => (await goal.read()).goal.disposition, patient)
       .toMatchObject({ kind: 'cancelled', reason: 'It is not needed any more.' });
+  }, 240_000);
+
+  it('holds a cancelled Goal in Stopping while its stop is unproved, lets a sibling Goal start work, settles Failed past stop_deadline_at with cleanupSummary and no Host IDs, and clears cleanupStillHeld on later Host proof', async () => {
+    // Finding 1 (A) + R4 + T1–T4 + Conditions 1, 3, 8
+    const deployment = await openWorkers(seed);
+    deployment.host.worker = (turn) => turn.start();
+    deployment.host.capacity = 2;
+    await deployment.host.restart();
+    const { goal, worker: worker1 } = await assignedGoal('Inspect the northern reef', deployment);
+    const { host, workspaceId } = goal;
+    const sandbox1Id: string = worker1.place.spec.incarnationId;
+    const { openParticipants } = await readSandboxTokenFenceOffMain(
+      goal.core().dataRoot,
+      sandbox1Id
+    );
+    const participant = openParticipants.find((p) => p.turnId === worker1.lineage.turnId)!;
+    // Report the first Sandbox as still releasing while the Host proves the sibling stopped.
+    const forward = host.forward.bind(host);
+    let releasing: HostObjectStatus | undefined;
+    host.forward = (path, body, headers) => {
+      if (path !== NANOHOST_OBJECT_EXCHANGE_PATH) return forward(path, body, headers);
+      const report = JSON.parse(body) as { objects: HostObjectStatus[] };
+      report.objects = report.objects.map((entry) => {
+        if (entry.kind === 'sandbox' && entry.phase === 'releasing' && !releasing)
+          releasing = entry;
+        if (
+          entry.phase === 'absent' &&
+          entry.proof.kind === 'exact_stop' &&
+          entry.proof.incarnationId === sandbox1Id &&
+          releasing?.id === entry.id
+        )
+          return releasing;
+        return entry;
+      });
+      return forward(path, JSON.stringify(report), headers);
+    };
+    const cancelReason = 'Cancelled while Host stop is unproven.';
+    await cancelWorker(goal, worker1, cancelReason);
+    await worker1.finish(CANCELLED);
+    const admin = goal.as(seed.team.administrator);
+    await waitForClosing(goal, sandbox1Id);
+
+    // Before stop_deadline_at, the cancelled Goal stays Stopping (NOT Cancelled, NOT Failed).
+    const whileClosingBeforeBound = await goal.read();
+    expect(whileClosingBeforeBound.goal.disposition).toBeNull();
+    expect(whileClosingBeforeBound.goal.stopping).toMatchObject({
+      reason: cancelReason,
+      target_terminal: 'Cancelled',
+    });
+    expect(whileClosingBeforeBound.cleanupSummary).toBeUndefined();
+
+    // No other Goal can block this backup.
+    expect(
+      await admin('workspace.backup-capture', {
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+      })
+    ).toMatchObject({ status: 409, body: { code: 'workspace_lifecycle_conflict' } });
+    const { goal: sibling, worker: worker2 } = await assignedGoal(
+      'Chart the southern reef.',
+      deployment
+    );
+    expect(worker2.input).toContain('Chart the southern reef.');
+    expect((await goal.read()).goal).toMatchObject({
+      disposition: null,
+      stopping: { reason: cancelReason },
+    });
+    await cancelWorker(sibling, worker2, 'Finish the southern chart.');
+    await worker2.finish(CANCELLED);
+    await expect
+      .poll(async () => (await sibling.read()).goal.disposition?.kind, patient)
+      .toBe('cancelled');
+
+    // Disconnect the Host without proving stop, then restart Core past stop_deadline_at (~14m later)
+    // so S8 moves Sandbox 1 to Lost past its bound and K6/G6_ settles Goal 1 deterministically.
+    const { dataRoot } = goal.core();
+    await host.disconnect();
+    await goal.core().stop();
+    const laterCore = await startCore({
+      dataRoot,
+      mode: 'server',
+      identified: true,
+      daysLater: 0.01,
+    });
+    const laterOwner = await openSession(laterCore, 'owner');
+    const laterAdmin = await openSession(laterCore, 'administrator');
+    const callOwner = (op: string, input: object = {}) =>
+      laterCore.call(op, { workspaceId, ...input }, laterOwner.session);
+    const callAdmin = (op: string, input: object = {}) =>
+      laterCore.call(op, { workspaceId, ...input }, laterAdmin.session);
+
+    // Past stop_deadline_at, Core settles Goal 1 into Failed (K6/G6_) with cleanupSummary and
+    // zero Host/Sandbox/participant IDs in GoalView.
+    await expect
+      .poll(
+        async () => ok(await callOwner('goal.read', goal.address)).goal.disposition?.kind,
+        patient
+      )
+      .toBe('failed');
+    const failedView = ok(await callOwner('goal.read', goal.address));
+    // [C-G6_, C-G5]
+    expect(failedView.goal.disposition).toMatchObject({
+      kind: 'failed',
+      reason: cancelReason,
+    });
+    expect(failedView.cleanupSummary).toEqual({
+      unconfirmedWorkerCount: 1,
+      requestedEnd: 'cancelled',
+      requestedByActorId: goal.person.userId,
+      requestedAt: expect.any(String),
+      cleanupStillHeld: true,
+    });
+    const remaining = ok(
+      await laterCore.call('administration.cleanup-read', {}, laterAdmin.session)
+    ).items.filter(({ source }: { source: string }) => source === 'sandbox-runtime');
+    expect(remaining).toMatchObject([{ target: { sandboxRuntimeId: sandbox1Id } }]);
+    const expectPrivateIdsHidden = (view: unknown) => {
+      const text = JSON.stringify(view);
+      for (const id of [
+        'stand-in-host',
+        remaining[0].target.runtimeTargetId,
+        sandbox1Id,
+        worker1.place.spec.sandboxId,
+        participant.participantId,
+        worker1.place.spec.storage.storageRef,
+      ]) {
+        expect(id).toEqual(expect.any(String));
+        expect(text).not.toContain(id);
+      }
+      expect(text).not.toMatch(/sbxi_|sp_|wst_|unresolvedIds/);
+    };
+    expectPrivateIdsHidden(failedView);
+    expect(
+      await callAdmin('workspace.backup-capture', {
+        backupId: allocateEntityId('wsbak'),
+        purpose: 'backup',
+      })
+    ).toMatchObject({ status: 409, body: { code: 'workspace_lifecycle_conflict' } });
+
+    // Condition 8: a fresh Host Epoch proves Epoch 1 fenced (S13) and clears live claims ->
+    // Goal 1 stays Failed with original cancel attribution, while cleanupStillHeld flips to false.
+    const nextHost = host.another();
+    nextHost.stops = true;
+    await nextHost.connect();
+
+    await expect
+      .poll(
+        async () => ok(await callOwner('goal.read', goal.address)).cleanupSummary?.cleanupStillHeld,
+        patient
+      )
+      .toBe(false);
+    const afterLateProof = ok(await callOwner('goal.read', goal.address));
+    expect(afterLateProof.goal.disposition).toMatchObject({
+      kind: 'failed',
+      reason: cancelReason,
+    });
+    expect(afterLateProof.cleanupSummary).toEqual({
+      unconfirmedWorkerCount: 1,
+      requestedEnd: 'cancelled',
+      requestedByActorId: goal.person.userId,
+      requestedAt: failedView.cleanupSummary.requestedAt,
+      cleanupStillHeld: false,
+    });
+
+    expectPrivateIdsHidden(afterLateProof);
+    // The failed Goal no longer holds the backup after proof.
+    await expect
+      .poll(async () => {
+        const reply = await callAdmin('workspace.backup-capture', {
+          backupId: allocateEntityId('wsbak'),
+          purpose: 'backup',
+        });
+        return reply.status === 200 ? reply.body?.disposition : reply.body?.code;
+      }, patient)
+      .toBe('sealed');
+  }, 240_000);
+
+  it('ends Cancelled when the Host proves the stop before the deadline', async () => {
+    const { goal, worker } = await assignedGoal('Timely Lost recovery');
+    const { host } = goal;
+    host.stops = false;
+    await cancelWorker(goal, worker, 'Stop before deadline.');
+    await worker.finish(CANCELLED);
+    await waitForClosing(goal, worker.place.spec.incarnationId);
+    expect((await goal.read()).goal.disposition).toBeNull();
+    host.stops = true;
+    await host.restart();
+    // [C-G7_]
+    await expect
+      .poll(async () => (await goal.read()).goal.disposition, patient)
+      .toMatchObject({ kind: 'cancelled', reason: 'Stop before deadline.' });
+    expect((await goal.read()).cleanupSummary).toBeUndefined();
   }, 240_000);
 });

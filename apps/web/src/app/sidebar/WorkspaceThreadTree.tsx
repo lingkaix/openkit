@@ -1,4 +1,3 @@
-import { useMutationState } from '@tanstack/react-query';
 import { useId, useState } from 'react';
 import {
   Button as AriaButton,
@@ -10,20 +9,10 @@ import {
   TooltipTrigger,
 } from 'react-aria-components';
 import { useLocation } from 'react-router-dom';
-import {
-  ActionButton,
-  CountBadge,
-  Icon,
-  type IconName,
-  Tooltip,
-  useFullWidthRows,
-} from '../../primitives';
-import {
-  chatKeys,
-  threadPath,
-  threadRouteState,
-  useConversationNavigation,
-} from '../../screens/chat/data';
+import { ActionButton, CountBadge, Icon, Tooltip, useFullWidthRows } from '../../primitives';
+import { threadPath, threadRouteState, useConversationNavigation } from '../../screens/chat/data';
+import { useCoreClient } from '../core-client';
+import { useSentChanges } from '../sent-change';
 import {
   filterThreadRows,
   GROUP_PAGE_ROWS,
@@ -31,18 +20,12 @@ import {
   type ThreadIndicator,
   type ThreadNode,
   type ThreadTypeFilter,
+  threadActivityIcon,
   threadActivityLabel,
   threadIndicator,
   threadRowDescription,
   threadRowName,
 } from './thread-tree';
-
-const GLYPH: Record<ThreadNode['row']['activity'], IconName> = {
-  chat: 'chat',
-  task: 'agents',
-  goal: 'goal',
-  unknown: 'info',
-};
 
 const EMPTY: Record<ThreadTypeFilter, string> = {
   all: 'No Threads yet.',
@@ -108,12 +91,13 @@ export function WorkspaceThreadTree({
   const navigation = useConversationNavigation(workspaceId);
   const descriptionPrefix = useId();
   const wide = !useFullWidthRows();
-  const submissions = useMutationState({
-    filters: { mutationKey: chatKeys.submitMutation, status: 'pending' },
-    select: (mutation) => mutation.state.variables as { workspaceId: string; threadId: string },
-  });
+  const submissions = useSentChanges(useCoreClient()).read();
   const waiting = new Set(
-    submissions.filter((input) => input.workspaceId === workspaceId).map((input) => input.threadId)
+    submissions.flatMap((entry) => {
+      if (entry.operation !== 'conversation.submit' || entry.phase !== 'sending') return [];
+      const sent = entry.context as { workspaceId: string; threadId: string };
+      return sent.workspaceId === workspaceId ? [sent.threadId] : [];
+    })
   );
   const rows = (navigation.data ?? []).toSorted(
     (a, b) => Number(waiting.has(b.thread.id)) - Number(waiting.has(a.thread.id))
@@ -182,7 +166,7 @@ export function WorkspaceThreadTree({
                   aria-describedby={descriptionId}
                   className="flex min-w-0 flex-1 items-center gap-2 outline-none after:absolute after:inset-0 after:content-['']"
                 >
-                  <Icon name={GLYPH[row.activity] ?? 'info'} />
+                  <Icon name={threadActivityIcon(row.activity)} />
                   <span className="min-w-0 flex-1 truncate">{name}</span>
                 </Link>
                 {/* The full name and state, and "via <parent>" for a flattened row (DESIGN.md §3.1). */}

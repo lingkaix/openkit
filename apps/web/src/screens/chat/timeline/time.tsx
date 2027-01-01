@@ -120,19 +120,6 @@ export function TimelineNowProvider({ now, children }: { now: number; children: 
   return <TimelineClockContext.Provider value={now}>{children}</TimelineClockContext.Provider>;
 }
 
-/** One clock for the timeline. Elapsed Now states tick faster than everything else. */
-export function TimelineClock({ live, children }: { live: boolean; children: ReactNode }) {
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    const timer = setInterval(
-      () => setNow(Date.now()),
-      live ? NOW_ELAPSED_CLOCK_MS : TIMELINE_CLOCK_MS
-    );
-    return () => clearInterval(timer);
-  }, [live]);
-  return <TimelineClockContext.Provider value={now}>{children}</TimelineClockContext.Provider>;
-}
-
 /** The shared clock, or the time this component mounted when no clock is above it. */
 export function useTimelineNow(): number {
   const value = useContext(TimelineClockContext);

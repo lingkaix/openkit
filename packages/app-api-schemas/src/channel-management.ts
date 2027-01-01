@@ -7,7 +7,7 @@ import {
 } from '@openkit/protocol';
 import { ChannelSendSchema } from '@openkit/protocol/channel';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const id = z.string().min(1);
 const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/u);
@@ -74,6 +74,7 @@ const started = z.strictObject({ channel, code: id.nullable() });
 const configured = z.strictObject({ connection, key: id.nullable() });
 const desktopEndView = z.strictObject({
   user: UserIdSchema,
+  displayName: z.string().min(1).nullable().optional(),
   grant: AccessTokenIdSchema,
 });
 const desktopPairView = z.strictObject({
@@ -99,6 +100,7 @@ const desktopPairOfferView = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   first: desktopEndView,
   peerUser: UserIdSchema,
+  peerDisplayName: z.string().min(1).nullable().optional(),
   second: desktopEndView.nullable(),
   sendLimit: z.int().positive(),
   replacesId: id.nullable(),
@@ -116,21 +118,16 @@ const desktopDeliveredMessage = z.strictObject({
 const signedIn = ['local-user', 'user-session'] as const;
 const boundary = {
   stability: 'release-coupled',
-  binding: 'json',
-  scope: { kind: 'user' },
   target: { kind: 'user' },
   credentials: [...signedIn, 'deployment-administrator'],
-  policyOperation: 'api.call',
-  mutating: true,
   successStatus: 200,
   returnsOneTimeSecret: false,
 } as const;
 
 /** The operation owner derives the acting User and checks the owner of the selected connection. */
-export const CHANNEL_MANAGEMENT_OPERATIONS = {
+export const CHANNEL_MANAGEMENT_OPERATIONS = defineApiOperations({
   'channel.list': {
     ...boundary,
-    mutating: false,
     description: 'List your Channels, available connections and their programs.',
     inputSchema: z.strictObject({}),
     outputSchema: z.strictObject({
@@ -224,7 +221,6 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
   'channel.pair-list': {
     ...boundary,
     credentials: signedIn,
-    mutating: false,
     description: 'List your desktop-agent Channel pairs and pending two-party confirmations.',
     inputSchema: z.strictObject({}),
     outputSchema: z.strictObject({
@@ -315,13 +311,9 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
   },
   'channel.send': {
     stability: 'release-coupled',
-    binding: 'json',
     remoteMcp: 'native',
-    scope: { kind: 'authorized-workspace-set' },
     target: { kind: 'authorized-workspaces' },
     credentials: ['user-bearer'],
-    policyOperation: 'workspace.write',
-    mutating: true,
     successStatus: 200,
     returnsOneTimeSecret: false,
     description:
@@ -344,13 +336,9 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
   },
   'channel.receive': {
     stability: 'release-coupled',
-    binding: 'json',
     remoteMcp: 'native',
-    scope: { kind: 'authorized-workspace-set' },
     target: { kind: 'authorized-workspaces' },
     credentials: ['user-bearer'],
-    policyOperation: 'workspace.read',
-    mutating: false,
     successStatus: 200,
     returnsOneTimeSecret: false,
     description:
@@ -392,4 +380,4 @@ export const CHANNEL_MANAGEMENT_OPERATIONS = {
       }),
     ]),
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

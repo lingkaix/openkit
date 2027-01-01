@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { RouterProvider } from 'react-aria-components';
-import { type NavigateOptions, useHref, useLocation, useNavigate } from 'react-router-dom';
+import { Link, type NavigateOptions, useHref, useLocation, useNavigate } from 'react-router-dom';
 import {
   ActionButton,
   Avatar,
@@ -11,10 +11,12 @@ import {
   NavRow,
 } from '../primitives';
 import { useAccountCredentials, useAccountIdentity } from '../screens/account/session';
+import { workspaceOfferText } from '../screens/account/workspace-offer-label';
 import {
   useCurrentWorkspaceId,
   useMemberWorkspaces,
   useWorkspaceSummaries,
+  useWorkspaces,
   workspaceBelongsToCaller,
 } from '../screens/chat/data';
 import { useHumanAttentionCount } from '../screens/workspace/data';
@@ -31,12 +33,11 @@ declare module 'react-aria-components' {
   }
 }
 
-/** The 20px mark for the brand row. */
 function BrandMark() {
   return (
     <img
-      className="size-5"
-      src={`${import.meta.env.BASE_URL}brand/openkit-mark-small.svg`}
+      className="h-8 w-auto max-w-full object-contain"
+      src={`${import.meta.env.BASE_URL}brand/openkit-wordmark.svg`}
       alt="OpenKit"
     />
   );
@@ -59,7 +60,9 @@ function NavSection({
   pathname: string;
   go: (path: string) => void;
 }) {
-  const items = surfacesInGroup(group).filter((surface) => !surface.accountSection);
+  const items = surfacesInGroup(group).filter(
+    (surface) => !surface.accountSection && surface.id !== 'new-workspace'
+  );
   if (items.length === 0) return null;
   return (
     <div className="flex flex-col gap-0.5">
@@ -105,27 +108,9 @@ export function ConversationLoadMore({
   );
 }
 
-/** The New row's shortcut label: ⌘N on Apple platforms, ⌃N elsewhere. */
+/** The New action's shortcut label: ⌘N on Apple platforms, ⌃N elsewhere. */
 export function newShortcutLabel(): string {
   return usesCommandKey() ? '⌘N' : '⌃N';
-}
-
-/** The Search row (DESIGN.md §3.1). On desktop it opens the palette; on a phone it opens the `/search` page. */
-function SearchRow({ active }: { active: boolean }) {
-  const palette = useSearchPalette();
-  return (
-    <NavRow
-      icon="search"
-      label="Search"
-      active={active}
-      trailing={
-        <kbd aria-hidden className="font-sans text-xs text-fg-muted">
-          {searchShortcutLabel()}
-        </kbd>
-      }
-      onPress={palette.open}
-    />
-  );
 }
 
 /** A dialog opened from a group ⋯ menu, bound to that group's Workspace. */
@@ -139,7 +124,11 @@ const FILTERS: { id: ThreadTypeFilter; label: string }[] = [
 ];
 
 /** The group ⋯ menu (DESIGN.md §3.1): Workspace places, new work here, and the type filter. */
-function groupMenuSections(kind: string, filter: ThreadTypeFilter): MenuSection[] {
+function groupMenuSections(
+  kind: string,
+  filter: ThreadTypeFilter,
+  archived = false
+): MenuSection[] {
   const places = surfacesInGroup('workspace-compact', kind);
   return [
     {
@@ -156,15 +145,19 @@ function groupMenuSections(kind: string, filter: ThreadTypeFilter): MenuSection[
         })),
       ],
     },
-    {
-      id: 'new',
-      items: [
-        { id: 'new:thread', label: 'New Thread here', icon: 'add' },
-        // Until B3's composer mode control, New Task and New Goal start from here.
-        { id: 'new:task', label: 'New Task', icon: 'agents' },
-        { id: 'new:goal', label: 'New Goal', icon: 'goal' },
-      ],
-    },
+    ...(archived
+      ? []
+      : [
+          {
+            id: 'new',
+            items: [
+              { id: 'new:thread', label: 'New Thread here', icon: 'add' as const },
+              // Until B3's composer mode control, New Task and New Goal start from here.
+              { id: 'new:task', label: 'New Task', icon: 'agents' as const },
+              { id: 'new:goal', label: 'New Goal', icon: 'goal' as const },
+            ],
+          },
+        ]),
     {
       id: 'show',
       title: 'Show',
@@ -177,6 +170,7 @@ function groupMenuSections(kind: string, filter: ThreadTypeFilter): MenuSection[
 /**
  * Workspace groups (DESIGN.md §3.1): one Thread list each. The selected Workspace is first and
  * open; the others follow alphabetically, closed, and load their Threads when opened.
+ * Archived Workspaces stay behind one count-labelled disclosure entry.
  */
 function WorkspaceGroups({ onStart }: { onStart: (request: StartRequest) => void }) {
   const navigate = useNavigate();
@@ -185,69 +179,102 @@ function WorkspaceGroups({ onStart }: { onStart: (request: StartRequest) => void
   const setWorkspaceId = useWorkspaceStore((state) => state.setCurrentWorkspaceId);
   const [open, setOpen] = useState<Record<string, boolean>>({});
   const [filters, setFilters] = useState<Record<string, ThreadTypeFilter>>({});
-  const workspaces = (summaries.data ?? [])
+  const [archivedOpen, setArchivedOpen] = useState<boolean | null>(null);
+  const memberWorkspaces = (summaries.data ?? [])
     .filter((item) => workspaceBelongsToCaller(item))
-    .map((item) => item.workspace)
-    .toSorted((a, b) =>
+    .map((item) => item.workspace);
+  const sortWorkspaces = (items: typeof memberWorkspaces) =>
+    items.toSorted((a, b) =>
       a.id === workspaceId ? -1 : b.id === workspaceId ? 1 : a.name.localeCompare(b.name)
     );
+  const activeWorkspaces = sortWorkspaces(
+    memberWorkspaces.filter((workspace) => workspace.status !== 'archived')
+  );
+  const archivedWorkspaces = sortWorkspaces(
+    memberWorkspaces.filter((workspace) => workspace.status === 'archived')
+  );
+  const selectedIsArchived = archivedWorkspaces.some((workspace) => workspace.id === workspaceId);
+  const showArchived = archivedOpen ?? selectedIsArchived;
+
+  function renderGroup(workspace: (typeof memberWorkspaces)[number]) {
+    const expanded = open[workspace.id] ?? workspace.id === workspaceId;
+    const filter = filters[workspace.id] ?? 'all';
+    const bodyId = `workspace-group-${workspace.id}`;
+    const archived = workspace.status === 'archived';
+    return (
+      <section key={workspace.id} aria-label={workspace.name} className="flex flex-col gap-0.5">
+        <div className="flex min-w-0 items-center gap-1 pl-1">
+          <ActionButton
+            isQuiet
+            size="sm"
+            aria-expanded={expanded}
+            aria-controls={expanded ? bodyId : undefined}
+            className="min-w-0 flex-1 justify-start gap-1 px-2 text-eyebrow font-bold text-fg-muted"
+            onPress={() => setOpen({ ...open, [workspace.id]: !expanded })}
+          >
+            <span className="min-w-0 truncate">{workspace.name}</span>
+            <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size="sm" />
+          </ActionButton>
+          <Menu
+            icon="more"
+            label={`${workspace.name} options`}
+            sections={groupMenuSections(workspace.kind, filter, archived)}
+            onAction={(key) => {
+              const [kind, value] = String(key).split(/:(.*)/s);
+              if (kind === 'show') {
+                setFilters({ ...filters, [workspace.id]: value as ThreadTypeFilter });
+                setOpen({ ...open, [workspace.id]: true });
+                return;
+              }
+              setWorkspaceId(workspace.id);
+              if (kind === 'place' && value) navigate(value);
+              else if (value === 'thread') navigate('/new');
+              else if (value === 'task' || value === 'goal') {
+                onStart({
+                  kind: value,
+                  workspaceId: workspace.id,
+                  workspaceName: workspace.name,
+                });
+              }
+            }}
+          />
+        </div>
+        {expanded ? (
+          <div id={bodyId}>
+            <WorkspaceThreadTree
+              workspaceId={workspace.id}
+              workspaceName={workspace.name}
+              filter={filter}
+            />
+          </div>
+        ) : null}
+      </section>
+    );
+  }
 
   return (
     <div className="flex flex-col gap-2 pt-3">
-      {workspaces.map((workspace) => {
-        const expanded = open[workspace.id] ?? workspace.id === workspaceId;
-        const filter = filters[workspace.id] ?? 'all';
-        const bodyId = `workspace-group-${workspace.id}`;
-        return (
-          <section key={workspace.id} aria-label={workspace.name} className="flex flex-col gap-0.5">
-            <div className="flex min-w-0 items-center gap-1 pl-1">
-              <ActionButton
-                isQuiet
-                size="sm"
-                aria-expanded={expanded}
-                aria-controls={expanded ? bodyId : undefined}
-                className="min-w-0 flex-1 justify-start gap-1 px-2 text-eyebrow font-bold text-fg-muted"
-                onPress={() => setOpen({ ...open, [workspace.id]: !expanded })}
-              >
-                <span className="min-w-0 truncate">{workspace.name}</span>
-                <Icon name={expanded ? 'chevron-down' : 'chevron-right'} size="sm" />
-              </ActionButton>
-              <Menu
-                icon="more"
-                label={`${workspace.name} options`}
-                sections={groupMenuSections(workspace.kind, filter)}
-                onAction={(key) => {
-                  const [kind, value] = String(key).split(/:(.*)/s);
-                  if (kind === 'show') {
-                    setFilters({ ...filters, [workspace.id]: value as ThreadTypeFilter });
-                    setOpen({ ...open, [workspace.id]: true });
-                    return;
-                  }
-                  setWorkspaceId(workspace.id);
-                  if (kind === 'place' && value) navigate(value);
-                  else if (value === 'thread') navigate('/new');
-                  else if (value === 'task' || value === 'goal') {
-                    onStart({
-                      kind: value,
-                      workspaceId: workspace.id,
-                      workspaceName: workspace.name,
-                    });
-                  }
-                }}
-              />
+      {activeWorkspaces.map(renderGroup)}
+      {archivedWorkspaces.length > 0 ? (
+        <div className="flex flex-col gap-1.5 border-t border-separator/60 pt-2">
+          <ActionButton
+            isQuiet
+            size="sm"
+            aria-expanded={showArchived}
+            aria-controls={showArchived ? 'archived-workspace-groups' : undefined}
+            className="w-full justify-start gap-1 px-3 text-xs font-bold text-fg-muted"
+            onPress={() => setArchivedOpen(!showArchived)}
+          >
+            <span className="min-w-0 truncate">{`Archived Workspaces (${archivedWorkspaces.length})`}</span>
+            <Icon name={showArchived ? 'chevron-down' : 'chevron-right'} size="sm" />
+          </ActionButton>
+          {showArchived ? (
+            <div id="archived-workspace-groups" className="flex flex-col gap-2">
+              {archivedWorkspaces.map(renderGroup)}
             </div>
-            {expanded ? (
-              <div id={bodyId}>
-                <WorkspaceThreadTree
-                  workspaceId={workspace.id}
-                  workspaceName={workspace.name}
-                  filter={filter}
-                />
-              </div>
-            ) : null}
-          </section>
-        );
-      })}
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -296,9 +323,8 @@ export interface SidebarProps {
 /**
  * Left sidebar (DESIGN.md §3.1), 240px. The phone drawer holds the same content.
  *
- * Top: New (the only creation entry), Search, Needs you, Personal Assistant, Artifacts,
- * Knowledge and Automations. Then one group per Workspace, each with one Thread list, and
- * "New workspace". The account row and the Settings gear sit at the bottom.
+ * Top: Home, Search and New above Needs you, Personal Assistant, Artifacts,
+ * Knowledge and Automations. The list scrolls above the account and Settings.
  * Settings pages swap the list for the settings sections.
  */
 export function Sidebar({ onClose }: SidebarProps = {}) {
@@ -309,6 +335,10 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
   const setWorkspaceId = useWorkspaceStore((state) => state.setCurrentWorkspaceId);
   const workspace =
     summaries.data?.find((candidate) => candidate.workspace.id === workspaceId)?.workspace ?? null;
+  const discovery = useWorkspaces();
+  // Resolve the first group before placing targets below it. A failed refresh keeps the admitted list.
+  const settingsReady = !discovery.isPending && (summaries.isSuccess || discovery.isError);
+  const workspaceChoices = (summaries.data ?? []).filter(workspaceBelongsToCaller);
   const inSettings = pathname === '/workspace' || pathname.startsWith('/settings');
   const identity = useAccountIdentity();
   const caller = identity.isSuccess && identity.fetchStatus === 'idle' ? identity.data : undefined;
@@ -327,6 +357,7 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
   if (start && start.workspaceId !== workspaceId) setStart(null);
   const go = (path: string) => navigate(path);
   const persistent = !onClose;
+  const search = useSearchPalette();
 
   // ⌃N / ⌘N opens New on the desktop shell. Browsers keep the key for a new window in a
   // normal tab, so it works where the page receives it (an installed app window).
@@ -342,6 +373,14 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [navigate, persistent]);
 
+  const createWorkspace = (
+    <NavRow
+      icon="add"
+      label="New workspace"
+      active={pathname === '/settings/workspaces/new'}
+      onPress={() => go('/settings/workspaces/new')}
+    />
+  );
   const top = ['artifacts', 'knowledge', 'automations']
     .map((id) => surfacesInGroup('primary').find((surface) => surface.id === id))
     .filter((surface): surface is Surface => Boolean(surface));
@@ -349,11 +388,37 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
   return (
     <RouterProvider navigate={(path, options) => navigate(path, options)} useHref={useHref}>
       <nav
+        className="flex h-full w-[240px] shrink-0 flex-col gap-0.5 border-r border-separator bg-sunken p-3"
         aria-label={inSettings ? 'Settings sections' : 'Primary workspace navigation'}
-        className="flex h-full w-[240px] shrink-0 flex-col gap-0.5 overflow-y-auto border-r border-separator bg-sunken p-3"
       >
-        <div className="mb-2 flex min-w-0 items-center justify-between gap-2 px-1">
-          <BrandMark />
+        <div className="mb-2 flex min-w-0 shrink-0 items-center gap-1">
+          <Link
+            to="/"
+            title="OpenKit home"
+            className="mr-auto flex min-h-control-md min-w-0 items-center rounded-ok focus-visible:outline-2 focus-visible:outline-focus"
+          >
+            <BrandMark />
+          </Link>
+          {!inSettings ? (
+            <>
+              <ActionButton
+                isQuiet
+                aria-label="Search"
+                title={`Search (${searchShortcutLabel()})`}
+                onPress={search.open}
+              >
+                <Icon name="search" />
+              </ActionButton>
+              <ActionButton
+                isQuiet
+                aria-label="New"
+                title={`New (${newShortcutLabel()})`}
+                onPress={() => go('/new')}
+              >
+                <Icon name="add" />
+              </ActionButton>
+            </>
+          ) : null}
           {onClose ? (
             <ActionButton
               isQuiet
@@ -367,20 +432,29 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
           ) : null}
         </div>
         {inSettings ? (
-          <>
+          <div className="flex min-h-0 flex-col gap-0.5 overflow-y-auto *:shrink-0">
             <NavRow icon="chevron-right" label="Back to app" onPress={() => go('/')} />
             <div className="my-2">
               <Menu
                 fill
-                label={workspace?.name ?? 'Select workspace'}
+                label={
+                  workspace
+                    ? workspace.status === 'archived'
+                      ? `${workspace.name} (archived)`
+                      : workspace.name
+                    : 'Select workspace'
+                }
                 selectedKey={workspaceId}
-                items={(summaries.data ?? [])
-                  .filter((item) => workspaceBelongsToCaller(item))
-                  .map((item) => ({ id: item.workspace.id, label: item.workspace.name }))}
+                items={workspaceChoices.map(({ workspace: { id, name, status } }) => ({
+                  id,
+                  label:
+                    workspaceOfferText(name, id) + (status === 'archived' ? ' (archived)' : ''),
+                }))}
                 onAction={(key) => setWorkspaceId(String(key))}
               />
             </div>
-            {workspace ? (
+            {createWorkspace}
+            {workspace || workspaceChoices.length > 0 ? (
               <NavSection
                 group="settings-workspace"
                 heading="Workspace"
@@ -388,8 +462,10 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
                 go={go}
               />
             ) : null}
-            <NavSection group="settings-user" heading="User" pathname={pathname} go={go} />
-            {showAdministration ? (
+            {settingsReady ? (
+              <NavSection group="settings-user" heading="User" pathname={pathname} go={go} />
+            ) : null}
+            {settingsReady && showAdministration ? (
               <>
                 <NavSection group="settings-server" heading="Server" pathname={pathname} go={go} />
                 <NavSection
@@ -400,23 +476,9 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
                 />
               </>
             ) : null}
-          </>
+          </div>
         ) : (
           <>
-            <NavRow
-              icon="add"
-              label="New"
-              active={pathname === '/new'}
-              trailing={
-                persistent ? (
-                  <kbd aria-hidden className="font-sans text-xs text-fg-muted">
-                    {newShortcutLabel()}
-                  </kbd>
-                ) : undefined
-              }
-              onPress={() => go('/new')}
-            />
-            <SearchRow active={pathname === '/search'} />
             <NavRow
               icon="home"
               label="Needs you"
@@ -445,18 +507,18 @@ export function Sidebar({ onClose }: SidebarProps = {}) {
                 onPress={() => go(surface.path)}
               />
             ))}
-            <WorkspaceGroups onStart={setStart} />
-            <NavRow
-              icon="add"
-              label="New workspace"
-              active={pathname === '/settings/workspaces/new'}
-              onPress={() => go('/settings/workspaces/new')}
-            />
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {memberWorkspaces?.length === 0 ? (
+                createWorkspace
+              ) : (
+                <WorkspaceGroups onStart={setStart} />
+              )}
+            </div>
           </>
         )}
         {/* Settings lists Account and Appearance itself, so its sidebar has no account row. */}
         {inSettings ? null : (
-          <div className="mt-auto pt-2">
+          <div className="shrink-0 pt-2">
             <AccountRow go={go} name={caller?.name || 'Account'} />
           </div>
         )}

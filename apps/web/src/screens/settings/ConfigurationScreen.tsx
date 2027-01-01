@@ -20,6 +20,7 @@ import {
   StatusLight,
   Switch,
 } from '../../primitives';
+import { workspaceOfferText } from '../account/workspace-offer-label';
 import { useCurrentWorkspaceId, useWorkspaces } from '../workspace/data';
 import {
   applyConfirmedAgentConnectors,
@@ -682,7 +683,10 @@ function AgentConnectorsCard({
     () =>
       (workspacesQuery.data ?? [])
         .filter((workspace) => workspace.status === 'active')
-        .map((workspace) => ({ id: workspace.id, label: workspace.name })),
+        .map((workspace) => ({
+          id: workspace.id,
+          label: workspaceOfferText(workspace.name, workspace.id),
+        })),
     [workspacesQuery.data]
   );
   const checkWorkspaceId =

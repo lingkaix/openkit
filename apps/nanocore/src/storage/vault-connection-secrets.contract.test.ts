@@ -16,14 +16,20 @@ import {
   createVaultGrantOffMain,
   createVaultReferenceOffMain,
   getVaultUseRecordOffMain,
+  listVaultGrantsOffMain,
   listVaultUseRecordsOffMain,
   revokeVaultReferenceOffMain,
-  sealWorkspaceVaultOffMain,
 } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
+import { archiveWorkspaceOffMain } from '../workspace/workspace-lifecycle-service.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+  seedFixtureSession,
+} from './test-support/storage-fixture.js';
 
 const ADMIN_ACTOR = {
   kind: 'user' as const,
@@ -488,15 +494,8 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
         destination: 'https://bot.example.com',
       })
     ).toMatchObject({ ok: true, value: 'ws-bot-1' });
-    await sealWorkspaceVaultOffMain(fixture.dataRoot, fixture.workspaceId);
-    expect(port.isSessionStopped('sess_ws_1')).toBe(true);
-    expect(notices.at(-1)).toMatchObject({
-      reason: 'workspace_closed',
-      owner: wsOwner,
-      sessionIds: ['sess_ws_1'],
-    });
 
-    // Vault lock stops active server session synchronously.
+    // Keep a Server session open across Workspace closure.
     await port.storeConnectionSecret({
       owner: serverOwner,
       connectionId: 'conn_lock_1',
@@ -520,6 +519,28 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
       })
     ).toMatchObject({ ok: true, value: 'lock-bot-1' });
 
+    initializeFixturePolicy(fixture);
+    const { dataRoot, workspaceId } = fixture;
+    const { caller } = seedFixtureSession(dataRoot, ADMIN_ACTOR.id, 'administrator');
+    // Release the fixture handles before the archive closes the Workspace database.
+    fixture.workspace.close();
+    fixture.core.close();
+    const archive = await archiveWorkspaceOffMain(dataRoot, {
+      workspaceId,
+      caller,
+      requestId: randomUUID(),
+      modelRole: null,
+    });
+    expect(archive.state).toBe('archived');
+    expect(port.isSessionStopped('sess_ws_1')).toBe(true);
+    expect(notices.at(-1)).toMatchObject({
+      reason: 'workspace_closed',
+      owner: wsOwner,
+      sessionIds: ['sess_ws_1'],
+    });
+
+    expect(port.isSessionStopped('sess_lock_1')).toBe(false);
+    // Vault lock stops active server session synchronously.
     unlock.lock();
     expect(port.isSessionStopped('sess_lock_1')).toBe(true);
     expect(notices.at(-1)).toMatchObject({
@@ -1654,4 +1675,115 @@ describe('Vault core-connection secrets port and program-holder endings', () => 
       client.write = origWrite;
     }
   });
+
+  // A-VLT-32
+  it('ends the grants of a secret that expires while its replacement is on the way to storage', async () => {
+    const { fixture, port } = await setup();
+    const owner = { ownerScope: 'server' as const };
+    const expiry = Date.now() + 1_000;
+    const store = (value: string, expiresAt?: string) =>
+      port.storeConnectionSecret({
+        owner,
+        connectionId: 'conn_expires_in_replacement',
+        displayName: 'Mail',
+        actor: ADMIN_ACTOR,
+        ...(expiresAt ? { expiresAt } : {}),
+        fields: [{ id: 'token', type: 'concealed', value }],
+        destinationsByField: { token: 'https://mail.example.org' },
+      });
+    const first = await store('first-value', new Date(expiry).toISOString());
+
+    const client = getCoreStorageClient(fixture.dataRoot);
+    const write = client.write.bind(client);
+    client.write = (async (target, op, payload, options) => {
+      if (op.op === 'vault.connection.store')
+        await new Promise((resolve) => setTimeout(resolve, Math.max(0, expiry + 50 - Date.now())));
+      return write(target, op, payload, options);
+    }) as typeof client.write;
+    let replaced: Awaited<ReturnType<typeof store>>;
+    try {
+      // The replacement starts while the old secret is still valid.
+      expect(Date.now()).toBeLessThan(expiry - 200);
+      replaced = await store('second-value');
+    } finally {
+      client.write = write;
+    }
+
+    const active = await listVaultGrantsOffMain(fixture.dataRoot, owner, { status: 'active' });
+    expect(active.map((grant) => grant.grantId)).not.toContain(first.grantIdsByField.token);
+    expect(active.map((grant) => grant.grantId)).toEqual([replaced.grantIdsByField.token]);
+  });
+
+  // A-VLT-32
+  it.each([
+    { caller: 'names the version that it saw', named: true },
+    { caller: 'names no version', named: false },
+  ])(
+    'keeps a newer replacement that commits while an earlier one starts again after the end of the old secret, when the earlier caller $caller',
+    async ({ named }) => {
+      const { fixture, port, unlock } = await setup();
+      const owner = { ownerScope: 'server' as const };
+      const connectionId = 'conn_two_replacements';
+      const expiry = Date.now() + 1_000;
+      const store = (
+        value: string,
+        more: Partial<Parameters<typeof port.storeConnectionSecret>[0]> = {}
+      ) =>
+        port.storeConnectionSecret({
+          owner,
+          connectionId,
+          displayName: 'Mail',
+          actor: ADMIN_ACTOR,
+          fields: [{ id: 'token', type: 'concealed', value }],
+          destinationsByField: { token: 'https://mail.example.org' },
+          ...more,
+        });
+      const first = await store('first-value', { expiresAt: new Date(expiry).toISOString() });
+
+      // The old secret ends on the way of the first write to storage. When the earlier caller then asks
+      // for a new secret, the replacement of another caller has just gone through.
+      const backend = unlock.backend();
+      if (!backend.storeFields) throw new Error('The Vault fixture must support storeFields.');
+      const storeNew = backend.storeFields.bind(backend);
+      const client = getCoreStorageClient(fixture.dataRoot);
+      const write = client.write.bind(client);
+      client.write = (async (target, op, payload, options) => {
+        if (op.op === 'vault.connection.store')
+          await new Promise((resolve) => setTimeout(resolve, expiry + 50 - Date.now()));
+        return write(target, op, payload, options);
+      }) as typeof client.write;
+      let newer: Awaited<ReturnType<typeof store>> | undefined;
+      backend.storeFields = async (...args) => {
+        backend.storeFields = storeNew;
+        newer = await store('newer-value');
+        return storeNew(...args);
+      };
+      let refused: unknown;
+      try {
+        await store(
+          'earlier-value',
+          named ? { expected: { referenceId: first.referenceId, version: first.version } } : {}
+        ).catch((error: unknown) => {
+          refused = error;
+        });
+      } finally {
+        client.write = write;
+        backend.storeFields = storeNew;
+      }
+
+      expect(refused).toBeInstanceOf(Error);
+      const active = await listVaultGrantsOffMain(fixture.dataRoot, owner, { status: 'active' });
+      expect(active.map((grant) => grant.grantId)).toEqual([newer?.grantIdsByField.token]);
+      port.registerSession({ sessionId: 'sess_after_both', connectionId, owner });
+      expect(
+        await port.claimConnectionField({
+          owner,
+          connectionId,
+          sessionId: 'sess_after_both',
+          field: 'token',
+          destination: 'https://mail.example.org',
+        })
+      ).toMatchObject({ ok: true, value: 'newer-value' });
+    }
+  );
 });

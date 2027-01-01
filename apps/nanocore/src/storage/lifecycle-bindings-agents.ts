@@ -53,6 +53,7 @@ export interface AgentActivation {
   generation: number;
   scopeKey: string;
   permitted: boolean;
+  readonly claimingTurnId?: string;
 }
 
 function invalid(reason: string): never {
@@ -473,7 +474,7 @@ function claimedTurnEnded(tx: StorageReadTx, agent: AgentRow) {
   return turn.state === 'Completed' || turn.state === 'Failed' || turn.state === 'Cancelled';
 }
 
-function hasWork(tx: StorageReadTx, row: AgentRow) {
+function hasWork(tx: StorageReadTx, row: AgentRow, claimingTurnId?: string) {
   const ended = new Set(['Completed', 'Failed', 'Cancelled']);
   return tx
     .all<StoredTurnColumns>(
@@ -486,6 +487,13 @@ function hasWork(tx: StorageReadTx, row: AgentRow) {
     )
     .some((turn) => {
       if (ended.has(turn.state)) return false;
+      // At T1 only the unbound claimant may share the A4 transaction.
+      if (
+        turn.turn.id === claimingTurnId &&
+        turn.state === 'Queued' &&
+        turn.record.agentScope == null
+      )
+        return false;
       const scope = turn.record.agentScope as { readonly scopeKey?: unknown } | undefined;
       return (
         turn.turn.id === row.fact.active_turn_id ||
@@ -574,7 +582,7 @@ export const AGENT_BINDING: DeclarativeLifecycleBinding<'Agent'> = {
       return !tx.get(
         "SELECT 1 FROM control_threads WHERE id=? AND status='active'",
         current.threadId
-      ) || hasWork(tx, current)
+      ) || hasWork(tx, current, evidence.claimingTurnId)
         ? 'an active Thread with no conflicting Turn'
         : null;
     },

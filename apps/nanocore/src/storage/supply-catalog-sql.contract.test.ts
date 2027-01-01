@@ -282,12 +282,16 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
     };
     const rev2 = publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
       key: WS_KEY,
-      expectedRevisionId: rev1.revisionId,
+      expectedReadSet: {
+        expectedRevision: rev1.revisionId,
+        targetGeneration: 'gen_1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       document: catRev2Doc,
       proposer: ADMIN,
       reason: 'Add V2 inactive and mask shared tool',
-      decisionId: 'dec_2',
-      auditEventId: 'aud_2',
+      recordDecision: () => ({ decisionId: 'dec_2', auditEventId: 'aud_2' }),
       publishedAt: '2026-12-28T01:00:00.000Z',
       targetGeneration: 'gen_1',
       requestKey: 'req_2',
@@ -358,11 +362,15 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
     const promoted = promoteSkillCandidateInTx(tx, {
       workspaceId: 'ws_0195f000-0000-7000-8000-000000000001',
       candidateId: 'cand_1',
-      expectedCatalogRevisionId: rev2.revision.revisionId,
+      expectedReadSet: {
+        expectedRevision: rev2.revision.revisionId,
+        targetGeneration: 'gen_1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       expectedBaseDigest: SKILL_V1_DIGEST,
       candidatePayloadVerified: true,
       actor: ADMIN,
-      hasConfigurationAuthority: true,
       decisionId: 'dec_prom',
       decisionAuditRef: 'aud_prom',
       publishedAt: '2026-12-28T01:10:00.000Z',
@@ -424,7 +432,6 @@ describe('S2 Supply Catalog SQL spine, binding occurrence (R1 #2), and history/c
     const rejected = rejectSkillCandidateInTx(tx, {
       candidateId: 'cand_2',
       actor: { kind: 'user', id: 'usr_admin' },
-      hasConfigurationAuthority: true,
       decisionAuditRef: 'aud_rej',
       decidedAt: '2026-12-28T02:06:00.000Z',
     });

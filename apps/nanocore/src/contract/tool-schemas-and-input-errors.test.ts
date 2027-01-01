@@ -166,7 +166,7 @@ beforeAll(async () => {
   await joinWorkspace(core, workspaceId, owner, administrator);
   await admitConversations(core, provider, administrator);
   const operator = await openOperator(core, administrator);
-  const { revision } = ok(await core.call('administration.server-mcp-list', {}, operator));
+  const { readSet } = ok(await core.call('administration.server-mcp-list', {}, operator));
   ok(
     await core.call(
       'administration.server-mcp-create',
@@ -175,14 +175,14 @@ beforeAll(async () => {
         displayName: 'Team tool',
         allowedTools: [],
         declaration: { kind: 'http', endpoint: upstream.url },
-        expectedRevision: revision,
+        expectedReadSet: readSet,
       },
       operator
     )
   );
   const {
     entry,
-    revision: mcpRevision,
+    readSet: mcpSet,
     credentialBindings,
   } = ok(await core.call('administration.server-mcp-read', { mcpId: TEAM_SERVER }, operator));
   ok(
@@ -190,7 +190,7 @@ beforeAll(async () => {
       'administration.server-mcp-update-binding',
       {
         mcpId: TEAM_SERVER,
-        expectedRevision: mcpRevision,
+        expectedReadSet: mcpSet,
         bindingRevision: entry.bindingRevision,
         allowedTools: ['echo'],
         enabled: true,

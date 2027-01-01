@@ -18,9 +18,12 @@ import {
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
+  CANCELLED,
   completeTurn,
   endOfTask,
+  holdAnswer,
   openWorkers,
+  restart,
   seedWorkers,
   startTask,
   WORKER_AGENT,
@@ -681,6 +684,143 @@ describe('durable emergency withdrawal stop wishes', () => {
       holderEndProof: 'release',
     });
   }, 180_000);
+
+  // A-VLT-13, A-VLT-22. One stop can complete more than one withdrawal.
+  it.each(['plain', 'unreadable unrelated Workspace'])(
+    'records each withdrawal once when two secrets share one Worker and the first Audit write fails (%s)',
+    async (variant) => {
+      const { workspaceId, owner, administrator } = seed.team;
+      const { core, host, stored } = await openWorkersWithSecrets(seed, [
+        {
+          id: 'first-file',
+          material: randomUUID(),
+          way: { visibility: 'runtime-file', targetPath: SECRET_FILE },
+        },
+        {
+          id: 'second-file',
+          material: randomUUID(),
+          way: { visibility: 'runtime-file', targetPath: SECRET_FILE + '-second' },
+        },
+      ]);
+      const first = stored.get('first-file')!.referenceId;
+      const second = stored.get('second-file')!.referenceId;
+      const other =
+        variant === 'plain'
+          ? undefined
+          : ok(await core.call('workspace.create', { name: 'Unrelated' }, administrator.session))
+              .id;
+      const withdraw = (server: typeof core, referenceId: string) =>
+        server
+          .call(
+            'vault.secret-emergency-revoke',
+            { workspaceId, referenceId },
+            administrator.session
+          )
+          .then(ok);
+      async function audit(server: typeof core) {
+        const events = ok(
+          await server.call(
+            'audit.workspace-list',
+            { workspaceId, limit: 100 },
+            administrator.session
+          )
+        ).auditEvents as {
+          action: string;
+          resource: string;
+          outcome: string;
+        }[];
+        const count = (
+          referenceId: string,
+          outcome = 'succeeded',
+          action = 'vault.holders-stopped'
+        ) =>
+          events.filter(
+            (event) =>
+              event.action === action &&
+              event.resource === `vault-reference:${referenceId}` &&
+              event.outcome === outcome
+          ).length;
+        return {
+          first: count(first),
+          second: count(second),
+          unknown: count(first, 'unknown'),
+          secondStored: count(second, 'succeeded', 'vault.secret-emergency-revoke'),
+        };
+      }
+
+      const started = Promise.withResolvers<void>();
+      const interrupted = Promise.withResolvers<void>();
+      host.worker = async (turn) => {
+        await turn.start();
+        started.resolve();
+        await interrupted.promise;
+        accepted(await turn.finish(CANCELLED));
+      };
+      const task = await startTask(core, workspaceId, owner);
+      await workerTurn(host, task);
+      await started.promise;
+      const holder = {
+        turns: [{ threadId: task.threadId, turnId: task.turnId }],
+        hiddenCount: 0,
+        complete: true,
+      };
+      await host.disconnect();
+      expect((await withdraw(core, first)).stillMayHave).toEqual(holder);
+      expect(await audit(core)).toMatchObject({ unknown: 1, first: 0, second: 0 });
+
+      const path = activeWorkspaceDbPath(core.dataRoot, workspaceId);
+      const db = new Database(path);
+      try {
+        db.exec(`CREATE TRIGGER refuse_first_success BEFORE INSERT ON audit_events
+          WHEN NEW.action = 'vault.holders-stopped' AND NEW.outcome = 'succeeded'
+            AND NEW.resource = 'vault-reference:${first}'
+          BEGIN SELECT RAISE(ABORT, 'first_withdrawal_audit_unavailable'); END`); // write-time-exception: Refuse only the first withdrawal's success.
+      } finally {
+        db.close();
+      }
+
+      const stop = holdAnswer(host, 'turn.interrupt');
+      await host.connect();
+      await stop.asked;
+      const pending = withdraw(core, second);
+      try {
+        await expect.poll(async () => (await audit(core)).secondStored, PATIENCE).toBe(1);
+      } finally {
+        stop.letGo();
+        interrupted.resolve();
+      }
+      expect((await pending).stoppedTurns).toEqual(holder);
+      expect(await audit(core)).toMatchObject({ first: 0, second: 1 });
+      await host.disconnect();
+      await core.stop();
+
+      const repair = new Database(path);
+      try {
+        repair.exec('DROP TRIGGER refuse_first_success'); // write-time-exception: Restore Audit writes before recovery.
+      } finally {
+        repair.close();
+      }
+      if (other) {
+        const damaged = new Database(activeWorkspaceDbPath(core.dataRoot, other));
+        try {
+          damaged.exec('ALTER TABLE vault_use_records RENAME TO vault_use_records_damaged'); // write-time-exception: Only an unrelated Workspace is unreadable.
+        } finally {
+          damaged.close();
+        }
+      }
+
+      const recovered = await restart(core);
+      await expect.poll(() => audit(recovered), PATIENCE).toMatchObject({ first: 1, second: 1 });
+      expect(core.output().includes('vault.stop_wish_clear_failed')).toBe(true);
+      await withdraw(recovered, first);
+      await withdraw(recovered, second);
+      expect(await audit(recovered)).toMatchObject({ first: 1, second: 1 });
+      await recovered.stop();
+      const again = await restart(recovered);
+      expect(await audit(again)).toMatchObject({ first: 1, second: 1 });
+    },
+    180_000
+  );
 
   // f82875b8 #1: a failing read of open execution Sandboxes inside the stop-wish watcher loop
   // must never become an unhandled rejection that terminates Core; Core lives and stops the Worker.

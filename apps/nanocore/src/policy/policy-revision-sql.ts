@@ -23,6 +23,7 @@ import { StorageOperationRefusalError } from '../storage/storage-operation-refus
 import { type CompiledPolicyDocument, compiledPolicyDocument } from './compiled-policy.js';
 import { corruptPolicyError, readPolicyHeadIdInTx, scopeKey } from './policy-head-read.js';
 import { readAuditEventRowV1, readPermissionDecisionRowV1 } from './retained-records-v1.js';
+import { groupWithoutSwitch } from './statements.js';
 
 export { readPolicyHeadIdInTx };
 
@@ -74,9 +75,19 @@ export function getCachedCompiledPolicyDocument(
   return compiled;
 }
 
-/** Clears the bounded compiled-document cache (test/restore hygiene only). */
-export function clearCompiledPolicyDocumentCache(): void {
-  compiledPolicyCache.clear();
+/** The final approval check may see its own new revision, but never another use. */
+export function workspaceApprovalUsedInTx(
+  tx: StorageReadTx,
+  workspaceId: string,
+  requestId: string,
+  writtenRevisionId?: string | undefined
+): boolean {
+  return !!tx.get(
+    `SELECT 1 FROM policy_revisions WHERE scope_kind = 'workspace' AND scope_id = ? AND approval_request_id = ? AND revision_id <> ?`,
+    workspaceId,
+    requestId,
+    writtenRevisionId ?? ''
+  );
 }
 
 /** A restore successor must not revive shipped defaults when the last allowance is removed. */
@@ -747,6 +758,9 @@ function reconstructRevisionRowInTx(
   let document: PolicyDocumentV1;
   try {
     document = parsePolicyDocumentForScope(scope, rawDocument);
+    if (scope.kind === 'server') {
+      for (const statement of document.statements) groupWithoutSwitch(statement);
+    }
   } catch (error) {
     throw new StorageOperationRefusalError(
       'recovery_required',

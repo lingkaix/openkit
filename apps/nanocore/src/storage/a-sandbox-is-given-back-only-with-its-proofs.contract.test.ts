@@ -1,16 +1,21 @@
 // openkit-test-platform: posix
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
-import { mutateNanoHostDesiredObjectsOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  mutateNanoHostDesiredObjectsOffMain,
+  readNanoHostDesiredObjectOffMain,
+} from '../hosts/nanohost-desired-objects-storage-ops.js';
 import {
   mutateNanoHostRuntimeTargetOffMain,
   readNanoHostRuntimeTargetOffMain,
 } from '../hosts/nanohost-lifecycle.js';
+import { createNanoHostObjectExchange } from '../hosts/nanohost-object-exchange.js';
 import {
   listOpenExecutionSandboxesOffMain,
   mutateExecutionSandboxLifecycleOffMain,
   type OpenExecutionSandboxSummary,
+  readWorkerHolderEndProofsOffMain,
   recordSandboxReleaseHandoffOffMain,
 } from '../runtime/execution-turn-storage-ops.js';
 import { readWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
@@ -21,16 +26,25 @@ import {
 } from '../test-support/declared-shutdown.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
+  applyOneWorkerPerSandbox,
   completeTurn,
   endOfTask,
+  type OutsideHost,
+  openBeforeTheHost,
+  openWorkers,
+  restart,
   seedWorkers,
   startTask,
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
 import * as files from '../test-support/worker-files.js';
-import { crash, PATIENCE, restart, type WorkWithFiles } from '../test-support/worker-files.js';
-import { shutdownAllCoreStorageClients, shutdownCoreStorageClient } from './core-write-entry.js';
+import { crash, PATIENCE, type WorkWithFiles } from '../test-support/worker-files.js';
+import {
+  getCoreStorageClient,
+  shutdownAllCoreStorageClients,
+  shutdownCoreStorageClient,
+} from './core-write-entry.js';
 import { coreDbPath, serverStoragePath, workspaceGenerationPath } from './fs-layout.js';
 
 /*
@@ -82,6 +96,26 @@ const inWorkspace = <T>({ dataRoot }: Core, use: (db: Database.Database) => T): 
 };
 const inPlaces = <T>({ dataRoot }: Core, use: (db: Database.Database) => T): T =>
   inDatabase(serverStoragePath(dataRoot, 'nanohost'), use);
+
+/** What Core has on record about the stop of one Sandbox. */
+const stopRecord = (core: Core, sandboxRuntimeId: string) =>
+  inPlaces(
+    core,
+    (db) =>
+      db
+        .prepare(
+          `SELECT lifecycle_state AS lifecycleState,
+                  stop_request_id AS stopRequestId,
+                  stop_deadline_at AS stopDeadlineAt
+           FROM sandbox_runtime_records
+           WHERE sandbox_runtime_id = ?`
+        )
+        .get(sandboxRuntimeId) as {
+        readonly lifecycleState: string;
+        readonly stopRequestId: string | null;
+        readonly stopDeadlineAt: string | null;
+      }
+  );
 
 /** Takes the Workspace file-capture record out, and gives the way to put it back. */
 function loseRecord(core: Core): () => void {
@@ -190,6 +224,245 @@ async function heldBy({ core }: WorkWithFiles): Promise<OpenExecutionSandboxSumm
   const held = await listOpenExecutionSandboxesOffMain(core.dataRoot);
   expect(held).toHaveLength(1);
   return held[0]!;
+}
+
+/** Reports a running Sandbox to a Core that is away, as its Host does. Without a new sequence it is the same report. */
+async function reporting({ dataRoot }: Core, sandbox: OpenExecutionSandboxSummary) {
+  const { sandboxRuntimeId, runtimeTargetId: targetId } = sandbox;
+  const known = (await readNanoHostRuntimeTargetOffMain(dataRoot, targetId))!;
+  const { identityId, deploymentId, connectionGeneration } = known;
+  const physicalEpoch = known.physicalEpoch!;
+  const receiptStoreId = known.receiptStoreId!;
+  const running = {
+    id: sandboxRuntimeId,
+    kind: 'sandbox' as const,
+    phase: 'running' as const,
+    attempt: 1,
+    facts: {},
+  };
+  const report = async ({ seq = 1_000_000, appliedRevision = 0, isThere = true } = {}) => {
+    const answer = await mutateNanoHostDesiredObjectsOffMain(dataRoot, {
+      mutation: {
+        ...{ kind: 'apply-sync', targetId },
+        inventory: {
+          schemaVersion: 1,
+          session: { physicalEpoch, connectionGeneration, receiptStoreId },
+          ...{ appliedRevision, seq },
+          health: { status: 'healthy', ownerReviewLagMs: 0 },
+          objects: isThere ? [running] : [],
+        },
+        observer: { identityId, deploymentId, receiptStoreId },
+      },
+      pinnedReady: {
+        ...{ deploymentId, identityId, targetId, physicalEpoch, connectionGeneration },
+        ...{ receiptStoreId, connectionId: `gen:${connectionGeneration}` },
+      },
+    });
+    if (answer.kind !== 'apply-sync') throw new Error(`Core answered with ${answer.kind}.`);
+    return answer;
+  };
+  return { physicalEpoch, receiptStoreId, report };
+}
+
+/** A Sandbox whose Worker works, and a Core that ended without a word. */
+async function openSandbox(): Promise<WorkWithFiles> {
+  const work = await files.taskWithFiles(seed, (turn) => turn.start());
+  work.begin();
+  await expect
+    .poll(async () => (await heldSandboxes(work.core))[0]?.state.lifecycleState, PATIENCE)
+    .toBe('open');
+  await crash(work);
+  return work;
+}
+
+/** The orders for one Sandbox in an answer of Core. */
+const wantsOf = (
+  { objects }: { readonly objects: readonly { readonly id: string; readonly want: string }[] },
+  sandboxRuntimeId: string
+) => objects.filter(({ id }) => id === sandboxRuntimeId).map(({ want }) => want);
+
+/** The first revision in which the Host could have seen the order to run this Sandbox. */
+async function firstRunRevision(core: Core, sandbox: OpenExecutionSandboxSummary) {
+  const stored = await readNanoHostDesiredObjectOffMain(
+    core.dataRoot,
+    sandbox.runtimeTargetId,
+    sandbox.sandboxRuntimeId
+  );
+  const { runSentRevision } = stored!.settlementMeta as {
+    readonly runSentRevision?: number | null;
+  };
+  if (runSentRevision == null) throw new Error('The Host has no order to run the Sandbox.');
+  return runSentRevision;
+}
+
+/** A-FLT-53. Wait for more answers than the former limit, with one request identity throughout. */
+async function expectStopOrders(host: OutsideHost, id: string, request: string, from: number) {
+  const orders = () => host.stopOrders.slice(from).filter((order) => order.id === id);
+  await expect.poll(() => orders().length, PATIENCE).toBeGreaterThan(8);
+  expect(new Set(orders().map((order) => order.deleteRequestId))).toEqual(new Set([request]));
+}
+
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, Math.max(0, ms)));
+
+const beginStop = (
+  { dataRoot }: Core,
+  { sandboxRuntimeId, desiredDeleteRequestId }: OpenExecutionSandboxSummary,
+  deadline: number
+) =>
+  mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    ...{ kind: 'begin-stop', sandboxRuntimeId, stopRequestId: desiredDeleteRequestId! },
+    stopDeadlineAt: new Date(deadline).toISOString(),
+  });
+
+/** Core loses the Host, and with it the Sandbox, while the time for its end still runs. */
+const loseHost = ({ dataRoot }: Core, { sandboxRuntimeId }: OpenExecutionSandboxSummary) =>
+  mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    ...{ kind: 'mark-lost', sandboxRuntimeId, reason: 'host-loss' },
+  });
+
+/** Core decides to stop a Sandbox, and loses it when that takes too long. */
+async function stopWithoutHost(
+  core: Core,
+  sandbox: OpenExecutionSandboxSummary,
+  state: 'closing' | 'lost',
+  whileItStops: () => Promise<unknown> = async () => {}
+): Promise<void> {
+  const { dataRoot } = core;
+  const { sandboxRuntimeId } = sandbox;
+  const isLost = state === 'lost';
+  await beginStop(core, sandbox, Date.now() + (isLost ? 200 : 60_000));
+  await whileItStops();
+  if (!isLost) return;
+  await pause(400);
+  await mutateExecutionSandboxLifecycleOffMain(dataRoot, {
+    ...{ kind: 'mark-lost', sandboxRuntimeId, reason: 'stop-expired' },
+  });
+}
+
+/** A Sandbox that its Host was told to run, and never reported. Core ended without a word. */
+async function neverReported() {
+  const { core, host } = await openWorkers(seed);
+  let named = false;
+  // The Host gets the order to run the Sandbox, and says nothing after it.
+  host.mayOpenSandbox = () => {
+    named = true;
+    host.reports = false;
+    return false;
+  };
+  await startTask(core, seed.team.workspaceId, seed.team.owner);
+  await expect.poll(() => named, PATIENCE).toBe(true);
+  await crash({ core, host });
+  const [sandbox] = await listOpenExecutionSandboxesOffMain(core.dataRoot);
+  return { core, sandbox: sandbox! };
+}
+
+/** Two Sandboxes of one Host whose Workers work, and a Core that ended without a word. */
+async function twoSandboxes() {
+  const { core, host } = await openBeforeTheHost(seed);
+  await applyOneWorkerPerSandbox(core, seed.team.administrator);
+  host.capacity = 2;
+  host.worker = async (turn) => void (await turn.start());
+  await host.connect();
+  for (let count = 0; count < 2; count += 1)
+    await workerTurn(host, await startTask(core, seed.team.workspaceId, seed.team.owner));
+  await expect
+    .poll(
+      async () => (await heldSandboxes(core)).map(({ state }) => state.lifecycleState),
+      PATIENCE
+    )
+    .toEqual(['open', 'open']);
+  await crash({ core, host });
+  const [sandbox, sibling] = await listOpenExecutionSandboxesOffMain(core.dataRoot);
+  return { core, sandbox: sandbox!, sibling: sibling! };
+}
+
+/** The place and the storage of a Sandbox are still taken. */
+async function expectHeld({ dataRoot }: Core, sandbox: OpenExecutionSandboxSummary) {
+  const { sandboxRuntimeId, storageRef } = sandbox;
+  expect(await listOpenExecutionSandboxesOffMain(dataRoot)).toMatchObject([{ sandboxRuntimeId }]);
+  expect(await readWorkerStorageBindingOffMain(dataRoot, storageRef!)).toMatchObject({
+    state: 'attached',
+  });
+}
+
+/**
+ * The exchange of Core with its Host over the stored records. No Core runs, so nothing else moves the
+ * Sandbox. Each report also has the sibling, which runs.
+ */
+async function exchanging(
+  core: Core,
+  sandbox: OpenExecutionSandboxSummary,
+  { sibling }: { sibling?: OpenExecutionSandboxSummary } = {}
+) {
+  const { dataRoot } = core;
+  const { runtimeTargetId: targetId, sandboxRuntimeId } = sandbox;
+  const known = (await readNanoHostRuntimeTargetOffMain(dataRoot, targetId))!;
+  const { identityId, deploymentId, connectionGeneration } = known;
+  const [physicalEpoch, receiptStoreId] = [known.physicalEpoch!, known.receiptStoreId!];
+  const session = { physicalEpoch, connectionGeneration, receiptStoreId };
+  const readiness = () => ({
+    ...{ targetId, identityId, deploymentId, ...session },
+    connectionId: `gen:${connectionGeneration}`,
+  });
+  const exchange = createNanoHostObjectExchange({
+    now: () => new Date().toISOString(),
+    requireExchangeReadiness: readiness,
+    readCurrentReadiness: readiness,
+    readFallbackTargetId: () => targetId,
+    readNativeStorage: () => undefined,
+    readCoreDb: () => ({ dataRoot }),
+    onReport: () => {},
+    readSettledPreparedImage: async () => null,
+    settlePreparedImage: async () => {
+      throw new Error('There is no image here.');
+    },
+  });
+  const base = { id: sandboxRuntimeId, kind: 'sandbox' };
+  const statuses = {
+    running: { ...base, phase: 'running', attempt: 1, facts: {} },
+    absent: {
+      ...{ ...base, phase: 'absent' },
+      proof: {
+        ...{ kind: 'exact_stop', incarnationId: sandboxRuntimeId, writerObservation: {} },
+        sandboxId: sandboxRuntimeId,
+        ...{ originPhysicalEpoch: physicalEpoch, observingPhysicalEpoch: physicalEpoch },
+      },
+    },
+  };
+  const connection = {};
+  let seq = 2_000_000;
+  const report = (appliedRevision: number, phase?: keyof typeof statuses) => {
+    seq += 1;
+    const objects = [
+      ...(phase ? [statuses[phase]] : []),
+      ...(sibling ? [{ ...statuses.running, id: sibling.sandboxRuntimeId }] : []),
+    ];
+    const health = { status: 'healthy', ownerReviewLagMs: 0 };
+    const inventory = { schemaVersion: 1, session, seq, appliedRevision, health, objects };
+    return exchange.exchange(connection, Buffer.from(JSON.stringify(inventory)));
+  };
+  return {
+    report,
+    /** Refuse the answer write while the Host sends this report. */
+    failAnswer: async (appliedRevision: number) => {
+      const client = getCoreStorageClient(dataRoot);
+      const write = client.write.bind(client);
+      const spy = vi.spyOn(client, 'write').mockImplementation((async (
+        ...args: Parameters<typeof write>
+      ) => {
+        if (args[1].op === 'hosts.desired-objects.mutate')
+          throw new Error('Storage did not take this answer.');
+        return write(...args);
+      }) as typeof client.write);
+      try {
+        await expect(report(appliedRevision, 'running')).rejects.toThrow(
+          'Storage did not take this answer.'
+        );
+      } finally {
+        spy.mockRestore();
+      }
+    },
+  };
 }
 
 type Stop = Extract<
@@ -401,17 +674,14 @@ describe('the end of a Sandbox', () => {
     await crash(work);
     const sandbox = await heldBy(work);
     expect(sandbox).toMatchObject({ desiredWant: 'run', turnId: task.turnId });
-    const { sandboxRuntimeId, runtimeTargetId: targetId } = sandbox;
+    const { sandboxRuntimeId } = sandbox;
     await mutateExecutionSandboxLifecycleOffMain(core.dataRoot, {
       ...{ kind: 'begin-stop', sandboxRuntimeId, stopRequestId: 'a'.repeat(64) },
       stopDeadlineAt: new Date(Date.now() + 60_000).toISOString(),
     });
     expect(await heldBy(work)).toMatchObject({ lifecycleState: 'closing', desiredWant: 'run' });
 
-    const known = (await readNanoHostRuntimeTargetOffMain(core.dataRoot, targetId))!;
-    const { identityId, deploymentId, connectionGeneration } = known;
-    const physicalEpoch = known.physicalEpoch!;
-    const receiptStoreId = known.receiptStoreId!;
+    const { physicalEpoch, receiptStoreId, report } = await reporting(core, sandbox);
     // A late report that this Sandbox is ready does not open it again.
     await expect(
       mutateExecutionSandboxLifecycleOffMain(core.dataRoot, {
@@ -419,26 +689,7 @@ describe('the end of a Sandbox', () => {
         createRequestId: work.host.turns[0]!.place.spec.createRequestId,
       })
     ).rejects.toThrow('Lifecycle state precondition failed.');
-    const answer = await mutateNanoHostDesiredObjectsOffMain(core.dataRoot, {
-      mutation: {
-        ...{ kind: 'apply-sync', targetId },
-        inventory: {
-          schemaVersion: 1,
-          session: { physicalEpoch, connectionGeneration, receiptStoreId },
-          ...{ appliedRevision: 0, seq: 1_000_000 },
-          health: { status: 'healthy', ownerReviewLagMs: 0 },
-          objects: [
-            { id: sandboxRuntimeId, kind: 'sandbox', phase: 'running', attempt: 1, facts: {} },
-          ],
-        },
-        observer: { identityId, deploymentId, receiptStoreId },
-      },
-      pinnedReady: {
-        ...{ deploymentId, identityId, targetId, physicalEpoch, connectionGeneration },
-        ...{ receiptStoreId, connectionId: `gen:${connectionGeneration}` },
-      },
-    });
-    if (answer.kind !== 'apply-sync') throw new Error(`Core answered with ${answer.kind}.`);
+    const answer = await report();
     expect(answer.objects.filter(({ id }) => id === sandboxRuntimeId)).toMatchObject([
       { want: 'absent' },
     ]);
@@ -449,6 +700,125 @@ describe('the end of a Sandbox', () => {
     ]);
     await recovered.stop();
   });
+
+  it.each([
+    ['decided to stop it', 'closing'],
+    ['lost it', 'lost'],
+  ] as const)(
+    'gets the same stop when Core %s and the Host repeats a report after a lost answer',
+    async (_, state) => {
+      // A-FLT-53, A-FLT-54
+      const work = await openSandbox();
+      const { core } = work;
+      const sandbox = await heldBy(work);
+      const { report } = await reporting(core, sandbox);
+      await report();
+      await stopWithoutHost(core, sandbox, state);
+
+      // The answer does not reach the Host. The sequence and report stay the same.
+      expect(wantsOf(await report(), sandbox.sandboxRuntimeId)).toEqual(['absent']);
+      expect(wantsOf(await report(), sandbox.sandboxRuntimeId)).toEqual(['absent']);
+      expect(await heldBy(work)).toMatchObject({ lifecycleState: state });
+      await closeAfterCrash(core.dataRoot);
+    }
+  );
+
+  it.each(['closing', 'lost'] as const)(
+    'can be missing in a report only when its Host does not yet have the order to run it (%s)',
+    async (state) => {
+      // A-FLT-53, A-FLT-54
+      const { core, sandbox } = await neverReported();
+      const { report } = await reporting(core, sandbox);
+      const { sandboxRuntimeId } = sandbox;
+      const running = await firstRunRevision(core, sandbox);
+      const isRefused = { code: 'nanohost_object_protocol_fault' };
+      const missing = (seq: number, appliedRevision: number) =>
+        report({ seq: 1_000_000 + seq, appliedRevision, isThere: false });
+
+      await stopWithoutHost(core, sandbox, state);
+      await expect(missing(1, running)).rejects.toMatchObject(isRefused);
+      const answer = await missing(2, 0);
+      expect(wantsOf(answer, sandboxRuntimeId)).toEqual(['absent']);
+      const latest = await missing(3, running - 1);
+      expect(wantsOf(latest, sandboxRuntimeId)).toEqual(['absent']);
+      await expect(missing(4, running)).rejects.toMatchObject(isRefused);
+      await expect(missing(5, latest.revision)).rejects.toMatchObject(isRefused);
+      await expectHeld(core, sandbox);
+      await closeAfterCrash(core.dataRoot);
+    }
+  );
+
+  it.each(['closing', 'lost'] as const)(
+    'cannot be missing in a report once its Host reported it, whatever answer the Host has (%s)',
+    async (state) => {
+      // A-FLT-53, A-FLT-54
+      const work = await openSandbox();
+      const { core } = work;
+      const sandbox = await heldBy(work);
+      const { sandboxRuntimeId } = sandbox;
+      const { report } = await reporting(core, sandbox);
+      await report();
+      await stopWithoutHost(core, sandbox, state, async () => {
+        expect(wantsOf(await report({ seq: 1_000_001 }), sandboxRuntimeId)).toEqual(['absent']);
+      });
+      const latest = await report({ seq: 1_000_002 });
+      expect(wantsOf(latest, sandboxRuntimeId)).toEqual(['absent']);
+      const before = stopRecord(core, sandboxRuntimeId);
+
+      const next = { seq: 1_000_003, appliedRevision: latest.revision };
+      // The earlier report proves that this process had it, and the answer that it has now changes nothing about that.
+      for (const appliedRevision of [latest.revision, 0])
+        await expect(report({ ...next, appliedRevision, isThere: false })).rejects.toMatchObject({
+          code: 'nanohost_object_protocol_fault',
+        });
+      expect(stopRecord(core, sandboxRuntimeId)).toEqual(before);
+      expect(await heldBy(work)).toMatchObject({ sandboxRuntimeId, lifecycleState: state });
+      // Only the missing Sandbox was wrong with that report.
+      expect(wantsOf(await report(next), sandboxRuntimeId)).toEqual(['absent']);
+      await closeAfterCrash(core.dataRoot);
+    }
+  );
+
+  it.each(['stopping', 'lost'] as const)(
+    'keeps its stop and its running sibling across failed answer writes while %s',
+    async (state) => {
+      // A-FLT-53, A-FLT-54
+      const { core, sandbox, sibling } = await twoSandboxes();
+      const { sandboxRuntimeId, desiredDeleteRequestId } = sandbox;
+      const { report, failAnswer } = await exchanging(core, sandbox, { sibling });
+      const old = (await report(0, 'running')).revision;
+      const deadline = Date.now() + 500;
+      await beginStop(core, sandbox, deadline);
+      if (state === 'lost') await loseHost(core, sandbox);
+      const before = stopRecord(core, sandboxRuntimeId);
+      const siblingBefore = stopRecord(core, sibling.sandboxRuntimeId);
+      expect(before).toEqual({
+        lifecycleState: state === 'lost' ? 'lost' : 'closing',
+        stopRequestId: desiredDeleteRequestId,
+        stopDeadlineAt: new Date(deadline).toISOString(),
+      });
+
+      let latest = old;
+      for (let i = 0; i < 12; i += 1) {
+        if (i === 5) await pause(deadline - Date.now() + 1);
+        const applied = i % 2 === 0 ? old : latest;
+        if (i === 2 || i === 9) await failAnswer(applied);
+        const answer = await report(applied, 'running');
+        latest = answer.revision;
+        expect(answer.objects.filter(({ id }) => id === sandboxRuntimeId)).toMatchObject([
+          { want: 'absent', spec: { deleteRequestId: desiredDeleteRequestId } },
+        ]);
+        expect(wantsOf(answer, sibling.sandboxRuntimeId)).toEqual(['run']);
+        expect(stopRecord(core, sandboxRuntimeId)).toEqual(before);
+        expect(stopRecord(core, sibling.sandboxRuntimeId)).toEqual(siblingBefore);
+      }
+      const held = await listOpenExecutionSandboxesOffMain(core.dataRoot);
+      expect(held.map((entry) => entry.sandboxRuntimeId).sort()).toEqual(
+        [sandboxRuntimeId, sibling.sandboxRuntimeId].sort()
+      );
+      await closeAfterCrash(core.dataRoot);
+    }
+  );
 
   it('heals unfenced rc.6/rc.7 successor epoch rows on reconnect, omits the old Sandbox, and keeps the original fence immutable across later Epochs', async () => {
     // A-FLT-22, T26
@@ -597,12 +967,9 @@ describe('the end of a Sandbox', () => {
       expect(initialSandbox.lifecycleState).toBe('closing');
       expect(initialSandbox.stopRequestId).toEqual(expect.any(String));
       expect(initialSandbox.stopDeadlineAt).toEqual(expect.any(String));
-      const initialDesired = host.desiredObjects.find(({ id }) => id === priorSandboxId);
-      expect(initialDesired).toMatchObject({
-        id: priorSandboxId,
-        want: 'absent',
-        spec: { deleteRequestId: initialSandbox.stopRequestId },
-      });
+      await expect
+        .poll(() => host.stopOrders, PATIENCE)
+        .toContainEqual({ id: priorSandboxId, deleteRequestId: initialSandbox.stopRequestId });
 
       // Keep the Sandbox charged with missing file cleanup through period 2 so nothing settles early.
       const putBack = loseRecord(core);
@@ -617,12 +984,14 @@ describe('the end of a Sandbox', () => {
       expect(epoch2).not.toBe(epoch1);
       expect(targetAtGen2.connectionGeneration).toBe(gen2);
 
+      // [C-S10]
       await expect
         .poll(async () => (await heldSandboxes(core))[0]?.state.lifecycleState, PATIENCE)
         .toBe('lost');
       await new Promise((resolve) => setTimeout(resolve, 2_500));
       expect(await heldSandboxes(core)).toHaveLength(1);
-      expect(host.desiredObjects.some(({ id }) => id === priorSandboxId)).toBe(true);
+      // Its place stays taken, but the process that replaced its own gets no order for it.
+      expect(host.desiredObjects.some(({ id }) => id === priorSandboxId)).toBe(false);
       expect(
         inPlaces(
           core,
@@ -713,6 +1082,7 @@ describe('the end of a Sandbox', () => {
             readonly stopDeadlineAt: string | null;
           }
       );
+      // [C-S13]
       expect(finalSandbox).toEqual({
         lifecycleState: 'stopped',
         stopRequestId: initialSandbox.stopRequestId,
@@ -783,11 +1153,21 @@ describe('the end of a Sandbox', () => {
       expect(host.turns[1]!.place.spec.storage.storageRef).toBe(firstStorageRef);
       expect(host.turns[1]!.place.spec.storage.workSlot).toBe(firstWorkSlot);
       expect(host.failure).toBeUndefined();
+
+      // The record names the first process that replaced its own, whichever one was there at the release.
+      await core.stop();
+      const { launchId } = firstTurn.lineage;
+      expect(JSON.parse(memberCoverage[0]!.recordJson)).toMatchObject({ launchId });
+      const ends = await readWorkerHolderEndProofsOffMain(core.dataRoot, [
+        { key: 'use', launchId },
+      ]);
+      expect(ends.get('use')).toEqual({ proof: 'later-epoch', endedAt: expect.any(String) });
+      await closeAfterCrash(core.dataRoot);
     },
     180_000
   );
 
-  it('repeats the original stop on its own period without a second stop identity, physical effect, or deadline', async () => {
+  it('keeps the original stop across a restart until the Host obeys it once', async () => {
     // A-FLT-53
     const work = await files.filesWithoutStop(seed);
     const { core, host, task } = work;
@@ -797,24 +1177,7 @@ describe('the end of a Sandbox', () => {
     const firstStorageRef = firstTurn.place.spec.storage.storageRef as string;
     const firstWorkSlot = firstTurn.place.spec.storage.workSlot as string;
 
-    const readStopRecord = (running: Core) =>
-      inPlaces(
-        running,
-        (db) =>
-          db
-            .prepare(
-              `SELECT lifecycle_state AS lifecycleState,
-                      stop_request_id AS stopRequestId,
-                      stop_deadline_at AS stopDeadlineAt
-               FROM sandbox_runtime_records
-               WHERE sandbox_runtime_id = ?`
-            )
-            .get(priorSandboxId) as {
-            readonly lifecycleState: string;
-            readonly stopRequestId: string | null;
-            readonly stopDeadlineAt: string | null;
-          }
-      );
+    const readStopRecord = (running: Core) => stopRecord(running, priorSandboxId);
 
     const beforeRestart = readStopRecord(core);
     expect(beforeRestart.lifecycleState).toBe('closing');
@@ -824,13 +1187,9 @@ describe('the end of a Sandbox', () => {
     await core.stop();
     await host.disconnect();
     const again = await restart(core);
+    const sent = host.stopOrders.length;
     await host.connect();
-    await expect
-      .poll(() => {
-        const entry = host.desiredObjects.find(({ id }) => id === priorSandboxId);
-        return entry?.kind === 'sandbox' ? entry.spec.deleteRequestId : null;
-      }, PATIENCE)
-      .toBe(beforeRestart.stopRequestId);
+    await expectStopOrders(host, priorSandboxId, beforeRestart.stopRequestId!, sent);
     const afterRestart = readStopRecord(again);
     expect(afterRestart).toEqual(beforeRestart);
 
@@ -899,4 +1258,183 @@ describe('the end of a Sandbox', () => {
     expect(host.turns[1]!.place.spec.storage.workSlot).toBe(firstWorkSlot);
     expect(host.failure).toBeUndefined();
   }, 180_000);
+
+  describe('when it is lost and the same process of its Host comes back', () => {
+    const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    /** The orders to end this Sandbox that the Host got so far, each one once. */
+    const ordersFor = (host: OutsideHost, sandboxId: string) => [
+      ...new Set(
+        host.stopOrders.filter(({ id }) => id === sandboxId).map((order) => order.deleteRequestId)
+      ),
+    ];
+
+    /** A Sandbox whose Worker works, and which the Host does not end before the case allows it. */
+    async function workingSandbox() {
+      const work = await files.taskWithFiles(seed, (turn) => turn.start());
+      const { core, host, begin } = work;
+      host.stops = false;
+      begin();
+      await expect
+        .poll(async () => (await heldSandboxes(core))[0]?.state.lifecycleState, PATIENCE)
+        .toBe('open');
+      const { incarnationId, deleteRequestId } = host.turns[0]!.place.spec;
+      expect(host.stopOrders).toEqual([]);
+      return {
+        work,
+        core,
+        host,
+        sandboxId: incarnationId as string,
+        order: deleteRequestId as string,
+      };
+    }
+
+    /** Waits until Core gives the silent Host up, and connects the same process of it again. */
+    async function giveUpAndReturn(core: Core, host: OutsideHost, sandboxId: string) {
+      const { session } = seed.team.administrator;
+      await expect
+        .poll(
+          async () =>
+            ok(await core.call('nanohost.runtime-target', {}, session)).physicalEpoch === null,
+          { timeout: 100_000, interval: 200 }
+        )
+        .toBe(true);
+      const lost = stopRecord(core, sandboxId);
+      expect(lost.lifecycleState).toBe('lost');
+      await host.connect();
+      return lost;
+    }
+
+    /** Waits for the order to end the Sandbox, and gives what Core has on record at that moment. */
+    async function recordAtOrder(core: Core, host: OutsideHost, sandboxId: string) {
+      await expect.poll(() => ordersFor(host, sandboxId), PATIENCE).toHaveLength(1);
+      return stopRecord(core, sandboxId);
+    }
+
+    /** Core ended between its decision to stop a working Sandbox and the order for it. */
+    async function decidedStop(deadlineInMs: number) {
+      const { work, core, host, sandboxId, order } = await workingSandbox();
+      await crash(work);
+      await mutateExecutionSandboxLifecycleOffMain(core.dataRoot, {
+        ...{ kind: 'begin-stop', sandboxRuntimeId: sandboxId },
+        stopRequestId: order,
+        stopDeadlineAt: new Date(Date.now() + deadlineInMs).toISOString(),
+      });
+      const decided = stopRecord(core, sandboxId);
+      expect(decided).toMatchObject({
+        ...{ lifecycleState: 'closing', stopRequestId: order },
+      });
+      await closeAfterCrash(core.dataRoot);
+      return { core, host, sandboxId, order, decided };
+    }
+
+    it('gets its original order without a new deadline when Core lost it before deciding to stop it', async () => {
+      // A-FLT-53, A-FLT-54
+      const { core, host, sandboxId, order } = await workingSandbox();
+      await host.disconnect();
+      const lost = await giveUpAndReturn(core, host, sandboxId);
+      expect(lost).toMatchObject({ stopRequestId: null, stopDeadlineAt: null });
+      expect(await recordAtOrder(core, host, sandboxId)).toEqual(lost);
+      expect(ordersFor(host, sandboxId)).toEqual([order]);
+      expect(await heldSandboxes(core)).toMatchObject([
+        {
+          target: { sandboxRuntimeId: sandboxId },
+          state: { lifecycleState: 'lost', physicalEpochRelation: 'same' },
+        },
+      ]);
+
+      host.stops = true;
+      await released(core);
+      expect(stopRecord(core, sandboxId)).toMatchObject({
+        lifecycleState: 'stopped',
+        stopDeadlineAt: null,
+      });
+      expect(host.failure).toBeUndefined();
+    }, 240_000);
+
+    it('gets the original stop after its deadline and after another restart until the Host proves its end', async () => {
+      // [C-S10] A-FLT-53, A-FLT-54
+      const { core, host, sandboxId, order, decided } = await decidedStop(1_000);
+      const lost = { ...decided, lifecycleState: 'lost' };
+      const again = await restart(core);
+      await expect.poll(() => stopRecord(again, sandboxId), PATIENCE).toEqual(lost);
+      const checkDelivery = async (running: Core) => {
+        const sent = host.stopOrders.length;
+        await host.connect();
+        await expectStopOrders(host, sandboxId, order, sent);
+        expect(stopRecord(running, sandboxId)).toEqual(lost);
+        expect(await heldSandboxes(running)).toMatchObject([
+          { target: { sandboxRuntimeId: sandboxId }, state: { lifecycleState: 'lost' } },
+        ]);
+      };
+      await checkDelivery(again);
+      await host.disconnect();
+      await again.stop();
+      const recovered = await restart(again);
+      await checkDelivery(recovered);
+
+      host.stops = true;
+      await released(recovered);
+      expect(stopRecord(recovered, sandboxId)).toEqual({ ...decided, lifecycleState: 'stopped' });
+      expect(host.failure).toBeUndefined();
+    }, 120_000);
+
+    it('stays lost under the first request and its deadline when the Host may already have that request', async () => {
+      // A-FLT-50, A-FLT-53, A-FLT-54
+      const { core, host } = await files.filesWithoutStop(seed);
+      const sandboxId = host.turns[0]!.place.spec.incarnationId as string;
+      const stopping = await recordAtOrder(core, host, sandboxId);
+      expect(stopping).toEqual({
+        lifecycleState: 'closing',
+        stopRequestId: ordersFor(host, sandboxId)[0],
+        stopDeadlineAt: expect.any(String),
+      });
+      await host.disconnect();
+      const sent = host.stopOrders.length;
+      const lost = await giveUpAndReturn(core, host, sandboxId);
+      expect(lost).toEqual({ ...stopping, lifecycleState: 'lost' });
+
+      // No time gives the place back or brings another request or deadline.
+      const isPastDeadline = () => Date.now() > Date.parse(stopping.stopDeadlineAt!) + 3_000;
+      for (;;) {
+        expect(stopRecord(core, sandboxId)).toEqual(lost);
+        if (isPastDeadline()) break;
+        await pause(500);
+      }
+      expect(await heldSandboxes(core)).toMatchObject([
+        { state: { lifecycleState: 'lost', physicalEpochRelation: 'same' } },
+      ]);
+      await expectStopOrders(host, sandboxId, stopping.stopRequestId!, sent);
+
+      host.stops = true;
+      await released(core);
+      expect(stopRecord(core, sandboxId)).toEqual({ ...lost, lifecycleState: 'stopped' });
+      expect(host.failure).toBeUndefined();
+    }, 300_000);
+
+    it('gives back its place with proof that it never started while it waited for room', async () => {
+      // A-FLT-50, A-FLT-54: that it waits proves neither that it is there nor that it is gone.
+      const { core, host } = await openWorkers(seed);
+      const { workspaceId, owner } = seed.team;
+      host.room = 'full';
+      await startTask(core, workspaceId, owner);
+      await expect.poll(() => host.waiting, PATIENCE).toBe(1);
+      const [held] = await heldSandboxes(core);
+      const { sandboxRuntimeId } = held!.target;
+      const proofs: string[] = [];
+      host.beforeReport = async (status) => {
+        if (status.id === sandboxRuntimeId && status.phase === 'absent')
+          proofs.push(status.proof.kind);
+      };
+      await host.disconnect();
+      const lost = await giveUpAndReturn(core, host, sandboxRuntimeId);
+      expect(lost).toMatchObject({ stopRequestId: null, stopDeadlineAt: null });
+
+      host.room = 'free';
+      await expect.poll(() => ordersFor(host, sandboxRuntimeId), PATIENCE).toHaveLength(1);
+      await released(core);
+      expect(proofs).toContain('never_started');
+      expect(host.reported).not.toContain('sandbox attempting');
+      expect(host.failure).toBeUndefined();
+    }, 180_000);
+  });
 });

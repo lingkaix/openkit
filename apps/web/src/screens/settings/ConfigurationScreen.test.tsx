@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
 import { ConfigurationScreen } from './ConfigurationScreen';
 import {
   type ConfigEntityKey,
@@ -52,6 +53,7 @@ function readResponse(
     key,
     targetGeneration,
     currentRevisionId: revisionId,
+    readSet: { expectedRevision: revisionId, targetGeneration, dependencies: [] },
     selectedRevision: revisionId ? summaryFor(key, revisionId, false) : null,
     document,
   };
@@ -74,6 +76,7 @@ function applyResponse(
     revisionId,
     predecessorId: REV_1,
     documentDigest: revisionId,
+    readSet: { expectedRevision: revisionId, targetGeneration: TARGET_GEN, dependencies: [] },
     removed: false,
     decisionId: 'dec_2',
     auditEventId: 'aud_2',
@@ -102,16 +105,6 @@ const DEFAULT_PROVIDER_DOC = {
   models: ['gpt-5'],
   credentialSource: { kind: 'vault-key', secretRef: 'vault://vault_1' },
 };
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((done, fail) => {
-    resolve = done;
-    reject = fail;
-  });
-  return { promise, resolve, reject };
-}
 
 function makeClient(
   listConfigs: CoreClient['operations']['config.list'] = vi.fn().mockResolvedValue(DEFAULT_LIST)
@@ -254,8 +247,7 @@ it.each([false, true])(
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
     expect(apply.mock.calls[0]?.[0]).toMatchObject({
       key,
-      targetGeneration: TARGET_GEN,
-      expectedRevisionId: REV_1,
+      expectedReadSet: { expectedRevision: REV_1, targetGeneration: TARGET_GEN, dependencies: [] },
       text: content,
       remove: false,
     });
@@ -343,8 +335,10 @@ it('uses live administration.connector-worker-check, preserves JSONC comments on
       agentId: 'ops',
     })
   );
-  expect(await screen.findByText(/Not ready for Workers in Alpha: stale-system/i)).toBeVisible();
-  expect(screen.getByText('Available to Workers in Alpha')).toBeVisible();
+  expect(
+    await screen.findByText(`Not ready for Workers in Alpha (${WORKSPACE_ALPHA_ID}): stale-system.`)
+  ).toBeVisible();
+  expect(screen.getByText(`Available to Workers in Alpha (${WORKSPACE_ALPHA_ID})`)).toBeVisible();
   expect(screen.getByText(/These systems are listed but not in use/i)).toBeVisible();
 
   const editor = screen.getByRole('textbox', { name: 'Agent · ops source' }) as HTMLTextAreaElement;
@@ -541,8 +535,12 @@ it('never guesses Worker availability from connector-list when administration.co
   expect(screen.queryByText(/Available to Workers/i)).not.toBeInTheDocument();
 
   await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(await screen.findByText('Not ready for Workers in Alpha')).toBeVisible();
-  expect(screen.getByText(/Not ready for Workers in Alpha: orders/i)).toBeVisible();
+  expect(
+    await screen.findByText(`Not ready for Workers in Alpha (${WORKSPACE_ALPHA_ID})`)
+  ).toBeVisible();
+  expect(
+    screen.getByText(`Not ready for Workers in Alpha (${WORKSPACE_ALPHA_ID}): orders.`)
+  ).toBeVisible();
 });
 
 it('allows confirming an explicit empty outside-systems list and keeps selection unchanged if connector listing fails', async () => {
@@ -715,8 +713,11 @@ describe('Configuration settings', () => {
       expect(client.operations['config.apply']).toHaveBeenCalledWith(
         expect.objectContaining({
           key: SERVER_KEY,
-          targetGeneration: TARGET_GEN,
-          expectedRevisionId: REV_1,
+          expectedReadSet: {
+            expectedRevision: REV_1,
+            targetGeneration: TARGET_GEN,
+            dependencies: [],
+          },
           text: draft,
           remove: false,
           requestId: expect.any(String),
@@ -821,7 +822,7 @@ describe('Configuration settings', () => {
     expect(editor()).toHaveValue(draft);
     expect(apply.mock.calls[0]?.[0]).toMatchObject({
       text: draft,
-      expectedRevisionId: REV_1,
+      expectedReadSet: { expectedRevision: REV_1, targetGeneration: TARGET_GEN, dependencies: [] },
     });
     expect(save()).toBeDisabled();
     await user.click(screen.getByRole('button', { name: 'Reload setting' }));
@@ -841,7 +842,11 @@ describe('Configuration settings', () => {
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
     expect(apply.mock.calls[1]?.[0]).toMatchObject({
       text: edited,
-      expectedRevisionId: REV_OTHER,
+      expectedReadSet: {
+        expectedRevision: REV_OTHER,
+        targetGeneration: TARGET_GEN,
+        dependencies: [],
+      },
     });
   });
 
@@ -912,7 +917,11 @@ describe('Configuration settings', () => {
           expect.objectContaining({
             key: SERVER_KEY,
             text: draft,
-            expectedRevisionId: REV_OTHER,
+            expectedReadSet: {
+              expectedRevision: REV_OTHER,
+              targetGeneration: TARGET_GEN,
+              dependencies: [],
+            },
           })
         )
       );
@@ -964,11 +973,9 @@ describe('Configuration settings', () => {
     expect(screen.getByText('Unsaved')).toBeVisible();
     await user.click(save());
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
-    expect(
-      apply.mock.calls.map(([{ text, expectedRevisionId }]) => [text, expectedRevisionId])
-    ).toEqual([
-      [submitted, REV_1],
-      [later, REV_ACK],
+    expect(apply.mock.calls.map(([{ text, expectedReadSet }]) => [text, expectedReadSet])).toEqual([
+      [submitted, { expectedRevision: REV_1, targetGeneration: TARGET_GEN, dependencies: [] }],
+      [later, { expectedRevision: REV_ACK, targetGeneration: TARGET_GEN, dependencies: [] }],
     ]);
   });
 
@@ -989,9 +996,14 @@ describe('Configuration settings', () => {
       fireEvent.change(editor, { target: { value: submitted } });
       await user.click(screen.getByRole('button', { name: 'Save settings' }));
       await waitFor(() => expect(apply).toHaveBeenCalledTimes(1));
+      const firstSubmitted = structuredClone(apply.mock.calls[0]![0]);
       expect(apply.mock.calls[0]?.[0]).toMatchObject({
         text: submitted,
-        expectedRevisionId: REV_1,
+        expectedReadSet: {
+          expectedRevision: REV_1,
+          targetGeneration: TARGET_GEN,
+          dependencies: [],
+        },
       });
       fireEvent.change(editor, { target: { value: original } });
       if (outcome === 'unknown') {
@@ -1015,6 +1027,7 @@ describe('Configuration settings', () => {
         await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
         expect(apply.mock.calls[1]?.[0]?.requestId).toBe(apply.mock.calls[0]?.[0]?.requestId);
         expect(apply.mock.calls[1]?.[0]?.text).toBe(submitted);
+        expect(apply.mock.calls[1]?.[0]).toEqual(firstSubmitted);
 
         vi.spyOn(window, 'confirm').mockClear().mockReturnValueOnce(true);
         await user.click(screen.getByRole('button', { name: 'Provider · openai' }));
@@ -1038,7 +1051,11 @@ describe('Configuration settings', () => {
         await waitFor(() => expect(apply).toHaveBeenCalledTimes(3));
         expect(apply.mock.calls[2]?.[0]).toMatchObject({
           key: PROVIDER_KEY,
-          expectedRevisionId: REV_PROVIDER_1,
+          expectedReadSet: {
+            expectedRevision: REV_PROVIDER_1,
+            targetGeneration: TARGET_GEN,
+            dependencies: [],
+          },
           text: providerEdit,
         });
         return;
@@ -1056,7 +1073,11 @@ describe('Configuration settings', () => {
       expect(apply.mock.calls[1]?.[0]).toMatchObject({
         key: SERVER_KEY,
         text: original,
-        expectedRevisionId: REV_ACK,
+        expectedReadSet: {
+          expectedRevision: REV_ACK,
+          targetGeneration: TARGET_GEN,
+          dependencies: [],
+        },
       });
     }
   );
@@ -1087,7 +1108,11 @@ describe('Configuration settings', () => {
     await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
     expect(apply.mock.calls[1]?.[0]).toMatchObject({
       key: PROVIDER_KEY,
-      expectedRevisionId: REV_PROVIDER_1,
+      expectedReadSet: {
+        expectedRevision: REV_PROVIDER_1,
+        targetGeneration: TARGET_GEN,
+        dependencies: [],
+      },
       text: draft,
     });
   });

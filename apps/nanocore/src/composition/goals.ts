@@ -65,10 +65,10 @@ export function createGoalsModule(
       [COMPLETION_ACCEPTANCE]: approvable,
     },
     start: async () => {
-      const stopThreads = onThreadSettled(
-        dataRoot,
-        ({ workspaceId, threadId }) => void coordinator.changed(workspaceId, threadId)
-      );
+      const stopThreads = onThreadSettled(dataRoot, ({ workspaceId, threadId, capacityCheck }) => {
+        // Checking a waiting Task for capacity is not a change to its Goal.
+        if (!capacityCheck) void coordinator.changed(workspaceId, threadId);
+      });
       // The Goals that became due during a pause of agent work go on when it ends.
       const stopResumes = runtimeConfig.onAgentWorkResumed(
         () =>

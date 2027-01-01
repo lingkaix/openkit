@@ -9,7 +9,7 @@ import {
   closeoutTurnId,
   requestsToCloseOut,
 } from '../history/gate-closeout.js';
-import { isUnfinished } from '../history/gate-outcomes.js';
+import { decidedGateEffect, isUnfinished } from '../history/gate-outcomes.js';
 import { endPendingGate, SELECT_GATE_COLUMNS } from '../history/gate-records.js';
 import type { HistoryReader, HistoryWriter } from '../history/history-events.js';
 import {
@@ -27,6 +27,7 @@ import {
 } from '../history/history-turns.js';
 import { TurnStateSchema } from '../history/retained-work-metadata-v1.js';
 import { readWorkerCheckpointInTx } from '../runtime/worker-checkpoint-storage-ops.js';
+import { endedDeliveries, settleDelivery, unconfirmed } from '../runtime/worker-outcomes.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import { bindStorageTxOwner } from '../storage/control-store.js';
 import {
@@ -98,8 +99,7 @@ function unfinishedTasks(tx: StorageReadTx, workspaceId: string) {
     for (const [id, task] of Object.entries(tasks)) {
       if (task.taskId !== id || task.threadId !== threadId || task.workspaceId !== workspaceId)
         unreadable();
-      if (task.cleanup_unresolved || !['Completed', 'Cancelled', 'Failed'].includes(task.state))
-        count++;
+      if (!['Completed', 'Cancelled', 'Failed'].includes(task.state)) count++;
     }
   }
   return count;
@@ -175,8 +175,21 @@ function requests(reader: HistoryReader, { workspaceId, reason }: Drain) {
     });
 }
 
+// A delivery Turn can end before the drain starts, including while admission is closed.
+function endedWorkspaceDeliveries({ tx, owner }: HistoryReader) {
+  return tx
+    .all<{ threadId: string }>(
+      `SELECT DISTINCT thread_id AS threadId FROM pending_requests
+       WHERE delivery = 'frozen' ORDER BY thread_id`
+    )
+    .flatMap(({ threadId }) => endedDeliveries(tx, owner, threadId));
+}
+
 export function archiveWorkEffects(reader: HistoryReader, input: Drain): LifecycleEffect[] {
   const effects: LifecycleEffect[] = [];
+  const deliveries = new Map(
+    endedWorkspaceDeliveries(reader).map(({ gate }) => [gate.request_id, gate])
+  );
   const waiting = new Set<string>();
   const overdue = new Set<string>();
   for (const row of listUnfinishedTurnRows(reader.tx, reader.owner)) {
@@ -186,8 +199,14 @@ export function archiveWorkEffects(reader: HistoryReader, input: Drain): Lifecyc
     const changes = expires
       ? endTurnEffects(reader, id, { outcome: 'cancelled' })
       : cancelTurnEffects(reader, id, 'cancelled');
-    if (changes.some((effect) => effect.object === 'Turn' && effect.endsIn.includes('Cancelling')))
+    if (
+      changes.some((effect) => effect.object === 'Turn' && effect.endsIn.includes('Cancelling'))
+    ) {
       waiting.add(row.turn.threadId);
+    } else {
+      for (const gate of unconfirmed(reader.tx, id))
+        if (gate.delivery === 'frozen') deliveries.set(gate.request_id, gate);
+    }
     for (const change of changes) {
       if (change.object === 'Gate') continue;
       if (change.object === 'Agent') {
@@ -210,6 +229,10 @@ export function archiveWorkEffects(reader: HistoryReader, input: Drain): Lifecyc
             endsIn: ['Denied'],
           });
   }
+  // Closeout and delivery can both write the same Gate. Declare it once.
+  for (const effect of effects)
+    if (effect.object === 'Gate') deliveries.delete(effect.subjectKey.requestId);
+  for (const gate of deliveries.values()) effects.push(decidedGateEffect(gate));
   for (const { goal } of goals(reader.tx, input.workspaceId)) {
     effects.push({
       object: 'Goal',
@@ -341,22 +364,59 @@ export function settleWorkspaceWork(writer: HistoryWriter, input: Drain) {
       reason: restored ? 'restored_from_snapshot' : 'Workspace archived.',
     });
   }
+  // Read the current Gate revisions after closeout. Cancelling Turns still hold their input.
+  for (const delivery of endedWorkspaceDeliveries(writer)) settleDelivery(writer, delivery, false);
   return turns.map(({ turn }) => turn.id).sort();
+}
+
+function assertSingleWorkspaceRestoreTerminalTasks(tx: StorageReadTx, workspaceId: string): void {
+  for (const { threadId, entries } of tx.all<{ threadId: string; entries: string }>(
+    `SELECT id AS threadId,task_instances_json AS entries FROM control_threads WHERE task_instances_json <> '{}'`
+  )) {
+    const tasks = z
+      .record(
+        z.string(),
+        z.object({
+          taskId: z.string(),
+          workspaceId: z.string(),
+          threadId: z.string(),
+          state: taskState,
+        })
+      )
+      .parse(JSON.parse(entries));
+    for (const [id, task] of Object.entries(tasks)) {
+      if (
+        task.taskId !== id ||
+        task.threadId !== threadId ||
+        task.workspaceId !== workspaceId ||
+        !['Completed', 'Cancelled', 'Failed'].includes(task.state)
+      )
+        unreadable();
+    }
+  }
 }
 
 export function settleRestoredWork(
   writer: HistoryWriter,
   workspaceId: string,
-  actor: string | ActorRef
+  actor: string | ActorRef,
+  mode?: 'single-workspace-restore' | 'whole-deployment-restore'
 ) {
   bindStorageTxOwner(writer.tx, {
     ownerModule: 'History',
     scope: 'workspace',
     allowedObjects: ['Turn', 'Item', 'Gate', 'Agent', 'Goal', 'Task'],
   });
+  if (mode === 'single-workspace-restore') {
+    assertSingleWorkspaceRestoreTerminalTasks(writer.tx, workspaceId);
+  }
+  const effectiveWriter: HistoryWriter =
+    mode === 'whole-deployment-restore'
+      ? { ...writer, restoreExecutionMode: 'whole-deployment-restore' }
+      : writer;
   const actorUserId = typeof actor === 'string' ? actor : actor.id;
   const actorRef = typeof actor === 'string' ? undefined : actor;
-  const ids = settleWorkspaceWork(writer, {
+  const ids = settleWorkspaceWork(effectiveWriter, {
     workspaceId,
     actorUserId,
     actor: actorRef,

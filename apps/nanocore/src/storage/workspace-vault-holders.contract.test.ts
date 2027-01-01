@@ -2,7 +2,7 @@ import { existsSync, renameSync } from 'node:fs';
 import { allocateEntityId } from '@openkit/protocol';
 import { expect, it } from 'vitest';
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import { recordUnavailableWorkerFiles } from '../files/workspace-snapshot-chain.js';
 import { PolicyInterception } from '../policy/interception.js';
 import { fixtureMaterial, installWorkspaceMoveCopy } from '../test-support/vault-values.js';
@@ -116,16 +116,11 @@ it('keeps Workspace use history after a move without waiting for holders at the 
     const stopped: string[] = [];
     const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
     const ops = createVaultOperationImplementations({
-      runtimeConfigManager: createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: startup.initialSnapshot,
-        s2ConfigActive: startup.s2ConfigActive,
-      }),
+      runtimeConfigManager: startup.runtimeConfig,
       coreDb: { dataRoot },
       dataRoot,
       vaultUnlockState: createVaultUnlockState({ dataRoot }),
       policyInterception: new PolicyInterception(),
-      readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
       stopWorkersOf: async (launches) => {
         stopped.push(...launches);
         return new Map();
@@ -183,11 +178,7 @@ it('shows uncollected files from a stopped local Worker alongside imported use h
   try {
     publishFixtureLayoutMarker(dataRoot);
     const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
-    const runtimeConfig = createRuntimeConfigManager({
-      dataRoot,
-      initialSnapshot: startup.initialSnapshot,
-      s2ConfigActive: startup.s2ConfigActive,
-    });
+    const { runtimeConfig } = startup;
     const { reference } = await createVaultReferenceOffMain(dataRoot, {
       ...owner,
       referenceId,

@@ -54,7 +54,7 @@ import {
 } from '../capability/worker-raw-output.js';
 import { createWorkerRuntimeOriginRef } from '../capability/worker-runtime-provenance.js';
 import type { RuntimeConfigSnapshot } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import { mayUseThread, workspaceResourcePolicy } from '../history/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { isSqliteError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
@@ -3100,9 +3100,10 @@ export function registerWorkerInferenceRoutes({
         const agentManifest = currentConfig.agentManifests?.find(
           (candidate) => candidate.id === environmentPackage.agent.agentId
         );
-        const workspaceConfig = currentConfig.workspaceConfigs
-          ? findWorkspaceConfig(currentConfig, environmentPackage.scope.workspaceId)?.config
-          : undefined;
+        const workspaceConfig = projectedWorkspaceSettings(
+          currentConfig,
+          environmentPackage.scope.workspaceId
+        )?.config;
         const declaredAllowlist = agentManifest
           ? resolveAgentAllowedLogicalModelsDeclaration(agentManifest, {
               profileId: environmentPackage.agent.profileId,

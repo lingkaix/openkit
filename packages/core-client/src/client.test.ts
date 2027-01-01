@@ -1,9 +1,5 @@
 import type { AutomationFullRecord } from '@openkit/app-api-schemas';
-import {
-  PROTOCOL_VERSION,
-  ProductSseEventEnvelopeSchema,
-  RequestIdSchema,
-} from '@openkit/protocol';
+import { PROTOCOL_VERSION, ProductSseEventEnvelopeSchema } from '@openkit/protocol';
 import { describe, expect, it } from 'vitest';
 import { parseWorkspaceSharingError } from './app.js';
 import { type CoreClient, createCoreClient } from './client.js';
@@ -3986,16 +3982,6 @@ describe('createCoreClient', () => {
       'POST /api/app/operations/automation.update': {
         body: { ...automation(), status: 'active', revision: 2, nextScheduledAt: timestamp },
       },
-      'POST /api/app/operations/turn.feedback': {
-        body: {
-          turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-          agentId: 'agent_demo',
-          rating: 'good',
-          note: null,
-          createdAt: timestamp,
-          history: [],
-        },
-      },
     });
 
     await expect(
@@ -4094,12 +4080,6 @@ describe('createCoreClient', () => {
       revision: 2,
       nextScheduledAt: timestamp,
     });
-    await expect(
-      client.operations['turn.feedback']({
-        ...{ rating: 'good', note: null },
-        turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64',
-      })
-    ).resolves.toMatchObject({ turnId: 'tu_00000000-0000-77e3-bfde-66477d556f64', rating: 'good' });
     expect(
       requests.find((request) =>
         request.path.endsWith('/api/app/operations/knowledge.proposal.decide')
@@ -4142,7 +4122,15 @@ describe('createCoreClient', () => {
         },
       ],
     };
+    const absentSlot = {
+      expectedRevision: null,
+      targetGeneration: 'sha256:' + 'f'.repeat(64),
+      dependencies: [],
+    };
+    const defaultSlot = { ...absentSlot, expectedRevision: 'sha256:' + '1'.repeat(64) };
+    const teamSlot = { ...absentSlot, expectedRevision: 'sha256:' + '2'.repeat(64) };
     const loggedOutAccount = {
+      readSet: defaultSlot,
       subscriptionProviderId: 'openai-codex',
       accountSlotId: 'default',
       boundProviderIds: ['provider_primary'],
@@ -4152,6 +4140,7 @@ describe('createCoreClient', () => {
       status: 'logged_out',
     };
     const loggedInAccount = {
+      readSet: teamSlot,
       subscriptionProviderId: 'xai',
       accountSlotId: 'team_slot',
       boundProviderIds: ['provider_xai'],
@@ -4216,10 +4205,12 @@ describe('createCoreClient', () => {
       {
         input: {
           subscriptionProviderId: 'xai',
+          expectedReadSet: { ...absentSlot },
           ...{ accountSlotId: 'team_slot', displayName: 'Team' },
         },
         body: {
           subscriptionProviderId: 'xai',
+          expectedReadSet: { ...absentSlot },
           ...{ accountSlotId: 'team_slot', displayName: 'Team' },
         },
         method: 'provider-subscription.account-create',
@@ -4231,11 +4222,13 @@ describe('createCoreClient', () => {
         input: {
           subscriptionProviderId: 'openai-codex',
           accountSlotId: 'default',
+          expectedReadSet: { ...defaultSlot },
           ...{ displayName: 'Default' },
         },
         body: {
           subscriptionProviderId: 'openai-codex',
           accountSlotId: 'default',
+          expectedReadSet: { ...defaultSlot },
           ...{ displayName: 'Default' },
         },
         method: 'provider-subscription.account-update',
@@ -4244,8 +4237,16 @@ describe('createCoreClient', () => {
         route: { body: loggedOutAccount },
       },
       {
-        input: { subscriptionProviderId: 'openai-codex', accountSlotId: 'default' },
-        body: { subscriptionProviderId: 'openai-codex', accountSlotId: 'default' },
+        input: {
+          expectedReadSet: { ...defaultSlot },
+          subscriptionProviderId: 'openai-codex',
+          accountSlotId: 'default',
+        },
+        body: {
+          expectedReadSet: { ...defaultSlot },
+          subscriptionProviderId: 'openai-codex',
+          accountSlotId: 'default',
+        },
         method: 'provider-subscription.account-delete',
         request: 'POST /api/app/operations/provider-subscription.account-delete',
         response: null,
@@ -4335,6 +4336,7 @@ describe('createCoreClient', () => {
     ).resolves.toEqual(loggedOutAccount);
     await expect(
       client.operations['provider-subscription.account-delete']({
+        expectedReadSet: { ...defaultSlot },
         subscriptionProviderId: 'openai-codex',
         accountSlotId: '\uFEFFdefault',
       })
@@ -4352,7 +4354,11 @@ describe('createCoreClient', () => {
       path: '/api/app/operations/provider-subscription.account-status',
     });
     expect(requests.at(-1)).toMatchObject({
-      body: { subscriptionProviderId: 'openai-codex', accountSlotId: '\uFEFFdefault' },
+      body: {
+        expectedReadSet: { ...defaultSlot },
+        subscriptionProviderId: 'openai-codex',
+        accountSlotId: '\uFEFFdefault',
+      },
       hasBody: true,
       method: 'POST',
       path: '/api/app/operations/provider-subscription.account-delete',
@@ -4374,6 +4380,7 @@ describe('createCoreClient', () => {
       {
         input: {
           subscriptionProviderId: 'xai',
+          expectedReadSet: { ...absentSlot },
           ...{ accountSlotId: 'team_slot', displayName: 'Team' },
         },
         method: 'provider-subscription.account-create',
@@ -4384,6 +4391,7 @@ describe('createCoreClient', () => {
         input: {
           subscriptionProviderId: 'openai-codex',
           accountSlotId: 'default',
+          expectedReadSet: { ...defaultSlot },
           ...{ displayName: 'Default' },
         },
         method: 'provider-subscription.account-update',

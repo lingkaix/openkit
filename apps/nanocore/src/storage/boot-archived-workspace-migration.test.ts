@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { InboundCredentialRecord } from '@openkit/app-api-schemas';
-import { allocateEntityId } from '@openkit/protocol';
+import { type AuditEvent, allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterAll, afterEach, describe, expect, it } from 'vitest';
@@ -33,6 +33,7 @@ import {
 } from '../storage-operations/workspace.js';
 import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import {
+  type Caller,
   type Core,
   copyRoot,
   disposeCores,
@@ -40,6 +41,13 @@ import {
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
+import { contentDigest, importFile } from '../test-support/workspace-content.js';
+import {
+  copyWorkspaceTree,
+  publishWorkspaceBackup,
+  verifyReadableBackup,
+  walkWorkspaceSourceForBackupSync,
+} from '../workspace/workspace-backup-files.js';
 import {
   admittedServerPolicyWithHead,
   readRestoreServerAuthority,
@@ -47,9 +55,14 @@ import {
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { fileWorkerStageWorkspaceRestoreTree } from './file-worker-client.js';
+import {
+  fileWorkerStageWorkspaceRestoreTree,
+  fileWorkerVerifyWorkspaceBackup,
+  shutdownFileWorker,
+} from './file-worker-client.js';
 import {
   coreDbPath,
+  readDataRootLayoutMarker,
   workspaceGenerationPath,
   workspaceRestorePredecessorDir,
 } from './fs-layout.js';
@@ -57,6 +70,8 @@ import {
   applyNativeScopeMigrations,
   createStagingReadTx,
   listAppliedNativeMigrationIds,
+  PORTABLE_WORKSPACE_DB_RELATIVE_PATH,
+  withStoppedSqliteInspection,
 } from './migrate.js';
 import { CORE_CALLER } from './storage-caller.js';
 import { rewindSqliteDatabaseToMigration } from './test-support/drizzle-rewind.js';
@@ -390,6 +405,245 @@ async function seedLostSandboxBlocker(
   });
   await shutdownAllCoreStorageClients();
 }
+
+function selectedWorkspace(dataRoot: string, workspaceId: string) {
+  return withStoppedSqliteInspection(coreDbPath(dataRoot), (db) => {
+    const selected = db
+      .prepare<[string], { generation: number | null; revision: number }>(
+        'SELECT active_db_generation AS generation, revision FROM workspace_registry WHERE workspace_id = ?'
+      )
+      .get(workspaceId);
+    if (!selected?.generation) throw new Error('No selected Workspace generation');
+    const { generation, revision } = selected;
+    const path = workspaceGenerationPath(
+      join(dataRoot, 'workspaces', workspaceId),
+      workspaceId,
+      generation
+    );
+    return { generation, revision, path };
+  });
+}
+
+function ratingEvidence(path: string, turnId: string, requestId: string) {
+  return withStoppedSqliteInspection(path, (db) => {
+    const schema = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE name IN ('turn_feedback', 'idx_turn_feedback_turn_request', 'idx_turn_feedback_turn_ordinal') ORDER BY name"
+      )
+      .pluck()
+      .all();
+    const ratings = schema.includes('turn_feedback')
+      ? db
+          .prepare(
+            'SELECT ordinal, request_id, rating FROM turn_feedback WHERE turn_id = ? ORDER BY ordinal'
+          )
+          .all(turnId)
+      : [];
+    // A replay alone can succeed from the Turn even if the original receipt was lost.
+    const receipt = db
+      .prepare(
+        "SELECT * FROM idempotency_requests WHERE command_name = 'thread.message-append' AND request_id = ?"
+      )
+      .get(requestId);
+    return { schema, ratings, receipt, journal: listAppliedNativeMigrationIds(db, 'workspace') };
+  });
+}
+
+/** Only a predecessor can contain a legacy rating, a named replacement and a clear. */
+function seedEarlierRatings(path: string, turnId: string, userId: string, requestId: string) {
+  rewindSqliteDatabaseToMigration(path, {
+    scope: 'workspace',
+    throughTag: '0018_vault_session_fields',
+  });
+  const ratings = [
+    { ordinal: 0, request_id: null, rating: 'good' },
+    { ordinal: 1, request_id: randomUUID(), rating: 'bad' },
+    { ordinal: 2, request_id: randomUUID(), rating: null },
+  ];
+  const db = new Database(path, { fileMustExist: true });
+  try {
+    for (const row of ratings) {
+      db.prepare(
+        `INSERT INTO turn_feedback (turn_id, ordinal, request_id, actor_kind, actor_id, submitted_at, rating)
+         VALUES (?, ?, ?, 'user', ?, ?, ?)`
+      ).run(turnId, row.ordinal, row.request_id, userId, new Date().toISOString(), row.rating); // write-time-exception: the retired writer alone could store these historical Turn ratings.
+    }
+  } finally {
+    db.close();
+  }
+  const before = ratingEvidence(path, turnId, requestId);
+  expect(before.schema).toEqual([
+    'idx_turn_feedback_turn_ordinal',
+    'idx_turn_feedback_turn_request',
+    'turn_feedback',
+  ]);
+  expect(before.ratings).toEqual(ratings);
+  expect(before.journal.at(-1)).toBe('workspace_0018_vault_session_fields');
+  expect(before.receipt).toMatchObject({ request_id: requestId, response_id: turnId });
+  return before;
+}
+
+async function sharedReview(core: Core, workspaceId: string, caller: Caller) {
+  const bytes = 'Draft for review';
+  const { artifactId, artifactVersion } = ok(
+    await importFile(core, workspaceId, { title: 'Draft', bytes }, caller)
+  );
+  const requestId = randomUUID();
+  const target = {
+    kind: 'artifact-version',
+    artifactId,
+    artifactVersion,
+    contentDigest: contentDigest(bytes),
+  };
+  const note = 'Missing references';
+  const judgement = { kind: 'reject', target, choice: null, note };
+  ok(
+    await retryCall(
+      core,
+      'evaluation.judgement-add',
+      { workspaceId, requestId, judgement },
+      caller,
+      requestId
+    )
+  );
+  const feedback = 'Cite the sources.';
+  const decision = { workspaceId, artifactId, artifactVersion, decision: 'rejected', feedback };
+  ok(await retryCall(core, 'artifact.review.decide', decision, caller));
+  const list = async (reader: Core, person: Caller) =>
+    ok(await retryCall(reader, 'artifact.review-list', { workspaceId, artifactId }, person))
+      .reviews;
+  const reviews = await list(core, caller);
+  expect(reviews).toMatchObject([
+    { artifactId, artifactVersion, feedback, judgements: [{ requestId, note }] },
+  ]);
+  return { list, reviews };
+}
+
+it.each(['startup', 'confirmed restore'] as const)(
+  'retires only Turn ratings on %s and keeps shared reviews and private history',
+  async (route) => {
+    const { dataRoot, workspaceId, owner, member, administrator } = await seedTeam();
+    const start = () => startCore({ dataRoot, mode: 'server', identified: true });
+    let core = await start();
+    const thread = { workspaceId, name: 'Private notes', visibility: 'private' };
+    const { id: threadId } = ok(await retryCall(core, 'thread.create', thread, owner.session));
+    const requestId = randomUUID();
+    const message = { workspaceId, threadId, text: 'Private entry' };
+    const append = () =>
+      retryCall(core, 'thread.message-append', message, owner.session, requestId);
+    const original = ok(await append());
+    const { turnId } = original;
+    const audit = async (caller: Caller): Promise<AuditEvent[]> =>
+      ok(await retryCall(core, 'audit.workspace-list', { workspaceId, limit: 100 }, caller))
+        .auditEvents;
+    const event = (await audit(owner.session)).find((e) => e.requestId === requestId);
+    expect(event).toMatchObject({ threadId, turnId, action: 'thread.message-append' });
+    const review = await sharedReview(core, workspaceId, owner.session);
+    await core.stop();
+
+    const source = selectedWorkspace(dataRoot, workspaceId);
+    const before = seedEarlierRatings(source.path, turnId, owner.userId, requestId);
+    if (route === 'confirmed restore') {
+      const backupId = allocateEntityId('wsbak');
+      const identity = { dataRoot, workspaceId, backupId };
+      try {
+        const client = getCoreStorageClient(dataRoot);
+        // write-time-exception: historical 0018 backup made through the backup owners, as the 0018 build would produce it
+        const sealed = await client.withWorkspaceFreeze(workspaceId, async () => {
+          const selection = { ...identity, sourceGeneration: source.generation };
+          const walked = walkWorkspaceSourceForBackupSync(selection);
+          await publishWorkspaceBackup(
+            {
+              ...selection,
+              capturedRevision: source.revision,
+              purpose: 'backup',
+              request: null,
+              createdAt: new Date().toISOString(),
+            },
+            async (dir) => {
+              const { files } = await copyWorkspaceTree(walked, dir, undefined, 'backup');
+              return {
+                inventory: [...files],
+                directories: [...walked.directories],
+                omissions: [...walked.omissions],
+              };
+            },
+            (bundleDir) =>
+              verifyReadableBackup({
+                bundleDir,
+                expectedWorkspaceId: workspaceId,
+                expectedBackupId: backupId,
+                expectedDeploymentId: readDataRootLayoutMarker(dataRoot).deploymentId,
+                expectedPurposes: ['backup'],
+                expectedSourceGeneration: source.generation,
+                expectedRequest: null,
+              })
+          );
+          return fileWorkerVerifyWorkspaceBackup(identity);
+        });
+        await shutdownAllCoreStorageClients();
+        const snapshot = join(sealed.bundleDir, PORTABLE_WORKSPACE_DB_RELATIVE_PATH);
+        expect(ratingEvidence(snapshot, turnId, requestId)).toEqual(before);
+        const digest = contentDigest(readFileSync(snapshot));
+        core = await start();
+        const later = { workspaceId, name: 'After capture', visibility: 'workspace' };
+        const { id: laterId } = ok(await retryCall(core, 'thread.create', later, owner.session));
+        ok(await retryCall(core, 'workspace.archive', { workspaceId }, owner.session));
+        const choice = await reviewedRestore(core, workspaceId, backupId, administrator.session);
+        const restored = ok(
+          await core.call('workspace.backup-restore', choice, administrator.session)
+        );
+        expect(restored.disposition).toBe('restored');
+        const threads = ok(
+          await retryCall(core, 'thread.list', { workspaceId }, owner.session)
+        ).items;
+        expect(threads).toContainEqual(expect.objectContaining({ id: threadId }));
+        expect(threads).not.toContainEqual(expect.objectContaining({ id: laterId }));
+        await core.stop();
+        expect(await fileWorkerVerifyWorkspaceBackup(identity)).toEqual(sealed);
+        expect(contentDigest(readFileSync(snapshot))).toBe(digest);
+      } finally {
+        await shutdownAllCoreStorageClients();
+        await shutdownFileWorker();
+      }
+    } else {
+      core = await start();
+      await core.stop();
+    }
+
+    const selected = selectedWorkspace(dataRoot, workspaceId);
+    if (route === 'confirmed restore')
+      expect(selected.generation).toBeGreaterThan(source.generation);
+    const after = ratingEvidence(selected.path, turnId, requestId);
+    // Report storage and export failures independently even when both still expose ratings.
+    expect.soft(after.schema).toEqual([]);
+    expect.soft(after.journal).toEqual([...before.journal, 'workspace_0019_drop_turn_feedback']);
+    expect(after.receipt).toEqual(before.receipt);
+
+    core = await start();
+    const address = { workspaceId, threadId, turnId };
+    expect(ok(await retryCall(core, 'turn.read', address, owner.session)).id).toBe(turnId);
+    expect(await audit(owner.session)).toContainEqual(event);
+    expect(await review.list(core, member.session)).toEqual(review.reviews);
+    expect([403, 404]).toContain(
+      (await retryCall(core, 'turn.read', address, member.session)).status
+    );
+    const visible = await audit(member.session);
+    expect(visible.length).toBeGreaterThan(0);
+    expect(
+      visible.some((e) => e.id === event?.id || e.threadId === threadId || e.turnId === turnId)
+    ).toBe(false);
+    expect(ok(await append())).toEqual(original);
+    const { checkedFiles } = ok(
+      await retryCall(core, 'workspace.export', { workspaceId }, administrator.session)
+    );
+    expect(checkedFiles).toContain('records/turns.jsonl');
+    expect(checkedFiles).toContain('records/tables/artifact_reviews.jsonl');
+    expect(checkedFiles).not.toContain('records/turn-feedback.jsonl');
+    await core.stop();
+  },
+  120_000
+);
 
 describe('Core startup migrates archiving and archived Workspace databases (sprint-data)', () => {
   it('migrates an archived Workspace at start, leaves its database complete in the main file, and supports read, unarchive, and write', async () => {

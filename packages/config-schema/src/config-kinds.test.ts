@@ -2,17 +2,19 @@ import { describe, expect, it } from 'vitest';
 import {
   AgentConfigV2Schema,
   ConfigEntityKeySchema,
-  formatSubscriptionInstanceId,
   LocalAiBackendConfigV1Schema,
   ModelPresetsConfigV1Schema,
   ProviderConfigV2Schema,
-  parseSubscriptionInstanceId,
   ServerRuntimeConfigV1Schema,
   SupplyCatalogConfigV2Schema,
   UserPreferencesConfigV1Schema,
   WorkspaceDataSourcesConfigV2Schema,
   WorkspaceSettingsConfigV2Schema,
 } from './config-kinds.js';
+import {
+  formatSubscriptionInstanceId,
+  parseSubscriptionInstanceId,
+} from './provider-subscription.js';
 
 describe('S2 config kind schemas and keys', () => {
   it('enforces scope and singleton rules on ConfigEntityKeySchema', () => {

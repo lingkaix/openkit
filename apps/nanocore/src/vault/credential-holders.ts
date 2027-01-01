@@ -10,7 +10,7 @@ import {
 import { compareCodeUnits } from '@openkit/protocol';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import { mayUseThread } from '../history/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
@@ -613,7 +613,7 @@ export async function buildWithdrawalPreview(input: {
   let bindingsComplete = true;
 
   const snapshot = viewer.runtimeConfig?.current();
-  const loadedWorkspace = snapshot ? findWorkspaceConfig(snapshot, workspaceId) : null;
+  const loadedWorkspace = snapshot ? projectedWorkspaceSettings(snapshot, workspaceId) : null;
   if (loadedWorkspace) {
     const manifestNameById = new Map(
       snapshot!.agentManifests.map((manifest) => [manifest.id, manifest.displayName])

@@ -4,6 +4,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { coreFailure } from '../../test/operation-failure';
 import { accountAdmissionKey } from '../account/session';
 import { AccessTokensScreen } from './AccessTokensScreen';
 
@@ -491,4 +492,18 @@ describe('Access tokens administration', () => {
       window.matchMedia = originalMatchMedia;
     }
   });
+});
+
+it.each([
+  'This token was already rotated. Use its successor.',
+  'This token ended. Create a new token.',
+  'Manage this token on the Channel page.',
+])('explains why rotation was refused and offers no token: %s', async (reason) => {
+  const user = userEvent.setup();
+  const error = await coreFailure(409, 'access_token_not_rotatable', reason);
+  renderScreen(makeClient({ 'token.rotate': vi.fn().mockRejectedValue(error) }));
+  await user.click(await screen.findByRole('button', { name: 'Rotate' }));
+  await user.click(screen.getByRole('button', { name: 'Confirm rotation' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent(reason);
+  expect(screen.queryByLabelText('Issued token')).toBeNull();
 });

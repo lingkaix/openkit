@@ -249,6 +249,22 @@ describe('contract identity admission before effects', () => {
 });
 
 describe('HTTP error parsing, request identity, and sharing error helpers', () => {
+  it('distinguishes a validated Core sentence from a coded fallback', async () => {
+    const body = { code: 'INVALID_PASSWORD', message: 'Check the password.' };
+    const failure = async (value: unknown) =>
+      parseJsonResponse(Response.json(value, { status: 403 }), z.never()).catch(
+        (error: unknown) => {
+          if (!(error instanceof ApiCallError)) throw error;
+          return error;
+        }
+      );
+    const fallback = await failure(body);
+    expect(fallback.code).toBe('INVALID_PASSWORD');
+    expect(fallback.coreMessage).toBeUndefined();
+    const core = await failure({ ...body, protocolVersion: PROTOCOL_VERSION });
+    expect(core.coreMessage).toBe('Check the password.');
+  });
+
   it('trims plain-text HTTP error bodies and falls back to the status line for blank or non-protocol bodies', async () => {
     const schema = z.object({ ok: z.boolean() });
 
@@ -312,20 +328,21 @@ describe('HTTP error parsing, request identity, and sharing error helpers', () =
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
     );
 
-    const originalCrypto = globalThis.crypto;
+    const uuidDescriptor = Object.getOwnPropertyDescriptor(crypto, 'randomUUID');
+    const random = vi.spyOn(Math, 'random').mockImplementation(() => {
+      throw new Error('Request IDs require browser randomness');
+    });
     try {
-      Object.defineProperty(globalThis, 'crypto', {
-        value: undefined,
-        configurable: true,
-      });
-      expect(createRequestId()).toMatch(
+      Object.defineProperty(crypto, 'randomUUID', { value: undefined, configurable: true });
+      const first = createRequestId();
+      expect(first).toMatch(
         /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
       );
+      expect(createRequestId()).not.toBe(first);
     } finally {
-      Object.defineProperty(globalThis, 'crypto', {
-        value: originalCrypto,
-        configurable: true,
-      });
+      random.mockRestore();
+      if (uuidDescriptor) Object.defineProperty(crypto, 'randomUUID', uuidDescriptor);
+      else Reflect.deleteProperty(crypto, 'randomUUID');
     }
   });
 

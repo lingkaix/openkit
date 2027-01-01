@@ -1,5 +1,5 @@
 import type { ConversationTargetCatalog } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import { TurnSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
@@ -9,6 +9,9 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
+import { repeatChange, unknownOutcome } from '../../test/sent-change';
 import { useWorkspaceStore } from '../workspace-store';
 import { chatKeys } from './data';
 
@@ -58,15 +61,6 @@ const CONVERSATION_TARGET = {
 
 type CoreOverrides = Partial<Record<string, unknown>>;
 type AppOverrides = Partial<Record<string, unknown>>;
-
-/** Holds command settlement so tests observe the complete pending request. */
-function createDeferred<T>() {
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((_resolvePromise, rejectPromise) => {
-    reject = rejectPromise;
-  });
-  return { promise, reject };
-}
 
 /** Build a fake CoreClient; per-test overrides replace individual methods. */
 function makeClient(core: CoreOverrides = {}, app: AppOverrides = {}): CoreClient {
@@ -404,13 +398,14 @@ describe.each([
   });
 
   it.each([
-    ['failure', new ApiCallError(409, 'Busy', { code: 'target_busy' })],
+    ['refusal', coreFailure(409, 'agent_work_paused', 'Work is paused.')],
     ['uncertainty', new TypeError('Transport closed')],
   ])(
-    'retains the entire %s request across a catalog refresh and exact retry',
-    async (_kind, error) => {
+    'retains the draft, artifact and effort across a catalog refresh after %s',
+    async (kind, failure) => {
+      const error = await failure;
       const user = userEvent.setup();
-      const pending = createDeferred<unknown>();
+      const pending = deferred<unknown>();
       const submitConversation = vi
         .fn()
         .mockReturnValueOnce(pending.promise)
@@ -451,7 +446,7 @@ describe.each([
       await user.type(screen.getByRole('textbox', { name: 'Message' }), 'Exact draft  ');
       await user.click(screen.getByRole('button', { name: 'Send message' }));
       await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(1));
-      const first = submitConversation.mock.calls[0];
+      const first = structuredClone(submitConversation.mock.calls[0]);
       expect(first?.[0]).toEqual({
         workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
         threadId:
@@ -467,7 +462,10 @@ describe.each([
         ],
         requestId: expect.any(String),
       });
-      expect(await screen.findByRole('button', { name: 'Send message' })).toBeDisabled();
+      await waitFor(() => {
+        expect(screen.queryByRole('heading', { name: 'What can we get done?' })).toBeNull();
+        expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
+      });
       catalog = effortCatalog();
       catalog.targets.forEach((target) => {
         target.logicalModels = target.logicalModels.map((model) =>
@@ -479,20 +477,36 @@ describe.each([
       });
       await act(async () => pending.reject(error));
       expect(
-        await screen.findByText(
-          error instanceof TypeError
-            ? "We couldn't confirm OpenKit received this. Check."
-            : "Couldn't send that message. Try again."
-        )
+        await screen.findByText(kind === 'uncertainty' ? unknownOutcome.message : 'Work is paused.')
       ).toBeInTheDocument();
+      if (kind === 'refusal') {
+        expect(screen.getByRole('button', { name: 'Edit' })).toBeVisible();
+        expect(screen.queryByRole('button', { name: 'Check' })).toBeNull();
+      }
       expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Exact draft  ');
-      expect(screen.getByRole('button', { name: 'Remove Brief' })).toBeInTheDocument();
-      await user.click(screen.getByRole('button', { name: /Thinking/ }));
-      expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual(['Low']);
-      await user.keyboard('{Escape}');
-      await user.click(screen.getByRole('button', { name: 'Send message' }));
+      if (kind === 'uncertainty') {
+        expect(screen.getByText('Brief')).toBeVisible();
+        expect(screen.queryByRole('button', { name: 'Remove Brief' })).toBeNull();
+        for (const name of [/Thinking/, /Conversation agent/, /Model$/]) {
+          const picker = screen.queryByRole('button', { name });
+          if (picker) expect(picker).toBeDisabled();
+        }
+      } else {
+        expect(screen.getByRole('button', { name: 'Remove Brief' })).toBeInTheDocument();
+        await user.click(screen.getByRole('button', { name: /Thinking/ }));
+        expect(screen.getAllByRole('option').map((option) => option.textContent)).toEqual(['Low']);
+        await user.keyboard('{Escape}');
+      }
+      expect(submitConversation).toHaveBeenCalledTimes(1);
+      if (kind === 'uncertainty') await repeatChange(user);
+      else await user.click(screen.getByRole('button', { name: 'Send message' }));
       await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
-      expect(submitConversation.mock.calls[1]).toEqual(first);
+      if (kind === 'uncertainty') expect(submitConversation.mock.calls[1]).toEqual(first);
+      else
+        expect(submitConversation.mock.calls[1]?.[0]).toEqual({
+          ...first[0],
+          requestId: expect.any(String),
+        });
       expect(createThread).toHaveBeenCalledTimes(surface === 'starter' ? 1 : 0);
     }
   );
@@ -512,10 +526,8 @@ describe.each([
     );
     await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Keep omission');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
-    expect(
-      await screen.findByText("We couldn't confirm OpenKit received this. Check.")
-    ).toBeInTheDocument();
-    const first = submitConversation.mock.calls[0];
+    expect(await screen.findByText(unknownOutcome.message)).toBeInTheDocument();
+    const first = structuredClone(submitConversation.mock.calls[0]);
     expect(first?.[0]).not.toHaveProperty('reasoningEffort');
     await act(async () => {
       cache.setQueryData(
@@ -531,7 +543,7 @@ describe.each([
       );
       await cache.invalidateQueries({ queryKey: ['conversation-targets'] });
     });
-    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    await repeatChange(user);
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
     expect(submitConversation.mock.calls[1]).toEqual(first);
   });

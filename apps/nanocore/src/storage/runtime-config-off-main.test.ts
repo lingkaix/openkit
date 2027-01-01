@@ -100,7 +100,7 @@ describe('Configuration read and proposal placement', () => {
       ],
     ] as const) {
       const key = { scopeKind: 'server', ownerId: 'server', kind, instanceId } as const;
-      const { currentRevisionId: expectedRevisionId, targetGeneration } = await client.read(
+      const { currentRevisionId: expectedRevisionId } = await client.read(
         target,
         storage.readHeadOrRevisionWithGenerationCore,
         { key }
@@ -111,15 +111,17 @@ describe('Configuration read and proposal placement', () => {
         allowChannelRefusalRemoval: true,
       });
       await client.write(target, storage.applyTextCore, {
-        ...input,
+        key,
+        text: input.text,
+        remove: false,
         actor,
         actorRef: { kind: 'user', id: adminId },
         caller: { kind: 'user', userId: adminId, isDeploymentAdministrator: true },
         requestId: randomUUID(),
         reason: 'Configure the Administration Tools model',
         serverMode: false,
-        targetGeneration,
-        ...(readSet ? { expectedReadSet: readSet } : {}),
+
+        expectedReadSet: readSet!,
       });
     }
     const manager = await openRuntimeConfig({ dataRoot, mode: 'local' });

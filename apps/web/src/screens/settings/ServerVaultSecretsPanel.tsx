@@ -2,7 +2,7 @@ import {
   NarrowWorkspaceVaultGrantRequestSchema,
   type OperationInput,
 } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
+import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
@@ -136,7 +136,7 @@ export function ServerVaultSecretsPanel() {
       const secret = hold.current;
       hold.current = null;
       try {
-        const requestId = crypto.randomUUID();
+        const requestId = createRequestId();
         if (input.action === 'save') {
           if (!secret) throw new Error('Secret input is required.');
           await client.operations['vault.server-mcp-secret-create']({
@@ -273,7 +273,7 @@ export function ServerVaultSecretsPanel() {
 
   async function replaceSecret() {
     if (!rotating || disabled || !material) return;
-    const requestId = crypto.randomUUID();
+    const requestId = createRequestId();
     const { referenceId, expectedVersion, connections } = rotating;
     const input = {
       requestId,

@@ -1,0 +1,7 @@
+[
+  {
+    "scope": "production",
+    "symbol": "isPublicGitHubRepositoryUrl",
+    "allowedModules": []
+  }
+]

@@ -1,4 +1,4 @@
-import { ApiCallError } from '@openkit/core-client';
+import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
@@ -39,7 +39,7 @@ export function DisableUserScreen() {
       try {
         const response = await client.operations['user.disable']({
           targetUserId,
-          requestId: crypto.randomUUID(),
+          requestId: createRequestId(),
         });
         const { userId, status, disabledAt } = response.user;
         if (userId !== targetUserId || status !== 'disabled')

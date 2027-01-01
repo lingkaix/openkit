@@ -147,13 +147,11 @@ export class BirdApp {
   /** The records that a reader sees, in the order of their values. */
   async records(collection = 'birds') {
     const { appId, workspaceId } = this;
-    const { items } = ok(
-      await this.core.call(
-        'kernel.records.list',
-        { workspaceId, appId, collection, schemaRevision: 1, perPage: 100 },
-        this.person.session
-      )
-    );
+    const call = async (operation: string, input: object) =>
+      ok(await this.core.call(operation, { workspaceId, appId, ...input }, this.person.session));
+    const { schemaRevision } = await call('kernel.apps.get', {});
+    const wanted = { collection, schemaRevision, perPage: 100 };
+    const { items } = await call('kernel.records.list', wanted);
     return items as { id: string; data: Readonly<Record<string, unknown>> }[];
   }
 

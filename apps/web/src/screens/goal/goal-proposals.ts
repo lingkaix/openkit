@@ -1,12 +1,11 @@
 import {
   GoalBoardChangeOpSchema,
   GoalBoardChangeProposalSchema,
-  type GoalCard,
   GoalCardSchema,
   GoalDispositionSchema,
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
-import { cardTitle, formatGoalTimestamp } from './goal-authority';
+import { cardTitle, formatGoalTimestamp, type GoalCard } from './goal-authority';
 
 const ReadableCompletionCandidateSchema = GoalDispositionSchema.options[3].shape.candidate;
 const ReadableBoardChangeOpSchema = z.discriminatedUnion('op', [

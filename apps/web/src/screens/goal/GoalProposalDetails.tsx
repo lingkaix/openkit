@@ -1,4 +1,4 @@
-import type { GoalCard } from '@openkit/protocol/retained';
+import type { GoalCard } from './goal-authority';
 import type {
   IncompleteBoardChangeProposal,
   IncompleteCompletionProposal,

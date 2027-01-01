@@ -20,11 +20,12 @@ test('completes first-owner bootstrap from the sign-up screen before signing in'
     const bootstrap = /^Token: (\S+)$/m.exec(emission)?.[1];
     expect(bootstrap).toBeTruthy();
     await page.goto(stack.webUrl);
-    await page.getByRole('button', { name: 'Sign up' }).click();
-    await page.getByRole('textbox', { name: 'Name' }).fill(owner.name);
+    await expect(page.getByText('Registration is by invitation.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Sign up' })).toHaveCount(0);
+    await page.getByRole('button', { name: 'Use bootstrap token' }).click();
+    await page.getByRole('textbox', { name: 'Display name' }).fill(owner.name);
     await page.getByRole('textbox', { name: 'Email' }).fill(owner.email);
     await page.getByLabel('Password').fill(password);
-    await page.getByRole('button', { name: 'Sign up' }).last().click();
     await expect(page.getByLabel('Bootstrap token')).toBeVisible();
 
     await page.getByLabel('Bootstrap token').fill(bootstrap ?? '');

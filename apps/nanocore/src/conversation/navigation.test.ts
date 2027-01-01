@@ -14,6 +14,7 @@ import { createTurn, endTurn } from '../history/work-history-writes.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { type Core, disposeCores, ok, seedTeam, startCore } from '../test-support/core-process.js';
+import { confirmCascade, expectGoalNotCancelling } from '../test-support/goal-work.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { readConversationNavigation } from './navigation.js';
 
@@ -71,17 +72,25 @@ it('lists what works first, counts unread messages, and shows no private Thread 
     body: { code: 'invalid_request' },
   });
 
+  const address = { goalId: goal.goalId, threadId: goal.threadId };
   ok(
-    await call('goal.cancel', {
-      goalId: goal.goalId,
-      threadId: goal.threadId,
-      expectedRevision: goal.changeRevision,
-      reason: 'Enough.',
+    await confirmCascade({
+      call,
+      operation: 'goal.cancel',
+      address,
+      input: { expectedRevision: goal.changeRevision, reason: 'Enough.' },
+      unchanged: async () => {
+        const current = ok(await call('goal.read', address)).goal;
+        expectGoalNotCancelling(current);
+        expect(current.changeRevision).toBe(goal.changeRevision);
+      },
     })
   );
-  expect(brief(await list())).toContainEqual(
-    expect.objectContaining({ id: goal.threadId, activity: 'goal', state: 'idle' })
-  );
+  await expect
+    .poll(async () => brief(await list()))
+    .toContainEqual(
+      expect.objectContaining({ id: goal.threadId, activity: 'goal', state: 'idle' })
+    );
   ok(await call('thread.archive', { threadId: mine.id }));
   expect(brief(await list()).map(({ id }) => id)).not.toContain(mine.id);
 });

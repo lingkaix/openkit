@@ -22,6 +22,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { deferred } from '../../test/deferred';
 import { useWorkspaceStore } from '../workspace-store';
 import { isAuthoritativeIntroduceItem } from './data';
 
@@ -238,17 +239,6 @@ const INTRODUCE_MUTATION_V2 = IntroduceWorkspaceArtifactResponseSchema.parse({
 });
 
 type MethodOverrides = Partial<Record<string, unknown>>;
-
-/** Creates a caller-controlled promise for proving pre-settlement UI state. */
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
 
 function artifactsFor(workspaceId: string) {
   return workspaceId === WORKSPACE_B.id ? [ARTIFACT_B] : [ARTIFACT, IMPORTED_ARTIFACT];
@@ -542,7 +532,7 @@ async function submitMultilineImport(
 
 /** Starts one imported-Artifact introduction whose authoritative Turn is still pending. */
 async function startImportedIntroduction(user: ReturnType<typeof userEvent.setup>) {
-  const turnRead = createDeferred<ReturnType<typeof introduceTurn>>();
+  const turnRead = deferred<ReturnType<typeof introduceTurn>>();
   const getTurn = vi.fn().mockReturnValue(turnRead.promise);
   const introduceWorkspaceArtifact = vi.fn().mockResolvedValue(INTRODUCE_MUTATION);
   renderApp(
@@ -950,7 +940,7 @@ describe('Artifacts', () => {
 
   it('imports through the current schema then settles from an authoritative list refetch', async () => {
     const user = userEvent.setup();
-    const importRead = createDeferred<ReturnType<typeof ListArtifactsResponseSchema.parse>>();
+    const importRead = deferred<ReturnType<typeof ListArtifactsResponseSchema.parse>>();
     const listArtifacts = vi
       .fn()
       .mockResolvedValueOnce(ListArtifactsResponseSchema.parse({ items: [ARTIFACT] }))
@@ -993,7 +983,7 @@ describe('Artifacts', () => {
 
   it('introduces from listed Threads at the selected Artifact version and settles from the completed Turn item', async () => {
     const user = userEvent.setup();
-    const turnRead = createDeferred<ReturnType<typeof introduceTurn>>();
+    const turnRead = deferred<ReturnType<typeof introduceTurn>>();
     const listArtifacts = vi
       .fn()
       .mockResolvedValue(ListArtifactsResponseSchema.parse({ items: [IMPORTED_ARTIFACT] }));
@@ -1484,7 +1474,7 @@ describe('Artifacts', () => {
 
   it('keeps a pending import settlement bound to its source Workspace across a switch', async () => {
     const user = userEvent.setup();
-    const importRead = createDeferred<typeof IMPORT_MUTATION>();
+    const importRead = deferred<typeof IMPORT_MUTATION>();
     const importWorkspaceArtifact = vi.fn().mockReturnValue(importRead.promise);
     const { client } = renderApp(
       '/artifacts',
@@ -1974,8 +1964,7 @@ describe('Artifacts', () => {
 
   it('fail-closes cached Artifact content after a denied list refetch and recovers through Workspace discovery', async () => {
     const user = userEvent.setup();
-    const recoveredArtifacts =
-      createDeferred<ReturnType<typeof ListArtifactsResponseSchema.parse>>();
+    const recoveredArtifacts = deferred<ReturnType<typeof ListArtifactsResponseSchema.parse>>();
     const listWorkspaces = vi.fn().mockResolvedValue({
       items: [WORKSPACE, WORKSPACE_B].map((workspace) => ({
         membershipStatus: 'active' as const,
@@ -2420,3 +2409,64 @@ it('returns focus to the artifact row when Back closes the phone preview', async
 });
 
 register_ArtifactPreview_test_tsx_0();
+
+it('withholds Import and Add to conversation on an archived Workspace while keeping filter, preview, and version inspection available', async () => {
+  const user = userEvent.setup();
+  const archivedWorkspace = WorkspaceRecordSchema.parse({
+    id: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
+    name: 'Market research',
+    kind: 'general',
+    status: 'archived',
+    counts: { threadCount: 1, artifactCount: 0, knowledgeEntryCount: 0 },
+    createdAt: TIMESTAMP,
+    updatedAt: TIMESTAMP,
+  });
+  const archivedList = vi.fn().mockResolvedValue({
+    items: [
+      {
+        membershipStatus: 'active' as const,
+        accessCause: 'membership' as const,
+        workspace: archivedWorkspace,
+        isOwner: true,
+        membershipRevision: 1,
+        ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+        registryRevision: 1,
+      },
+    ],
+  });
+
+  useWorkspaceStore.setState({ currentWorkspaceId: archivedWorkspace.id });
+  renderApp(
+    '/artifacts',
+    makeClient({
+      operations: {
+        'artifact.list': vi.fn().mockResolvedValue({ items: [] }),
+        'workspace.list': archivedList,
+      },
+    })
+  );
+  const emptyMain = await screen.findByRole('main', { name: 'Workspace' });
+  expect(await within(emptyMain).findByText('No artifacts')).toBeInTheDocument();
+  expect(within(emptyMain).getByText('This Workspace is archived, read only.')).toBeInTheDocument();
+  expect(within(emptyMain).queryByText(/Import a file or ask an agent/i)).not.toBeInTheDocument();
+  expect(within(emptyMain).queryByRole('button', { name: 'Import' })).not.toBeInTheDocument();
+
+  document.body.innerHTML = '';
+  useWorkspaceStore.setState({ currentWorkspaceId: archivedWorkspace.id });
+  renderApp('/artifacts', makeClient({ operations: { 'workspace.list': archivedList } }));
+  const populatedMain = await screen.findByRole('main', { name: 'Workspace' });
+  const row = await within(populatedMain).findByRole('button', {
+    name: /Imported weekly summary/,
+  });
+  expect(within(populatedMain).queryByRole('button', { name: 'Import' })).not.toBeInTheDocument();
+  expect(within(populatedMain).getByLabelText(/Filter/i)).toBeEnabled();
+  await user.click(row);
+  expect(
+    await within(populatedMain).findByRole('link', { name: 'Download original' })
+  ).toBeInTheDocument();
+  expect(
+    within(populatedMain).queryByRole('button', { name: 'Add to conversation' })
+  ).not.toBeInTheDocument();
+  const createNext = within(populatedMain).queryByRole('button', { name: 'Create next version' });
+  if (createNext) expect(createNext).toBeDisabled();
+});

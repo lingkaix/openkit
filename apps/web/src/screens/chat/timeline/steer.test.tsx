@@ -1,12 +1,14 @@
 import type { CoreClient } from '@openkit/core-client';
-import { ApiCallError } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../../app/core-client';
 import { Composer, type ComposerDraft } from '../../../primitives/Composer';
+import { coreFailure } from '../../../test/operation-failure';
+import { lookAgain, repeatLabel } from '../../../test/sent-change';
+import { stopTheRun } from '../../../test/stop-run';
 import { useConversationTargets, useThreadDashboard } from '../data';
 import { lintCopyText, timelineCopy } from './copy';
 import { SteerOutcome } from './SteerOutcome';
@@ -60,24 +62,29 @@ describe('steer outcomes', () => {
     expect(screen.getByRole('status').textContent).toBe(steerCopy.accepted);
   });
 
-  it('reuses the exact target, text, and request id for Check and Retry', async () => {
-    const user = userEvent.setup();
-    const onReplay = vi.fn();
+  it('offers the exact note for a new press only when it was not delivered', async () => {
+    const retry = vi.fn();
     const { rerender } = render(
-      <SteerOutcome onReplay={onReplay} receipt={receipt('not-delivered')} />
+      <SteerOutcome onRetry={retry} receipt={receipt('not-delivered')} />
     );
-    await user.click(screen.getByRole('button', { name: steerCopy.retry }));
-    expect(onReplay).toHaveBeenCalledWith({ turnId: TURN, requestId: REQUEST, text: NOTE });
-    rerender(<SteerOutcome onReplay={onReplay} receipt={receipt('unknown')} />);
-    await user.click(screen.getByRole('button', { name: steerCopy.check }));
-    expect(onReplay).toHaveBeenLastCalledWith({ turnId: TURN, requestId: REQUEST, text: NOTE });
-    expect(onReplay.mock.calls[1]?.[0].requestId).toBe(REQUEST);
+    await userEvent.click(screen.getByRole('button', { name: steerCopy.retry }));
+    expect(retry).toHaveBeenCalledExactlyOnceWith({ turnId: TURN, text: NOTE });
+    rerender(<SteerOutcome onRetry={retry} receipt={receipt('not-delivered', null)} />);
+    expect(screen.queryByRole('button', { name: steerCopy.retry })).toBeNull();
   });
 
-  it('hides Check and Retry when the read has no exact text', () => {
-    render(<SteerOutcome onReplay={vi.fn()} receipt={receipt('unknown', null)} />);
-    expect(screen.getByRole('status').textContent).toBe(steerCopy.unknown);
-    expect(screen.queryByRole('button', { name: steerCopy.check })).toBeNull();
+  it('only reads the result of a note whose receipt says delivery is unknown', async () => {
+    const look = vi.fn();
+    const retry = vi.fn();
+    const { rerender } = render(
+      <SteerOutcome onLook={look} onRetry={retry} receipt={receipt('unknown')} />
+    );
+    await lookAgain(userEvent);
+    expect(look).toHaveBeenCalledOnce();
+    expect(retry).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    rerender(<SteerOutcome onLook={look} onRetry={retry} receipt={receipt('unknown', null)} />);
+    expect(screen.getByRole('status')).toHaveTextContent(steerCopy.unknown);
     expect(screen.queryByRole('button', { name: steerCopy.retry })).toBeNull();
   });
 });
@@ -200,6 +207,33 @@ describe('steer qualification', () => {
 });
 
 describe('composer steer', () => {
+  it.each([
+    ['text', { input: NOTE }],
+    ['a file', { files: [new File(['a'], 'a.txt')] }],
+    ['an Artifact', { artifactRefs: [{ artifactId: 'ar_a', artifactVersion: 1 }] }],
+  ])(
+    'says that a draft with %s stays, and says when to send when there is none',
+    (_what, draft) => {
+      const composer = (initialDraft?: ComposerDraft) => (
+        <Composer
+          artifacts={[{ id: 'ar_a', version: 1, label: 'Brief' }]}
+          initialDraft={initialDraft}
+          liveInput={{ mode: 'keep-draft', turnId: TURN, consequence: timelineCopy.keepDraft }}
+        />
+      );
+      const empty = render(composer());
+      expect(screen.getByText('You can send when this run ends.')).toBeTruthy();
+      expect(screen.queryByText(timelineCopy.keepDraft)).toBeNull();
+      empty.unmount();
+      render(composer({ input: '', targetRef: '', artifactRefs: [], ...draft }));
+      expect(
+        screen.getByText('Your message stays here. You can send it when this run ends.')
+      ).toBeTruthy();
+      expect(screen.queryByText('You can send when this run ends.')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Send message' })).toBeNull();
+    }
+  );
+
   it('keeps the draft when the worker cannot take a note, and does not send it later', async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn();
@@ -207,7 +241,6 @@ describe('composer steer', () => {
       mode: 'keep-draft' as const,
       turnId: TURN,
       consequence: steerCopy.unqualified,
-      actionLabel: steerCopy.keepDraft,
     };
     const onStop = vi.fn();
     const { rerender } = render(
@@ -225,11 +258,12 @@ describe('composer steer', () => {
         }}
       />
     );
-    expect(screen.getByText(steerCopy.unqualified)).toBeTruthy();
     const input = screen.getByRole('textbox', { name: 'Message' });
     await user.type(input, NOTE);
-    await user.click(screen.getByRole('button', { name: steerCopy.keepDraft }));
-    await user.click(screen.getByRole('button', { name: timelineCopy.stopRun }));
+    expect(screen.getByText(steerCopy.unqualified)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Send message' })).toBeNull();
+    await user.keyboard('{Enter}');
+    await stopTheRun(user);
     expect(onStop).toHaveBeenCalledTimes(1);
     expect(onSubmit).not.toHaveBeenCalled();
     expect(input).toHaveValue(NOTE);
@@ -238,34 +272,32 @@ describe('composer steer', () => {
     expect(input).toHaveValue(NOTE);
   });
 
-  it('keeps the draft and the request id when delivery is refused', async () => {
+  it('keeps the refused note and sends it with a new id only on the next press', async () => {
     const user = userEvent.setup();
-    const onSubmit = vi
-      .fn()
-      .mockRejectedValue(new ApiCallError(409, 'busy', { code: 'steer_busy' }));
-    render(
-      <Composer
-        initialDraft={{ input: NOTE, targetRef: '', requestId: REQUEST }}
-        liveInput={{
-          mode: 'steer',
-          turnId: TURN,
-          consequence: steerCopy.consequence,
-          actionLabel: steerCopy.steer,
-        }}
-        onSubmit={onSubmit}
-      />
-    );
-    const steer = screen.getByRole('button', { name: steerCopy.steer });
-    await user.click(steer);
-    await user.click(steer);
-    expect(onSubmit).toHaveBeenCalledTimes(2);
-    const first = onSubmit.mock.calls[0]?.[0] as ComposerDraft;
-    const second = onSubmit.mock.calls[1]?.[0] as ComposerDraft;
-    expect(first.requestId).toBe(REQUEST);
-    expect(second.requestId).toBe(REQUEST);
-    expect(first.input).toBe(NOTE);
-    expect(second.input).toBe(NOTE);
+    const steer = renderCatalog({
+      turns: [{ id: LIVE, status: 'running' }],
+      targets: [worker('available', LIVE)],
+    });
+    steer.mockRejectedValueOnce(await coreFailure(409, 'steer_busy', 'busy'));
+    await screen.findByText('Catalog loaded');
+    await typeNote();
+    const button = () => screen.getByRole('button', { name: steerCopy.steer });
+    await user.click(button());
+    await waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
     expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue(NOTE);
+    const first = structuredClone(steer.mock.calls[0]![0]);
+    expect(first).toMatchObject({
+      turnId: LIVE,
+      threadId: THREAD,
+      input: NOTE,
+      requestId: expect.any(String),
+    });
+    await waitFor(() => expect(button()).toBeEnabled());
+    await user.click(button());
+    await waitFor(() => expect(steer).toHaveBeenCalledTimes(2));
+    const next = steer.mock.calls[1]![0];
+    expect(next).toEqual({ ...first, requestId: expect.any(String) });
+    expect(next.requestId).not.toBe(first.requestId);
   });
 
   it('does not send a blank note', async () => {
@@ -296,7 +328,6 @@ describe('composer steer', () => {
         initialDraft={{
           input: NOTE,
           targetRef: '',
-          requestId: REQUEST,
           reasoningEffort: 'high',
         }}
         liveInput={{
@@ -336,7 +367,7 @@ function renderCatalog(options: {
   turns: readonly { id: string; status: string }[];
   stop?: boolean;
 }) {
-  const steer = vi.fn(async () => ({ delivery: 'accepted' }));
+  const steer = vi.fn().mockResolvedValue({ delivery: 'accepted' });
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -402,6 +433,10 @@ function renderCatalog(options: {
   return steer;
 }
 
+async function typeNote() {
+  await userEvent.setup().type(screen.getByRole('textbox', { name: 'Message' }), NOTE);
+}
+
 describe('steer availability on the composer', () => {
   it('sends task.steer for the catalog Turn when the server says available', async () => {
     const user = userEvent.setup();
@@ -417,7 +452,6 @@ describe('steer availability on the composer', () => {
       expect.objectContaining({ turnId: LIVE, threadId: THREAD, input: NOTE })
     );
     expect(screen.getByText(steerCopy.consequence)).toBeTruthy();
-    expect(screen.queryByRole('button', { name: steerCopy.keepDraft })).toBeNull();
   });
 
   it.each(['busy', 'unavailable'] as const)(
@@ -428,7 +462,7 @@ describe('steer availability on the composer', () => {
         targets: [worker(availability, TURN, RAW)],
       });
       expect(await screen.findByText('Catalog loaded')).toBeTruthy();
-      expect(screen.getByRole('button', { name: steerCopy.keepDraft })).toBeTruthy();
+      await typeNote();
       expect(screen.getByText(timelineCopy.keepDraft)).toBeTruthy();
       expect(screen.queryByRole('button', { name: steerCopy.steer })).toBeNull();
       expect(screen.queryByText(RAW)).toBeNull();
@@ -437,15 +471,15 @@ describe('steer availability on the composer', () => {
     }
   );
 
-  it('shows the unsupported sentence with Keep draft and Stop', async () => {
+  it('says that this worker takes no notes, and offers Stop run', async () => {
     const steer = renderCatalog({
       turns: [{ id: TURN, status: 'running' }],
       targets: [worker('unsupported', TURN, RAW)],
       stop: true,
     });
     expect(await screen.findByText('Catalog loaded')).toBeTruthy();
+    await typeNote();
     expect(screen.getByText(steerCopy.unqualified)).toBeTruthy();
-    expect(screen.getByRole('button', { name: steerCopy.keepDraft })).toBeTruthy();
     expect(screen.getByRole('button', { name: timelineCopy.stopRun })).toBeTruthy();
     expect(screen.queryByRole('button', { name: steerCopy.steer })).toBeNull();
     expect(screen.queryByText(RAW)).toBeNull();
@@ -458,7 +492,7 @@ describe('steer availability on the composer', () => {
       targets: [worker('unavailable', LIVE, RAW)],
     });
     expect(await screen.findByText('Catalog loaded')).toBeTruthy();
-    expect(screen.getByRole('button', { name: steerCopy.keepDraft })).toBeTruthy();
+    await typeNote();
     expect(screen.getByText(timelineCopy.keepDraft)).toBeTruthy();
     expect(screen.queryByRole('button', { name: steerCopy.steer })).toBeNull();
     expect(screen.queryByText(RAW)).toBeNull();
@@ -470,7 +504,7 @@ describe('steer availability on the composer', () => {
       targets: [{ kind: 'running-worker' }],
     });
     expect(await screen.findByText('Catalog loaded')).toBeTruthy();
-    expect(screen.getByRole('button', { name: steerCopy.keepDraft })).toBeTruthy();
+    await typeNote();
     expect(screen.getByText(steerCopy.unqualified)).toBeTruthy();
     expect(screen.queryByRole('button', { name: steerCopy.steer })).toBeNull();
   });
@@ -483,7 +517,6 @@ describe('steer availability on the composer', () => {
     expect(await screen.findByText('Catalog loaded')).toBeTruthy();
     expect(screen.getByRole('button', { name: 'Send message' })).toBeTruthy();
     expect(screen.queryByRole('button', { name: steerCopy.steer })).toBeNull();
-    expect(screen.queryByRole('button', { name: steerCopy.keepDraft })).toBeNull();
   });
 
   it('never steers the Coordinator, even when that row says available', async () => {
@@ -499,8 +532,8 @@ describe('steer availability on the composer', () => {
       ],
     });
     expect(await screen.findByText('Catalog loaded')).toBeTruthy();
+    await typeNote();
     expect(screen.getByText(steerCopy.unqualified)).toBeTruthy();
-    expect(screen.getByRole('button', { name: steerCopy.keepDraft })).toBeTruthy();
     expect(screen.queryByRole('button', { name: steerCopy.steer })).toBeNull();
   });
 });

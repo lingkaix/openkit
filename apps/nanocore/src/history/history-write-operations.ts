@@ -53,11 +53,7 @@ import {
   readActiveMemberRevision,
   type StorageCaller,
 } from '../storage/storage-caller.js';
-import {
-  claimEffects,
-  reopenArchiveStoppedChatAgentEffects,
-  reopenArchiveStoppedChatAgentInThread,
-} from './agent-turns.js';
+import { claimEffects } from './agent-turns.js';
 import { workerInputId } from './core-run-turns.js';
 import { decidedGateEffect } from './gate-outcomes.js';
 import {
@@ -552,7 +548,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
     bindSubject: (request: CreateAutomationTurnInput) => historyDbKey(request.owner),
     receipt: { mode: 'none' as const },
     op: 'history.turn.create-for-automation',
-    lifecycleObjects: ['Turn', 'Agent'],
+    lifecycleObjects: ['Turn'],
     effects: (ctx: StorageReadContext, input: CreateAutomationTurnInput): LifecycleEffect[] => {
       const occurrence = readCommittedAutomationOccurrence(
         ctx.tx,
@@ -564,19 +560,7 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
       const subjectKey = { id: occurrence.turnId };
       return existing
         ? [{ object: 'Turn', subjectKey, endsIn: [existing.state], optional: true }]
-        : [
-            ...reopenArchiveStoppedChatAgentEffects(
-              {
-                tx: ctx.tx,
-                coreTx: ctx.coreTx,
-                generation: ctx.generation,
-                owner: input.owner,
-                contentRoot: input.contentRoot,
-              },
-              occurrence.snapshot.threadId
-            ),
-            { object: 'Turn', subjectKey, endsIn: ['Queued'] },
-          ];
+        : [{ object: 'Turn', subjectKey, endsIn: ['Queued'] }];
     },
     validateInput: (payload: unknown): CreateAutomationTurnInput => {
       const base = parseWriteRequest(payload, [
@@ -720,7 +704,6 @@ export const historyWriteOperations = defineOwnerStorageOperations('History', {
             : 'Scheduled event admission.',
       };
       const writer = writerOf(ctx, input);
-      reopenArchiveStoppedChatAgentInThread(writer, occurrence.snapshot.threadId);
       const delegatedBy = occurrenceDelegatedByInTx(ctx.tx, workspaceId, occurrence);
       createTurn(writer, thread, {
         turn: {

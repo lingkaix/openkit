@@ -38,6 +38,7 @@ import {
 } from '@openkit/protocol/retained';
 import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import { supplyReadSet } from '../test-support/supply.js';
 import * as appApiSchemas from './index.js';
 import {
   AppDiagnosticsClientResponseSchema,
@@ -130,14 +131,12 @@ import {
   SubmitConversationResponseSchema,
   SubmitKnowledgeProposalDecisionRequestSchema,
   SubmitKnowledgeProposalDecisionResponseSchema,
-  SubmitTurnFeedbackRequestSchema,
   SubmitWorkspaceRecoveryDecisionRequestSchema,
   SubmitWorkspaceRecoveryDecisionResponseSchema,
   SubmitWorkspaceSyncReviewDecisionRequestSchema,
   SubmitWorkspaceSyncReviewDecisionResponseSchema,
   TaskModeAttemptStateSchema,
   TaskModeWorkerTargetSchema,
-  TurnFeedbackResponseSchema,
   VaultAdminBootstrapCodexAuthJsonRequestSchema,
   VaultAdminBootstrapCodexAuthJsonResponseSchema,
   VaultAdminListWorkspaceReferencesResponseSchema,
@@ -228,7 +227,7 @@ describe('app api schema package boundary', () => {
       allowedTools: ['echo'],
       bindingRevision: 1,
       enabled: true,
-      expectedRevision: 1,
+      expectedReadSet: supplyReadSet(1),
       requestId: '00000000-0000-4000-8000-000000000601',
       schemaPolicy: 'pinned',
     };
@@ -3564,17 +3563,30 @@ describe('app api schemas', () => {
     ).toBe('redacted secret-ref env:OPENAI_API_KEY');
   });
 
+  const existingSlot = {
+    expectedRevision: `sha256:${'1'.repeat(64)}`,
+    targetGeneration: `sha256:${'f'.repeat(64)}`,
+    dependencies: [],
+  };
+
   it('accepts only strict provider-subscription operation requests', () => {
+    const absentSlot = { ...existingSlot, expectedRevision: null };
     const createSchema = appApiSchemas.CreateProviderSubscriptionAccountRequestSchema;
     const updateSchema = appApiSchemas.UpdateProviderSubscriptionAccountRequestSchema;
     const startLoginSchema = appApiSchemas.StartProviderSubscriptionAccountLoginRequestSchema;
     const cancelLoginSchema = appApiSchemas.CancelProviderSubscriptionAccountLoginRequestSchema;
 
-    expect(createSchema.parse({ accountSlotId: 'work', displayName: 'Work' })).toEqual({
-      accountSlotId: 'work',
-      displayName: 'Work',
+    expect(
+      createSchema.parse({
+        accountSlotId: 'work',
+        displayName: 'Work',
+        expectedReadSet: absentSlot,
+      })
+    ).toEqual({ accountSlotId: 'work', displayName: 'Work', expectedReadSet: absentSlot });
+    expect(updateSchema.parse({ displayName: 'Renamed', expectedReadSet: existingSlot })).toEqual({
+      displayName: 'Renamed',
+      expectedReadSet: existingSlot,
     });
-    expect(updateSchema.parse({ displayName: 'Renamed' })).toEqual({ displayName: 'Renamed' });
     expect(startLoginSchema.parse({ mode: 'device_code' })).toEqual({ mode: 'device_code' });
     expect(cancelLoginSchema.parse({ interactionId: 'interaction_1' })).toEqual({
       interactionId: 'interaction_1',
@@ -3596,15 +3608,27 @@ describe('app api schemas', () => {
       expect(cancelLoginSchema.safeParse(request).success).toBe(false);
     }
     for (const accountSlotId of ['work', '../work', '', 'Bad Slot', 'x'.repeat(65)]) {
-      expect(createSchema.parse({ accountSlotId })).toEqual({ accountSlotId });
+      expect(createSchema.parse({ accountSlotId, expectedReadSet: absentSlot })).toEqual({
+        accountSlotId,
+        expectedReadSet: absentSlot,
+      });
     }
     for (const accountSlotId of [undefined, null, 42, false, [], {}]) {
-      expect(createSchema.safeParse({ accountSlotId }).success).toBe(false);
+      expect(createSchema.safeParse({ accountSlotId, expectedReadSet: absentSlot }).success).toBe(
+        false
+      );
     }
-    expect(createSchema.safeParse({ accountSlotId: 'work', accessToken: 'secret' }).success).toBe(
-      false
-    );
-    expect(updateSchema.safeParse({ displayName: 'Work', extra: true }).success).toBe(false);
+    expect(
+      createSchema.safeParse({
+        accountSlotId: 'work',
+        expectedReadSet: absentSlot,
+        accessToken: 'secret',
+      }).success
+    ).toBe(false);
+    expect(
+      updateSchema.safeParse({ displayName: 'Work', expectedReadSet: existingSlot, extra: true })
+        .success
+    ).toBe(false);
   });
 
   it('accepts strict provider inventory and sanitized account status branches', () => {
@@ -3629,6 +3653,7 @@ describe('app api schemas', () => {
       ],
     };
     const accountBase = {
+      readSet: existingSlot,
       subscriptionProviderId: 'openai-codex',
       boundProviderIds: ['provider_a', 'provider_b'],
       createdAt: timestamp,
@@ -4230,19 +4255,6 @@ describe('app api schemas', () => {
         ],
       }).items[0]?.kind
     ).toBe('thread');
-    expect(
-      TurnFeedbackResponseSchema.parse({
-        turnId: 'tu_00000000-0000-7b5c-9add-c4bfc5a04575',
-        agentId: 'agent_1',
-        rating: 'good',
-        note: null,
-        createdAt: timestamp,
-        history: [],
-      }).rating
-    ).toBe('good');
-    expect(
-      SubmitTurnFeedbackRequestSchema.safeParse({ rating: 'good', note: null, extra: true }).success
-    ).toBe(false);
     expect(
       WorkspaceDashboardResponseSchema.parse({
         workspace: {
@@ -5110,6 +5122,63 @@ describe('WP5 Workspace sharing schemas', () => {
         userId: 'usr_00000000-0000-7a9e-8345-2bce44a3dce0',
       }).success
     ).toBe(false);
+
+    // Authorized display labels are allowed on active members and pending/accepted invitations,
+    // and rejected when non-null on removed members or revoked/expired/declined invitations.
+    expect(
+      appApiSchemas.ListWorkspaceMembersResponseSchema.parse({
+        items: [{ ...activeOwner, displayName: 'Samira' }],
+      }).items[0]?.displayName
+    ).toBe('Samira');
+    const removedMember = {
+      ...activeOwner,
+      status: 'removed' as const,
+      isOwner: false as const,
+      removedAt: timestamp,
+    };
+    expect(
+      appApiSchemas.ListWorkspaceMembersResponseSchema.safeParse({
+        items: [{ ...removedMember, displayName: null }],
+      }).success
+    ).toBe(true);
+    expect(
+      appApiSchemas.ListWorkspaceMembersResponseSchema.safeParse({
+        items: [{ ...removedMember, displayName: 'Former Member' }],
+      }).success
+    ).toBe(false);
+    expect(
+      appApiSchemas.ListWorkspaceInvitationsResponseSchema.parse({
+        items: [
+          {
+            ...pendingInvitation,
+            workspaceName: 'Cedar',
+            inviterName: 'Samira',
+            inviteeName: null,
+          },
+        ],
+      }).items[0]
+    ).toMatchObject({ workspaceName: 'Cedar', inviterName: 'Samira', inviteeName: null });
+    for (const closed of [
+      { ...pendingInvitation, effectiveStatus: 'expired' as const },
+      { ...pendingInvitation, effectiveStatus: 'revoked' as const, revokedAt: timestamp },
+      { ...pendingInvitation, effectiveStatus: 'declined' as const, declinedAt: timestamp },
+    ]) {
+      expect(
+        appApiSchemas.ListWorkspaceInvitationsResponseSchema.safeParse({
+          items: [{ ...closed, workspaceName: null, inviterName: null, inviteeName: null }],
+        }).success
+      ).toBe(true);
+      expect(
+        appApiSchemas.ListWorkspaceInvitationsResponseSchema.safeParse({
+          items: [{ ...closed, workspaceName: 'Cedar', inviterName: null }],
+        }).success
+      ).toBe(false);
+      expect(
+        appApiSchemas.ListWorkspaceInvitationsResponseSchema.safeParse({
+          items: [{ ...closed, workspaceName: null, inviterName: 'Samira' }],
+        }).success
+      ).toBe(false);
+    }
   });
 
   it('requires one request identity and the documented CAS field for every mutation', () => {

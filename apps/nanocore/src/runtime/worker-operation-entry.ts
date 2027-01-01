@@ -54,10 +54,9 @@ export { requestOfCall } from '../history/action-request.js';
 
 /** Those of the operations whose group no administrator turned off. */
 export async function availableOperations(
-  { admission, runtimeConfig }: CoreServices,
+  { admission }: CoreServices,
   ids: readonly JsonOperationId[]
 ): Promise<ReadonlySet<JsonOperationId>> {
-  const policy = runtimeConfig.current().openKitConfig.policy?.mediation;
   const groups = new Map<string, Promise<boolean>>();
   const isAvailable = ({ exposure }: OperationDefinition): Promise<boolean> => {
     const key = JSON.stringify(exposure);
@@ -65,7 +64,6 @@ export async function availableOperations(
     if (known) return known;
     const read = PolicyInterception.isExposureAvailableOffMain({
       coreDb: admission,
-      policy,
       exposure,
     });
     groups.set(key, read);

@@ -2,25 +2,21 @@ import { ApiCallError } from '@openkit/core-client';
 import { act, fireEvent, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
+import { deferred } from '../../test/deferred';
 import {
   DECLARATION_DIGEST,
   GRANT_ID,
+  liveServer,
   pasteAndCheck,
   samplePreview,
   sampleProposal,
   setup,
+  supplyReview,
+  turnedOn,
+  WORKERS_GRANT_ID,
   WORKSPACE_A,
+  WORKSPACE_B,
 } from './outside-systems-test-support';
-
-function pendingReply() {
-  let resolve!: (value: unknown) => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<unknown>((accept, refuse) => {
-    resolve = accept;
-    reject = refuse;
-  });
-  return { promise, resolve, reject };
-}
 
 const button = (name: string) => screen.getByRole('button', { name });
 const publicPreview = () =>
@@ -35,7 +31,7 @@ async function review() {
 }
 
 it('keeps the reviewed inputs with a pending save and its outcome', async () => {
-  const stage = pendingReply();
+  const stage = deferred();
   setup({
     'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
     'administration.connector-stage': vi.fn().mockReturnValue(stage.promise),
@@ -72,8 +68,51 @@ it('ends an unanswered save with its original ID when the second delivery is ref
   ).not.toBeInTheDocument();
   await userEvent.click(button('Stop with outcome unknown'));
   expect(button('Check proposal')).toBeEnabled();
-  expect(button('Turn on outside system')).toBeDisabled();
+  expect(screen.queryByRole('button', { name: 'Turn on outside system' })).not.toBeInTheDocument();
   expect(operations['administration.connector-select']).not.toHaveBeenCalled();
+});
+
+it('lets a person stop while a save waits for its answer, and sends nothing after that', async () => {
+  const stage = deferred();
+  const { operations } = setup({
+    'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
+    'administration.connector-stage': vi.fn().mockReturnValue(stage.promise),
+  });
+  await review();
+  await userEvent.click(button('Turn on outside system'));
+  await userEvent.click(button('Stop with outcome unknown'));
+  await act(async () =>
+    stage.resolve({ revision: 3, readSet: supplyReview(3), versionDigest: DECLARATION_DIGEST })
+  );
+  expect(screen.getByRole('list', { name: 'Ended attempts' })).toHaveTextContent(
+    '1. Save this definition'
+  );
+  expect(screen.queryByText(/What issue-tracker/)).not.toBeInTheDocument();
+  expect(operations['administration.connector-select']).not.toHaveBeenCalled();
+});
+
+it.each([
+  'action.connector-check',
+  'administration.connector-inspect',
+  'administration.connector-list',
+  'vault.server-mcp-reference-list',
+])('lets a person stop an unanswered save while %s does not answer', async (read) => {
+  const late = deferred();
+  const { operations } = setup({
+    'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
+    'administration.connector-stage': vi.fn().mockRejectedValue(new TypeError('Disconnected')),
+  });
+  await review();
+  await userEvent.click(button('Turn on outside system'));
+  operations[read]!.mockReturnValue(late.promise);
+  await userEvent.click(button('Check current state'));
+  await userEvent.click(button('Stop with outcome unknown'));
+  await act(async () => late.reject(new TypeError('Disconnected')));
+  expect(screen.getByRole('list', { name: 'Ended attempts' })).toHaveTextContent(
+    '1. Save this definition'
+  );
+  expect(screen.queryByText(/What issue-tracker/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/could not verify the current Server settings/)).toBeNull();
 });
 
 it.each(['recovery_required', 'idempotency_key_conflict', 'different version'])(
@@ -100,7 +139,7 @@ it.each(['recovery_required', 'idempotency_key_conflict', 'different version'])(
 );
 
 it('waits for a new review before accepting another confirmation', async () => {
-  const check = pendingReply();
+  const check = deferred();
   const { operations } = setup({
     'action.connector-check': vi
       .fn()
@@ -117,7 +156,7 @@ it('waits for a new review before accepting another confirmation', async () => {
 });
 
 it('keeps a checked proposal and its source together when an earlier upload finishes', async () => {
-  const text = pendingReply();
+  const text = deferred();
   const file = new File([], 'second.json');
   const read = vi.fn().mockReturnValue(text.promise);
   Object.defineProperty(file, 'text', { value: read });
@@ -146,8 +185,8 @@ it('keeps a checked proposal and its source together when an earlier upload fini
 });
 
 it('allows a new check when an Artifact replaces an unfinished proposal check', async () => {
-  const artifact = pendingReply();
-  const check = pendingReply();
+  const artifact = deferred();
+  const check = deferred();
   setup(
     {
       'artifact.version-read': vi.fn().mockReturnValue(artifact.promise),
@@ -172,42 +211,14 @@ it('allows a new check when an Artifact replaces an unfinished proposal check', 
   expect(await screen.findByText(/What issue-tracker/)).toBeVisible();
 });
 
-function listedRead(version = DECLARATION_DIGEST, bindingRevision = 1) {
-  return vi.fn().mockResolvedValue({
-    revision: 2,
-    entries: [
-      {
-        id: 'issue-tracker',
-        currentDigest: version,
-        removed: false,
-        binding: {
-          enabled: true,
-          revision: bindingRevision,
-          connection: {
-            kind: 'http-openapi',
-            endpoint: 'https://api.example.test',
-            accountId: 'team',
-            workspaceIds: [WORKSPACE_A.id],
-            audiences: { people: true, workers: false },
-            connectionId: 'issue-tracker-main',
-            connectionValues: {},
-            grants: {},
-          },
-        },
-      },
-    ],
-  });
-}
-
 it.each(['version', 'binding'])(
   'withholds a read when the listed %s differs from the search result',
   async (change) => {
     const { operations } = setup({
       'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
-      'administration.connector-list':
-        change === 'version'
-          ? listedRead(`sha256:${'c'.repeat(64)}`)
-          : listedRead(DECLARATION_DIGEST, 2),
+      ...(change === 'version'
+        ? turnedOn(`sha256:${'c'.repeat(64)}`)
+        : turnedOn(DECLARATION_DIGEST, 2)),
     });
     await pasteAndCheck(sampleProposal('none'));
     await userEvent.click(button('Find read Actions'));
@@ -221,7 +232,7 @@ it.each(['version', 'binding'])(
 async function runRead(read: ReturnType<typeof vi.fn>) {
   setup({
     'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
-    'administration.connector-list': listedRead(),
+    ...turnedOn(),
     'action.read': read,
   });
   await review();
@@ -302,21 +313,8 @@ it('leaves a lost outside read reply outcome unknown with its request ID and no 
 it.each(['none', 'header'] as const)(
   'requires explicit Worker supply for an outside system (%s)',
   async (auth) => {
-    const workerGrant = 'grant_00000000-0000-7000-8000-000000000088';
-    const grant = vi.fn().mockImplementation(async ({ connectorTarget, referenceId }) => ({
-      grantId: connectorTarget.audience === 'workers' ? workerGrant : GRANT_ID,
-      vaultReferenceId: referenceId,
-      ownerScope: 'server',
-      workspaceId: null,
-      lifetime: 'server',
-      status: 'active',
-    }));
-    const { operations } = setup({
-      'action.connector-check': vi
-        .fn()
-        .mockResolvedValue(auth === 'none' ? publicPreview() : samplePreview()),
-      'vault.server-mcp-grant-create': grant,
-    });
+    const { operations } = setup(liveServer(auth).operations);
+    const grant = operations['vault.server-mcp-grant-create']!;
     await pasteAndCheck(sampleProposal(auth));
     const workers = screen.getByRole('switch', { name: 'Workers' });
     expect(workers).not.toBeChecked();
@@ -351,30 +349,22 @@ it.each(['none', 'header'] as const)(
     const selection = operations['administration.connector-select']!.mock.calls[0]![0].connection;
     expect(selection.audiences).toEqual({ people: true, workers: true });
     expect(selection.grants).toEqual(
-      auth === 'none' ? {} : { people: { secret: GRANT_ID }, workers: { secret: workerGrant } }
+      auth === 'none' ? {} : { people: { secret: GRANT_ID }, workers: { secret: WORKERS_GRANT_ID } }
     );
     expect(operations['action.read']).not.toHaveBeenCalled();
   }
 );
 
 it('keeps the saved people grant and never selects when the Workers grant reply is lost', async () => {
-  const grant = vi.fn().mockImplementation(async ({ connectorTarget, referenceId }) => {
-    if (connectorTarget.audience === 'workers') {
+  const live = liveServer('header');
+  const grant = live.operations['vault.server-mcp-grant-create'];
+  const save = grant.getMockImplementation()!;
+  grant.mockImplementation(async (input) => {
+    if (input.connectorTarget.audience === 'workers')
       throw new TypeError('Network connection lost');
-    }
-    return {
-      grantId: GRANT_ID,
-      vaultReferenceId: referenceId,
-      ownerScope: 'server',
-      workspaceId: null,
-      lifetime: 'server',
-      status: 'active',
-    };
+    return save(input);
   });
-  const { operations } = setup({
-    'action.connector-check': vi.fn().mockResolvedValue(samplePreview()),
-    'vault.server-mcp-grant-create': grant,
-  });
+  const { operations } = setup(live.operations);
   await pasteAndCheck(sampleProposal('header'));
   await userEvent.click(screen.getByRole('switch', { name: 'Workers' }));
   await userEvent.type(screen.getByLabelText('Secret value'), 'test-value');
@@ -387,21 +377,21 @@ it('keeps the saved people grant and never selects when the Workers grant reply 
   expect(await screen.findByText('Reply lost — check current state first')).toBeVisible();
   const grantCalls = grant.mock.calls.map(([input]) => input);
   expect(grantCalls.map((input) => input.connectorTarget.audience)).toEqual(['people', 'workers']);
-  expect(grantCalls[0].requestId).not.toBe(grantCalls[1].requestId);
-  expect(screen.getByText(new RegExp(grantCalls[1].requestId))).toBeVisible();
+  expect(grantCalls[0]!.requestId).not.toBe(grantCalls[1]!.requestId);
+  expect(screen.getByText(new RegExp(grantCalls[1]!.requestId))).toBeVisible();
   expect(operations['administration.connector-select']).not.toHaveBeenCalled();
 });
 
 it('discards a read from the earlier Workspace when selection finishes', async () => {
-  const delayed = pendingReply();
+  const delayed = deferred();
   setup({
     'action.connector-check': vi.fn().mockResolvedValue(publicPreview()),
-    'administration.connector-list': listedRead(),
+    ...turnedOn(),
     'action.read': vi.fn().mockReturnValue(delayed.promise),
   });
   await review();
-  await userEvent.click(screen.getByRole('switch', { name: 'Finance' }));
-  await userEvent.click(screen.getByRole('switch', { name: 'Operations' }));
+  await userEvent.click(screen.getByRole('switch', { name: `Finance (${WORKSPACE_B.id})` }));
+  await userEvent.click(screen.getByRole('switch', { name: `Operations (${WORKSPACE_A.id})` }));
   await userEvent.click(button('Find read Actions'));
   await userEvent.click(button('Run read'));
   await userEvent.click(button('Turn on outside system'));
@@ -413,14 +403,14 @@ it('discards a read from the earlier Workspace when selection finishes', async (
 });
 
 it.each(['search', 'result', 'denial'])('keeps a late %s out of another proposal', async (kind) => {
-  const delayed = pendingReply();
+  const delayed = deferred();
   const check = vi
     .fn()
     .mockResolvedValueOnce(publicPreview())
     .mockResolvedValue(samplePreview({ entryId: 'second' }));
   const { operations } = setup({
     'action.connector-check': check,
-    'administration.connector-list': listedRead(),
+    ...turnedOn(),
     [kind === 'search' ? 'action.search' : 'action.read']: vi.fn().mockReturnValue(delayed.promise),
   });
   await pasteAndCheck(sampleProposal('none'));

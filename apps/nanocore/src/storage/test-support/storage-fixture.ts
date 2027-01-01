@@ -1,9 +1,16 @@
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { allocateEntityId, writeRetainedV1 } from '@openkit/protocol';
 import Database from 'better-sqlite3';
+import { auditAuthenticationFromActor } from '../../auth/audit-attribution.js';
 import { applyControlBetterAuthInTx } from '../../auth/better-auth-native.js';
+import {
+  insertOpenKitAccessTokenRecordInTx,
+  resolveSessionDeploymentAdminTokenIdInTx,
+} from '../../auth/identity-tx.js';
+import { readResourceCatalogOffMain } from '../../catalog/supply-storage.js';
 import {
   EMPTY_COMPILED_SERVER_POLICY,
   registerLoadedServerPolicy,
@@ -13,6 +20,7 @@ import { controlStoreFor } from '../control-store.js';
 import { shutdownCoreStorageClient } from '../core-write-entry.js';
 import { coreDbPath, userDbPath, workspaceGenerationPath } from '../fs-layout.js';
 import { applyNativeScopeMigrations } from '../migrate.js';
+import { CORE_CALLER } from '../storage-caller.js';
 
 const TIME = '2026-12-22T00:00:00.000Z';
 
@@ -25,6 +33,13 @@ export interface StorageFixture {
   readonly core: Database.Database;
   readonly workspace: Database.Database;
   readonly close: () => Promise<void>;
+}
+
+/* Reads the review once for the caller to keep across attempts of the same command. */
+export async function readFixtureSupplySet(fixture: StorageFixture, scope: 'workspace' | 'server') {
+  const owner =
+    scope === 'workspace' ? { kind: scope, workspaceId: fixture.workspaceId } : { kind: scope };
+  return (await readResourceCatalogOffMain(fixture.dataRoot, owner, CORE_CALLER)).readSet;
 }
 
 function openBaseline(path: string, family: 'core' | 'user' | 'workspace'): Database.Database {
@@ -74,6 +89,70 @@ export function seedFixtureUsers(
   } finally {
     core.close();
   }
+}
+
+/** Create a real session and derive its administrator grant through the identity owner. */
+export function seedFixtureSession(
+  dataRoot: string,
+  userId: string,
+  role: 'administrator' | 'member'
+) {
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + 3_600_000);
+  const sessionId = allocateEntityId('auth');
+  // Keep lifecycle barriers on the owner's connection, separate from the fixture's arrangement handle.
+  const identity = new Database(coreDbPath(dataRoot), { fileMustExist: true });
+  let adminTokenId: string | null;
+  try {
+    adminTokenId = controlStoreFor(identity).write((tx) => {
+      const created = applyControlBetterAuthInTx(
+        tx,
+        {
+          kind: 'session-create',
+          record: {
+            id: sessionId,
+            userId,
+            token: randomUUID(),
+            createdAt: now,
+            updatedAt: now,
+            expiresAt,
+          },
+        },
+        now
+      );
+      if (!created.ok) throw new Error('Fixture session refused.');
+      const current = resolveSessionDeploymentAdminTokenIdInTx(tx, userId, now);
+      if (role === 'member' || current) return current;
+      insertOpenKitAccessTokenRecordInTx(tx, {
+        tokenId: allocateEntityId('tok'),
+        ownerUserId: userId,
+        tokenHash: randomBytes(32).toString('hex'),
+        scope: 'server-admin',
+        workspaceIds: [],
+        issuerRef: null,
+        issuedAt: now.toISOString(),
+        expiresAt: expiresAt.toISOString(),
+      });
+      return resolveSessionDeploymentAdminTokenIdInTx(tx, userId, now);
+    });
+  } finally {
+    identity.close();
+  }
+  const actor = {
+    kind: 'session',
+    userId,
+    sessionId,
+    ...(adminTokenId ? { adminTokenId } : {}),
+  } as const;
+  return {
+    kind: 'public',
+    modelRole: null,
+    actor,
+    actorRef: { kind: 'user', id: userId },
+    authentication: auditAuthenticationFromActor(actor),
+    caller: { kind: 'user', userId, isDeploymentAdministrator: adminTokenId !== null },
+    scope: { kind: 'server' },
+  } as const;
 }
 
 /** Initializes both scopes after the Users exist. Keep the fixture's arrangement handles separate. */

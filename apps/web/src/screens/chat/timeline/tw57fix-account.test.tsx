@@ -2,20 +2,11 @@ import { GoalViewSchema } from '@openkit/protocol/retained';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it } from 'vitest';
+import { deferred } from '../../../test/deferred';
 import { boardDefaults } from '../../../test/goal-fixtures';
 import { useAccountMutation } from '../../account/session';
 import { useGoalView } from '../../goal/data';
-import {
-  client,
-  deferred,
-  Harness,
-  page,
-  queryOwner,
-  THREAD,
-  TURN,
-  USER,
-  WS,
-} from './__fixtures__/tw57fix';
+import { client, Harness, page, queryOwner, THREAD, TURN, USER, WS } from './__fixtures__/tw57fix';
 import { useTimelineAttention } from './NeedsYouBar';
 import { useRunItemWindow, useTimelineWindow } from './use-timeline-window';
 

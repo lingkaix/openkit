@@ -3,14 +3,18 @@ import {
   CONFIG_KIND_METADATA,
   type ConfigEntityKey,
   EMPTY_RESOURCE_CATALOG,
+  parseResourceCatalogDocument,
   type ResourceCatalogDocument,
-  ResourceCatalogDocumentSchema,
   type SkillCandidateRecord,
   type SupplyCatalogConfigV2,
   SupplyCatalogConfigV2Schema,
   type WorkspaceMcpServerCatalog,
 } from '@openkit/config-schema';
 import type { ResourceCatalogOwner } from '@openkit/config-schema/action-declaration';
+import type {
+  ConfigReadSet,
+  ConfigReadSetDependency,
+} from '@openkit/config-schema/config-identity';
 import type { ActorRef } from '@openkit/protocol';
 import { canonicalJsonText } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
@@ -23,12 +27,24 @@ import {
 } from '../config/config-spine-contract.js';
 import {
   type AutomaticRestoreSystemActor,
+  assertConfigDatabaseOwnerInTx,
+  countConfigRevisionsInTx,
   publishAutomaticRestoreNarrowingInTx,
   publishConfigRevisionInTx,
+  readConfigHeadIdInTx,
   readConfigHeadInTx,
   readConfigRevisionInTx,
+  readConfigRevisionLinkInTx,
 } from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
+import { readPolicyHeadIdInTx } from '../policy/policy-head-read.js';
+import type {
+  StorageReadContext,
+  StorageReadTx,
+  StorageWriteContext,
+} from '../storage/core-write-operation-table.js';
+import { readTrustedGenerationDigestInTx } from '../storage/installation-audit.js';
+import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { projectEffectiveWorkspaceMcpCatalog } from './resource-catalog.js';
 
 /** Read-only SQLite handle accepted by all Supply read/inspection helpers (compatible with `StorageReadTx`). */
@@ -662,18 +678,10 @@ export function rejectSkillCandidateInTx(
   args: {
     readonly candidateId: string;
     readonly actor: { readonly kind: string; readonly id: string };
-    readonly hasConfigurationAuthority: boolean;
     readonly decisionAuditRef: string;
     readonly decidedAt: string;
   }
 ): SkillCandidateRow {
-  if (!args.hasConfigurationAuthority) {
-    throw new OperationError(
-      'forbidden',
-      'Rejecting a Skill candidate requires current configuration authority.',
-      403
-    );
-  }
   const candidate = readSkillCandidateInTx(tx, args.candidateId);
   if (!candidate) {
     throw new OperationError('not_found', `Skill candidate "${args.candidateId}" not found.`, 404);
@@ -714,25 +722,18 @@ export function promoteSkillCandidateInTx(
   args: {
     readonly workspaceId: string;
     readonly candidateId: string;
-    readonly expectedCatalogRevisionId: string;
     readonly expectedBaseDigest: string | null;
     readonly candidatePayloadVerified: boolean;
     readonly actor: ActorRef;
-    readonly hasConfigurationAuthority: boolean;
     readonly decisionId: string;
     readonly decisionAuditRef: string;
     readonly publishedAt: string;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly resolvedDependencies: ConfigReadSet['dependencies'];
     readonly targetGeneration: string;
     readonly requestKey: string;
   }
 ): { readonly candidate: SkillCandidateRow; readonly catalogRevisionId: string } {
-  if (!args.hasConfigurationAuthority) {
-    throw new OperationError(
-      'forbidden',
-      'Promoting a Skill candidate requires current configuration authority.',
-      403
-    );
-  }
   if (!args.candidatePayloadVerified) {
     throw new OperationError(
       'missing_content_digest',
@@ -758,13 +759,12 @@ export function promoteSkillCandidateInTx(
     instanceId: 'default',
   };
   const head = readConfigHeadInTx(tx, supplyCatalogKindDescriptor, key);
-  if (!head || !head.document || head.revisionId !== args.expectedCatalogRevisionId) {
+  if (!head?.document || head.removed)
     throw new OperationError(
-      'config_revision_conflict',
-      `Stale catalog revision ${args.expectedCatalogRevisionId}; current head is ${head?.revisionId ?? 'absent'}.`,
+      'recovery_required',
+      'The Skill candidate has no Supply catalog.',
       409
     );
-  }
   const entry = head.document.skills.entries.find((e) => e.id === candidate.entryId);
   if (!entry || entry.availability !== 'available') {
     throw new OperationError(
@@ -794,19 +794,19 @@ export function promoteSkillCandidateInTx(
   });
   const published = publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
     key,
-    expectedRevisionId: args.expectedCatalogRevisionId,
     document: updatedDoc,
     proposer: args.actor,
     reason: `Promote Skill candidate ${candidate.id} for ${candidate.entryId}`,
-    decisionId: args.decisionId,
-    auditEventId: args.decisionAuditRef,
+    recordDecision: () => ({ decisionId: args.decisionId, auditEventId: args.decisionAuditRef }),
     publishedAt: args.publishedAt,
+    expectedReadSet: args.expectedReadSet,
+    resolvedDependencies: args.resolvedDependencies,
     targetGeneration: args.targetGeneration,
     requestKey: args.requestKey,
     inputHash: policyDigest([
       'openkit.supply.promote.v1',
       candidate.id,
-      args.expectedCatalogRevisionId,
+      args.expectedReadSet,
       args.expectedBaseDigest,
     ]),
   });
@@ -1001,6 +1001,32 @@ export const supplyCatalogKindDescriptor: ConfigKindDescriptor<
         'invalid_request',
         `supply.catalog scope "${parsed.data.scope}" must match key scope "${expectedScope}".`,
         400
+      );
+    }
+    try {
+      const hasConnectors =
+        parsed.data.connectors.entries.length > 0 || parsed.data.connectors.versions.length > 0;
+      parseResourceCatalogDocument({
+        schemaVersion: 1,
+        scope: parsed.data.scope,
+        revision: 0,
+        skills: {
+          entries: parsed.data.skills.entries,
+          versions: parsed.data.skills.versions.map((v) => ({ ...v, contentState: 'retained' })),
+          pins: parsed.data.skills.pins,
+          candidates: [],
+        },
+        mcp: parsed.data.mcp,
+        plugins: parsed.data.plugins,
+        ...(hasConnectors ? { connectors: parsed.data.connectors } : {}),
+        lightApps: parsed.data.lightApps,
+      });
+    } catch (error) {
+      throw new OperationError(
+        'invalid_request',
+        error instanceof Error ? error.message : 'Invalid supply.catalog document.',
+        400,
+        { cause: error }
       );
     }
     const warnings = collectExtensionWarnings(parsed.data.extensions, 'authority');
@@ -1678,34 +1704,7 @@ function assertSupplyDatabaseOwnershipInTx(
       );
     }
   }
-  for (const table of ['config_heads', 'config_revisions'] as const) {
-    const foreignScopeRow = tx.get<{ readonly scope_kind: string; readonly owner_id: string }>(
-      `SELECT scope_kind, owner_id FROM ${table}
-       WHERE scope_kind != ? OR owner_id != ?
-       LIMIT 1`,
-      key.scopeKind,
-      key.ownerId
-    );
-    if (foreignScopeRow) {
-      throw new OperationError(
-        'recovery_required',
-        `Database ownership mismatch in ${table} for supply.catalog: expected ${key.scopeKind}/${key.ownerId}, found ${foreignScopeRow.scope_kind}/${foreignScopeRow.owner_id}.`,
-        409
-      );
-    }
-    const unexpectedInstanceRow = tx.get<{ readonly instance_id: string }>(
-      `SELECT instance_id FROM ${table}
-       WHERE kind = 'supply.catalog' AND instance_id != 'default'
-       LIMIT 1`
-    );
-    if (unexpectedInstanceRow) {
-      throw new OperationError(
-        'recovery_required',
-        `Unexpected supply.catalog instance "${unexpectedInstanceRow.instance_id}" in ${table}.`,
-        409
-      );
-    }
-  }
+  assertConfigDatabaseOwnerInTx(tx, key, key.kind);
 }
 
 /** Reads the current `supply.catalog/default` head, verified digest, and monotonic revision count inside a transaction. */
@@ -1722,16 +1721,7 @@ export function readSupplyCatalogHeadStateInTx(
   const key = supplyCatalogConfigKey(owner);
   assertSupplyDatabaseOwnershipInTx(tx, owner, key);
   const head = readConfigHeadInTx(tx as ConfigSqlHandle, supplyCatalogKindDescriptor, key);
-  const countRow = tx.get<{ readonly count: number }>(
-    `SELECT COUNT(*) AS count
-     FROM config_revisions
-     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ?`,
-    key.scopeKind,
-    key.ownerId,
-    key.kind,
-    key.instanceId
-  );
-  const revisionCount = Number(countRow?.count ?? 0);
+  const revisionCount = countConfigRevisionsInTx(tx, key);
   if (head !== null) {
     if (head.removed || head.document === null) {
       throw new OperationError(
@@ -1783,6 +1773,68 @@ export function readSupplyCatalogHeadStateInTx(
     revisionCount: 0,
     document: null,
   };
+}
+
+/** Both catalog operations and generic configuration edits review the same Server Policy. */
+export function supplyPolicyDependencyInTx(
+  core: StorageReadTx | undefined
+): ConfigReadSetDependency {
+  if (!core) {
+    throw new StorageOperationRefusalError('recovery_required', {
+      owner: 'Entry',
+      check: 'config-core-tx-missing',
+      stage: 'validate',
+    });
+  }
+  const revisionId = readPolicyHeadIdInTx(core, { kind: 'server' });
+  return {
+    kind: 'policy',
+    target: 'server',
+    status: revisionId ? 'resolved' : 'retained-unavailable',
+    revisionId,
+  };
+}
+
+/** The reviewed Supply head, installation and Server Policy come from one Storage Worker view. */
+export function supplyReadSetInTx(
+  ctx: StorageReadContext | StorageWriteContext,
+  owner: ResourceCatalogOwner
+): ConfigReadSet {
+  const tx = 'readTx' in ctx ? ctx.readTx : ctx.tx;
+  const core = owner.kind === 'server' ? tx : ctx.coreTx;
+  const key = supplyCatalogConfigKey(owner);
+  const targetGeneration = readTrustedGenerationDigestInTx(ctx, key.scopeKind, key.ownerId);
+  return {
+    expectedRevision: readConfigHeadIdInTx(tx as ConfigSqlHandle, key),
+    targetGeneration,
+    dependencies: [supplyPolicyDependencyInTx(core)],
+  };
+}
+
+/** Audit ordinals describe a past result. Walk the immutable lineage from the current head to
+ * the exact reviewed revision, keeping its immediate successor for a lost stage reply. */
+export function reviewedSupplyHistoryInTx(
+  tx: ConfigReadSqlHandle,
+  owner: ResourceCatalogOwner,
+  expected: ConfigReadSet
+) {
+  const { key, revisionId, revisionCount } = readSupplyCatalogHeadStateInTx(tx, owner);
+  let cursor = revisionId;
+  let ordinal = revisionCount;
+  let successor: { revisionId: string; auditEventId: string } | undefined;
+  while (cursor !== expected.expectedRevision) {
+    const row = cursor && ordinal > 0 ? readConfigRevisionLinkInTx(tx, key, cursor) : undefined;
+    if (!row || !cursor)
+      throw new StorageOperationRefusalError('recovery_required', {
+        owner: 'Supply',
+        check: 'supply-reviewed-history',
+        stage: 'project',
+      });
+    successor = { revisionId: cursor, auditEventId: row.audit_event_id };
+    cursor = row.predecessor_id;
+    ordinal--;
+  }
+  return { ordinal, successor };
 }
 
 /** Effective MCP entry identity tuple consumed by `RuntimeConfigSnapshot` (`S2 §4.8`). */
@@ -1973,7 +2025,7 @@ export function readSupplyCatalogDocumentInTx(
   const state = readSupplyCatalogHeadStateInTx(tx, owner);
   const candidates = owner.kind === 'workspace' ? listSkillCandidatesInTx(tx) : [];
   if (!state.document) {
-    return ResourceCatalogDocumentSchema.parse({
+    return parseResourceCatalogDocument({
       ...EMPTY_RESOURCE_CATALOG,
       scope: owner.kind,
       revision: state.revisionCount,
@@ -1986,7 +2038,7 @@ export function readSupplyCatalogDocumentInTx(
   const payloadStates = listSkillPayloadStatesInTx(tx);
   const doc = state.document;
   const hasConnectors = doc.connectors.entries.length > 0 || doc.connectors.versions.length > 0;
-  return ResourceCatalogDocumentSchema.parse({
+  return parseResourceCatalogDocument({
     schemaVersion: 1,
     scope: owner.kind,
     revision: state.revisionCount,
@@ -2016,13 +2068,14 @@ export function publishSupplyCatalogDocumentInTx(
   tx: ConfigSqlHandle,
   input: {
     readonly owner: ResourceCatalogOwner;
-    readonly expectedRevision: number;
     readonly document: ResourceCatalogDocument;
     readonly proposer: ActorRef;
     readonly reason: string;
     readonly decisionId: string;
     readonly auditEventId: string;
     readonly publishedAt: string;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly resolvedDependencies: ConfigReadSet['dependencies'];
     readonly targetGeneration: string;
     readonly requestKey: string;
     readonly inputHash: string;
@@ -2037,23 +2090,16 @@ export function publishSupplyCatalogDocumentInTx(
   readonly revision: number;
 } {
   const current = readSupplyCatalogHeadStateInTx(tx, input.owner);
-  if (current.revisionCount !== input.expectedRevision) {
-    throw new OperationError(
-      'config_revision_conflict',
-      `Stale supply.catalog revision ${input.expectedRevision}; current revision is ${current.revisionCount}.`,
-      409
-    );
-  }
   const standingDoc = convertLegacyCatalogDocumentToSupplyV2(input.document);
   const published = publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
     key: current.key,
-    expectedRevisionId: current.revisionId,
     document: standingDoc,
     proposer: input.proposer,
     reason: input.reason,
-    decisionId: input.decisionId,
-    auditEventId: input.auditEventId,
+    recordDecision: () => ({ decisionId: input.decisionId, auditEventId: input.auditEventId }),
     publishedAt: input.publishedAt,
+    expectedReadSet: input.expectedReadSet,
+    resolvedDependencies: input.resolvedDependencies,
     targetGeneration: input.targetGeneration,
     requestKey: input.requestKey,
     inputHash: input.inputHash,
@@ -2091,7 +2137,6 @@ export function publishAutomaticRestoreSupplyDeactivationInTx(
   tx: ConfigSqlHandle,
   input: {
     readonly owner: ResourceCatalogOwner;
-    readonly expectedRevision: number;
     readonly document: ResourceCatalogDocument;
     readonly systemActor: AutomaticRestoreSystemActor;
     readonly restoreCause: string;
@@ -2099,6 +2144,7 @@ export function publishAutomaticRestoreSupplyDeactivationInTx(
     readonly initiatingDecisionId?: string | null | undefined;
     readonly auditEventId: string;
     readonly publishedAt: string;
+    readonly expectedReadSet: ConfigReadSet;
     readonly targetGeneration: string;
     readonly requestKey: string;
     readonly inputHash: string;
@@ -2111,13 +2157,6 @@ export function publishAutomaticRestoreSupplyDeactivationInTx(
   readonly replayed: boolean;
 } {
   const current = readSupplyCatalogHeadStateInTx(tx, input.owner);
-  if (current.revisionCount !== input.expectedRevision) {
-    throw new OperationError(
-      'config_revision_conflict',
-      `Stale supply.catalog revision ${input.expectedRevision}; current revision is ${current.revisionCount}.`,
-      409
-    );
-  }
   if (current.revisionId === null || current.document === null) {
     throw new OperationError(
       'config_revision_conflict',
@@ -2129,7 +2168,6 @@ export function publishAutomaticRestoreSupplyDeactivationInTx(
   const published = publishAutomaticRestoreNarrowingInTx(tx, supplyCatalogKindDescriptor, {
     key: current.key,
     restoreEffect: 'supply-deactivation',
-    expectedRevisionId: current.revisionId,
     document: standingDoc,
     systemActor: input.systemActor,
     restoreCause: input.restoreCause,
@@ -2137,6 +2175,8 @@ export function publishAutomaticRestoreSupplyDeactivationInTx(
     initiatingDecisionId: input.initiatingDecisionId ?? null,
     auditEventId: input.auditEventId,
     publishedAt: input.publishedAt,
+    expectedReadSet: input.expectedReadSet,
+    resolvedDependencies: [],
     targetGeneration: input.targetGeneration,
     requestKey: input.requestKey,
     inputHash: input.inputHash,

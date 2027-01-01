@@ -170,9 +170,11 @@ export function createPendingRequestOperationImplementations({
           expectedGeneration: target.generation,
           expectedTurnRevision: lineage.parentTurnRevision ?? 0,
         });
-        if (!replayed && record.serverId !== null && record.claim === 'claimed')
-          await runCapturedCall(dataRoot, record, capturedCall);
-        await deliverOutcomes(dataRoot, record.workspaceId, record.threadId);
+        if (!replayed) {
+          if (record.serverId !== null && record.claim === 'claimed')
+            await runCapturedCall(dataRoot, record, capturedCall);
+          await deliverOutcomes(dataRoot, record.workspaceId, record.threadId);
+        }
         const projected = projectApprovalRequest(record);
         if (!projected) {
           throw new PendingRequestCommandError(
@@ -216,7 +218,7 @@ export function createPendingRequestOperationImplementations({
             409
           );
         }
-        const { record } = await answerGate(dataRoot, target, {
+        const { record, replayed } = await answerGate(dataRoot, target, {
           reader: context.caller,
           userInputRequestId: input.userInputRequestId,
           workspaceId: input.workspaceId,
@@ -230,7 +232,7 @@ export function createPendingRequestOperationImplementations({
           expectedGeneration: target.generation,
           expectedTurnRevision: lineage.parentTurnRevision ?? 0,
         });
-        await deliverOutcomes(dataRoot, record.workspaceId, record.threadId);
+        if (!replayed) await deliverOutcomes(dataRoot, record.workspaceId, record.threadId);
         return PendingRequestOutcomeSchema.parse(projectGateOutcome(record));
       } catch (error) {
         throw pendingCommandFailure(error, 'user_input_answer_failed');
@@ -266,7 +268,7 @@ export function createPendingRequestOperationImplementations({
             409
           );
         }
-        const { record } = await withdrawGate(dataRoot, target, {
+        const { record, replayed } = await withdrawGate(dataRoot, target, {
           reader: context.caller,
           pendingRequestId: input.pendingRequestId,
           workspaceId: input.workspaceId,
@@ -278,7 +280,7 @@ export function createPendingRequestOperationImplementations({
           expectedGeneration: target.generation,
           expectedTurnRevision: lineage.parentTurnRevision ?? 0,
         });
-        await deliverOutcomes(dataRoot, record.workspaceId, record.threadId);
+        if (!replayed) await deliverOutcomes(dataRoot, record.workspaceId, record.threadId);
         return PendingRequestOutcomeSchema.parse(projectGateOutcome(record));
       } catch (error) {
         throw pendingCommandFailure(error, 'pending_request_withdraw_failed');

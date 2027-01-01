@@ -387,7 +387,6 @@ describe('Vault Tier 1 storage contracts', () => {
       dataRoot,
       vaultUnlockState: unlockState,
       policyInterception: new PolicyInterception(),
-      readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     });
 
     await withWorkerWorkspaceMembership(

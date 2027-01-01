@@ -5,6 +5,7 @@ import type { GatewayModule } from '../composition/gateway.js';
 import type { HostsCoreModule } from '../composition/hosts.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
+import * as vaultStopWishes from '../vault/vault-stop-wishes.js';
 import * as vaultStorage from '../vault/vault-storage.js';
 import * as executionStorage from './execution-turn-storage-ops.js';
 import type { WorkerHarnessBroker } from './worker-harness-broker.js';
@@ -54,6 +55,27 @@ function createMinimalRunner(options: {
     shutdown: shutdown.signal,
   });
   return { runner, shutdown };
+}
+
+/** The owner of recorded ends. It gets each launch with an end to record, and says whether it recorded it. */
+function recordEnds(record: () => boolean) {
+  return vi
+    .spyOn(vaultStopWishes, 'settleProvedStopWishesOffMain')
+    .mockImplementation(async (_dataRoot, input) => {
+      const ended = input.openUses.filter(
+        ({ useId, launchId }) =>
+          launchId !== null &&
+          !input.openSandboxLaunches.has(launchId) &&
+          !input.activeStopWaits.has(launchId) &&
+          input.provedEnds.has(useId)
+      );
+      const launchIds = ended.map(({ launchId }) => launchId!);
+      const isRecorded = launchIds.length > 0 && record();
+      return {
+        settledLaunchIds: isRecorded ? launchIds : [],
+        retryPendingLaunchIds: isRecorded ? [] : launchIds,
+      };
+    });
 }
 
 describe('stop-wish watcher backoff and immediate wake', () => {
@@ -227,9 +249,7 @@ describe('stop-wish watcher backoff and immediate wake', () => {
     }
   });
 
-  // RDQ #8a: when clearStopRequestedUsesOffMain fails after the Sandbox ends, the watcher must stay
-  // alive and retry clearing the stop wish in the same Core process instead of exiting.
-  it('retries clearing stop_requested_at in the same Core when clearing the wish fails once after Sandbox ends', async () => {
+  it('records the end of a Worker in the same Core when the first record fails after its Sandbox ended', async () => {
     vi.useFakeTimers();
     const launchId = allocateEntityId('launch');
     const workspaceId = allocateEntityId('ws');
@@ -261,7 +281,7 @@ describe('stop-wish watcher backoff and immediate wake', () => {
 
     let sandboxOpen = true;
     let wishCleared = false;
-    let clearAttempts = 0;
+    let recordAttempts = 0;
 
     vi.spyOn(vaultStorage, 'listOpenStopRequestedUsesOffMain').mockImplementation(async () => ({
       uses: wishCleared ? [] : [useRecord],
@@ -281,13 +301,11 @@ describe('stop-wish watcher backoff and immediate wake', () => {
               ])
             )
     );
-    vi.spyOn(vaultStorage, 'clearStopRequestedUsesOffMain').mockImplementation(async () => {
-      clearAttempts += 1;
-      if (clearAttempts === 1) throw new Error('Workspace DB transiently busy on clear');
-      wishCleared = true;
-      return { clearedCount: 1 };
+    recordEnds(() => {
+      recordAttempts += 1;
+      wishCleared = recordAttempts > 1;
+      return wishCleared;
     });
-    vi.spyOn(vaultStorage, 'findVaultReferenceOffMain').mockResolvedValue(null);
     vi.spyOn(executionStorage, 'listOpenWorkerAttemptsOffMain').mockResolvedValue([]);
     vi.spyOn(executionStorage, 'listUnfinishedWorkerTurnsOffMain').mockResolvedValue({
       turns: [],
@@ -309,20 +327,20 @@ describe('stop-wish watcher backoff and immediate wake', () => {
 
     await runner.stopWorkersOf([launchId]);
 
-    // Sandbox closes and Host reconnects; first clear attempt fails, second attempt must succeed automatically.
+    // Sandbox closes and Host reconnects; the first record fails, and the next one must follow without a request.
     sandboxOpen = false;
     hostOnline = true;
     hostReady.resolve?.();
     await vi.advanceTimersByTimeAsync(10_000);
 
-    expect(clearAttempts).toBeGreaterThanOrEqual(2);
+    expect(recordAttempts).toBeGreaterThanOrEqual(2);
     expect(wishCleared).toBe(true);
 
     shutdown.abort();
     await vi.advanceTimersByTimeAsync(100);
   });
 
-  // RDQ #8b: a transient unread Workspace between Host loss and Host return must retain the known
+  // A transient unread Workspace between Host loss and Host return must retain the known
   // open target, keep the watcher alive, and re-read when the Host returns and the store recovers.
   it('retains known open stop targets across a transient unread Workspace between Host loss and Host return', async () => {
     vi.useFakeTimers();
@@ -388,11 +406,10 @@ describe('stop-wish watcher backoff and immediate wake', () => {
               ])
             )
     );
-    vi.spyOn(vaultStorage, 'clearStopRequestedUsesOffMain').mockImplementation(async () => {
+    recordEnds(() => {
       wishCleared = true;
-      return { clearedCount: 1 };
+      return true;
     });
-    vi.spyOn(vaultStorage, 'findVaultReferenceOffMain').mockResolvedValue(null);
     vi.spyOn(executionStorage, 'listOpenWorkerAttemptsOffMain').mockResolvedValue([]);
     vi.spyOn(executionStorage, 'listUnfinishedWorkerTurnsOffMain').mockResolvedValue({
       turns: [],
@@ -493,11 +510,10 @@ describe('stop-wish watcher backoff and immediate wake', () => {
         uses: wishPersisted && !wishCleared ? [useRecord] : [],
         unread: [],
       }));
-      vi.spyOn(vaultStorage, 'clearStopRequestedUsesOffMain').mockImplementation(async () => {
+      recordEnds(() => {
         wishCleared = true;
-        return { clearedCount: 1 };
+        return true;
       });
-      vi.spyOn(vaultStorage, 'findVaultReferenceOffMain').mockResolvedValue(null);
       vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain').mockImplementation(
         async () => (sandboxOpen ? ([sandbox] as never) : ([] as never))
       );

@@ -1,10 +1,10 @@
 # Internal Core Roles
 
-This directory owns the deterministic Workflow Coordinator, Internal Role Execution Profile resolution, the bounded shared Internal Agent Loop, structured worker delegation payloads, and shared redaction helpers used by NanoCore services.
+This directory owns the deterministic Workflow Coordinator, Internal Role Execution Profile resolution, the bounded shared Internal Agent Loop, and structured worker delegation payloads.
 
 ## Boundaries
 
-- Keep Coordinator decisions request-scoped and deterministic; mode services own persistence and effects. Mode entries supply required trusted `entryIntent: explicit_task`, which selects eligible worker supply and composes the exact instruction without semantic reclassification. Direct `task.start` derives it from the operation; confirmed Assistant handoff derives it from the existing Pending Request's exact human selection. Ordinary conversation reaches the Assistant model and fixed Tools.
+- Keep Coordinator decisions request-scoped and deterministic; mode services own persistence and effects. A direct request uses the `task.start` handler in `../composition/turns.ts`. A confirmed Assistant handoff uses `checkWorkerTurn` for `task.start` and then `startHandoffTask` (`../conversation/assistant-handoffs.ts`, `../history/assistant-handoffs.ts`). The write stores `handoff.input`, the exact selected instruction, without reclassification. There is no `entryIntent` field. In `../turns/turn-admission.ts`, a named `agentId` is used as named, and an unavailable Agent fails even when the default is ready. Only an omitted `agentId` tries the default Agent first and the other ready Agents in ID order. Ordinary conversation reaches the Assistant model and fixed Tools.
 - Every internal `AgentTool` carries only its validating Zod `input` schema; `internal-agent-loop.ts`, `rolling-context.ts`, and `assistant-answer.ts` derive the wire JSON Schema through `providerToolDefinitions` and `../tool-input.ts`. The loop validates arguments once and hands the parsed value to `execute`, returning a bounded `invalid_tool_input` refusal on failure without silent coercion or unknown-key echoing.
 
 
@@ -25,7 +25,7 @@ This directory owns the deterministic Workflow Coordinator, Internal Role Execut
 
 - Configured product and worker agents belong to `../agents/`; governed worker execution and recovery belong to `../runtime/`.
 
-- Keep shared redaction helpers free of workflow or diagnostics ownership. Sanitize decoded JSON string values and property names while preserving valid structure and unchanged safe bytes; opaque text retains its existing credential filters.
+- Generic credential redaction lives in `../lib/redaction.ts`, free of workflow or diagnostics ownership. Sanitize decoded JSON string values and property names while preserving valid structure and unchanged safe bytes; opaque text retains its existing credential filters.
 
 ## What a person or an operator can rely on
 

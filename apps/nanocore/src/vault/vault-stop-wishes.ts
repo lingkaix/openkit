@@ -1,21 +1,22 @@
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
-import type { ProvedWorkerHolderEnd } from '../runtime/execution-turn-storage-ops.js';
-import { recordVaultAuditEvent } from './vault-admin-audit-events.js';
+import type { PreparedAuditEvent } from '../audit-events.js';
+import {
+  type ProvedWorkerHolderEnd,
+  readWorkerHolderEndProofsOffMain,
+  readWorkerReleasesOffMain,
+} from '../runtime/execution-turn-storage-ops.js';
+import { type CoreStorageClient, getCoreStorageClient } from '../storage/core-write-entry.js';
 import type { VaultUseRecord } from './vault-native-codecs.js';
 import {
-  clearStopRequestedUsesOffMain,
-  type EndedStopWishUseSummary,
-  findVaultReferenceOffMain,
-  listOpenStopRequestedUsesOffMain,
-  type UnreadStopWishStore,
+  classifyWorkerEnds,
+  commitWorkerEndsOffMain,
+  listVaultGrantsOffMain,
+  listVaultHomesOffMain,
+  openWorkerUsesOffMain,
+  ownerDbKey,
   type VaultOwnerScopeTarget,
+  workerEndQuery,
 } from './vault-storage.js';
-
-const WITHDRAWAL_SYSTEM_ACTOR = {
-  kind: 'system',
-  id: 'vault.credential-withdrawal',
-  responsibleUserId: null,
-} as const;
 
 export type StopWishProblemLogger = (
   key: string,
@@ -24,16 +25,95 @@ export type StopWishProblemLogger = (
   facts: Readonly<Record<string, string>>
 ) => void;
 
-/**
- * Settles durable emergency stop wishes (`stop_requested_at IS NOT NULL AND holder_ended_at IS NULL`)
- * ONLY for launches that both have no open execution Sandbox AND have a positive retained end proof
- * (`release` or `later-epoch`) in `provedEnds`:
- * 1. Records `holder_ended_at` + the exact positive proof while preserving `stop_requested_at`.
- * 2. When `emitDelayedAudit` is true and a reference has zero remaining open stop wishes in the
- *    databases where it can be used, writes the follow-up `vault.holders-stopped` Audit event
- *    with counts only and no Thread names (marking list incomplete if a relevant store could not
- *    be read, and ignoring unrelated damaged Workspaces).
- */
+// The measured answer has first call on the result. Do not hold a Host or storage lock during its wait.
+// A physical release cannot answer a failed Gateway or holder check in this Core.
+const measurements = new WeakMap<
+  CoreStorageClient,
+  {
+    pending: Set<(use: VaultUseRecord) => boolean>;
+    incomplete: Set<string>;
+    refused: Map<string, PreparedAuditEvent[]>;
+    inherited: Map<string, string[] | null>;
+  }
+>();
+function measurementState(dataRoot: string) {
+  const client = getCoreStorageClient(dataRoot);
+  const current = measurements.get(client) ?? {
+    pending: new Set<(use: VaultUseRecord) => boolean>(),
+    incomplete: new Set<string>(),
+    refused: new Map<string, PreparedAuditEvent[]>(),
+    inherited: new Map<string, string[] | null>(),
+  };
+  measurements.set(client, current);
+  return current;
+}
+
+// A release can be the first change after restart. Remember what Core found
+// before either change. No other User's Audit is needed to make this decision.
+export function observeLoginBeforeChange(
+  dataRoot: string,
+  referenceId: string,
+  quarantined: boolean
+) {
+  const { inherited } = measurementState(dataRoot);
+  const resource = `vault-reference:${referenceId}`;
+  if (!inherited.has(resource)) inherited.set(resource, quarantined ? [] : null);
+}
+
+export function measureWithdrawal(dataRoot: string, resource: string) {
+  const current = measurementState(dataRoot);
+  const deferred = new Map<string, VaultUseRecord>();
+  const matches = (use: VaultUseRecord) => {
+    if (
+      resource !== `vault-use:${use.useId}` &&
+      resource !== `vault-reference:${use.vaultReferenceId}`
+    )
+      return false;
+    deferred.set(use.useId, use);
+    return true;
+  };
+  current.pending.add(matches);
+  return {
+    get inheritedAttempts() {
+      return current.inherited.get(resource) ?? undefined;
+    },
+    confirmLogin() {
+      if (current.inherited.get(resource)) current.inherited.set(resource, null);
+    },
+    rememberAttempt(id: string) {
+      current.inherited.get(resource)?.push(id);
+    },
+    get pendingLogins() {
+      return current.refused.get(resource);
+    },
+    async finish(
+      complete: boolean | undefined,
+      answered: PreparedAuditEvent[] | undefined,
+      refusedLogin?: PreparedAuditEvent
+    ) {
+      current.pending.delete(matches);
+      if (complete === false) current.incomplete.add(resource);
+      if (complete === true) current.incomplete.delete(resource);
+      // Only the transition into quarantine adds a decision. Its observation
+      // can still be owed after a release and another quarantine.
+      if (refusedLogin)
+        current.refused.set(resource, [...(current.refused.get(resource) ?? []), refusedLogin]);
+      else if (answered && current.refused.get(resource) === answered)
+        current.refused.delete(resource);
+      if (deferred.size) {
+        await settleWorkerUsesOffMain(dataRoot, [...deferred.values()]).catch((error) =>
+          logRedactedErrorCause('vault.stop_wish_clear_failed', error)
+        );
+      }
+    },
+  };
+}
+
+function ownerOf(use: VaultUseRecord): VaultOwnerScopeTarget {
+  return { ownerScope: use.ownerScope, workspaceId: use.workspaceId, userId: use.userId };
+}
+
+/** The proof map selects work. The owner verifies each end again and commits its due event. */
 export async function settleProvedStopWishesOffMain(
   dataRoot: string,
   input: {
@@ -41,271 +121,148 @@ export async function settleProvedStopWishesOffMain(
     readonly openSandboxLaunches: ReadonlySet<string>;
     readonly activeStopWaits: ReadonlySet<string>;
     readonly provedEnds: ReadonlyMap<string, ProvedWorkerHolderEnd>;
-    readonly emitDelayedAudit: boolean;
     readonly logProblem?: StopWishProblemLogger | undefined;
     readonly clearProblem?: ((key: string) => void) | undefined;
+    readonly pendingReferences?: ReadonlySet<string>;
   }
 ): Promise<{
   readonly settledLaunchIds: readonly string[];
   readonly retryPendingLaunchIds: readonly string[];
 }> {
-  const { openUses, openSandboxLaunches, activeStopWaits, provedEnds, emitDelayedAudit } = input;
-  const reportProblem: StopWishProblemLogger =
-    input.logProblem ?? ((_key, event, error, facts) => logRedactedErrorCause(event, error, facts));
-  const clearProblem = input.clearProblem ?? (() => {});
-
-  const settledPairs: Array<{
-    readonly use: VaultUseRecord;
-    readonly end: ProvedWorkerHolderEnd;
-  }> = [];
+  const { openUses, openSandboxLaunches, activeStopWaits, provedEnds } = input;
+  const current = measurementState(dataRoot);
+  const groups = new Map<string, VaultUseRecord[]>();
+  const pending = new Set<string>();
+  const settled = new Set<string>();
+  const failed = new Set<string>();
   for (const use of openUses) {
-    if (use.launchId === null) continue;
-    if (openSandboxLaunches.has(use.launchId) || activeStopWaits.has(use.launchId)) continue;
-    const end =
-      use.holderPlace?.kind === 'worker'
-        ? provedEnds.get(use.useId)
-        : (provedEnds.get(use.useId) ?? provedEnds.get(use.launchId));
-    if (!end) continue;
-    settledPairs.push({ use, end });
+    if (
+      !use.launchId ||
+      openSandboxLaunches.has(use.launchId) ||
+      activeStopWaits.has(use.launchId) ||
+      !provedEnds.has(use.useId)
+    )
+      continue;
+    // If the last mark needs a refused Login event, its write must not roll
+    // back independently proved siblings when the Audit store is still down.
+    const blockedUse =
+      current.incomplete.has(`vault-use:${use.useId}`) ||
+      current.refused.get(`vault-reference:${use.vaultReferenceId}`)
+        ? use.useId
+        : '';
+    const key = `${ownerDbKey(ownerOf(use))}/${use.vaultReferenceId}/${use.consumerWorkspaceId ?? ''}/${blockedUse}`;
+    const group = groups.get(key) ?? [];
+    group.push(use);
+    groups.set(key, group);
   }
-  if (settledPairs.length === 0) return { settledLaunchIds: [], retryPendingLaunchIds: [] };
-
-  // 1. Group settled uses by (owning DB, positive proof, endedAt) and record holder end per exact
-  //    proved `use_id` without clearing `stop_requested_at`.
-  const byOwnerAndProof = new Map<
-    string,
-    {
-      readonly ownerKey: string;
-      readonly owner: VaultOwnerScopeTarget;
-      readonly proof: 'release' | 'later-epoch';
-      readonly endedAt: string;
-      readonly uses: VaultUseRecord[];
-      readonly useIds: Set<string>;
-      readonly launchIds: Set<string>;
-    }
-  >();
-  for (const { use, end } of settledPairs) {
-    if (!use.launchId) continue;
-    let owner: VaultOwnerScopeTarget;
-    let ownerKey: string;
-    if (use.ownerScope === 'workspace' && use.workspaceId) {
-      owner = { ownerScope: 'workspace', workspaceId: use.workspaceId };
-      ownerKey = `workspace:${use.workspaceId}`;
-    } else if (use.ownerScope === 'user' && use.userId) {
-      owner = { ownerScope: 'user', userId: use.userId };
-      ownerKey = `user:${use.userId}`;
-    } else {
-      owner = { ownerScope: 'server' };
-      ownerKey = 'server';
-    }
-    const groupKey = `${ownerKey}\0${end.proof}\0${end.endedAt}`;
-    let entry = byOwnerAndProof.get(groupKey);
-    if (!entry) {
-      entry = {
-        ownerKey,
-        owner,
-        proof: end.proof,
-        endedAt: end.endedAt,
-        uses: [],
-        useIds: new Set<string>(),
-        launchIds: new Set<string>(),
-      };
-      byOwnerAndProof.set(groupKey, entry);
-    }
-    entry.uses.push(use);
-    entry.useIds.add(use.useId);
-    entry.launchIds.add(use.launchId);
-  }
-
-  const endedStopWishUses: EndedStopWishUseSummary[] = [];
-  const settledUseIds = new Set<string>();
-  const candidateSettledLaunchIds = new Set<string>();
-  const failedClearLaunches = new Set<string>();
-
-  for (const {
-    ownerKey,
-    owner,
-    proof,
-    endedAt,
-    uses,
-    useIds,
-    launchIds,
-  } of byOwnerAndProof.values()) {
-    const problemKey = `stop_wish_clear:${ownerKey}`;
+  for (const [key, group] of groups) {
+    const first = group[0]!;
+    const owner = ownerOf(first);
+    const reportKey = `stop_wish_clear:${key}`;
     try {
-      const { clearedCount } = await clearStopRequestedUsesOffMain(dataRoot, owner, [...useIds], {
-        endedAt,
-        proof: { kind: proof },
-      });
-      clearProblem(problemKey);
-      if (clearedCount === 0) continue;
-      for (const use of uses) {
-        if (!use.launchId) continue;
-        settledUseIds.add(use.useId);
-        candidateSettledLaunchIds.add(use.launchId);
-        endedStopWishUses.push({
-          useId: use.useId,
-          vaultReferenceId: use.vaultReferenceId,
-          ownerScope: owner.ownerScope,
-          workspaceId: owner.workspaceId ?? null,
-          userId: owner.userId ?? null,
-          launchId: use.launchId,
-        });
-      }
+      const wishes = group.filter((use) => use.stopRequestedAt !== null);
+      const blocked = new Set(
+        wishes.filter((use) => [...current.pending].some((matches) => matches(use)))
+      );
+      const selected = group.filter((use) => !blocked.has(use));
+      // A wait for one credential can also observe the stop of another one.
+      // Only the exact pending result holds its marks back.
+      const mayReport = !selected.some(
+        (use) =>
+          input.pendingReferences?.has(use.vaultReferenceId) ||
+          current.incomplete.has(`vault-use:${use.useId}`) ||
+          current.incomplete.has(`vault-reference:${use.vaultReferenceId}`)
+      );
+      const pendingLogins = current.refused.get(`vault-reference:${first.vaultReferenceId}`);
+      for (const id of await commitWorkerEndsOffMain(
+        dataRoot,
+        owner,
+        selected,
+        mayReport,
+        pendingLogins
+      ))
+        settled.add(id);
+      for (const use of blocked) failed.add(use.launchId!);
+      input.clearProblem?.(reportKey);
     } catch (error) {
-      for (const launchId of launchIds) failedClearLaunches.add(launchId);
-      reportProblem(problemKey, 'vault.stop_wish_clear_failed', error, {
-        ownerScope: owner.ownerScope,
-      });
+      for (const use of group) failed.add(use.launchId!);
+      const log =
+        input.logProblem ??
+        ((_key, event, cause, facts) => logRedactedErrorCause(event, cause, facts));
+      log(reportKey, 'vault.stop_wish_clear_failed', error, { ownerScope: owner.ownerScope });
     }
   }
-
-  // Only mark a launch fully settled when none of its open stop-wish uses remain unsettled.
-  const launchesWithUnsettledUses = new Set<string>();
+  const launches = new Set<string>();
   for (const use of openUses) {
-    if (use.launchId !== null && !settledUseIds.has(use.useId)) {
-      launchesWithUnsettledUses.add(use.launchId);
-    }
+    if (!use.launchId) continue;
+    if (settled.has(use.useId)) launches.add(use.launchId);
+    else pending.add(use.launchId);
   }
-  const settledLaunchIds = [...candidateSettledLaunchIds].filter(
-    (launchId) => !launchesWithUnsettledUses.has(launchId)
-  );
-
-  // 2. Emit follow-up `vault.holders-stopped` Audit event once all holders of a reference are gone.
-  if (emitDelayedAudit && endedStopWishUses.length > 0) {
-    const stillOpenRefIds = new Set<string>();
-    for (const use of openUses) {
-      if (!settledUseIds.has(use.useId)) {
-        stillOpenRefIds.add(use.vaultReferenceId);
-      }
-    }
-    await emitDelayedHoldersStoppedAuditOffMain(dataRoot, {
-      endedStopWishUses,
-      stillOpenReferenceIds: stillOpenRefIds,
-    });
-  }
-
   return {
-    settledLaunchIds,
-    retryPendingLaunchIds: [...failedClearLaunches],
+    settledLaunchIds: [...launches].filter((id) => !pending.has(id)),
+    retryPendingLaunchIds: [...failed],
   };
 }
 
-/**
- * Writes the delayed `vault.holders-stopped` Audit event once every open stop-wish holder
- * of a reference has a proved end (`holder_ended_at IS NOT NULL`), ignoring unrelated
- * unreadable Workspaces.
- */
-export async function emitDelayedHoldersStoppedAuditOffMain(
-  dataRoot: string,
-  input: {
-    readonly endedStopWishUses: readonly EndedStopWishUseSummary[];
-    readonly stillOpenReferenceIds?: ReadonlySet<string> | undefined;
-  }
-): Promise<void> {
-  if (input.endedStopWishUses.length === 0) return;
-
-  const clearedByRef = new Map<
-    string,
-    {
-      readonly workspaceId: string | null;
-      readonly useIds: Set<string>;
-      readonly holderKeys: Set<string>;
-    }
-  >();
-  for (const use of input.endedStopWishUses) {
-    let group = clearedByRef.get(use.vaultReferenceId);
-    if (!group) {
-      group = {
-        workspaceId: use.workspaceId,
-        useIds: new Set<string>(),
-        holderKeys: new Set<string>(),
-      };
-      clearedByRef.set(use.vaultReferenceId, group);
-    }
-    group.useIds.add(use.useId);
-    group.holderKeys.add(use.launchId ?? use.useId);
-  }
-
-  const remaining: {
-    readonly uses: readonly VaultUseRecord[];
-    readonly unread: readonly UnreadStopWishStore[];
-  } = await listOpenStopRequestedUsesOffMain(dataRoot).catch((error) => ({
-    uses: [] as const,
-    unread: [{ storeKey: 'workspaces', workspaceId: null, error }] as const,
-  }));
-  const stillOpenRefIds = new Set<string>(remaining.uses.map((use) => use.vaultReferenceId));
-  if (input.stillOpenReferenceIds) {
-    for (const refId of input.stillOpenReferenceIds) stillOpenRefIds.add(refId);
-  }
-  for (const [referenceId, group] of clearedByRef) {
-    if (stillOpenRefIds.has(referenceId)) continue;
-    const stoppedCount = group.holderKeys.size;
-    if (stoppedCount === 0) continue;
-    try {
-      const reference = await findVaultReferenceOffMain(dataRoot, referenceId);
-      const relevantUnread = hasRelevantUnreadStore(
-        remaining.unread,
-        reference?.ownerScope ?? (group.workspaceId ? 'workspace' : 'server'),
-        reference?.workspaceId ?? group.workspaceId
-      );
-      const summary = relevantUnread
-        ? `Credential holders may remain after emergency withdrawal (${stoppedCount} stopped, 0 remaining, holder list incomplete).`
-        : `All credential holders stopped (${stoppedCount} stopped, 0 remaining).`;
-      const outcome = relevantUnread ? ('unknown' as const) : ('succeeded' as const);
-      const severity = relevantUnread ? ('warning' as const) : ('info' as const);
-      if (reference?.ownerScope === 'user' && reference.userId) {
-        await recordVaultAuditEvent({
-          userDb: { scope: 'user', dataRoot, userId: reference.userId },
-          actor: WITHDRAWAL_SYSTEM_ACTOR,
-          category: 'system',
-          action: 'vault.holders-stopped',
-          outcome,
-          severity,
-          resource: `vault-reference:${referenceId}`,
-          summary,
-        });
-      } else if (group.workspaceId) {
-        const singleUseId =
-          reference?.status === 'active' && group.useIds.size === 1 ? [...group.useIds][0] : null;
-        await recordVaultAuditEvent({
-          workspaceDb: { dataRoot, workspaceId: group.workspaceId },
-          workspaceId: group.workspaceId,
-          actor: WITHDRAWAL_SYSTEM_ACTOR,
-          category: 'system',
-          action: 'vault.holders-stopped',
-          outcome,
-          severity,
-          resource: singleUseId ? `vault-use:${singleUseId}` : `vault-reference:${referenceId}`,
-          summary,
-        });
+/** A Workspace grant retains its original supplier even after the share ends. */
+export async function workspaceWorkerUses(dataRoot: string, workspaceId: string) {
+  const owner = { ownerScope: 'workspace', workspaceId } as const;
+  const local = await openWorkerUsesOffMain(dataRoot, owner);
+  const grants = await listVaultGrantsOffMain(dataRoot, owner, { onlyTarget: true });
+  const related = grants.filter((grant) => grant.referenceUserId);
+  const users = new Set(related.map((grant) => grant.referenceUserId!));
+  const external = async () => {
+    const uses: VaultUseRecord[] = [];
+    if (!users.size) return uses;
+    const homes = await listVaultHomesOffMain(dataRoot, true);
+    for (const userId of users) {
+      if (!homes.userIds.includes(userId))
+        throw new Error('Worker credential owner is unavailable.');
+      for (const row of await openWorkerUsesOffMain(dataRoot, { ownerScope: 'user', userId })) {
+        if (row.consumerWorkspaceId !== workspaceId) continue;
+        if (
+          !related.some(
+            (grant) =>
+              grant.grantId === row.grantId &&
+              grant.referenceUserId === userId &&
+              grant.shareId === row.shareId &&
+              grant.vaultReferenceId === row.vaultReferenceId
+          )
+        )
+          throw new Error('Worker credential grant does not match.');
+        uses.push(row);
       }
-    } catch (error) {
-      logRedactedErrorCause('vault.delayed_holders_stopped_audit_failed', error, {
-        referenceId,
-      });
     }
-  }
+    return uses;
+  };
+  return { uses: [...local, ...(await external())], external };
 }
 
-function hasRelevantUnreadStore(
-  unread: readonly UnreadStopWishStore[],
-  ownerScope: 'server' | 'workspace' | 'user',
-  workspaceId: string | null
-): boolean {
-  if (unread.length === 0) return false;
-  if (ownerScope === 'workspace' && workspaceId) {
-    return unread.some(
-      (entry) => entry.storeKey === 'workspaces' || entry.workspaceId === workspaceId
-    );
-  }
-  if (ownerScope === 'user') {
-    return unread.some(
-      (entry) =>
-        entry.storeKey === 'workspaces' ||
-        entry.workspaceId !== null ||
-        entry.storeKey.startsWith('user:')
-    );
-  }
-  return true;
+/** A proved end still needs its write. A release on a fenced Host leaves the use unknown. */
+export async function workerEndBarrier(
+  dataRoot: string,
+  uses: readonly VaultUseRecord[],
+  generation: number | null
+) {
+  if (!uses.length) return 'clear';
+  if (generation === null) return 'unknown';
+  const { ends, fenced } = await readWorkerReleasesOffMain(
+    dataRoot,
+    uses.map((use) => workerEndQuery(use, generation))
+  );
+  return classifyWorkerEnds(uses, { ends, fenced });
+}
+
+export async function settleWorkerUsesOffMain(dataRoot: string, uses: readonly VaultUseRecord[]) {
+  if (!uses.length) return;
+  const provedEnds = await readWorkerHolderEndProofsOffMain(
+    dataRoot,
+    uses.map((use) => workerEndQuery(use))
+  );
+  return settleProvedStopWishesOffMain(dataRoot, {
+    openUses: uses,
+    openSandboxLaunches: new Set(),
+    activeStopWaits: new Set(),
+    provedEnds,
+  });
 }

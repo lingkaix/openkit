@@ -67,6 +67,7 @@ test ! -w /opt/uv/python
 test ! -w /opt/openkit/venv
 test ! -w /opt/openkit/.bashrc
 test ! -w /usr/local/lib/openkit/worker-shim
+node /usr/local/lib/openkit/check-installed-packages.mjs /usr/local/lib/openkit/worker-shim
 test "${BASH_ENV}" = "/opt/openkit/.bashrc"
 test "${ENV}" = "/opt/openkit/.bashrc"
 test "${VIRTUAL_ENV}" = "/opt/openkit/venv"

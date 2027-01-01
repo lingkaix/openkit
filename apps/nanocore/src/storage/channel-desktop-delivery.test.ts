@@ -10,6 +10,7 @@ import {
   createOpenKitAccessTokenSecret,
   hashOpenKitAccessTokenSecret,
 } from '../auth/access-token.js';
+import { disableCanonicalUserOffMain } from '../auth/identity-port.js';
 import { insertOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { createChannelManagementModule } from '../composition/channel-management.js';
 import * as sources from '../composition/channel-message-sources.js';
@@ -17,6 +18,7 @@ import type { CoreServices } from '../composition/core-module.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { compileServerPolicy } from '../policy/admitted-document.js';
+import { removeWorkspaceMemberOffMain } from '../workspace/workspace-provisioning.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { workspaceGenerationPath } from './fs-layout.js';
 import { applyNativeScopeMigrations } from './migrate.js';
@@ -669,5 +671,120 @@ describe('desktop Channel delivery boundary guarantees (A-COM-8, A-STO-23)', () 
     expect(received.messages).toEqual([]);
     expect(received.cursor).toBeNull();
     expect(received.uncertain).toBe(0);
+  });
+
+  it('projects authorized member display names on desktop pair offers and pairs and clears them when a peer loses access', async () => {
+    const grantA = issueDesktopGrant(OWNER);
+    const grantB = issueDesktopGrant(PEER);
+    const { invoke, asOwner, asPeer } = setupHarness();
+
+    const proposed = await invoke(
+      'channel.pair-propose',
+      {
+        workspaceId: fixture.workspaceId,
+        grantId: grantA.tokenId,
+        peerUserId: PEER,
+        sendLimit: 4,
+      },
+      asOwner
+    );
+    expect(proposed.offer).toMatchObject({
+      first: { user: OWNER, displayName: 'Owner', grant: grantA.tokenId },
+      peerUser: PEER,
+      peerDisplayName: 'Peer',
+      second: null,
+    });
+
+    const pendingList = await invoke('channel.pair-list', {}, asPeer);
+    expect(pendingList.offers).toContainEqual(
+      expect.objectContaining({
+        id: proposed.offer.id,
+        first: expect.objectContaining({ user: OWNER, displayName: 'Owner' }),
+        peerUser: PEER,
+        peerDisplayName: 'Peer',
+      })
+    );
+
+    const accepted = await invoke(
+      'channel.pair-accept',
+      {
+        id: proposed.offer.id,
+        binding: proposed.offer.binding,
+        workspaceId: fixture.workspaceId,
+        ownerUserId: OWNER,
+        ownerGrantId: grantA.tokenId,
+        grantId: grantB.tokenId,
+        sendLimit: 4,
+      },
+      asPeer
+    );
+    expect(accepted.offer).toMatchObject({
+      first: { user: OWNER, displayName: 'Owner' },
+      peerUser: PEER,
+      peerDisplayName: 'Peer',
+      second: { user: PEER, displayName: 'Peer' },
+    });
+
+    const confirmed = await invoke(
+      'channel.pair-confirm',
+      {
+        id: proposed.offer.id,
+        binding: proposed.offer.binding,
+        workspaceId: fixture.workspaceId,
+        grantId: grantA.tokenId,
+        peerUserId: PEER,
+        peerGrantId: grantB.tokenId,
+        sendLimit: 4,
+      },
+      asOwner
+    );
+    expect(confirmed.pair.ends).toEqual([
+      { user: OWNER, displayName: 'Owner', grant: grantA.tokenId },
+      { user: PEER, displayName: 'Peer', grant: grantB.tokenId },
+    ]);
+
+    const paused = await invoke(
+      'channel.pair-update',
+      { id: confirmed.pair.id, binding: confirmed.pair.binding, change: { kind: 'pause' } },
+      asOwner
+    );
+    expect(paused.pair.ends).toEqual([
+      { user: OWNER, displayName: 'Owner', grant: grantA.tokenId },
+      { user: PEER, displayName: 'Peer', grant: grantB.tokenId },
+    ]);
+
+    // Removing the peer through the membership owner drops their display name from the remaining member's pair list.
+    await removeWorkspaceMemberOffMain(fixture.dataRoot, {
+      caller: { kind: 'user', userId: OWNER, isDeploymentAdministrator: false },
+      mode: 'remove',
+      workspaceId: fixture.workspaceId,
+      memberUserId: PEER,
+      requestId: randomUUID(),
+      expectedRevision: 1,
+    });
+    const afterRemoval = await invoke('channel.pair-list', {}, asOwner);
+    expect(afterRemoval.pairs[0]?.ends).toEqual([
+      { user: OWNER, displayName: 'Owner', grant: grantA.tokenId },
+      { user: PEER, displayName: null, grant: grantB.tokenId },
+    ]);
+  });
+
+  it('clears a disabled peer display name from channel.pair-list even while their membership row stays active', async () => {
+    const grantA = issueDesktopGrant(OWNER);
+    const grantB = issueDesktopGrant(PEER);
+    const { invoke, asOwner, confirmPair } = setupHarness();
+    await confirmPair(grantA.tokenId, grantB.tokenId);
+
+    await disableCanonicalUserOffMain(fixture.dataRoot, {
+      actor: { kind: 'local', userId: OWNER },
+      targetUserId: PEER,
+      requestId: randomUUID(),
+      serverMode: false,
+    });
+    const afterDisable = await invoke('channel.pair-list', {}, asOwner);
+    expect(afterDisable.pairs[0]?.ends).toEqual([
+      { user: OWNER, displayName: 'Owner', grant: grantA.tokenId },
+      { user: PEER, displayName: null, grant: grantB.tokenId },
+    ]);
   });
 });

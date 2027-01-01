@@ -13,6 +13,9 @@ import {
   useSendTurn,
 } from '../screens/chat/data';
 import { useWorkspaceStore } from '../screens/workspace-store';
+import { deferred } from '../test/deferred';
+import { repeatChange, unknownOutcome } from '../test/sent-change';
+import { AppShell } from './AppShell';
 import { AssistantRoute } from './AssistantRoute';
 import { CoreClientProvider } from './core-client';
 import { Sidebar } from './Sidebar';
@@ -168,33 +171,44 @@ function rowOf(link: HTMLElement) {
 beforeEach(() => useWorkspaceStore.setState({ currentWorkspaceId: WS }));
 
 describe('B2 sidebar structure (DESIGN.md §3.1)', () => {
-  it('lists New, Search, Needs you, Personal Assistant, Artifacts, Knowledge, Automations in order', async () => {
+  it('has the way home, Search and New in one row, and then the places in order', async () => {
+    const user = userEvent.setup();
     renderSidebar();
     const nav = await primaryNavigation();
     await within(nav).findByRole('region', { name: 'Market research' });
-    const names = within(nav)
-      .getAllByRole('button')
-      .map((button) => button.textContent?.replace(/[⌃⌘][A-Z]$/, '').trim())
-      .filter((name) =>
-        [
-          'New',
-          'Search',
-          'Needs you',
-          'Personal Assistant',
-          'Artifacts',
-          'Knowledge',
-          'Automations',
-        ].includes(name ?? '')
-      );
-    expect(names).toEqual([
-      'New',
+    const home = within(nav).getByRole('link', { name: 'OpenKit' });
+    expect(home).toHaveAttribute('href', '/');
+    expect(within(home).getByRole('img', { name: 'OpenKit' })).toHaveAttribute(
+      'src',
+      expect.stringContaining('openkit-wordmark')
+    );
+    act(() => home.focus());
+    for (const [name, hint] of [
+      ['Search', /[⌃⌘]K/],
+      ['New', /[⌃⌘]N/],
+    ] as const) {
+      const button = within(nav).getByRole('button', { name });
+      await user.tab();
+      expect(button).toHaveFocus();
+      expect(await screen.findByRole('tooltip', { name: hint })).toBeVisible();
+      // An icon, not a row with a label.
+      expect(button).not.toHaveTextContent(name);
+    }
+    const places = [
       'Search',
+      'New',
       'Needs you',
       'Personal Assistant',
       'Artifacts',
       'Knowledge',
       'Automations',
-    ]);
+    ];
+    const buttons = places.map((name) => within(nav).getByRole('button', { name }));
+    expect(
+      within(nav)
+        .getAllByRole('button')
+        .filter((button) => buttons.includes(button))
+    ).toEqual(buttons);
   });
 
   it('has exactly one creation control and no section partitioned by type', async () => {
@@ -203,11 +217,9 @@ describe('B2 sidebar structure (DESIGN.md §3.1)', () => {
     });
     const nav = await primaryNavigation();
     await threadLink('Plan');
-    const creation = within(nav)
-      .queryAllByRole('button')
-      .filter((button) => /^New\b/.test(button.textContent ?? ''))
-      .map((button) => button.textContent);
-    expect(creation).toEqual([expect.stringMatching(/^New[⌃⌘]N$/), 'New workspace']);
+    expect(within(nav).getAllByRole('button', { name: /^New\b/ })).toEqual([
+      within(nav).getByRole('button', { name: 'New' }),
+    ]);
     for (const name of ['New Task', 'New Goal', 'New conversation']) {
       expect(within(nav).queryByRole('button', { name })).not.toBeInTheDocument();
     }
@@ -215,10 +227,6 @@ describe('B2 sidebar structure (DESIGN.md §3.1)', () => {
       expect(within(nav).queryByText(label, { exact: true })).not.toBeInTheDocument();
     }
     expect(within(nav).queryByRole('group', { name: 'Sidebar shortcuts' })).not.toBeInTheDocument();
-    expect(within(nav).getByRole('img', { name: 'OpenKit' })).toHaveAttribute(
-      'src',
-      expect.stringContaining('openkit-mark-small.svg')
-    );
   });
 
   it('orders the selected Workspace first and open, the others closed and alphabetical', async () => {
@@ -266,7 +274,7 @@ describe('B2 sidebar structure (DESIGN.md §3.1)', () => {
   });
 });
 
-/** Sends one pending Chat reply through the shared submit mutation. */
+/** Send a Chat reply and keep its answer pending. */
 function Submit() {
   const send = useSendTurn();
   return (
@@ -277,7 +285,6 @@ function Submit() {
           workspaceId: WS,
           threadId: CHAT,
           draft: {
-            requestId: 'nav',
             input: 'Hi',
             targetRef: 'internal-role:assistant',
             artifactRefs: [],
@@ -289,7 +296,7 @@ function Submit() {
     </button>
   );
 }
-/** Renames, archives and restores one Task through the shared lifecycle mutations. */
+/** Start each pending Task operation through its own hook. */
 function Lifecycle() {
   const rename = useRenameThread();
   const archive = useArchiveThread();
@@ -386,7 +393,7 @@ describe('B2 Thread rows', () => {
     expect(indicator(chat)).toEqual(['unread']);
     expect(within(rowOf(chat)).getByText('2')).toBeVisible();
     const unknown = await threadLink('Unknown row');
-    expect(unknown).toHaveAccessibleDescription('Needs repair · Idle');
+    expect(unknown).toHaveAccessibleDescription('Conversation · Idle');
     expect(indicator(unknown)).toEqual([]);
   });
 
@@ -619,20 +626,21 @@ describe('B2 group ⋯ menu', () => {
 });
 
 describe('B2 top block, account and settings', () => {
+  const assistant = {
+    id: CHAT,
+    owner: { kind: 'workspace', workspaceId: PERSONAL },
+    name: 'Assistant',
+    preview: 'History',
+    status: 'active',
+    visibility: 'private',
+    privateOwnerUserId: OWNER,
+    entryPath: 'conversation',
+    createdAt: '2026-10-16T00:00:00.000Z',
+    updatedAt: '2026-10-16T00:00:00.000Z',
+  } as const;
+
   it('opens the Personal Assistant without a message', async () => {
-    const thread = {
-      id: CHAT,
-      owner: { kind: 'workspace', workspaceId: PERSONAL },
-      name: 'Assistant',
-      preview: 'History',
-      status: 'active',
-      visibility: 'private',
-      privateOwnerUserId: OWNER,
-      entryPath: 'conversation',
-      createdAt: '2026-10-16T00:00:00.000Z',
-      updatedAt: '2026-10-16T00:00:00.000Z',
-    };
-    const create = vi.fn().mockResolvedValue(thread);
+    const create = vi.fn().mockResolvedValue(assistant);
     const { client } = renderSidebar({ operations: { 'thread.create': create } });
     const user = userEvent.setup();
     await user.click(
@@ -650,7 +658,61 @@ describe('B2 top block, account and settings', () => {
     expect(client.operations['turn.start']).not.toHaveBeenCalled();
   });
 
-  it('opens New from its row and from ⌃N', async () => {
+  it('opens the Personal Assistant when the person returns to a lost answer and sends the same request again', async () => {
+    const create = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
+      .mockResolvedValue(assistant);
+    const { client } = renderSidebar({ operations: { 'thread.create': create } });
+    const user = userEvent.setup();
+    const nav = within(await primaryNavigation());
+    await user.click(await nav.findByRole('button', { name: 'Personal Assistant' }));
+    await screen.findByText(unknownOutcome.assistant);
+    expect(screen.queryByRole('button', { name: 'Look again' })).toBeNull();
+    const first = structuredClone(create.mock.calls[0]!);
+    expect(first[0]).toEqual({
+      workspaceId: PERSONAL,
+      name: 'Assistant',
+      requestId: expect.any(String),
+    });
+    await user.click(nav.getByRole('button', { name: 'Knowledge' }));
+    expect(screen.getByLabelText('Location').textContent).toBe('/knowledge');
+    await user.click(nav.getByRole('button', { name: 'Personal Assistant' }));
+    await screen.findByText(unknownOutcome.assistant);
+    expect(create).toHaveBeenCalledOnce();
+    await repeatChange(user);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[1]).toEqual(first);
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location').textContent).toBe(`/w/${PERSONAL}/t/${CHAT}`)
+    );
+    expect(client.operations['conversation.submit']).not.toHaveBeenCalled();
+    expect(client.operations['turn.start']).not.toHaveBeenCalled();
+  });
+
+  it('keeps Knowledge open when the Personal Assistant answers after the person has left', async () => {
+    const pending = deferred<typeof assistant>();
+    const create = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue(assistant);
+    const personal: Row[] = [];
+    renderSidebar({ rows: { [PERSONAL]: personal }, operations: { 'thread.create': create } });
+    const user = userEvent.setup();
+    const nav = within(await primaryNavigation());
+    await user.click(await nav.findByRole('button', { name: 'Personal' }));
+    await user.click(nav.getByRole('button', { name: 'Personal Assistant' }));
+    await waitFor(() => expect(create).toHaveBeenCalledOnce());
+    await user.click(nav.getByRole('button', { name: 'Knowledge' }));
+    expect(screen.getByLabelText('Location').textContent).toBe('/knowledge');
+    personal.push(threadRow(CHAT, 'Assistant', 'chat', { thread: assistant }));
+    await act(async () => pending.resolve(assistant));
+    expect(await threadLink('Assistant')).toBeVisible();
+    expect(screen.getByLabelText('Location').textContent).toBe('/knowledge');
+    await user.click(nav.getByRole('button', { name: 'Personal Assistant' }));
+    await waitFor(() =>
+      expect(screen.getByLabelText('Location').textContent).toBe(`/w/${PERSONAL}/t/${CHAT}`)
+    );
+  });
+
+  it('opens New from its button and from ⌃N', async () => {
     renderSidebar({ path: '/knowledge' });
     const user = userEvent.setup();
     await user.click(await within(await primaryNavigation()).findByRole('button', { name: 'New' }));
@@ -691,7 +753,7 @@ describe('B2 top block, account and settings', () => {
     expect(await primaryNavigation()).toBeInTheDocument();
   });
 
-  it('opens the Search palette from its row and returns focus to the row on Escape', async () => {
+  it('opens the Search palette from its button and returns focus to it on Escape', async () => {
     const user = userEvent.setup();
     renderSidebar({ palette: true });
     const trigger = await screen.findByRole('button', { name: 'Search' });
@@ -705,10 +767,123 @@ describe('B2 top block, account and settings', () => {
     await waitFor(() => expect(trigger).toHaveFocus());
   });
 
-  it('opens the Search page from its row when no palette is mounted', async () => {
+  it('opens the Search page from its button when no palette is mounted', async () => {
     const user = userEvent.setup();
     renderSidebar();
     await user.click(await screen.findByRole('button', { name: 'Search' }));
     expect(screen.getByLabelText('Location')).toHaveTextContent('/search');
+  });
+
+  it('tucks archived Workspaces behind one count entry and omits creation controls from their menu', async () => {
+    const user = userEvent.setup();
+    const ARCHIVED_ONE = 'ws_00000000-0000-7000-8000-0000000000a1';
+    const ARCHIVED_TWO = 'ws_00000000-0000-7000-8000-0000000000a2';
+    renderSidebar({
+      workspaces: [
+        ...DEFAULT_WORKSPACES,
+        {
+          ...admission(ARCHIVED_ONE, 'Legacy launch', 'general'),
+          workspace: {
+            id: ARCHIVED_ONE,
+            name: 'Legacy launch',
+            kind: 'general',
+            status: 'archived',
+          },
+        },
+        {
+          ...admission(ARCHIVED_TWO, 'Q1 archive', 'general'),
+          workspace: { id: ARCHIVED_TWO, name: 'Q1 archive', kind: 'general', status: 'archived' },
+        },
+      ],
+    });
+    const nav = await primaryNavigation();
+    await within(nav).findByRole('region', { name: 'Market research' });
+    expect(within(nav).queryByRole('region', { name: 'Legacy launch' })).not.toBeInTheDocument();
+    expect(within(nav).queryByRole('region', { name: 'Q1 archive' })).not.toBeInTheDocument();
+
+    const toggle = within(nav).getByRole('button', { name: 'Archived Workspaces (2)' });
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(await within(nav).findByRole('region', { name: 'Legacy launch' })).toBeInTheDocument();
+    expect(within(nav).getByRole('region', { name: 'Q1 archive' })).toBeInTheDocument();
+
+    await user.click(within(nav).getByRole('button', { name: 'Legacy launch options' }));
+    const menu = await screen.findByRole('menu', { name: 'Legacy launch options' });
+    expect(within(menu).getByRole('menuitem', { name: 'Workspace settings' })).toBeInTheDocument();
+    expect(within(menu).queryByRole('menuitem', { name: 'New Thread here' })).toBeNull();
+    expect(within(menu).queryByRole('menuitem', { name: 'New Task' })).toBeNull();
+    expect(within(menu).queryByRole('menuitem', { name: 'New Goal' })).toBeNull();
+  });
+
+  it('shows the archived read-only notice on direct Workspace routes with Reopen only for authorized callers', async () => {
+    const user = userEvent.setup();
+    const ARCHIVED_WS = 'ws_00000000-0000-7000-8000-0000000000b1';
+    const unarchive = vi.fn().mockResolvedValue({ workspaceId: ARCHIVED_WS, state: 'active' });
+    const mountShell = (isOwner: boolean) => {
+      const client = {
+        core: {
+          meta: async () => ({ protocolVersion: '0.4.0', capabilities: [], eventFamilies: [] }),
+        },
+        app: {},
+        auth: { email: { getSession: vi.fn(async () => null), signOut: vi.fn() } },
+        operations: {
+          'workspace.list': async () => ({
+            items: [
+              ...DEFAULT_WORKSPACES,
+              {
+                ...admission(ARCHIVED_WS, 'Legacy launch', 'general', { isOwner }),
+                workspace: {
+                  id: ARCHIVED_WS,
+                  name: 'Legacy launch',
+                  kind: 'general',
+                  status: 'archived',
+                },
+              },
+            ],
+          }),
+          'conversation.navigation': async () => ({ items: [] }),
+          'attention.list': async () => ({ items: [] }),
+          'workspace.unarchive': unarchive,
+        },
+      } as unknown as CoreClient;
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      return render(
+        <QueryClientProvider client={queryClient}>
+          <CoreClientProvider client={client}>
+            <MemoryRouter initialEntries={[`/w/${ARCHIVED_WS}/t/${CHAT}`]}>
+              <Routes>
+                <Route element={<AppShell />}>
+                  <Route path="*" element={<p>Archived thread content</p>} />
+                </Route>
+              </Routes>
+            </MemoryRouter>
+          </CoreClientProvider>
+        </QueryClientProvider>
+      );
+    };
+
+    const ownerView = mountShell(true);
+    const banner = await screen.findByRole('region', { name: 'Archived Workspace' });
+    expect(within(banner).getByText(/Legacy launch/)).toBeInTheDocument();
+    expect(within(banner).getByText(/archived, read only/i)).toBeInTheDocument();
+    await user.click(within(banner).getByRole('button', { name: 'Reopen' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Reopen Workspace' });
+    await user.click(within(dialog).getByRole('button', { name: 'Reopen Workspace' }));
+    await waitFor(() =>
+      expect(unarchive).toHaveBeenCalledWith(
+        { workspaceId: ARCHIVED_WS },
+        expect.objectContaining({ requestId: expect.any(String) })
+      )
+    );
+    ownerView.unmount();
+
+    const memberView = mountShell(false);
+    const memberBanner = await screen.findByRole('region', { name: 'Archived Workspace' });
+    expect(within(memberBanner).getByText(/archived, read only/i)).toBeInTheDocument();
+    expect(within(memberBanner).queryByRole('button', { name: 'Reopen' })).toBeNull();
+    memberView.unmount();
   });
 });

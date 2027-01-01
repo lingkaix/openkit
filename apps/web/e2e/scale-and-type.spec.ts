@@ -1,4 +1,5 @@
 import { type Browser, expect, type Page, test } from '@playwright/test';
+import { openGallery } from './_lib/loaded-view.js';
 import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
 
 let stack: IsolatedWebStack | null = null;
@@ -78,14 +79,13 @@ const TOUCH = {
 };
 
 /** Opens the gallery in a fresh context with the given pointer. */
-async function openGallery(browser: Browser, touch: boolean): Promise<Page> {
+async function newGalleryPage(browser: Browser, touch: boolean): Promise<Page> {
   const context = await browser.newContext({
     viewport: touch ? { width: 390, height: 844 } : { width: 1440, height: 900 },
     ...(touch ? { hasTouch: true, isMobile: true } : {}),
   });
   const page = await context.newPage();
-  await page.goto(`${stack!.webUrl}/settings/appearance/components`);
-  await expect(page.getByRole('heading', { level: 3, name: 'Generative UI' })).toBeVisible();
+  await openGallery(page, stack!.webUrl);
   return page;
 }
 
@@ -98,7 +98,7 @@ async function openGallery(browser: Browser, touch: boolean): Promise<Page> {
 test('draws controls at the Spectrum desktop scale and previews the touch scale', async ({
   browser,
 }) => {
-  const page = await openGallery(browser, false);
+  const page = await newGalleryPage(browser, false);
   expect(await controlHeights(page)).toEqual(DESKTOP);
   await expectSlimPills(page, false);
   expect(
@@ -128,7 +128,7 @@ test('draws controls at the Spectrum desktop scale and previews the touch scale'
 });
 
 test('uses the mobile scale and a 44px hit area on a coarse pointer', async ({ browser }) => {
-  const page = await openGallery(browser, true);
+  const page = await newGalleryPage(browser, true);
   expect(await controlHeights(page)).toEqual(TOUCH);
   await expectSlimPills(page, true);
   expect(

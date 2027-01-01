@@ -146,8 +146,7 @@ describe('S2 full-boot mixed-root startup refusal (A-STO-43 / S2 §§4.6, 5.4)',
           {
             requestId: applyRequestId,
             key: wsKey,
-            targetGeneration: initialRead.targetGeneration,
-            expectedRevisionId: initialRead.currentRevisionId,
+            expectedReadSet: initialRead.readSet,
             text: JSON.stringify({
               schemaVersion: 2,
               channels: 'off',

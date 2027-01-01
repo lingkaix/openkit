@@ -387,7 +387,7 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
     });
 
     await mkdir(shotsDir, { recursive: true });
-    const prefix = `${stack.webUrl}/chat/${workspaceId}/${threadId}`;
+    const prefix = `${stack.webUrl}/w/${workspaceId}/t/${threadId}`;
 
     await signInStandInOwner(stack, page);
     for (const viewport of [
@@ -409,29 +409,18 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
       await expect(page.getByText('Live note from Ada').first()).toBeVisible({ timeout: 20_000 });
       await expect(page.getByText(/no activity for/)).toHaveCount(0);
       if (viewport.width < 800) {
-        await expect(
-          page.getByRole('button', { name: /Work is waiting · 2 needs you/ })
-        ).toBeVisible();
+        // One question is in view. The page points to the other one, which it has not loaded.
+        await expect(page.getByRole('button', { name: /\b1 needs you/ })).toBeVisible();
       } else {
         await expect(page.getByText(/Waiting for you · 2 decisions/).first()).toBeVisible();
       }
       await expect(page.getByText(questionText).first()).toBeVisible();
 
-      const mark = page
-        .locator('[data-read-dock="bar"]')
-        .getByRole('button', { name: 'Mark read' });
-      await expect(mark).toBeVisible();
-      const placed = await mark.evaluate((node) => {
-        const rect = node.getBoundingClientRect();
-        const dock = node.closest('[data-read-dock="bar"]');
-        return {
-          mid: rect.x + rect.width / 2,
-          width: window.innerWidth,
-          docked: dock instanceof HTMLElement,
-        };
-      });
-      expect(placed.docked).toBe(true);
-      expect(placed.mid).toBeLessThan(placed.width * 0.4);
+      // The page keeps the place where the person left this Task until the person moves the timeline.
+      const scroller = page.locator('[data-timeline-scroll]');
+      await scroller.hover();
+      await page.mouse.wheel(0, -10_000);
+      await expect(page.getByRole('button', { name: 'Mark read', exact: true })).toHaveCount(0);
       await page.screenshot({ path: join(shotsDir, `${viewport.name}-bar.png`), fullPage: false });
 
       if (viewport.width < 800) {
@@ -441,28 +430,24 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
         await page.keyboard.press('Enter');
         const dialog = page.getByRole('dialog', { name: 'Decision' });
         await expect(dialog).toBeVisible();
-        await expect(dialog.getByText(questionText)).toHaveCount(1);
-        const fieldFollows = await dialog.evaluate((node, text) => {
-          const questionNode = [...node.querySelectorAll('p')].find((entry) =>
-            entry.textContent?.includes(text)
-          );
-          const field = node.querySelector(
-            '[data-decision-body] input, [data-decision-body] textarea'
-          );
-          if (!questionNode || !(field instanceof HTMLElement)) return false;
-          const following = Node.DOCUMENT_POSITION_FOLLOWING;
-          return (
-            (questionNode.compareDocumentPosition(field) & following) === following &&
-            field.closest('[data-decision-footer]') == null
-          );
-        }, questionText);
-        expect(fieldFollows).toBe(true);
+        const question = dialog.getByText(questionText, { exact: true });
+        const field = dialog.getByRole('textbox');
         const submit = dialog.getByRole('button', { name: 'Submit answers' });
+        await expect(question).toHaveCount(1);
+        await expect(question).toBeVisible();
+        await expect(field).toBeVisible();
+        await expect(submit).toBeInViewport({ ratio: 1 });
+        const questionBox = await question.boundingBox();
+        const fieldBox = await field.boundingBox();
         const submitBox = await submit.boundingBox();
+        expect(questionBox).not.toBeNull();
+        expect(fieldBox).not.toBeNull();
         expect(submitBox).not.toBeNull();
-        expect(submitBox!.y).toBeGreaterThan(viewport.height * 0.6);
-        await expect(dialog.getByText(/\d+ s ago/)).toBeVisible();
-        await expect(dialog.getByText(/Nov/)).toHaveCount(0);
+        expect(fieldBox!.y).toBeGreaterThanOrEqual(questionBox!.y + questionBox!.height);
+        expect(submitBox!.y).toBeGreaterThanOrEqual(fieldBox!.y + fieldBox!.height);
+        await field.focus();
+        await expect(field).toBeFocused();
+        await expect(dialog.getByText(/\d+\s+(?:s|min|m) ago/)).toBeVisible();
         await page.screenshot({
           path: join(shotsDir, `${viewport.name}-decision.png`),
           fullPage: false,
@@ -481,7 +466,6 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
         await expect(dialog).toHaveCount(0);
       }
 
-      const scroller = page.locator('[data-timeline-scroll]');
       await scroller.evaluate((node) => {
         node.scrollTop = 0;
       });
@@ -491,7 +475,7 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
         )
         .toBeGreaterThan(48);
       revealNew = true;
-      await expect(page.getByRole('button', { name: /↓ \d+ new/ })).toBeVisible({
+      await expect(page.getByRole('button', { name: '1 new reply', exact: true })).toBeVisible({
         timeout: 15_000,
       });
       const overlaps = await page.evaluate(() => {
@@ -524,15 +508,17 @@ test('decision sheet, new updates and live Now stay honest', async ({ page }) =>
       expect(overlaps).toBe(false);
       await page.screenshot({ path: join(shotsDir, `${viewport.name}-pill.png`), fullPage: false });
 
-      const openAll = page.getByRole('button', { name: 'Open all steps' });
+      const openAll = page.getByRole('button', {
+        name: viewport.width === 360 ? /\b501 steps\b/ : 'Open all steps',
+      });
       await openAll.scrollIntoViewIfNeeded();
       await openAll.focus();
       await page.keyboard.press('Enter');
       const steps = page.getByRole('dialog', { name: 'Steps' });
       await expect(steps).toBeVisible();
       await expect(page.getByRole('dialog', { name: 'Open all steps' })).toHaveCount(0);
-      await expect(page.getByRole('button', { name: 'Close inspector' })).toHaveCount(0);
-      await expect(steps.getByText('Step 1')).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Close run details' })).toHaveCount(0);
+      await expect(steps.locator('.ok-step').first()).toBeVisible();
       await page.screenshot({
         path: join(shotsDir, `${viewport.name}-steps.png`),
         fullPage: false,

@@ -58,7 +58,8 @@ export function createHistoryModule(
   sandboxDrain: (
     input: LiveTurnSandboxDrainInput,
     signal?: AbortSignal
-  ) => Promise<TurnSandboxDrain | null>
+  ) => Promise<TurnSandboxDrain | null>,
+  readWorkspaceConnectedChannels?: (workspaceId: string) => Promise<readonly string[] | null>
 ): CoreModule & { readonly attention: AttentionSource } {
   const { admission, dataRoot, fileAdmission } = services;
   const mayReadReference: ReferenceAudience = (item, { workspaceId, caller }) =>
@@ -134,6 +135,7 @@ export function createHistoryModule(
         mayReadReference,
         attention,
         itemsOnTheirWay,
+        readWorkspaceConnectedChannels,
         mayRead: (context, workspaceId, policyOperation) =>
           permits(context, workspaceId, policyOperation, false),
         readEarlierDirectory: async (context, workspaceId, thread) => {

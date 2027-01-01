@@ -1,13 +1,10 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { parse } from 'jsonc-parser';
-import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { CoreClientProvider } from '../../app/core-client';
-import { AiInterfaceScreen } from './AiInterfaceScreen';
 import type { ConfigEntityKey } from './config-draft';
+import { renderScreen } from './gateway-test-support';
 
 const TIMESTAMP = '2026-12-28T00:00:00.000Z';
 const TARGET_GEN = 'sha256:0000000000000000000000000000000000000000000000000000000000000001';
@@ -46,6 +43,23 @@ const GATEWAY_DOC = {
   ],
 };
 
+const gatewaySet = {
+  expectedRevision: REV_1,
+  targetGeneration: TARGET_GEN,
+  dependencies: GATEWAY_DOC.logicalModels[0]!.routes.map((route) => ({
+    kind: 'gateway-provider-route',
+    target: JSON.stringify([
+      'logicalModels',
+      'notes',
+      route.id,
+      route.providerProfileId,
+      route.providerModel,
+    ]),
+    status: 'resolved' as const,
+    revisionId: REV_1,
+    digest: REV_1,
+  })).sort((a, b) => (a.target < b.target ? -1 : a.target > b.target ? 1 : 0)),
+};
 const PROVIDERS = {
   providers: [
     {
@@ -357,6 +371,7 @@ function makeClient(
             key,
             targetGeneration: TARGET_GEN,
             currentRevisionId: REV_1,
+            readSet: gatewaySet,
             selectedRevision: configRevision(key, REV_1),
             document: currentGatewayDoc,
           };
@@ -368,6 +383,7 @@ function makeClient(
               key,
               targetGeneration: TARGET_GEN,
               currentRevisionId: null,
+              readSet: { expectedRevision: null, targetGeneration: TARGET_GEN, dependencies: [] },
               selectedRevision: null,
               document: null,
             };
@@ -376,6 +392,18 @@ function makeClient(
             key,
             targetGeneration: TARGET_GEN,
             currentRevisionId: REV_1,
+            readSet: {
+              expectedRevision: REV_1,
+              targetGeneration: TARGET_GEN,
+              dependencies: [
+                {
+                  kind: 'provider-vault-key',
+                  target: `vault://vault_${entry.id}`,
+                  status: 'resolved',
+                  detail: 'v1',
+                },
+              ],
+            },
             selectedRevision: configRevision(key, REV_1),
             document: {
               schemaVersion: 2,
@@ -399,6 +427,7 @@ function makeClient(
           key,
           targetGeneration: TARGET_GEN,
           currentRevisionId: null,
+          readSet: { expectedRevision: null, targetGeneration: TARGET_GEN, dependencies: [] },
           selectedRevision: null,
           document: null,
         };
@@ -406,6 +435,8 @@ function makeClient(
       'config.validate': vi.fn().mockImplementation(async ({ key }: { key: ConfigEntityKey }) => ({
         valid: true,
         key,
+        currentReadSet: gatewaySet,
+        readSet: gatewaySet,
         targetGeneration: TARGET_GEN,
         documentDigest: REV_2,
         warnings: [],
@@ -424,6 +455,7 @@ function makeClient(
             }
             return {
               outcome: 'active' as const,
+              readSet: { ...gatewaySet, expectedRevision: REV_2 },
               key: input.key,
               revisionId: REV_2,
               predecessorId: REV_1,
@@ -495,22 +527,6 @@ function makeClient(
       ...overrides.operations,
     },
   } as unknown as CoreClient;
-}
-
-function renderScreen(
-  client: CoreClient,
-  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-) {
-  const rendered = render(
-    <QueryClientProvider client={queryClient}>
-      <CoreClientProvider client={client}>
-        <MemoryRouter>
-          <AiInterfaceScreen />
-        </MemoryRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
-  );
-  return { ...rendered, queryClient };
 }
 
 beforeEach(() => {
@@ -684,10 +700,9 @@ describe('Gateway piles', () => {
     await waitFor(() => expect(apply).toHaveBeenCalled());
     const gatewayWrite = apply.mock.calls.find(
       ([input]) => (input as { key?: ConfigEntityKey }).key?.kind === 'gateway'
-    ) as [{ text: string; expectedRevisionId: string; targetGeneration: string }] | undefined;
+    ) as [{ text: string; expectedReadSet: typeof gatewaySet }] | undefined;
     expect(gatewayWrite).toBeDefined();
-    expect(gatewayWrite?.[0].expectedRevisionId).toBe(REV_1);
-    expect(gatewayWrite?.[0].targetGeneration).toBe(TARGET_GEN);
+    expect(gatewayWrite?.[0].expectedReadSet).toEqual(gatewaySet);
 
     const parsed = parse(gatewayWrite?.[0].text ?? '') as {
       logicalModels?: Array<{ id: string; routes: Array<{ id: string }> }>;
@@ -740,6 +755,31 @@ describe('Gateway piles', () => {
     const user = userEvent.setup();
     let currentRev = REV_1;
     let currentKeyVersion = 1;
+    const providerSet = () => ({
+      expectedRevision: currentRev,
+      targetGeneration: TARGET_GEN,
+      dependencies: [
+        {
+          kind: 'provider-vault-key',
+          target: 'vault://vault_provider_anthropic',
+          status: 'resolved',
+          detail: `v${currentKeyVersion}`,
+        },
+      ],
+    });
+    const removalSet = {
+      expectedRevision: REV_2,
+      targetGeneration: TARGET_GEN,
+      dependencies: [
+        {
+          kind: 'provider-removed-gateway-dependent',
+          target: 'gateway.logicalModels.notes.routes.route-notes-primary',
+          status: 'dependent-unavailable',
+          revisionId: REV_1,
+          digest: REV_1,
+        },
+      ],
+    };
     const providerKey: ConfigEntityKey = {
       scopeKind: 'server',
       ownerId: 'server',
@@ -752,6 +792,7 @@ describe('Gateway piles', () => {
           key,
           targetGeneration: TARGET_GEN,
           currentRevisionId: REV_1,
+          readSet: gatewaySet,
           selectedRevision: {
             key,
             revisionId: REV_1,
@@ -773,6 +814,7 @@ describe('Gateway piles', () => {
         key,
         targetGeneration: TARGET_GEN,
         currentRevisionId: currentRev,
+        readSet: providerSet(),
         selectedRevision: {
           key,
           revisionId: currentRev,
@@ -827,7 +869,26 @@ describe('Gateway piles', () => {
         externalErasure: { status: 'confirmed' as const, referenceId: 'vault_provider_anthropic' },
         replayed: false,
       });
-    const client = makeClient({ operations: { 'config.read': read, 'config.apply': apply } });
+    const client = makeClient({
+      operations: {
+        'config.read': read,
+        'config.apply': apply,
+        'config.validate': vi.fn(async () => ({
+          valid: true,
+          key: providerKey,
+          readSet: removalSet,
+          currentReadSet: providerSet(),
+          targetGeneration: TARGET_GEN,
+          errors: [],
+          warnings: [],
+          horizons: [],
+          unavailableDependents: [],
+          widening: false,
+          nonLockoutOk: true,
+          documentDigest: null,
+        })),
+      },
+    });
     const confirm = vi.spyOn(window, 'confirm').mockImplementationOnce((message) => {
       // Simulate another admin rotating the key and advancing revision while the prompt is open.
       expect(message).toContain(`Revision: ${REV_1}.`);
@@ -849,7 +910,18 @@ describe('Gateway piles', () => {
       key: providerKey,
       remove: true,
       text: null,
-      expectedRevisionId: REV_1,
+      expectedReadSet: {
+        expectedRevision: REV_1,
+        targetGeneration: TARGET_GEN,
+        dependencies: [
+          {
+            kind: 'provider-vault-key',
+            target: 'vault://vault_provider_anthropic',
+            status: 'resolved',
+            detail: 'v1',
+          },
+        ],
+      },
       expectedProviderKey: {
         secretRef: 'vault://vault_provider_anthropic',
         state: 'active',
@@ -875,7 +947,7 @@ describe('Gateway piles', () => {
       key: providerKey,
       remove: true,
       text: null,
-      expectedRevisionId: REV_2,
+      expectedReadSet: removalSet,
       expectedProviderKey: {
         secretRef: 'vault://vault_provider_anthropic',
         state: 'active',

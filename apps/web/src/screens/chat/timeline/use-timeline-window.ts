@@ -1,24 +1,38 @@
-import type { ThreadTimelineResponse } from '@openkit/app-api-schemas';
+import type {
+  ThreadTimelineResponse,
+  TimelineItem,
+  TimelineRunEntry,
+} from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import { type QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  type QueryClient,
+  useMutation,
+  useQueries,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useCoreClient } from '../../../app/core-client';
+import { accountGeneration } from '../../account/generation';
 import type { ThreadItem } from '../data';
-import { noteAdmittedArgumentDigest } from './argument-digest';
 import {
   absorbEdge,
   absorbItemEdge,
   absorbPoll,
+  completeDetails,
   cursorInput,
   type HeldItems,
   type HeldTimeline,
   holdFromResponse,
   holdItems,
   level2Input,
+  mergeItemPage,
+  type NarrativePreview,
   openingInput,
   retainWindowWhileAnchorLoads,
   TEXT_RENDER_INTERVAL_MS,
   type TimelineAnchorRequest,
+  timelineKey,
   windowPollMs,
 } from './window';
 
@@ -62,16 +76,18 @@ async function admitCurrentThread(
   client: CoreClient,
   queryClient: QueryClient,
   workspaceId: string,
-  threadId: string
+  threadId: string,
+  signal: AbortSignal
 ): Promise<boolean> {
   try {
     await client.operations['thread.timeline'](
       openingInput(workspaceId, threadId, { kind: 'latest' })
     );
-    queryClient.setQueryData(admissionKey(workspaceId, threadId), { admitted: true });
+    if (!signal.aborted)
+      queryClient.setQueryData(admissionKey(workspaceId, threadId), { admitted: true });
     return true;
   } catch (error) {
-    if (refusesThread(error)) {
+    if (!signal.aborted && refusesThread(error)) {
       queryClient.setQueryData(admissionKey(workspaceId, threadId), null);
     }
     return false;
@@ -81,10 +97,6 @@ async function admitCurrentThread(
 /** The real client exposes the window read. Test doubles that omit it keep today's item path. */
 export function timelineReadAvailable(client: CoreClient): boolean {
   return typeof client.operations['thread.timeline'] === 'function';
-}
-
-function timelineKey(workspaceId: string, threadId: string, anchor: TimelineAnchorRequest) {
-  return ['thread-timeline', workspaceId, threadId, anchor] as const;
 }
 
 /**
@@ -133,11 +145,12 @@ export function useTimelineWindow(options: {
   const query = useQuery({
     queryKey: key,
     enabled: enabled && Boolean(options.workspaceId),
-    queryFn: async () => {
+    queryFn: async ({ signal }) => {
       try {
         const fresh = await client.operations['thread.timeline'](
           openingInput(workspaceId, threadId, anchor)
         );
+        signal.throwIfAborted();
         const previous = queryClient.getQueryData<HeldTimeline>(key);
         const held = withDigest(
           previous?.requestUnavailable
@@ -148,9 +161,9 @@ export function useTimelineWindow(options: {
           fresh
         );
         queryClient.setQueryData(admissionKey(workspaceId, threadId), { admitted: true });
-        precedingRef.current = held;
         return held;
       } catch (error) {
+        signal.throwIfAborted();
         if (isThreadRead(anchor) && refusesThread(error)) {
           queryClient.setQueryData(admissionKey(workspaceId, threadId), null);
           precedingRef.current = null;
@@ -160,7 +173,14 @@ export function useTimelineWindow(options: {
           error.status === 404
         ) {
           const preceding = precedingRef.current;
-          const admitted = await admitCurrentThread(client, queryClient, workspaceId, threadId);
+          const admitted = await admitCurrentThread(
+            client,
+            queryClient,
+            workspaceId,
+            threadId,
+            signal
+          );
+          signal.throwIfAborted();
           if (admitted && preceding) {
             return { ...preceding, requestUnavailable: true };
           }
@@ -187,6 +207,7 @@ export function useTimelineWindow(options: {
   }, [query.data, query.isPlaceholderData, query.isSuccess]);
 
   const page = useMutation({
+    mutationKey: key,
     mutationFn: async (edge: 'before' | 'after') => {
       const held = queryClient.getQueryData<HeldTimeline>(key);
       const cursor = edge === 'before' ? held?.beforeCursor : held?.afterCursor;
@@ -194,16 +215,11 @@ export function useTimelineWindow(options: {
       const response = await client.operations['thread.timeline'](
         cursorInput(workspaceId, threadId, cursor)
       );
-      return { edge, response };
-    },
-    onSuccess: (result) => {
-      if (!result) return;
-      queryClient.setQueryData(key, (held: HeldTimeline | undefined) => {
-        const next = held
-          ? absorbEdge(held, result.response, result.edge)
-          : holdFromResponse(result.response);
-        return withDigest(next, result.response);
-      });
+      queryClient.setQueryData<HeldTimeline>(key, (current) =>
+        current && (edge === 'before' ? current.beforeCursor : current.afterCursor) === cursor
+          ? withDigest(absorbEdge(current, response, edge), response)
+          : current
+      );
     },
   });
 
@@ -218,7 +234,7 @@ function itemsKey(
   turnId: string,
   placement: 'all' | 'narrative' | 'step',
   cursor: string | null,
-  seedKey: string | null
+  anchor: TimelineAnchorRequest | null
 ) {
   return [
     'thread-timeline-items',
@@ -227,8 +243,145 @@ function itemsKey(
     turnId,
     placement,
     cursor,
-    seedKey,
+    anchor,
   ] as const;
+}
+
+/** A reader can ask for older messages in any run, even when that run has no steps. */
+export function useEarlierMessages(
+  workspaceId: string | null,
+  threadId: string,
+  runs: TimelineRunEntry[] | null
+) {
+  const client = useCoreClient();
+  const cache = useQueryClient();
+  // Recovery reopens registered item windows. Register only runs the reader requested.
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  const continuations = (runs ?? []).filter(
+    (run) => run.narrativeCursor && workspaceId && opened.has(run.id)
+  );
+  const earlier = useQueries({
+    queries: continuations.map(({ id, narrativeCursor }) => {
+      const key = itemsKey(workspaceId!, threadId, id, 'narrative', narrativeCursor, null);
+      return {
+        queryKey: key,
+        enabled: !cache.getQueryData(key),
+        queryFn: async () => {
+          const held = cache.getQueryData<HeldItems>(key);
+          const cursor = held ? held.beforeCursor : narrativeCursor;
+          if (!cursor) return held!;
+          const page = await client.operations['thread.timeline'](
+            cursorInput(workspaceId!, threadId, cursor)
+          );
+          return held
+            ? absorbItemEdge(held, page, 'before')
+            : holdItems(page.items, page.beforeCursor, null);
+        },
+      };
+    }),
+  });
+  const byTurn = new Map(continuations.map((run, i) => [run.id, earlier[i]!]));
+  return {
+    byTurn,
+    load: (id: string) => {
+      const query = byTurn.get(id);
+      if (query) void query.refetch();
+      else setOpened((current) => new Set(current).add(id));
+    },
+    runs:
+      runs?.map((run) => {
+        const previous = byTurn.get(run.id)?.data;
+        if (!previous) return run;
+        // Prefer the current snapshot at a page boundary. Streamed bodies win in mergeDisplayedItems.
+        const seen = new Set(run.narrative.map((item) => item.id));
+        return {
+          ...run,
+          narrative: mergeItemPage(
+            run.narrative,
+            previous.items.filter((item) => !seen.has(item.id)),
+            'before'
+          ),
+        };
+      }) ?? null,
+  };
+}
+
+// A bounded Item is a position in the run. Decisions and results need the
+// original Item to render their controls. Text and step details open on demand.
+export function useTimelineBodies(
+  workspaceId: string | null,
+  threadId: string,
+  rows: TimelineItem[],
+  live: readonly ThreadItem[]
+) {
+  const client = useCoreClient();
+  const generation = accountGeneration();
+  const bodies = new Map([...completeDetails(rows), ...live].map((item) => [item.id, item]));
+  const previews = [
+    ...new Map(
+      rows
+        .filter((row) => row.detail.kind === 'preview' && !bodies.has(row.id))
+        .map((row) => [row.id, row])
+    ).values(),
+  ];
+  const reads = useQueries({
+    queries: previews.map(({ id, turnId, type, placement, status }) => ({
+      queryKey: ['thread-item-body', generation, workspaceId, threadId, turnId, id, status],
+      enabled:
+        !!workspaceId &&
+        placement === 'narrative' &&
+        type !== 'user-message' &&
+        type !== 'assistant-message',
+      gcTime: 0,
+      retry: false,
+      staleTime: Infinity,
+      queryFn: async ({ signal }: { signal: AbortSignal }) => {
+        if (!workspaceId) throw new Error('Missing workspace.');
+        const body = await client.operations['thread.item-body'](
+          {
+            workspaceId,
+            threadId,
+            turnId,
+            itemId: id,
+          },
+          { signal }
+        );
+        if (
+          generation !== accountGeneration() ||
+          body.workspaceId !== workspaceId ||
+          body.threadId !== threadId ||
+          body.turnId !== turnId ||
+          body.item.turnId !== turnId ||
+          body.item.id !== id ||
+          body.item.type !== type
+        )
+          throw new Error('Item unavailable.');
+        return body.item;
+      },
+    })),
+  });
+  const byId = new Map(
+    previews.map(({ id }, i) => {
+      const read = reads[i]!;
+      if (read.data) bodies.set(id, read.data);
+      return [id, read];
+    })
+  );
+  return {
+    resolve(row: TimelineItem): TimelineItem {
+      const value = bodies.get(row.id);
+      return value && row.detail.kind === 'preview'
+        ? { ...row, detail: { kind: 'complete', value } }
+        : row;
+    },
+    preview(row: NarrativePreview) {
+      const read = byId.get(row.id);
+      return { ...row, loadFailed: read?.isError, loading: read?.isFetching };
+    },
+    expand(row: NarrativePreview) {
+      void byId.get(row.id)?.refetch({ cancelRefetch: false });
+    },
+  };
 }
 
 /** Level-2 pages for one open run. A seed keeps the anchored window and its cursors. */
@@ -242,8 +395,8 @@ export function useRunItemWindow(options: {
   cursor?: string | null;
   /** Anchored Level-2 window. Paging continues from its cursors. */
   seed?: HeldItems | null;
-  /** Changes the cache identity when a new Item anchor replaces the seed. */
-  seedKey?: string | null;
+  /** Details belong to the opening window that admitted this run and its policy. */
+  anchor?: TimelineAnchorRequest;
 }) {
   const client = useCoreClient();
   const queryClient = useQueryClient();
@@ -252,8 +405,14 @@ export function useRunItemWindow(options: {
   const placement = options.placement ?? 'step';
   const cursor = options.cursor ?? null;
   const seed = options.seed ?? null;
-  const seedKey = options.seedKey ?? null;
-  const key = itemsKey(workspaceId, threadId, turnId ?? '', placement, cursor, seedKey);
+  const key = itemsKey(
+    workspaceId,
+    threadId,
+    turnId ?? '',
+    placement,
+    cursor,
+    options.anchor ?? null
+  );
   const query = useQuery({
     queryKey: key,
     enabled: enabled && Boolean(options.workspaceId && turnId),
@@ -271,6 +430,7 @@ export function useRunItemWindow(options: {
     },
   });
   const page = useMutation({
+    mutationKey: key,
     mutationFn: async (edge: 'before' | 'after') => {
       const held = queryClient.getQueryData<HeldItems>(key) ?? seed;
       const edgeCursor = edge === 'before' ? held?.beforeCursor : held?.afterCursor;
@@ -278,35 +438,21 @@ export function useRunItemWindow(options: {
       const response = await client.operations['thread.timeline'](
         cursorInput(workspaceId, threadId, edgeCursor)
       );
-      return { edge, response };
-    },
-    onSuccess: (result) => {
-      if (!result) return;
-      queryClient.setQueryData<HeldItems>(key, (held) =>
-        held
-          ? absorbItemEdge(held, result.response, result.edge)
-          : holdItems(
-              result.response.items,
-              result.response.beforeCursor,
-              result.response.afterCursor
-            )
+      queryClient.setQueryData<HeldItems>(key, (current) =>
+        current && (edge === 'before' ? current.beforeCursor : current.afterCursor) === edgeCursor
+          ? absorbItemEdge(current, response, edge)
+          : current
       );
     },
   });
   const loaded = query.data?.items ?? [];
-  const completeItems: ThreadItem[] = loaded.flatMap((item) => {
-    if (item.detail.kind !== 'complete') return [];
-    const value = item.detail.value;
-    if (!value || typeof value !== 'object') return [];
-    noteAdmittedArgumentDigest(value, item.argumentDigest);
-    return [value as ThreadItem];
-  });
   const previewDetails = loaded.flatMap((item) => (item.detail.kind === 'preview' ? [item] : []));
   const pageEarlier = useCallback(() => page.mutate('before'), [page.mutate]);
   const pageLater = useCallback(() => page.mutate('after'), [page.mutate]);
   return {
     ...query,
-    completeItems,
+    completeItems: completeDetails(loaded),
+    pageError: page.isError && page.variables,
     previewDetails,
     pageEarlier,
     pageLater,

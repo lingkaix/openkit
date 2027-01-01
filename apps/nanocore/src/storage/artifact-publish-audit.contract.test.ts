@@ -168,6 +168,7 @@ function makeAuthoredBody(agentId: string): WorkerEnvironmentAuthoredCandidateAr
     configuration: {
       expectedRevision: CONFIG_REV,
       targetGeneration: TARGET_GENERATION,
+      dependencies: [],
     },
     declaration: {
       kind: 'reference',

@@ -76,8 +76,7 @@ async function assertNonPublicDraftRefused(
     {
       requestId,
       key,
-      targetGeneration: prior.targetGeneration,
-      expectedRevisionId: prior.currentRevisionId,
+      expectedReadSet: prior.readSet,
       text: JSON.stringify(draft),
       remove: false,
       reason: 'Refuse a non-public sandbox network grant.',

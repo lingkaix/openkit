@@ -9,6 +9,7 @@ import {
   joinWorkspace,
   ok,
   readStandingConfig,
+  reviewStandingRemoval,
   startCore,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -175,8 +176,16 @@ it.each([
         { workspaceId, threadId, targetRef: 'internal-role:assistant', input: 'Say hello.' },
         person.session
       );
-      expect(submission.status).toBe(502);
-      expect(submission.body.message).toBe(reason);
+      expect(ok(submission)).toMatchObject({
+        outcome: 'refused',
+        explanation: reason,
+        turn: {
+          status: 'failed',
+          error: { message: reason, presentation: { summary: reason } },
+        },
+        item: { type: 'status', level: 'warning', summary: reason },
+      });
+      expect(submission.raw).not.toContain('private-provider-detail-523');
       const { runs } = ok(
         await core.call('thread.timeline', { workspaceId, threadId, view: 'runs' }, person.session)
       );
@@ -274,8 +283,7 @@ async function removeStandInProvider(core: Core, admin: Caller): Promise<void> {
       {
         requestId,
         key: STAND_IN_KEY,
-        targetGeneration: prior.targetGeneration,
-        expectedRevisionId: prior.currentRevisionId,
+        expectedReadSet: await reviewStandingRemoval(core, admin, STAND_IN_KEY, prior),
         text: null,
         remove: true,
         reason: 'Remove stand-in model provider.',

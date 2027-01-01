@@ -96,6 +96,10 @@ export const CascadeAffectedSummarySchema = z
     totalAffectedCount: z.number().int().nonnegative(),
     runningCount: z.number().int().nonnegative(),
     hasRunningDescendants: z.boolean(),
+    /** Count of enabled Automations in the Workspace (present for Workspace archive and delete). */
+    enabledAutomationCount: z.number().int().nonnegative().optional(),
+    /** Count of connected Channels in the Workspace (present for Workspace archive and delete). */
+    connectedChannelCount: z.number().int().nonnegative().optional(),
     /** Plain notice present only when work the caller cannot view will also be stopped. */
     hiddenWorkNotice: z.string().min(1).optional(),
   })

@@ -5,18 +5,18 @@ import {
   KnowledgePackageImportResponseSchema,
   OPERATION_DEFINITIONS,
 } from '@openkit/app-api-schemas';
-import {
-  type KnowledgeMount,
-  KnowledgeMountsSchema,
-  type WorkspaceSettingsConfigV2,
-} from '@openkit/config-schema';
+import type { KnowledgeMount, WorkspaceSettingsConfigV2 } from '@openkit/config-schema';
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import type { KnowledgeNotebookAdmission } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { createPrivateMetadataDirectory } from '@openkit/storage';
 import { asOperationError } from '../api-errors.js';
 import { prepareAuditEvent } from '../audit-events.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
-import { creationManagedKnowledgeMount } from '../config/knowledge-base.js';
+import {
+  creationManagedKnowledgeMount,
+  validateStandingKnowledgeMountsOffMain,
+} from '../config/knowledge-base.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { FileAdmissionError, type FileStorageAdmission } from '../files/file-admission.js';
 import type { WorkSources } from '../history/source-lineage-read.js';
@@ -129,8 +129,7 @@ async function readWorkspaceKnowledgeMountsOffMain(input: {
   readonly knowledgeBaseId: string;
   readonly signal?: AbortSignal | undefined;
 }): Promise<{
-  readonly revisionId: string;
-  readonly targetGeneration: string;
+  readonly readSet: ReturnType<typeof ExistingConfigReadSetSchema.parse>;
   readonly storedMounts: readonly KnowledgeMount[] | undefined;
   readonly effectiveMounts: readonly KnowledgeMount[];
 }> {
@@ -156,29 +155,19 @@ async function readWorkspaceKnowledgeMountsOffMain(input: {
   }
   const settings = read.selected.document as WorkspaceSettingsConfigV2;
   const storedMounts = settings.knowledgeMounts;
-  let effectiveMounts: readonly KnowledgeMount[];
-  try {
-    effectiveMounts =
-      storedMounts === undefined
-        ? [creationManagedKnowledgeMount(input.knowledgeBaseId)]
-        : KnowledgeMountsSchema.parse(storedMounts);
-  } catch (cause) {
-    throw new NotebookError('recovery_required', undefined, undefined, undefined, { cause });
-  }
-  if (effectiveMounts.some((mount) => mount.knowledgeBaseId !== input.knowledgeBaseId)) {
-    throw new NotebookError('recovery_required');
-  }
   const notebookRoot = join(
     resolveDataRootPath(input.dataRoot, 'workspaces', input.workspaceId),
     'knowledge'
   );
-  await fileWorkerAssertKnowledgeMountNamespaces(
-    { notebookRoot, mounts: effectiveMounts },
-    input.signal
-  );
+  const effectiveMounts = await validateStandingKnowledgeMountsOffMain({
+    storedMounts,
+    existingKnowledgeBaseId: input.knowledgeBaseId,
+    assertNamespaces: (mounts) =>
+      fileWorkerAssertKnowledgeMountNamespaces({ notebookRoot, mounts }, input.signal),
+  });
+  if (!effectiveMounts) throw new NotebookError('recovery_required');
   return {
-    revisionId: read.selected.revisionId,
-    targetGeneration: read.targetGeneration,
+    readSet: ExistingConfigReadSetSchema.parse(read.readSet),
     storedMounts,
     effectiveMounts,
   };
@@ -796,10 +785,9 @@ export async function importKnowledgePackageOffMain(input: {
             actor,
             workspaceId,
             knowledgeBaseId,
-            expectedRevisionId: currentSettingsMounts.revisionId,
-            expectedTargetGeneration: currentSettingsMounts.targetGeneration,
             requestId,
             mode: 'import',
+            expectedReadSet: currentSettingsMounts.readSet,
             mounts: replacementMounts,
             dataRoot,
           },
@@ -949,9 +937,9 @@ export async function importKnowledgePackageOffMain(input: {
               cause: error,
             });
           }
-          if (inspected.currentRevisionId !== currentSettingsMounts.revisionId) {
+          if (inspected.currentRevisionId !== currentSettingsMounts.readSet.expectedRevision) {
             const isOurCommittedImport =
-              inspected.selected.predecessorId === currentSettingsMounts.revisionId &&
+              inspected.selected.predecessorId === currentSettingsMounts.readSet.expectedRevision &&
               typeof inspected.selected.requestKey === 'string' &&
               inspected.selected.requestKey.startsWith(importRequestKeyPrefix);
             if (!isOurCommittedImport || !inspected.currentRevisionId) {
@@ -983,10 +971,12 @@ export async function importKnowledgePackageOffMain(input: {
               actor,
               workspaceId,
               knowledgeBaseId,
-              expectedRevisionId: publishedMountsRevisionId,
-              expectedTargetGeneration: currentSettingsMounts.targetGeneration,
               requestId,
               mode: 'rollback',
+              expectedReadSet: {
+                ...currentSettingsMounts.readSet,
+                expectedRevision: publishedMountsRevisionId,
+              },
               mounts: currentSettingsMounts.storedMounts
                 ? [...currentSettingsMounts.storedMounts]
                 : null,

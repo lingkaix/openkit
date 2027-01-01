@@ -134,21 +134,35 @@ export function hasOpenChannelRefusal(
   tx: StorageReadTx | ConfigSqlHandle,
   workspaceId: string
 ): boolean {
-  return Boolean(
-    tx.get(
-      `SELECT 1 FROM audit_events
+  return openChannelRefusalDigest(tx, workspaceId) !== null;
+}
+
+/** Audit identity changes even when another refusal leaves the settings head unchanged. */
+export function openChannelRefusalDigest(
+  tx: StorageReadTx | ConfigSqlHandle,
+  workspaceId: string
+): string | null {
+  const pending = tx.get<{ audit_event_id: string; resource_revision: number }>(
+    `SELECT audit_event_id,resource_revision FROM audit_events
        WHERE workspace_id = ? AND action = 'workspace.update' AND summary = ?
          AND resource_revision > (
            SELECT COALESCE(MAX(resource_revision), 0) FROM audit_events
            WHERE workspace_id = ? AND action = 'workspace.update.completed' AND summary IN (?, ?))
-       LIMIT 1`,
-      workspaceId,
-      channelsRequested('off'),
-      workspaceId,
-      channelsSettled('on'),
-      channelsSettled('off')
-    )
+       ORDER BY resource_revision DESC LIMIT 1`,
+    workspaceId,
+    channelsRequested('off'),
+    workspaceId,
+    channelsSettled('on'),
+    channelsSettled('off')
   );
+  return pending
+    ? policyDigest([
+        'openkit.channel-refusal',
+        workspaceId,
+        pending.audit_event_id,
+        pending.resource_revision,
+      ])
+    : null;
 }
 
 /**
@@ -306,8 +320,13 @@ export function keepChannelRefusalInSql(args: {
         kind: 'workspace.settings',
         instanceId: 'default',
       },
+      expectedReadSet: {
+        expectedRevision: stagedHead.revisionId,
+        targetGeneration: args.targetGeneration,
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       restoreEffect: 'workspace-channel-refusal',
-      expectedRevisionId: stagedHead.revisionId,
       document: nextDoc,
       systemActor: WORKSPACE_RESTORE_CHANNEL_SYSTEM_ACTOR,
       restoreCause: `Automatic single-Workspace restore preserved Channel refusal (A-STO-124, requested by ${args.actor.kind}:${args.actor.id}, request ${args.requestId}).`,

@@ -7,7 +7,7 @@ import {
 } from '@openkit/protocol/retained';
 import { z } from 'zod';
 
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const credentials = [
   'local-user',
@@ -57,61 +57,45 @@ export type CreateCandidateSetRequest = z.infer<typeof CreateCandidateSetRequest
 export type SelectCandidateSetRequest = z.infer<typeof SelectCandidateSetRequestSchema>;
 
 /** Candidate membership and human selection use the ordinary Workspace JSON family. */
-export const EVALUATION_OPERATION_DEFINITIONS = {
+export const EVALUATION_OPERATION_DEFINITIONS = defineApiOperations({
   'evaluation.candidate-set-create': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 201,
     description: 'Create immutable ordered membership of exact Artifact versions.',
     inputSchema: CreateCandidateSetRequestSchema,
     outputSchema: CandidateSetRecordSchema,
     credentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'artifact.write',
-    mutating: true,
   },
   'evaluation.candidate-set-list': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'List complete candidate sets admitted by every current source audience.',
     inputSchema: z.object(workspace).strict(),
     outputSchema: ListCandidateSetsResponseSchema,
     credentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'artifact.read',
-    mutating: false,
   },
   'evaluation.candidate-set-read': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Read immutable membership and its complete attributable judgement history.',
     inputSchema: z.object(set).strict(),
     outputSchema: CandidateSetRecordSchema,
     credentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'artifact.read',
-    mutating: false,
   },
   'evaluation.candidate-set-select': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Append one human judgement selecting an exact retained member.',
     inputSchema: SelectCandidateSetRequestSchema,
     outputSchema: CandidateSetRecordSchema,
     credentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'review.apply',
-    mutating: true,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

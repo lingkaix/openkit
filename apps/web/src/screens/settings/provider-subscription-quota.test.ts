@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   effectiveCodexSubscriptionSettings,
   overlayConnectedAppAccount,
@@ -8,11 +8,6 @@ import {
   projectConnectedApps,
 } from './data';
 
-// These hooks are outside the account/quota projection under test.
-vi.mock('@openkit/core-client', () => ({ createRequestId: vi.fn() }));
-vi.mock('../../app/core-client', () => ({ useCoreClient: vi.fn() }));
-vi.mock('../chat/data', () => ({ useCurrentWorkspaceId: vi.fn(), useWorkspaces: vi.fn() }));
-
 const provider = {
   subscriptionProviderId: 'openai-codex' as const,
   displayName: 'OpenAI Codex' as const,
@@ -20,6 +15,11 @@ const provider = {
   quotaCapability: 'available' as const,
 };
 const account = {
+  readSet: {
+    expectedRevision: `sha256:${'3'.repeat(64)}`,
+    targetGeneration: `sha256:${'4'.repeat(64)}`,
+    dependencies: [],
+  },
   subscriptionProviderId: 'openai-codex' as const,
   accountSlotId: 'primary',
   status: 'logged_in' as const,

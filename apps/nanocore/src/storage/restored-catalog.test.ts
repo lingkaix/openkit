@@ -6,11 +6,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, expect, it } from 'vitest';
+import { commandSender } from '../catalog/catalog-operations.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
 import { resourceCatalogDocumentPath } from '../catalog/resource-catalog.js';
 import {
   readWorkspaceCatalogOffMain,
-  type SupplyCommandSender,
   selectConnectorOffMain,
   stageConnectorOffMain,
 } from '../catalog/supply-storage.js';
@@ -32,6 +32,7 @@ import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { ensureLayout } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
+import { seedFixtureSession } from './test-support/storage-fixture.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 
 const roots: string[] = [];
@@ -102,11 +103,9 @@ async function openWorkspace() {
     ensureInitialPolicyRevisionInTx(tx, { kind: 'server' })
   );
   core.sqlite.close();
-  const caller = { kind: 'user' as const, userId, isDeploymentAdministrator: true };
-  const sender: SupplyCommandSender = {
-    actor: { kind: 'user', id: userId },
-    authentication: { credentialKind: 'session', credentialId: null },
-  };
+  const session = seedFixtureSession(dataRoot, userId, 'administrator');
+  const { caller } = session;
+  const sender = commandSender(session);
   const { id: workspaceId } = await createWorkspaceOffMain(dataRoot, {
     caller,
     requestId: randomUUID(),
@@ -137,7 +136,7 @@ it('a connector that a restore brings back is off until an administrator allows 
       catalogScope,
       entryId: 'records',
       requestId: randomUUID(),
-      expectedRevision: 0,
+      expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, workspaceId, caller)).readSet,
       declaration,
     },
   });
@@ -145,7 +144,7 @@ it('a connector that a restore brings back is off until an administrator allows 
     catalogScope,
     entryId: 'records',
     requestId: randomUUID(),
-    expectedRevision: staged.value.revision,
+    expectedReadSet: staged.value.readSet,
     versionDigest: staged.value.versionDigest,
     connection: {
       kind: 'http-openapi' as const,
@@ -232,7 +231,7 @@ it('a connector that a restore brings back is off until an administrator allows 
     command: {
       ...selectionCommand,
       requestId: randomUUID(),
-      expectedRevision: restored.revision,
+      expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, workspaceId, caller)).readSet,
     },
     authorized: true,
     reviewPolicy: readSupplyPolicy,

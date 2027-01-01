@@ -4,14 +4,13 @@ import { isDeepStrictEqual } from 'node:util';
 import type {
   ActivateWorkerEnvironmentRequest,
   ActivateWorkerEnvironmentResponse,
-  RetainedWorkerEnvironmentAuthoredCandidateArtifact,
-  RetainedWorkerEnvironmentResolvedCandidateArtifact,
   WorkerEnvironmentAccepted,
   WorkerEnvironmentAffectedStorage,
   WorkerEnvironmentAuthoredCandidateArtifact,
   WorkerEnvironmentCandidateRef,
   WorkerEnvironmentResolvedCandidateArtifact,
 } from '@openkit/app-api-schemas';
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import {
   AccessTokenIdSchema,
   ActorRefSchema,
@@ -166,32 +165,6 @@ export type RawObservedWorkerEnvironmentPreparation = { readonly turn: Turn } & 
 
 const directorySchema = z.string().refine(isAbsolute);
 const sha256DigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
-const retainedCurrentWorkerEnvConfigSchema = z
-  .object({
-    expectedRevision: sha256DigestSchema,
-    targetGeneration: sha256DigestSchema,
-  })
-  .strict();
-const retainedLegacyWorkerEnvConfigSchema = z
-  .object({
-    expectedRevision: sha256DigestSchema,
-    fileId: z
-      .string()
-      .regex(/^agents\/[A-Za-z0-9._-]+\.agent\.jsonc$/)
-      .refine((value) => !value.includes('..')),
-  })
-  .strict();
-const retainedWorkerEnvConfigSchema = z.union([
-  retainedCurrentWorkerEnvConfigSchema,
-  retainedLegacyWorkerEnvConfigSchema,
-]);
-function isLegacyWorkerEnvConfigShape(
-  value: z.infer<typeof retainedWorkerEnvConfigSchema>
-): boolean {
-  return 'fileId' in value || !('targetGeneration' in value);
-}
-
-/** Rejects legacy `fileId` or missing-`targetGeneration` candidate bodies on all new writes (9007 R2). */
 function assertCurrentCandidateBodyJson(
   bodyJson: string,
   expectedKind: 'worker-environment-authored-candidate' | 'worker-environment-resolved-candidate',
@@ -208,7 +181,11 @@ function assertCurrentCandidateBodyJson(
     refuseWorkerEnv('invalid_request', check, 'validate');
   }
   const candidate = parsed as Record<string, unknown>;
-  if (candidate.kind !== expectedKind || candidate.schemaVersion !== 1) {
+  if (
+    candidate.kind !== expectedKind ||
+    candidate.schemaVersion !== 1 ||
+    !ExistingConfigReadSetSchema.safeParse(candidate.configuration).success
+  ) {
     refuseWorkerEnv('invalid_request', check, 'validate');
   }
   const target = candidate.target as Record<string, unknown> | undefined;
@@ -220,9 +197,6 @@ function assertCurrentCandidateBodyJson(
   ) {
     refuseWorkerEnv('invalid_request', check, 'validate');
   }
-  if (!retainedCurrentWorkerEnvConfigSchema.safeParse(candidate.configuration).success) {
-    refuseWorkerEnv('invalid_request', check, 'validate');
-  }
 }
 
 const currentActivationResponseConfigurationSchema = z
@@ -232,7 +206,7 @@ const currentActivationResponseConfigurationSchema = z
   .strict()
   .nullable();
 
-/** Rejects legacy `fileId` activation responses on new writes while keeping historical reads intact. */
+/** An activation result identifies the committed revision or an unknown outcome. */
 function assertCurrentActivationResponseBodyJson(bodyJson: string, check: string): void {
   let parsed: unknown;
   try {
@@ -322,17 +296,11 @@ export function canonicalWorkerEnvAffectedStorage(
     .sort((left, right) => compareCodeUnits(left.storageRef, right.storageRef));
 }
 
-/** Compares baseline facts copied from authored candidate into resolved candidate, preserving historic vs current lineage distinction. */
+/** Compares baseline facts copied from authored candidate into resolved candidate. */
 export function sameWorkerEnvCandidateBaseline(
-  authored: RetainedWorkerEnvironmentAuthoredCandidateArtifact,
-  resolved: RetainedWorkerEnvironmentResolvedCandidateArtifact
+  authored: WorkerEnvironmentAuthoredCandidateArtifact,
+  resolved: WorkerEnvironmentResolvedCandidateArtifact
 ): boolean {
-  if (
-    isLegacyWorkerEnvConfigShape(authored.configuration) !==
-    isLegacyWorkerEnvConfigShape(resolved.configuration)
-  ) {
-    return false;
-  }
   return (
     JSON.stringify({
       affectedStorage: resolved.affectedStorage,
@@ -576,6 +544,15 @@ function readAllTurnItems(
   return result;
 }
 
+/** The Host object of the image of one direct preparation. */
+export function preparationImageObjectId(workspaceId: string, requestId: string): string {
+  return commandInputHash({
+    command: 'worker_environment.prepare',
+    workspaceId,
+    requestId,
+  }).slice('sha256:'.length);
+}
+
 function findDirectPreparationSource(
   tx: StorageReadTx,
   request: {
@@ -669,7 +646,7 @@ function readDirectPreparationAcceptanceInTx(
   } catch {
     return null;
   }
-  const parsedConfiguration = retainedWorkerEnvConfigSchema.safeParse(body.configuration);
+  const parsedConfiguration = ExistingConfigReadSetSchema.safeParse(body.configuration);
   if (!parsedConfiguration.success || body.declaration === undefined || body.target === undefined) {
     return null;
   }
@@ -1073,6 +1050,8 @@ const ListPendingPreparationsInputSchema = z.strictObject({
   contentRoot: directorySchema,
 });
 
+const PreparationReceiptScopeSchema = z.object({ actorId: z.string(), threadId: z.string() });
+
 const ReadCandidatePairInputSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
   caller: z.unknown().transform(parseStorageCaller),
@@ -1204,16 +1183,10 @@ function classifyEarlierPrepare(
     refuseWorkerEnv('recovery_required', 'prepare-earlier-lineage', 'load');
   }
   const stored = parseJsonObject(authored.artifact.content.body, 'prepare-earlier-body');
-  const storedConfig = retainedWorkerEnvConfigSchema.safeParse(stored.configuration);
-  const incomingConfig = retainedWorkerEnvConfigSchema.safeParse(input.semanticInput.configuration);
+  const storedConfig = ExistingConfigReadSetSchema.safeParse(stored.configuration);
+  const incomingConfig = ExistingConfigReadSetSchema.safeParse(input.semanticInput.configuration);
   if (!storedConfig.success || !incomingConfig.success) {
     refuseWorkerEnv('recovery_required', 'prepare-earlier-config-shape', 'load');
-  }
-  if (
-    isLegacyWorkerEnvConfigShape(storedConfig.data) !==
-    isLegacyWorkerEnvConfigShape(incomingConfig.data)
-  ) {
-    return 'key-used';
   }
   const storedComparison = sha256CanonicalJson({
     configuration: storedConfig.data,
@@ -2311,6 +2284,42 @@ export const workerEnvironmentHistoryStorageOperations = defineOwnerStorageOpera
         });
       }
       return result;
+    },
+  },
+
+  listEndedPreparations: {
+    kind: 'read',
+    op: 'history.worker-env.list-ended-preparations',
+    families: ['workspace'],
+    validateInput: (payload: unknown) =>
+      parseInput(ListPendingPreparationsInputSchema, payload, 'list-ended-input'),
+    bindSubject: (input: z.output<typeof ListPendingPreparationsInputSchema>) =>
+      `workspace:${input.workspaceId}`,
+    authorize: (
+      _ctx,
+      input: z.output<typeof ListPendingPreparationsInputSchema>
+    ): StorageAuthorityDecision<StorageCaller> =>
+      input.caller.kind === 'core'
+        ? { allowed: true, grant: CORE_CALLER }
+        : { allowed: false, refusal: 'forbidden' },
+    validateOutput: (value: unknown) => z.array(z.string()).parse(value),
+    handler: (ctx, input: z.output<typeof ListPendingPreparationsInputSchema>): string[] => {
+      const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+      const ended = new Set<string>();
+      const open = new Set<string>();
+      for (const { requestId, scopeJson } of ctx.tx.all<{ requestId: string; scopeJson: string }>(
+        `SELECT request_id AS requestId, scope_json AS scopeJson FROM idempotency_requests
+         WHERE command_name = 'worker_environment.prepare'`
+      )) {
+        const { actorId, threadId } = PreparationReceiptScopeSchema.parse(JSON.parse(scopeJson));
+        const turnId = workerEnvPreparationTurnId(actorId, threadId, requestId);
+        const turn = readTurnRow(ctx.tx, owner, turnId);
+        // The ID of the image does not name the Thread, so an open preparation can share it.
+        (turn && isEndedTurn(turn.state) ? ended : open).add(
+          preparationImageObjectId(input.workspaceId, requestId)
+        );
+      }
+      return [...ended].filter((id) => !open.has(id));
     },
   },
 
@@ -3566,6 +3575,22 @@ export async function listPendingWorkerEnvironmentPreparationsOffMain(
   return getCoreStorageClient(dataRoot).read(
     target,
     ops.listPendingPreparations,
+    { workspaceId, caller: CORE_CALLER, ...paths },
+    { signal }
+  );
+}
+
+/** The images of the direct preparations that have ended. */
+export async function listEndedPreparationImagesOffMain(
+  dataRoot: string,
+  workspaceId: string,
+  signal?: AbortSignal
+): Promise<string[]> {
+  const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
+  const paths = workspacePaths(dataRoot, workspaceId);
+  return getCoreStorageClient(dataRoot).read(
+    target,
+    ops.listEndedPreparations,
     { workspaceId, caller: CORE_CALLER, ...paths },
     { signal }
   );

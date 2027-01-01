@@ -216,5 +216,48 @@ describe('approval preview fields', () => {
       action: { requestId: 'req_bad', effect: 'write' },
     };
     expect(plainApprovalEffect(malformed as Parameters<typeof plainApprovalEffect>[0])).toBeNull();
+
+    // Valid typed Light App action stays available via exact detail until the Web renders the structured fields, while a malformed App action still fails closed.
+    const validAppEffect = plainApprovalEffect({
+      status: 'available',
+      summary: 'Run the Action count_birds of the App "Birds"',
+      detail: JSON.stringify({
+        serverId: 'openkit-actions',
+        toolName: 'action.call',
+        argumentsDigest: 'sha256:111',
+        arguments: { kind: 'heron', seen: 2 },
+      }),
+      action: {
+        requestId: '019af584-1234-7abc-8123-456789abcdef',
+        turnId: 'tu_019af584-1234-7abc-8123-456789abcdef',
+        actor: {
+          kind: 'agent',
+          id: 'worker_1',
+          responsibleUserId: 'usr_019af584-1234-7abc-8123-456789abcdef',
+        },
+        representedPerson: 'usr_019af584-1234-7abc-8123-456789abcdef',
+        requiredApprover: {
+          kind: 'responsible-person',
+          responsibleUserId: 'usr_019af584-1234-7abc-8123-456789abcdef',
+        },
+        key: { origin: 'app', appId: 'birds', actionId: 'count_birds' },
+        version: `sha256:${'a'.repeat(64)}`,
+        bindingRevision: 1,
+        effect: 'write',
+        appTitle: 'Birds',
+        purpose: 'Record how many birds of one kind were seen.',
+        arguments: { kind: 'heron', seen: 2 },
+        consequence: 'Runs this Action once with exactly the values of this request.',
+      },
+    });
+    expect(validAppEffect).not.toBeNull();
+    expect(
+      plainApprovalEffect({
+        status: 'available',
+        summary: 'Broken App',
+        detail: '{}',
+        action: { key: { origin: 'app', appId: 'birds', actionId: 'count_birds' } },
+      } as unknown as Parameters<typeof plainApprovalEffect>[0])
+    ).toBeNull();
   });
 });

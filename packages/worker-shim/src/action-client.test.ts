@@ -38,6 +38,9 @@ it('relays only the selected Action Skill through one Turn and cuts an outstandi
   };
   const entries: unknown[] = [];
   let approval: { requestId: string; nextStep: string } | undefined;
+  let login:
+    | { status: 'login-required'; outcome: 'failed' | 'unknown'; renewer: string | null }
+    | undefined;
   let foreignReply = false;
   const pending = Promise.withResolvers<void>();
   const bridge = createServer();
@@ -55,6 +58,21 @@ it('relays only the selected Action Skill through one Turn and cuts an outstandi
         method: rpc.method,
         params: rpc.params,
       });
+      if (login) {
+        stream.respond({ ':status': 200 });
+        stream.end(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: foreignReply ? 'foreign' : rpc.id,
+            result: {
+              isError: true,
+              structuredContent: login,
+              content: [{ type: 'text', text: JSON.stringify(login) }],
+            },
+          })
+        );
+        return;
+      }
       if (approval) {
         stream.respond({ ':status': 200 });
         const reply = Buffer.from(
@@ -220,6 +238,22 @@ it('relays only the selected Action Skill through one Turn and cuts an outstandi
     approval = { requestId: 'ap_other', nextStep: 'Do not retry.' };
     foreignReply = true;
     expect(await cli(installed, 'call', readArgs)).toEqual(unknown);
+
+    // Only the correlated Tool error may carry login guidance to this Skill.
+    approval = undefined;
+    login = { status: 'login-required', outcome: 'failed', renewer: null };
+    expect(await cli(installed, 'read', readArgs)).toEqual(unknown);
+    foreignReply = false;
+    expect(await cli(installed, 'describe', pin)).toEqual(unknown);
+    const firstStop = entries.length;
+    expect(await cli(installed, 'read', readArgs)).toEqual({ code: 1, ...login });
+    login = { status: 'login-required', outcome: 'unknown', renewer: 'Casey' };
+    expect(await cli(installed, 'call', readArgs)).toEqual({ code: 1, ...login });
+    expect(entries.slice(firstStop)).toMatchObject([
+      { params: { name: 'action_read', arguments: readArgs } },
+      { params: { name: 'action_call', arguments: readArgs } },
+    ]);
+    expect(await cli(installed, 'read', readArgs)).toEqual(unknown);
     await integration.clearTurnRouteTokens(launch);
   } finally {
     await integration.close();

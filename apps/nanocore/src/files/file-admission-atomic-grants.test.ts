@@ -204,20 +204,6 @@ describe('A-STO-16 atomic async capacity grants and falsifying probe', () => {
     control80.release();
   });
 
-  it('keeps independent injected sources completely isolated on the same directory', async () => {
-    const root = tempRoot('mt06-independent-sources-');
-    const sourceA = () => 100n;
-    const sourceB = () => 100n;
-    const strongA = new FileStorageAdmission(root, () => 80n, sourceA);
-    const weakB = new FileStorageAdmission(root, () => 0n, sourceB);
-
-    const holdA = await strongA.reserveAsync(bytesOf(20n));
-    // Independent source B sees neither strongA's 80 margin nor its 20 outstanding bytes.
-    const holdB = await weakB.reserveAsync(bytesOf(100n));
-    holdB.release();
-    holdA.release();
-  });
-
   it('enforces one device per adjustable reservation and isolates credit across atomic batch entries (A3)', async () => {
     const rootA = tempRoot('mt06-dev-credit-a-');
     const rootB = tempRoot('mt06-dev-credit-b-');

@@ -3,7 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { cpSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SupplyCatalogConfigV2Schema } from '@openkit/config-schema';
+import {
+  digestMcpConfig,
+  McpHttpDeclarationSchema,
+  SupplyCatalogConfigV2Schema,
+} from '@openkit/config-schema';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
@@ -61,8 +65,16 @@ afterEach(async () => {
 function buildEnabledMcpCatalog(scope: 'server' | 'workspace', now: string) {
   const mcpId = scope === 'server' ? 'srv-mcp-active' : 'ws-mcp-active';
   const personMcpId = scope === 'server' ? 'srv-mcp-person' : 'ws-mcp-person';
-  const activeDigest = `sha256:${'a'.repeat(64)}`;
-  const personDigest = `sha256:${'b'.repeat(64)}`;
+  const activeDeclaration = McpHttpDeclarationSchema.parse({
+    kind: 'http',
+    endpoint: 'https://active-mcp.example.test/rpc',
+  });
+  const personDeclaration = McpHttpDeclarationSchema.parse({
+    kind: 'http',
+    endpoint: 'https://person-mcp.example.test/rpc',
+  });
+  const activeDigest = digestMcpConfig(activeDeclaration, null);
+  const personDigest = digestMcpConfig(personDeclaration, null);
   return SupplyCatalogConfigV2Schema.parse({
     schemaVersion: 2,
     scope,
@@ -88,7 +100,7 @@ function buildEnabledMcpCatalog(scope: 'server' | 'workspace', now: string) {
           digest: activeDigest,
           digestFormat: 'openkit-mcp-config-v1',
           createdAt: now,
-          declaration: { kind: 'http', endpoint: 'https://active-mcp.example.test/rpc' },
+          declaration: activeDeclaration,
           packageRootDigest: null,
           pluginVersionDigest: null,
           provenance: { pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null },
@@ -99,7 +111,7 @@ function buildEnabledMcpCatalog(scope: 'server' | 'workspace', now: string) {
           digest: personDigest,
           digestFormat: 'openkit-mcp-config-v1',
           createdAt: now,
-          declaration: { kind: 'http', endpoint: 'https://person-mcp.example.test/rpc' },
+          declaration: personDeclaration,
           packageRootDigest: null,
           pluginVersionDigest: null,
           provenance: { pluginMemberKey: null, sourceCommit: null, uploadedSourceId: null },
@@ -264,12 +276,19 @@ describe('whole-root Supply deactivation passes verified staged generations (c9e
         controlStoreFor(coreDb).write((tx) => {
           publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
             key: serverKey,
-            expectedRevisionId: null,
+            expectedReadSet: {
+              expectedRevision: null,
+              targetGeneration: deploymentId,
+              dependencies: [],
+            },
+            resolvedDependencies: [],
             document: buildEnabledMcpCatalog('server', now),
             proposer: { kind: 'user', id: adminId },
             reason: 'Seed Server Supply catalog',
-            decisionId: allocateEntityId('pd'),
-            auditEventId: allocateEntityId('aud'),
+            recordDecision: () => ({
+              decisionId: allocateEntityId('pd'),
+              auditEventId: allocateEntityId('aud'),
+            }),
             publishedAt: now,
             targetGeneration: deploymentId,
             requestKey: randomUUID(),
@@ -284,12 +303,15 @@ describe('whole-root Supply deactivation passes verified staged generations (c9e
         controlStoreFor(wsDb).write((tx) => {
           publishConfigRevisionInTx(tx, supplyCatalogKindDescriptor, {
             key: wsKey,
-            expectedRevisionId: null,
+            expectedReadSet: { expectedRevision: null, targetGeneration: '2', dependencies: [] },
+            resolvedDependencies: [],
             document: buildEnabledMcpCatalog('workspace', now),
             proposer: { kind: 'user', id: adminId },
             reason: 'Seed Workspace gen-2 Supply catalog',
-            decisionId: allocateEntityId('pd'),
-            auditEventId: allocateEntityId('aud'),
+            recordDecision: () => ({
+              decisionId: allocateEntityId('pd'),
+              auditEventId: allocateEntityId('aud'),
+            }),
             publishedAt: now,
             targetGeneration: '2',
             requestKey: randomUUID(),

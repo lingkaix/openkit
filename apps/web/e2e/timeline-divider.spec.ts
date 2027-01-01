@@ -486,7 +486,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
       { name: 'phone', width: 360, height: 740 },
     ] as const) {
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
-      await page.goto(`${stack.webUrl}/tasks/${workspaceId}/${longThread.id}`);
+      await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${longThread.id}`);
       const divider = page.locator('[data-catch-up-divider]');
       await expect(divider).toBeVisible({ timeout: 40_000 });
       await expect(divider).toContainText('New since you were here');
@@ -569,7 +569,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
         path: join(shotsDir, `${viewport.name}-earlier-unread.png`),
         fullPage: false,
       });
-      await page.goto(`${stack.webUrl}/tasks/${workspaceId}/${longThread.id}`);
+      await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${longThread.id}`);
       const digestDivider = page.locator('[data-catch-up-divider]');
       await expect(digestDivider).toBeVisible({ timeout: 40_000 });
       const digestHistory = await page.evaluate(() => history.length);
@@ -596,7 +596,7 @@ test('opens a long tail at the catch-up divider and follows a short one', async 
         expect(widths.timeline).toBeLessThanOrEqual(widths.port + 1);
       }
 
-      await page.goto(`${stack.webUrl}/tasks/${workspaceId}/${shortThread.id}`);
+      await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${shortThread.id}`);
       await expect(page.getByText('Short tail note')).toBeVisible({ timeout: 40_000 });
       await expect
         .poll(async () =>

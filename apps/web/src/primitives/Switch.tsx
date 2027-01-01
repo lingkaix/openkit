@@ -22,7 +22,7 @@ export function Switch({ children, className, ...props }: SwitchProps) {
       {({ isSelected }) => (
         <>
           <span
-            className={`ok-switch-track flex shrink-0 items-center rounded-full border-2 px-[2px] transition-colors group-data-[focus-visible]:outline-2 group-data-[focus-visible]:outline-solid group-data-[focus-visible]:outline-offset-2 group-data-[focus-visible]:outline-focus ${
+            className={`ok-switch-track flex shrink-0 items-center rounded-full border-2 px-0.5 transition-colors group-data-[focus-visible]:outline-2 group-data-[focus-visible]:outline-solid group-data-[focus-visible]:outline-offset-2 group-data-[focus-visible]:outline-focus ${
               isSelected
                 ? 'ok-switch-selected justify-end border-accent bg-accent group-hover:border-accent-hover group-hover:bg-accent-hover'
                 : 'border-fg-muted bg-transparent group-hover:border-fg-strong'

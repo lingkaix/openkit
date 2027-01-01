@@ -1,4 +1,5 @@
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -9,13 +10,18 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
-import { testEntityId } from '../test-support/entity-ids.js';
+import type { ResourceCatalogDocument } from '@openkit/config-schema';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  publishStoppedWorkspaceCatalog,
+  readStoppedWorkspaceCatalog,
+} from '../test-support/stopped-supply-catalog.js';
+import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import {
   CatalogInputError,
   catalogDocumentPath,
   importWorkspacePlugin,
-  loadWorkspaceResourceCatalog,
 } from './resource-catalog.js';
 import { readWorkspaceSkillContent } from './skill-inspection.js';
 
@@ -36,9 +42,34 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+let template: { dataRoot: string; workspaceId: string; userId: `usr_${string}` };
+
+beforeAll(async () => {
+  const created = await createLocalWorkspaceFixture();
+  await shutdownCoreStorageClient(created.dataRoot);
+  template = {
+    dataRoot: created.dataRoot,
+    workspaceId: created.workspaceId,
+    userId: created.memberIds[0]! as `usr_${string}`,
+  };
+});
+
+afterAll(() => {
+  if (template) rmSync(template.dataRoot, { recursive: true, force: true });
+});
+
+const readWorkspaceCatalog = readStoppedWorkspaceCatalog;
+const publishWorkspaceCatalog = (
+  dataRoot: string,
+  workspaceId: string,
+  document: ResourceCatalogDocument
+) => publishStoppedWorkspaceCatalog({ dataRoot, workspaceId, userId: template.userId, document });
+
 /** Real package bytes with a valid independently versioned Skill. */
 function fixture(content: string) {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-plugin-source-snapshot-'));
+  cpSync(template.dataRoot, dataRoot, { recursive: true });
+  const workspaceId = template.workspaceId;
   const treeRoot = join(dataRoot, 'source');
   const skillPath = join(treeRoot, 'skills', 'alpha', 'SKILL.md');
   mkdirSync(join(treeRoot, 'skills', 'alpha'), { recursive: true });
@@ -53,6 +84,7 @@ function fixture(content: string) {
   writeFileSync(skillPath, content);
   return {
     dataRoot,
+    workspaceId,
     skillPath,
     treeRoot,
     input: {
@@ -60,9 +92,9 @@ function fixture(content: string) {
       dataRoot,
       expectedRevision: 0,
       install: true,
-      producer: { id: testEntityId('usr', 'user_local'), kind: 'user' as const },
+      producer: { id: template.userId, kind: 'user' as const },
       treeRoot,
-      workspaceId: testEntityId('ws', 'ws_demo'),
+      workspaceId,
     },
   };
 }
@@ -77,14 +109,19 @@ describe('captured PluginVersion source', () => {
       // The real filesystem read returns its captured bytes, then the source changes before parsing.
       mutation.path = f.skillPath;
       mutation.replacement = changed;
-      const imported = importWorkspacePlugin(f.input);
+      const imported = importWorkspacePlugin({
+        ...f.input,
+        baseCatalog: readWorkspaceCatalog(f.dataRoot, f.workspaceId),
+      });
+      const published = publishWorkspaceCatalog(f.dataRoot, f.workspaceId, imported.catalog);
       expect(mutation.path).toBeNull();
       expect(readFileSync(f.skillPath, 'utf8')).toBe(changed);
-      const version = imported.catalog.skills.versions[0]!;
+      const version = published.skills.versions[0]!;
       expect(
         readWorkspaceSkillContent({
+          catalog: published,
           dataRoot: f.dataRoot,
-          workspaceId: testEntityId('ws', 'ws_demo'),
+          workspaceId: f.workspaceId,
           entryId: version.entryId,
           digest: version.digest,
           path: 'SKILL.md',
@@ -101,22 +138,17 @@ describe('captured PluginVersion source', () => {
   it('rejects malformed Skill members before publishing any canonical package bytes', () => {
     const f = fixture('# Missing required Skill metadata');
     try {
-      expect(() => importWorkspacePlugin(f.input)).toThrow(CatalogInputError);
-      expect(loadWorkspaceResourceCatalog(f.dataRoot, testEntityId('ws', 'ws_demo')).revision).toBe(
-        0
-      );
-      expect(existsSync(catalogDocumentPath(f.dataRoot, testEntityId('ws', 'ws_demo')))).toBe(
-        false
-      );
+      expect(() =>
+        importWorkspacePlugin({
+          ...f.input,
+          baseCatalog: readWorkspaceCatalog(f.dataRoot, f.workspaceId),
+        })
+      ).toThrow(CatalogInputError);
+      expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId).revision).toBe(0);
+      expect(existsSync(catalogDocumentPath(f.dataRoot, f.workspaceId))).toBe(false);
       // An absent or empty snapshot directory contains no published package bytes.
       for (const kind of ['plugin-snapshots', 'skill-snapshots']) {
-        const directory = join(
-          f.dataRoot,
-          'workspaces',
-          testEntityId('ws', 'ws_demo'),
-          'catalog',
-          kind
-        );
+        const directory = join(f.dataRoot, 'workspaces', f.workspaceId, 'catalog', kind);
         expect(existsSync(directory) ? readdirSync(directory) : []).toEqual([]);
       }
     } finally {

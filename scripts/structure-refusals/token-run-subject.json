@@ -1,0 +1,47 @@
+[
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "run_subject_json",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "runSubject",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "runSubjectJson",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/",
+    "symbol": "ControlAccessTokenRunSubjectSchema",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanocore/src/storage/test-support/worker-environment-fixture.ts"],
+    "symbol": "run_subject_json",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanocore/src/storage/test-support/worker-environment-fixture.ts"],
+    "symbol": "runSubject",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanocore/src/storage/test-support/worker-environment-fixture.ts"],
+    "symbol": "runSubjectJson",
+    "allowedModules": []
+  },
+  {
+    "scope": ["apps/nanocore/src/storage/test-support/worker-environment-fixture.ts"],
+    "symbol": "ControlAccessTokenRunSubjectSchema",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "file": "apps/nanocore/src/vault/vault-derived-native.ts",
+    "allowedModules": []
+  }
+]

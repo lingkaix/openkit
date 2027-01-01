@@ -1,3 +1,4 @@
+import type { ConfigReadSet } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor } from '@testing-library/react';
@@ -6,11 +7,18 @@ import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SharedMcpPanel } from './SharedMcpPanel';
 
+const SHARED_MCP_READ_SET: ConfigReadSet = {
+  expectedRevision: 'sha256:0000000000000000000000000000000000000000000000000000000000000007',
+  targetGeneration: 'sha256:0000000000000000000000000000000000000000000000000000000000000001',
+  dependencies: [],
+};
+
 /** Render current shared supply with observable exact Workspace writes. */
 function setup({ shadowed = false, disabled = false, removed = false } = {}) {
   const operations = {
     'catalog.shared-mcp-list': vi.fn().mockResolvedValue({
       revision: 7,
+      readSet: SHARED_MCP_READ_SET,
       items: [
         {
           id: 'shared-example',
@@ -48,7 +56,7 @@ describe('Workspace shared MCP supply', () => {
       workspaceId: 'workspace-test',
       mcpId: 'shared-example',
       disabled: true,
-      expectedRevision: 7,
+      expectedReadSet: SHARED_MCP_READ_SET,
       requestId: expect.any(String),
     });
     await waitFor(() => expect(operations['catalog.shared-mcp-list']).toHaveBeenCalledTimes(2));

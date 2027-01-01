@@ -1,6 +1,7 @@
 import { ApiCallError } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ReactNode, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { CopyText } from '../../app/CopyText';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import {
   ActionButton,
@@ -659,15 +660,9 @@ function ChannelRow({
 
 function SecretPanel({ secret, onDone }: { readonly secret: Secret; readonly onDone: () => void }) {
   const [revealed, setRevealed] = useState(false);
-  const [copied, setCopied] = useState<boolean | null>(null);
   const isKey = secret.channel === undefined;
   const word = isKey ? 'key' : 'code';
   const label = isKey ? 'Connection key' : 'Confirmation code';
-  const copy = () =>
-    navigator.clipboard.writeText(secret.value).then(
-      () => setCopied(true),
-      () => setCopied(false)
-    );
   return (
     <section
       className="relative flex flex-col gap-2 rounded-ok border border-info-fg bg-sunken/50 p-3 text-xs"
@@ -685,14 +680,8 @@ function SecretPanel({ secret, onDone }: { readonly secret: Secret; readonly onD
       {revealed ? (
         <TextField label={label} value={secret.value} autoComplete="off" isReadOnly />
       ) : null}
-      {copied ? <p role="status">Copied.</p> : null}
-      {copied === false ? (
-        <InlineAlert message={`Couldn't copy the ${word}. Reveal it and copy it yourself.`} />
-      ) : null}
       <div className="flex flex-wrap items-center gap-2">
-        <Button variant="secondary" size="sm" onPress={() => void copy()}>
-          Copy
-        </Button>
+        <CopyText value={secret.value} revealed={revealed} size="sm" />
         <Button variant="primary" size="sm" onPress={onDone}>
           Done
         </Button>

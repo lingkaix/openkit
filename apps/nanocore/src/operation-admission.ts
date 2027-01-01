@@ -198,9 +198,6 @@ export function evaluateConfigScopeAuthority(
     readonly checkWorkspaceLifecycle?: (() => boolean) | undefined;
   }
 ): ConfigScopeAuthorityDecision {
-  if (requirement.effect === 'deny') {
-    return { allowed: false, targetKind: requirement.targetKind, adminRequired: false };
-  }
   if (requirement.requireServerAdmin) {
     try {
       const adminDecision = evaluateProductAuthorization(
@@ -294,7 +291,7 @@ export function evaluateConfigScopeAuthority(
   ) {
     return { allowed: false, targetKind: 'workspace', adminRequired: false };
   }
-  const allowChannelRefusalRemoval =
+  const canConfigure =
     requirement.mutating && requirement.policyOperation === 'workspace.configure'
       ? true
       : Boolean(
@@ -303,6 +300,10 @@ export function evaluateConfigScopeAuthority(
             mutating: true,
           })
         );
+  const restriction = canConfigure ? undefined : requirement.withoutConfigure;
+  if (restriction === 'refuse') {
+    return { allowed: false, targetKind: 'workspace', adminRequired: false };
+  }
   const nonAdminListFilter =
     requirement.nonAdminListFilter && !canLiftListFilter()
       ? requirement.nonAdminListFilter
@@ -312,7 +313,8 @@ export function evaluateConfigScopeAuthority(
     targetKind: 'workspace',
     workspaceId,
     authority: {
-      allowChannelRefusalRemoval,
+      allowChannelRefusalRemoval: canConfigure,
+      ...restriction,
       ...(nonAdminListFilter ? { nonAdminListFilter } : {}),
     },
   };
@@ -597,8 +599,6 @@ async function resolveWorkspace(
     }
     case 'opaque-child-workspace': {
       if (scope.childOwner === 'pending-request') return { workspaceId: text(input, scope.field) };
-      // A Turn id alone names no Workspace; it is looked for among the caller's own Workspaces.
-      if (scope.childOwner === 'turn') return {};
       const lineage = await requireReader(
         owner,
         scope.childOwner === 'automation' ? 'automation' : 'attempt'
@@ -613,7 +613,7 @@ async function resolveWorkspace(
       const request = parseConfigScopeRequest(operationIdOf(definition), input);
       if (!request) return {};
       const requirement = resolveConfigScopeAuthority(request, entry.actor.userId);
-      return requirement.effect === 'evaluate' && requirement.target.kind === 'workspace'
+      return requirement.target.kind === 'workspace'
         ? { workspaceId: requirement.target.workspaceId }
         : {};
     }
@@ -626,7 +626,7 @@ async function resolveWorkspace(
         const request = parseConfigScopeRequest(id, input);
         if (request) {
           const requirement = resolveConfigScopeAuthority(request, entry.actor.userId);
-          if (requirement.effect === 'evaluate' && requirement.target.kind === 'workspace') {
+          if (requirement.target.kind === 'workspace') {
             return { workspaceId: requirement.target.workspaceId };
           }
         }
@@ -685,9 +685,7 @@ function selectAuthority(
     const request = parseConfigScopeRequest(id, input);
     if (!request) return undefined;
     const requirement = resolveConfigScopeAuthority(request, entry.actor.userId);
-    return requirement.effect === 'evaluate' &&
-      requirement.target.kind === 'user' &&
-      'userId' in requirement.target
+    return requirement.target.kind === 'user' && 'userId' in requirement.target
       ? requirement.target.userId
       : undefined;
   })();
@@ -720,8 +718,6 @@ function selectAuthority(
   };
   const everyWorkspace =
     (definition.scope.kind === 'authorized-workspace-set' && entry.kind !== 'coordinator') ||
-    (definition.scope.kind === 'opaque-child-workspace' &&
-      definition.scope.childOwner === 'turn') ||
     definition.target.kind === 'invitation' ||
     (!workspaceId && id?.startsWith('workspace.') === true);
   if (isDecidedByServer(id, definition)) return { mode: 'none', ...selection };
@@ -1122,7 +1118,6 @@ function requireAgentWork(owner: OperationAdmissionOwner): void {
 const isExposed = (owner: OperationAdmissionOwner, { exposure }: OperationDefinition): boolean =>
   PolicyInterception.isExposureAvailable({
     coreDb: owner,
-    policy: owner.runtimeConfig.current().openKitConfig.policy?.mediation,
     exposure,
   });
 
@@ -1415,7 +1410,7 @@ async function admitConfigOperation(
     | { readonly ownerUserId: string; readonly assertAdmitted: () => void }
     | undefined;
   let checkWorkspaceLifecycle: (() => boolean) | undefined;
-  if (requirement.effect === 'evaluate' && requirement.target.kind === 'workspace') {
+  if (requirement.target.kind === 'workspace') {
     const workspaceId = requirement.target.workspaceId;
     const registered = resolveWorkspaceAuthoritySnapshot(owner.dataRoot)?.workspaces[workspaceId];
     checkWorkspaceLifecycle = () => {
@@ -1465,9 +1460,7 @@ async function admitConfigOperation(
   return {
     scope: { kind: 'workspace', workspaceId: decision.workspaceId },
     caller: await threadReader(owner, entry, [decision.workspaceId]),
-    ...(requirement.effect === 'evaluate' && requirement.mutating
-      ? { changesWorkspaceId: decision.workspaceId }
-      : {}),
+    ...(requirement.mutating ? { changesWorkspaceId: decision.workspaceId } : {}),
     configAuthority: decision.authority,
   };
 }
@@ -1508,13 +1501,6 @@ async function admitWorkspace(
   const admissionOp = admissionPolicyOperation(id, definition);
   let lineage = call.target.lineage;
   let workspaceId = call.target.workspaceId;
-  if (
-    definition.scope.kind === 'opaque-child-workspace' &&
-    definition.scope.childOwner === 'turn'
-  ) {
-    lineage = await findTurn(owner, definition, entry, text(input, definition.scope.childField));
-    workspaceId = lineage.workspaceId;
-  }
   if (!workspaceId) throw denied();
   if (entry.kind === 'worker' && workspaceId !== entry.lineage.workspaceId) throw denied();
 
@@ -1805,21 +1791,6 @@ async function mayAlsoCall(
     permission !== null &&
     (entry.kind === 'public' || entry.kind === 'worker' || !permission.approvalRequirement)
   );
-}
-
-/** Finds a Turn among the Workspaces that the caller may use for this operation. */
-async function findTurn(
-  owner: OperationAdmissionOwner,
-  definition: OperationDefinition,
-  entry: OwnedEntry,
-  turnId: string
-): Promise<OperationLineage> {
-  if (entry.kind !== 'public') throw denied();
-  for (const workspaceId of authorizedWorkspaceSet(owner, entry.actor, definition)) {
-    const lineage = await readTurnLineage(owner, workspaceId, turnId);
-    if (lineage) return lineage;
-  }
-  throw denied();
 }
 
 async function readTurnLineage(

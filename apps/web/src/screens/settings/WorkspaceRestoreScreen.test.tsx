@@ -60,7 +60,7 @@ describe('Workspace restore screen (Example 1 & safety boundaries)', () => {
 
     // Select Workspace -> loads candidates
     await userEvent.click(await screen.findByRole('button', { name: /Workspace(?! not listed)/ }));
-    await userEvent.click(await screen.findByRole('option', { name: 'Garden' }));
+    await userEvent.click(await screen.findByRole('option', { name: `Garden (${WORKSPACE_ID})` }));
     expect(await screen.findByRole('button', { name: /Verified backup/ })).toBeInTheDocument();
 
     // Select backup -> loads Example 1 comparison
@@ -195,7 +195,7 @@ describe('Workspace restore screen (Example 1 & safety boundaries)', () => {
     renderScreen(client);
 
     await userEvent.click(await screen.findByRole('button', { name: /Workspace(?! not listed)/ }));
-    await userEvent.click(await screen.findByRole('option', { name: 'Studio' }));
+    await userEvent.click(await screen.findByRole('option', { name: `Studio (${WORKSPACE_ID})` }));
     await userEvent.click(await screen.findByRole('button', { name: /Verified backup/ }));
     await userEvent.click(await screen.findByRole('option', { name: /daily/ }));
 

@@ -173,7 +173,7 @@ export const SURFACES: Surface[] = [
   },
   // Tier A — reached in-context (route-only)
   {
-    // One Thread route for Chat, Task and Goal (DESIGN.md §3.1); /chat/, /tasks/, /goals/ redirect.
+    // One Thread route for Chat, Task and Goal (DESIGN.md §3.1).
     id: 'thread',
     title: 'Thread',
     path: '/w/:workspaceId/t/:threadId',

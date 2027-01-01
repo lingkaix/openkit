@@ -112,3 +112,55 @@ it('does not let a caller assert the owner or the binding of a confirmed Channel
     }).success
   ).toBe(false);
 });
+
+it('allows optional non-empty or null display labels on desktop pair ends and offers', () => {
+  const userA = 'usr_00000000-0000-7000-8000-000000000001';
+  const userB = 'usr_00000000-0000-7000-8000-000000000002';
+  const grantA = 'tok_00000000-0000-7000-8000-000000000001';
+  const grantB = 'tok_00000000-0000-7000-8000-000000000002';
+  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
+  const when = '2026-05-15T05:17:42.000Z';
+  const offer = {
+    id: 'pair-1',
+    binding: 'bind-1',
+    owner: userA,
+    workspaceId,
+    first: { user: userA, displayName: 'Owner', grant: grantA },
+    peerUser: userB,
+    peerDisplayName: 'Peer',
+    second: { user: userB, displayName: null, grant: grantB },
+    sendLimit: 5,
+    replacesId: null,
+    expiresAt: when,
+  };
+  const pair = {
+    id: 'pair-1',
+    binding: 'bind-1',
+    owner: userA,
+    workspaceId,
+    ends: [
+      { user: userA, displayName: 'Owner', grant: grantA },
+      { user: userB, displayName: null, grant: grantB },
+    ],
+    state: 'open' as const,
+    pausedBy: 'neither' as const,
+    sendLimit: 5,
+    used: 0,
+    remaining: 5,
+    uncertain: 0,
+    since: when,
+    expiresAt: null,
+    problem: null,
+  };
+  const listSchema = operations['channel.pair-list'].outputSchema;
+  expect(listSchema.safeParse({ pairs: [pair], offers: [offer] }).success).toBe(true);
+  expect(
+    listSchema.safeParse({ pairs: [], offers: [{ ...offer, peerDisplayName: '' }] }).success
+  ).toBe(false);
+  expect(
+    listSchema.safeParse({
+      pairs: [{ ...pair, ends: [{ user: userA, displayName: '', grant: grantA }, pair.ends[1]] }],
+      offers: [],
+    }).success
+  ).toBe(false);
+});

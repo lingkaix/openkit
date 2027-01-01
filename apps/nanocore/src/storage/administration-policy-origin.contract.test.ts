@@ -133,6 +133,17 @@ it('A-POL-104, A-EVD-4: only a Policy proposal bound to the original private con
         expect(read()).toEqual(accepted);
       }
 
+      for (const change of [
+        `json_set(record_json, '$.entryPath', 'conversation')`,
+        `json_set(record_json, '$.privateOwnerUserId', '${allocateEntityId('usr')}')`,
+      ])
+        dispute(
+          db,
+          `UPDATE control_threads SET record_json = ${change} WHERE id = ?`,
+          [origin.threadId],
+          'conflict',
+          'proposal-human'
+        );
       const initial = 'WHERE artifact_id = ? AND accepted_version_id = 1';
       dispute(
         db,

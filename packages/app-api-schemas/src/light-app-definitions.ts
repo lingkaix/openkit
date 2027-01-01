@@ -1,3 +1,4 @@
+import { ConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import { LightAppDefinitionJsonSchema } from '@openkit/config-schema/light-app-definition';
 import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import {
@@ -10,7 +11,7 @@ import {
   RollbackLightAppSnapshotResponseSchema,
   UpdateLightAppSchemaResponseSchema,
 } from './light-apps.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 import { SkillCatalogProducerSchema } from './resource-catalog.js';
 
 const entryId = z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/);
@@ -18,7 +19,7 @@ const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const revision = z.number().int().nonnegative();
 const workspace = { workspaceId: WorkspaceIdSchema };
 const entry = { ...workspace, entryId };
-const command = { ...workspace, requestId: RequestIdSchema, expectedRevision: revision };
+const command = { ...workspace, requestId: RequestIdSchema, expectedReadSet: ConfigReadSetSchema };
 const app = { ...workspace, appId: z.string().uuid() };
 const appCommand = {
   ...app,
@@ -32,7 +33,6 @@ const credentials = [
   'deployment-administrator',
   'worker-package',
 ] as const;
-const scope = { kind: 'body-workspace', field: 'workspaceId' } as const;
 const workspaceTarget = { kind: 'workspace' } as const;
 const appTarget = { kind: 'workspace-light-app', field: 'appId' } as const;
 
@@ -71,6 +71,7 @@ export const LightAppDefinitionExportSchema = z
 export const ReadLightAppDefinitionResponseSchema = z
   .object({
     revision,
+    readSet: ConfigReadSetSchema,
     entry: LightAppDefinitionEntrySchema,
     versions: z.array(LightAppDefinitionVersionSchema),
     pin: LightAppDefinitionPinSchema.nullable(),
@@ -79,38 +80,35 @@ export const ReadLightAppDefinitionResponseSchema = z
 const mutation = z.object({ revision }).strict();
 
 /** Existing catalog and Kernel projections for reusable definitions and explicit data activation. */
-export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
+export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = defineApiOperations({
   'catalog.light-app-list': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'List reusable Light App definitions in the current Workspace.',
     inputSchema: z.object(workspace).strict(),
-    outputSchema: z.object({ revision, entries: z.array(LightAppDefinitionEntrySchema) }).strict(),
+    outputSchema: z
+      .object({
+        revision,
+        readSet: ConfigReadSetSchema,
+        entries: z.array(LightAppDefinitionEntrySchema),
+      })
+      .strict(),
     credentials,
-    scope,
     target: workspaceTarget,
-    policyOperation: 'workspace.read',
-    mutating: false,
   },
   'catalog.light-app-read': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Read a Light App definition and its immutable parent, actor and time history.',
     inputSchema: z.object(entry).strict(),
     outputSchema: ReadLightAppDefinitionResponseSchema,
     credentials,
-    scope,
     target: workspaceTarget,
-    policyOperation: 'workspace.read',
-    mutating: false,
   },
   'catalog.light-app-import': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 201,
     description: 'Import one declarative definition version without changing live app data.',
@@ -126,14 +124,10 @@ export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
       .strict(),
     outputSchema: z.object({ revision, version: LightAppDefinitionVersionSchema }).strict(),
     credentials,
-    scope,
     target: workspaceTarget,
-    policyOperation: 'workspace.configure',
-    mutating: true,
   },
   'catalog.light-app-history-import': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 201,
     description: 'Import exported definition history without activating source selections or data.',
@@ -142,28 +136,20 @@ export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
       .strict(),
     outputSchema: z.object({ revision, entry: LightAppDefinitionEntrySchema }).strict(),
     credentials,
-    scope,
     target: workspaceTarget,
-    policyOperation: 'workspace.configure',
-    mutating: true,
   },
   'catalog.light-app-export': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Export retained Light App definition history without business data.',
     inputSchema: z.object(entry).strict(),
     outputSchema: LightAppDefinitionExportSchema,
     credentials,
-    scope,
     target: workspaceTarget,
-    policyOperation: 'workspace.read',
-    mutating: false,
   },
   'catalog.light-app-select': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
@@ -173,14 +159,10 @@ export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
       .strict(),
     outputSchema: mutation,
     credentials,
-    scope,
     target: workspaceTarget,
-    policyOperation: 'workspace.configure',
-    mutating: true,
   },
   'catalog.light-app-pin': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Pin or unpin a retained definition for future explicit creation or activation.',
@@ -194,14 +176,10 @@ export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
       .strict(),
     outputSchema: mutation,
     credentials,
-    scope,
     target: workspaceTarget,
-    policyOperation: 'workspace.configure',
-    mutating: true,
   },
   'kernel.apps.instantiate': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 201,
     description: 'Create one empty Light App from an exact, pinned or default retained definition.',
@@ -210,14 +188,10 @@ export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
       .strict(),
     outputSchema: CreateLightAppResponseSchema,
     credentials,
-    scope,
     target: workspaceTarget,
-    policyOperation: 'workspace.configure',
-    mutating: true,
   },
   'kernel.schema.activate': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
@@ -232,28 +206,20 @@ export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
       .strict(),
     outputSchema: UpdateLightAppSchemaResponseSchema,
     credentials,
-    scope,
     target: appTarget,
-    policyOperation: 'workspace.configure',
-    mutating: true,
   },
   'kernel.snapshots.list': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: "List the selected app's automatic pre-migration snapshots.",
     inputSchema: z.object(app).strict(),
     outputSchema: ListLightAppSnapshotsResponseSchema,
     credentials,
-    scope,
     target: appTarget,
-    policyOperation: 'workspace.read',
-    mutating: false,
   },
   'kernel.snapshots.rollback': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
@@ -261,14 +227,10 @@ export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
     inputSchema: z.object({ ...appCommand, snapshotId: RequestIdSchema }).strict(),
     outputSchema: RollbackLightAppSnapshotResponseSchema,
     credentials,
-    scope,
     target: appTarget,
-    policyOperation: 'workspace.configure',
-    mutating: true,
   },
   'kernel.format.upgrade': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
@@ -276,9 +238,6 @@ export const LIGHT_APP_DEFINITION_OPERATION_DEFINITIONS = {
     inputSchema: z.object(appCommand).strict(),
     outputSchema: UpdateLightAppSchemaResponseSchema,
     credentials,
-    scope,
     target: appTarget,
-    policyOperation: 'workspace.configure',
-    mutating: true,
   },
-} as const satisfies Readonly<Record<string, OperationDefinition>>;
+});

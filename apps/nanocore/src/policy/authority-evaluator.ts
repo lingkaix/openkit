@@ -60,7 +60,7 @@ export function readTokenLineage(
   now: Date
 ): { issuers: OpenKitAccessTokenRecord[]; terminalUserId: string | null } | null {
   reader.assertLineageRoot?.(token.tokenId);
-  if (token.runSubject || (token.scope === 'user' && !token.principalRef)) return null;
+  if (token.scope === 'user' && !token.principalRef) return null;
   if (token.principalRef?.delegation) {
     if (token.scope !== 'server-admin' || token.principalRef.id !== token.tokenId) return null;
   } else if (token.principalRef) {

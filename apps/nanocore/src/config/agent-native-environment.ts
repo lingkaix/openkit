@@ -16,6 +16,7 @@ import { mayUseThread } from '../history/thread-access.js';
 import { getThreadAudience, workspaceHistory } from '../history/work-history.js';
 import { readWorkerImageEnvironmentOffMain } from '../hosts/nanohost-desired-objects-storage-ops.js';
 import { pageBytesContainCredentialPattern } from '../knowledge/credential-review.js';
+import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import {
   authorizedWorkspaceSet,
@@ -26,7 +27,7 @@ import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { resolveNativeEnvironment } from '../runtime/native-environment.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { coreTarget } from '../storage/workspace-target.js';
 import { configStorageOperations } from '../storage-operations/config.js';
@@ -77,7 +78,7 @@ export function createAgentNativeEnvironmentService(input: {
     const parsedV2 = AgentConfigV2Schema.safeParse(read.selected.document);
     if (!parsedV2.success)
       throw new OperationError('invalid_request', 'Agent configuration is invalid.', 400);
-    if (!read.readSet)
+    if (read.readSet.expectedRevision === null)
       throw new OperationError(
         'config_read_set_required',
         'Agent configuration readSet is unavailable.',
@@ -86,7 +87,7 @@ export function createAgentNativeEnvironmentService(input: {
     return {
       key,
       manifest: parsedV2.data,
-      readSet: read.readSet,
+      readSet: { ...read.readSet, expectedRevision: read.readSet.expectedRevision },
       revisionId: read.selected.revisionId,
     };
   };
@@ -218,25 +219,14 @@ export function createAgentNativeEnvironmentService(input: {
 
   return {
     view,
-    async update(actor: Actor, unsafeRequest: unknown) {
+    async update(context: AdmittedOperationContext, unsafeRequest: unknown) {
+      const actor = publicOperationActor(context);
       const parsedRequest = UpdateAgentNativeEnvironmentRequestSchema.safeParse(unsafeRequest);
       if (!parsedRequest.success)
         throw new OperationError('invalid_request', 'Agent environment update is invalid.', 400);
       const request = parsedRequest.data;
       const { key, manifest } = await readAgent(actor, request.agentId);
-      const reviewedReadSet = request.readSet;
-      if (!reviewedReadSet)
-        throw new OperationError(
-          'config_read_set_required',
-          'A reviewed readSet is required. Read the current Agent environment and approve the change again.',
-          409
-        );
-      if (reviewedReadSet.expectedRevision !== request.expectedRevision)
-        throw new OperationError(
-          'revision_conflict',
-          'Agent configuration readSet does not match expectedRevision. Read the current Agent environment and approve the change again.',
-          409
-        );
+      const reviewedReadSet = request.expectedReadSet;
       const { defaults } = await readImage(manifest, 'defaults');
       const desired = resolveNativeEnvironment(manifest, defaults);
       if (
@@ -273,8 +263,6 @@ export function createAgentNativeEnvironmentService(input: {
       const applied = await getCoreStorageClient(input.dataRoot)
         .write(coreTarget(input.dataRoot), configStorageOperations.ops.applyTextCore, {
           key,
-          expectedRevisionId: reviewedReadSet.expectedRevision,
-          targetGeneration: reviewedReadSet.targetGeneration,
           expectedReadSet: reviewedReadSet,
           text: JSON.stringify(next.data),
           remove: false,
@@ -283,13 +271,8 @@ export function createAgentNativeEnvironmentService(input: {
           requestId: randomUUID(),
           reason: `Update native environment for Agent ${manifest.id}`,
           actor: toStoragePolicyActor(actor),
-          actorRef: { kind: 'user', id: actor.userId },
-          caller: {
-            kind: 'user',
-            userId: actor.userId,
-            isDeploymentAdministrator: true,
-            closed: EMPTY_CLOSED_THREADS,
-          },
+          actorRef: context.actorRef,
+          caller: context.caller,
           serverMode: input.mode === 'server',
         })
         .catch((error: unknown) => {

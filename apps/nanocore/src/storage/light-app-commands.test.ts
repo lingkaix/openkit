@@ -2,32 +2,87 @@ import { randomUUID } from 'node:crypto';
 import type { OperationInput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { accessTokenActor, auditAuthenticationFromActor } from '../auth/audit-attribution.js';
+import {
+  getOpenKitAccessTokenRecordInTx,
+  resolveSessionDeploymentAdminTokenIdInTx,
+  revokeOpenKitAccessTokenRecordInTx,
+  setOperationsDelegationInTx,
+} from '../auth/identity-tx.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { createDefinitionOperations } from '../generative-kernel/light-app-commands.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
+import { removeWorkspaceMemberOffMain } from '../workspace/workspace-provisioning.js';
+import { controlStoreFor } from './control-store.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient } from './core-write-entry.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  readFixtureSupplySet,
+  type StorageFixture,
+  seedFixtureSession,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 
 const userId = allocateEntityId('usr');
+const memberId = allocateEntityId('usr');
 let fixture: StorageFixture;
-let caller: AdmittedOperationContext;
+let caller: ReturnType<typeof signedIn>;
 let ops: ReturnType<typeof createDefinitionOperations> & ReturnType<typeof createKernelOperations>;
 let proposal: OperationInput<'catalog.light-app-import'>;
 
-beforeEach(() => {
-  fixture = createStorageFixture([userId]);
-  const { workspaceId, dataRoot } = fixture;
-  const tokenId = allocateEntityId('tok');
-  caller = {
-    kind: 'public',
-    modelRole: null,
-    authentication: { credentialKind: 'token', credentialId: tokenId },
-    actor: { kind: 'token', userId, tokenScope: 'server-admin', tokenId },
-    actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator: true },
-    scope: { kind: 'workspace', workspaceId },
+function signedIn(id: string, role: 'administrator' | 'member') {
+  return {
+    ...seedFixtureSession(fixture.dataRoot, id, role),
+    scope: { kind: 'workspace', workspaceId: fixture.workspaceId },
+  } as const;
+}
+
+function operatorWithDelegation(session: ReturnType<typeof signedIn>, delegated: boolean) {
+  const tokenId = session.actor.adminTokenId;
+  if (!tokenId) throw new Error('Expected an administrator grant.');
+  const token = controlStoreFor(fixture.core).write((tx) => {
+    if (!setOperationsDelegationInTx(tx, session.actor, tokenId, delegated))
+      throw new Error('Operations delegation refused.');
+    return getOpenKitAccessTokenRecordInTx(tx, tokenId);
+  });
+  if (!token) throw new Error('Missing administrator token.');
+  const actor = {
+    kind: 'token' as const,
+    userId: token.ownerUserId,
+    tokenId: token.tokenId,
+    tokenScope: token.scope,
+    tokenWorkspaceIds: token.workspaceIds,
   };
+  return {
+    ...session,
+    actor,
+    actorRef: accessTokenActor(token),
+    authentication: auditAuthenticationFromActor(actor),
+  };
+}
+
+function endAdminGrant(session: ReturnType<typeof signedIn>) {
+  const { adminTokenId, ...actor } = session.actor;
+  if (!adminTokenId) throw new Error('Expected an administrator grant.');
+  const current = controlStoreFor(fixture.core).write((tx) => {
+    revokeOpenKitAccessTokenRecordInTx(tx, adminTokenId);
+    return resolveSessionDeploymentAdminTokenIdInTx(tx, actor.userId);
+  });
+  return {
+    ...session,
+    actor: current ? { ...actor, adminTokenId: current } : actor,
+    caller: { ...session.caller, isDeploymentAdministrator: current !== null },
+  };
+}
+
+beforeEach(async () => {
+  fixture = createStorageFixture([userId, memberId]);
+  seedFixtureUsers(fixture);
+  initializeFixturePolicy(fixture);
+  const { workspaceId, dataRoot } = fixture;
+  caller = signedIn(userId, 'administrator');
   ops = {
     ...createDefinitionOperations(dataRoot),
     ...createKernelOperations(dataRoot, () => false),
@@ -36,7 +91,7 @@ beforeEach(() => {
     workspaceId,
     requestId: randomUUID(),
     entryId: 'notes',
-    expectedRevision: 0,
+    expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
     selectDefault: true,
     displayName: 'Notes',
     definition: {
@@ -76,14 +131,7 @@ it('A-PRT-102: create and instantiate use distinct app identities for one reques
 });
 
 it('a member without delegated Supply authority cannot publish or replay a template', async () => {
-  const member: AdmittedOperationContext = {
-    kind: 'public',
-    modelRole: null,
-    actor: { kind: 'session', userId },
-    actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator: false },
-    scope: { kind: 'workspace', workspaceId: fixture.workspaceId },
-  };
+  const member = signedIn(memberId, 'member');
   const publish = () => ops['catalog.light-app-import'](proposal, member);
   await expect(publish()).rejects.toMatchObject({ code: 'forbidden' });
   expect(
@@ -101,7 +149,12 @@ it('a member without delegated Supply authority cannot publish or replay a templ
       .pluck()
       .get(proposal.requestId)
   ).toBe(0);
-  await ops['catalog.light-app-import'](proposal, caller);
+  const administrator = signedIn(memberId, 'administrator');
+  const submit = (delegated: boolean) =>
+    ops['catalog.light-app-import'](proposal, operatorWithDelegation(administrator, delegated));
+  await expect(submit(false)).rejects.toMatchObject({ code: 'forbidden' });
+  await expect(submit(true)).resolves.toMatchObject({ revision: 1 });
+  endAdminGrant(administrator);
   await expect(publish()).rejects.toMatchObject({ code: 'forbidden' });
   expect(
     (await ops['catalog.light-app-list']({ workspaceId: fixture.workspaceId }, member)).revision
@@ -133,7 +186,7 @@ it('A-GEN-20/22: a template changes only future instances until an explicit, rec
   const next = await ops['catalog.light-app-import'](
     {
       ...proposal,
-      expectedRevision: 1,
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
       requestId: randomUUID(),
       definition: { ...proposal.definition, title: 'Notebook' },
     },
@@ -148,7 +201,7 @@ it('A-GEN-20/22: a template changes only future instances until an explicit, rec
   const pin = {
     ...key,
     digest: initial.version.digest,
-    expectedRevision: 2,
+    expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
     expectedPinDigest: null,
     requestId: randomUUID(),
   };
@@ -193,7 +246,13 @@ it('A-GEN-20/22: a template changes only future instances until an explicit, rec
   const history = await ops['catalog.light-app-export'](key, caller);
   expect(JSON.stringify(history)).not.toContain('business data');
   const copied = await ops['catalog.light-app-history-import'](
-    { workspaceId, entryId: 'copy', expectedRevision: 3, requestId: randomUUID(), export: history },
+    {
+      workspaceId,
+      entryId: 'copy',
+      expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
+      requestId: randomUUID(),
+      export: history,
+    },
     caller
   );
   expect(copied).toMatchObject({ revision: 4, entry: { id: 'copy', currentDigest: null } });
@@ -209,7 +268,7 @@ it('A-GEN-20/22: a template changes only future instances until an explicit, rec
     await ops['catalog.light-app-select'](
       {
         ...copy,
-        expectedRevision: 4,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         requestId: randomUUID(),
         expectedCurrentDigest: null,
         digest: next.version.digest,
@@ -232,7 +291,7 @@ it('A-GEN-22: refuses stale, tampered or unauthorized catalog changes without pu
       {
         workspaceId,
         requestId: randomUUID(),
-        expectedRevision: 1,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         entryId: 'other',
         export: modified,
       },
@@ -245,7 +304,7 @@ it('A-GEN-22: refuses stale, tampered or unauthorized catalog changes without pu
         workspaceId,
         entryId,
         requestId: randomUUID(),
-        expectedRevision: 1,
+        expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         digest: version.digest,
         expectedCurrentDigest: null,
       },
@@ -256,19 +315,19 @@ it('A-GEN-22: refuses stale, tampered or unauthorized catalog changes without pu
     ops['catalog.light-app-import']({ ...proposal, requestId: randomUUID() }, caller)
   ).rejects.toMatchObject({ code: 'revision_conflict', details: { revision: 1 } });
   expect(await ops['catalog.light-app-export']({ workspaceId, entryId }, caller)).toEqual(history);
-  caller = {
-    kind: 'public',
-    modelRole: null,
-    actor: { kind: 'session', userId },
-    actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator: false },
-    scope: { kind: 'workspace', workspaceId },
-  };
-  fixture.workspace.exec("UPDATE workspace_members SET status='removed',removed_at=updated_at");
-  await expect(ops['catalog.light-app-import'](proposal, caller)).rejects.toMatchObject({
+  const member = signedIn(memberId, 'member');
+  await removeWorkspaceMemberOffMain(fixture.dataRoot, {
+    caller: caller.caller,
+    mode: 'remove',
+    workspaceId,
+    memberUserId: memberId,
+    requestId: randomUUID(),
+    expectedRevision: 1,
+  });
+  await expect(ops['catalog.light-app-import'](proposal, member)).rejects.toMatchObject({
     code: 'workspace_access_denied',
   });
-  await expect(ops['catalog.light-app-list']({ workspaceId }, caller)).rejects.toMatchObject({
+  await expect(ops['catalog.light-app-list']({ workspaceId }, member)).rejects.toMatchObject({
     code: 'workspace_access_denied',
   });
 });
@@ -281,7 +340,7 @@ it('A-GEN-22: a failed Audit before publication leaves no catalog effect', async
     commit: 'not-committed',
   });
   expect(await ops['catalog.light-app-list']({ workspaceId: fixture.workspaceId }, caller)).toEqual(
-    { revision: 0, entries: [] }
+    { revision: 0, entries: [], readSet: proposal.expectedReadSet }
   );
   fixture.workspace.exec('DROP TRIGGER refuse_catalog');
   await expect(ops['catalog.light-app-import'](proposal, caller)).resolves.toMatchObject({
@@ -321,7 +380,7 @@ it('A-PRT-106: a failed receipt rolls back publication and the same request can 
   const publish = () => ops['catalog.light-app-import'](proposal, caller);
   await expect(publish()).rejects.toMatchObject({ commit: 'not-committed' });
   expect(await ops['catalog.light-app-list']({ workspaceId: fixture.workspaceId }, caller)).toEqual(
-    { revision: 0, entries: [] }
+    { revision: 0, entries: [], readSet: proposal.expectedReadSet }
   );
   expectImportRecords(0);
   fixture.workspace.exec('DROP INDEX refuse_receipt');
@@ -370,13 +429,7 @@ it('A-PRT-106: a lost reply after commit is unknown and retry cannot publish twi
 });
 
 it('records the signed-in administrator and checks authority again on replay', async () => {
-  const sessionId = allocateEntityId('auth');
-  const session: AdmittedOperationContext = {
-    ...caller,
-    kind: 'public',
-    actor: { kind: 'session', userId, sessionId },
-    authentication: { credentialKind: 'session', credentialId: sessionId },
-  };
+  const session = caller;
   const publish = (context: AdmittedOperationContext) =>
     ops['catalog.light-app-import'](proposal, context);
   const first = await publish(session);
@@ -395,12 +448,10 @@ it('records the signed-in administrator and checks authority again on replay', a
   expect(JSON.parse(row.authentication_json)).toEqual(session.authentication);
   expect(row.delegated_by_json).toBeNull();
 
-  await expect(
-    publish({
-      ...session,
-      caller: { kind: 'user', userId, isDeploymentAdministrator: false },
-    })
-  ).rejects.toMatchObject({ code: 'forbidden', status: 403 });
+  await expect(publish(endAdminGrant(session))).rejects.toMatchObject({
+    code: 'forbidden',
+    status: 403,
+  });
   expect(
     fixture.workspace
       .prepare('SELECT count(*) FROM audit_events WHERE request_id=?')
@@ -410,31 +461,29 @@ it('records the signed-in administrator and checks authority again on replay', a
 });
 
 it('requires matching authentication for a Light App catalog write', async () => {
-  const sessionId = allocateEntityId('auth');
-  const actor = { kind: 'session', userId, sessionId } as const;
-  const authentication = { credentialKind: 'session', credentialId: sessionId } as const;
-  const { authentication: token, ...rest } = caller;
+  const { authentication, ...rest } = caller;
+  const operator = operatorWithDelegation(caller, true);
+  const token = operator.authentication;
   const publish = (context: AdmittedOperationContext) =>
     ops['catalog.light-app-import'](proposal, context);
-  await expect(publish({ ...rest, kind: 'public', actor })).rejects.toMatchObject({
+  await expect(publish(rest)).rejects.toMatchObject({
+    code: 'forbidden',
+  });
+  await expect(publish({ ...caller, authentication: token })).rejects.toMatchObject({
+    code: 'forbidden',
+  });
+  await expect(publish({ ...operator, authentication })).rejects.toMatchObject({
     code: 'forbidden',
   });
   await expect(
-    publish({ ...caller, kind: 'public', actor, authentication: token })
-  ).rejects.toMatchObject({ code: 'forbidden' });
-  await expect(publish({ ...caller, authentication })).rejects.toMatchObject({ code: 'forbidden' });
-  await expect(
     publish({
-      ...caller,
+      ...operator,
       authentication: { credentialKind: 'token', credentialId: allocateEntityId('tok') },
     })
   ).rejects.toMatchObject({ code: 'forbidden' });
   await expect(
     publish({
       ...caller,
-      kind: 'public',
-      actor,
-      authentication,
       actorRef: { kind: 'agent', id: 'worker', responsibleUserId: userId },
     })
   ).rejects.toMatchObject({ code: 'forbidden' });

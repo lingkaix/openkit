@@ -38,7 +38,7 @@ describe('storage layout report', () => {
       applyScopedMigrations(workspace);
       const tables = workspace.sqlite
         .prepare(
-          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('control_executions', 'control_execution_steps') ORDER BY name"
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('control_executions', 'control_execution_steps', 'turn_feedback') ORDER BY name"
         )
         .all();
       expect(tables).toEqual([{ name: 'control_execution_steps' }, { name: 'control_executions' }]);
@@ -67,6 +67,9 @@ describe('storage layout report', () => {
         'workspace_0014_s2_runtime_config_spine',
         'workspace_0015_administration_tool_invocation',
         'workspace_0016_work_policy_grant_authority_occurrence',
+        'workspace_0017_vault_session',
+        'workspace_0018_vault_session_fields',
+        'workspace_0019_drop_turn_feedback',
       ]);
       expect(report.serverDb.appliedMigrations).toEqual([
         'core_0000_baseline',
@@ -86,6 +89,9 @@ describe('storage layout report', () => {
         'core_0014_s3_storage_formats_and_lifetime',
         'core_0015_s2_runtime_config_spine',
         'core_0016_policy_restore_narrowing',
+        'core_0017_vault_session',
+        'core_0018_vault_session_fields',
+        'core_0019_drop_unused_token_run_subject',
       ]);
       expect(report.serverDb.appliedMigrations).not.toContain('workspace_0000_baseline');
       expect(report.serverDb.appliedMigrations).not.toContain(
@@ -133,6 +139,9 @@ describe('storage layout report', () => {
         'core_0014_s3_storage_formats_and_lifetime',
         'core_0015_s2_runtime_config_spine',
         'core_0016_policy_restore_narrowing',
+        'core_0017_vault_session',
+        'core_0018_vault_session_fields',
+        'core_0019_drop_unused_token_run_subject',
       ]);
       expect(report.users).toEqual(
         expect.arrayContaining([
@@ -152,6 +161,8 @@ describe('storage layout report', () => {
                 'user_0008_vault_creation_request',
                 'user_0009_s3_storage_formats_and_lifetime',
                 'user_0010_s2_runtime_config_spine',
+                'user_0011_vault_session',
+                'user_0012_vault_session_fields',
               ],
             }),
           },
@@ -181,6 +192,9 @@ describe('storage layout report', () => {
               'workspace_0014_s2_runtime_config_spine',
               'workspace_0015_administration_tool_invocation',
               'workspace_0016_work_policy_grant_authority_occurrence',
+              'workspace_0017_vault_session',
+              'workspace_0018_vault_session_fields',
+              'workspace_0019_drop_turn_feedback',
             ],
           }),
           indexesDir: expect.objectContaining({ exists: true, entryCount: 0 }),

@@ -81,12 +81,19 @@ it('A-MED-12, A-POL-124: the Server publishes only the exact checked proposal an
       policyWrites: expect.any(Number),
       currentSelection: null,
     });
+    const changedPolicy = (set: import('@openkit/app-api-schemas').ConfigReadSet) => ({
+      ...set,
+      dependencies: set.dependencies.map((dependency) =>
+        dependency.kind === 'policy'
+          ? { ...dependency, revisionId: 'sha256:' + 'a'.repeat(64) }
+          : dependency
+      ),
+    });
     const stage = {
+      expectedReadSet: review.readSet,
       catalogScope,
       entryId,
       declaration,
-      expectedRevision: review.catalogRevision,
-      expectedPolicyWrites: review.policyWrites,
       expectedProposalDigest: review.proposalDigest,
       proposedEndpoint: endpoint,
       requestId: randomUUID(),
@@ -103,7 +110,7 @@ it('A-MED-12, A-POL-124: the Server publishes only the exact checked proposal an
     for (const changes of [
       { proposedEndpoint: 'https://other.example.test' },
       { expectedProposalDigest: undefined },
-      { expectedPolicyWrites: review.policyWrites + 1 },
+      { expectedReadSet: changedPolicy(review.readSet) },
     ]) {
       expect((await stageWith(changes)).status).toBeGreaterThanOrEqual(400);
     }
@@ -124,14 +131,14 @@ it('A-MED-12, A-POL-124: the Server publishes only the exact checked proposal an
     expect((await stageWith({})).status).toBe(409);
     expect(await check()).toMatchObject({
       catalogRevision: staged.revision,
+      readSet: staged.readSet,
       currentSelection: null,
       activationSteps: expect.arrayContaining([{ step: 'stage', status: 'committed' }]),
     });
     const select = {
+      expectedReadSet: staged.readSet,
       catalogScope,
       entryId,
-      expectedRevision: staged.revision,
-      expectedPolicyWrites: review.policyWrites,
       expectedProposalDigest: review.proposalDigest,
       confirmedVersionHeaders: [{ name: 'X-Api-Version', value: '2026-01' }],
       connection,
@@ -142,7 +149,7 @@ it('A-MED-12, A-POL-124: the Server publishes only the exact checked proposal an
       { connection: { ...connection, endpoint: 'https://other.example.test' } },
       { confirmedVersionHeaders: [] },
       { confirmedVersionHeaders: undefined },
-      { expectedPolicyWrites: review.policyWrites + 1 },
+      { expectedReadSet: changedPolicy(staged.readSet) },
       { expectedProposalDigest: undefined },
     ]) {
       const requestId = randomUUID();
@@ -179,6 +186,7 @@ it('A-MED-12, A-POL-124: the Server publishes only the exact checked proposal an
     });
     expect(await ordinary()).toMatchObject({
       catalogRevision: null,
+      readSet: null,
       policyWrites: null,
       currentSelection: null,
       usableGrants: [],
@@ -203,6 +211,11 @@ it('A-MED-12, A-POL-124: the Server publishes only the exact checked proposal an
       owner: { kind: 'workspace' as const, workspaceId },
       id: workspaceId,
     };
+    const sibling = await copyRoot(dataRoot);
+    await arrangePolicy(sibling, team.administrator.userId, []);
+    core = await startCore({ dataRoot: sibling, mode: 'server' });
+    const sameCount = await renamedReview();
+    await core.stop();
     await arrangePolicy(dataRoot, team.administrator.userId, [
       {
         id: 'restricted-lookup',
@@ -230,24 +243,27 @@ it('A-MED-12, A-POL-124: the Server publishes only the exact checked proposal an
     expect(held.affectedRestrictions).toContainEqual(
       expect.objectContaining({ statementId: 'restricted-lookup', holdsSelection: true })
     );
+    expect(sameCount.policyWrites).toBe(held.policyWrites);
+    expect(sameCount.readSet.expectedRevision).toBe(held.readSet.expectedRevision);
+    expect(sameCount.readSet.targetGeneration).toBe(held.readSet.targetGeneration);
+    expect(sameCount.readSet.dependencies).not.toEqual(held.readSet.dependencies);
     const change = {
       declaration: renamed,
-      expectedRevision: held.catalogRevision,
       expectedProposalDigest: held.proposalDigest,
     };
-    expect(
-      (await stageWith({ ...change, expectedPolicyWrites: beforePolicy.policyWrites })).status
-    ).toBe(409);
-    const candidate = ok(await stageWith({ ...change, expectedPolicyWrites: held.policyWrites }));
+    expect((await stageWith({ ...change, expectedReadSet: beforePolicy.readSet })).status).toBe(
+      409
+    );
     const requestId = randomUUID();
+    expect((await stageWith({ ...change, expectedReadSet: sameCount.readSet })).status).toBe(409);
+    const candidate = ok(await stageWith({ ...change, expectedReadSet: held.readSet }));
     const denied = await core.call(
       'administration.connector-select',
       {
         ...select,
         requestId,
-        expectedRevision: candidate.revision,
+        expectedReadSet: candidate.readSet,
         versionDigest: candidate.versionDigest,
-        expectedPolicyWrites: held.policyWrites,
         expectedProposalDigest: held.proposalDigest,
       },
       admin,

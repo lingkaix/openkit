@@ -1,5 +1,5 @@
 /**
- * Frozen OpenKit core target lifecycle contract v3.1 (19 objects, 50 states, 70 transitions; no T8).
+ * Frozen OpenKit core target lifecycle contract v3.1 (19 objects, 50 states, 69 transitions).
  *
  * Owned by Contracts (P01). Every durable state mutation across the 19 core objects checks its
  * owner module and directed edge against this table before committing on its single commit path.
@@ -66,7 +66,6 @@ export type LifecycleEdgeId =
   | 'S8'
   | 'S9'
   | 'S10'
-  | 'S11'
   | 'S12'
   | 'S13'
   | 'V1'
@@ -150,7 +149,7 @@ export const LIFECYCLE_CONTRACT_COUNTS = Object.freeze({
   states: 50,
   non_terminal_states: 31,
   terminal_states: 19,
-  transitions: 70,
+  transitions: 69,
   protocols: 5,
   premises: 9,
 } as const);
@@ -204,7 +203,7 @@ export const CORE_OBJECT_CONTRACTS: readonly CoreObjectContract[] = Object.freez
     ownerModule: 'Execution',
     states: ['Allocating', 'Ready', 'InUse', 'Stopping', 'Lost', 'Stopped'],
     terminal: ['Stopped'],
-    transitions: ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10', 'S11', 'S12', 'S13'],
+    transitions: ['S1', 'S2', 'S3', 'S4', 'S5', 'S6', 'S7', 'S8', 'S9', 'S10', 'S12', 'S13'],
   },
   {
     name: 'SandboxParticipant',
@@ -580,16 +579,6 @@ export const LIFECYCLE_EDGE_CONTRACTS: readonly LifecycleEdgeContract[] = Object
     object: 'Sandbox',
     from: 'Stopping',
     to: 'Lost',
-    writer: 'Core Compute Manager',
-    ownerModule: 'Execution',
-    protocol: 'P2',
-    premises: ['PM1', 'PM2', 'PM4', 'PM5', 'PM7', 'PM9'],
-  },
-  {
-    id: 'S11',
-    object: 'Sandbox',
-    from: 'Lost',
-    to: 'Stopping',
     writer: 'Core Compute Manager',
     ownerModule: 'Execution',
     protocol: 'P2',
@@ -1079,12 +1068,12 @@ export function requireCoreObjectOwnerModule(object: CoreObjectName): CoreOwnerM
   return getCoreObjectContract(object).ownerModule;
 }
 
-/** Looks up a directed transition edge in the 70-edge v3.1 table (T8 does not exist). */
+/** Looks up a directed transition edge in the v3.1 table. */
 export function getLifecycleEdgeContract(edgeId: string): LifecycleEdgeContract | undefined {
   return EDGE_MAP.get(edgeId);
 }
 
-/** Requires a known transition edge from the 70-edge v3.1 table. */
+/** Requires a known transition edge from the v3.1 table. */
 export function requireLifecycleEdgeContract(
   edgeId: LifecycleEdgeId | string
 ): LifecycleEdgeContract {

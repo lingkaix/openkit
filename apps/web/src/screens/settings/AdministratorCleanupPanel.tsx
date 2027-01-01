@@ -1,18 +1,18 @@
 import {
   type AdministratorCleanupHostCapacity,
+  type AdministratorCleanupReadResponse,
   AdministratorCleanupReadResponseSchema,
 } from '@openkit/app-api-schemas';
 import { ApiCallError } from '@openkit/core-client';
-import type {
-  AdministratorCleanupItem,
-  AdministratorCleanupSource,
-} from '@openkit/protocol/retained';
+import type { AdministratorCleanupSource } from '@openkit/protocol/retained';
 import { useQuery } from '@tanstack/react-query';
 import { Fragment, useId } from 'react';
 import { Disclosure, DisclosurePanel } from 'react-aria-components';
 import { Link } from 'react-router-dom';
 import { useCoreClient } from '../../app/core-client';
 import { ActionButton, Button, Card, InlineAlert, Skeleton } from '../../primitives';
+
+type AdministratorCleanupItem = AdministratorCleanupReadResponse['items'][number];
 
 const SOURCE_LABELS: Record<AdministratorCleanupSource, string> = {
   'workspace-deletion': 'Workspace deletion',

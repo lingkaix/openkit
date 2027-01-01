@@ -516,7 +516,7 @@ export async function bindTeamEcho(
       displayName: 'Echo fixture',
       allowedTools: ['echo'],
       declaration: { kind: 'http', endpoint: upstream.url },
-      expectedRevision: catalog.revision,
+      expectedReadSet: catalog.readSet,
       requestId: randomUUID(),
     });
     await client.operations['catalog.mcp-binding']({
@@ -528,7 +528,7 @@ export async function bindTeamEcho(
       timeoutMs: 10_000,
       credentialBindings: [],
       bindingRevision: created.entry.bindingRevision,
-      expectedRevision: created.revision,
+      expectedReadSet: (await client.operations['catalog.read']({ workspaceId })).readSet,
       requestId: randomUUID(),
     });
   } catch (error) {
@@ -554,14 +554,14 @@ export async function discoverTeamEchoTool(coreUrl: string, workspaceId: string,
     catalogScope: { kind: 'workspace', workspaceId },
     mcpId: entry.id,
     versionDigest: entry.currentVersionDigest,
-    expectedRevision: catalog.revision,
+    expectedReadSet: catalog.readSet,
     expectedBindingRevision: entry.bindingRevision || null,
     credentialBindings: [],
     timeoutMs: 10_000,
   });
   const tool = preview.tools.find((candidate) => candidate.name === 'echo');
   if (!tool) throw new Error('Expected discovered echo tool definition.');
-  return { client, revision: catalog.revision, entry, tool };
+  return { client, readSet: catalog.readSet, entry, tool };
 }
 
 /**
@@ -573,7 +573,7 @@ export async function markTeamEchoRead(
   workspaceId: string,
   token: string
 ): Promise<void> {
-  const { client, revision, entry, tool } = await discoverTeamEchoTool(coreUrl, workspaceId, token);
+  const { client, readSet, entry, tool } = await discoverTeamEchoTool(coreUrl, workspaceId, token);
   await client.operations['catalog.mcp-binding']({
     workspaceId,
     mcpId: entry.id,
@@ -583,7 +583,7 @@ export async function markTeamEchoRead(
     timeoutMs: 10_000,
     credentialBindings: [],
     bindingRevision: entry.bindingRevision,
-    expectedRevision: revision,
+    expectedReadSet: readSet,
     personActions: {
       tools: [{ name: 'echo', effect: 'read', definition: tool }],
       credentialBindings: [],

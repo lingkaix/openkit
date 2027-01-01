@@ -21,7 +21,7 @@ import { resolveDelegatedBy } from '../auth/audit-attribution.js';
 import type { CoreServices } from '../composition/core-module.js';
 import type { GatewayModule } from '../composition/gateway.js';
 import { captureCoverageOf } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import { contextIsExternallyInfluenced } from '../history/context-influence.js';
 import {
   conversationAnswerId,
@@ -55,7 +55,7 @@ import type {
 } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
 import type { AgentTool, AgentToolResult } from '../internal-agents/internal-agent-loop.js';
-import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { redactInternalAgentText } from '../lib/redaction.js';
 import { uuidv5 } from '../lib/uuid.js';
 import { prepareOperation } from '../operation-admission.js';
 import {
@@ -1442,7 +1442,7 @@ export function createKnowledgeMaintenanceOperations(
       read: (threadId, during, withheld) =>
         readNotebookPages({ ...history, signal: during }, threadId, { withheldSources: withheld }),
       setting: () =>
-        findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace
+        projectedWorkspaceSettings(runtimeConfig.current(), workspaceId)?.config.workspace
           .knowledgeMaintenance,
       keepSource: async ({ content, origin, ...source }, given) =>
         (

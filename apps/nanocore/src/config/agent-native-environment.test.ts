@@ -24,6 +24,7 @@ import {
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { openOperator } from '../test-support/stored-credentials.js';
 
 const AGENT_FILE = `agents/${WORKER_AGENT}.agent.jsonc`;
 
@@ -53,8 +54,7 @@ describe('the environment of an Agent', () => {
 
     const change = {
       agentId: WORKER_AGENT,
-      expectedRevision: shown.persistedRevision,
-      ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
+      expectedReadSet: shown.readSet,
       imageDigest: shown.desired.imageDigest,
       defaultsDigest: shown.desired.defaultsDigest,
       environment: { TEAM_STAGE: 'review' },
@@ -71,6 +71,44 @@ describe('the environment of an Agent', () => {
 
     const turn = await workerTurn(host, await startTask(core, workspaceId, owner));
     expect(turn.place.session.nativeEnvironment).toEqual(changed.desired.values);
+  });
+
+  it('records the administrator integration that changed the Agent environment', async () => {
+    const { core } = await openWorkers(seed);
+    const { administrator } = seed.team;
+    const operator = await openOperator(core, administrator);
+    const shown = ok(
+      await core.call('runtime.agent-environment-read', { agentId: WORKER_AGENT }, operator)
+    );
+    const changed = ok(
+      await core.call(
+        'runtime.agent-environment-update',
+        {
+          agentId: WORKER_AGENT,
+          expectedReadSet: shown.readSet,
+          imageDigest: shown.desired.imageDigest,
+          defaultsDigest: shown.desired.defaultsDigest,
+          environment: { TEAM_STAGE: 'managed' },
+        },
+        operator
+      )
+    );
+    expect(changed.overrides).toEqual({ TEAM_STAGE: 'managed' });
+    const key = { scopeKind: 'server', ownerId: 'server', kind: 'agent', instanceId: WORKER_AGENT };
+    const { selectedRevision } = ok(await core.call('config.read', { key }, administrator.session));
+    const { auditEvents } = ok(
+      await core.call('audit.server-list', { limit: 100 }, administrator.session)
+    );
+    const event = auditEvents.find(
+      ({ id }: { id: string }) => id === selectedRevision.auditEventId
+    );
+    expect(event).toMatchObject({
+      action: 'config.apply',
+      outcome: 'succeeded',
+      actor: { kind: 'integration', responsibleUserId: administrator.userId },
+      authentication: { credentialKind: 'token', credentialId: expect.any(String) },
+    });
+    expect(event.actor.id).toBe(event.authentication.credentialId);
   });
 
   it('shows the running Worker before and after a change, and keeps that Worker on its own values', async () => {
@@ -101,8 +139,7 @@ describe('the environment of an Agent', () => {
         'runtime.agent-environment-update',
         {
           agentId: WORKER_AGENT,
-          expectedRevision: shown.persistedRevision,
-          ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
+          expectedReadSet: shown.readSet,
           imageDigest: shown.desired.imageDigest,
           defaultsDigest: shown.desired.defaultsDigest,
           environment: { TEAM_STAGE: 'review' },
@@ -152,8 +189,7 @@ describe('the environment of an Agent', () => {
         'runtime.agent-environment-update',
         {
           agentId: WORKER_AGENT,
-          expectedRevision: shown.persistedRevision,
-          ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
+          expectedReadSet: shown.readSet,
           imageDigest: shown.desired.imageDigest,
           defaultsDigest: shown.desired.defaultsDigest,
           environment,
@@ -301,8 +337,7 @@ describe('the environment of an Agent', () => {
         'runtime.agent-environment-update',
         {
           agentId: WORKER_AGENT,
-          expectedRevision: shownG1.persistedRevision,
-          readSet: shownG1.readSet,
+          expectedReadSet: shownG1.readSet,
           imageDigest: (shownG1.desired as { imageDigest: string }).imageDigest,
           defaultsDigest: (shownG1.desired as { defaultsDigest: string }).defaultsDigest,
           environment: { DRIFT_STAGE: 'stale-g1' },
@@ -325,9 +360,8 @@ describe('the environment of an Agent', () => {
         },
         g2Admin
       );
-      expect(missingReadSet.status, missingReadSet.raw).toBe(409);
-      expect(missingReadSet.body.code).toBe('config_read_set_required');
-      expect(String(missingReadSet.body.message)).toMatch(/read|approve/i);
+      expect(missingReadSet.status, missingReadSet.raw).toBe(400);
+      expect(missingReadSet.body.code).toBe('invalid_request');
 
       // Verify zero target write, zero Policy allow decision, and zero success Audit on both refusals.
       const headAfterRefusals = await readStandingConfig(g2Core, g2Admin, agentKey);
@@ -356,8 +390,7 @@ describe('the environment of an Agent', () => {
           'runtime.agent-environment-update',
           {
             agentId: WORKER_AGENT,
-            expectedRevision: shownG2.persistedRevision,
-            readSet: shownG2.readSet,
+            expectedReadSet: shownG2.readSet,
             imageDigest: shownG2.desired.imageDigest,
             defaultsDigest: shownG2.desired.defaultsDigest,
             environment: { DRIFT_STAGE: 'fresh-g2' },

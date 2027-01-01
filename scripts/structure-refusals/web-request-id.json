@@ -1,0 +1,8 @@
+[
+  {
+    "scope": "apps/web/src/",
+    "symbol": "randomUUID",
+    "allowedModules": [],
+    "message": "Use createRequestId from @openkit/core-client for fresh IDs in Web."
+  }
+]

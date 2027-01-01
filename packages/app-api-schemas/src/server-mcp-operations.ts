@@ -4,6 +4,7 @@ import {
   ConnectorDigestSchema,
   ConnectorIdSchema,
 } from '@openkit/config-schema/action-declaration';
+import { ConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import {
   ActionMcpGrantTargetSchema,
   McpDiscoveryToolsSchema,
@@ -17,7 +18,7 @@ import {
   WorkspaceIdSchema,
 } from '@openkit/protocol';
 import { z } from 'zod';
-import type { OperationDefinition, OperationStability } from './operation-contract.js';
+import { defineApiOperations, type OperationStability } from './operation-contract.js';
 import { addRawSecretIssues } from './raw-secrets.js';
 import {
   CatalogMutationResponseSchema,
@@ -80,7 +81,11 @@ const grant = z
   .strict()
   .superRefine((value, ctx) => addRawSecretIssues(value, ctx, []));
 const entries = z
-  .object({ entries: z.array(McpCatalogEntrySchema), revision: z.number().int().nonnegative() })
+  .object({
+    readSet: ConfigReadSetSchema,
+    entries: z.array(McpCatalogEntrySchema),
+    revision: z.number().int().nonnegative(),
+  })
   .strict();
 
 /** Non-secret administrative view; canonical declaration validation remains with the catalog owner. */
@@ -98,7 +103,6 @@ function serverOperation<const I extends z.ZodObject, const O extends z.ZodType>
   description: string,
   inputSchema: I,
   outputSchema: O,
-  mutating: boolean,
   sensitive = false,
   stability: OperationStability = 'release-coupled'
 ) {
@@ -107,20 +111,16 @@ function serverOperation<const I extends z.ZodObject, const O extends z.ZodType>
     description,
     inputSchema,
     outputSchema,
-    mutating,
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'server' },
     target: { kind: 'server', family: 'mcp' },
-    policyOperation: 'api.call',
     ...(sensitive ? { inputSensitivity: 'secret stdin' as const } : {}),
-  } as const satisfies OperationDefinition;
+  } as const;
 }
 
 /** Server MCP administration extends the existing catalog, Vault and command owners. */
-export const SERVER_MCP_OPERATION_DEFINITIONS = {
+export const SERVER_MCP_OPERATION_DEFINITIONS = defineApiOperations({
   'administration.mcp-discovery-preview': serverOperation(
     'Explicitly observe bounded live MCP tools without activation, binding publication or tool execution. A new invocation contacts upstream again.',
     z
@@ -131,7 +131,7 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
         ]),
         mcpId,
         versionDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-        expectedRevision: z.number().int().nonnegative(),
+        expectedReadSet: ConfigReadSetSchema,
         expectedBindingRevision: z.number().int().positive().nullable(),
         credentialBindings: UpdateMcpBindingRequestSchema.shape.credentialBindings
           .unwrap()
@@ -150,14 +150,12 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
       })
       .strip(),
     false,
-    false,
     'settled'
   ),
   'administration.server-mcp-list': serverOperation(
     'List redacted Server MCP supply.',
     z.object({}).strict(),
     entries,
-    false,
     false,
     'settled'
   ),
@@ -168,6 +166,7 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
       .object({
         entry: McpCatalogEntrySchema,
         revision: z.number().int().nonnegative(),
+        readSet: ConfigReadSetSchema,
         credentialBindings: z.array(WorkspaceMcpCredentialBindingSchema),
         pinnedSchemaSnapshotId,
         versions: z.array(
@@ -183,28 +182,24 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
       })
       .strict(),
     false,
-    false,
     'settled'
   ),
   'administration.server-mcp-create': serverOperation(
     'Create disabled Server MCP supply.',
     CreateMcpConfigRequestSchema,
     CreateMcpConfigResponseSchema,
-    true,
     false,
     'settled'
   ),
   'administration.server-mcp-stage-version': serverOperation(
     'Stage an immutable Server MCP version without selecting it.',
     CreateMcpConfigRequestSchema.safeExtend({ mcpId }),
-    CreateMcpConfigResponseSchema,
-    true
+    CreateMcpConfigResponseSchema
   ),
   'administration.server-mcp-select-version': serverOperation(
     'Select a retained Server MCP version.',
     SelectMcpVersionRequestSchema.omit({ expectedCurrentDigest: true }).safeExtend({ mcpId }),
-    CatalogMutationResponseSchema,
-    true
+    CatalogMutationResponseSchema
   ),
   'administration.server-mcp-update-binding': serverOperation(
     'Update the Server MCP binding and exact Vault grants.',
@@ -213,15 +208,13 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
       pinnedSchemaSnapshotId: pinnedSchemaSnapshotId.optional(),
     }),
     McpBindingMutationResponseSchema,
-    true,
     false,
     'settled'
   ),
   'administration.server-mcp-remove': serverOperation(
     'Remove Server MCP supply while retaining its history.',
-    request.safeExtend({ mcpId, expectedRevision: z.number().int().nonnegative() }),
-    CatalogMutationResponseSchema,
-    true
+    request.safeExtend({ mcpId, expectedReadSet: ConfigReadSetSchema }),
+    CatalogMutationResponseSchema
   ),
   'vault.server-mcp-secret-create': serverOperation(
     'Create a Server MCP credential from request-only material.',
@@ -235,7 +228,6 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
       .strict()
       .superRefine(refineSecretMaterialOrFields),
     reference,
-    true,
     true,
     'settled'
   ),
@@ -257,20 +249,17 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
       .superRefine(refineSecretMaterialOrFields),
     reference.safeExtend({ endedConnectorGrantIds: z.array(VaultGrantIdSchema).nullable() }),
     true,
-    true,
     'settled'
   ),
   'vault.server-mcp-secret-revoke': serverOperation(
     'Revoke a Server MCP credential.',
     referenceRequest,
-    reference,
-    true
+    reference
   ),
   'vault.server-mcp-reference-list': serverOperation(
     'List Server MCP credential metadata.',
     z.object({}).strict(),
     z.object({ items: z.array(reference) }).strict(),
-    false,
     false,
     'settled'
   ),
@@ -303,21 +292,18 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
         'A person Action MCP grant cannot include connector, Worker, or legacy MCP targets.'
       ),
     grant,
-    true,
     false,
     'settled'
   ),
   'vault.server-mcp-grant-list': serverOperation(
     'List Server MCP grants.',
     z.object({}).strict(),
-    z.object({ items: z.array(grant) }).strict(),
-    false
+    z.object({ items: z.array(grant) }).strict()
   ),
   'vault.server-mcp-grant-revoke': serverOperation(
     'Revoke a Server MCP grant.',
     grantRequest,
-    grant,
-    true
+    grant
   ),
   'vault.server-mcp-grant-narrow': serverOperation(
     'Replace a Server MCP grant with strictly less authority.',
@@ -325,48 +311,40 @@ export const SERVER_MCP_OPERATION_DEFINITIONS = {
       constraints: NarrowWorkspaceVaultGrantRequestSchema.shape.constraints,
     }),
     z.object({ revokedGrant: grant, grant }).strict(),
-    true,
     false,
     'settled'
   ),
   'catalog.shared-mcp-list': {
     stability: 'settled',
     description: 'List redacted shared MCP supply and local collisions.',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     inputSchema: z.object({ workspaceId: WorkspaceIdSchema }).strict(),
     outputSchema: z
       .object({
         revision: z.number().int().nonnegative(),
+        readSet: ConfigReadSetSchema,
         items: z.array(
           McpCatalogEntrySchema.safeExtend({ disabled: z.boolean(), shadowed: z.boolean() })
         ),
       })
       .strict(),
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'workspace.read',
-    mutating: false,
   },
   'catalog.shared-mcp-set-disabled': {
     stability: 'settled',
     description: 'Disable or restore shared MCP supply in the selected Workspace.',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     inputSchema: request.safeExtend({
       workspaceId: WorkspaceIdSchema,
       mcpId,
       disabled: z.boolean(),
-      expectedRevision: z.number().int().nonnegative(),
+      expectedReadSet: ConfigReadSetSchema,
     }),
     outputSchema: CatalogMutationResponseSchema,
     credentials: ['local-user', 'user-session', 'user-bearer', 'deployment-administrator'],
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'workspace.configure',
-    mutating: true,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

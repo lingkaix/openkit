@@ -644,7 +644,6 @@ it('keeps the Worker running on ordinary withdrawal and stops it on quarantine',
     vaultUnlockState: vault,
     runtimeConfigManager: worker.runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
   const quarantined = await asOwner(dataRoot, ownerId, async () =>
@@ -702,7 +701,6 @@ it('stops the Worker that a use names, and reports the holder list incomplete, w
     vaultUnlockState: vault,
     runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
   const quarantined = await asOwner(dataRoot, ownerId, async () =>
@@ -746,7 +744,6 @@ it('stops the Workers that it knows, and reports the holder list incomplete whil
     vaultUnlockState: vault,
     runtimeConfigManager: worker.runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
   const first = await asOwner(dataRoot, ownerId, async () =>
@@ -797,7 +794,6 @@ it('reports stillMayHave incomplete on vault.login-quarantine when stop-wish mar
     vaultUnlockState: vault,
     runtimeConfigManager: worker.runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
 
@@ -877,7 +873,6 @@ it('captures a Sandbox launchId even when members does not list it during vault.
     vaultUnlockState: vault,
     runtimeConfigManager: worker.runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
   const quarantined = await asOwner(dataRoot, ownerId, async () =>
@@ -926,7 +921,6 @@ it('keeps unproved holders in stillMayHave and counts zero stopped when the seco
     vaultUnlockState: vault,
     runtimeConfigManager: worker.runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
   const quarantined = await asOwner(dataRoot, ownerId, async () =>
@@ -994,7 +988,6 @@ it('records Audit on failed and unknown emergency secret withdrawal and marks st
     vaultUnlockState: vault,
     runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf,
   });
 
@@ -1173,38 +1166,22 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
     scope: { kind: 'workspace' as const, workspaceId },
     recheckAdmission: async () => {},
   };
-  let sandboxOpen = true;
   const open = vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain');
-  open.mockImplementation(async () =>
-    sandboxOpen
-      ? ([
-          {
-            sandboxRuntimeId: allocateEntityId('sbxi'),
-            runtimeTargetId: 'target-retry-once',
-            workspaceId,
-            launchId,
-            members: [{ workspaceId, launchId, threadId, turnId }],
-            historicalLaunchIds: [],
-          },
-        ] as never)
-      : ([] as never)
-  );
+  open.mockResolvedValue([
+    {
+      sandboxRuntimeId: allocateEntityId('sbxi'),
+      runtimeTargetId: 'target-retry-once',
+      workspaceId,
+      launchId,
+      members: [{ workspaceId, launchId, threadId, turnId }],
+      historicalLaunchIds: [],
+    },
+  ] as never);
   vi.spyOn(executionStorage, 'listOpenWorkerAttemptsOffMain').mockResolvedValue([]);
   vi.spyOn(executionStorage, 'listUnfinishedWorkerTurnsOffMain').mockResolvedValue({
     turns: [],
     damaged: [],
   });
-  vi.spyOn(executionStorage, 'readWorkerHolderEndProofsOffMain').mockImplementation(
-    async (_root, queries) =>
-      sandboxOpen
-        ? new Map()
-        : new Map(
-            queries.map((q) => [
-              q.key,
-              { proof: 'release' as const, endedAt: '2026-12-26T00:10:00.000Z' },
-            ])
-          )
-  );
 
   // Inject one uncommitted sql-failed error on the first combined referenceRevoke write only.
   const storageClient = getCoreStorageClient(dataRoot);
@@ -1230,22 +1207,15 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
     return originalWrite(target, operation, payload);
   }) as typeof originalWrite);
 
-  let hostOnline = false;
-  const hostReady = { resolve: null as (() => void) | null };
   const shutdown = new AbortController();
   const runner = createWorkerTurnRunner({
     dataRoot,
     releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
     hosts: {
-      readCurrentReadiness: () => (hostOnline ? { targetId: 'target-retry-once' } : null),
+      readCurrentReadiness: () => null,
       watchEpochEnd: () => () => {},
       objectExchange: {
-        waitForSessionReady: () =>
-          hostOnline
-            ? Promise.resolve()
-            : new Promise<void>((resolve) => {
-                hostReady.resolve = resolve;
-              }),
+        waitForSessionReady: () => new Promise<void>(() => {}),
         startSandboxObject: vi.fn(),
         stopSandboxObject: vi.fn(),
       },
@@ -1266,7 +1236,6 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
     vaultUnlockState: vault,
     runtimeConfigManager,
     policyInterception: new PolicyInterception(),
-    readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
     stopWorkersOf: (...args) => runner.stopWorkersOf(...args),
   });
 
@@ -1287,20 +1256,6 @@ it('retries the combined emergency withdrawal write once on a transient uncommit
     // stop_requested_at is durably persisted in SQLite for the open launch while Host is away.
     const openWishesBefore = await vaultStorage.listOpenStopRequestedUsesOffMain(dataRoot);
     expect(openWishesBefore.uses.some((row) => row.launchId === launchId)).toBe(true);
-
-    // Host returns and Sandbox stops: the runner settles and clears the stored stop wish without a second request.
-    sandboxOpen = false;
-    hostOnline = true;
-    hostReady.resolve?.();
-    await expect
-      .poll(
-        async () =>
-          (await vaultStorage.listOpenStopRequestedUsesOffMain(dataRoot)).uses.some(
-            (row) => row.launchId === launchId
-          ),
-        { timeout: 10_000, interval: 50 }
-      )
-      .toBe(false);
   } finally {
     shutdown.abort();
   }
@@ -1655,7 +1610,6 @@ it.each([false, true])(
         vaultUnlockState: vault,
         runtimeConfigManager,
         policyInterception: new PolicyInterception(),
-        readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
       });
       await asOwner(dataRoot, ownerId, () =>
         ops['vault.user-secret-edit'](

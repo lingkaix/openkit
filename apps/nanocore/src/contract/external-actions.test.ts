@@ -72,6 +72,7 @@ import {
 } from '../test-support/outside-agent.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { openOperator, placeVaultKey, registerTool } from '../test-support/stored-credentials.js';
+import { invalidateSession } from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 
 /*
@@ -926,7 +927,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       {
         workspaceId: team.workspaceId,
         mcpId: 'notes',
-        expectedRevision: setup.revision,
+        expectedReadSet: setup.readSet,
         bindingRevision: setup.bindingRevision,
         allowedTools: ['read_note', 'write_note'],
         enabled: true,
@@ -954,7 +955,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       {
         workspaceId: team.workspaceId,
         mcpId: 'notes',
-        expectedRevision: setup.revision,
+        expectedReadSet: setup.readSet,
         bindingRevision: setup.bindingRevision,
         allowedTools: ['read_note', 'write_note'],
         enabled: true,
@@ -974,13 +975,13 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     expect(wrongWorkerGrant.status).toBe(400);
 
     // 4. Open write_note as 'write', then downgrade write -> read and assert mcp.person-action.effect-changed Audit event.
-    const opened = ok(
+    ok(
       await core.call(
         'catalog.mcp-binding',
         {
           workspaceId: team.workspaceId,
           mcpId: 'notes',
-          expectedRevision: setup.revision,
+          expectedReadSet: setup.readSet,
           bindingRevision: setup.bindingRevision,
           allowedTools: ['read_note', 'write_note'],
           enabled: true,
@@ -1004,13 +1005,15 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         operator
       )
     );
-    const downgraded = ok(
+    ok(
       await core.call(
         'catalog.mcp-binding',
         {
           workspaceId: team.workspaceId,
           mcpId: 'notes',
-          expectedRevision: opened.revision,
+          expectedReadSet: ok(
+            await core.call('catalog.read', { workspaceId: team.workspaceId }, operator)
+          ).readSet,
           bindingRevision: setup.bindingRevision + 1,
           allowedTools: ['read_note', 'write_note'],
           enabled: true,
@@ -1073,12 +1076,14 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           displayName: 'MCP notes v2',
           allowedTools: ['read_note', 'write_note'],
           declaration: { kind: 'http', endpoint: stub2.url },
-          expectedRevision: downgraded.revision,
+          expectedReadSet: ok(
+            await core.call('catalog.read', { workspaceId: team.workspaceId }, operator)
+          ).readSet,
         },
         operator
       )
     );
-    const selected2 = ok(
+    ok(
       await core.call(
         'catalog.mcp-select',
         {
@@ -1086,7 +1091,9 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           mcpId: 'notes',
           digest: staged2.versionDigest,
           expectedCurrentDigest: setup.versionDigest,
-          expectedRevision: staged2.revision,
+          expectedReadSet: ok(
+            await core.call('catalog.read', { workspaceId: team.workspaceId }, operator)
+          ).readSet,
         },
         operator
       )
@@ -1097,7 +1104,9 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       {
         workspaceId: team.workspaceId,
         mcpId: 'notes',
-        expectedRevision: selected2.revision,
+        expectedReadSet: ok(
+          await core.call('catalog.read', { workspaceId: team.workspaceId }, operator)
+        ).readSet,
         bindingRevision: setup.bindingRevision + 2,
         allowedTools: ['read_note'],
         enabled: true,
@@ -1680,7 +1689,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     const { items: mcpItems } = ok(
       await callRetryBusy(core, 'catalog.mcp-list', { workspaceId: team.workspaceId }, operator)
     );
-    const { revision: catRev } = ok(
+    const { readSet: catalogSet } = ok(
       await callRetryBusy(core, 'catalog.read', { workspaceId: team.workspaceId }, operator)
     );
     const serverState = (mcpItems as Array<{ id: string; bindingRevision: number }>).find(
@@ -1693,7 +1702,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         {
           workspaceId: team.workspaceId,
           mcpId: 'notes',
-          expectedRevision: catRev,
+          expectedReadSet: catalogSet,
           bindingRevision: serverState.bindingRevision,
           allowedTools: ['read_note', 'write_note'],
           enabled: true,
@@ -2024,17 +2033,15 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       );
       expect(checked.status, JSON.stringify(checked.body)).toBe(200);
       const proposalDigest = checked.body.proposalDigest as string;
-      const policyWrites = checked.body.policyWrites as number;
 
       const staged = await post(
         'administration.connector-stage',
         {
           catalogScope: { kind: 'server' },
           entryId: 'catalog-api',
-          expectedRevision: 0,
+          expectedReadSet: checked.body.readSet,
           expectedProposalDigest: proposalDigest,
           proposedEndpoint: endpoint,
-          expectedPolicyWrites: policyWrites,
           requestId: randomUUID(),
           declaration,
         },
@@ -2055,9 +2062,9 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
       ).body.referenceId as string;
 
       const selectConnection = async (
-        expectedRevision: number,
+        expectedReadSet: unknown,
         options: { readonly people: boolean; readonly orgSlug: string }
-      ): Promise<number> => {
+      ) => {
         const connectionBase = {
           kind: 'http-openapi' as const,
           connectionId: 'catalog-main',
@@ -2093,9 +2100,8 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           {
             catalogScope: { kind: 'server' },
             entryId: 'catalog-api',
-            expectedRevision,
+            expectedReadSet,
             expectedProposalDigest: proposalDigest,
-            expectedPolicyWrites: policyWrites,
             requestId: randomUUID(),
             versionDigest,
             connection: {
@@ -2107,11 +2113,13 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           operatorAuth
         );
         expect(selected.status, JSON.stringify(selected.body)).toBe(200);
-        return selected.body.revision as number;
+        const current = await post('administration.connector-list', {}, operatorAuth);
+        if (current.status !== 200) throw new Error('Connector list unavailable');
+        return current.body.readSet;
       };
 
       // 1. Disabled people audience: hidden from search and refused with zero HTTP calls.
-      const revDisabled = await selectConnection(staged.body.revision as number, {
+      const revDisabled = await selectConnection(staged.body.readSet, {
         people: false,
         orgSlug: 'org-alpha',
       });
@@ -2279,7 +2287,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         operator
       )
     );
-    const { entry: serverEntry, revision: serverRevision } = ok(
+    const { entry: serverEntry, readSet: serverSet } = ok(
       await core.call('administration.server-mcp-read', { mcpId }, operator)
     );
     ok(
@@ -2287,7 +2295,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
         'administration.server-mcp-update-binding',
         {
           mcpId,
-          expectedRevision: serverRevision,
+          expectedReadSet: serverSet,
           bindingRevision: serverEntry.bindingRevision,
           allowedTools: ['read_note', 'write_note'],
           enabled: true,
@@ -2336,7 +2344,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     expect(received).toEqual(['before-disable']);
 
     // 1. Switch the shared Server MCP off in this Workspace: neither listed nor callable (404), zero calls.
-    const { revision: wsRevision } = ok(
+    const { readSet: wsSet } = ok(
       await core.call('catalog.read', { workspaceId: team.workspaceId }, operator)
     );
     ok(
@@ -2346,7 +2354,7 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
           workspaceId: team.workspaceId,
           mcpId,
           disabled: true,
-          expectedRevision: wsRevision,
+          expectedReadSet: wsSet,
         },
         operator
       )
@@ -2446,6 +2454,288 @@ describe('external MCP and connector Actions (hub-u5-external-actions-1221)', ()
     expect(dashboard.pendingRequests).toContainEqual(
       expect.objectContaining({ requestId: details.approvalRequestId })
     );
+  }, 120_000);
+
+  async function openPersonSession(
+    stub: Awaited<ReturnType<typeof createMcpHttpStub>>,
+    received: string[]
+  ) {
+    const local = localMcp(stub);
+    const dataRoot = await copyRoot(team.dataRoot);
+    const core = await startCore({ dataRoot, mode: 'server', env: local.env });
+    const operator = await openOperator(core, team.administrator);
+    const server = await setupWorkspaceMcpServer(core, operator, {
+      mcpId: 'notes',
+      endpoint: local.endpoint(stub),
+      allowedTools: ['read_note', 'write_note'],
+      personTools: [
+        { name: 'read_note', effect: 'read' },
+        { name: 'write_note', effect: 'write' },
+      ],
+    });
+    const memberAgent = await agentOf(core, team.member);
+    const readSummary = await findAction(memberAgent, team.workspaceId, 'read_note');
+    const writeSummary = await findAction(memberAgent, team.workspaceId, 'write_note');
+    expect(readSummary).toBeDefined();
+    expect(writeSummary).toBeDefined();
+    const readInput = {
+      workspaceId: team.workspaceId,
+      key: readSummary!.key,
+      version: readSummary!.version,
+      bindingRevision: readSummary!.bindingRevision,
+    };
+    const before = await memberAgent.read('action.read', {
+      ...readInput,
+      arguments: { message: 'before' },
+    });
+    expect(before.refused, before.texts[0]).toBe(false);
+    expect(received).toEqual(['before']);
+    const uses = ok(
+      await core.call(
+        'vault.use-list',
+        { workspaceId: team.workspaceId },
+        team.administrator.session
+      )
+    ).vaultUseRecords as Array<{
+      grantId: string | null;
+      capabilityCallId: string | null;
+      materialVersion: number | null;
+      useId: string;
+      deliveredAt?: string | null;
+      outcome: string;
+    }>;
+    const delivered = uses.find(
+      (record) =>
+        record.grantId === server.personGrantId &&
+        record.outcome === 'succeeded' &&
+        record.deliveredAt != null &&
+        record.capabilityCallId != null
+    );
+    expect(delivered).toBeDefined();
+    const endSession = () =>
+      invalidateSession(dataRoot, {
+        owner: { ownerScope: 'workspace', workspaceId: team.workspaceId },
+        referenceId: server.personReferenceId,
+        materialVersion: delivered!.materialVersion!,
+        grantId: server.personGrantId,
+        capabilityCallId: delivered!.capabilityCallId!,
+        useId: delivered!.useId,
+      });
+
+    return {
+      core,
+      dataRoot,
+      env: local.env,
+      memberAgent,
+      server,
+      readInput,
+      writeSummary: writeSummary!,
+      endSession,
+    };
+  }
+
+  // A-PRT-73, A-VLT-12. The ordinary grant and MCP binding survive a full rotation.
+  it('requires fresh person consent when only the selected material version changes', async () => {
+    const { workspaceId, member, administrator } = team;
+    const received: string[] = [];
+    const stub = await createMcpHttpStub({
+      toolNames: ['read_note', 'write_note'],
+      onCall: (message) => received.push(message),
+    });
+    try {
+      const { core, memberAgent, server, writeSummary } = await openPersonSession(stub, received);
+      const requestId = randomUUID();
+      const input: Issue = {
+        workspaceId,
+        key: writeSummary.key,
+        version: writeSummary.version,
+        bindingRevision: writeSummary.bindingRevision,
+        arguments: { message: 'write' },
+        requestId,
+      };
+      const send = () => memberAgent.call('action.call', input, requestId);
+      const asked = await expectRefused(send(), 'approval_required');
+      const { details } = asked.answer as {
+        details: { approvalRequestId: string; threadId: string; turnId: string };
+      };
+      ok(
+        await core.call(
+          'vault.secret-rotate',
+          {
+            workspaceId,
+            referenceId: server.personReferenceId,
+            material: randomUUID(),
+          },
+          administrator.session
+        )
+      );
+      const contacts = stub.observedHeaders.length;
+      ok(
+        await core.call(
+          'approval.respond',
+          { workspaceId, ...details, decision: 'granted' },
+          member.session
+        )
+      );
+      await expect
+        .poll(async () => (await send()).answer.code, { timeout: 15_000 })
+        .toBe('action_not_run');
+      expect(stub.observedHeaders).toHaveLength(contacts);
+      expect(received).toEqual(['before']);
+
+      const fresh = randomUUID();
+      await approveAndWait(core, memberAgent, member, { ...input, requestId: fresh }, fresh);
+      expect(received).toEqual(['before', 'write']);
+    } finally {
+      await stub.close();
+    }
+  });
+
+  it('shows an authorized login lapse on description, hides it from an outsider, and refuses the later call without approval', async () => {
+    const received: string[] = [];
+    const stub = await createMcpHttpStub({
+      toolNames: ['read_note', 'write_note'],
+      onCall: (message) => received.push(message),
+    });
+    try {
+      const {
+        core: initial,
+        dataRoot,
+        env,
+        server,
+        readInput,
+        writeSummary,
+        endSession,
+      } = await openPersonSession(stub, received);
+      await initial.stop();
+      expect(await endSession()).toBe('ended');
+      await shutdownCoreStorageClient(dataRoot);
+      const core = await startCore({ dataRoot, mode: 'server', env });
+      const liveMember = await agentOf(core, team.member);
+      const described = await liveMember.read('action.describe', {
+        workspaceId: team.workspaceId,
+        key: writeSummary!.key,
+        version: writeSummary!.version,
+        bindingRevision: writeSummary!.bindingRevision,
+      });
+      expect(described.refused, described.texts[0]).toBe(false);
+      expect(described.answer).toMatchObject({
+        loginRequired: { renewer: null },
+        requiresApproval: true,
+      });
+      const outsiderAgent = await agentOf(core, team.outsider, { scope: 'user' });
+      const hidden = await outsiderAgent.read('action.describe', {
+        workspaceId: team.workspaceId,
+        key: writeSummary!.key,
+        version: writeSummary!.version,
+        bindingRevision: writeSummary!.bindingRevision,
+      });
+      expect(hidden.refused).toBe(true);
+      expect(JSON.stringify(hidden.answer)).not.toContain('loginRequired');
+      const after = await liveMember.read('action.read', {
+        ...readInput,
+        arguments: { message: 'after' },
+      });
+      expect(after.refused).toBe(true);
+      expect(JSON.stringify(after.answer)).toContain('login-required');
+      expect(received).toEqual(['before']);
+      ok(
+        await core.call(
+          'vault.secret-revoke',
+          { workspaceId: team.workspaceId, referenceId: server.personReferenceId },
+          team.administrator.session
+        )
+      );
+      const withdrawn = await liveMember.read('action.describe', {
+        workspaceId: team.workspaceId,
+        key: writeSummary!.key,
+        version: writeSummary!.version,
+        bindingRevision: writeSummary!.bindingRevision,
+      });
+      expect(withdrawn.refused).toBe(true);
+      expect(JSON.stringify(withdrawn.answer)).not.toContain('loginRequired');
+    } finally {
+      await stub.close();
+    }
+  });
+
+  it('keeps a completed write receipt and withholds the result when login ends during delivery', async () => {
+    const { workspaceId, member } = team;
+    const received: string[] = [];
+    const release = Promise.withResolvers<void>();
+    const stub = await createMcpHttpStub({
+      toolNames: ['read_note', 'write_note'],
+      onCall: (message) => received.push(message),
+      delayedResult: release.promise,
+    });
+    try {
+      const { core, dataRoot, memberAgent, writeSummary, endSession } = await openPersonSession(
+        stub,
+        received
+      );
+      const requestId = randomUUID();
+      const input: Issue = {
+        workspaceId,
+        key: writeSummary.key,
+        version: writeSummary.version,
+        bindingRevision: writeSummary.bindingRevision,
+        arguments: { message: 'delayed' },
+        requestId,
+      };
+      const send = () => memberAgent.call('action.call', input, requestId);
+      const asked = await expectRefused(send(), 'approval_required');
+      const { details } = asked.answer as {
+        details: { approvalRequestId: string; threadId: string; turnId: string };
+      };
+      const decision = core.call(
+        'approval.respond',
+        { workspaceId, ...details, decision: 'granted' },
+        member.session
+      );
+      try {
+        await expect.poll(() => received.includes('delayed'), { timeout: 10_000 }).toBe(true);
+        expect(await endSession()).toBe('ended');
+      } finally {
+        release.resolve();
+        ok(await decision);
+      }
+      const refused = await expectRefused(send(), 'outcome_unknown');
+      expect(refused.answer).toMatchObject({
+        details: { status: 'login-required', outcome: 'unknown', renewer: null },
+      });
+      expect(JSON.stringify(refused.answer).includes('delayed')).toBe(false);
+      expect(received).toEqual(['before', 'delayed']);
+      await core.stop();
+      try {
+        const gate = await getGate(
+          dataRoot,
+          await workspaceTarget(dataRoot, workspaceId, { access: 'read' }),
+          details.approvalRequestId,
+          {
+            actorId: member.userId,
+            actorAuthority: {
+              isDeploymentAdministrator: false,
+              policyPermits: true,
+              policyVersionId: 'current',
+            },
+          }
+        );
+        expect(gate).toMatchObject({ claim: 'finished', disposition: 'approved-executed' });
+        const receipt = await findActionReceiptOffMain(
+          { scope: 'workspace', dataRoot, workspaceId },
+          requestId
+        );
+        expect(receipt).toMatchObject({
+          status: 'succeeded',
+          receipt: { result: { content: [{ type: 'text', text: 'delayed' }] } },
+        });
+      } finally {
+        await shutdownCoreStorageClient(dataRoot);
+      }
+    } finally {
+      release.resolve();
+      await stub.close();
+    }
   }, 120_000);
 });
 

@@ -1,0 +1,7 @@
+[
+  {
+    "scope": "production",
+    "file": "apps/nanocore/src/internal-agents/redaction.ts",
+    "allowedModules": []
+  }
+]

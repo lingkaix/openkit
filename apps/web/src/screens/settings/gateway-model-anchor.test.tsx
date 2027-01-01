@@ -121,6 +121,7 @@ function gatewayRead(revisionId: string, document: Record<string, unknown>) {
   return {
     key: GATEWAY_KEY,
     targetGeneration: GEN,
+    readSet: { expectedRevision: revisionId, targetGeneration: GEN, dependencies: [] },
     currentRevisionId: revisionId,
     selectedRevision: {
       key: GATEWAY_KEY,
@@ -189,4 +190,13 @@ it('withholds Save when a reloaded source has transcription without routes', asy
   await user.click(screen.getByRole('button', { name: 'Reload source revision' }));
   expect(await screen.findByText(/Authored source is invalid/)).toBeVisible();
   expect(screen.queryByRole('button', save)).not.toBeInTheDocument();
+
+  // Paired control: reloading the same source shape with a valid route re-enables Save.
+  source = gatewayRead('sha256:3333333333333333333333333333333333333333333333333333333333333333', {
+    schemaVersion: 1,
+    requiredFeatures: ['openkit.gateway-routing.v1'],
+    transcription: { routes: [voice] },
+  });
+  await user.click(screen.getByRole('button', { name: 'Try again' }));
+  expect(await screen.findByRole('button', save)).toBeEnabled();
 });

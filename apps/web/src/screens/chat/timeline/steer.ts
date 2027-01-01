@@ -1,5 +1,5 @@
 import type { TimelineItem } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
+import type { SteerLiveMode } from '../../../primitives/steer-context';
 import { lintCopyText, timelineCopy } from './copy';
 
 /**
@@ -9,8 +9,7 @@ import { lintCopyText, timelineCopy } from './copy';
 export const steerCopy = {
   sending: 'Sending',
   steer: 'Steer',
-  keepDraft: 'Keep draft',
-  check: 'Check',
+  check: 'Look again',
   retry: 'Retry',
   clearExtras: 'Remove extra choices',
   consequence:
@@ -32,20 +31,6 @@ export const steerCopy = {
 
 export type SteerDeliveryState = 'sending' | 'accepted' | 'not-delivered' | 'unknown';
 
-/** A command result that has no timeline receipt yet. */
-export interface SteerFailureView {
-  kind: 'not-delivered' | 'unknown';
-  reason: string | null;
-  replay: SteerReplay;
-}
-
-/** Exact target, text, and request identifier for Check or Retry. */
-export interface SteerReplay {
-  turnId: string;
-  requestId: string;
-  text: string;
-}
-
 /** Receipt joined onto one user message by the timeline read. */
 export interface SteerReceiptView {
   requestId: string;
@@ -56,13 +41,6 @@ export interface SteerReceiptView {
   /** Exact text when the read included the complete message. Null when only a preview is present. */
   text: string | null;
   turnId: string;
-}
-
-export interface SteerLiveMode {
-  mode: 'steer' | 'keep-draft';
-  turnId: string;
-  consequence: string;
-  actionLabel: string;
 }
 
 const KNOWN_REASONS: Record<string, string> = {
@@ -163,37 +141,7 @@ export function composerLiveMode(input: {
     mode: 'keep-draft',
     turnId: input.runningTurnId,
     consequence: refused ? timelineCopy.keepDraft : steerCopy.unqualified,
-    actionLabel: steerCopy.keepDraft,
   };
-}
-
-/** Check and Retry only when the exact text is still in the read. */
-export function steerReplayFrom(receipt: SteerReceiptView): SteerReplay | null {
-  if (!receipt.text) return null;
-  if (receipt.state !== 'not-delivered' && receipt.state !== 'unknown') return null;
-  return { turnId: receipt.turnId, requestId: receipt.requestId, text: receipt.text };
-}
-
-/** A transport loss or an unproved outcome is unknown. A definite refusal is not delivered. */
-export function classifySteerError(error: unknown): 'not-delivered' | 'unknown' {
-  // `recovery_required`: the note may have been sent, and Core holds no complete record of its end.
-  if (
-    error instanceof ApiCallError &&
-    (error.code === 'steer_outcome_unknown' || error.code === 'recovery_required')
-  )
-    return 'unknown';
-  if (error instanceof ApiCallError) {
-    if (error.status === 0 || error.status === 408 || error.status === 504 || error.status >= 500) {
-      return 'unknown';
-    }
-    return 'not-delivered';
-  }
-  return 'unknown';
-}
-
-export function steerErrorCode(error: unknown): string | null {
-  if (error instanceof ApiCallError && error.code) return error.code;
-  return null;
 }
 
 function messageText(item: TimelineItem): string | null {
@@ -249,16 +197,4 @@ export function steerReceiptsFromWindows(
     }
   }
   return map;
-}
-
-/** True when this request already has a timeline receipt, so the banner is not a second source. */
-export function receiptCoversRequest(
-  receipts: ReadonlyMap<string, SteerReceiptView>,
-  requestId: string | undefined
-): boolean {
-  if (!requestId) return false;
-  for (const receipt of receipts.values()) {
-    if (receipt.requestId === requestId) return true;
-  }
-  return false;
 }

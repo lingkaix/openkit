@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  type ConfigReadSetLike,
   ConfigurationCandidateArtifactSchema,
   selectReviewedWriteReadSet,
 } from '@openkit/app-api-schemas';
@@ -176,34 +175,21 @@ async function applyStanding(
   text: string,
   reason: string
 ) {
-  const current = (await client.operations['config.read']({ key })) as {
-    readonly currentRevisionId: string | null;
-    readonly targetGeneration: string;
-    readonly readSet?: ConfigReadSetLike;
-  };
-  let expectedReadSet = current.readSet;
-  if (current.readSet) {
-    const checked = (await client.operations['config.validate']({
-      key,
-      expectedRevisionId: current.currentRevisionId,
-      text,
-      remove: false,
-    })) as {
-      readonly currentReadSet?: ConfigReadSetLike;
-      readonly readSet?: ConfigReadSetLike;
-    };
-    expectedReadSet = selectReviewedWriteReadSet(current.readSet, checked);
-  }
-  return client.operations['config.apply']({
+  const current = await client.operations['config.read']({ key });
+  const checked = await client.operations['config.validate']({
     key,
     expectedRevisionId: current.currentRevisionId,
-    targetGeneration: current.targetGeneration,
-    ...(expectedReadSet ? { expectedReadSet } : {}),
+    text,
+    remove: false,
+  });
+  return client.operations['config.apply']({
+    key,
+    expectedReadSet: selectReviewedWriteReadSet(current.readSet, checked),
     text,
     remove: false,
     reason,
     requestId: randomUUID(),
-  } as Parameters<(typeof client.operations)['config.apply']>[0]);
+  });
 }
 
 afterEach(async () => {

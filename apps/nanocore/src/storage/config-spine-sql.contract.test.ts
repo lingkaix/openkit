@@ -1,7 +1,7 @@
 import type { ConfigEntityKey, ProviderConfigV2 } from '@openkit/config-schema';
-import type { ActorRef } from '@openkit/protocol';
+import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   providerKindDescriptor,
   serverRuntimeKindDescriptor,
@@ -77,12 +77,12 @@ describe('S2 unified config_revisions / config_heads SQL spine', () => {
 
     const revA1 = publishConfigRevisionInTx(tx, providerKindDescriptor, {
       key: keyA,
-      expectedRevisionId: null,
+      expectedReadSet: { expectedRevision: null, targetGeneration: 'dep_1', dependencies: [] },
+      resolvedDependencies: [],
       document: PROVIDER_A,
       proposer: ADMIN,
       reason: 'Create A',
-      decisionId: 'dec_1',
-      auditEventId: 'aud_1',
+      recordDecision: () => ({ decisionId: 'dec_1', auditEventId: 'aud_1' }),
       publishedAt: '2026-12-28T01:00:00.000Z',
       targetGeneration: 'dep_1',
       requestKey: 'req_a1',
@@ -93,12 +93,12 @@ describe('S2 unified config_revisions / config_heads SQL spine', () => {
     // Independent Provider B creates cleanly without referencing A.
     const revB1 = publishConfigRevisionInTx(tx, providerKindDescriptor, {
       key: keyB,
-      expectedRevisionId: null,
+      expectedReadSet: { expectedRevision: null, targetGeneration: 'dep_1', dependencies: [] },
+      resolvedDependencies: [],
       document: PROVIDER_B,
       proposer: ADMIN,
       reason: 'Create B',
-      decisionId: 'dec_2',
-      auditEventId: 'aud_2',
+      recordDecision: () => ({ decisionId: 'dec_2', auditEventId: 'aud_2' }),
       publishedAt: '2026-12-28T01:01:00.000Z',
       targetGeneration: 'dep_1',
       requestKey: 'req_b1',
@@ -109,26 +109,34 @@ describe('S2 unified config_revisions / config_heads SQL spine', () => {
     // Exact replay by request_key returns original revision even after expected head moved.
     const revA2 = publishConfigRevisionInTx(tx, providerKindDescriptor, {
       key: keyA,
-      expectedRevisionId: revA1.revision.revisionId,
+      expectedReadSet: {
+        expectedRevision: revA1.revision.revisionId,
+        targetGeneration: 'dep_1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       document: { ...PROVIDER_A, displayName: 'OpenAI A v2' },
       proposer: ADMIN,
       reason: 'Update A',
-      decisionId: 'dec_3',
-      auditEventId: 'aud_3',
+      recordDecision: () => ({ decisionId: 'dec_3', auditEventId: 'aud_3' }),
       publishedAt: '2026-12-28T01:02:00.000Z',
       targetGeneration: 'dep_1',
       requestKey: 'req_a2',
       inputHash: 'hash_a2',
     });
 
+    const recordDecision = vi.fn(() => ({
+      decisionId: 'dec_unexpected',
+      auditEventId: 'aud_unexpected',
+    }));
     const replayA1 = publishConfigRevisionInTx(tx, providerKindDescriptor, {
       key: keyA,
-      expectedRevisionId: null,
+      expectedReadSet: { expectedRevision: null, targetGeneration: 'dep_1', dependencies: [] },
+      resolvedDependencies: [],
       document: PROVIDER_A,
       proposer: ADMIN,
       reason: 'Create A',
-      decisionId: 'dec_replay',
-      auditEventId: 'aud_replay',
+      recordDecision,
       publishedAt: '2026-12-28T01:03:00.000Z',
       targetGeneration: 'dep_1',
       requestKey: 'req_a1',
@@ -141,28 +149,46 @@ describe('S2 unified config_revisions / config_heads SQL spine', () => {
     expect(() =>
       publishConfigRevisionInTx(tx, providerKindDescriptor, {
         key: keyA,
-        expectedRevisionId: revA1.revision.revisionId,
+        expectedReadSet: {
+          expectedRevision: revA1.revision.revisionId,
+          targetGeneration: 'dep_1',
+          dependencies: [],
+        },
+        resolvedDependencies: [],
         document: { ...PROVIDER_A, displayName: 'Stale write' },
         proposer: ADMIN,
         reason: 'Stale',
-        decisionId: 'dec_stale',
-        auditEventId: 'aud_stale',
+        recordDecision,
         publishedAt: '2026-12-28T01:04:00.000Z',
         targetGeneration: 'dep_1',
         requestKey: 'req_stale',
         inputHash: 'hash_stale',
       })
-    ).toThrow(/Expected revision/i);
+    ).toThrow(
+      expect.objectContaining({
+        name: 'StorageOperationRefusalError',
+        code: 'conflict',
+        status: 409,
+        diagnostic: { owner: 'Entry', check: 'config-expected-revision-stale', stage: 'execute' },
+      })
+    );
+    expect(readConfigHeadInTx(tx, providerKindDescriptor, keyA)?.revisionId).toBe(
+      revA2.revision.revisionId
+    );
 
     // A -> B -> A gets a NEW revision ID while keeping A's canonical content digest.
     const revA3 = publishConfigRevisionInTx(tx, providerKindDescriptor, {
       key: keyA,
-      expectedRevisionId: revA2.revision.revisionId,
+      expectedReadSet: {
+        expectedRevision: revA2.revision.revisionId,
+        targetGeneration: 'dep_1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       document: PROVIDER_A,
       proposer: ADMIN,
       reason: 'Rollback to A1',
-      decisionId: 'dec_4',
-      auditEventId: 'aud_4',
+      recordDecision: () => ({ decisionId: 'dec_4', auditEventId: 'aud_4' }),
       publishedAt: '2026-12-28T01:05:00.000Z',
       targetGeneration: 'dep_1',
       requestKey: 'req_a3',
@@ -175,13 +201,17 @@ describe('S2 unified config_revisions / config_heads SQL spine', () => {
     // Remove publishes removed = 1 tombstone; recreating with null expectedRevisionId fails; exact removal revision succeeds!
     const removedA = publishConfigRevisionInTx(tx, providerKindDescriptor, {
       key: keyA,
-      expectedRevisionId: revA3.revision.revisionId,
+      expectedReadSet: {
+        expectedRevision: revA3.revision.revisionId,
+        targetGeneration: 'dep_1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       document: null,
       remove: true,
       proposer: ADMIN,
       reason: 'Remove A',
-      decisionId: 'dec_5',
-      auditEventId: 'aud_5',
+      recordDecision: () => ({ decisionId: 'dec_5', auditEventId: 'aud_5' }),
       publishedAt: '2026-12-28T01:06:00.000Z',
       targetGeneration: 'dep_1',
       requestKey: 'req_a4',
@@ -192,27 +222,42 @@ describe('S2 unified config_revisions / config_heads SQL spine', () => {
     expect(() =>
       publishConfigRevisionInTx(tx, providerKindDescriptor, {
         key: keyA,
-        expectedRevisionId: null,
+        expectedReadSet: { expectedRevision: null, targetGeneration: 'dep_1', dependencies: [] },
+        resolvedDependencies: [],
         document: PROVIDER_A,
         proposer: ADMIN,
         reason: 'Stale recreate',
-        decisionId: 'dec_6',
-        auditEventId: 'aud_6',
+        recordDecision,
         publishedAt: '2026-12-28T01:07:00.000Z',
         targetGeneration: 'dep_1',
         requestKey: 'req_a5',
         inputHash: 'hash_a5',
       })
-    ).toThrow(/already exists/i);
+    ).toThrow(
+      expect.objectContaining({
+        name: 'StorageOperationRefusalError',
+        code: 'conflict',
+        status: 409,
+        diagnostic: { owner: 'Entry', check: 'config-expected-revision-stale', stage: 'execute' },
+      })
+    );
+    expect(readConfigHeadInTx(tx, providerKindDescriptor, keyA)?.revisionId).toBe(
+      removedA.revision.revisionId
+    );
 
+    expect(recordDecision).not.toHaveBeenCalled();
     const recreatedA = publishConfigRevisionInTx(tx, providerKindDescriptor, {
       key: keyA,
-      expectedRevisionId: removedA.revision.revisionId,
+      expectedReadSet: {
+        expectedRevision: removedA.revision.revisionId,
+        targetGeneration: 'dep_1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
       document: PROVIDER_A,
       proposer: ADMIN,
       reason: 'Recreate A',
-      decisionId: 'dec_7',
-      auditEventId: 'aud_7',
+      recordDecision: () => ({ decisionId: 'dec_7', auditEventId: 'aud_7' }),
       publishedAt: '2026-12-28T01:08:00.000Z',
       targetGeneration: 'dep_1',
       requestKey: 'req_a6',
@@ -223,6 +268,66 @@ describe('S2 unified config_revisions / config_heads SQL spine', () => {
     expect(
       findConfigRevisionByRequestKeyInTx(tx, providerKindDescriptor, keyA, 'req_a4')?.removed
     ).toBe(true);
+  });
+
+  it('replays a removal but refuses to remove its tombstone as a new edit', () => {
+    const tx = makeDb('server');
+    const key = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: PROVIDER_A.id,
+    } as const;
+    const initial = initializeConfigRevisionInTx(tx, providerKindDescriptor, {
+      key,
+      origin: 'shipped-defaults',
+      document: PROVIDER_A,
+      auditEventId: 'aud_init',
+      publishedAt: '2026-12-28T00:00:00.000Z',
+      targetGeneration: 'dep_1',
+    });
+    const recordDecision = vi.fn(() => ({
+      decisionId: allocateEntityId('pd'),
+      auditEventId: allocateEntityId('aud'),
+    }));
+    const removal = {
+      key,
+      expectedReadSet: {
+        expectedRevision: initial.revisionId,
+        targetGeneration: 'dep_1',
+        dependencies: [],
+      },
+      resolvedDependencies: [],
+      document: null,
+      remove: true,
+      proposer: ADMIN,
+      reason: 'Remove provider',
+      recordDecision,
+      publishedAt: '2026-12-28T01:00:00.000Z',
+      targetGeneration: 'dep_1',
+      requestKey: 'remove',
+      inputHash: 'hash_remove',
+    };
+    const removed = publishConfigRevisionInTx(tx, providerKindDescriptor, removal);
+    expect(publishConfigRevisionInTx(tx, providerKindDescriptor, removal)).toEqual({
+      ...removed,
+      replayed: true,
+    });
+    expect(() =>
+      publishConfigRevisionInTx(tx, providerKindDescriptor, {
+        ...removal,
+        expectedReadSet: {
+          ...removal.expectedReadSet,
+          expectedRevision: removed.revision.revisionId,
+        },
+        requestKey: 'remove_again',
+        inputHash: 'hash_remove_again',
+      })
+    ).toThrow(expect.objectContaining({ code: 'config_revision_conflict' }));
+    expect(recordDecision).toHaveBeenCalledTimes(1);
+    expect(readConfigHeadInTx(tx, providerKindDescriptor, key)?.revisionId).toBe(
+      removed.revision.revisionId
+    );
   });
 
   it('refuses removal of mandatory singletons and enforces immutability triggers + Turn refs', () => {
@@ -245,13 +350,17 @@ describe('S2 unified config_revisions / config_heads SQL spine', () => {
     expect(() =>
       publishConfigRevisionInTx(serverTx, serverRuntimeKindDescriptor, {
         key: srKey,
-        expectedRevisionId: init.revisionId,
+        expectedReadSet: {
+          expectedRevision: init.revisionId,
+          targetGeneration: 'dep_1',
+          dependencies: [],
+        },
+        resolvedDependencies: [],
         document: null,
         remove: true,
         proposer: ADMIN,
         reason: 'Illegal delete',
-        decisionId: 'dec_bad',
-        auditEventId: 'aud_bad',
+        recordDecision: () => ({ decisionId: 'dec_bad', auditEventId: 'aud_bad' }),
         publishedAt: '2026-12-28T00:01:00.000Z',
         targetGeneration: 'dep_1',
         requestKey: 'req_bad',

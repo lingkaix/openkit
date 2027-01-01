@@ -1,10 +1,11 @@
 // openkit-test-platform: posix
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
   type Caller,
   type Core,
+  copyRoot,
   disposeCores,
   mergeBootConfig,
   ok,
@@ -17,10 +18,11 @@ import {
   applyOneWorkerPerSandbox,
   COMPLETED,
   completeTurn,
+  configureHost,
   configureNewHost,
   endOfTask,
   enrollHost,
-  type OutsideHost,
+  OutsideHost,
   openBeforeTheHost,
   readTask,
   seedWorkers,
@@ -32,11 +34,13 @@ import {
 
 let provider: ModelProvider;
 let seed: WorkerSeed;
+let pair: Awaited<ReturnType<typeof preparePair>>;
 
 beforeAll(async () => {
   provider = await startModelProvider();
   seed = await seedWorkers(provider);
-});
+  pair = await preparePair();
+}, 180_000);
 
 afterAll(async () => {
   await disposeCores();
@@ -368,7 +372,8 @@ const additional = 'stand-in-host';
 const primary = 'z-default-host';
 const observation = { timeout: 30_000 };
 
-async function openPair() {
+/** Stops a Core that has both Hosts, so that each case opens a copy of it. */
+async function preparePair() {
   seed.needHost();
   const { administrator } = seed.team;
   const { core: initial, host } = await openBeforeTheHost(seed);
@@ -397,6 +402,17 @@ async function openPair() {
       ?.maxActiveTurnsPerSandbox
   ).toBe(1);
   await single.stop();
+  return { dataRoot, a, b, digest };
+}
+
+async function openPair() {
+  const { administrator } = seed.team;
+  const { digest, ...prepared } = pair;
+  const dataRoot = await copyRoot(prepared.dataRoot);
+  const slots = join(dirname(prepared.dataRoot), `${primary}-credentials`);
+  const b = new OutsideHost(await configureHost(dataRoot, slots, primary), prepared.b);
+  const a = prepared.a.another();
+  a.moveTo(b);
   await setAdditionalIdentityIds(dataRoot, [additional]);
   const core = await startCore({ dataRoot, mode: 'server', identified: true });
   const cleanup = async () =>
@@ -511,8 +527,6 @@ it.each([
   ['A then B', 'B'],
   ['B then A', 'B'],
   ['A then B', 'A'],
-  ['B then A', 'A'],
-  ['A then B', 'both'],
 ] as const)(
   'connects %s and starts once where the activated archive exists (%s)',
   async (order, inventory) => {

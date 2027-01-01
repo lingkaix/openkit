@@ -23,7 +23,7 @@ export async function parseJsonResponse<TSchema extends z.ZodType>(
     const parsedError = ApiErrorSchema.safeParse(body);
 
     if (parsedError.success) {
-      throw new ApiCallError(response.status, parsedError.data.message, {
+      const error = new ApiCallError(response.status, parsedError.data.message, {
         code: parsedError.data.code,
         details: parsedError.data.details,
         ...(parsedError.data.path === undefined ? {} : { path: parsedError.data.path }),
@@ -32,6 +32,9 @@ export async function parseJsonResponse<TSchema extends z.ZodType>(
           : { requestId: parsedError.data.requestId }),
         ...retryAfterField,
       });
+      // Like Error.message, keep server text out of enumerable fields.
+      Object.defineProperty(error, 'coreMessage', { value: error.message });
+      throw error;
     }
 
     const betterAuthCode = jsonBetterAuthCode(body);
@@ -81,6 +84,9 @@ async function parseResponseBody(response: Response): Promise<unknown> {
 /** Today's incomplete server sign-up refusal. Better Auth sends it without a protocol envelope. */
 const SERVER_BOOTSTRAP_INCOMPLETE_MESSAGE = 'Server bootstrap is incomplete.';
 
+/** The one disabled-account sentence Core already returns after a right password. */
+const USER_DISABLED_MESSAGE = 'User is disabled.';
+
 /**
  * Builds a useful generic HTTP error message.
  *
@@ -98,6 +104,10 @@ function fallbackHttpErrorMessage(response: Response, body: unknown): string {
 
   if (jsonMessage(body) === SERVER_BOOTSTRAP_INCOMPLETE_MESSAGE) {
     return SERVER_BOOTSTRAP_INCOMPLETE_MESSAGE;
+  }
+
+  if (jsonMessage(body) === USER_DISABLED_MESSAGE) {
+    return USER_DISABLED_MESSAGE;
   }
 
   return `HTTP ${response.status}`;

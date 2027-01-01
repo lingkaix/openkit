@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
+import { deniedCommands } from '../../test/observed-commands';
 
 const KEY = 'dGVzdC1vbmx5LW1hc3Rlci1rZXktbXVzdC1ub3QtbGVhaw==';
 const POISON = 'okt_FAKE_ce9b';
@@ -134,16 +135,16 @@ describe('Vault administration', () => {
         );
         await act(() => queryClient.invalidateQueries({ queryKey: ['settings', 'vault-admin'] }));
       } else if (action === 'unlock') {
-        vi.mocked(client.operations['vault.unlock']).mockRejectedValueOnce(
-          new ApiCallError(403, KEY)
+        vi.mocked(client.operations['vault.unlock']).mockImplementationOnce(
+          deniedCommands(queryClient, new ApiCallError(403, KEY))['vault.unlock']
         );
         vi.mocked(client.operations['vault.status']).mockRejectedValueOnce(
           new ApiCallError(403, KEY)
         );
         await unlock();
       } else {
-        vi.mocked(client.operations['vault.lock']).mockRejectedValueOnce(
-          new ApiCallError(403, POISON)
+        vi.mocked(client.operations['vault.lock']).mockImplementationOnce(
+          deniedCommands(queryClient, new ApiCallError(403, POISON))['vault.lock']
         );
         vi.mocked(client.operations['vault.status']).mockRejectedValueOnce(
           new ApiCallError(403, POISON)

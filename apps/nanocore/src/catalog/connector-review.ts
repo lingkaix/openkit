@@ -61,11 +61,12 @@ export function readSupplyPolicy(dataRoot: string): ReturnType<ReviewSupplyPolic
 }
 
 function currentPolicy(dataRoot: string) {
-  const compiled = resolveAdmittedPolicySnapshot(dataRoot)?.serverPolicy;
-  if (!compiled || compiled.invalidError)
+  const snapshot = resolveAdmittedPolicySnapshot(dataRoot);
+  if (!snapshot?.headRevisionId)
     throw new OperationError('policy_admission_unavailable', 'Current Policy is unavailable.', 503);
-  const document = readAdmittedPolicyDocument({ dataRoot }, compiled.document);
+  const document = readAdmittedPolicyDocument({ dataRoot });
   return {
+    revisionId: snapshot.headRevisionId,
     writes: admittedPolicyWrites({ dataRoot }),
     restrictions: selectActionRestrictions(document, Date.now()),
   };
@@ -154,6 +155,7 @@ export async function reviewConnectorProposal(
       )
     : [];
   const policy = await readSupplyPolicy(dataRoot);
+  if (policy.revisionId !== catalog.readSet.dependencies[0]?.revisionId) throw conflict();
   const { current, entry, versions, hold } = reviewSwitch(
     catalog,
     entryId,
@@ -176,6 +178,7 @@ export async function reviewConnectorProposal(
     declaration,
     endpoint,
     catalogRevision: catalog.revision,
+    readSet: catalog.readSet,
     policyWrites: policy.writes,
     currentSelection:
       current && binding?.enabled && selected
@@ -215,18 +218,12 @@ export async function requireConnectorReview(
     | OperationInput<'administration.connector-stage'>
     | OperationInput<'administration.connector-select'>
 ) {
-  if (
-    input.catalogScope.kind !== 'server' ||
-    !input.expectedProposalDigest ||
-    input.expectedPolicyWrites === undefined
-  )
-    throw conflict();
+  if (input.catalogScope.kind !== 'server' || !input.expectedProposalDigest) throw conflict();
   const catalog = await readServerCatalogOffMain(dataRoot, context.caller, context.signal, {
     confirmedTargetKinds: ['connector'],
   });
-  if (catalog.revision !== input.expectedRevision) throw conflict();
   const policy = await readSupplyPolicy(dataRoot);
-  if (input.expectedPolicyWrites !== policy.writes) throw conflict();
+  if (policy.revisionId !== catalog.readSet.dependencies[0]?.revisionId) throw conflict();
   if ('declaration' in input) {
     if (!input.proposedEndpoint) throw conflict();
     const checked = checkConnectorProposal({

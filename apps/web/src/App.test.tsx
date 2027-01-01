@@ -6,6 +6,7 @@ import { generatePath, MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from './app/core-client';
 import { isSurfaceLive } from './app/flags';
+import { AppProviders } from './app/providers';
 import { AppRoutes } from './app/routes';
 import { SURFACES } from './app/surfaces';
 import { useThemeStore } from './app/theme-store';
@@ -37,6 +38,10 @@ function makeClient(
       meta: metaOk ? vi.fn().mockResolvedValue({}) : vi.fn().mockRejectedValue(new Error('down')),
     },
     operations: {
+      'caller.read': vi.fn().mockResolvedValue({
+        userId: USER,
+        credential: { kind: 'session', scope: null },
+      }),
       'credential.list': vi.fn().mockRejectedValue(
         new ApiCallError(403, 'Server-admin authority is required.', {
           code: 'forbidden',
@@ -72,7 +77,7 @@ function makeClient(
             workspace,
             isOwner: true,
             membershipRevision: 1,
-            ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+            ownerUserId: USER,
             registryRevision: 1,
           })),
         })
@@ -84,7 +89,7 @@ function makeClient(
               workspace,
               isOwner: true,
               membershipRevision: 1,
-              ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+              ownerUserId: USER,
               registryRevision: 1,
             })),
           })
@@ -234,10 +239,6 @@ describe('app shell — published destinations (DESIGN.md §§3.1, 11)', () => {
       },
       operations: {
         ...base.operations,
-        'caller.read': async () => ({
-          userId: USER,
-          credential: { kind: 'session', scope: null },
-        }),
         'credential.list': async () => ({
           items: admin ? [owned] : [],
           canManageServerCredentials: admin,
@@ -294,6 +295,31 @@ describe('app shell — published destinations (DESIGN.md §§3.1, 11)', () => {
   it('renders a not-found page for an unknown route', async () => {
     await renderAt('/nope');
     expect(screen.getByText(/doesn't exist/i)).toBeInTheDocument();
+  });
+
+  it.each([
+    '/attention',
+    '/chat',
+    '/chat/w-1/t-1',
+    '/tasks/w-1/t-1',
+    '/goals/w-1/t-1',
+    '/goals/w-1/t-1/artifacts/a-1',
+  ])('shows Not found at the retired address %s without redirecting', async (path) => {
+    // Use the browser router so the route and the address bar agree on entry.
+    const previous = { url: window.location.href, state: window.history.state };
+    window.history.replaceState(null, '', path);
+    try {
+      render(
+        <AppProviders client={destinationClient(path)}>
+          <AppRoutes />
+        </AppProviders>
+      );
+      const main = within(await screen.findByRole('main', { name: 'Workspace' }));
+      expect(window.location.href).toBe(new URL(path, previous.url).href);
+      expect(main.getByRole('heading', { name: 'Not found' })).toBeVisible();
+    } finally {
+      window.history.replaceState(previous.state, '', previous.url);
+    }
   });
 });
 
@@ -441,7 +467,11 @@ describe('app shell — build-tier gating (DESIGN.md §11)', () => {
     expect(screen.getByRole('button', { name: 'General' })).toHaveAttribute('aria-current', 'page');
 
     await user.click(screen.getByRole('button', { name: 'Authoritative Workspace' }));
-    await user.click(await screen.findByRole('menuitem', { name: 'Other Workspace' }));
+    await user.click(
+      await screen.findByRole('menuitem', {
+        name: 'Other Workspace (ws_00000000-0000-71f5-922f-6fd42f52f580)',
+      })
+    );
     expect(useWorkspaceStore.getState().currentWorkspaceId).toBe(
       'ws_00000000-0000-71f5-922f-6fd42f52f580'
     );

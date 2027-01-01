@@ -78,6 +78,15 @@ function parameters(platform = 'linux/arm64') {
       configuration: {
         expectedRevision: revision,
         targetGeneration: `sha256:${'9'.repeat(64)}`,
+        dependencies: [
+          {
+            kind: 'agent-logical-model',
+            target: 'worker',
+            status: 'resolved',
+            revisionId: revision,
+            digest: revision,
+          },
+        ],
       },
       target: { kind: 'agent', agentId: 'worker' },
       replaceNow: null,
@@ -596,6 +605,12 @@ for (const [name, change] of [
     'changed configuration baseline',
     (body) => {
       body.configuration.expectedRevision = indexDigest;
+    },
+  ],
+  [
+    'changed configuration dependency',
+    (body) => {
+      body.configuration.dependencies[0].revisionId = indexDigest;
     },
   ],
   [

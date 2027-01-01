@@ -1,7 +1,7 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { allocateEntityId } from '@openkit/protocol';
 import Database from 'better-sqlite3';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -24,7 +24,14 @@ import {
   startModelProvider,
 } from '../test-support/model-provider-stub.js';
 import { openOperator, placeVaultKey } from '../test-support/stored-credentials.js';
-import { createVaultReferenceOffMain } from '../vault/vault-storage.js';
+import { claimVaultValue, recordVaultUseDeliveredOffMain } from '../vault/vault-claim.js';
+import {
+  createVaultReferenceOffMain,
+  getVaultGrantOffMain,
+  inspectSession,
+  invalidateSession,
+  readVaultItem,
+} from '../vault/vault-storage.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { restoreDataRootBackup } from '../workspace/data-root-restore.js';
 import { shutdownCoreStorageClient } from './core-write-entry.js';
@@ -450,4 +457,91 @@ it('requires one administrator confirmation of this restore before using an envi
   await response.arrayBuffer();
   expect(provider.requests.length).toBeGreaterThan(0);
   await live.stop();
+});
+
+it('keeps the first proved session end across whole restore and refuses a contradictory same-version identity', async () => {
+  const dataRoot = await copyRoot(team.dataRoot);
+  const core = await startCore({ dataRoot, mode: 'server', identified: true });
+  const operator = await openOperator(core, team.administrator);
+  const referenceId = ok(
+    await core.call(
+      'vault.server-mcp-secret-create',
+      { material: randomUUID(), destinations: ['https://session.example.test'] },
+      operator
+    )
+  ).referenceId;
+  const grantId = ok(
+    await core.call(
+      'vault.server-mcp-grant-create',
+      { referenceId, destination: 'https://session.example.test' },
+      operator
+    )
+  ).grantId;
+  // Restore the older copy of exactly this version, taken before rejection.
+  const id = ok(await core.call('backup.create', {}, team.administrator.session)).backupId;
+  const backup = join(`${dataRoot}.backups`, id);
+  await core.stop();
+  const owner = { ownerScope: 'server' } as const;
+  const vault = createVaultUnlockState({ dataRoot });
+  const keyPath = join(dirname(team.dataRoot), 'vault-key');
+  await vault.unlock({ keyFilePath: keyPath });
+  const capabilityCallId = allocateEntityId('cap');
+  const claimed = await claimVaultValue({
+    dataRoot,
+    backend: vault.backend(),
+    owner,
+    referenceId,
+    resolvingPath: 'grant',
+    grantId,
+    injectionPath: 'gateway-only',
+    destination: 'https://session.example.test',
+    capabilityCallId,
+  });
+  await recordVaultUseDeliveredOffMain(
+    dataRoot,
+    { ownerScope: 'server' },
+    { useIds: [claimed.use.useId] }
+  );
+  expect(
+    await invalidateSession(dataRoot, {
+      owner,
+      referenceId,
+      materialVersion: claimed.use.materialVersion!,
+      grantId,
+      capabilityCallId,
+      useId: claimed.use.useId,
+    })
+  ).toBe('ended');
+  const grant = await getVaultGrantOffMain(dataRoot, owner, grantId);
+  expect((await inspectSession(dataRoot, grant!))?.status).toBe('login-required');
+  const before = await readVaultItem(dataRoot, owner, referenceId);
+  expect(before?.session?.invalidatedAt).toEqual(expect.any(String));
+  vault.lock();
+  await shutdownCoreStorageClient(dataRoot, { drain: true });
+  await restoreDataRootBackup({ dataRoot, backupRoot: backup });
+  try {
+    // A-FLT-98 ends the grant. It cannot be used to inspect even a known lapse.
+    const restoredGrant = await getVaultGrantOffMain(dataRoot, owner, grantId);
+    expect(restoredGrant).toMatchObject({ status: 'revoked', endedReason: 'restore' });
+    expect(await inspectSession(dataRoot, restoredGrant!)).toBeNull();
+    const restored = await readVaultItem(dataRoot, owner, referenceId);
+    expect(restored?.materialVersion).toBe(before?.materialVersion);
+    expect(restored?.session?.invalidatedAt).toBe(before?.session?.invalidatedAt);
+  } finally {
+    await shutdownCoreStorageClient(dataRoot, { drain: true });
+  }
+  // Damage the replaced side only. The backup and both material versions stay intact.
+  const damaged = new Database(coreDbPath(dataRoot), { fileMustExist: true });
+  try {
+    damaged
+      .prepare(
+        'UPDATE vault_material SET verified_account=? WHERE reference_id=? AND material_version=?'
+      )
+      .run('other-account', referenceId, before!.materialVersion); // write-time-exception: Vault cannot assign a conflicting account to the same material version
+  } finally {
+    damaged.close();
+  }
+  await expect(restoreDataRootBackup({ dataRoot, backupRoot: backup })).rejects.toThrow(
+    /inconsistent vault session/i
+  );
 });

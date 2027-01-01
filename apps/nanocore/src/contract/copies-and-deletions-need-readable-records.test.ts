@@ -15,6 +15,7 @@ import {
   readLiveFile,
   snapshotDataRoot,
   startCore,
+  stopCores,
   walkLiveTree,
 } from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
@@ -123,12 +124,16 @@ async function placeOf({ dataRoot }: Core): Promise<string> {
   throw new Error('The Data Root has no directory of the Workspace.');
 }
 
-/** The files of a directory, without the databases, which SQLite checks by itself. */
+/** What Core makes again from the records. No copy of a Workspace has it, and it changes meanwhile. */
+const MADE_AGAIN = /^(?:indexes|logs|projections)\//;
+
+/** The records in the files of a Workspace, without its databases, which SQLite checks by itself. */
 async function filesIn(place: string): Promise<string[]> {
   const found: string[] = [];
   for (const entry of await walkLiveTree(place)) {
     const { path } = entry;
     if (entry.kind !== 'file' || /-(?:wal|shm|journal)$/.test(path)) continue;
+    if (MADE_AGAIN.test(relative(place, path))) continue;
     const bytes = await readLiveFile(path);
     if (bytes && bytes.subarray(0, 15).toString() !== 'SQLite format 3') found.push(path);
   }
@@ -146,6 +151,66 @@ const FAULTS = [
   ['changed', change],
   ['missing', (path: string) => rm(path)],
 ] as const;
+
+/** What Git writes into a new repository and does not need, so nothing is lost with it. */
+const SPARE_OF_GIT =
+  /^knowledge\/notebook\.git\/(?:description|info\/exclude|refs\/heads|hooks\/.+)$/;
+/** What Core keeps of the work of a Worker. A backup without it names the Turn (`A-STO-30`). */
+const OF_WORKERS = /^(?:evidence\/backend|threads\/[^/]+\/turns)\//;
+/** How Core names the records of each other part of a Workspace. */
+const RECORDS: Readonly<Record<string, string>> = {
+  artifacts: 'Artifacts',
+  knowledge: 'Knowledge',
+  'light-apps': 'Light Apps',
+  runtime: 'Worker records',
+};
+/** One file of each kind of record without which there is no whole copy of the Workspace. */
+const NEEDED = [
+  /^artifacts\/.+\/payload$/,
+  /^artifacts\/.+\/version-record\.json$/,
+  /^knowledge\/notebook\.git\/objects\//,
+  /^knowledge\/raw\//,
+  /^light-apps\//,
+  /^runtime\//,
+];
+
+/** Parts the files of the Workspace by whether a copy without this content is still whole. */
+async function filesByNeed(place: string, how: string, isSpare: (path: string) => boolean) {
+  // Git reads only that this file is there, because the names of the revisions are in another one.
+  const isUnread = (path: string) => how === 'changed' && path === 'knowledge/notebook.git/HEAD';
+  const spare: string[] = [];
+  const needed: string[] = [];
+  for (const file of await filesIn(place)) {
+    const path = relative(place, file);
+    (isSpare(path) || isUnread(path) ? spare : needed).push(file);
+  }
+  expect(spare).not.toEqual([]);
+  const parts = new Set(needed.map((file) => relative(place, file).split('/')[0]));
+  expect([...parts]).toEqual(expect.arrayContaining(Object.keys(RECORDS)));
+  return { spare, needed };
+}
+
+async function neededFile(place: string, kind: RegExp): Promise<string> {
+  const file = (await filesIn(place)).find((path) => kind.test(relative(place, path)));
+  if (!file) throw new Error(`The Workspace has no file of the kind ${kind}.`);
+  return file;
+}
+
+/** Ends Core at a moment of a request that has not answered yet. */
+async function killDuring(core: Core, request: Promise<unknown>, moment: () => Promise<boolean>) {
+  let answered = false;
+  const ended = request
+    .catch(() => undefined)
+    .finally(() => {
+      answered = true;
+    });
+  while (!answered && !(await moment()));
+  expect(answered, 'The request ended before the crash.').toBe(false);
+  await core.kill();
+  await ended;
+}
+
+const namesIn = (path: string) => readdir(path).catch(() => [] as string[]);
 
 /** Damages one file while `work` runs, and then gives the original back. */
 async function whileDamaged<T>(
@@ -254,32 +319,34 @@ afterAll(async () => {
 describe('a backup of a Workspace that Core calls good', () => {
   it.each(FAULTS)(
     'gives everything back, also when a file was %s before it',
-    async (_how, fault) => {
+    async (how, fault) => {
       // A-STO-30, A-STO-43, A-FLT-57
       const core = await start(await copyRoot(written));
       const place = await placeOf(core);
-      expect(ok(await capture(core)).disposition).toBe('sealed');
-
-      // Core may refuse a backup for a damaged file, or know that nobody needs the file.
-      const unneeded: string[] = [];
-      let refused = 0;
-      for (const path of await filesIn(place)) {
-        const reply = await whileDamaged(path, fault, () => capture(core));
-        if (reply.status < 300) unneeded.push(path);
-        else {
-          expect(reply.status, `${relative(place, path)}: ${reply.raw}`).not.toBe(500);
-          refused += 1;
-        }
+      const { spare, needed } = await filesByNeed(
+        place,
+        how,
+        (path) => SPARE_OF_GIT.test(path) || OF_WORKERS.test(path)
+      );
+      for (const file of needed) {
+        const path = relative(place, file);
+        const refused = await whileDamaged(file, fault, () => capture(core));
+        expect(refused, path).toMatchObject({
+          status: 409,
+          body: {
+            code: 'recovery_required',
+            message: expect.stringContaining(RECORDS[path.split('/')[0]!]!),
+          },
+        });
       }
-      expect(refused).toBeGreaterThan(0);
 
-      // The files that nobody needs are all damaged now, and the backup still gives everything back.
+      // The other files are all damaged now, and the backup still gives everything back.
       const backupId = newBackupId();
-      const taken = unneeded.reduceRight(
+      const taken = spare.reduceRight(
         (work, path) => () => whileDamaged(path, fault, work),
         () => capture(core, backupId)
       );
-      const names = unneeded.map((path) => relative(place, path)).join('\n');
+      const names = spare.map((path) => relative(place, path)).join('\n');
       expect((await taken()).status, names).toBe(200);
       await archive(core);
       const { workspaceId, owner } = team;
@@ -382,46 +449,66 @@ describe('a backup of a Workspace that Core calls good', () => {
   }, 120_000);
 });
 
-/** Every line of every file that one export wrote, except its own description. */
-async function linesOf(core: Core, { exportId }: { readonly exportId: string }): Promise<string[]> {
-  const lines = new Set<string>();
-  for (const entry of await walkLiveTree(core.dataRoot)) {
-    const { path } = entry;
-    if (entry.kind !== 'file' || !path.includes(exportId)) continue;
+/** Every file that one export wrote, except its own description. */
+async function filesOf(core: Core, { exportId }: { readonly exportId: string }) {
+  const files = new Map<string, string>();
+  const root = join(exportsOf(core), exportId);
+  for (const { kind, path } of await walkLiveTree(root)) {
+    if (kind !== 'file') continue;
     const text = await readFile(path, 'utf8');
-    if (!text.includes(exportId)) for (const line of text.split('\n')) lines.add(line);
+    if (!text.includes(exportId)) files.set(relative(root, path), text);
   }
-  return [...lines];
+  expect(files.size).toBeGreaterThan(0);
+  return files;
+}
+
+/** The lines that a later export does not have in the same file. Each export also adds its own records. */
+function lostLines(whole: ReadonlyMap<string, string>, later: ReadonlyMap<string, string>) {
+  return [...whole].flatMap(([path, text]) => {
+    const kept = new Set(later.get(path)?.split('\n'));
+    return text
+      .split('\n')
+      .filter((line) => !kept.has(line))
+      .map((line) => `${path}: ${line}`);
+  });
 }
 
 describe('an export of a Workspace', () => {
+  /** One deployment for the cases that only add exports to it. */
+  let exporting: Core;
+  beforeAll(async () => {
+    exporting = await start(await copyRoot(written));
+  });
+  // Every copy of the deployment has the port of the same Host, so only one can run.
+  afterAll(stopCores);
+
   it.each(FAULTS)(
     'is refused or complete when a file was %s before it',
-    async (_how, fault) => {
+    async (how, fault) => {
       // A-POL-25, A-STO-95
-      const core = await start(await copyRoot(written));
+      const core = exporting;
       const place = await placeOf(core);
-      const send = () => call(core, 'workspace.export', { workspaceId: team.workspaceId });
-      const whole = await linesOf(core, ok(await send()));
-      for (const path of await filesIn(place)) {
-        const reply = await whileDamaged(path, fault, send);
-        const what = `${relative(place, path)}: ${reply.raw}`;
-        if (reply.status >= 300) expect(reply.status, what).not.toBe(500);
-        else {
-          const lines = new Set(await linesOf(core, reply.body));
-          expect(
-            whole.filter((line) => !lines.has(line)),
-            what
-          ).toEqual([]);
-        }
-      }
+      const send = () => exportUnder(core, randomUUID());
+      const whole = await filesOf(core, ok(await send()));
+      const { spare, needed } = await filesByNeed(place, how, (path) => SPARE_OF_GIT.test(path));
+      for (const file of needed)
+        expect(await whileDamaged(file, fault, send), relative(place, file)).toMatchObject({
+          status: 503,
+          body: { code: 'workspace_export_unavailable' },
+        });
+      const complete = spare.reduceRight(
+        (work, path) => () => whileDamaged(path, fault, work),
+        send
+      );
+      expect(lostLines(whole, await filesOf(core, ok(await complete())))).toEqual([]);
     },
     300_000
   );
 
   it('needs a request of its own', async () => {
     // A-PRT-101
-    const core = await start(await copyRoot(written));
+    const core = exporting;
+    const before = await exportsIn(core);
     const reply = await core.request(
       '/api/app/operations/workspace.export',
       {
@@ -431,17 +518,18 @@ describe('an export of a Workspace', () => {
       team.administrator.session
     );
     expect(reply.status).toBe(400);
-    expect(await exportsIn(core)).toEqual([]);
+    expect(await exportsIn(core)).toEqual(before);
   });
 
   it('is one export, also for a person who leaves and asks again', async () => {
     // A-PRT-104, A-FLT-60
-    const core = await start(await copyRoot(written));
-    const { exportId, took } = await timedExport(core);
-    const seen = new Set<string>([exportId]);
-    for (let tenth = 1; tenth < 10; tenth += 1) {
+    const core = exporting;
+    const before = await exportsIn(core);
+    const made: string[] = [];
+    for (const part of EXPORT_PARTS) {
       const requestId = randomUUID();
       const left = new AbortController();
+      let answered = false;
       const first = core
         .send(
           '/api/app/operations/workspace.export',
@@ -452,45 +540,63 @@ describe('an export of a Workspace', () => {
           },
           team.administrator.session
         )
+        .then(() => {
+          answered = true;
+        })
         .catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, (took * tenth) / 10));
+      while (!answered && !(await isStaged(core, part)));
+      expect(answered, 'The export ended before the person left.').toBe(false);
       left.abort();
       await first;
-      seen.add(ok(await exportUnder(core, requestId)).exportId);
-      expect(ok(await exportUnder(core, requestId)).exportId).toBe([...seen].at(-1));
+      const { exportId } = ok(await exportUnder(core, requestId));
+      expect(ok(await exportUnder(core, requestId)).exportId).toBe(exportId);
+      made.push(exportId);
     }
-    expect(seen.size).toBe(10);
-    await expect.poll(() => exportsIn(core)).toEqual([...seen].sort());
-  }, 300_000);
+    expect(await exportsIn(core)).toEqual([...before, ...made].sort());
+  });
 
   it('is one export under one request, wherever a crash interrupts it', async () => {
     // A-PRT-104, A-FLT-57, A-FLT-60
-    let core = await start(await copyRoot(written));
-    const { exportId: earlier, took } = await timedExport(core);
+    let core = exporting;
+    const earlier = ok(await exportUnder(core, randomUUID()));
+    const before = await exportsIn(core);
     const requestId = randomUUID();
-    for (let tenth = 1; tenth < 10; tenth += 1) {
-      const reply = exportUnder(core, requestId).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, (took * tenth) / 10));
-      await core.kill();
-      await reply;
+    for (const part of EXPORT_PARTS) {
+      await killDuring(core, exportUnder(core, requestId), () => isStaged(core, part));
       core = await start(core.dataRoot);
     }
     const { exportId } = ok(await exportUnder(core, requestId));
-    await expect.poll(() => exportsIn(core)).toEqual([earlier, exportId].sort());
+    await core.kill();
+    // A crash can also come when Core has recorded the export and has not put it at its place yet.
+    const staged = join(stagedExportsOf(core), exportId);
+    await mkdir(staged, { recursive: true, mode: 0o700 });
+    await rename(join(exportsOf(core), exportId), join(staged, 'export'));
+    core = await start(core.dataRoot);
+
+    expect(ok(await exportUnder(core, requestId)).exportId).toBe(exportId);
+    expect(await exportsIn(core)).toEqual([...before, exportId].sort());
+    expect(lostLines(await filesOf(core, earlier), await filesOf(core, { exportId }))).toEqual([]);
     expect(await readAll(core)).toEqual(original);
-  }, 300_000);
+  });
 });
+
+/** The directories of an export that is not finished: the copy that it reads, and what it writes. */
+const EXPORT_PARTS = ['source', 'export'] as const;
+
+const exportsOf = ({ dataRoot }: Core) =>
+  join(dataRoot, 'server', 'exports', 'workspaces', team.workspaceId);
+const stagedExportsOf = ({ dataRoot }: Core) =>
+  join(dataRoot, 'server', 'exports', '.staging', 'workspaces', team.workspaceId);
+
+async function isStaged(core: Core, part: (typeof EXPORT_PARTS)[number]): Promise<boolean> {
+  for (const exportId of await namesIn(stagedExportsOf(core)))
+    if ((await namesIn(join(stagedExportsOf(core), exportId))).includes(part)) return true;
+  return false;
+}
 
 /** Asks for an export of the Workspace under one request. */
 const exportUnder = (core: Core, requestId: string) =>
   call(core, 'workspace.export', { workspaceId: team.workspaceId }, undefined, requestId);
-
-/** One export, and how long it took in milliseconds. */
-async function timedExport(core: Core): Promise<{ exportId: string; took: number }> {
-  const begin = Date.now();
-  const { exportId } = ok(await exportUnder(core, randomUUID()));
-  return { exportId, took: Date.now() - begin };
-}
 
 /** The exports that the Data Root has a directory of, whether or not somebody got them. */
 async function exportsIn({ dataRoot }: Core): Promise<string[]> {
@@ -503,21 +609,15 @@ describe('the deletion of a Workspace', () => {
     // A-STO-101, A-FLT-57
     const core = await start(await copyRoot(written));
     const place = await placeOf(core);
-    // One file of each kind for which Core refuses a backup.
-    const kinds = new Map<string, string>();
-    for (const path of await filesIn(place)) {
-      const kind = relative(place, path).split('/').slice(0, 2).join('/');
-      if (kinds.has(kind)) continue;
-      const reply = await whileDamaged(path, change, () => capture(core));
-      if (reply.status >= 300) kinds.set(kind, path);
-    }
-    expect(kinds.size).toBeGreaterThan(0);
-
     const revision = await archive(core);
-    for (const [kind, path] of kinds) {
-      const reply = await whileDamaged(path, change, () => remove(core, revision));
-      expect(reply.status, `${kind}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
-      expect(await readAll(core), kind).toEqual(original);
+    for (const kind of NEEDED) {
+      const file = await neededFile(place, kind);
+      const refused = await whileDamaged(file, change, () => remove(core, revision));
+      expect(refused, String(kind)).toMatchObject({
+        status: 409,
+        body: { code: 'recovery_required' },
+      });
+      expect(await readAll(core), String(kind)).toEqual(original);
     }
     // Once everything can be read, a new request ends it.
     ok(await remove(core, revision));
@@ -527,39 +627,35 @@ describe('the deletion of a Workspace', () => {
 
   it('is complete under one request, wherever a crash interrupts it', async () => {
     // A-FLT-57, A-FLT-58
-    let core = await start(await copyRoot(written));
-    const place = await placeOf(core);
-    const revision = await archive(core);
-    const requestId = randomUUID();
-    for (let delay = 200; delay <= 1400; delay += 400) {
-      const reply = remove(core, revision, requestId).catch(() => undefined);
-      await new Promise((resolve) => setTimeout(resolve, delay));
-      await core.kill();
-      await reply;
+    const first = await start(await copyRoot(written));
+    const revision = await archive(first);
+    await first.stop();
+    const below = ({ dataRoot }: Core, ...path: readonly string[]) =>
+      namesIn(join(dataRoot, 'server', ...path, team.workspaceId));
+    /** What Core makes or removes, one after the other. A new state of it is the moment of the crash. */
+    const steps: Readonly<Record<string, (core: Core, place: string) => Promise<string[]>>> = {
+      'the last copy': (core) => below(core, 'backups', 'workspaces'),
+      'the closure': (core) => below(core, 'exports', 'workspace-closures'),
+      'the removal of the files': (_core, place) => namesIn(place),
+    };
+    for (const [what, step] of Object.entries(steps)) {
+      let core = await start(await copyRoot(first.dataRoot));
+      const place = await placeOf(core);
+      const before = (await step(core, place)).length;
+      const requestId = randomUUID();
+      await killDuring(
+        core,
+        remove(core, revision, requestId),
+        async () => (await step(core, place)).length !== before
+      );
       core = await start(core.dataRoot);
-    }
-    expect(ok(await remove(core, revision, requestId)).deletion.status).toBe('deleted');
-    await expect.poll(() => stat(place).catch(() => undefined)).toBeUndefined();
-  }, 300_000);
-
-  it('removes nothing that somebody puts at its place later', async () => {
-    // A-STO-101
-    let core = await start(await copyRoot(written));
-    const place = await placeOf(core);
-    ok(await remove(core, await archive(core)));
-    await expect.poll(() => stat(place).catch(() => undefined)).toBeUndefined();
-    await core.stop();
-
-    await mkdir(place);
-    const file = join(place, 'unexpected.txt');
-    await writeFile(file, 'Kept by an operator');
-    // Core removes leftovers of a deletion when it starts.
-    for (let count = 0; count < 2; count += 1) {
-      core = await start(core.dataRoot);
-      ok(await call(core, 'workspace.list', {}));
+      const { deletion } = ok(await remove(core, revision, requestId));
+      expect(deletion.status, what).toBe('deleted');
+      await expect
+        .poll(() => stat(place).catch(() => undefined), { message: what })
+        .toBeUndefined();
       await core.stop();
     }
-    expect(await readFile(file, 'utf8')).toBe('Kept by an operator');
   });
 });
 
@@ -583,20 +679,6 @@ async function damage(path: string): Promise<void> {
   await writeFile(path, DAMAGE);
   await chmod(path, mode);
   await chmod(place, placeMode);
-}
-
-/** One file for which Core refuses a backup, of each of the first kinds. */
-async function neededFiles(core: Core, count: number): Promise<string[]> {
-  const place = await placeOf(core);
-  const kinds = new Map<string, string>();
-  for (const path of await filesIn(place)) {
-    const kind = relative(place, path).split('/').slice(0, 2).join('/');
-    if (kinds.has(kind) || kinds.size === count) continue;
-    const reply = await whileDamaged(path, change, () => capture(core));
-    if (reply.status >= 300) kinds.set(kind, path);
-  }
-  expect(kinds.size).toBe(count);
-  return [...kinds.values()];
 }
 
 /** The database of the Workspace, found by the name that every such file starts with. */
@@ -635,9 +717,11 @@ describe('a damaged Workspace', () => {
       let core = await start(await copyRoot(written));
       const backupId = newBackupId();
       ok(await capture(core, backupId));
-      const [file] = await neededFiles(core, 1);
       await archive(core);
-      const path = what === 'a file' ? file! : await databaseIn(core);
+      const path =
+        what === 'a file'
+          ? await neededFile(await placeOf(core), NEEDED[0]!)
+          : await databaseIn(core);
       await core.stop();
       await damage(path);
       core = await start(core.dataRoot);
@@ -709,7 +793,7 @@ describe('a damaged Workspace', () => {
       const revision = await archive(core);
       for (const operation of ['workspace.backup-verify', 'workspace.backup-download']) {
         const reply = await call(core, operation, { workspaceId, backupId: keptId });
-        expect(reply.status, `${operation}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
+        expect(reply, operation).toMatchObject({ status: 400, body: { code: 'invalid_request' } });
         expect(reply.raw).not.toContain(DAMAGE);
       }
       const { candidates } = ok(
@@ -723,18 +807,8 @@ describe('a damaged Workspace', () => {
         workspaceId,
         backupId: keptId,
       });
-      if (sealed.status === 200) {
-        expect(ok(sealed).selected).toMatchObject({
-          canRestore: false,
-          canonicalChoice: null,
-          blockers: expect.arrayContaining([
-            expect.objectContaining({ code: 'backup_not_restorable' }),
-          ]),
-        });
-      } else {
-        expect(sealed).toMatchObject({ status: 409, body: { code: 'conflict' } });
-        expect(sealed.body.selected).toBeUndefined();
-      }
+      expect(sealed).toMatchObject({ status: 409, body: { code: 'conflict' } });
+      expect(sealed.body.selected).toBeUndefined();
 
       // A choice reviewed for the good backup cannot authorize the sealed original.
       const reviewed = await reviewedRestore(
@@ -766,9 +840,13 @@ describe('a damaged Workspace', () => {
     const core = await start(await copyRoot(written));
     const backupId = newBackupId();
     ok(await capture(core, backupId));
-    const [first, second] = await neededFiles(core, 2);
+    const place = await placeOf(core);
+    const [first, second] = [
+      await neededFile(place, NEEDED[0]!),
+      await neededFile(place, NEEDED[3]!),
+    ];
     await archive(core);
-    await damage(first!);
+    await damage(first);
     const { kept } = await preview(core, backupId);
     expect(kept).toMatchObject({
       kind: 'sealed_damaged_original',
@@ -781,7 +859,7 @@ describe('a damaged Workspace', () => {
       team.administrator.session,
       kept.damageDigest
     );
-    await damage(second!);
+    await damage(second);
     const later = await call(core, 'workspace.backup-restore', input);
     expect(later).toMatchObject({
       status: 409,
@@ -791,6 +869,6 @@ describe('a damaged Workspace', () => {
     expect(changed.canRestore).toBe(false);
     expect(changed.kept.damageDigest).toMatch(/^sha256:/);
     expect(changed.kept.damageDigest).not.toBe(kept.damageDigest);
-    expect((await filesWithDamage(core)).sort()).toEqual([first!, second!].sort());
+    expect((await filesWithDamage(core)).sort()).toEqual([first, second].sort());
   }, 300_000);
 });

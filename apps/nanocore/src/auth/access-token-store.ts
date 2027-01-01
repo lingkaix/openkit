@@ -1,7 +1,6 @@
 import type {
   ControlAccessTokenIssuerRef,
   ControlAccessTokenPrincipalRef,
-  ControlAccessTokenRunSubject,
   OpenKitAccessTokenScope,
   OpenKitAccessTokenStatus,
 } from './access-token.js';
@@ -55,8 +54,6 @@ export interface OpenKitAccessTokenRecord {
   issuerRef: ControlAccessTokenIssuerRef | null;
   /** Actual native Integration selection; only NULL means an ordinary User token. */
   principalRef: ControlAccessTokenPrincipalRef | null;
-  /** Native run subject, never a useful Human or Integration credential. */
-  runSubject: ControlAccessTokenRunSubject | null;
   /** Token scope. */
   scope: OpenKitAccessTokenScope;
   /** Workspace ids bound to workspace-scoped tokens. */

@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { expect } from 'vitest';
 import {
   applyStandingConfig,
   type Core,
@@ -13,6 +14,7 @@ import {
 import {
   accepted,
   CANCELLED,
+  eventually,
   type OutsideHost,
   openWorkers,
   startTask,
@@ -306,4 +308,55 @@ export async function countOpenSandboxes(core: Core, { team }: WorkerSeed): Prom
     await core.call('administration.cleanup-read', {}, team.administrator.session)
   );
   return items.filter(({ source }: { source: string }) => source === 'sandbox-runtime').length;
+}
+
+/** What people read about the Workspace, the end of the one Worker with the secret, and its stop. */
+export async function readArchiveRecords(
+  core: Core,
+  { team: { workspaceId, administrator } }: WorkerSeed
+) {
+  const read = async (operation: string, input: Record<string, unknown>) =>
+    ok(await core.call(operation, input, administrator.session));
+  const { items } = await read('workspace.list', {});
+  const workspace = (items as { workspace: { id: string; status: string } }[]).find(
+    (item) => item.workspace.id === workspaceId
+  );
+  const { vaultUseRecords } = await read('vault.use-list', { workspaceId });
+  const uses = vaultUseRecords as { holderEndedAt: string | null; holderEndProof: string | null }[];
+  expect(uses).toHaveLength(1);
+  const { auditEvents } = await read('audit.workspace-list', { workspaceId, limit: 100 });
+  return {
+    archived: workspace?.workspace.status === 'archived',
+    end: uses[0]!.holderEndedAt && uses[0]!.holderEndProof,
+    stops: (auditEvents as { action: string; outcome: string }[])
+      .filter(({ action }) => action === 'vault.holders-stopped')
+      .map(({ outcome }) => outcome)
+      .sort(),
+  };
+}
+
+/** The records at the first look that shows the Workspace archived. Nothing may write to it from then on. */
+export function readRecordsWhenArchived(core: Core, seed: WorkerSeed) {
+  return eventually('the archive of the Workspace', async () => {
+    const seen = await readArchiveRecords(core, seed);
+    return seen.archived ? seen : undefined;
+  });
+}
+
+/** The owner archives the Workspace and confirms that its work stops. Gives the same request again. */
+export async function archiveWithWork(
+  core: Core,
+  { team: { workspaceId, owner } }: WorkerSeed,
+  input: { deleteAfter?: true } = {}
+): Promise<(later?: Core) => Promise<Reply>> {
+  const request = { workspaceId, ...input };
+  const asked = await core.call('workspace.archive', request, owner.session);
+  expect(asked.body.code, asked.raw).toBe('cascade_confirmation_required');
+  const { confirmationDigest } = asked.body.details as { confirmationDigest: string };
+  const confirmed = { ...request, confirmCascadeDigest: confirmationDigest };
+  const requestId = randomUUID();
+  const send = (later = core) =>
+    later.call('workspace.archive', confirmed, owner.session, requestId);
+  await send();
+  return send;
 }

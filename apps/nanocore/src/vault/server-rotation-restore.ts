@@ -20,15 +20,24 @@ import {
   type SealedValue,
   SealedValueSchema,
   type VaultReferenceRow,
+  type VaultSession,
+  type VaultSessionRow,
 } from './vault-native-codecs.js';
 import { writeRestoredVaultRow } from './vault-storage.js';
-import { deleteVaultValue, writeVaultValue } from './vault-value-rows.js';
+import {
+  deleteVaultValue,
+  readVaultSession,
+  restoredSession,
+  SESSION_COLUMNS,
+  writeVaultValue,
+} from './vault-value-rows.js';
 
 type Reference = VaultReferenceRow &
   Record<string, unknown> & { creation_request_json: string | null };
 type Item<T> = {
   reference: Reference;
   sealed: { value: SealedValue; createdAt: string } | null;
+  session: VaultSession | null;
   rows: RotationRow[];
   receipts: Map<string, { expected: StoredIdempotencyReceipt; original: T }>;
 };
@@ -45,6 +54,7 @@ function checkTransferSize(tx: StorageReadTx, nowMs: number) {
   for (const table of [
     'vault_references',
     'vault_material',
+    'vault_session_fields',
     'vault_server_rotations',
     'idempotency_requests',
   ] as const) {
@@ -88,14 +98,15 @@ function inventory<T>(
   )) {
     const id = reference.reference_id;
     if (!isServerMcpReference(mapVaultReferenceRow(reference)) || items.has(id)) invalidHistory();
-    const material = tx.get<SealedValue & { createdAt: string }>(
-      `SELECT format_version AS formatVersion,nonce,ciphertext,created_at AS createdAt
-        FROM vault_material WHERE reference_id=?`,
+    const material = tx.get<SealedValue & VaultSessionRow & { createdAt: string }>(
+      `SELECT material_version,format_version AS formatVersion,nonce,ciphertext,created_at AS createdAt, ${SESSION_COLUMNS}
+        FROM vault_material m WHERE reference_id=?`,
       id
     );
     let sealed: Item<T>['sealed'] = null;
     if (material) {
-      const { createdAt, ...value } = material;
+      const { createdAt, formatVersion, nonce, ciphertext } = material;
+      const value = { formatVersion, nonce, ciphertext };
       if (!Number.isFinite(Date.parse(createdAt)) || !SealedValueSchema.safeParse(value).success)
         invalidHistory();
       sealed = { value, createdAt };
@@ -116,7 +127,13 @@ function inventory<T>(
       keys.add(expected.requestKey);
       originals.set(expected.requestKey, { expected, original: readReceipt(expected) });
     }
-    items.set(id, { reference, sealed, rows, receipts: originals });
+    items.set(id, {
+      reference,
+      sealed,
+      session: material ? readVaultSession(tx, id, material) : null,
+      rows,
+      receipts: originals,
+    });
   }
   return items;
 }
@@ -173,7 +190,10 @@ function compatible<T>(source: Item<T>, stage: Item<null>) {
     if (a.status === b.status) {
       if (!isDeepStrictEqual(source.sealed, stage.sealed) || !isDeepStrictEqual(a, b))
         invalidHistory();
-      return false;
+      return (
+        restoredSession(source.session, stage.session)?.invalidatedAt !==
+        stage.session?.invalidatedAt
+      );
     }
     return a.status === 'revoked';
   }
@@ -211,7 +231,8 @@ export function reconcileServerRotations<T>(
         id,
         item.reference.current_version,
         item.sealed.value,
-        item.sealed.createdAt
+        item.sealed.createdAt,
+        item.session
       );
     else deleteVaultValue(tx, id);
     for (const row of item.rows.slice(other?.rows.length ?? 0)) {

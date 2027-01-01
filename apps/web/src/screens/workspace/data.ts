@@ -1,3 +1,4 @@
+import type { ConfigReadSet } from '@openkit/app-api-schemas';
 import {
   type SuppressionConfirmationDetails,
   SuppressionConfirmationDetailsSchema,
@@ -379,12 +380,6 @@ export function workspaceDashboardQuery(client: CoreClient, workspaceId: string 
     refetchInterval: 15_000,
     refetchIntervalInBackground: false,
   };
-}
-
-/** Read the existing Workspace dashboard projection while the Home screen is in the foreground. */
-export function useWorkspaceDashboard(workspaceId: string | null) {
-  const client = useCoreClient();
-  return useQuery(workspaceDashboardQuery(client, workspaceId));
 }
 
 /** One attention, navigation, and dashboard observer, built from the shared option factories. */
@@ -1157,7 +1152,7 @@ export function useImportSkill() {
 export type SetSkillPinCommand = {
   digest: string | null;
   expectedPinDigest: string | null;
-  expectedRevision: number;
+  expectedReadSet: ConfigReadSet;
   skillId: string;
   workspaceId: string;
 };
@@ -1173,7 +1168,7 @@ export function useSetSkillPin() {
         skillId: command.skillId,
         digest: command.digest,
         expectedPinDigest: command.expectedPinDigest,
-        expectedRevision: command.expectedRevision,
+        expectedReadSet: command.expectedReadSet,
         requestId: createRequestId(),
       }),
     retry: false,
@@ -1222,7 +1217,11 @@ export function useWithdrawSkillCandidate() {
   const client = useCoreClient();
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (input: { workspaceId: string; candidateId: string; expectedRevision: number }) =>
+    mutationFn: (input: {
+      workspaceId: string;
+      candidateId: string;
+      expectedReadSet: ConfigReadSet;
+    }) =>
       client.operations['catalog.skill-candidate-withdraw']({
         ...input,
         requestId: createRequestId(),
@@ -1241,7 +1240,7 @@ export type DecideSkillCandidateCommand = {
   candidateId: string;
   decision: 'promoted' | 'rejected' | 'withdrawn';
   expectedCurrentDigest: string | null;
-  expectedRevision: number;
+  expectedReadSet: ConfigReadSet;
   workspaceId: string;
 };
 
@@ -1256,7 +1255,7 @@ export function useDecideSkillCandidate() {
         candidateId: command.candidateId,
         decision: command.decision,
         expectedCurrentDigest: command.expectedCurrentDigest,
-        expectedRevision: command.expectedRevision,
+        expectedReadSet: command.expectedReadSet,
         requestId: createRequestId(),
       }),
     retry: false,
@@ -1273,7 +1272,7 @@ export function useDecideSkillCandidate() {
 export type SelectSkillDefaultCommand = {
   digest: string;
   expectedCurrentDigest: string | null;
-  expectedRevision: number;
+  expectedReadSet: ConfigReadSet;
   skillId: string;
   workspaceId: string;
 };
@@ -1289,7 +1288,7 @@ export function useSelectSkillDefault() {
         skillId: command.skillId,
         digest: command.digest,
         expectedCurrentDigest: command.expectedCurrentDigest,
-        expectedRevision: command.expectedRevision,
+        expectedReadSet: command.expectedReadSet,
         requestId: createRequestId(),
       }),
     retry: false,
@@ -1306,7 +1305,7 @@ export function useSelectSkillDefault() {
 export type SelectMcpVersionCommand = {
   digest: string;
   expectedCurrentDigest: string | null;
-  expectedRevision: number;
+  expectedReadSet: ConfigReadSet;
   mcpId: string;
   workspaceId: string;
 };
@@ -1322,7 +1321,7 @@ export function useSelectMcpVersion() {
         mcpId: command.mcpId,
         digest: command.digest,
         expectedCurrentDigest: command.expectedCurrentDigest,
-        expectedRevision: command.expectedRevision,
+        expectedReadSet: command.expectedReadSet,
         requestId: createRequestId(),
       }),
     retry: false,
@@ -1340,7 +1339,7 @@ export type UpdateMcpBindingCommand = {
   allowedTools: string[];
   bindingRevision: number;
   enabled: boolean;
-  expectedRevision: number;
+  expectedReadSet: ConfigReadSet;
   mcpId: string;
   schemaPolicy: 'pinned' | 'tracking';
   timeoutMs: number;
@@ -1359,7 +1358,7 @@ export function useUpdateMcpBinding() {
         allowedTools: command.allowedTools,
         bindingRevision: command.bindingRevision,
         enabled: command.enabled,
-        expectedRevision: command.expectedRevision,
+        expectedReadSet: command.expectedReadSet,
         requestId: createRequestId(),
         schemaPolicy: command.schemaPolicy,
         timeoutMs: command.timeoutMs,

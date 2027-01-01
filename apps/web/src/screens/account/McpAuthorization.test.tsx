@@ -6,6 +6,7 @@ import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { AppProviders } from '../../app/providers';
 import { AppRoutes } from '../../app/routes';
+import { coreFailure } from '../../test/operation-failure';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -89,16 +90,18 @@ function visit(
   };
 }
 
-it('omits both Workspaces with a shared name and submits only the distinct choice', async () => {
+it('keeps Workspaces that share a name and shows each as Name (ID)', async () => {
   const { user, approve } = visit(true, [
     { id: 'first', name: 'Notes' },
     { id: 'second', name: ' Notes ' },
     { id: 'third', name: 'Plans' },
   ]);
-  const choice = await screen.findByRole('checkbox', { name: 'Plans' });
+  const choice = await screen.findByRole('checkbox', { name: 'Plans (third)' });
   expect(choice).not.toBeChecked();
-  expect(screen.getAllByRole('checkbox')).toHaveLength(1);
-  expect(screen.getByText(/Each name must be unique/)).toBeVisible();
+  expect(screen.getByRole('checkbox', { name: 'Notes (first)' })).toBeVisible();
+  expect(screen.getByRole('checkbox', { name: 'Notes (second)' })).toBeVisible();
+  expect(screen.getAllByRole('checkbox')).toHaveLength(3);
+  expect(screen.queryByText(/Each name must be unique/)).toBeNull();
   const allow = screen.getByRole('button', { name: 'Approve' });
   expect(allow).toBeDisabled();
   await user.click(choice);
@@ -144,7 +147,7 @@ it('keeps one request through sign-in, starts read-only with nothing selected an
   ).toBeVisible();
   expect(allow).toBeDisabled();
   expect(await axe(view.container)).toHaveNoViolations();
-  await user.click(screen.getByRole('checkbox', { name: 'Plans' }));
+  await user.click(screen.getByRole('checkbox', { name: 'Plans (second)' }));
   await user.click(allow);
   expect(await screen.findByText(tokenId)).toBeVisible();
   expect(screen.getByRole('link', { name: 'Access Tokens' })).toHaveAttribute(
@@ -221,7 +224,8 @@ async function complete(choice: 'Approve' | 'Deny') {
     choice === 'Approve' ? { tokenId, expiresAt, redirectTo } : { redirectTo }
   );
   const button = await screen.findByRole('button', { name: choice });
-  if (choice === 'Approve') await user.click(screen.getByRole('checkbox', { name: 'Notes' }));
+  if (choice === 'Approve')
+    await user.click(screen.getByRole('checkbox', { name: 'Notes (first)' }));
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], shouldAdvanceTime: true });
   const returned = vi.fn();
   const observe = (event: HashChangeEvent) => {
@@ -290,3 +294,31 @@ it.each(['changed', 'signed out'])('ends the return when the account is %s', asy
   expect(returned).not.toHaveBeenCalled();
   expect(approve).toHaveBeenCalledTimes(1);
 });
+
+it.each([
+  [409, 'connection_offer_ended', 'The offer ended. Start again in the client.'],
+  [409, 'connection_choice_refused', 'Reload this page and choose again.'],
+  [429, 'temporarily_unavailable', 'Try again in one minute.'],
+] as const)(
+  'shows the reason for %s %s after a connection decision',
+  async (status, code, reason) => {
+    const { user, approve } = visit();
+    approve.mockRejectedValue(await coreFailure(status, code, reason));
+    await user.click(await screen.findByRole('button', { name: 'Deny' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(reason);
+    expect(screen.queryByRole('link', { name: 'Continue to client' })).toBeNull();
+  }
+);
+
+it.each([
+  new TypeError('offline'),
+  new ApiCallError(409, 'Local fallback', { code: 'connection_offer_ended' }),
+])(
+  'keeps an unconfirmed connection decision unknown without a valid Core answer',
+  async (error) => {
+    const { user, approve } = visit();
+    approve.mockRejectedValue(error);
+    await user.click(await screen.findByRole('button', { name: 'Deny' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Check Access Tokens/);
+  }
+);

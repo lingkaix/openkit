@@ -18,13 +18,17 @@ import type { ConfigSqlHandle } from '../config/config-spine-contract.js';
 import { initializeConfigRevisionInTx } from '../config/config-spine-sql.js';
 import type { AdmittedOperationContext } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
-import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { readTeamToolSupply } from '../runtime/team-tools.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
-import type { StorageWriteTx } from './control-store.js';
 import { workspaceLiveDir } from './fs-layout.js';
-import type { StorageCaller } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  readFixtureSupplySet,
+  type StorageFixture,
+  seedFixtureSession,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 
 // S2 §4.8, A-STO-43, d762defc: live SQLite Supply snapshot projection via projectCommittedSupplyMcpSnapshot,
 // catalog.mcp-create / catalog.mcp-binding immediate activation & restart continuity with zero catalog.json,
@@ -50,30 +54,15 @@ function wrapDbSql(db: StorageFixture['workspace']): ConfigSqlHandle {
   };
 }
 
-function seedFixturePolicies(fixture: StorageFixture): void {
-  const wrapTx = (db: StorageFixture['core']): StorageWriteTx =>
-    ({
-      get: (sql: string, ...params: unknown[]) => db.prepare(sql).get(...params),
-      all: (sql: string, ...params: unknown[]) => db.prepare(sql).all(...params),
-      run: (sql: string, ...params: unknown[]) => db.prepare(sql).run(...params),
-      exec: (sql: string) => db.exec(sql),
-    }) as unknown as StorageWriteTx;
-  ensureInitialPolicyRevisionInTx(wrapTx(fixture.core), { kind: 'server' });
-  ensureInitialPolicyRevisionInTx(wrapTx(fixture.workspace), {
-    kind: 'workspace',
-    workspaceId: fixture.workspaceId,
-  });
-}
-
-function makeAdminContext(userId: string): Extract<AdmittedOperationContext, { kind: 'public' }> {
+function makeAdminContext(
+  fixture: StorageFixture,
+  userId: string
+): Extract<AdmittedOperationContext, { kind: 'public' }> {
+  seedFixtureUsers(fixture);
+  initializeFixturePolicy(fixture);
   return {
-    kind: 'public',
+    ...seedFixtureSession(fixture.dataRoot, userId, 'administrator'),
     delivery: 'human',
-    modelRole: null,
-    actor: { kind: 'local', userId },
-    actorRef: { kind: 'user', id: userId },
-    caller: { kind: 'user', userId, isDeploymentAdministrator: true } satisfies StorageCaller,
-    scope: { kind: 'server' },
     signal: new AbortController().signal,
   };
 }
@@ -83,7 +72,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([adminId]);
     fixtures.push(fixture);
-    seedFixturePolicies(fixture);
+    const ctx = makeAdminContext(fixture, adminId);
     const { dataRoot, workspaceId } = fixture;
 
     // Seed workspace.settings/default in Workspace SQLite so publishActiveWorkspaceConfigFromS2Storage
@@ -109,7 +98,6 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
 
     const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createCatalogOperationImplementations({ dataRoot, runtimeConfig });
-    const ctx = makeAdminContext(adminId);
     const runWs = <T>(fn: () => Promise<T>) =>
       withWorkerWorkspaceMembership(
         { dataRoot },
@@ -118,7 +106,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
       );
 
     // 1. Create two HTTP MCP servers through public catalog.mcp-create (zero catalog.json on disk).
-    const createdEcho = await runWs(() =>
+    await runWs(async () =>
       ops['catalog.mcp-create'](
         {
           workspaceId,
@@ -127,12 +115,12 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
           displayName: 'Echo Server',
           allowedTools: ['echo'],
           declaration: { kind: 'http', endpoint: 'http://127.0.0.1:41901/mcp' },
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         },
         ctx
       )
     );
-    const createdBeta = await runWs(() =>
+    await runWs(async () =>
       ops['catalog.mcp-create'](
         {
           workspaceId,
@@ -141,7 +129,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
           displayName: 'Beta Server',
           allowedTools: ['beta'],
           declaration: { kind: 'http', endpoint: 'http://127.0.0.1:41902/mcp' },
-          expectedRevision: createdEcho.revision,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         },
         ctx
       )
@@ -182,7 +170,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
           workspaceId,
           requestId: randomUUID(),
           mcpId: 'mcp-echo',
-          expectedRevision: createdBeta.revision,
+          expectedReadSet: beforeReauth.readSet,
           bindingRevision: echoBinding.revision,
           allowedTools: ['echo'],
           enabled: true,
@@ -250,12 +238,11 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
     const adminId = allocateEntityId('usr');
     const fixture = createStorageFixture([adminId]);
     fixtures.push(fixture);
-    seedFixturePolicies(fixture);
+    const ctx = makeAdminContext(fixture, adminId);
     const { dataRoot, workspaceId } = fixture;
 
     const runtimeConfig = await openRuntimeConfig({ dataRoot, mode: 'local', hydrate: false });
     const ops = createCatalogOperationImplementations({ dataRoot, runtimeConfig });
-    const ctx = makeAdminContext(adminId);
     const signal = new AbortController().signal;
     const runWs = <T>(fn: () => Promise<T>) =>
       withWorkerWorkspaceMembership(
@@ -264,7 +251,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
         fn
       );
 
-    const created = await runWs(() =>
+    await runWs(async () =>
       ops['catalog.mcp-create'](
         {
           workspaceId,
@@ -273,7 +260,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
           displayName: 'Echo Server',
           allowedTools: ['echo'],
           declaration: { kind: 'http', endpoint: 'http://127.0.0.1:41903/mcp' },
-          expectedRevision: 0,
+          expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
         },
         ctx
       )
@@ -288,7 +275,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
           workspaceId,
           requestId: randomUUID(),
           mcpId: 'mcp-echo',
-          expectedRevision: created.revision,
+          expectedReadSet: initialDoc.readSet,
           bindingRevision: binding1.revision,
           allowedTools: ['echo'],
           enabled: true,
@@ -334,7 +321,7 @@ describe('S2 live Supply SQLite snapshot projection, reauthorization, and activa
             workspaceId,
             requestId: randomUUID(),
             mcpId: 'mcp-echo',
-            expectedRevision: beforeDisable.revision,
+            expectedReadSet: beforeDisable.readSet,
             bindingRevision: binding2.revision,
             allowedTools: ['echo'],
             enabled: false,

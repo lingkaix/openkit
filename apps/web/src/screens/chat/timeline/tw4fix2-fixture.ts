@@ -1,5 +1,6 @@
 import {
   ListHumanAttentionResponseSchema,
+  THREAD_TIMELINE_PLACEMENT,
   type ThreadTimelineInput,
   ThreadTimelineResponseSchema,
   type TimelineItem,
@@ -44,9 +45,7 @@ export function timelineFixture(
       id: value.id,
       turnId: value.turnId,
       type: value.type,
-      placement: ['command-execution', 'tool-call', 'file-change', 'reasoning'].includes(value.type)
-        ? 'step'
-        : 'narrative',
+      placement: THREAD_TIMELINE_PLACEMENT[value.type],
       status: value.status,
       createdAt: value.createdAt,
       completedAt: value.completedAt ?? null,

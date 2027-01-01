@@ -247,6 +247,22 @@ export function createInternalAgentGatewayProvider(
             | undefined;
           // A late callback from a settled member cannot replace a later attempt's diagnostics.
           let observedHttpRejection: number | undefined;
+          let usageRecordIds: string[] = [];
+          const recordUsage = async (usage: unknown, succeeded: boolean) => {
+            if (!call || callFinished || usageRecordIds.length) return;
+            usageRecordIds = await recordInternalLlmGatewayUsage({
+              workspaceDb,
+              ...serverLedger(),
+              call,
+              ...(options.auditLineage ? { auditLineage: options.auditLineage } : {}),
+              logicalModelId: options.logicalModel.id,
+              providerId: provider.id,
+              providerModel,
+              usage,
+              succeeded,
+            });
+            await execution.addUsageRecordIds(usageRecordIds);
+          };
           if (!executionStarted) options.assertExecutionAvailable?.();
           const response = await options.dispatcher
             .createResponses(
@@ -277,20 +293,7 @@ export function createInternalAgentGatewayProvider(
                 usageEndpoint: options.usageEndpoint,
                 onUsage: async (usage) => {
                   execution.observeUsage(usage);
-                  if (call && !callFinished)
-                    await execution.addUsageRecordIds(
-                      await recordInternalLlmGatewayUsage({
-                        workspaceDb,
-                        ...serverLedger(),
-                        call,
-                        ...(options.auditLineage ? { auditLineage: options.auditLineage } : {}),
-                        logicalModelId: options.logicalModel.id,
-                        providerId: provider.id,
-                        providerModel,
-                        usage,
-                        succeeded: false,
-                      })
-                    );
+                  await recordUsage(usage, false);
                 },
                 transport: {
                   ...(options.singleAttempt ? { singleAttempt: true } : {}),
@@ -373,20 +376,7 @@ export function createInternalAgentGatewayProvider(
           executionStarted = true;
           failurePhase = 'output-projection';
           const message = fromResponses(response, aliasToCanonical, canonicalToAlias);
-          if (call)
-            await execution.addUsageRecordIds(
-              await recordInternalLlmGatewayUsage({
-                workspaceDb,
-                ...serverLedger(),
-                call,
-                ...(options.auditLineage ? { auditLineage: options.auditLineage } : {}),
-                logicalModelId: options.logicalModel.id,
-                providerId: provider.id,
-                providerModel,
-                usage: response.usage,
-                succeeded: true,
-              })
-            );
+          await recordUsage(response.usage, true);
           execution.observeUsage(response.usage);
           execution.commit();
           await execution.assertAuthority?.();

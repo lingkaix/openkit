@@ -73,7 +73,7 @@ NanoCore decides everything, and the Web UI displays it. Work can start in the W
 
 ## 2. Design principles
 
-Measure every new surface against these.
+Leave enough white space to read without pressure. Show a warning, a count or a color only when the person has something to do. Choose what matters now and put the next action in reach. Move rare actions into menus and secondary details out of the way. Show the work in the timeline. Keep IDs, raw arguments and logs behind Inspect or details. Give every control a clear purpose and a plain label. Keep text readable and controls easy to find and tap. Space at the top is scarce: a logo there also does something.
 
 1. **Little interaction by default; strong intervention always one step away.** Agents proceed on their own, the system asks a person only at the points that matter (a decision, blocked work, a review), and a person can walk in at any time. The test for a proposal: does it ask people for more ongoing involvement, or less, while intervention stays cheap? More is the wrong direction. The gain comes from one person supervising many pieces of work, and attention is the resource that does not get cheaper.
 2. **Capable but neat.** Carry conversation, outputs, settings and supervision without clutter. Prefer tone, grouping and compact spacing over borders and frames inside frames.
@@ -109,17 +109,17 @@ The sidebar has two modes. The phone drawer shows the same content.
 
 **App mode**
 
-- **Brand row:** the small OpenKit mark (§8.2).
-- **Top block, in this order:** New (⌃N / ⌘N), Search (⌃K / ⌘K, opens the search palette), Needs you, Personal Assistant, Artifacts, Knowledge and Automations. Needs you carries a count over every Workspace of the caller. When a Workspace could not be read, the count says "Incomplete" instead of a number that is too low. The shell shows no search strip above the content.
+- **Brand row:** the full OpenKit wordmark (§8.2) leads home. Beside it are Search (⌃K / ⌘K) and New (⌃N / ⌘N), each an icon with a name and a hint. The phone drawer adds Close.
+- **Top block, in this order:** Needs you, Personal Assistant, Artifacts, Knowledge and Automations. Needs you carries a count over every Workspace of the caller. When a Workspace could not be read, the count says "Incomplete" instead of a number that is too low. The shell shows no search strip above the content.
 - **Workspace groups:** one group for each Workspace of the caller. The selected Workspace is first and open; the others follow by name and are closed. A closed group reads nothing until it opens. Each group holds **one list of Threads** without headings for types, because Chat, Task and Goal are activities of a Thread, not kinds of Thread.
 - **Thread rows:** the glyph shows the activity. A row has at most one mark at its end, by priority: a dot for Needs you, the count of unread replies, or a spinner for work in progress. A hint and the accessible description give the full name and state. A Task sits one level under its Goal; a deeper row is shown at that level with "via" and the name of its direct parent. Arrow keys move between rows and open or close a parent. A long list ends with "Show more".
 - When the list cannot be read, the last rows stay, with "Thread status unavailable" and "Retry Threads".
 - **Group menu (⋯):** the places of that Workspace, new work in it (New Thread here, New Task, New Goal), and which types the list shows. Choosing a place or new work selects that Workspace first.
-- **Foot:** New workspace, then the account row (Profile, Appearance) and the Settings gear.
+- **Foot:** the account row (Profile, Appearance) and the Settings gear stay fixed. Only the Workspace list scrolls between the top block and the foot. An empty list offers New workspace.
 
 **Settings mode**
 
-The body changes to Back to app, a Workspace picker, and the groups Workspace, User, Server and Administration. The groups Server and Administration appear only for a person who administers the deployment. Showing the groups together does not join their permissions. The main panel never contains a second Settings sidebar.
+The body changes to Back to app, a Workspace picker with New workspace, and the groups Workspace, User, Server and Administration. The groups Server and Administration appear only for a person who administers the deployment. Showing the groups together does not join their permissions. The main panel never contains a second Settings sidebar.
 
 **Names.** One label for each concept. The list of surfaces, with title, address and place in the navigation, is `apps/web/src/app/surfaces.ts`.
 
@@ -127,18 +127,17 @@ The body changes to Back to app, a Workspace picker, and the groups Workspace, U
 | --- | --- |
 | Private conversation with the Core Assistant | Personal Assistant |
 | Queue of what waits for a person | Needs you |
-| Activity of a Thread | Chat · Task · Goal; Needs repair when it is unknown |
+| Activity of a Thread | Chat · Task · Goal · Conversation when the type is unknown |
 | One Turn | Run |
 | Choice of model | Model |
 | Reasoning effort | Thinking |
-| Amount of detail in a Thread | Summary / All activity |
 | Gallery of components | All components, under Appearance |
 | Evidence and records for administrators | Diagnostics |
 | Models, accounts and routes | Models and providers |
 
 Daily UI shows no identifiers, hashes, file paths or internal words. `apps/web/src/app/ui-copy.test.ts` and the check in the timeline copy module hold the lists. The inspector and Diagnostics may show records as they are.
 
-**Addresses.** One address for each destination; an old address redirects and keeps its search and hash.
+**Addresses.** One address for each destination; supported moves redirect and keep their search and hash, while retired addresses show Not found.
 
 - `/needs-you` is the start page.
 - `/assistant` opens the private Assistant Thread of the caller.
@@ -148,16 +147,15 @@ Daily UI shows no identifiers, hashes, file paths or internal words. `apps/web/s
 ### 3.2 Main panel
 
 - **One centered column.** Do not split the main panel unless the work needs a comparison.
-- **Thread header:** the name first, because it is the scarcest space. Rename and Archive are 32px icon buttons beside it, each with an accessible name and a hint. A Task also names the Goal it belongs to. The state appears when the Thread is archived or its last run failed or was interrupted. At the end are Stop run, with a line that says what stopping does, and the view choice (Summary / All activity). A phone header leaves out the trigger line, and Stop run moves to the composer.
-- **View choice.** Summary shows messages, decisions, outputs and outcomes, and counts the steps. All activity also shows each step. A desktop browser keeps the choice; a phone starts with Summary.
-- **Timeline:** entries are grouped by run, in order, and say what started the run and how it ended. A line shows what is happening now. A person who returns finds "New since you were here", with a short count of what changed since then.
-- **Needs you bar:** decisions that wait in this Thread are pinned above the timeline and lead to the exact request.
-- **Composer:** at the bottom of a Thread. On every work surface the bottom is where people talk to the AI.
+- **Thread header:** one bar with the name, a state dot and word while running, interrupted or archived, Stop run during work and More. Stop run opens a confirmation that explains what stays and offers Keep running. The menu holds Rename thread, Archive thread, Details of the run and Keyboard help. A Task names its Goal. Keep the outcome beside the run. More offers Mark read when there are unread replies. Above the composer show one control. A down arrow and the count of unread replies below the view lead to the first such reply. Otherwise offer a jump to the latest entry when the reader scrolls up. On a phone, Stop run stays within reach beside the composer or in the read-only record header.
+- **Timeline:** use one view. Show messages and answers in order, decisions with their actions and results with their names. Offer Show more for a person's message longer than twelve lines. Keep answers open. If there are no steps, put Details beside the author of the answer. Name the initiator when no message starts the run. One line describes live work and opens a list with one short description per step. Afterward it shows elapsed time and the step count when known. A failure appears once with the action the person can take and See details. Keep run numbers, identifiers, raw input and output, supplied Skills and audit links in the inspector. A person who returns finds "New since you were here", with a short count of what changed since then.
+- **Needs you bar:** links above the timeline lead to waiting requests that are outside the visible area.
+- **Composer:** at the bottom of a Thread. While a Task cannot take a message, an empty box says when sending becomes possible. When there is text, a file or an Artifact, say that the draft stays. Discard draft is in the Add menu. Browsers without content sizing show a single line that scrolls inside the field. On every work surface the bottom is where people talk to the AI.
 - **Goal page:** the board of the Goal comes first (intent, cards with their Tasks, Plan, decisions), then what needs a person, then the timeline of the Coordinator.
 
 ### 3.3 Inspector
 
-The inspector shows the details of one run that daily UI leaves out: identifiers, raw outputs, audit links, supplied Skills and activity that the worker reported. It is 15rem wide beside the conversation when the Thread is at least 47rem wide, and covers the whole Thread when the Thread is narrower. It has its own Close control and does not trap focus. On a phone it is a sheet (§3.4).
+The panel titled Run details shows the facts about one run that daily UI leaves out: identifiers, raw outputs, audit links, supplied Skills and activity that the worker reported. It is 15rem wide beside the conversation when the Thread is at least 47rem wide, and covers the whole Thread when the Thread is narrower. It has its own Close control and does not trap focus. On a phone it is a sheet (§3.4).
 
 **The inspector is never required.** Anything that needs a person appears in the Thread itself, in Needs you with its counts, and, when it is urgent, as a toast (§9.10).
 
@@ -260,7 +258,7 @@ Key roles: page and dialog title `22px/800` (27 touch, S2 heading M); display `2
 - **Spacing ramp (px):** 2 · 4 · 8 · 12 · 16 · 24 · 32 · 40 · 48 · 64. Compact by default; group with tone and spacing, not boxes.
 - **Control heights** are Spectrum 2 `component-height-*` tokens: S 24 · **M 32 (default)** · L 40 on desktop; 30 · 40 · 50 on a coarse pointer. Buttons, Pickers, text fields, nav rows and Tabs draw at the token height; dense contexts (card actions, inline approvals, toolbars) use S; L is for a rare emphasized call to action.
 - **Hit area:** on a coarse pointer every button and link gets a centered 44×44px minimum hit area from a transparent pseudo-element, so the drawn control keeps its scale while touch stays at least 44px. A fine pointer keeps the drawn size (S2 desktop). Neighbouring controls keep at least 8px between them on touch, and small ones enough that the 44px areas do not overlap (ActionGroup). No global minimum height on buttons or inputs, and no 44px height override on a control, except in the action row of the composer (a test checks this).
-- **Pill buttons:** side padding is the S2 pill edge-to-text token for the size (12 · 16 · 20 desktop, 15 · 20 · 25 touch). Minimum width is 3 × the height (S2's floor is 2.25 ×), so a one- or two-word label stays a slim pill, never a near-circle; the floor applies to plain-text labels only, not to icon buttons or toggles (a choice such as Summary / All activity). Radius stays full (height / 2). Button sizes live in the CSS components layer, so a call site's utility can still override them.
+- **Pill buttons:** side padding is the S2 pill edge-to-text token for the size (12 · 16 · 20 desktop, 15 · 20 · 25 touch). Minimum width is 3 × the height (S2's floor is 2.25 ×), so a one- or two-word label stays a slim pill, never a near-circle; the floor applies to plain-text labels only, not to icon buttons or toggles. Radius stays full (height / 2). Button sizes live in the CSS components layer, so a call site's utility can still override them.
 - **Radius:** 4 chips/swatches · **8 cards, inputs, menus, nav, kanban cards** · 10 item/dialog cards · 16 composer & user bubble · full (pill) for buttons, chips, avatars, phase pills. Radii come from Spectrum's corner scale expressed as bridge tokens only — no ad-hoc literals.
 - **Borders:** 1px default control border; 2px emphasized/selected/focus.
 - Use stable dimensions for fixed-format controls (theme cards, composer, counters, badges); dynamic content must not resize surrounding layout.
@@ -345,7 +343,7 @@ The bands turn clockwise about the O centre, one full turn each, from the inside
 - **Loader.** Use it for app-level loading before any content shape exists. Today that is the Web boot splash, which shows before the bundle mounts. Data loading inside a surface keeps skeletons (§9.12); never use the logo as a control spinner.
 - **Standby.** Use it for waiting and idle states. No current surface uses it; a surface that adopts it records that here.
 - **Logo motion and §7.** Logo motion is a brand moment and is exempt from the UI motion durations in §7. It never applies to controls.
-- **Sidebar.** The sidebar brand row shows the small mark (§3.1).
+- **Sidebar.** The sidebar brand row shows the wordmark (§3.1).
 
 **Asset kit.** The kit lives in `apps/web/public/brand/`:
 
@@ -377,9 +375,9 @@ Components live in `apps/web/src/primitives/`. The gallery under Settings, Appea
 
 ### 9.2 Composer
 
-One rounded container (16px radius, card surface) with the text area on top and one row of controls below. The start page and the Thread use the same component.
+One rounded container (16px radius, card surface) with the text area on top and one row of controls below. The start page and the Thread use the same component. The Thread fills the visible viewport. Its compact composer sits below the scrolling timeline and above the phone section bar or keyboard. The text area grows and shrinks with its content.
 
-- **Row of controls, in this order:** add an Artifact or a file, the agent to talk to, Model, Thinking, dictation, and a round Send button. Dictation appears only when transcription is configured.
+- **Row of controls, in this order:** add an Artifact or a file, the agent to talk to, Model, Thinking, dictation, and a small round Send button. Dictation appears only when transcription is configured.
 - A conversation with the Assistant does not show the agent choice. Elsewhere the choice offers the Assistant, a running worker or Coordinator, the Knowledge Manager, the workers configured for the Workspace, and New Task.
 - The Model choice shows product labels only, never a provider route, an account or a Sandbox. Thinking appears when the model offers levels.
 - The menu for files also holds Advanced settings for work in a Task, where a person can choose a kept Sandbox instead of a fresh one.
@@ -467,7 +465,8 @@ A surface is complete when it covers every state that applies to it. All of them
 
 | Surface | Loading | Empty | Error | Offline |
 |---|---|---|---|---|
-| New and Chat | skeleton stream | invitation to write | alert at the composer; the draft stays | composer disabled with a reason |
+| New and Chat | skeleton stream | invitation to write | keep the draft and explain a missing model inside the Thread composer, with Models and providers for administrators or Ask an administrator for others. Keep the last confirmed state during refresh. | composer disabled with a reason |
+| Record of OpenKit work | skeleton stream | read-only explanation and New conversation in the same Workspace in place of the composer | read error with retry | record stays readable |
 | Task | skeleton stream | says that it has not started | alert at the run or the composer | decisions read-only |
 | Goal | skeleton | notes of the Coordinator will appear here | alert; the board stays visible | changes disabled |
 | Artifact review | skeleton of preview and details | no artifacts yet | alert with retry | decisions read-only |
@@ -512,7 +511,7 @@ The field `board` of each surface in `apps/web/src/app/surfaces.ts` names its bo
 4. **Plan before delegation.** Approving a Plan allows the Coordinator to start the Tasks inside that Plan without asking for each one. The control says exactly that.
 5. **Stopping is honest.** Stop says that finished steps and their effects stay. Actions that take other work with them list it first (§9.12).
 6. **Everything has an initiator.** Each instruction, approval and message names who gave it. The Thread is the shared place of several people.
-7. **Keyboard:** the timeline has shortcuts for the next decision, the latest entry, the start of new entries and the view choice, and a dialog that lists them. They do not run while a person types.
+7. **Keyboard:** the timeline has shortcuts for the next decision, the latest entry and the start of new entries, and a dialog that lists them. They do not run while a person types.
 8. **Generated interfaces.** An agent can present a result as data for a fixed set of OpenKit components (A2UI). The app draws only these components and runs no code from an agent today. A presentation is an item of the Thread, looks like built UI, and carries a "Generated" tag. It has three states without a dead end: skeleton, rendered, and plain content when something in it is unknown. Its values are a view of the past until a refresh, and its actions follow §9.12.
 
 ---

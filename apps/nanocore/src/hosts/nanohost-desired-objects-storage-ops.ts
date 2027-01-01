@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readRetainedV1 } from '@openkit/protocol';
-import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import {
   canonicalNativeEnvironment,
   type HostDesiredObject,
@@ -994,12 +993,10 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
       try {
         const hooks = createOffMainObligationHooks(ctx.readTx, ctx.ownerTx, input.pinnedReady);
         if (input.mutation.kind === 'apply-sync') {
-          const { targetId, inventory } = input.mutation;
+          const { targetId } = input.mutation;
           const observedAt = input.observedAt ?? ctx.now;
-          // CR-PLACE-RELEASE-1222: Derive outbound Host Sandbox instructions strictly from
-          // durable Sandbox records before serving the first or any subsequent /objects/exchange.
-          // If a cross-DB crash or fault left a closing/lost/stopped Sandbox at want='run',
-          // advance it to want='absent' (or Mark-0 forget) atomically here so stale 'run' never leaves Core.
+          // A crash can leave run in the desired set after Execution closed or lost the Sandbox.
+          // Withdraw it before making this answer, including a replay of the same report.
           withdrawClosedSandboxesInCoreTx(
             ctx.tx,
             ctx.readTx,
@@ -1008,90 +1005,6 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
             targetId,
             observedAt
           );
-          const lastSync = readNanoHostLastSync(ctx.readTx, targetId);
-          const inventoryDigest = sha256CanonicalJson(inventory);
-          if (
-            lastSync &&
-            lastSync.epoch === inventory.session.physicalEpoch &&
-            lastSync.generation === inventory.session.connectionGeneration &&
-            lastSync.seq === inventory.seq &&
-            lastSync.digest === inventoryDigest
-          ) {
-            const authoritative = hooks.readAuthoritativeReadyFacts(targetId);
-            if (
-              !authoritative ||
-              !input.pinnedReady ||
-              authoritative.targetId !== input.pinnedReady.targetId ||
-              authoritative.identityId !== input.pinnedReady.identityId ||
-              authoritative.deploymentId !== input.pinnedReady.deploymentId ||
-              authoritative.physicalEpoch !== input.pinnedReady.physicalEpoch ||
-              authoritative.connectionGeneration !== input.pinnedReady.connectionGeneration ||
-              authoritative.receiptStoreId !== input.pinnedReady.receiptStoreId
-            ) {
-              throw new NanoHostDesiredObjectsRefusal(
-                'nanohost_object_sync_rejected',
-                'Pinned Ready context does not match the current authoritative Ready session.'
-              );
-            }
-            const currentSet = readNanoHostDesiredSet(ctx.readTx, targetId);
-            const activeIds = new Set(currentSet.records.map((record) => record.objectId));
-            const pendingRows = ctx.readTx.all<{
-              readonly objectId: string;
-              readonly handoffKind: 'image-prepared' | 'sandbox-runtime' | 'storage-binding';
-              readonly originalKey: string;
-              readonly resultDigest: string;
-              readonly projectionJson: string;
-            }>(
-              `SELECT
-                 object_id AS objectId,
-                 handoff_kind AS handoffKind,
-                 original_key AS originalKey,
-                 result_digest AS resultDigest,
-                 projection_json AS projectionJson
-               FROM host_native_handoff_outbox
-               WHERE target_id = ? AND state = 'pending'
-               ORDER BY created_at ASC, handoff_id ASC`,
-              targetId
-            );
-            const pendingNativeHandoffs = pendingRows.map((row) => {
-              let acquisitionDecisionDigest: string | undefined;
-              try {
-                const proj = JSON.parse(row.projectionJson) as Record<string, unknown>;
-                if (
-                  typeof proj.acquisitionDecisionDigest === 'string' &&
-                  proj.acquisitionDecisionDigest.length > 0
-                ) {
-                  acquisitionDecisionDigest = proj.acquisitionDecisionDigest;
-                }
-              } catch {
-                // Unreadable projection stays omitted on replay.
-              }
-              return {
-                objectId: row.objectId,
-                handoffKind: row.handoffKind,
-                originalKey: row.originalKey,
-                resultDigest: row.resultDigest,
-                ...(acquisitionDecisionDigest ? { acquisitionDecisionDigest } : {}),
-              };
-            });
-            return {
-              kind: 'apply-sync',
-              revision: currentSet.revision,
-              objects: [...currentSet.objects],
-              records: [...currentSet.records],
-              observedUpdates: [],
-              untrackedObjects: inventory.objects.filter((obj) => !activeIds.has(obj.id)),
-              lastSync: {
-                epoch: lastSync.epoch,
-                generation: lastSync.generation,
-                seq: lastSync.seq,
-                digest: lastSync.digest,
-              },
-              coreSettledObjectIds: [],
-              exactCursorReplay: true,
-              pendingNativeHandoffs,
-            };
-          }
         }
         return applyNanoHostDesiredObjectsMutation(
           ctx.tx,
@@ -1099,7 +1012,9 @@ export const hostsDesiredObjectsStorageOperations = defineOwnerStorageOperations
           input.mutation,
           hooks,
           input.pinnedReady,
-          input.observedAt ?? ctx.now
+          input.observedAt ?? ctx.now,
+          null,
+          ctx.now
         );
       } catch (error) {
         mapDesiredObjectsRefusal(error, 'hosts.desired-objects.mutate');

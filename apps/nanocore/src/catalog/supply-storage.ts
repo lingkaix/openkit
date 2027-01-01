@@ -26,6 +26,7 @@ import {
   type ConnectorSelection,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
+import { type ConfigReadSet, ConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import {
   MCP_PERSON_ACTION_MAX_TOOLS,
   McpHttpEndpointSchema,
@@ -58,9 +59,16 @@ import { createPrivateTreeSync, removePrivateTreeSync } from '@openkit/storage';
 import { z } from 'zod';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { assertS2ConfigWriteAdmitted } from '../config/boot-config.js';
+import { checkConfigReadSet, hasAnyConfigHeadInTx } from '../config/config-spine-sql.js';
 import { type EvidenceBundleRow, evidenceBundleFromRow } from '../files/evidence-bundle-records.js';
 import { IdempotencyKeyConflictError, OperationError } from '../operation-error.js';
-import { policyWritesInTx } from '../policy/permission-decisions.js';
+import {
+  authorizeSupplyPublicationInTx,
+  recheckSupplyPublication,
+} from '../policy/config-publication-authority.js';
+import type { SupplyPublicationOperation } from '../policy/config-scope-authority.js';
+import { readPolicyHeadIdInTx } from '../policy/policy-head-read.js';
+import { type StoragePolicyActor, StoragePolicyActorSchema } from '../policy/policy-storage.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
@@ -79,7 +87,6 @@ import {
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import {
   assertActorIsCaller,
-  authorizeServerCaller,
   authorizeWorkspaceCaller,
   parseStorageCaller,
   type StorageCaller,
@@ -160,6 +167,9 @@ import {
   readSupplyCatalogDocumentInTx,
   readSupplyCatalogHeadStateInTx,
   rejectSkillCandidateInTx,
+  reviewedSupplyHistoryInTx,
+  supplyCatalogConfigKey,
+  supplyReadSetInTx,
   withdrawSkillCandidateInTx,
 } from './supply-catalog-sql.js';
 import { type CatalogToolResetProjection, projectSupplyToolResetInTx } from './supply-copy.js';
@@ -171,6 +181,7 @@ import {
 /** Authenticated command attribution crossing into the Supply storage worker. */
 export interface SupplyCommandSender {
   readonly actor: ActorRef;
+  readonly policyActor: StoragePolicyActor;
   readonly delegatedBy?: DelegatedBy | undefined;
   readonly authentication?: AuditEvent['authentication'] | undefined;
 }
@@ -191,6 +202,7 @@ export function artifactEvidence(selection: {
 
 const SupplySenderSchema = z.strictObject({
   actor: ActorRefSchema,
+  policyActor: StoragePolicyActorSchema,
   delegatedBy: DelegatedBySchema.optional(),
   authentication: AuditAuthenticationSchema.optional(),
 });
@@ -207,9 +219,9 @@ const SupplyTreeFileSchema = z.strictObject({
 const treeSchema = z.array(SupplyTreeFileSchema).min(1);
 
 const SupplyBaseCommandFields = {
+  expectedReadSet: ConfigReadSetSchema,
   workspaceId: WorkspaceIdSchema,
   requestId: RequestIdSchema,
-  expectedRevision: revisionSchema,
 };
 
 const SupplyCatalogReadPayloadSchema = z.strictObject({
@@ -427,63 +439,61 @@ const ServerCatalogScopeSchema = z.strictObject({
 });
 
 const SupplyWorkspaceConnectorStageInputSchema = z.strictObject({
+  expectedReadSet: ConfigReadSetSchema,
   catalogScope: WorkspaceCatalogScopeSchema,
   entryId: ConnectorIdSchema,
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   declaration: ConnectorDeclarationSchema,
 });
 
 const SupplyWorkspaceConnectorSelectInputSchema = z.strictObject({
+  expectedReadSet: ConfigReadSetSchema,
   catalogScope: WorkspaceCatalogScopeSchema,
   entryId: ConnectorIdSchema,
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   versionDigest: digestSchema,
   connection: ConnectorConnectionSchema,
 });
 
 const SupplyWorkspaceConnectorSimpleInputSchema = z.strictObject({
+  expectedReadSet: ConfigReadSetSchema,
   catalogScope: WorkspaceCatalogScopeSchema,
   entryId: ConnectorIdSchema,
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
 });
 
 const SupplyServerConnectorStageInputSchema = z.strictObject({
+  expectedReadSet: ConfigReadSetSchema,
   expectedProposalDigest: digestSchema.optional(),
   proposedEndpoint: ConnectorEndpointSchema.optional(),
-  expectedPolicyWrites: revisionSchema.optional(),
   catalogScope: ServerCatalogScopeSchema,
   entryId: ConnectorIdSchema,
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   declaration: ConnectorDeclarationSchema,
 });
 
 const SupplyServerConnectorSelectInputSchema = z.strictObject({
+  expectedReadSet: ConfigReadSetSchema,
   expectedProposalDigest: digestSchema.optional(),
-  expectedPolicyWrites: revisionSchema.optional(),
   confirmedVersionHeaders: z
     .array(z.strictObject({ name: z.string(), value: z.string() }))
     .optional(),
   catalogScope: ServerCatalogScopeSchema,
   entryId: ConnectorIdSchema,
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
   versionDigest: digestSchema,
   connection: ConnectorConnectionSchema,
 });
 
 const SupplyServerConnectorSimpleInputSchema = z.strictObject({
+  expectedReadSet: ConfigReadSetSchema,
   catalogScope: ServerCatalogScopeSchema,
   entryId: ConnectorIdSchema,
-  expectedRevision: revisionSchema,
   requestId: RequestIdSchema,
 });
 
 const SupplyServerBaseFields = {
-  expectedRevision: revisionSchema,
+  expectedReadSet: ConfigReadSetSchema,
   requestId: RequestIdSchema,
 };
 
@@ -707,6 +717,7 @@ const ServerMcpEntryResultSchema = z.strictObject({
 });
 
 const ConnectorStageResultSchema = z.strictObject({
+  readSet: ConfigReadSetSchema,
   revision: revisionSchema,
   versionDigest: digestSchema,
 });
@@ -741,7 +752,8 @@ type PublicPluginEntry = ReturnType<typeof pluginEntries>[number];
 
 const objectValue = <T>() => z.custom<T>((value) => value !== null && typeof value === 'object');
 
-const CatalogDocumentResultSchema = objectValue<ResourceCatalogDocument>();
+type ReviewedSupplyCatalog = ResourceCatalogDocument & { readonly readSet: ConfigReadSet };
+const CatalogDocumentResultSchema = objectValue<ReviewedSupplyCatalog>();
 const SkillInspectResultSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('worker'),
@@ -939,11 +951,6 @@ function normalizeTree(
   }));
 }
 
-function hasAnyConfigHeadInTx(tx: StorageReadTx): boolean {
-  const row = tx.get<{ readonly ok: number }>('SELECT 1 AS ok FROM config_heads LIMIT 1');
-  return row?.ok === 1;
-}
-
 function assertSupplyRootWriteAdmitted(
   tx: StorageReadTx,
   dataRoot: string,
@@ -1139,7 +1146,7 @@ function skillCandidateWithdrawSemanticInput(
     input: {
       workspaceId: input.workspaceId,
       requestId: input.requestId,
-      expectedRevision: input.expectedRevision,
+      expectedReadSet: input.expectedReadSet,
       candidateId: input.candidateId,
     },
     execution: executionIdentity(sender),
@@ -1750,34 +1757,44 @@ function authorizeWorkspaceWithDataRoot(
   return authorizeWorkspaceCaller(ctx, payload.workspaceId, payload.caller);
 }
 
-function authorizeServerWithDataRoot(
-  ctx: StorageReadContext,
-  payload: {
-    readonly caller: StorageCaller;
-    readonly dataRoot: string;
-  }
-) {
-  if (ctx.dataRoot && payload.dataRoot !== ctx.dataRoot) {
-    throw new StorageOperationRefusalError('invalid_request', {
-      owner: 'Supply',
-      check: 'data-root-match',
-      stage: 'authorize',
-    });
-  }
-  return authorizeServerCaller(payload.caller);
-}
+type PublicationTarget = {
+  readonly requestId: string;
+  readonly workspaceId?: string;
+  readonly catalogScope?: ResourceCatalogOwner;
+};
 
-function authorizeWorkspaceServerWithDataRoot(
-  ctx: StorageReadContext,
-  payload: {
-    readonly caller: StorageCaller;
-    readonly workspaceId: string;
-    readonly dataRoot: string;
-  }
-) {
-  const serverDecision = authorizeServerWithDataRoot(ctx, payload);
-  if (!serverDecision.allowed) return serverDecision;
-  return authorizeWorkspaceWithDataRoot(ctx, payload);
+/** The registered operation binds the entry class; the caller cannot select it in the payload. */
+function publicationAuthority(operation: SupplyPublicationOperation) {
+  return (
+    ctx: StorageReadContext,
+    payload: {
+      readonly caller: StorageCaller;
+      readonly dataRoot: string;
+      readonly sender: SupplyCommandSender;
+    } & ({ readonly input: PublicationTarget } | { readonly publicInput: PublicationTarget })
+  ) => {
+    if (ctx.dataRoot && payload.dataRoot !== ctx.dataRoot) {
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'Supply',
+        check: 'data-root-match',
+        stage: 'authorize',
+      });
+    }
+    const target = 'publicInput' in payload ? payload.publicInput : payload.input;
+    const owner =
+      target.catalogScope ??
+      (target.workspaceId
+        ? { kind: 'workspace' as const, workspaceId: target.workspaceId }
+        : { kind: 'server' as const });
+    return authorizeSupplyPublicationInTx(ctx, {
+      operation,
+      caller: payload.caller,
+      actor: payload.sender.policyActor,
+      sender: payload.sender,
+      key: supplyCatalogConfigKey(owner),
+      requestId: target.requestId,
+    });
+  };
 }
 
 function requireHumanSender(sender: SupplyCommandSender, check: string): { readonly id: string } {
@@ -1826,25 +1843,10 @@ function admitWorkspaceId(payload: CommandAdmitPayload): string {
   return payload.input.workspaceId;
 }
 
-function isWorkspaceConnectorAdmit(payload: CommandAdmitPayload): boolean {
-  return (
-    payload.commandName === 'administration.connector-stage' ||
-    payload.commandName === 'administration.connector-select' ||
-    payload.commandName === 'administration.connector-disable' ||
-    payload.commandName === 'administration.connector-remove'
-  );
-}
-
 function admitRequestId(payload: CommandAdmitPayload): string {
   return payload.commandName === 'catalog.skill-import'
     ? payload.publicInput.requestId
     : payload.input.requestId;
-}
-
-function admitExpectedRevision(payload: CommandAdmitPayload): number {
-  return payload.commandName === 'catalog.skill-import'
-    ? payload.publicInput.expectedRevision
-    : payload.input.expectedRevision;
 }
 
 function admitInputHash(payload: CommandAdmitPayload): string {
@@ -1869,6 +1871,39 @@ function isOperationalOnlyWorkspaceAdmit(payload: CommandAdmitPayload): boolean 
     (payload.commandName === 'catalog.skill-candidate-decide' &&
       payload.input.decision === 'rejected')
   );
+}
+
+function readSupplyView(
+  ctx: StorageReadContext,
+  owner: ResourceCatalogOwner
+): ReviewedSupplyCatalog {
+  return {
+    ...readSupplyCatalogDocumentInTx(ctx.tx, owner),
+    readSet: supplyReadSetInTx(ctx, owner),
+  };
+}
+
+function requireSupplyReview(
+  ctx: StorageWriteContext,
+  owner: ResourceCatalogOwner,
+  expected: ConfigReadSet
+) {
+  const current = supplyReadSetInTx(ctx, owner);
+  checkConfigReadSet(expected, current);
+  return readSupplyCatalogHeadStateInTx(ctx.readTx, owner).revisionCount;
+}
+
+/** A local mask can only refer to a Server entry. A local or stale name is not supply. */
+function sharedMcpForMask(ctx: StorageWriteContext, mcpId: string) {
+  return runSupplyCatalog('shared-mcp-server-read', () => {
+    const shared = readSupplyCatalogDocumentInTx(ctx.coreTx!, { kind: 'server' });
+    if (
+      !shared.mcp.entries.some((entry) => entry.id === mcpId && entry.availability === 'available')
+    ) {
+      throw new CatalogNotFoundError('Shared MCP entry not found.');
+    }
+    return shared;
+  });
 }
 
 function inspectSupplyAdmission(
@@ -1896,7 +1931,7 @@ function inspectSupplyAdmission(
           baseCatalog: current,
           dataRoot,
           displayName: payload.publicInput.displayName,
-          expectedRevision: payload.publicInput.expectedRevision,
+          expectedRevision: current.revision,
           ...(payload.publicInput.id === undefined ? {} : { id: payload.publicInput.id }),
           tree: normalizeTree(payload.tree),
           workspaceId: payload.publicInput.workspaceId,
@@ -1924,7 +1959,7 @@ function inspectSupplyAdmission(
           workspaceId: payload.input.workspaceId,
           entryId: payload.input.skillId,
           digest: payload.input.digest,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           expectedCurrentDigest: payload.input.expectedCurrentDigest,
           missingAsIntegrity: true,
         })
@@ -1945,7 +1980,7 @@ function inspectSupplyAdmission(
           workspaceId: payload.input.workspaceId,
           entryId: payload.input.skillId,
           digest: payload.input.digest,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           expectedPinDigest: payload.input.expectedPinDigest,
           missingAsIntegrity: true,
         })
@@ -1967,7 +2002,7 @@ function inspectSupplyAdmission(
           dataRoot,
           workspaceId: payload.input.workspaceId,
           entryId: payload.input.skillId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
         })
       );
       return { resource: `skill:${payload.input.skillId}` };
@@ -1996,7 +2031,7 @@ function inspectSupplyAdmission(
           workspaceId: payload.input.workspaceId,
           entryId: payload.input.skillId,
           digest: payload.input.digest,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           retainedReferences,
         });
         const eligibility = checkSkillPayloadPurgeEligibilityInTx(ctx.readTx, {
@@ -2034,7 +2069,7 @@ function inspectSupplyAdmission(
           dataRoot,
           entryId: payload.input.skillId,
           evidenceRefs: payload.evidenceRefs,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           producer: payload.producer,
           submitter: { kind: 'user', id: submitterUserId },
           summary: payload.input.summary,
@@ -2063,11 +2098,10 @@ function inspectSupplyAdmission(
           actor: { kind: 'user', id: human.id },
           baseCatalog: current,
           candidateId: payload.input.candidateId,
-          configurationOwner: true,
           dataRoot,
           decision: payload.input.decision,
           expectedCurrentDigest: payload.input.expectedCurrentDigest,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           missingAsIntegrity: true,
           workspaceId: payload.input.workspaceId,
         })
@@ -2093,7 +2127,7 @@ function inspectSupplyAdmission(
           configurationOwner: payload.input.configurationOwner,
           dataRoot,
           decision: 'withdrawn',
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           workspaceId: payload.input.workspaceId,
         })
       );
@@ -2106,7 +2140,7 @@ function inspectSupplyAdmission(
           dataRoot,
           declaration: payload.input.declaration,
           displayName: payload.input.displayName,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           ...(payload.input.id === undefined ? {} : { id: payload.input.id }),
           owner: { kind: 'workspace', workspaceId: payload.input.workspaceId },
           selectCurrent: true,
@@ -2121,7 +2155,7 @@ function inspectSupplyAdmission(
           dataRoot,
           declaration: payload.input.declaration,
           displayName: payload.input.displayName,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           id: payload.input.mcpId,
           owner: { kind: 'workspace', workspaceId: payload.input.workspaceId },
           requireExistingEntry: true,
@@ -2137,7 +2171,7 @@ function inspectSupplyAdmission(
           dataRoot,
           owner: { kind: 'workspace', workspaceId: payload.input.workspaceId },
           mcpId: payload.input.mcpId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
         })
       );
       return { resource: `mcp:${payload.input.mcpId}` };
@@ -2149,7 +2183,7 @@ function inspectSupplyAdmission(
           dataRoot,
           digest: payload.input.digest,
           entryId: payload.input.mcpId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           expectedCurrentDigest: payload.input.expectedCurrentDigest,
           owner: { kind: 'workspace', workspaceId: payload.input.workspaceId },
         })
@@ -2178,7 +2212,7 @@ function inspectSupplyAdmission(
           },
           dataRoot,
           entryId: payload.input.mcpId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           owner: { kind: 'workspace', workspaceId: payload.input.workspaceId },
         });
       });
@@ -2190,7 +2224,7 @@ function inspectSupplyAdmission(
         inspectWorkspacePluginImport({
           baseCatalog: current,
           dataRoot,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           install: payload.input.install,
           ...(payload.input.pluginId ? { pluginId: payload.input.pluginId } : {}),
           ...(payload.input.memberIds ? { memberIds: payload.input.memberIds } : {}),
@@ -2204,12 +2238,13 @@ function inspectSupplyAdmission(
       return { resource: `plugin:${checked.pluginId}@${checked.digest}` };
     }
     case 'catalog.shared-mcp-set-disabled': {
+      sharedMcpForMask(ctx, payload.input.mcpId);
       runSupplyCatalog('shared-mcp-set-disabled-admit', () =>
         inspectSharedMcpSetDisabled({
           baseCatalog: current,
           dataRoot,
           workspaceId: payload.input.workspaceId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
         })
       );
       return { resource: `catalog_mcp:${payload.input.mcpId}` };
@@ -2221,7 +2256,7 @@ function inspectSupplyAdmission(
           dataRoot,
           owner: payload.input.catalogScope,
           entryId: payload.input.entryId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'stage',
           declaration: payload.input.declaration,
         })
@@ -2235,7 +2270,7 @@ function inspectSupplyAdmission(
           dataRoot,
           owner: payload.input.catalogScope,
           entryId: payload.input.entryId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'select',
           versionDigest: payload.input.versionDigest,
           connection: payload.input.connection,
@@ -2253,7 +2288,7 @@ function inspectSupplyAdmission(
           dataRoot,
           owner: payload.input.catalogScope,
           entryId: payload.input.entryId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'disable',
         })
       );
@@ -2266,7 +2301,7 @@ function inspectSupplyAdmission(
           dataRoot,
           owner: payload.input.catalogScope,
           entryId: payload.input.entryId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'remove',
         })
       );
@@ -2281,13 +2316,16 @@ function publicationRestrictions(
   scope: ResourceCatalogOwner
 ) {
   const tx = scope.kind === 'workspace' ? ctx.coreTx : ctx.readTx;
-  if (!tx || !payload.reviewedPolicy)
+  if (
+    !tx ||
+    !payload.reviewedPolicy ||
+    payload.reviewedPolicy.revisionId !== readPolicyHeadIdInTx(tx, { kind: 'server' })
+  )
     throw new StorageOperationRefusalError('conflict', {
       owner: 'Supply',
       check: 'missing-policy-review',
       stage: 'handler',
     });
-  checkReviewedPolicy(tx, payload.reviewedPolicy.writes);
   return payload.reviewedPolicy.restrictions;
 }
 
@@ -2309,15 +2347,6 @@ function serverSelectionGrantsCurrent(tx: StorageReadTx, selection: ConnectorSel
   return true;
 }
 
-function checkReviewedPolicy(tx: StorageReadTx, expected: number | undefined) {
-  if (expected !== undefined && expected !== policyWritesInTx(tx))
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Supply',
-      check: 'connector-reviewed-policy',
-      stage: 'handler',
-    });
-}
-
 function inspectServerSupplyAdmission(
   ctx: StorageWriteContext,
   dataRoot: string,
@@ -2329,7 +2358,6 @@ function inspectServerSupplyAdmission(
   );
   switch (payload.commandName) {
     case 'administration.connector-stage': {
-      checkReviewedPolicy(ctx.readTx, payload.input.expectedPolicyWrites);
       const checked = runSupplyCatalog('server-connector-stage-admit', () =>
         connectorCatalog.inspectConnectorPublish({
           baseCatalog: current,
@@ -2338,7 +2366,7 @@ function inspectServerSupplyAdmission(
           dataRoot,
           owner,
           entryId: payload.input.entryId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'stage',
           declaration: payload.input.declaration,
         })
@@ -2346,7 +2374,6 @@ function inspectServerSupplyAdmission(
       return { resource: `catalog_connector:${payload.input.entryId}@${checked.versionDigest}` };
     }
     case 'administration.connector-select': {
-      checkReviewedPolicy(ctx.readTx, payload.input.expectedPolicyWrites);
       runSupplyCatalog('server-connector-select-admit', () =>
         connectorCatalog.inspectConnectorPublish({
           baseCatalog: current,
@@ -2355,7 +2382,7 @@ function inspectServerSupplyAdmission(
           dataRoot,
           owner,
           entryId: payload.input.entryId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'select',
           versionDigest: payload.input.versionDigest,
           connection: payload.input.connection,
@@ -2374,7 +2401,7 @@ function inspectServerSupplyAdmission(
           dataRoot,
           owner,
           entryId: payload.input.entryId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'disable',
         })
       );
@@ -2387,7 +2414,7 @@ function inspectServerSupplyAdmission(
           dataRoot,
           owner,
           entryId: payload.input.entryId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'remove',
         })
       );
@@ -2405,7 +2432,7 @@ function inspectServerSupplyAdmission(
           dataRoot,
           declaration: payload.input.declaration,
           displayName: payload.input.displayName,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           id: entryId,
           owner,
           selectCurrent: true,
@@ -2420,7 +2447,7 @@ function inspectServerSupplyAdmission(
           dataRoot,
           declaration: payload.input.declaration,
           displayName: payload.input.displayName,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           id: payload.input.mcpId,
           owner,
           requireExistingEntry: true,
@@ -2436,7 +2463,7 @@ function inspectServerSupplyAdmission(
           dataRoot,
           digest: payload.input.digest,
           entryId: payload.input.mcpId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           owner,
         })
       );
@@ -2467,7 +2494,7 @@ function inspectServerSupplyAdmission(
           },
           dataRoot,
           entryId: payload.input.mcpId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
           owner,
         });
       });
@@ -2480,7 +2507,7 @@ function inspectServerSupplyAdmission(
           dataRoot,
           owner,
           mcpId: payload.input.mcpId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedRevision: current.revision,
         })
       );
       return { resource: `catalog_mcp:${payload.input.mcpId}` };
@@ -2588,10 +2615,10 @@ function commitStandingSupplyPublicationInTx(
   ctx: StorageWriteContext,
   input: {
     readonly owner: ResourceCatalogOwner;
+    readonly expectedReadSet: ConfigReadSet;
     readonly sender: SupplyCommandSender;
     readonly requestId: string;
     readonly commandName: string;
-    readonly expectedRevision: number;
     readonly expectedInputHash: string;
     readonly nextCatalog: ResourceCatalogDocument;
     readonly resource: string;
@@ -2624,6 +2651,7 @@ function commitStandingSupplyPublicationInTx(
     'handler'
   );
   const workspaceId = input.owner.kind === 'workspace' ? input.owner.workspaceId : null;
+  const reviewed = supplyReadSetInTx(ctx, input.owner);
   const completion = prepareAuditEvent({
     ...supplyAuditFields(input.sender),
     ...(input.auditLineage ? input.auditLineage : {}),
@@ -2632,7 +2660,7 @@ function commitStandingSupplyPublicationInTx(
     category: 'command',
     action: input.commandName,
     resource: input.resource,
-    resourceRevision: input.expectedRevision + 1,
+    resourceRevision: input.nextCatalog.revision + 1,
     outcome: 'succeeded',
     summary: withSupplyInputMarker(input.summary, input.expectedInputHash),
     now: new Date(ctx.now),
@@ -2640,14 +2668,15 @@ function commitStandingSupplyPublicationInTx(
   const published = runSupplyCatalog(input.commandName, () =>
     publishSupplyCatalogDocumentInTx(ctx.tx, {
       owner: input.owner,
-      expectedRevision: input.expectedRevision,
       document: input.nextCatalog,
       proposer: input.sender.actor,
       reason: input.commandName,
       decisionId: completion.id,
       auditEventId: completion.id,
       publishedAt: ctx.now,
-      targetGeneration: String(ctx.generation ?? 0),
+      expectedReadSet: input.expectedReadSet,
+      targetGeneration: reviewed.targetGeneration,
+      resolvedDependencies: reviewed.dependencies,
       requestKey: supplyRequestKey(
         input.commandName,
         input.requestId,
@@ -2692,13 +2721,15 @@ function verifySupplySqlReplay(
     readonly actor: ActorRef;
     readonly requestId: string;
     readonly commandName: string;
-    readonly expectedPublishedRevision: number;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly operationalOnly?: boolean;
     readonly expectedInputHash: string;
     readonly expectedResource?: string | undefined;
     readonly check: string;
   }
 ): {
   readonly audit: SupplyAuditRow;
+  readonly successorId: string | null;
   readonly catalog: ResourceCatalogDocument;
   readonly revision: number;
 } {
@@ -2739,7 +2770,11 @@ function verifySupplySqlReplay(
       stage: 'project',
     });
   }
-  if (audit.revision !== input.expectedPublishedRevision) {
+  const { ordinal, successor } = reviewedSupplyHistoryInTx(tx, input.owner, input.expectedReadSet);
+  if (
+    audit.revision !== (input.operationalOnly ? ordinal : ordinal + 1) ||
+    (!input.operationalOnly && successor?.auditEventId !== audit.auditEventId)
+  ) {
     throw new StorageOperationRefusalError('recovery_required', {
       owner: 'Supply',
       check: `${input.check}-completion-revision`,
@@ -2764,7 +2799,7 @@ function verifySupplySqlReplay(
       stage: 'project',
     });
   }
-  return { audit, catalog, revision: audit.revision };
+  return { audit, catalog, revision: audit.revision, successorId: successor?.revisionId ?? null };
 }
 
 function projectSupplyRevisionAudit(
@@ -2774,7 +2809,8 @@ function projectSupplyRevisionAudit(
     readonly actor: ActorRef;
     readonly requestId: string;
     readonly commandName: string;
-    readonly expectedPublishedRevision: number;
+    readonly expectedReadSet: ConfigReadSet;
+    readonly operationalOnly?: boolean;
     readonly expectedInputHash: string;
     readonly expectedResource: string;
     readonly check: string;
@@ -2785,7 +2821,8 @@ function projectSupplyRevisionAudit(
     actor: input.actor,
     requestId: input.requestId,
     commandName: input.commandName,
-    expectedPublishedRevision: input.expectedPublishedRevision,
+    expectedReadSet: input.expectedReadSet,
+    operationalOnly: input.operationalOnly ?? false,
     expectedInputHash: input.expectedInputHash,
     expectedResource: input.expectedResource,
     check: input.check,
@@ -2799,7 +2836,7 @@ function projectConnectorStageAudit(
     readonly owner: ResourceCatalogOwner;
     readonly actor: ActorRef;
     readonly requestId: string;
-    readonly expectedRevision: number;
+    readonly expectedReadSet: ConfigReadSet;
     readonly expectedInputHash: string;
     readonly entryId: string;
     readonly check: string;
@@ -2810,7 +2847,7 @@ function projectConnectorStageAudit(
     actor: input.actor,
     requestId: input.requestId,
     commandName: 'administration.connector-stage',
-    expectedPublishedRevision: input.expectedRevision + 1,
+    expectedReadSet: input.expectedReadSet,
     expectedInputHash: input.expectedInputHash,
     check: input.check,
   });
@@ -2835,7 +2872,11 @@ function projectConnectorStageAudit(
       stage: 'project',
     });
   }
-  return { revision: verified.revision, versionDigest: parsed.digest };
+  return {
+    revision: verified.revision,
+    readSet: { ...input.expectedReadSet, expectedRevision: verified.successorId },
+    versionDigest: parsed.digest,
+  };
 }
 
 function projectServerMcpEntryAudit(
@@ -2844,7 +2885,7 @@ function projectServerMcpEntryAudit(
     readonly actor: ActorRef;
     readonly requestId: string;
     readonly commandName: string;
-    readonly expectedRevision: number;
+    readonly expectedReadSet: ConfigReadSet;
     readonly expectedInputHash: string;
     readonly entryId: string;
     readonly check: string;
@@ -2855,7 +2896,7 @@ function projectServerMcpEntryAudit(
     actor: input.actor,
     requestId: input.requestId,
     commandName: input.commandName,
-    expectedPublishedRevision: input.expectedRevision + 1,
+    expectedReadSet: input.expectedReadSet,
     expectedInputHash: input.expectedInputHash,
     check: input.check,
   });
@@ -2888,6 +2929,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'read',
     op: 'supply.catalog.read',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): CatalogReadPayload => {
       const parsed = SupplyCatalogReadPayloadSchema.safeParse(value);
       if (!parsed.success) {
@@ -2957,10 +2999,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         }
       }
       return runSupplyCatalog('catalog-read', () =>
-        readSupplyCatalogDocumentInTx(ctx.tx, {
-          kind: 'workspace',
-          workspaceId: payload.workspaceId,
-        })
+        readSupplyView(ctx, { kind: 'workspace', workspaceId: payload.workspaceId })
       );
     },
   },
@@ -3049,6 +3088,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.command-admit',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): CommandAdmitPayload => {
       const parsed = SupplyCommandAdmitPayloadSchema.safeParse(value);
       if (!parsed.success) {
@@ -3070,18 +3110,14 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       ) {
         requireHumanSender(payload.sender, `${payload.commandName}-human`);
       }
-      if (isWorkspaceConnectorAdmit(payload)) {
-        return authorizeWorkspaceServerWithDataRoot(ctx, {
+      if (payload.commandName === 'catalog.skill-candidate-withdraw') {
+        return authorizeWorkspaceWithDataRoot(ctx, {
           caller: payload.caller,
           workspaceId: admitWorkspaceId(payload),
           dataRoot: payload.dataRoot,
         });
       }
-      return authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: admitWorkspaceId(payload),
-        dataRoot: payload.dataRoot,
-      });
+      return publicationAuthority(payload.commandName)(ctx, payload);
     },
     validateOutput: (value: unknown) => CommandAdmitResultSchema.parse(value),
     receipt: { mode: 'none' },
@@ -3174,6 +3210,13 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       }
 
       assertSupplyRootWriteAdmitted(ctx.readTx, dataRoot, 'command-admit-root-authority', 'admit');
+      const ordinal = requireSupplyReview(
+        ctx,
+        owner,
+        payload.commandName === 'catalog.skill-import'
+          ? payload.publicInput.expectedReadSet
+          : payload.input.expectedReadSet
+      );
       const preflight = inspectSupplyAdmission(ctx, dataRoot, payload);
       appendAuditEvent(
         ctx.tx,
@@ -3186,9 +3229,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           category: 'command',
           action: `${payload.commandName}.admit`,
           resource: preflight.resource,
-          resourceRevision: isOperationalOnlyWorkspaceAdmit(payload)
-            ? admitExpectedRevision(payload)
-            : admitExpectedRevision(payload) + 1,
+          resourceRevision: isOperationalOnlyWorkspaceAdmit(payload) ? ordinal : ordinal + 1,
           outcome: 'succeeded',
           summary: withSupplyInputMarker(`Admitted ${payload.commandName}.`, expectedInputHash),
           now: new Date(ctx.now),
@@ -3205,6 +3246,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.skill-import',
     families: ['workspace'],
+    readsCore: true,
     bindSubject: (payload: SkillImportPayload) => `workspace:${payload.publicInput.workspaceId}`,
     validateInput: (value: unknown): SkillImportPayload => {
       const parsed = SupplySkillImportPayloadSchema.safeParse(value);
@@ -3224,12 +3266,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       );
       return { ...parsed.data, caller, entryId };
     },
-    authorize: (ctx: StorageReadContext, payload: SkillImportPayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.publicInput.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.skill-import'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => SkillImportResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -3241,12 +3279,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'skill_version',
         responseId: payload.entryId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: SkillImportPayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.publicInput.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.skill-import'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: SkillImportPayload,
@@ -3277,7 +3310,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.publicInput.requestId,
           commandName: 'catalog.skill-import',
-          expectedPublishedRevision: payload.publicInput.expectedRevision + 1,
+          expectedReadSet: payload.publicInput.expectedReadSet,
           expectedInputHash,
           check: 'skill-import-project',
         });
@@ -3343,9 +3376,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           createdAt: ctx.now,
           dataRoot,
           displayName: publicInput.displayName,
-          expectedRevision: publicInput.expectedRevision,
+          expectedRevision: current.revision,
           id: payload.entryId,
-          persist: false,
           producer: { kind: 'user', id: producerUserId },
           uploadedSourceId: publicInput.requestId,
           ...(payload.sourceLocator === undefined ? {} : { sourceLocator: payload.sourceLocator }),
@@ -3360,7 +3392,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: publicInput.requestId,
         commandName: 'catalog.skill-import',
-        expectedRevision: publicInput.expectedRevision,
+        expectedReadSet: publicInput.expectedReadSet,
         expectedInputHash,
         nextCatalog: result.catalog,
         resource: `skill:${result.version.entryId}@${result.version.digest}`,
@@ -3374,15 +3406,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.skill-select',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): SkillSelectPayload =>
       parseSupplyWrite(SupplySkillSelectInputSchema, value, 'skill-select-input'),
     bindSubject: (payload: SkillSelectPayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: SkillSelectPayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.skill-select'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => SkillCommandResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -3394,12 +3423,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'skill_catalog',
         responseId: payload.input.skillId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: SkillSelectPayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.skill-select'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: SkillSelectPayload,
@@ -3429,7 +3453,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.skill-select',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash,
           expectedResource: `skill:${payload.input.skillId}@${payload.input.digest}`,
           check: 'skill-select-project',
@@ -3465,10 +3489,9 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           workspaceId: input.workspaceId,
           entryId: input.skillId,
           digest: input.digest,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           expectedCurrentDigest: input.expectedCurrentDigest,
           missingAsIntegrity: true,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -3476,7 +3499,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'catalog.skill-select',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog,
         resource: `skill:${input.skillId}@${input.digest}`,
@@ -3489,15 +3512,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.skill-pin',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): SkillPinPayload =>
       parseSupplyWrite(SupplySkillPinInputSchema, value, 'skill-pin-input'),
     bindSubject: (payload: SkillPinPayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: SkillPinPayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.skill-pin'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => SkillCommandResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -3509,12 +3529,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'skill_catalog',
         responseId: payload.input.skillId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: SkillPinPayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.skill-pin'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: SkillPinPayload,
@@ -3545,7 +3560,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.skill-pin',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash,
           expectedResource,
           check: 'skill-pin-project',
@@ -3582,10 +3597,9 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           workspaceId: input.workspaceId,
           entryId: input.skillId,
           digest: input.digest,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           expectedPinDigest: input.expectedPinDigest,
           missingAsIntegrity: true,
-          persist: false,
           pinAuditRef: admissionAuditId,
         })
       );
@@ -3594,7 +3608,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'catalog.skill-pin',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog,
         resource,
@@ -3607,15 +3621,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.skill-remove',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): SkillRemovePayload =>
       parseSupplyWrite(SupplySkillRemoveInputSchema, value, 'skill-remove-input'),
     bindSubject: (payload: SkillRemovePayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: SkillRemovePayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.skill-remove'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => SkillCommandResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -3627,12 +3638,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'skill_catalog',
         responseId: payload.input.skillId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: SkillRemovePayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.skill-remove'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: SkillRemovePayload,
@@ -3662,7 +3668,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.skill-remove',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash,
           expectedResource: `skill:${payload.input.skillId}`,
           check: 'skill-remove-project',
@@ -3697,8 +3703,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           workspaceId: input.workspaceId,
           entryId: input.skillId,
-          expectedRevision: input.expectedRevision,
-          persist: false,
+          expectedRevision: current.revision,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -3706,7 +3711,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'catalog.skill-remove',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog,
         resource: `skill:${input.skillId}`,
@@ -3719,15 +3724,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.skill-purge',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): SkillPurgePayload =>
       parseSupplyWrite(SupplySkillPurgeInputSchema, value, 'skill-purge-input'),
     bindSubject: (payload: SkillPurgePayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: SkillPurgePayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.skill-purge'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => SkillCommandResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -3739,12 +3741,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'skill_catalog',
         responseId: payload.input.skillId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: SkillPurgePayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.skill-purge'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: SkillPurgePayload,
@@ -3774,7 +3771,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.skill-purge',
-          expectedPublishedRevision: payload.input.expectedRevision,
+          expectedReadSet: payload.input.expectedReadSet,
+          operationalOnly: true,
           expectedInputHash,
           expectedResource: `skill:${payload.input.skillId}@${payload.input.digest}`,
           check: 'skill-purge-project',
@@ -3805,6 +3803,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         },
         'handler'
       );
+      requireSupplyReview(ctx, owner, input.expectedReadSet);
       const current = runSupplyCatalog('skill-purge-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
@@ -3837,8 +3836,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           workspaceId: input.workspaceId,
           entryId: input.skillId,
           digest: input.digest,
-          expectedRevision: input.expectedRevision,
-          persist: false,
+          expectedRevision: current.revision,
           retainedReferences,
         });
       });
@@ -3869,6 +3867,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.skill-candidate-submit',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): SkillCandidateSubmitPayload => {
       const parsed = SupplySkillCandidateSubmitPayloadSchema.safeParse(value);
       if (!parsed.success) {
@@ -3883,12 +3882,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       return { ...parsed.data, caller };
     },
     bindSubject: (payload: SkillCandidateSubmitPayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: SkillCandidateSubmitPayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.skill-candidate-submit'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => SkillCandidateSubmitResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -3900,12 +3895,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'skill_candidate',
         responseId: payload.input.skillId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: SkillCandidateSubmitPayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.skill-candidate-submit'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: SkillCandidateSubmitPayload,
@@ -3937,7 +3927,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.skill-candidate-submit',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash,
           check: 'skill-candidate-submit-project',
         });
@@ -4006,8 +3996,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           entryId: input.skillId,
           evidenceRefs: payload.evidenceRefs ?? [],
-          expectedRevision: input.expectedRevision,
-          persist: false,
+          expectedRevision: current.revision,
           producer: payload.producer!,
           submitter: { kind: 'user', id: submitterUserId },
           summary: input.summary,
@@ -4021,7 +4010,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'catalog.skill-candidate-submit',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result.catalog,
         resource: `skill-candidate:${input.skillId}:${result.candidate.id}`,
@@ -4049,6 +4038,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.skill-candidate-decide',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): SkillCandidateDecidePayload =>
       parseSupplyWrite(
         SupplySkillCandidateDecideInputSchema,
@@ -4056,14 +4046,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         'skill-candidate-decide-input'
       ),
     bindSubject: (payload: SkillCandidateDecidePayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: SkillCandidateDecidePayload) => {
-      requireHumanSender(payload.sender, 'skill-candidate-decide-human');
-      return authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      });
-    },
+    authorize: publicationAuthority('catalog.skill-candidate-decide'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => SkillCandidateDecisionResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -4075,14 +4059,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'skill_candidate',
         responseId: payload.input.candidateId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: SkillCandidateDecidePayload) => {
-        requireHumanSender(payload.sender, 'skill-candidate-decide-human');
-        return authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        });
-      },
+      authorizeReplay: publicationAuthority('catalog.skill-candidate-decide'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: SkillCandidateDecidePayload,
@@ -4110,16 +4087,13 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         const expectedInputHash = sha256CanonicalJson(
           standardSemanticInput(payload.input, payload.sender)
         );
-        const expectedPublishedRevision =
-          payload.input.decision === 'promoted'
-            ? payload.input.expectedRevision + 1
-            : payload.input.expectedRevision;
         const verified = verifySupplySqlReplay(tx, {
           owner,
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.skill-candidate-decide',
-          expectedPublishedRevision,
+          expectedReadSet: payload.input.expectedReadSet,
+          operationalOnly: payload.input.decision !== 'promoted',
           expectedInputHash,
           expectedResource: `skill-candidate:${payload.input.candidateId}`,
           check: 'skill-candidate-decide-project',
@@ -4167,6 +4141,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           'handler'
         );
       }
+      if (input.decision !== 'promoted') requireSupplyReview(ctx, owner, input.expectedReadSet);
       const current = runSupplyCatalog('skill-candidate-decide-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
@@ -4175,11 +4150,10 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: { kind: 'user', id: human.id },
           baseCatalog: current,
           candidateId: input.candidateId,
-          configurationOwner: true,
           dataRoot,
           decision: input.decision,
           expectedCurrentDigest: input.expectedCurrentDigest,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           missingAsIntegrity: true,
           workspaceId: input.workspaceId,
         })
@@ -4205,7 +4179,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           rejectSkillCandidateInTx(ctx.tx, {
             candidateId: input.candidateId,
             actor: { kind: 'user', id: human.id },
-            hasConfigurationAuthority: true,
             decisionAuditRef: completion.id,
             decidedAt: ctx.now,
           })
@@ -4214,6 +4187,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         return;
       }
       // Atomic promotion: advances supply.catalog/default head AND marks skill_candidates promoted in ONE W tx.
+      const reviewed = supplyReadSetInTx(ctx, owner);
       const headState = readSupplyCatalogHeadStateInTx(ctx.readTx, owner);
       if (!headState.revisionId) {
         throw new StorageOperationRefusalError('recovery_required', {
@@ -4241,15 +4215,15 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         promoteSkillCandidateInTx(ctx.tx, {
           workspaceId: input.workspaceId,
           candidateId: input.candidateId,
-          expectedCatalogRevisionId: headState.revisionId!,
           expectedBaseDigest: candidate.baseDigest,
           candidatePayloadVerified: true,
           actor: sender.actor,
-          hasConfigurationAuthority: true,
           decisionId: completion.id,
           decisionAuditRef: completion.id,
           publishedAt: ctx.now,
-          targetGeneration: String(ctx.generation ?? 0),
+          expectedReadSet: input.expectedReadSet,
+          targetGeneration: reviewed.targetGeneration,
+          resolvedDependencies: reviewed.dependencies,
           requestKey: supplyRequestKey(
             'catalog.skill-candidate-decide',
             input.requestId,
@@ -4266,6 +4240,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.skill-candidate-withdraw',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): SkillCandidateWithdrawPayload =>
       parseSupplyWrite(
         SupplySkillCandidateWithdrawInputSchema,
@@ -4333,7 +4308,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.skill-candidate-withdraw',
-          expectedPublishedRevision: payload.input.expectedRevision,
+          expectedReadSet: payload.input.expectedReadSet,
+          operationalOnly: true,
           expectedInputHash,
           expectedResource: `skill-candidate:${payload.input.candidateId}`,
           check: 'skill-candidate-withdraw-project',
@@ -4376,16 +4352,10 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           'handler'
         );
       }
+      requireSupplyReview(ctx, owner, input.expectedReadSet);
       const current = runSupplyCatalog('skill-candidate-withdraw-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
-      if (current.revision !== input.expectedRevision) {
-        throw new StorageOperationRefusalError('revision_conflict', {
-          owner: 'Supply',
-          check: 'skill-candidate-withdraw-revision',
-          stage: 'handler',
-        });
-      }
       // Operational-only withdrawal: updates skill_candidates without creating a new config_revisions row.
       const completion = prepareAuditEvent({
         ...supplyAuditFields(sender),
@@ -4417,6 +4387,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.mcp-create',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): McpCreatePayload => {
       const base = parseSupplyWrite(SupplyMcpCreateInputSchema, value, 'mcp-create-input');
       const entryId = runSupplyCatalog('mcp-create-id', () =>
@@ -4427,12 +4398,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       return { ...base, entryId };
     },
     bindSubject: (payload: McpCreatePayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: McpCreatePayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.mcp-create'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => McpCreateResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -4444,12 +4411,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'mcp_version',
         responseId: payload.entryId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: McpCreatePayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.mcp-create'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: McpCreatePayload,
@@ -4480,7 +4442,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.mcp-create',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash,
           check: 'mcp-create-project',
         });
@@ -4531,9 +4493,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           declaration: input.declaration,
           displayName: input.displayName,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           id: payload.entryId,
-          persist: false,
           selectCurrent: true,
           owner,
         })
@@ -4543,7 +4504,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'catalog.mcp-create',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result.catalog,
         resource: `mcp:${result.version.entryId}@${result.version.digest}`,
@@ -4556,15 +4517,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.mcp-stage-version',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): McpStageVersionPayload =>
       parseSupplyWrite(SupplyMcpStageVersionInputSchema, value, 'mcp-stage-version-input'),
     bindSubject: (payload: McpStageVersionPayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: McpStageVersionPayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.mcp-stage-version'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => McpCreateResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -4576,12 +4534,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'mcp_version',
         responseId: payload.input.mcpId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: McpStageVersionPayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.mcp-stage-version'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: McpStageVersionPayload,
@@ -4612,7 +4565,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.mcp-stage-version',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash,
           check: 'mcp-stage-project',
         });
@@ -4670,9 +4623,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           declaration: input.declaration,
           displayName: input.displayName,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           id: input.mcpId,
-          persist: false,
           selectCurrent: false,
           owner,
         });
@@ -4682,7 +4634,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'catalog.mcp-stage-version',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result.catalog,
         resource: `mcp:${result.version.entryId}@${result.version.digest}`,
@@ -4695,15 +4647,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.mcp-remove',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): McpRemovePayload =>
       parseSupplyWrite(SupplyMcpRemoveInputSchema, value, 'mcp-remove-input'),
     bindSubject: (payload: McpRemovePayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: McpRemovePayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.mcp-remove'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => McpMutationResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -4715,12 +4664,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'mcp_catalog',
         responseId: payload.input.mcpId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: McpRemovePayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.mcp-remove'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: McpRemovePayload,
@@ -4750,7 +4694,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.mcp-remove',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash,
           expectedResource: `mcp:${payload.input.mcpId}`,
           check: 'mcp-remove-project',
@@ -4779,8 +4723,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           owner,
           mcpId: input.mcpId,
-          expectedRevision: input.expectedRevision,
-          persist: false,
+          expectedRevision: current.revision,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -4788,7 +4731,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'catalog.mcp-remove',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog,
         resource: `mcp:${input.mcpId}`,
@@ -4805,12 +4748,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     validateInput: (value: unknown): McpSelectPayload =>
       parseSupplyWrite(SupplyMcpSelectInputSchema, value, 'mcp-select-input'),
     bindSubject: (payload: McpSelectPayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: McpSelectPayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.mcp-select'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => McpMutationResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -4822,12 +4761,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'mcp_catalog',
         responseId: payload.input.mcpId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: McpSelectPayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.mcp-select'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: McpSelectPayload,
@@ -4857,7 +4791,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.mcp-select',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash,
           expectedResource: `mcp:${payload.input.mcpId}@${payload.input.digest}`,
           check: 'mcp-select-project',
@@ -4887,10 +4821,9 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           digest: input.digest,
           entryId: input.mcpId,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           expectedCurrentDigest: input.expectedCurrentDigest,
           owner,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -4898,7 +4831,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'catalog.mcp-select',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog,
         resource: `mcp:${input.mcpId}@${input.digest}`,
@@ -4915,12 +4848,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     validateInput: (value: unknown): McpBindingPayload =>
       parseSupplyWrite(SupplyMcpBindingInputSchema, value, 'mcp-binding-input'),
     bindSubject: (payload: McpBindingPayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: McpBindingPayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.mcp-binding'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => McpMutationResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -4932,12 +4861,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'mcp_catalog',
         responseId: payload.input.mcpId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: McpBindingPayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.mcp-binding'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: McpBindingPayload,
@@ -4967,7 +4891,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.mcp-binding',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash,
           expectedResource: `mcp:${payload.input.mcpId}`,
           check: 'mcp-binding-project',
@@ -5005,7 +4929,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           binding: bindingInput,
           dataRoot,
           entryId: input.mcpId,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           owner,
         });
         const restrictions = publicationRestrictions(ctx, payload, owner);
@@ -5022,9 +4946,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           binding: bindingInput,
           dataRoot,
           entryId: input.mcpId,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           owner,
-          persist: false,
         });
         return { nextCatalog: updated, downgradedWriteTools: inspected.downgradedWriteTools };
       });
@@ -5033,7 +4956,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'catalog.mcp-binding',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog,
         resource: `mcp:${input.mcpId}`,
@@ -5051,6 +4974,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.plugin-import',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): PluginImportPayload => {
       const base = parseSupplyWrite(SupplyPluginImportInputSchema, value, 'plugin-import-input');
       const entryId = runSupplyCatalog('plugin-import-id', () => {
@@ -5066,12 +4990,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       return { ...base, entryId };
     },
     bindSubject: (payload: PluginImportPayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: PluginImportPayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.plugin-import'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => PluginImportResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -5083,12 +5003,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'plugin_version',
         responseId: payload.entryId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: PluginImportPayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.plugin-import'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: PluginImportPayload,
@@ -5119,7 +5034,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.plugin-import',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash,
           check: 'plugin-import-project',
         });
@@ -5181,7 +5096,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         inspectWorkspacePluginImport({
           baseCatalog: current,
           dataRoot,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           install: input.install,
           ...(input.pluginId ? { pluginId: input.pluginId } : {}),
           ...(input.memberIds ? { memberIds: input.memberIds } : {}),
@@ -5201,11 +5116,10 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
             baseCatalog: current,
             createdAt: ctx.now,
             dataRoot,
-            expectedRevision: input.expectedRevision,
+            expectedRevision: current.revision,
             install: input.install,
             ...(input.pluginId ? { pluginId: input.pluginId } : {}),
             ...(input.memberIds ? { memberIds: input.memberIds } : {}),
-            persist: false,
             producer: { kind: 'user', id: producerUserId },
             ...(input.selectedPackageKeys
               ? { selectedPackageKeys: input.selectedPackageKeys }
@@ -5222,7 +5136,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           sender,
           requestId: input.requestId,
           commandName: 'catalog.plugin-import',
-          expectedRevision: input.expectedRevision,
+          expectedReadSet: input.expectedReadSet,
           expectedInputHash,
           nextCatalog: result.catalog,
           resource: `plugin:${result.version.entryId}@${result.version.digest}`,
@@ -5275,9 +5189,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     }),
     validateOutput: (value: unknown) => CatalogDocumentResultSchema.parse(value),
     handler: (ctx: StorageReadContext) =>
-      runSupplyCatalog('server-catalog-read', () =>
-        readSupplyCatalogDocumentInTx(ctx.tx, { kind: 'server' })
-      ),
+      runSupplyCatalog('server-catalog-read', () => readSupplyView(ctx, { kind: 'server' })),
   },
 
   serverCatalogToolResetProject: {
@@ -5311,6 +5223,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'read',
     op: 'supply.plugin-package.verify-digest',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): VerifyPluginPackageDigestPayload => {
       const parsed = z
         .strictObject({
@@ -5380,7 +5293,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     },
     bindSubject: () => 'core',
     authorize: (ctx: StorageReadContext, payload: ServerCommandAdmitPayload) =>
-      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      publicationAuthority(payload.commandName)(ctx, payload),
     validateOutput: (value: unknown) => CommandAdmitResultSchema.parse(value),
     receipt: { mode: 'none' },
     answer: {
@@ -5479,6 +5392,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         'server-command-admit-root-authority',
         'admit'
       );
+      const ordinal = requireSupplyReview(ctx, owner, payload.input.expectedReadSet);
       const preflight = inspectServerSupplyAdmission(ctx, dataRoot, payload);
       appendAuditEvent(
         ctx.tx,
@@ -5490,7 +5404,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           category: 'command',
           action: `${payload.commandName}.admit`,
           resource: preflight.resource,
-          resourceRevision: payload.input.expectedRevision + 1,
+          resourceRevision: ordinal + 1,
           outcome: 'succeeded',
           summary: withSupplyInputMarker(`Admitted ${payload.commandName}.`, expectedInputHash),
           now: new Date(ctx.now),
@@ -5507,6 +5421,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.workspace-connector.stage',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): WorkspaceConnectorStagePayload =>
       parseSupplyWrite(
         SupplyWorkspaceConnectorStageInputSchema,
@@ -5515,12 +5430,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       ),
     bindSubject: (payload: WorkspaceConnectorStagePayload) =>
       `workspace:${payload.input.catalogScope.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: WorkspaceConnectorStagePayload) =>
-      authorizeWorkspaceServerWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.catalogScope.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('administration.connector-stage'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => ConnectorStageResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -5532,12 +5443,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_connector',
         responseId: payload.input.entryId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: WorkspaceConnectorStagePayload) =>
-        authorizeWorkspaceServerWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.catalogScope.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('administration.connector-stage'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: WorkspaceConnectorStagePayload,
@@ -5567,7 +5473,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           owner: payload.input.catalogScope,
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -5595,10 +5501,9 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           owner: input.catalogScope,
           entryId: input.entryId,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'stage',
           declaration: input.declaration,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -5606,7 +5511,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.connector-stage',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result,
         resource: `catalog_connector:${input.entryId}@${result.versionDigest}`,
@@ -5628,12 +5533,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       ),
     bindSubject: (payload: WorkspaceConnectorSelectPayload) =>
       `workspace:${payload.input.catalogScope.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: WorkspaceConnectorSelectPayload) =>
-      authorizeWorkspaceServerWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.catalogScope.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('administration.connector-select'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -5645,12 +5546,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_connector',
         responseId: payload.input.entryId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: WorkspaceConnectorSelectPayload) =>
-        authorizeWorkspaceServerWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.catalogScope.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('administration.connector-select'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: WorkspaceConnectorSelectPayload,
@@ -5681,7 +5577,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'administration.connector-select',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -5712,12 +5608,11 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           owner: input.catalogScope,
           entryId: input.entryId,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'select',
           versionDigest: input.versionDigest,
           connection: input.connection,
           authorize: () => payload.authorized,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -5725,7 +5620,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.connector-select',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result,
         resource: `catalog_connector:${input.entryId}@${input.versionDigest}`,
@@ -5738,6 +5633,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.workspace-connector.disable',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): WorkspaceConnectorSimplePayload =>
       parseSupplyWrite(
         SupplyWorkspaceConnectorSimpleInputSchema,
@@ -5746,12 +5642,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       ),
     bindSubject: (payload: WorkspaceConnectorSimplePayload) =>
       `workspace:${payload.input.catalogScope.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: WorkspaceConnectorSimplePayload) =>
-      authorizeWorkspaceServerWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.catalogScope.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('administration.connector-disable'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -5763,12 +5655,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_connector',
         responseId: payload.input.entryId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: WorkspaceConnectorSimplePayload) =>
-        authorizeWorkspaceServerWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.catalogScope.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('administration.connector-disable'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: WorkspaceConnectorSimplePayload,
@@ -5799,7 +5686,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'administration.connector-disable',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -5829,9 +5716,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           owner: input.catalogScope,
           entryId: input.entryId,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'disable',
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -5839,7 +5725,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.connector-disable',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result,
         resource: `catalog_connector:${input.entryId}`,
@@ -5852,6 +5738,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     kind: 'write',
     op: 'supply.workspace-connector.remove',
     families: ['workspace'],
+    readsCore: true,
     validateInput: (value: unknown): WorkspaceConnectorSimplePayload =>
       parseSupplyWrite(
         SupplyWorkspaceConnectorSimpleInputSchema,
@@ -5860,12 +5747,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       ),
     bindSubject: (payload: WorkspaceConnectorSimplePayload) =>
       `workspace:${payload.input.catalogScope.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: WorkspaceConnectorSimplePayload) =>
-      authorizeWorkspaceServerWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.catalogScope.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('administration.connector-remove'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -5877,12 +5760,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_connector',
         responseId: payload.input.entryId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: WorkspaceConnectorSimplePayload) =>
-        authorizeWorkspaceServerWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.catalogScope.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('administration.connector-remove'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: WorkspaceConnectorSimplePayload,
@@ -5913,7 +5791,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'administration.connector-remove',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -5943,9 +5821,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           owner: input.catalogScope,
           entryId: input.entryId,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'remove',
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -5953,7 +5830,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.connector-remove',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result,
         resource: `catalog_connector:${input.entryId}`,
@@ -5973,8 +5850,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         'server-connector-stage-input'
       ),
     bindSubject: () => 'core',
-    authorize: (ctx: StorageReadContext, payload: ServerConnectorStagePayload) =>
-      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    authorize: publicationAuthority('administration.connector-stage'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => ConnectorStageResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -5986,8 +5863,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_connector',
         responseId: payload.input.entryId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: ServerConnectorStagePayload) =>
-        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      authorizeReplay: publicationAuthority('administration.connector-stage'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: ServerConnectorStagePayload,
@@ -6018,7 +5894,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           owner: { kind: 'server' },
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
-          expectedRevision: payload.input.expectedRevision,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -6039,7 +5915,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         admissionAuditEventId: payload.admissionAuditEventId,
         expectedInputHash,
       });
-      checkReviewedPolicy(ctx.readTx, input.expectedPolicyWrites);
       const current = runSupplyCatalog('server-connector-stage-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
@@ -6051,10 +5926,9 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           owner,
           entryId: input.entryId,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'stage',
           declaration: input.declaration,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -6062,7 +5936,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.connector-stage',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result,
         resource: `catalog_connector:${input.entryId}@${result.versionDigest}`,
@@ -6082,8 +5956,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         'server-connector-select-input'
       ),
     bindSubject: () => 'core',
-    authorize: (ctx: StorageReadContext, payload: ServerConnectorSelectPayload) =>
-      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    authorize: publicationAuthority('administration.connector-select'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -6095,8 +5969,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_connector',
         responseId: payload.input.entryId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: ServerConnectorSelectPayload) =>
-        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      authorizeReplay: publicationAuthority('administration.connector-select'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: ServerConnectorSelectPayload,
@@ -6128,7 +6001,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'administration.connector-select',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -6151,7 +6024,6 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         admissionAuditEventId: payload.admissionAuditEventId,
         expectedInputHash,
       });
-      checkReviewedPolicy(ctx.readTx, input.expectedPolicyWrites);
       const current = runSupplyCatalog('server-connector-select-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
@@ -6164,13 +6036,12 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           owner,
           entryId: input.entryId,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'select',
           versionDigest: input.versionDigest,
           connection: input.connection,
           authorize: (selection) =>
             payload.authorized && serverSelectionGrantsCurrent(ctx.readTx, selection),
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -6178,7 +6049,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.connector-select',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result,
         resource: `catalog_connector:${input.entryId}@${input.versionDigest}`,
@@ -6198,8 +6069,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         'server-connector-disable-input'
       ),
     bindSubject: () => 'core',
-    authorize: (ctx: StorageReadContext, payload: ServerConnectorSimplePayload) =>
-      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    authorize: publicationAuthority('administration.connector-disable'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -6211,8 +6082,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_connector',
         responseId: payload.input.entryId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: ServerConnectorSimplePayload) =>
-        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      authorizeReplay: publicationAuthority('administration.connector-disable'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: ServerConnectorSimplePayload,
@@ -6244,7 +6114,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'administration.connector-disable',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -6276,9 +6146,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           owner,
           entryId: input.entryId,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'disable',
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -6286,7 +6155,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.connector-disable',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result,
         resource: `catalog_connector:${input.entryId}`,
@@ -6306,8 +6175,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         'server-connector-remove-input'
       ),
     bindSubject: () => 'core',
-    authorize: (ctx: StorageReadContext, payload: ServerConnectorSimplePayload) =>
-      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    authorize: publicationAuthority('administration.connector-remove'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -6319,8 +6188,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_connector',
         responseId: payload.input.entryId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: ServerConnectorSimplePayload) =>
-        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      authorizeReplay: publicationAuthority('administration.connector-remove'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: ServerConnectorSimplePayload,
@@ -6352,7 +6220,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'administration.connector-remove',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -6384,9 +6252,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           owner,
           entryId: input.entryId,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           kind: 'remove',
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -6394,7 +6261,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.connector-remove',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result,
         resource: `catalog_connector:${input.entryId}`,
@@ -6421,8 +6288,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       return { ...base, entryId };
     },
     bindSubject: () => 'core',
-    authorize: (ctx: StorageReadContext, payload: ServerMcpCreatePayload) =>
-      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    authorize: publicationAuthority('administration.server-mcp-create'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => ServerMcpEntryResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -6434,8 +6301,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_mcp',
         responseId: payload.entryId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: ServerMcpCreatePayload) =>
-        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      authorizeReplay: publicationAuthority('administration.server-mcp-create'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: ServerMcpCreatePayload,
@@ -6462,7 +6328,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'administration.server-mcp-create',
-          expectedRevision: payload.input.expectedRevision,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -6494,10 +6360,9 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           declaration: input.declaration,
           displayName: input.displayName,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           id: payload.entryId,
           owner,
-          persist: false,
           selectCurrent: true,
         })
       );
@@ -6506,7 +6371,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.server-mcp-create',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result.catalog,
         resource: `catalog_mcp:${result.version.entryId}@${result.version.digest}`,
@@ -6526,8 +6391,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         'server-mcp-stage-version-input'
       ),
     bindSubject: () => 'core',
-    authorize: (ctx: StorageReadContext, payload: ServerMcpStageVersionPayload) =>
-      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    authorize: publicationAuthority('administration.server-mcp-stage-version'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => ServerMcpEntryResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -6539,8 +6404,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_mcp',
         responseId: payload.input.mcpId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: ServerMcpStageVersionPayload) =>
-        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      authorizeReplay: publicationAuthority('administration.server-mcp-stage-version'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: ServerMcpStageVersionPayload,
@@ -6568,7 +6432,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'administration.server-mcp-stage-version',
-          expectedRevision: payload.input.expectedRevision,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -6603,10 +6467,9 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           declaration: input.declaration,
           displayName: input.displayName,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: current.revision,
           id: input.mcpId,
           owner,
-          persist: false,
           selectCurrent: false,
         });
       });
@@ -6615,7 +6478,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.server-mcp-stage-version',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result.catalog,
         resource: `catalog_mcp:${result.version.entryId}@${result.version.digest}`,
@@ -6639,8 +6502,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         'server-mcp-select-version-input'
       ),
     bindSubject: () => 'core',
-    authorize: (ctx: StorageReadContext, payload: ServerMcpSelectVersionPayload) =>
-      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    authorize: publicationAuthority('administration.server-mcp-select-version'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -6652,8 +6515,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_mcp',
         responseId: payload.input.mcpId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: ServerMcpSelectVersionPayload) =>
-        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      authorizeReplay: publicationAuthority('administration.server-mcp-select-version'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: ServerMcpSelectVersionPayload,
@@ -6685,7 +6547,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'administration.server-mcp-select-version',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -6731,8 +6593,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           owner,
           entryId: input.mcpId,
           digest: input.digest,
-          expectedRevision: input.expectedRevision,
-          persist: false,
+          expectedRevision: current.revision,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -6740,7 +6601,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.server-mcp-select-version',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result,
         resource: `catalog_mcp:${input.mcpId}@${input.digest}`,
@@ -6764,8 +6625,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         'server-mcp-update-binding-input'
       ),
     bindSubject: () => 'core',
-    authorize: (ctx: StorageReadContext, payload: ServerMcpUpdateBindingPayload) =>
-      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    authorize: publicationAuthority('administration.server-mcp-update-binding'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown): McpBindingMutationResponse =>
       ServerMcpBindingResultSchema.parse(value),
     receipt: {
@@ -6778,8 +6639,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_mcp',
         responseId: payload.input.mcpId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: ServerMcpUpdateBindingPayload) =>
-        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      authorizeReplay: publicationAuthority('administration.server-mcp-update-binding'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: ServerMcpUpdateBindingPayload,
@@ -6809,7 +6669,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'administration.server-mcp-update-binding',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -6872,7 +6732,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
             binding: bindingInput,
             dataRoot,
             entryId: input.mcpId,
-            expectedRevision: input.expectedRevision,
+            expectedRevision: current.revision,
             owner,
           });
           const restrictions = publicationRestrictions(ctx, payload, owner);
@@ -6890,8 +6750,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
             dataRoot,
             owner,
             entryId: input.mcpId,
-            expectedRevision: input.expectedRevision,
-            persist: false,
+            expectedRevision: current.revision,
             binding: bindingInput,
           });
           return { nextCatalog: updated, downgradedWriteTools: inspected.downgradedWriteTools };
@@ -6902,7 +6761,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.server-mcp-update-binding',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog,
         resource: `catalog_mcp:${input.mcpId}`,
@@ -6923,8 +6782,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
     validateInput: (value: unknown): ServerMcpRemovePayload =>
       parseSupplyWrite(SupplyServerMcpRemoveInputSchema, value, 'server-mcp-remove-input'),
     bindSubject: () => 'core',
-    authorize: (ctx: StorageReadContext, payload: ServerMcpRemovePayload) =>
-      authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+    authorize: publicationAuthority('administration.server-mcp-remove'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -6936,8 +6795,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_mcp',
         responseId: payload.input.mcpId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: ServerMcpRemovePayload) =>
-        authorizeServerWithDataRoot(ctx, { caller: payload.caller, dataRoot: payload.dataRoot }),
+      authorizeReplay: publicationAuthority('administration.server-mcp-remove'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: ServerMcpRemovePayload,
@@ -6966,7 +6824,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'administration.server-mcp-remove',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -6998,8 +6856,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           owner,
           mcpId: input.mcpId,
-          expectedRevision: input.expectedRevision,
-          persist: false,
+          expectedRevision: current.revision,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -7007,7 +6864,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'administration.server-mcp-remove',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result,
         resource: `catalog_mcp:${input.mcpId}`,
@@ -7028,12 +6885,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         'shared-mcp-set-disabled-input'
       ),
     bindSubject: (payload: SharedMcpSetDisabledPayload) => `workspace:${payload.input.workspaceId}`,
-    authorize: (ctx: StorageReadContext, payload: SharedMcpSetDisabledPayload) =>
-      authorizeWorkspaceWithDataRoot(ctx, {
-        caller: payload.caller,
-        workspaceId: payload.input.workspaceId,
-        dataRoot: payload.dataRoot,
-      }),
+    authorize: publicationAuthority('catalog.shared-mcp-set-disabled'),
+    beforeCommit: recheckSupplyPublication,
     validateOutput: (value: unknown) => RevisionResultSchema.parse(value),
     receipt: {
       mode: 'required',
@@ -7045,12 +6898,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         responseKind: 'catalog_mcp',
         responseId: payload.input.mcpId,
       }),
-      authorizeReplay: (ctx: StorageReadContext, payload: SharedMcpSetDisabledPayload) =>
-        authorizeWorkspaceWithDataRoot(ctx, {
-          caller: payload.caller,
-          workspaceId: payload.input.workspaceId,
-          dataRoot: payload.dataRoot,
-        }),
+      authorizeReplay: publicationAuthority('catalog.shared-mcp-set-disabled'),
       checkPriorEffectOnMiss: (
         tx: StorageReadTx,
         payload: SharedMcpSetDisabledPayload,
@@ -7079,7 +6927,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           actor: payload.sender.actor,
           requestId: payload.input.requestId,
           commandName: 'catalog.shared-mcp-set-disabled',
-          expectedPublishedRevision: payload.input.expectedRevision + 1,
+          expectedReadSet: payload.input.expectedReadSet,
           expectedInputHash: sha256CanonicalJson(
             standardSemanticInput(payload.input, payload.sender)
           ),
@@ -7105,34 +6953,24 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
       const local = runSupplyCatalog('shared-mcp-set-disabled-read', () =>
         readSupplyCatalogDocumentInTx(ctx.readTx, owner)
       );
-      if (!input.disabled) {
-        if (
-          local.mcp.disabledServerIds.includes(input.mcpId) &&
-          !local.mcp.entries.some((entry) => entry.id === input.mcpId)
-        ) {
-          const server = { kind: 'server' } as const;
-          const shared = runSupplyCatalog('shared-mcp-server-read', () =>
-            readSupplyCatalogDocumentInTx(ctx.coreTx!, server)
-          );
-          const binding = shared.mcp.bindings.find((b) => b.entryId === input.mcpId);
-          if (
-            shared.mcp.entries.some(
-              (e) => e.id === input.mcpId && e.availability === 'available'
-            ) &&
-            mcpRestrictionHold(
-              server,
-              input.mcpId,
-              null,
-              binding,
-              restrictions.filter((r) => r.workspaceId === input.workspaceId)
-            ).held
-          )
-            throw new StorageOperationRefusalError('catalog_forbidden', {
-              owner: 'Supply',
-              check: 'shared-mcp-restriction',
-              stage: 'handler',
-            });
-        }
+      const shared = sharedMcpForMask(ctx, input.mcpId);
+      if (
+        !input.disabled &&
+        local.mcp.disabledServerIds.includes(input.mcpId) &&
+        !local.mcp.entries.some((entry) => entry.id === input.mcpId) &&
+        mcpRestrictionHold(
+          { kind: 'server' },
+          input.mcpId,
+          null,
+          shared.mcp.bindings.find((binding) => binding.entryId === input.mcpId),
+          restrictions.filter((r) => r.workspaceId === input.workspaceId)
+        ).held
+      ) {
+        throw new StorageOperationRefusalError('catalog_forbidden', {
+          owner: 'Supply',
+          check: 'shared-mcp-restriction',
+          stage: 'handler',
+        });
       }
       const result = runSupplyCatalog('shared-mcp-set-disabled', () =>
         setSharedMcpDisabled({
@@ -7140,9 +6978,8 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
           dataRoot,
           workspaceId: input.workspaceId,
           mcpId: input.mcpId,
-          expectedRevision: input.expectedRevision,
+          expectedRevision: local.revision,
           disabled: input.disabled,
-          persist: false,
         })
       );
       commitStandingSupplyPublicationInTx(ctx, {
@@ -7150,7 +6987,7 @@ export const supplyStorageOperations = defineOwnerStorageOperations('Supply', {
         sender,
         requestId: input.requestId,
         commandName: 'catalog.shared-mcp-set-disabled',
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         expectedInputHash,
         nextCatalog: result,
         resource: `catalog_mcp:${input.mcpId}`,
@@ -7172,7 +7009,7 @@ export async function readServerCatalogOffMain(
     readonly confirmedTargetKinds?: readonly CatalogTargetKind[] | undefined;
     readonly confirmedTargetKeys?: readonly CatalogTargetKey[] | undefined;
   }
-): Promise<ResourceCatalogDocument> {
+): Promise<ReviewedSupplyCatalog> {
   return getCoreStorageClient(dataRoot).read(
     coreTarget(dataRoot),
     ops.serverCatalogRead,
@@ -7217,7 +7054,7 @@ export async function readResourceCatalogOffMain(
     readonly confirmedTargetKinds?: readonly CatalogTargetKind[] | undefined;
     readonly confirmedTargetKeys?: readonly CatalogTargetKey[] | undefined;
   }
-): Promise<ResourceCatalogDocument> {
+): Promise<ReviewedSupplyCatalog> {
   return owner.kind === 'server'
     ? readServerCatalogOffMain(dataRoot, caller, signal, options)
     : readWorkspaceCatalogOffMain(dataRoot, owner.workspaceId, caller, signal, options);
@@ -7394,7 +7231,7 @@ export async function stageConnectorOffMain(
   }
 ): Promise<{
   readonly replayed: boolean;
-  readonly value: { readonly revision: number; readonly versionDigest: string };
+  readonly value: z.output<typeof ConnectorStageResultSchema>;
 }> {
   if (input.command.catalogScope.kind === 'server') {
     return executeAdmittedServerSupplyWrite(dataRoot, {
@@ -7892,7 +7729,7 @@ export async function readWorkspaceCatalogOffMain(
     readonly confirmedTargetKinds?: readonly CatalogTargetKind[] | undefined;
     readonly confirmedTargetKeys?: readonly CatalogTargetKey[] | undefined;
   }
-): Promise<ResourceCatalogDocument> {
+): Promise<ReviewedSupplyCatalog> {
   const target = await workspaceTarget(dataRoot, workspaceId, { access: 'read', signal });
   return getCoreStorageClient(dataRoot).read(
     target,

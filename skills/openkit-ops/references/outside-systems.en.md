@@ -270,7 +270,7 @@ openkit ops call administration.connector-inspect --input - <<'EOF'
 {"catalogScope":{"kind":"server"},"entryId":"issue-tracker"}
 EOF
 
-# 3. Stage the checked definition (pass expectedRevision, expectedProposalDigest, proposedEndpoint, expectedPolicyWrites)
+# 3. Stage the checked definition (pass expectedReadSet, expectedProposalDigest, proposedEndpoint)
 openkit ops describe administration.connector-stage
 new_id && send administration.connector-stage "$request_id" < stage-input.json
 
@@ -288,7 +288,7 @@ new_id && (
 openkit ops describe vault.server-mcp-grant-create
 new_id && send vault.server-mcp-grant-create "$request_id" < grant-input.json
 
-# 5. Select the reviewed version and connection (pass expectedRevision, expectedProposalDigest, expectedPolicyWrites, confirmedVersionHeaders)
+# 5. Select the reviewed version and connection (pass expectedReadSet, expectedProposalDigest, confirmedVersionHeaders)
 openkit ops describe administration.connector-select
 new_id && send administration.connector-select "$request_id" < select-input.json
 
@@ -302,7 +302,7 @@ new_id && send action.read "$request_id" < read-input.json
 
 Use `action.read` and `action.call` with a fresh `requestId` for each deliberate call (the CLI forwards the same ID in both the input and `x-openkit-request-id` and preserves it on the JSON envelope even when Core returns `409 approval_required` or another error). Inspect a lost answer or past Action passively through `audit.workspace-list` (starting with the Workspace and optional `turnId`, following `nextCursor` deliberately) instead of sending another Action call to check whether an earlier one ran. Keep decision status separate from execution outcome. Check the call status for the original request first (an admitted call can still be running with no finish record or observation yet): when `action.call` succeeded with `destinationObservation: "http-202-accepted"`, the outside system accepted the request without confirming completion; when `action.call` succeeded without a verified `destinationObservation`, OpenKit finished its part while completion outside OpenKit remains unconfirmed; and `resultOmitted: true` (`resultOmittedReason: "result_too_large"`) means the call succeeded without storing an oversized payload. When a pin is present on the Audit row, both the system version and binding revision are shown.
 
-Use the catalog revision, proposal digest and Policy write count from the review. If the definition is already present, keep that revision. Otherwise check that staging returned the reviewed declaration digest and use only the revision from that answer for selection. Saving a secret or permission does not advance the catalog revision. Select the exact connection, Workspaces and version you reviewed, with the grant ID returned for that secret. A later inspection never supplies a replacement revision for this review.
+Keep the proposal digest and `readSet` from `action.connector-check`. The Policy write count is for display only. Stop if the set is withheld. Send it as `expectedReadSet` when staging. If the definition is already present, use the checked set to select it. Otherwise verify that staging returned the reviewed declaration digest and that its `readSet` still names the reviewed Policy revision. Use that committed set as `expectedReadSet` for selection. Select the exact connection, Workspaces and version you reviewed with the grant ID returned for that secret. On a conflict, start a new review.
 
 ## Replace A Saved Server Secret
 

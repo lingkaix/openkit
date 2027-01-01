@@ -4,7 +4,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { listWorkspaceAuditEvents } from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { PolicyInterception } from '../policy/interception.js';
@@ -100,16 +100,11 @@ function withdraw(entry: OperationInvocationContext) {
   const startup = loadStartupBootAndConfig({ dataRoot, env: { OPENKIT_CORE_MODE: 'local' } });
   const invoke = createOperationEngine(
     createVaultOperationImplementations({
-      runtimeConfigManager: createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: startup.initialSnapshot,
-        s2ConfigActive: startup.s2ConfigActive,
-      }),
+      runtimeConfigManager: startup.runtimeConfig,
       coreDb: { dataRoot },
       dataRoot,
       vaultUnlockState: vault,
       policyInterception: new PolicyInterception(),
-      readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
       stopWorkersOf: async (ids) => new Map(ids.map((id) => [id, 'proved' as const])),
       closeMcpCredentialGrants: async () => {},
     }),

@@ -7,7 +7,10 @@ import { Profiler, type ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
+import { AccountScope } from '../account/AccountScope';
 import { accountGeneration, advanceAccountGeneration } from '../account/generation';
+import { AccountBoundary } from '../account/SignInScreen';
 import { accountAdmissionKey, useAccountMutation } from '../account/session';
 import { MyChannelsScreen } from './MyChannelsScreen';
 import {
@@ -23,6 +26,7 @@ import {
   requestOf,
   valuesOf,
   viewOf,
+  type WorkspaceMember,
   type WorkspaceMemberList,
 } from './my-channels-model';
 
@@ -152,16 +156,6 @@ const listOf = (part: Partial<ChannelList> = {}): ChannelList => ({
   ...part,
 });
 
-function held<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: unknown) => void;
-  const promise = new Promise<T>((onResolve, onReject) => {
-    resolve = onResolve;
-    reject = onReject;
-  });
-  return { promise, resolve, reject };
-}
-
 /** Does something and lets everything arrive on the page that follows from it at once. */
 const settle = (does: () => void) =>
   act(async () => {
@@ -261,7 +255,20 @@ function setup(
   return {
     core,
     queryClient,
-    wrapper,
+    showAccount: () =>
+      renderHook(() => useAccountMutation(), {
+        wrapper: ({ children }) =>
+          wrapper({
+            children: (
+              <AccountScope>
+                {children}
+                <AccountBoundary>
+                  <MyChannelsScreen />
+                </AccountBoundary>
+              </AccountScope>
+            ),
+          }),
+      }).result,
     commits,
     user: userEvent.setup(),
     show,
@@ -275,8 +282,6 @@ function setup(
       };
       await read();
     },
-    /** The account gate has read the Workspaces of the person again. */
-    admit: () => act(() => void queryClient.setQueryData(accountAdmissionKey, { ...admission })),
     checkIdentity: () =>
       settle(() => void queryClient.invalidateQueries({ queryKey: ['account', 'session-user'] })),
   };
@@ -410,7 +415,7 @@ describe('My channels', () => {
       const page = setup(listOf());
       page.show();
       await unlocked();
-      const early = held<ChannelList>();
+      const early = deferred<ChannelList>();
       page.core.list.mockImplementationOnce(() => early.promise);
       await press(page, 'Refresh');
       page.core.list.mockRejectedValueOnce(new ApiCallError(503, 'Down'));
@@ -430,19 +435,19 @@ describe('My channels', () => {
       const page = setup(listOf());
       page.show();
       await unlocked();
-      const early = held<ChannelList>();
+      const early = deferred<ChannelList>();
       page.core.list.mockImplementationOnce(() => early.promise);
       await press(page, 'Refresh');
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.open.mockImplementationOnce(() => answer.promise);
       await actions.open(page);
-      const check = held<Awaited<ReturnType<typeof page.core.caller>>>();
+      const check = deferred<Awaited<ReturnType<typeof page.core.caller>>>();
       page.core.caller.mockImplementationOnce(() => check.promise);
       await page.checkIdentity();
       await waitFor(() => expect(screen.queryByText('Channels')).toBeNull());
       await settle(() => answer.resolve({ channel: waiting, code: CODE }));
       await settle(() => early.resolve(listOf()));
-      const newer = held<ChannelList>();
+      const newer = deferred<ChannelList>();
       page.core.list.mockImplementationOnce(() => newer.promise);
       await settle(() => check.resolve({ userId: ME, credential: { kind: 'local', scope: null } }));
       expect(await screen.findByText(/Checking the current list/)).toBeVisible();
@@ -457,7 +462,7 @@ describe('My channels', () => {
         const page = setup(listOf());
         const first = page.show();
         await unlocked();
-        const answer = held<unknown>();
+        const answer = deferred<unknown>();
         page.core.add.mockImplementationOnce(() => answer.promise);
         await actions.add(page);
         if (reason === 'the page was left') {
@@ -474,7 +479,7 @@ describe('My channels', () => {
         expect(button(`Actions for ${BRIDGE}`)).toBeVisible();
         expect(screen.queryByRole('dialog')).toBeNull();
         expect(button('Add connection')).toBeDisabled();
-        const newer = held<ChannelList>();
+        const newer = deferred<ChannelList>();
         page.core.list.mockImplementationOnce(() => newer.promise);
         await settle(() => answer.resolve({ connection: bridge, key: KEY }));
         expect(button('Add connection')).toBeDisabled();
@@ -490,12 +495,12 @@ describe('My channels', () => {
       const page = setup(listOf({ channels: [open] }));
       page.show();
       await screen.findByText('dm:42');
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.update.mockImplementationOnce(() => answer.promise);
       await choose(page, ON_BRIDGE, 'Pause');
       const status = () => screen.getAllByRole('status').map((item) => item.textContent);
       expect(status()).toContain('Sending your change. Waiting for the answer.');
-      const list = held<ChannelList>();
+      const list = deferred<ChannelList>();
       page.core.list.mockImplementationOnce(() => list.promise);
       await settle(() => answer.resolve({ channel: open, code: null }));
       await waitFor(() => expect(status()).toContain('Checking the current list…'));
@@ -507,6 +512,29 @@ describe('My channels', () => {
   });
 
   describe('a code or key', () => {
+    it('offers manual selection of a confirmation code when the clipboard is unavailable', async () => {
+      const page = setup(listOf());
+      const browser: Partial<Navigator> = navigator;
+      const clipboard = vi.spyOn(browser, 'clipboard', 'get').mockReturnValue(undefined);
+      try {
+        page.show();
+        await unlocked();
+        page.core.now = listOf({ channels: [waiting] });
+        await press(page, 'Open channel');
+        await send(page, 'Start confirmation');
+        await screen.findByText('Confirmation code (shown once)');
+        expect(screen.queryByLabelText('Confirmation code')).toBeNull();
+        expect(screen.getByText(/reveal.*select.*copy/i)).toBeVisible();
+        await page.user.click(screen.getByRole('switch', { name: 'Reveal code' }));
+        const field = screen.getByLabelText<HTMLInputElement>('Confirmation code');
+        expect(field).toHaveAttribute('readonly');
+        field.select();
+        expect(field.value.slice(field.selectionStart!, field.selectionEnd!)).toBe(CODE);
+      } finally {
+        clipboard.mockRestore();
+      }
+    });
+
     it('is shown in its row until the row changes, and is kept nowhere else', async () => {
       const page = setup(listOf());
       page.show();
@@ -660,13 +688,13 @@ describe('My channels', () => {
       const page = setup(listOf({ channels: [waiting], connections: [bridge, mailer] }));
       page.show();
       await unlocked();
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.open.mockImplementationOnce(() => answer.promise);
       await press(page, 'Open channel');
       await page.user.click(dialog().getByRole('radio', { name: BRIDGE }));
       await send(page, 'Start confirmation');
 
-      const check = held<Awaited<ReturnType<typeof page.core.caller>>>();
+      const check = deferred<Awaited<ReturnType<typeof page.core.caller>>>();
       page.core.caller.mockImplementationOnce(() => check.promise);
       await page.checkIdentity();
       await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -696,7 +724,7 @@ describe('My channels', () => {
         await unlocked();
         await press(page, opener);
         const pressed = dialog().getByRole('button', { name: submit });
-        const check = held<Awaited<ReturnType<typeof page.core.caller>>>();
+        const check = deferred<Awaited<ReturnType<typeof page.core.caller>>>();
         page.core.caller.mockImplementationOnce(() => check.promise);
         await settle(() => {
           void page.queryClient.invalidateQueries({ queryKey: ['account', 'session-user'] });
@@ -724,7 +752,7 @@ describe('My channels', () => {
       const page = setup(listOf());
       page.show();
       await unlocked();
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.open.mockImplementationOnce(() => answer.promise);
       await press(page, 'Open channel');
       await send(page, 'Start confirmation');
@@ -750,18 +778,16 @@ describe('My channels', () => {
 
     it('drops an answer that belongs to an earlier sign-in of the same person', async () => {
       const page = setup(listOf());
-      page.show();
+      const account = page.showAccount();
       await unlocked();
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.open.mockImplementationOnce(() => answer.promise);
       await press(page, 'Open channel');
       await send(page, 'Start confirmation');
-      const account = renderHook(() => useAccountMutation(), { wrapper: page.wrapper }).result;
       for (const operation of ['signOut', 'signIn'] as const)
         await act(() =>
           account.current.mutateAsync({ operation, email: '', password: '', name: '' })
         );
-      page.admit();
       page.core.now = listOf({ channels: [waiting] });
       await settle(() => answer.resolve({ channel: waiting, code: CODE }));
       await unlocked();
@@ -772,7 +798,7 @@ describe('My channels', () => {
     it('says nothing about an answer once the account has changed', async () => {
       const page = setup(listOf({ channels: [open] }));
       page.show();
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.update.mockImplementationOnce(() => answer.promise);
       await choose(page, ON_BRIDGE, 'Pause');
       advanceAccountGeneration();
@@ -899,6 +925,35 @@ describe('My channels', () => {
       );
     });
 
+    it('marks selected Workspaces that are no longer visible without showing their IDs', async () => {
+      const inside: Channel['inside'] = { kind: 'inbox', workspaces: [LOST_1!, LOST_2!] };
+      const page = setup(listOf({ channels: [{ ...open, inside }] }));
+      page.show();
+      await choose(page, ON_BRIDGE, 'Choose Workspaces');
+
+      const first = dialog().getByRole('switch', {
+        name: 'Workspace 1 of 2 that you can no longer see',
+      });
+      expect(first).toBeChecked();
+      expect(
+        dialog().getByRole('switch', { name: 'Workspace 2 of 2 that you can no longer see' })
+      ).toBeChecked();
+      expect(screen.getByRole('dialog')).not.toHaveTextContent(LOST_1!);
+      expect(screen.getByRole('dialog')).not.toHaveTextContent(LOST_2!);
+      await page.user.click(first);
+      expect(
+        dialog().getByRole('switch', { name: 'Workspace that you can no longer see' })
+      ).toBeChecked();
+      await send(page, 'Save Workspaces');
+      expect(page.core.update).toHaveBeenCalledWith(
+        {
+          id: open.id,
+          change: { kind: 'inside', inside: { kind: 'inbox', workspaces: [LOST_2] } },
+        },
+        expect.anything()
+      );
+    });
+
     it('shows the current Workspaces beside a changed choice', async () => {
       const inside = (id: string): Channel['inside'] => ({ kind: 'inbox', workspaces: [id] });
       const page = setup(listOf({ channels: [{ ...open, inside: inside(ALPHA!) }] }), [
@@ -907,7 +962,7 @@ describe('My channels', () => {
       ]);
       page.show();
       await choose(page, ON_BRIDGE, 'Choose Workspaces');
-      await page.user.click(dialog().getByRole('switch', { name: 'Workspace named Beta' }));
+      await page.user.click(dialog().getByRole('switch', { name: `Beta (${BETA})` }));
       await page.become({ channels: [{ ...open, inside: { kind: 'inbox', workspaces: null } }] });
       expect(dialog().getByText('Inbox · All your Workspaces')).toBeVisible();
       await send(page, 'Review again');
@@ -985,7 +1040,7 @@ describe('My channels', () => {
       await press(page, 'Open channel');
       const submit = () => dialog().getByRole('button', { name: 'Start confirmation' });
       const pressed = submit();
-      const newer = held<ChannelList>();
+      const newer = deferred<ChannelList>();
       page.core.list.mockImplementationOnce(() => newer.promise);
       await settle(() => {
         void page.queryClient.invalidateQueries({ queryKey: ['settings', 'my-channels'] });
@@ -1006,7 +1061,7 @@ describe('My channels', () => {
       const row: Channel = { ...waiting, connection: mailer.id, outside: open.outside };
       const page = setup(listOf({ connections: [mailer], channels: [row] }));
       page.show();
-      const answer = held<unknown>();
+      const answer = deferred<unknown>();
       page.core.confirm.mockImplementationOnce(() => answer.promise);
       await page.user.click(
         await screen.findByRole('button', { name: /^Enter confirmation code/ })
@@ -1114,12 +1169,8 @@ describe('My channels', () => {
         'connection named Bridge (1 of 2 with this name)',
       ]);
       await page.user.click(dialog().getByRole('radio', { name: 'Selected Workspaces only' }));
-      for (const number of ['1 of 2', '2 of 2'])
-        expect(
-          dialog().getByRole('switch', {
-            name: new RegExp(`^Workspace ${number} named team$`, 'i'),
-          })
-        ).toBeVisible();
+      expect(dialog().getByRole('switch', { name: `Team (${ALPHA})` })).toBeVisible();
+      expect(dialog().getByRole('switch', { name: `team (${BETA})` })).toBeVisible();
     });
 
     it('is not offered as the owner of a connection before its name is known', async () => {
@@ -1136,11 +1187,13 @@ describe('My channels', () => {
       await press(page, 'Add connection');
       const offered = within(
         dialog().getByRole('radiogroup', { name: 'Who manages this connection' })
-      ).getAllByRole('radio');
-      expect(offered.map((radio) => radio.getAttribute('aria-label'))).toEqual([
-        'Workspace 1 of 2 named Team',
-        'Workspace 2 of 2 named team',
-      ]);
+      );
+      expect(offered.getByRole('radio', { name: `Team (${ALPHA})` })).toBeVisible();
+      expect(offered.getByRole('radio', { name: `team (${BETA})` })).toBeVisible();
+      // The two owners without a known name are not there, and the dialog does not tell their ids.
+      expect(offered.getAllByRole('radio')).toHaveLength(2);
+      for (const id of [LOST_1!, LOST_2!])
+        expect(screen.getByRole('dialog')).not.toHaveTextContent(id);
       expect(dialog().getByText(/A new Workspace is not shown yet/)).toBeVisible();
       await send(page, 'Cancel');
       await page.become({ connectionOwners: owners.slice(2) });
@@ -1387,7 +1440,7 @@ describe('My channels', () => {
     });
 
     it('handles a lost reply at confirm as outcome not known without creating a second confirmation', async () => {
-      const confirmAnswer = held<unknown>();
+      const confirmAnswer = deferred<unknown>();
       const page = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
         pairs: { pairs: [], offers: [acceptedOffer] },
         credentials: {
@@ -1407,7 +1460,7 @@ describe('My channels', () => {
 
       // Simulate Core having committed the pair while the HTTP reply is dropped on the network.
       page.core.nowPairs = { pairs: [openPair], offers: [] };
-      const freshRead = held<PairList>();
+      const freshRead = deferred<PairList>();
       page.core.pairList.mockImplementationOnce(() => freshRead.promise);
 
       await act(async () => {
@@ -1737,7 +1790,7 @@ describe('My channels', () => {
       page.show();
       await screen.findByText(/You do not have a desktop agent connected yet/);
 
-      const refresh = held<CredentialList>();
+      const refresh = deferred<CredentialList>();
       page.core.credentials.mockImplementationOnce(() => refresh.promise);
       await press(page, 'Refresh');
       await press(page, /^Accept pair:/);
@@ -2016,6 +2069,88 @@ describe('My channels', () => {
       page.show();
       expect(await screen.findByText('Access denied')).toBeVisible();
       expect(screen.queryByText(new RegExp(THIRD_MEMBER))).toBeNull();
+    });
+
+    it('displays member names on desktop agent pairs, proposals, and the Other member picker while disambiguating duplicate names', async () => {
+      const namedPair: DesktopPair = {
+        ...openPair,
+        ends: [
+          { user: ME, displayName: 'Ada Lovelace', grant: MY_GRANT },
+          { user: SOMEBODY, displayName: 'Grace Hopper', grant: PEER_GRANT },
+        ],
+      };
+      const namedOffer: DesktopOffer = {
+        ...pendingOffer,
+        first: { user: ME, displayName: 'Ada Lovelace', grant: MY_GRANT },
+        peerUser: THIRD_MEMBER,
+        peerDisplayName: 'Alan Turing',
+      };
+      const duplicateMembers: WorkspaceMember[] = [
+        {
+          workspaceId: ALPHA!,
+          userId: ME,
+          invitationId: null,
+          displayName: 'Ada Lovelace',
+          status: 'active',
+          isOwner: true,
+          revision: 1,
+          joinedAt: T1,
+          createdAt: T1,
+          updatedAt: T1,
+          removedAt: null,
+        },
+        {
+          workspaceId: ALPHA!,
+          userId: SOMEBODY,
+          invitationId: null,
+          displayName: 'Alex',
+          status: 'active',
+          isOwner: false,
+          revision: 1,
+          joinedAt: T1,
+          createdAt: T1,
+          updatedAt: T1,
+          removedAt: null,
+        },
+        {
+          workspaceId: ALPHA!,
+          userId: THIRD_MEMBER,
+          invitationId: null,
+          displayName: 'Alex',
+          status: 'active',
+          isOwner: false,
+          revision: 1,
+          joinedAt: T1,
+          createdAt: T1,
+          updatedAt: T1,
+          removedAt: null,
+        },
+      ];
+      const page = setup(listOf({ channels: [] }), [[ALPHA!, 'Alpha']], {
+        pairs: { pairs: [namedPair], offers: [namedOffer] },
+        credentials: {
+          items: [accessTokenItem(MY_GRANT, ME, 'workspace', [ALPHA!])],
+          canManageServerCredentials: false,
+        },
+        members: { [ALPHA!]: duplicateMembers },
+      });
+      page.show();
+      await unlocked();
+
+      expect(await screen.findByText('Grace Hopper')).toBeVisible();
+      expect(screen.getByText('Alan Turing')).toBeVisible();
+      expect(
+        screen.getByRole('button', {
+          name: `Actions for desktop pair with Grace Hopper (${SOMEBODY}) in Workspace named Alpha`,
+        })
+      ).toBeVisible();
+
+      await press(page, 'Connect two desktop agents');
+      const otherMemberGroup = await dialog().findByRole('radiogroup', { name: 'Other member' });
+      expect(within(otherMemberGroup).getByText('1 of 2 with this name')).toBeVisible();
+      expect(within(otherMemberGroup).getByText('2 of 2 with this name')).toBeVisible();
+      expect(within(otherMemberGroup).getByText(`(${SOMEBODY})`)).toBeVisible();
+      expect(within(otherMemberGroup).getByText(`(${THIRD_MEMBER})`)).toBeVisible();
     });
   });
 });

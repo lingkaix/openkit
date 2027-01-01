@@ -62,6 +62,7 @@ function openHarness() {
     broker,
     harnessInstanceId,
     sandboxBindingRef,
+    sandboxIntegrationBindingRef,
     /** Sends one command that the Harness can always carry out. */
     close: (
       harnessHandleId: string,
@@ -88,7 +89,7 @@ function openHarness() {
     },
     /** The Harness reports what became of a command, and gets the status of the answer. */
     async report(
-      { operationId, sequence }: Command,
+      { harnessInstanceId, operationId, sequence }: Command,
       body: object = CLOSED,
       disposition: 'succeeded' | 'refused' = 'succeeded'
     ) {
@@ -155,6 +156,76 @@ it('sends no instruction when nobody records what becomes of it', async () => {
     })
   ).rejects.toBeInstanceOf(HarnessCommandUnsentError);
   expect(body).not.toHaveBeenCalled();
+});
+
+it('holds the first and repeated delivery at the same number while a sibling Harness can work', async () => {
+  const {
+    broker,
+    harnessInstanceId,
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef,
+    poll,
+    report,
+  } = openHarness();
+  const sibling = 'hinst_2';
+  broker.registerHarness({
+    harnessInstanceId: sibling,
+    sandboxBindingRef,
+    sandboxIntegrationBindingRef,
+    requiredAdapterKind: 'codex',
+  });
+  let allowed = false;
+  const held = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_held' },
+    undefined,
+    { harnessInstanceId, mayDeliver: () => allowed }
+  );
+  const ready = broker.sendHarnessCommand(
+    sandboxBindingRef,
+    'session.close',
+    { launchId: allocateEntityId('launch'), harnessHandleId: 'hnd_ready' },
+    undefined,
+    { harnessInstanceId: sibling }
+  );
+  const other = (await poll(0))!;
+  expect(other).toMatchObject({
+    harnessInstanceId: sibling,
+    sequence: 0,
+    body: { harnessHandleId: 'hnd_ready' },
+  });
+  expect(await report(other)).toBe(204);
+  await expect(ready).resolves.toMatchObject({ disposition: 'succeeded' });
+  expect(await poll(0)).toBeNull();
+
+  allowed = true;
+  const first = (await poll(0))!;
+  expect(first).toMatchObject({
+    harnessInstanceId,
+    sequence: 0,
+    body: { harnessHandleId: 'hnd_held' },
+  });
+  // The reply was lost. A new hold applies even to the same number.
+  allowed = false;
+  expect(await poll(0)).toBeNull();
+  allowed = true;
+  expect(await poll(0)).toEqual(first);
+  expect(await report(first)).toBe(204);
+  await expect(held).resolves.toMatchObject({ disposition: 'succeeded' });
+  expect(await poll(1)).toBeNull();
+  broker.unregisterHarness(sandboxBindingRef);
+});
+
+it('never repeats a withdrawn command and leaves its outcome unknown after delivery', async () => {
+  const { broker, sandboxBindingRef, close, poll } = openHarness();
+  const stop = new AbortController();
+  const sent = close('hnd_stopped', { signal: stop.signal });
+  expect(await poll(0)).toMatchObject({ sequence: 0, body: { harnessHandleId: 'hnd_stopped' } });
+  stop.abort();
+  await expect(sent).rejects.not.toBeInstanceOf(HarnessCommandUnsentError);
+  expect(await poll(0)).toBeNull();
+  broker.unregisterHarness(sandboxBindingRef);
 });
 
 it('gives the number of an abandoned command that never arrived to the next one, and never sends the abandoned one again', async () => {

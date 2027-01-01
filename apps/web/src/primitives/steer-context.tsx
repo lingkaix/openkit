@@ -1,19 +1,11 @@
 import { createContext, type ReactNode, useContext } from 'react';
 
-/** Exact target, text, and request identifier for Check or Retry. */
-export interface SteerReplay {
-  turnId: string;
-  requestId: string;
-  text: string;
-}
-
+export type SteerNote = { turnId: string; text: string };
 /** Composer action while a Task run is open. */
-export interface SteerLiveMode {
-  mode: 'steer' | 'keep-draft';
-  turnId: string;
-  consequence: string;
-  actionLabel: string;
-}
+export type SteerLiveMode = { turnId: string; consequence: string } & (
+  | { mode: 'steer'; actionLabel: string }
+  | { mode: 'keep-draft' }
+);
 
 /** Receipt joined onto one user message. */
 export interface SteerReceiptView {
@@ -24,20 +16,13 @@ export interface SteerReceiptView {
   turnId: string;
 }
 
-/** A command result that has no timeline receipt yet. */
-export interface SteerFailureView {
-  kind: 'not-delivered' | 'unknown';
-  reason: string | null;
-  replay: SteerReplay;
-}
-
 /** What the composer and a user message need while a Task run is open. */
 export interface SteerController {
   live: SteerLiveMode | null;
   pending: boolean;
-  failure: SteerFailureView | null;
-  submit: (replay: SteerReplay) => Promise<unknown>;
-  replay: (replay: SteerReplay) => void;
+  submit: (note: SteerNote) => Promise<unknown>;
+  retryFor: (receipt: SteerReceiptView) => { send?: (note: SteerNote) => void; status?: ReactNode };
+  look: () => void;
   receipt: (itemId: string) => SteerReceiptView | null;
 }
 

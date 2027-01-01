@@ -24,7 +24,7 @@ import {
   type ActionConditionOwner,
   evaluateActionAuthority,
 } from '../policy/action-conditions.js';
-import { compileServerPolicy, withAdmittedPolicySnapshot } from '../policy/admitted-document.js';
+import { withAdmittedPolicySnapshot } from '../policy/admitted-document.js';
 import { preparePolicyConfiguration } from '../policy/configuration.js';
 import {
   listServerPermissionDecisionsOffMain,
@@ -43,7 +43,7 @@ import { createStorageFixture, type StorageFixture } from './test-support/storag
 
 const NOW_ISO = '2026-12-27T12:00:00.000Z';
 const NOW = new Date(NOW_ISO);
-const FUTURE = '2027-01-01T00:00:00.000Z';
+const FUTURE = '2099-01-01T00:00:00.000Z';
 const PAST = '2026-12-01T00:00:00.000Z';
 
 let fixture: StorageFixture | null = null;
@@ -99,7 +99,6 @@ function makeToken(
     ownerUserId,
     issuerRef: { kind: 'user', id: ownerUserId },
     principalRef: null,
-    runSubject: null,
     scope: 'workspace',
     workspaceIds: [],
     status: 'active',
@@ -303,25 +302,11 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
       },
     ];
 
-    const makeOwner = (doc: PolicyDocumentV1): ActionConditionOwner => {
-      const compiled = compileServerPolicy(doc);
-      return {
-        dataRoot,
-        runtimeConfig: {
-          current: () =>
-            ({
-              openKitConfig: { policy: { mediation: doc } },
-              compiledServerPolicy: compiled,
-            }) as ReturnType<ActionConditionOwner['runtimeConfig']['current']>,
-        },
-      };
-    };
-
     const runInPolicy = async <T>(
       actor: Actor,
       fn: (owner: ActionConditionOwner) => Promise<T> | T
     ) => {
-      const owner = makeOwner((await readHead(dataRoot)).revision.document);
+      const owner = { dataRoot };
       return runWithWorkspaceMembershipContext(
         dataRoot,
         workspaceId,
@@ -562,18 +547,7 @@ describe('Policy edits, bidirectional Audit, non-caching pending answers, and is
     const runFreshRestartEval = async (
       caller: Extract<ActionAuthorityCaller, { readonly actor: Actor }>
     ) => {
-      const validated = (await readHead(dataRoot)).revision.document;
-      const compiled = compileServerPolicy(validated);
-      const owner: ActionConditionOwner = {
-        dataRoot,
-        runtimeConfig: {
-          current: () =>
-            ({
-              openKitConfig: { policy: { mediation: validated } },
-              compiledServerPolicy: compiled,
-            }) as ReturnType<ActionConditionOwner['runtimeConfig']['current']>,
-        },
-      };
+      const owner: ActionConditionOwner = { dataRoot };
       const authority: WorkspaceAuthorityCoreSnapshot = {
         dataRoot,
         mode: 'workspace',

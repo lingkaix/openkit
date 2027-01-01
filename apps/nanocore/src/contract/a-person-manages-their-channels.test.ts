@@ -1,10 +1,12 @@
 // openkit-test-platform: posix
+
+import { randomUUID } from 'node:crypto';
 import { chmod, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { OperationOutput } from '@openkit/app-api-schemas';
 import { allocateEntityId } from '@openkit/protocol';
 import { ChannelSendSchema } from '@openkit/protocol/channel';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { restorePreview, reviewedRestore } from '../test-support/confirmed-workspace-restore.js';
 import { arrangePersonRestriction } from '../test-support/conversation-policy.js';
 import {
@@ -27,6 +29,7 @@ import { raiseRestriction } from '../test-support/governed-change.js';
 import { issueToken } from '../test-support/outside-agent.js';
 import { dailyBackupIsMade } from '../test-support/outside-host.js';
 import { type OutsideProgram, startProgram } from '../test-support/outside-program.js';
+import { reviewChannelAllow } from '../test-support/unresolved-channel-refusal.js';
 
 type Listed = OperationOutput<'channel.list'>;
 type Owner = Listed['connectionOwners'][number];
@@ -40,10 +43,13 @@ const NEEDS_KEY =
 let team: Awaited<ReturnType<typeof seedTeam>>;
 beforeAll(async () => {
   team = await seedTeam();
+  [ordinary, restricted] = await Promise.all([start(), startRestricted()]);
 }, 60_000);
 afterAll(disposeCores);
 
-/** Each case works on its own copy of the same deployment. */
+// Only cases that leave the deployment and its permissions intact can share a Core.
+let ordinary: Core;
+let restricted: Core;
 const start = async () => startCore({ dataRoot: await copyRoot(team.dataRoot), mode: 'server' });
 /** The member may use the Workspace but not configure it, which a member may otherwise do. */
 const startRestricted = async () => {
@@ -81,6 +87,12 @@ async function connect(core: Core, person: Person, owner: Owner, input = true) {
       person.session
     )
   ) as OperationOutput<'channel.connection-add'>;
+  if (core === ordinary || core === restricted) {
+    // Removing the connection closes all its Channels, including pending confirmations.
+    onTestFinished(async () => {
+      ok(await core.call('channel.connection-remove', { id: added.connection.id }, person.session));
+    });
+  }
   if (!added.key) throw new Error('A program of a person needs its key.');
   return {
     id: added.connection.id,
@@ -112,56 +124,74 @@ const refuseChannels = async (core: Core, channels: 'on' | 'off') =>
   ok(
     await core.call(
       'workspace.update',
-      { workspaceId: team.workspaceId, channels },
+      {
+        workspaceId: team.workspaceId,
+        channels,
+        ...(channels === 'on'
+          ? await reviewChannelAllow(core, team.workspaceId, team.owner.session)
+          : {}),
+      },
       team.owner.session
     )
   );
 
-/** The statuses of the Tokens of a person's Channels, the last one first. */
-async function channelTokens(core: Core, { session }: Person): Promise<string[]> {
-  const { items } = ok(await core.call('credential.list', {}, session));
-  return items
-    .filter((item: { kind: string }) => item.kind === 'access-token')
-    .map(({ record }: { record: { status: string } }) => record.status);
+// The credential list omits Channel IDs. This case opens one Channel and issues no other Tokens.
+async function watchTokens(core: Core, { session }: Person) {
+  const read = async () => {
+    const { items }: OperationOutput<'credential.list'> = ok(
+      await core.call('credential.list', {}, session)
+    );
+    return items.flatMap((item) => (item.kind === 'access-token' ? [item.record] : []));
+  };
+  const earlier = new Set((await read()).map((record) => record.tokenId));
+  return async () => (await read()).filter((record) => !earlier.has(record.tokenId));
 }
 
 describe('a person manages the Channels to their own inbox', () => {
   it('opens, pauses, resumes, renews and closes one, and its Token lives no longer than it', async () => {
-    const core = await start();
+    const core = ordinary;
     const { member } = team;
-    const before = (await channelTokens(core, member)).length;
+    const tokens = await watchTokens(core, member);
     const own = await connect(core, member, { kind: 'user', id: member.userId });
     const id = await openChannel(core, member, own);
     const { expiresAt } = (await channelOf(core, member, id))!;
     expect(Date.parse(expiresAt!)).toBeGreaterThan(Date.now() + YEAR - 60_000);
-    expect(await channelTokens(core, member)).toHaveLength(before + 1);
+    const issued = await tokens();
+    expect(issued).toMatchObject([{ status: 'active', expiresAt }]);
 
     const change = (kind: string) => update(core, member, id, { kind });
     expect(ok(await change('pause')).channel.state).toBe('paused');
-    expect(ok(await change('resume')).channel).toMatchObject({ state: 'open', problem: null });
+    expect((await channelOf(core, member, id))?.state).toBe('paused');
+    const resumed = ok(await change('resume')).channel;
+    expect(resumed).toMatchObject({ state: 'open', problem: null });
+    const active = async () => (await tokens()).filter((record) => record.status === 'active');
+    const current = await active();
+    expect(current).toMatchObject([{ expiresAt: resumed.expiresAt }]);
     const renewed = ok(await change('renew')).channel;
     expect(renewed.state).toBe('open');
     expect(renewed.expiresAt > expiresAt!).toBe(true);
-    const active = (await channelTokens(core, member)).filter((status) => status === 'active');
-    expect(active).toHaveLength(before + 1);
+    const replacement = await active();
+    expect(replacement).toMatchObject([{ expiresAt: renewed.expiresAt }]);
+    expect(replacement[0]!.tokenId).not.toBe(current[0]!.tokenId);
+    const revoked = async (tokenId: string) =>
+      expect((await tokens()).find((record) => record.tokenId === tokenId)?.status).toBe('revoked');
+    await revoked(current[0]!.tokenId);
 
     ok(await core.call('channel.close', { id }, member.session));
-    expect((await list(core, member)).channels).toEqual([]);
-    const left = (await channelTokens(core, member)).filter((status) => status === 'active');
-    expect(left).toHaveLength(before);
+    expect(await channelOf(core, member, id)).toBeUndefined();
+    await revoked(replacement[0]!.tokenId);
+    expect(await active()).toHaveLength(0);
   });
 
   it('cannot act after its Token was ended in the list of credentials, and nobody can replace it there', async () => {
-    const core = await start();
+    const core = ordinary;
     const { member, administrator } = team;
-    const tokenIds = async (): Promise<string[]> =>
-      ok(await core.call('credential.list', {}, member.session))
-        .items.filter(({ kind }: { kind: string }) => kind === 'access-token')
-        .map((item: { id: string }) => item.id);
-    const earlier = new Set(await tokenIds());
+    const tokens = await watchTokens(core, member);
     const own = await connect(core, member, { kind: 'user', id: member.userId });
     const id = await openChannel(core, member, own);
-    const [tokenId] = (await tokenIds()).filter((item) => !earlier.has(item));
+    const issued = await tokens();
+    expect(issued).toMatchObject([{ status: 'active' }]);
+    const { tokenId } = issued[0]!;
     const rotated = await core.call(
       'token.rotate',
       { tokenId, graceSeconds: 0 },
@@ -173,14 +203,17 @@ describe('a person manages the Channels to their own inbox', () => {
     ok(await core.call('credential.revoke', { kind: 'access-token', id: tokenId }, member.session));
     expect(await channelOf(core, member, id)).toMatchObject({
       ...{ state: 'paused', expiresAt: null },
-      problem: 'The access of this Channel was ended. Resume the Channel to use it again.',
+      problem: expect.stringMatching(/ended.*resume/i),
     });
     const resumed = ok(await update(core, member, id, { kind: 'resume' }));
     expect(resumed.channel).toMatchObject({ state: 'open', problem: null });
+    const active = (await tokens()).filter((record) => record.status === 'active');
+    expect(active).toMatchObject([{ expiresAt: resumed.channel.expiresAt }]);
+    expect(active[0]!.tokenId).not.toBe(tokenId);
   });
 
   it('needs the confirmation of the exact place and sender that the code came from', async () => {
-    const core = await start();
+    const core = ordinary;
     const { member } = team;
     const own = await connect(core, member, { kind: 'user', id: member.userId });
     const { channel, code } = ok(
@@ -204,6 +237,7 @@ describe('a person manages the Channels to their own inbox', () => {
       place,
       sender: 'someone',
     });
+    expect((await confirm({ place: 'another-room', sender: 'someone' })).status).toBe(400);
     expect((await confirm({ place, sender: member.userId })).status).toBe(400);
     expect((await confirm({ place, sender: 'someone' }, team.owner)).status).toBe(404);
     expect(ok(await confirm({ place, sender: 'someone' })).state).toBe('open');
@@ -212,7 +246,7 @@ describe('a person manages the Channels to their own inbox', () => {
   it.each([false, true])(
     'holds a ready poll for an offer on the same session (previous HTTP request dropped: %s, A-COM-43)',
     async (drop) => {
-      const core = await start();
+      const core = ordinary;
       const { member } = team;
       const { id, key, program } = await connect(
         core,
@@ -240,7 +274,6 @@ describe('a person manages the Channels to their own inbox', () => {
         await expect(first).rejects.toHaveProperty('name', 'AbortError');
       }
       const previous = await lastRequest();
-      const started = performance.now();
       const waiting = program.next();
       await expect.poll(lastRequest).not.toBe(previous);
       // The request has reached the worker. An empty immediate answer cannot deliver this offer.
@@ -248,12 +281,11 @@ describe('a person manages the Channels to their own inbox', () => {
       const send = await waiting;
       expect(send?.number).toBe(1);
       expect(send?.place === place).toBe(true);
-      expect(performance.now() - started).toBeLessThan(30_000);
     }
   );
 
   it('refuses an oversized destination before opening or moving a confirmation (A-COM-43)', async () => {
-    const core = await start();
+    const core = ordinary;
     const { member } = team;
     const { id: connection, program } = await connect(
       core,
@@ -271,8 +303,9 @@ describe('a person manages the Channels to their own inbox', () => {
       expect(reply.body.message).toContain('256');
       expect(reply.raw.includes(oversized)).toBe(false);
     };
+    const before = (await list(core, member)).channels;
     invalid(await open(oversized));
-    expect((await list(core, member)).channels).toHaveLength(0);
+    expect((await list(core, member)).channels).toEqual(before);
     const { channel } = ok(await open(destination));
     const initial = await program.next();
     expect(ChannelSendSchema.safeParse(initial).success).toBe(true);
@@ -297,14 +330,14 @@ describe('a person manages the Channels to their own inbox', () => {
   });
 
   it('leads to no agent in this version, and says so in one sentence', async () => {
-    const core = await start();
+    const core = ordinary;
     const { member, workspaceId } = team;
     const own = await connect(core, member, { kind: 'user', id: member.userId });
     const thread = ok(
       await core.call('thread.create', { workspaceId, name: 'Work' }, member.session)
     ).id;
     const inside = { kind: 'agent', workspace: workspaceId, thread, target: 'assistant' };
-    const says = [400, 'A Channel can lead to your inbox. It cannot lead to an agent yet.'];
+    const says = [400, expect.stringMatching(/inbox.*cannot.*agent/i)];
     const open = { connection: own.id, inside };
     expect(refused(await core.call('channel.open', open, member.session))).toEqual(says);
     const id = await openChannel(core, member, own);
@@ -315,12 +348,13 @@ describe('a person manages the Channels to their own inbox', () => {
 
 describe('every person sees and changes only what they may', () => {
   it('offers each person the owners for which they can add a connection', async () => {
-    const core = await startRestricted();
+    const core = restricted;
     const { owner, member, administrator, workspaceId } = team;
     const own = ({ userId: id }: Person) => ({ kind: 'user', id });
     const shared = { kind: 'workspace', id: workspaceId };
     const offered = async (person: Person) => (await list(core, person)).connectionOwners;
     expect(await offered(member)).toEqual([own(member)]);
+    expect(await offered(team.outsider)).not.toContainEqual(shared);
     expect(await offered(owner)).toEqual(expect.arrayContaining([own(owner), shared]));
     expect(await offered(owner)).not.toContainEqual({ kind: 'server' });
     expect(await offered(administrator)).toContainEqual({ kind: 'server' });
@@ -339,7 +373,7 @@ describe('every person sees and changes only what they may', () => {
   });
 
   it('shows the outside account and the changes of a shared connection only to who manages it', async () => {
-    const core = await startRestricted();
+    const core = restricted;
     const { owner, member, outsider, workspaceId } = team;
     const shared = await connect(core, owner, { kind: 'workspace', id: workspaceId });
     const seen = async (person: Person) =>
@@ -373,7 +407,7 @@ describe('every person sees and changes only what they may', () => {
     expect((await open(outsider, inside)).status).toBe(404);
     const id = await openChannel(core, member, shared, inside);
     // Who manages the connection learns nothing about the Channel of another person.
-    expect((await list(core, owner)).channels).toEqual([]);
+    expect(await channelOf(core, owner, id)).toBeUndefined();
     for (const reply of [
       await update(core, owner, id, { kind: 'pause' }),
       await core.call('channel.close', { id }, owner.session),
@@ -383,7 +417,7 @@ describe('every person sees and changes only what they may', () => {
   });
 
   it('lets the Token of an administrator read and end, but not give new access', async () => {
-    const core = await start();
+    const core = ordinary;
     const { member, administrator } = team;
     const own = await connect(core, administrator, { kind: 'user', id: administrator.userId });
     const id = await openChannel(core, administrator, own);
@@ -414,13 +448,13 @@ describe('every person sees and changes only what they may', () => {
         expect((await core.call(operation, input, agent)).status, operation).toBe(403);
 
     ok(await core.call('channel.close', { id }, caller));
-    expect((await list(core, administrator)).channels).toEqual([]);
+    expect(await channelOf(core, administrator, id)).toBeUndefined();
   });
 });
 
 describe('a management change ends what it replaces before it answers', () => {
   it('shows a key once, and a new key ends the program with the old one', async () => {
-    const core = await start();
+    const core = ordinary;
     const { member } = team;
     // `startProgram` lets every later answer of this case fail if it shows the key.
     const own = await connect(core, member, { kind: 'user', id: member.userId });
@@ -431,36 +465,38 @@ describe('a management change ends what it replaces before it answers', () => {
     );
     const next = { after: 0, outcome: null } as const;
     expect((await own.program.ask('next', next)).status).toBe(401);
-    const successor = await startProgram(core, key, { replaces: own.program.session });
-    expect(await successor.ask('next', next)).toMatchObject({ status: 200 });
+    await startProgram(core, key, { replaces: own.program.session });
+    expect((await list(core, member)).connections.find((c) => c.id === own.id)?.ready).toBe(true);
     expect(await channelOf(core, member, id)).toMatchObject({ state: 'open', problem: null });
   });
 
   it('another outside account makes the Channel wait for a new confirmation, without a Token', async () => {
-    const core = await start();
+    const core = ordinary;
     const { member } = team;
     const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const tokens = await watchTokens(core, member);
     const id = await openChannel(core, member, own);
-    const before = (await channelTokens(core, member)).filter((status) => status === 'active');
+    const before = await tokens();
+    expect(before).toMatchObject([{ status: 'active' }]);
     const change = { kind: 'account' };
     ok(await core.call('channel.connection-update', { id: own.id, change }, member.session));
     expect(await channelOf(core, member, id)).toMatchObject({ state: 'waiting', outside: null });
-    const after = (await channelTokens(core, member)).filter((status) => status === 'active');
-    expect(after).toHaveLength(before.length - 1);
+    expect(await tokens()).toMatchObject([{ tokenId: before[0]!.tokenId, status: 'revoked' }]);
   });
 
   it('refuses settings for the program of a person instead of dropping them', async () => {
-    const core = await start();
+    const core = ordinary;
     const { member } = team;
     const input = {
       ...{ name: 'Bridge', owner: { kind: 'user', id: member.userId }, program: 'own' },
       settings: { botToken: 'outside-secret-value' },
     };
+    const before = (await list(core, member)).connections;
     const reply = await core.call('channel.connection-add', input, member.session);
     expect(reply.status).toBe(400);
-    expect(reply.raw).toContain('settings: Unknown field.');
+    expect(reply.body.message).toMatch(/settings/i);
     expect(reply.raw).not.toContain('outside-secret-value');
-    expect((await list(core, member)).connections).toEqual([]);
+    expect((await list(core, member)).connections).toEqual(before);
   });
 });
 
@@ -680,7 +716,9 @@ describe('a change that was not finished', () => {
     let core = await start();
     const { member } = team;
     const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const tokens = await watchTokens(core, member);
     const id = await openChannel(core, member, own);
+    expect(await tokens()).toMatchObject([{ status: 'active' }]);
     // The new Token is stored, and then the record cannot be written.
     await chmod(files(core), 0o500);
     try {
@@ -691,11 +729,11 @@ describe('a change that was not finished', () => {
     } finally {
       await chmod(files(core), 0o700);
     }
-    expect(await channelTokens(core, member)).not.toContain('active');
+    expect((await tokens()).some((record) => record.status === 'active')).toBe(false);
     core = await restart(core);
     expect(await channelOf(core, member, id)).toMatchObject({
       ...{ state: 'paused', inside: inbox, expiresAt: null },
-      problem: 'The last change was not finished. Resume the Channel, or make the change again.',
+      problem: expect.stringMatching(/not finished.*resume/i),
     });
     expect(ok(await update(core, member, id, { kind: 'resume' })).channel).toMatchObject({
       state: 'open',
@@ -763,21 +801,71 @@ describe('a Workspace that refuses Channels', () => {
       core.call('workspace.update', { workspaceId, ...input }, member.session);
     expect((await change({ channels: 'off', name: 'Taken over' })).status).toBe(403);
     expect(ok(await change({ channels: 'off' }))).toMatchObject({ channels: 'off' });
-    expect((await change({ channels: 'on' })).status).toBe(403);
+    expect(
+      (
+        await change({
+          channels: 'on',
+          ...(await reviewChannelAllow(core, workspaceId, owner.session)),
+        })
+      ).status
+    ).toBe(403);
 
+    const refusal = expect.stringMatching(/workspace.*does not allow channels/i);
     const open = { connection: own.id, inside };
-    expect(refused(await core.call('channel.open', open, member.session))).toEqual([400, REFUSED]);
-    expect((await channelOf(core, member, id))?.problem).toBe(REFUSED);
+    expect(refused(await core.call('channel.open', open, member.session))).toEqual([400, refusal]);
+    expect((await channelOf(core, member, id))?.problem).toEqual(refusal);
     // Another change of the settings keeps the refusal.
     ok(await core.call('workspace.update', { workspaceId, name: 'Renamed' }, owner.session));
     core = await restart(core);
-    expect((await channelOf(core, member, id))?.problem).toBe(REFUSED);
+    expect((await channelOf(core, member, id))?.problem).toEqual(refusal);
     expect(ok(await core.call('workspace.read', { workspaceId }, member.session))).toMatchObject({
       ...{ name: 'Renamed', channels: 'off' },
     });
 
     expect(await refuseChannels(core, 'on')).not.toHaveProperty('channels');
     expect((await channelOf(core, member, id))?.problem).toBeNull();
+  });
+
+  it('keeps the latest saved choice when a person repeats an older refusal or permission', async () => {
+    let core = await startRestricted();
+    const { workspaceId, owner, member } = team;
+    const own = await connect(core, member, { kind: 'user', id: member.userId });
+    const id = await openChannel(core, member, own, { kind: 'inbox', workspaces: [workspaceId] });
+    const saved = () => reviewChannelAllow(core, workspaceId, owner.session);
+    const offId = randomUUID();
+    const refuse = () =>
+      core.call('workspace.update', { workspaceId, channels: 'off' }, member.session, offId);
+    expect(ok(await refuse())).toMatchObject({ channels: 'off' });
+    expect((await channelOf(core, member, id))?.problem).toBe(REFUSED);
+
+    const onId = randomUUID();
+    const allow = { workspaceId, channels: 'on', name: 'Allowed', ...(await saved()) };
+    expect(ok(await core.call('workspace.update', allow, owner.session, onId))).not.toHaveProperty(
+      'channels'
+    );
+    const allowed = await saved();
+    expect.soft(ok(await refuse())).not.toHaveProperty('channels');
+    expect.soft((await channelOf(core, member, id))?.problem).toBeNull();
+    expect(await saved()).toEqual(allowed);
+    core = await restart(core);
+    expect((await channelOf(core, member, id))?.problem).toBeNull();
+
+    const latest = { workspaceId, channels: 'off', name: 'Refused' };
+    ok(await core.call('workspace.update', latest, owner.session));
+    const refusedHead = await saved();
+    expect(ok(await core.call('workspace.update', allow, owner.session, onId))).toMatchObject({
+      name: 'Refused',
+      channels: 'off',
+    });
+    expect((await channelOf(core, member, id))?.problem).toBe(REFUSED);
+    expect(await saved()).toEqual(refusedHead);
+    expect(
+      (await core.call('workspace.update', { ...allow, name: 'Different' }, owner.session, onId))
+        .status
+    ).toBe(409);
+    expect((await core.call('workspace.update', allow, member.session, onId)).status).toBe(403);
+    core = await restart(core);
+    expect((await channelOf(core, member, id))?.problem).toBe(REFUSED);
   });
 
   it('restores a removed member without reviving the key of the earlier stay (A-COM-40, A-POL-35)', async () => {

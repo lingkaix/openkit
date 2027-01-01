@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -15,6 +16,7 @@ import {
   accepted,
   CANCELLED,
   endOfTask,
+  eventually,
   firstRun,
   openWorkers,
   scheduleWork,
@@ -24,8 +26,8 @@ import {
   type WorkerSeed,
   workerTurn,
 } from '../test-support/outside-host.js';
-
 import { openOperator } from '../test-support/stored-credentials.js';
+import { invalidateSession } from '../vault/vault-storage.js';
 
 const endpoint = 'https://orders.example.test';
 const entryId = 'orders';
@@ -69,6 +71,7 @@ const publicOrders = {
 };
 const title = 'synthetic-payload-must-not-be-in-audit';
 const calls: { method: string | undefined; route: boolean; body: boolean }[] = [];
+let holdPost: Promise<void> | undefined;
 const service = createServer(async (req, res) => {
   let body = '';
   for await (const part of req) body += part;
@@ -77,6 +80,7 @@ const service = createServer(async (req, res) => {
     route: req.url === '/orders/42?edition=one',
     body: req.method === 'POST' ? body === JSON.stringify({ title }) : body === '',
   });
+  if (req.method === 'POST') await holdPost;
   res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
 });
 
@@ -215,8 +219,7 @@ async function launch(
         entryId,
         requestId,
         declaration,
-        expectedRevision: reviewed.catalogRevision,
-        expectedPolicyWrites: reviewed.policyWrites,
+        expectedReadSet: reviewed.readSet,
         expectedProposalDigest: reviewed.proposalDigest,
         proposedEndpoint: endpoint,
       },
@@ -317,8 +320,7 @@ async function launch(
           requestId,
           versionDigest: version,
           connection: { ...connection, accountId },
-          expectedRevision: review.catalogRevision,
-          expectedPolicyWrites: review.policyWrites,
+          expectedReadSet: review.readSet,
           expectedProposalDigest: review.proposalDigest,
           confirmedVersionHeaders: [],
         },
@@ -795,3 +797,156 @@ for (const end of [CANCELLED, { status: 'failed', stopReason: 'model_error' }]) 
     expect(calls).toHaveLength(from);
   }, 120_000);
 }
+
+async function endDeliveredSession(core: Awaited<ReturnType<typeof launch>>['core']) {
+  const uses = ok(await core.call('vault.server-use-list', {}, seed.team.administrator.session))
+    .vaultUseRecords as Array<{
+    grantId: string | null;
+    capabilityCallId: string | null;
+    materialVersion: number | null;
+    useId: string;
+    vaultReferenceId: string;
+    deliveredAt?: string | null;
+    outcome: string;
+  }>;
+  const delivered = uses.find(
+    (record) =>
+      record.grantId != null &&
+      record.outcome === 'succeeded' &&
+      record.deliveredAt != null &&
+      record.capabilityCallId != null
+  );
+  expect(delivered).toBeDefined();
+  expect(
+    await invalidateSession(core.dataRoot, {
+      owner: { ownerScope: 'server' },
+      referenceId: delivered!.vaultReferenceId,
+      materialVersion: delivered!.materialVersion!,
+      grantId: delivered!.grantId!,
+      capabilityCallId: delivered!.capabilityCallId!,
+      useId: delivered!.useId,
+    })
+  ).toBe('ended');
+}
+
+const loginStop = { status: 'login-required', outcome: 'failed', renewer: null };
+
+it('stops a lapsed Worker read and write without asking for approval or contacting the server', async () => {
+  const from = calls.length;
+  const { core, target, asks, finish, ask, decide, invoke } = await launch('protected');
+  const read = await ask('lookup', 'before-lapse');
+  ok(await decide(read, 'granted'));
+  expect(calls.slice(from)).toEqual([{ method: 'GET', route: true, body: true }]);
+  await endDeliveredSession(core);
+  for (const action of ['lookup', 'submit'] as const) {
+    const write = action === 'submit';
+    const reply = await invoke(
+      write ? 'action_call' : 'action_read',
+      { ...target(action), arguments: { orderId: '42', ...(write ? { title } : {}) } },
+      `after-lapse-${action}`
+    );
+    expect(reply.isError).toBe(true);
+    expect(reply.structuredContent).toEqual(loginStop);
+    expect(reply.content).toEqual([{ type: 'text', text: expect.any(String) }]);
+    expect(JSON.parse(reply.content[0].text)).toEqual(loginStop);
+    expect(await asks()).toEqual([read]);
+    expect(calls.slice(from)).toEqual([{ method: 'GET', route: true, body: true }]);
+  }
+  await finish();
+}, 120_000);
+
+it('keeps a waiting write unapproved when login ends before the decision', async () => {
+  const from = calls.length;
+  const { core, ask, decide, finish, asks } = await launch('protected');
+  const read = await ask('lookup', 'before-lapse');
+  ok(await decide(read, 'granted'));
+  const write = await ask('submit', 'waiting');
+  await finish();
+  await endDeliveredSession(core);
+  const refused = await decide(write, 'granted');
+  expect(refused.status).toBe(409);
+  expect(refused.body.code).toBe('approval_preview_unavailable');
+  expect(JSON.stringify(refused.body).includes('login-required')).toBe(false);
+  expect(await asks()).toEqual([read, write]);
+  expect(calls.slice(from)).toEqual([{ method: 'GET', route: true, body: true }]);
+}, 120_000);
+
+it('delivers an uncertain login stop to the next Worker Turn after the approved write reached the server', async () => {
+  const from = calls.length;
+  const { core, host, task, ask, decide, finish, asks, credential, checkCurrent } =
+    await launch('protected');
+  const read = await ask('lookup', 'before-lapse');
+  ok(await decide(read, 'granted'));
+  const write = await ask('submit', 'waiting');
+  const release = Promise.withResolvers<void>();
+  holdPost = release.promise;
+  const requestId = randomUUID();
+  const decision = decide(write, 'granted', requestId);
+  try {
+    await expect.poll(() => calls.at(from + 1)?.method, { timeout: 10_000 }).toBe('POST');
+    await endDeliveredSession(core);
+  } finally {
+    holdPost = undefined;
+    release.resolve();
+    ok(await decision);
+  }
+  ok(await decide(write, 'granted', requestId));
+  // The next Turn needs a usable selection. Restore it only after the decision is final.
+  await checkCurrent(false);
+  const reselect = await credential!.rotate();
+  await reselect();
+  await checkCurrent(true);
+  await finish();
+  const next = await eventually(
+    'the approved write outcome',
+    async () =>
+      host.turns.find(
+        ({ lineage, input }) =>
+          lineage.threadId === task.threadId &&
+          lineage.turnId !== task.turnId &&
+          input.includes(write)
+      ),
+    host
+  );
+  const outcome = next.input
+    .split('\n')
+    .find((line) => line.startsWith('[') && line.includes(write));
+  expect(outcome).toBeDefined();
+  const delivered = JSON.parse(outcome!).find(
+    (item: { requestId: string }) => item.requestId === write
+  );
+  expect(delivered?.call).toEqual({
+    disposition: 'outcome-unknown',
+    reason: 'outcome_unknown',
+    result: { status: 'login-required', outcome: 'unknown', renewer: null },
+  });
+  expect(await asks()).toEqual([read, write]);
+  expect(calls.slice(from)).toEqual([
+    { method: 'GET', route: true, body: true },
+    { method: 'POST', route: true, body: true },
+  ]);
+  accepted(await next.consume(next.input));
+  accepted(await next.finish());
+}, 120_000);
+
+it('refuses a revoked Worker credential before Tool contact and keeps a later authorized read distinct', async () => {
+  const from = calls.length;
+  const { invoke, target, credential, finish, asks } = await launch('protected');
+  await credential!.revoke();
+  const refused = await invoke(
+    'action_read',
+    { ...target('lookup'), arguments: { orderId: '42' } },
+    'revoked-read'
+  );
+  expect(refused.isError).toBe(true);
+  expect(JSON.stringify(refused)).not.toContain('login-required');
+  expect(await asks()).toEqual([]);
+  expect(calls.slice(from)).toEqual([]);
+  await finish();
+  const laterFrom = calls.length;
+  const later = await launch('protected');
+  const laterRead = await later.ask('lookup', 'later-authorized-read');
+  ok(await later.decide(laterRead, 'granted'));
+  expect(calls.slice(laterFrom)).toEqual([{ method: 'GET', route: true, body: true }]);
+  await later.finish();
+}, 120_000);

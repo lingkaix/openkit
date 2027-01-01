@@ -1,6 +1,14 @@
 import type { ReactNode } from 'react';
-import { useLayoutEffect } from 'react';
-import { Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
+import { useLayoutEffect, useRef } from 'react';
+import {
+  type Location,
+  Navigate,
+  Route,
+  Routes,
+  useLocation,
+  useNavigate,
+  useNavigationType,
+} from 'react-router-dom';
 import { EmptyState, Page, PageHeader } from '../primitives';
 import {
   AccountBoundary,
@@ -8,6 +16,7 @@ import {
   McpAuthorizationRoute,
   WorkspaceInvitationRoute,
 } from '../screens/account';
+import { useAccountVisit } from '../screens/account/AccountScope';
 import { ArtifactsScreen } from '../screens/artifacts';
 import { AutomationsScreen } from '../screens/automations';
 import { ChatStarter } from '../screens/chat';
@@ -60,7 +69,6 @@ import { AppShell } from './AppShell';
 import { AssistantHome } from './AssistantHome';
 import { AssistantRoute } from './AssistantRoute';
 import { isSurfaceLive } from './flags';
-import { legacyTarget } from './legacy-routes';
 import { SURFACES, type Surface } from './surfaces';
 import { ThreadRoute } from './ThreadRoute';
 import { useDocumentTheme } from './theme-store';
@@ -131,6 +139,11 @@ export const SURFACE_ELEMENTS: Record<string, ReactNode> = {
   generative: <GenerativeScreen />,
 };
 
+/** A retired address replaces only the path. */
+function movedAddress(pathname: string, { search, hash }: Location) {
+  return { pathname, search, hash };
+}
+
 /**
  * Host shared by a retired address and its catalog screen.
  *
@@ -139,14 +152,13 @@ export const SURFACE_ELEMENTS: Record<string, ReactNode> = {
  */
 function AliasedScreen({ to, children }: { to?: string; children: ReactNode }) {
   const navigate = useNavigate();
-  const { pathname } = useLocation();
+  const location = useLocation();
   useLayoutEffect(() => {
-    if (to && pathname !== to) navigate(to, { replace: true });
-  }, [navigate, pathname, to]);
+    if (to && location.pathname !== to) navigate(movedAddress(to, location), { replace: true });
+  }, [navigate, location, to]);
   return children;
 }
 
-/** A moved Settings address: replaced by its current one, keeping search and hash. */
 function AccountHome() {
   const { key, state } = useLocation();
   const section = SURFACES.find((surface) => surface.path === state?.movedFrom)?.accountSection;
@@ -163,17 +175,8 @@ function AccountHome() {
 }
 
 function MovedTo({ to, from }: { to: string; from: string }) {
-  const { search, hash } = useLocation();
-  return <Navigate to={{ pathname: to, search, hash }} replace state={{ movedFrom: from }} />;
-}
-
-/** A retired address (WEB-UX B1): replaced by its current one, keeping search, hash and state. */
-function LegacyRedirect() {
-  const { pathname, search, hash, state } = useLocation();
-  const target = legacyTarget(pathname, search, hash);
-  if (!target) return <NotFound />;
-  const kept = state && typeof state === 'object' ? state : {};
-  return <Navigate to={target.to} replace state={{ ...kept, ...target.state }} />;
+  const location = useLocation();
+  return <Navigate to={movedAddress(to, location)} replace state={{ movedFrom: from }} />;
 }
 
 /**
@@ -198,7 +201,31 @@ function elementFor(surface: Surface) {
  */
 export function AppRoutes() {
   useDocumentTheme();
-  const { pathname, search } = useLocation();
+  const location = useLocation();
+  const { pathname, search } = location;
+  const action = useNavigationType();
+  const visit = useAccountVisit();
+  // History survives a sign-in and even a reload. Only this visit can supply transient state.
+  const native = window.history.state;
+  const stored = (native?.key ?? 'default') === location.key && native?.usr != null;
+  const history = useRef({
+    visit,
+    key: location.key,
+    entries: new Set(stored ? [] : [location.key]),
+  });
+  const current = history.current;
+  const created = current.visit === visit && current.key !== location.key && action !== 'POP';
+  const clean = location.state == null && !stored;
+  const owned = created || clean || (current.visit === visit && current.entries.has(location.key));
+  useLayoutEffect(() => {
+    if (current.visit !== visit) current.entries.clear();
+    if (created || clean) current.entries.add(location.key);
+    current.visit = visit;
+    current.key = location.key;
+  }, [clean, created, current, visit, location.key]);
+  // Replace the entry before mounting readers, including timeline readers of native history.
+  if (!owned)
+    return <Navigate replace to={{ pathname, search, hash: location.hash }} state={null} />;
   if (pathname === '/oauth/authorize') return <McpAuthorizationRoute />;
   if (pathname === '/invite/workspace') return <WorkspaceInvitationRoute />;
   const registration = pathname === '/' && new URLSearchParams(search).get('register') === '1';
@@ -218,7 +245,6 @@ export function AppRoutes() {
           <Route element={<AssistantHome />}>
             <Route path="/" />
             <Route path="/needs-you" />
-            <Route path="/attention" />
           </Route>
           <Route path="/work" element={<WorkScreen />} />
           {SURFACES.filter((surface) => isSurfaceLive(surface) && surface.id !== 'needs-you').map(
@@ -226,10 +252,6 @@ export function AppRoutes() {
               <Route key={surface.id} path={surface.path} element={elementFor(surface)} />
             )
           )}
-          <Route path="/chat" element={<LegacyRedirect />} />
-          <Route path="/chat/:workspaceId/:threadId/*" element={<LegacyRedirect />} />
-          <Route path="/tasks/:workspaceId/:threadId/*" element={<LegacyRedirect />} />
-          <Route path="/goals/:workspaceId/:threadId/*" element={<LegacyRedirect />} />
           <Route path="/login" element={<Navigate to="/" replace />} />
           <Route path="/settings" element={<MovedTo to="/settings/account" from="/settings" />} />
           <Route path="/settings/appearance/components" element={SURFACE_ELEMENTS.appearance} />

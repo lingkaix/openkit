@@ -131,8 +131,15 @@ function headerValue(headers: unknown, name: string): string | undefined {
   return undefined;
 }
 
-/** Allowed UI-only localStorage keys. Theme plus the explicit Workspace switcher envelope. */
-const UI_LOCAL_STORAGE_KEYS = new Set(['openkit-theme', 'openkit-workspace']);
+/** The entry that tells the tabs of one browser which account is signed in. */
+const ACCOUNT_KEY = 'openkit-account';
+
+/** Allowed localStorage keys: theme, the explicit Workspace switcher envelope, and the account entry. */
+const UI_LOCAL_STORAGE_KEYS = new Set(['openkit-theme', 'openkit-workspace', ACCOUNT_KEY]);
+
+/** What the account entry of this browser holds, or null when there is none. */
+const accountEntry = (page: Page) =>
+  page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? 'null') as unknown, ACCOUNT_KEY);
 
 /** True when the persisted switcher record is the exact Zustand envelope. */
 function isWorkspaceSelectionEnvelope(value: unknown): boolean {
@@ -156,7 +163,8 @@ function isWorkspaceSelectionEnvelope(value: unknown): boolean {
 }
 
 /**
- * Proves browser storage holds only UI presentation keys. `openkit-workspace` may
+ * Proves browser storage holds only UI presentation keys and the id of the account that is signed
+ * in. `openkit-account` holds that id and nothing else once no sign-in is under way. `openkit-workspace` may
  * retain an explicit authorized switcher selection; passwords, names, emails, and
  * other server or auth secrets stay forbidden. After leave or logout the departed
  * Workspace id must be absent; a still-authorized selected id after ownership transfer
@@ -164,9 +172,11 @@ function isWorkspaceSelectionEnvelope(value: unknown): boolean {
  */
 async function expectUiOnlyBrowserStorage(
   page: Page,
+  signedInUserId: string,
   forbiddenValues: string[],
   options: { allowSelectedWorkspaceId?: string } = {}
 ): Promise<void> {
+  await expect.poll(() => accountEntry(page)).toEqual({ userId: signedInUserId });
   const storage = await page.evaluate(() => ({
     local: Object.entries(localStorage),
     session: Object.entries(sessionStorage),
@@ -191,7 +201,7 @@ async function expectUiOnlyBrowserStorage(
 async function signUp(page: Page, account: { email: string; name: string }): Promise<string> {
   await expect(page.getByRole('heading', { name: 'Account access' })).toBeVisible();
   await page.getByRole('button', { name: 'Sign up' }).click();
-  await page.getByRole('textbox', { name: 'Name' }).fill(account.name);
+  await page.getByRole('textbox', { name: 'Display name' }).fill(account.name);
   await page.getByRole('textbox', { name: 'Email' }).fill(account.email);
   await page.getByLabel('Password').fill(password);
   const response = page.waitForResponse(
@@ -246,6 +256,7 @@ async function signOut(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Sign out' }).click();
   expect((await signedOut).ok()).toBe(true);
   await expect(page.getByRole('heading', { name: 'Account access' })).toBeVisible();
+  await expect.poll(() => accountEntry(page)).toBeNull();
 }
 
 /** Creates one selected Workspace through the live product surface. */
@@ -337,6 +348,8 @@ test('proves server accounts, cross-actor isolation, sharing boundaries, and saf
 
   // Bootstrap creates only the deployment administrator. The sharing owner signs up afterwards.
   await completeServerBootstrap(stack, { ...bootstrapAdministrator, password });
+  // The first registration read ran before setup opened sign-up. One reload reads that state again.
+  await page.reload();
   const ownerId = await signUp(page, owner);
   const workspaceId = await createWorkspace(page, stack.webUrl);
   await signOut(page);
@@ -431,6 +444,7 @@ test('proves server accounts, cross-actor isolation, sharing boundaries, and saf
     await expect(staleOwnerPage.locator('body')).not.toContainText(deniedEmail);
     await expectUiOnlyBrowserStorage(
       staleOwnerPage,
+      ownerId,
       [
         password,
         workspaceName,
@@ -490,7 +504,7 @@ test('proves server accounts, cross-actor isolation, sharing boundaries, and saf
   await expect(role.getByRole('button', { name: 'Leave Workspace' })).toHaveCount(0);
   await expect(page.locator('body')).not.toContainText(leavingId);
 
-  await expectUiOnlyBrowserStorage(page, [
+  await expectUiOnlyBrowserStorage(page, leavingId, [
     password,
     workspaceId,
     workspaceName,
@@ -524,4 +538,138 @@ test('proves server accounts, cross-actor isolation, sharing boundaries, and saf
     viewportWidth: document.documentElement.clientWidth,
   }));
   expect(viewport.bodyWidth).toBeLessThanOrEqual(viewport.viewportWidth);
+});
+
+test('two tabs admit only the account whose sign-in completed in the browser', async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(90_000);
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true });
+  await completeServerBootstrap(stack, { ...bootstrapAdministrator, password });
+  await page.goto(stack.webUrl);
+  await signUp(page, owner);
+  await signOut(page);
+  const second = await context.newPage();
+  await second.goto(stack.webUrl);
+  for (const [tab, account] of [
+    [page, bootstrapAdministrator],
+    [second, owner],
+  ] as const) {
+    await tab.getByRole('textbox', { name: 'Email' }).fill(account.email);
+    await tab.getByLabel('Password').fill(password);
+  }
+  const endpoint = '**/api/auth/sign-in/email';
+  const dispatched = Promise.withResolvers<void>();
+  const proceed = Promise.withResolvers<void>();
+  const received = Promise.withResolvers<boolean>();
+  await second.route(endpoint, async (route) => {
+    dispatched.resolve();
+    await proceed.promise;
+    // The browser receives the cookie. The closing page never receives the response body.
+    const response = await route.fetch();
+    received.resolve(response.ok());
+  });
+  const attempts: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/auth/sign-in/email')
+      attempts.push(request.method());
+  });
+  await second.getByRole('button', { name: 'Sign in' }).last().click();
+  await dispatched.promise;
+  await page.getByRole('button', { name: 'Sign in' }).last().click();
+  await expect(page.getByRole('alert')).toContainText('not sent');
+  expect(attempts).toEqual([]);
+  proceed.resolve();
+  expect(await received.promise).toBe(true);
+  await second.close();
+  await expect(page.getByRole('main', { name: 'Workspace' })).toBeVisible({ timeout: 30_000 });
+  await openSelectedWorkspaceAccount(page);
+  await expect(page.getByText(owner.name, { exact: true }).first()).toBeVisible();
+  await expect(page.locator('body')).not.toContainText(bootstrapAdministrator.name);
+});
+
+test('a refused sign-out keeps an unsettled account disconnected until the browser can check it', async ({
+  page,
+}) => {
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true });
+  await completeServerBootstrap(stack, { ...bootstrapAdministrator, password });
+  await page.goto(stack.webUrl);
+  const userId = await signUp(page, owner);
+  await openSelectedWorkspaceAccount(page);
+  await expect(page.getByText(owner.name, { exact: true }).first()).toBeVisible();
+
+  const identity = '**/api/app/operations/caller.read';
+  const leave = '**/api/auth/sign-out';
+  await page.route(identity, (route) => route.abort());
+  await page.route(leave, (route) => route.fulfill({ status: 403, json: {} }));
+  await page.route(leave, (route) => route.abort(), { times: 1 });
+  const button = page.getByRole('button', { name: 'Sign out', exact: true });
+  await button.click();
+  await expect(page.getByText(/Couldn't confirm the result/)).toBeVisible();
+  await button.click();
+  await expect(page.getByText(/The account operation failed/)).toBeVisible();
+  await expect(page.getByText('Offline', { exact: true })).toBeVisible();
+
+  await page.unroute(identity);
+  await page
+    .getByRole('status')
+    .filter({ hasText: 'Offline' })
+    .getByRole('button', { name: 'Try again' })
+    .click();
+  await expect.poll(() => accountEntry(page)).toEqual({ userId });
+  await expect(page.getByText('Offline', { exact: true })).toHaveCount(0);
+  await expect(button).toBeEnabled();
+});
+
+test('a new tab finishes a sign-out after the first tab closes', async ({ page, context }) => {
+  test.setTimeout(90_000);
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true });
+  await completeServerBootstrap(stack, { ...bootstrapAdministrator, password });
+  await page.goto(stack.webUrl);
+  await signUp(page, owner);
+  await page.goto(`${stack.webUrl}/settings/appearance`);
+  await page.getByText('Notify when work finishes').click();
+  await expect(page.getByRole('switch', { name: 'Notify when work finishes' })).toBeChecked();
+  await page.goto(`${stack.webUrl}/settings/account`);
+  const received = Promise.withResolvers<boolean>();
+  await page.route('**/api/auth/sign-out', async (route) => {
+    received.resolve((await route.fetch()).ok());
+  });
+  await page.getByRole('button', { name: 'Sign out', exact: true }).click();
+  expect(await received.promise).toBe(true);
+  const next = await context.newPage();
+  await page.close();
+  await next.goto(stack.webUrl);
+  await expect(next.getByRole('heading', { name: 'Account access' })).toBeVisible({
+    timeout: 30_000,
+  });
+  expect(await accountEntry(next)).toBeNull();
+  expect(await next.evaluate(() => localStorage.getItem('openkit-notify-completions'))).toBeNull();
+});
+
+test('a page sign-in starts with a fresh Workspace choice even without an account marker', async ({
+  page,
+  context,
+}) => {
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true });
+  await completeServerBootstrap(stack, { ...bootstrapAdministrator, password });
+  await page.goto(stack.webUrl);
+  await signUp(page, owner);
+  const selected = await createWorkspace(page, stack.webUrl);
+  await selectWorkspace(page, workspaceName);
+  await expect(page.getByLabel('Display name')).toHaveValue(workspaceName);
+
+  // Simulate a browser with a saved choice, no account marker and an expired session.
+  await page.evaluate((key) => localStorage.removeItem(key), ACCOUNT_KEY);
+  await page.goto('about:blank');
+  await context.clearCookies();
+  await page.goto(stack.webUrl);
+  await expect(page.getByRole('heading', { name: 'Account access' })).toBeVisible();
+  expect(await accountEntry(page)).toBeNull();
+  expect(await page.evaluate(() => localStorage.getItem('openkit-workspace'))).toContain(selected);
+
+  await signIn(page, owner);
+  await page.goto(`${stack.webUrl}/settings/general`);
+  await expect(page.getByLabel('Display name')).toHaveValue('Personal');
 });

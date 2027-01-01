@@ -7,17 +7,7 @@ import { sha256Hex } from '@openkit/protocol/digest';
 import type { LightAppAdmittedSchema } from '@openkit/protocol/retained';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
-import {
-  convertLightAppSqliteForA1,
-  convertPreS3LightAppInPlace,
-} from '../generative-kernel/app-database.js';
-import {
-  METADATA_SQL,
-  projectApp,
-  projectRecord,
-  type RawAppMetadataRow,
-  verifyMetadata,
-} from '../generative-kernel/app-model.js';
+import { METADATA_SQL, type RawAppMetadataRow } from '../generative-kernel/app-model.js';
 import { collectionTableName, fieldColumnName, quoteIdent } from '../generative-kernel/native.js';
 import { admitLightAppSchema } from '../generative-kernel/schema.js';
 import { applyAppMigrations, applyNativeScopeMigrations } from './migrate.js';
@@ -111,13 +101,7 @@ function buildSampleSchema(appId: string, schemaRevision = 2): LightAppAdmittedS
   );
 }
 
-function seedPopulatedPre0004App(options?: {
-  readonly lifecycle?: 'active' | 'retired';
-  readonly withSource?: boolean;
-  readonly omitDefinitionFile?: boolean;
-  readonly corruptCreatorJson?: string;
-  readonly corruptRecordCreatorJson?: string;
-}) {
+function seedPopulatedPre0004App() {
   const root = createTempDir();
   const appId = randomUUID();
   const workspaceId = allocateEntityId('ws');
@@ -135,9 +119,7 @@ function seedPopulatedPre0004App(options?: {
   const schemaJson = JSON.stringify(schema);
   const hash = sha256Hex(schemaJson);
   const schemaDigest = `sha256:${hash}`;
-  if (!options?.omitDefinitionFile) {
-    writeFileSync(join(appRoot, 'definitions', `${hash}.json`), schemaJson, 'utf8');
-  }
+  writeFileSync(join(appRoot, 'definitions', `${hash}.json`), schemaJson, 'utf8');
 
   const creatorActor = { kind: 'user' as const, id: creatorUserId };
   const mutatorActor = {
@@ -145,10 +127,7 @@ function seedPopulatedPre0004App(options?: {
     id: 'worker-app-bot',
     responsibleUserId,
   };
-  const source =
-    options?.withSource === false
-      ? null
-      : { entryId: 'catalog.field-tracker', digest: `sha256:${'a'.repeat(64)}` };
+  const source = { entryId: 'catalog.field-tracker', digest: `sha256:${'a'.repeat(64)}` };
 
   const db = createPre0004AppDb(sqlitePath);
   try {
@@ -166,15 +145,15 @@ function seedPopulatedPre0004App(options?: {
       schema.purpose,
       schemaDigest,
       schemaJson,
-      options?.lifecycle ?? 'active',
+      'active',
       now,
       updated,
-      options?.corruptCreatorJson ?? JSON.stringify(creatorActor),
+      JSON.stringify(creatorActor),
       JSON.stringify(mutatorActor),
       createReqId,
       lastReqId,
-      source ? JSON.stringify(source) : null
-    );
+      JSON.stringify(source)
+    ); // write-time-exception: no current owner writes the App format before migration 0004.
 
     // Seed legacy c_* tables with creator_json / last_mutator_json and a relation FK between them.
     const projCol = schema.collections[0]!;
@@ -225,12 +204,12 @@ function seedPopulatedPre0004App(options?: {
       'proj-001',
       now,
       updated,
-      options?.corruptRecordCreatorJson ?? JSON.stringify(creatorActor),
+      JSON.stringify(creatorActor),
       JSON.stringify(mutatorActor),
       createReqId,
       lastReqId,
       'Alpha Site'
-    );
+    ); // write-time-exception: no current owner writes the App format before migration 0004.
 
     db.prepare(
       `INSERT INTO ${taskTable} (
@@ -254,23 +233,10 @@ function seedPopulatedPre0004App(options?: {
     db.close();
   }
 
-  return {
-    appRoot,
-    sqlitePath,
-    appId,
-    workspaceId,
-    schema,
-    schemaJson,
-    schemaDigest,
-    creatorActor,
-    mutatorActor,
-    createReqId,
-    lastReqId,
-    source,
-  };
+  return { sqlitePath, appId };
 }
 
-describe('Light App 0004 lossless upgrade & S3 converter (S3 §4.2, DA-1)', () => {
+describe('Light App metadata upgrade 0004', () => {
   it('migrates a fresh empty App database cleanly through 0000..0004', () => {
     const dir = createTempDir();
     const sqlitePath = join(dir, 'fresh.sqlite');
@@ -288,171 +254,6 @@ describe('Light App 0004 lossless upgrade & S3 converter (S3 §4.2, DA-1)', () =
       expect(cols).not.toContain('creator_json');
     } finally {
       db.close();
-    }
-  });
-
-  it('preserves populated pre-0004 metadata, principals, definition source, typed business rows, relations, and verified definition digest across one-way conversion', () => {
-    const seeded = seedPopulatedPre0004App({ lifecycle: 'retired', withSource: true });
-
-    const result = convertPreS3LightAppInPlace({
-      sqlitePath: seeded.sqlitePath,
-      appRoot: seeded.appRoot,
-      workspaceId: seeded.workspaceId,
-      appId: seeded.appId,
-    });
-    expect(result).toEqual({
-      converted: true,
-      alreadyS3: false,
-      appId: seeded.appId,
-      workspaceId: seeded.workspaceId,
-      appRevision: 4,
-      schemaRevision: 2,
-      schemaDigest: seeded.schemaDigest,
-      kernelFormatVersion: 1,
-      convertedCollectionTables: 2,
-      convertedRecordCount: 2,
-    });
-
-    // Re-running converter on an already-converted S3 DB is an idempotent verified no-op.
-    const repeat = convertPreS3LightAppInPlace({
-      sqlitePath: seeded.sqlitePath,
-      appRoot: seeded.appRoot,
-      workspaceId: seeded.workspaceId,
-      appId: seeded.appId,
-    });
-    expect(repeat.converted).toBe(false);
-    expect(repeat.alreadyS3).toBe(true);
-
-    const db = new Database(seeded.sqlitePath, { readonly: true });
-    try {
-      const meta = verifyMetadata(
-        db.prepare<[], RawAppMetadataRow>(METADATA_SQL).all(),
-        seeded.appRoot,
-        seeded.workspaceId,
-        seeded.appId
-      );
-      expect(meta).toMatchObject({
-        appId: seeded.appId,
-        workspaceId: seeded.workspaceId,
-        appRevision: 4,
-        schemaRevision: 2,
-        schemaDigest: seeded.schemaDigest,
-        lifecycle: 'retired',
-        creatorKind: seeded.creatorActor.kind,
-        creatorId: seeded.creatorActor.id,
-        creatorResponsibleUserId: null,
-        lastMutatorKind: seeded.mutatorActor.kind,
-        lastMutatorId: seeded.mutatorActor.id,
-        lastMutatorResponsibleUserId: seeded.mutatorActor.responsibleUserId,
-        definitionSourceEntryId: seeded.source!.entryId,
-        definitionSourceDigest: seeded.source!.digest,
-      });
-      const projected = projectApp(meta);
-      expect(projected).toMatchObject({
-        appId: seeded.appId,
-        title: 'Field Tracker',
-        purpose: 'Track field tasks safely across upgrades.',
-        appRevision: 4,
-        schemaRevision: 2,
-        schemaDigest: seeded.schemaDigest,
-        lifecycle: 'retired',
-        definitionSource: seeded.source,
-      });
-      const reqCols = db
-        .prepare<[], { create_request_id: string; last_request_id: string }>(
-          'SELECT create_request_id, last_request_id FROM app_metadata'
-        )
-        .get();
-      expect(reqCols).toEqual({
-        create_request_id: seeded.createReqId,
-        last_request_id: seeded.lastReqId,
-      });
-
-      const projRow = db
-        .prepare<[], Record<string, unknown>>(
-          `SELECT * FROM ${quoteIdent(collectionTableName(seeded.schema.collections[0]!.id))}`
-        )
-        .get()!;
-      expect(projRow).toMatchObject({
-        id: 'proj-001',
-        revision: 2,
-        creator_kind: seeded.creatorActor.kind,
-        creator_id: seeded.creatorActor.id,
-        creator_responsible_user_id: null,
-        last_mutator_kind: seeded.mutatorActor.kind,
-        last_mutator_id: seeded.mutatorActor.id,
-        last_mutator_responsible_user_id: seeded.mutatorActor.responsibleUserId,
-        create_request_id: seeded.createReqId,
-        last_request_id: seeded.lastReqId,
-        write_schema_revision: 1,
-      });
-      expect(projectRecord(seeded.schema.collections[0]!, 2, projRow)).toMatchObject({
-        id: 'proj-001',
-        revision: 2,
-        data: { name: 'Alpha Site' },
-      });
-
-      const taskRow = db
-        .prepare<[], Record<string, unknown>>(
-          `SELECT * FROM ${quoteIdent(collectionTableName(seeded.schema.collections[1]!.id))}`
-        )
-        .get()!;
-      expect(taskRow).toMatchObject({
-        id: 'task-001',
-        revision: 3,
-        creator_kind: seeded.mutatorActor.kind,
-        creator_id: seeded.mutatorActor.id,
-        creator_responsible_user_id: seeded.mutatorActor.responsibleUserId,
-        last_mutator_kind: seeded.creatorActor.kind,
-        last_mutator_id: seeded.creatorActor.id,
-        last_mutator_responsible_user_id: null,
-        create_request_id: seeded.createReqId,
-        last_request_id: seeded.lastReqId,
-        write_schema_revision: 2,
-      });
-      expect(projectRecord(seeded.schema.collections[1]!, 2, taskRow)).toMatchObject({
-        id: 'task-001',
-        revision: 3,
-        data: { title: 'Inspect sensor array', done: true, project: 'proj-001' },
-      });
-
-      // Verify all 0002 audit owner triggers and app_metadata single-owner triggers survived 0004!
-      const triggers = db
-        .prepare<[], { name: string }>(
-          `SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name`
-        )
-        .all()
-        .map((t) => t.name);
-      expect(triggers).toEqual([
-        'app_metadata_owner_immutable',
-        'app_metadata_single_owner_insert',
-        'audit_events_app_owner_insert',
-        'audit_events_app_owner_update',
-      ]);
-    } finally {
-      db.close();
-    }
-
-    // Verify 0002 audit_events_app_owner_insert actively rejects a cross-Workspace audit insert after 0004.
-    const rwDb = new Database(seeded.sqlitePath);
-    try {
-      expect(() =>
-        rwDb
-          .prepare(
-            `INSERT INTO audit_events (
-               audit_event_id, workspace_id, category, action, outcome, severity, summary,
-               created_at, occurred_at, schema_version
-             ) VALUES (?, ?, 'system', 'app.test', 'succeeded', 'info', 'cross-ws', ?, ?, 1)`
-          )
-          .run(
-            allocateEntityId('aud'),
-            allocateEntityId('ws'),
-            '2026-12-28T07:00:00.000Z',
-            '2026-12-28T07:00:00.000Z'
-          )
-      ).toThrow(/owning Workspace/);
-    } finally {
-      rwDb.close();
     }
   });
 
@@ -535,132 +336,5 @@ describe('Light App 0004 lossless upgrade & S3 converter (S3 §4.2, DA-1)', () =
     } finally {
       rawDb.close();
     }
-  });
-
-  it('refuses damaged or unsupported pre-0004 roots BEFORE modifying a single byte (missing definition, corrupt principal JSON, corrupt record principal)', () => {
-    const missingDef = seedPopulatedPre0004App({ omitDefinitionFile: true });
-    const missingDefBefore = readFileSync(missingDef.sqlitePath);
-    expect(() =>
-      convertPreS3LightAppInPlace({
-        sqlitePath: missingDef.sqlitePath,
-        appRoot: missingDef.appRoot,
-      })
-    ).toThrow();
-    expect(readFileSync(missingDef.sqlitePath)).toEqual(missingDefBefore);
-
-    const badCreator = seedPopulatedPre0004App({
-      corruptCreatorJson: JSON.stringify({ kind: 'user', id: 'u1', unexpectedKey: true }),
-    });
-    const badCreatorBefore = readFileSync(badCreator.sqlitePath);
-    expect(() =>
-      convertPreS3LightAppInPlace({
-        sqlitePath: badCreator.sqlitePath,
-        appRoot: badCreator.appRoot,
-      })
-    ).toThrow();
-    expect(readFileSync(badCreator.sqlitePath)).toEqual(badCreatorBefore);
-
-    const badRecord = seedPopulatedPre0004App({
-      corruptRecordCreatorJson: '{"kind":"user","id":"u1","responsibleUserId":"usr_illegal"}',
-    });
-    const badRecordBefore = readFileSync(badRecord.sqlitePath);
-    expect(() =>
-      convertPreS3LightAppInPlace({
-        sqlitePath: badRecord.sqlitePath,
-        appRoot: badRecord.appRoot,
-      })
-    ).toThrow();
-    expect(readFileSync(badRecord.sqlitePath)).toEqual(badRecordBefore);
-  });
-
-  it('supports shared S2 ConvertLightAppSqliteForA1Fn contract for live + snapshot and refuses mismatched definition or unsupported kernel version', () => {
-    const seeded = seedPopulatedPre0004App();
-    const snapDir = join(seeded.appRoot, 'snapshots');
-    mkdirSync(snapDir, { recursive: true });
-    const snapPath = join(snapDir, 'snap_01.sqlite');
-    copyFileSync(seeded.sqlitePath, snapPath);
-
-    // Refuses unsupported future kernel version without modifying file.
-    const before = readFileSync(snapPath);
-    expect(() =>
-      convertLightAppSqliteForA1({
-        workspaceId: seeded.workspaceId,
-        appId: seeded.appId,
-        sqlitePath: snapPath,
-        appRoot: seeded.appRoot,
-        role: 'snapshot',
-        snapshotId: 'snap_01',
-        definitionJson: seeded.schemaJson,
-        expectedDefinitionVersion: seeded.schemaDigest,
-        targetKernelFormatVersion: 99,
-      })
-    ).toThrow();
-    expect(readFileSync(snapPath)).toEqual(before);
-
-    // Converts staged snapshot cleanly when definition digest and kernel format match.
-    const snapConverted = convertLightAppSqliteForA1({
-      workspaceId: seeded.workspaceId,
-      appId: seeded.appId,
-      sqlitePath: snapPath,
-      appRoot: seeded.appRoot,
-      role: 'snapshot',
-      snapshotId: 'snap_01',
-      definitionJson: seeded.schemaJson,
-      expectedDefinitionVersion: seeded.schemaDigest,
-      targetKernelFormatVersion: 1,
-    });
-    expect(snapConverted).toEqual({
-      appRevision: 4,
-      schemaRevision: 2,
-      definitionVersion: seeded.schemaDigest,
-      kernelFormatVersion: 1,
-    });
-
-    // Converts live App data.sqlite through the same shared entry point.
-    const liveConverted = convertLightAppSqliteForA1({
-      workspaceId: seeded.workspaceId,
-      appId: seeded.appId,
-      sqlitePath: seeded.sqlitePath,
-      appRoot: seeded.appRoot,
-      role: 'live',
-      snapshotId: null,
-      definitionJson: seeded.schemaJson,
-      expectedDefinitionVersion: seeded.schemaDigest,
-      targetKernelFormatVersion: 1,
-    });
-    expect(liveConverted).toEqual({
-      appRevision: 4,
-      schemaRevision: 2,
-      definitionVersion: seeded.schemaDigest,
-      kernelFormatVersion: 1,
-    });
-
-    // Already-S3 branch with exact same definitionJson MUST refuse a wrong Workspace or wrong App owner!
-    expect(() =>
-      convertLightAppSqliteForA1({
-        workspaceId: allocateEntityId('ws'),
-        appId: seeded.appId,
-        sqlitePath: seeded.sqlitePath,
-        appRoot: seeded.appRoot,
-        role: 'live',
-        snapshotId: null,
-        definitionJson: seeded.schemaJson,
-        expectedDefinitionVersion: seeded.schemaDigest,
-        targetKernelFormatVersion: 1,
-      })
-    ).toThrow();
-    expect(() =>
-      convertLightAppSqliteForA1({
-        workspaceId: seeded.workspaceId,
-        appId: randomUUID(),
-        sqlitePath: snapPath,
-        appRoot: seeded.appRoot,
-        role: 'snapshot',
-        snapshotId: 'snap_01',
-        definitionJson: seeded.schemaJson,
-        expectedDefinitionVersion: seeded.schemaDigest,
-        targetKernelFormatVersion: 1,
-      })
-    ).toThrow();
   });
 });

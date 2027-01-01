@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import { hashOpenKitAccessTokenSecret } from '../auth/access-token.js';
 import type { Actor } from '../auth/identity.js';
+import { insertOpenKitAccessTokenRecordInTx } from '../auth/identity-tx.js';
 import { acquireDataRootLock } from '../bootstrap/lock.js';
 import {
   createConfigurationRevisionRegistry,
@@ -23,6 +24,7 @@ import {
 } from '../policy/policy-revision-kind.js';
 import { toStoragePolicyActor } from '../policy/policy-storage.js';
 import { EMPTY_POLICY_DOCUMENT, validatePolicyDocument } from '../policy/statements.js';
+import { publishServerPolicy, switchOf } from '../test-support/conversation-policy.js';
 import { mergeBootConfig } from '../test-support/core-process.js';
 import { controlStoreFor } from './control-store.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
@@ -194,20 +196,22 @@ function createHarness(options?: {
       .run(sessionId, expiresAt, `tok_${sessionId}`, Date.parse(PAST), Date.parse(PAST), userId);
   }
 
-  for (const [tokenId, ownerUserId, expiresAt] of [
-    [adminTokenId, adminUserId, tokenExpiresAtIso],
-    [secondAdminTokenId, secondAdminUserId, FAR_FUTURE],
-  ] as const) {
-    fixture.core
-      .prepare(
-        `INSERT INTO openkit_access_tokens (
-           token_id, token_hash, owner_user_id, scope, schema_version,
-           status, issued_at, expires_at, predecessor_token_id, issuer_ref_json,
-           principal_ref_json, run_subject_json
-         ) VALUES (?, ?, ?, 'server-admin', 1, 'active', ?, ?, NULL, NULL, NULL, NULL)`
-      )
-      .run(tokenId, hashOpenKitAccessTokenSecret(`okt_${tokenId}`), ownerUserId, PAST, expiresAt);
-  }
+  controlStoreFor(fixture.core).write((tx) => {
+    for (const [tokenId, ownerUserId, expiresAt] of [
+      [adminTokenId, adminUserId, tokenExpiresAtIso],
+      [secondAdminTokenId, secondAdminUserId, FAR_FUTURE],
+    ] as const) {
+      insertOpenKitAccessTokenRecordInTx(tx, {
+        tokenId,
+        tokenHash: hashOpenKitAccessTokenSecret(`okt_${tokenId}`),
+        ownerUserId,
+        scope: 'server-admin',
+        workspaceIds: [],
+        issuedAt: PAST,
+        expiresAt,
+      });
+    }
+  });
 
   // Initialize Server Policy head in Core SQLite unless simulating pre-upgrade a1 root.
   if (!skipInitialPolicy) {
@@ -2080,5 +2084,63 @@ describe('Scoped Policy revisions contract (A-POL-33, A-POL-34)', () => {
     );
     expect(headAfter.headRevisionId).toBe(headBefore.headRevisionId);
     expect(headAfter.revision.document).toEqual(headBefore.revision.document);
+  });
+
+  async function switchPublicationInstallation(groups: readonly string[]) {
+    const h = createHarness();
+    cleanups.push(h.close);
+    const service = createRevisionService();
+    const statements = groups.map((group) => switchOf(h.adminUserId, group));
+    const publish = (next: PolicyDocumentV1['statements']) =>
+      publishServerPolicy(h.dataRoot, h.adminUserId, { schemaVersion: 1, statements: next });
+    if (statements.length > 0) {
+      await publish(statements);
+    }
+    const evidence = async () => {
+      const head = await service.readHead<PolicyDocumentV1>(
+        h.dataRoot,
+        'policy',
+        { kind: 'server' },
+        h.adminCaller
+      );
+      return {
+        revision: head.headRevisionId,
+        counts: withReadOnlySqliteCopy(coreDbPath(h.dataRoot), (db) =>
+          db
+            .prepare(
+              `SELECT (SELECT count(*) FROM policy_revisions) AS revisions,(SELECT count(*) FROM permission_decisions) AS decisions,(SELECT count(*) FROM audit_events) AS audits,(SELECT count(*) FROM idempotency_requests) AS receipts`
+            )
+            .get()
+        ),
+      };
+    };
+    return { userId: h.adminUserId, statements, publish, evidence };
+  }
+
+  // A-POL-33/34: the ordered publication service enforces the same switch boundary as editing.
+  it.each([
+    ['discord', 'invalid_request', 'policy-submitted-document'],
+    ['notification', 'invalid_request', 'policy-submitted-document'],
+    ['worker-control', 'conflict', 'policy-switch-not-offered'],
+    ['nanohost', 'conflict', 'policy-switch-not-offered'],
+  ] as const)(
+    'refuses a newly published %s switch without recording effects',
+    async (group, code, storageCheck) => {
+      const { userId, publish, evidence } = await switchPublicationInstallation([]);
+      const before = await evidence();
+      await expect(
+        publish([{ ...switchOf(userId, group), id: 'quiet-hours' }])
+      ).rejects.toMatchObject({ code, storageCheck });
+      expect(await evidence()).toEqual(before);
+    }
+  );
+
+  it('preserves the ordinary self-widening denial for a supported switch', async () => {
+    const { statements, publish, evidence } = await switchPublicationInstallation(['thread']);
+    const before = await evidence();
+    await expect(publish([{ ...statements[0]!, state: 'inactive' }])).rejects.toMatchObject({
+      code: 'forbidden',
+    });
+    expect(await evidence()).toEqual(before);
   });
 });

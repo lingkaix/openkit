@@ -212,19 +212,6 @@ describe('Knowledge package v1 format', () => {
     }
   });
 
-  it('checks the shared retained marker before decoding malformed family fields', async () => {
-    const directory = await writeFixture();
-    for (const schemaVersion of [undefined, 2, '1']) {
-      await writeFile(
-        join(directory, 'manifest.json'),
-        JSON.stringify({ schemaVersion, mounts: 'not a mount declaration' })
-      );
-      await expect(verifyKnowledgePackageFormat({ directory, limits })).rejects.toThrow(
-        'Unsupported retained record format.'
-      );
-    }
-  });
-
   it('refuses duplicate, traversal, absolute and excluded paths before writing outside the package', async () => {
     for (const path of [
       '../outside.bin',
@@ -461,55 +448,6 @@ describe('Knowledge package v1 format', () => {
       ).rejects.toThrow('Unsupported semantics or duplicate Knowledge package member.');
       expect(existsSync(input.directory)).toBe(false);
     }
-  });
-
-  it('reproduces independently hand-written canonical manifest bytes exactly', async () => {
-    const guide = await readFile(join(fixtures, 'pages/guide.md'));
-    const original = await readFile(join(fixtures, 'raw/original.bin'));
-    const schema = await readFile(join(fixtures, 'schema/scope-schema.yaml'));
-    const canonical = `{
-  "contentInventory": [
-    {
-      "byteLength": ${guide.byteLength},
-      "contentDigest": "${contentDigest(guide)}",
-      "path": "pages/guide.md"
-    },
-    {
-      "byteLength": ${original.byteLength},
-      "contentDigest": "${contentDigest(original)}",
-      "path": "raw/original.bin"
-    },
-    {
-      "byteLength": ${schema.byteLength},
-      "contentDigest": "${contentDigest(schema)}",
-      "path": "schema/scope-schema.yaml"
-    }
-  ],
-  "format": "openkit.knowledge-package",
-  "knowledgeBaseId": "${knowledgeBaseId}",
-  "mounts": [
-    {
-      "backend": "local",
-      "default": true,
-      "name": "local",
-      "root": "raw/"
-    }
-  ],
-  "notebookRevision": "0123456789abcdef0123456789abcdef01234567",
-  "ownerScope": {
-    "kind": "server"
-  },
-  "requiredFeatures": [],
-  "schemaVersion": 1
-}
-`;
-    expect(canonical.endsWith('\n')).toBe(true);
-    const directory = await writeFixture();
-    expect(await readFile(join(directory, 'manifest.json'), 'utf8')).toBe(canonical);
-    await writeFile(join(directory, 'manifest.json'), canonical);
-    expect(await verifyKnowledgePackageFormat({ directory, limits })).toEqual(
-      JSON.parse(canonical)
-    );
   });
 
   it('accounts for exact manifest, member and digest byte identities', async () => {

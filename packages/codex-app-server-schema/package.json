@@ -3,6 +3,10 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "files": [
+    "metadata.json",
+    "generated-schema"
+  ],
   "exports": {
     "./metadata": "./metadata.json",
     "./generated-schema/*": "./generated-schema/*"

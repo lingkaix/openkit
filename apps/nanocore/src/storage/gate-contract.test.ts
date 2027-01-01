@@ -635,6 +635,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
       THREAD_ID,
       fixture.turnId
     );
+    // [C-T4]
     expect(waitingTurn?.status).toBe('Waiting');
     expect(waitingTurn?.revision).toBe(2);
     expect(waitingTurn?.record.waitingGateId).toBe(approvalId);
@@ -658,6 +659,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
     expect(approveRes.json.resolvedAt).not.toBeNull();
 
     const decidedGate = await getGate(fixture.dataRoot, fixture.target, approvalId, OWNER_CALLER);
+    // [C-G_1]
     expect(decidedGate?.state).toBe('resolved');
     expect(decidedGate?.resolution).toBe('granted');
     expect(decidedGate?.claim).toBe('finished');
@@ -670,6 +672,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
       THREAD_ID,
       fixture.turnId
     );
+    // [C-T5]
     expect(resumedTurn?.status).toBe('Queued');
     expect(resumedTurn?.revision).toBe(3);
     expect(resumedTurn?.record.waitingGateId).toBeUndefined();
@@ -773,6 +776,7 @@ describe('Gate public operation contract on the one off-Main shape', () => {
         decision: 'denied',
       },
     });
+    // [C-G_2]
     expect(adminDeny.status).toBe(200);
     expect(adminDeny.json.status).toBe('denied');
     expect(
@@ -2749,7 +2753,46 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
     );
     expect(memberView?.requestId).toBe(sharedGateId);
     expect(memberView?.governedIntent).toBeNull();
-    expect(memberView?.answerMap).toBeNull();
+
+    // What the responsible person answered stays with them.
+    const questionId = `pr_${randomUUID()}`;
+    await createGate(fixture.dataRoot, fixture.target, {
+      requestId: questionId,
+      workspaceId: WORKSPACE_ID,
+      threadId: THREAD_ID,
+      raisingTurnId: fixture.insertFreshRunningTurn(),
+      requestItemId: allocateEntityId('it'),
+      kind: 'user-input',
+      requesterKind: 'worker',
+      responsibleUserId: OWNER_USER_ID,
+      expectedGeneration: fixture.generation,
+      expectedTurnRevision: 1,
+      questions: [
+        {
+          id: 'q1',
+          header: 'Go',
+          question: 'Proceed?',
+          options: null,
+          isOther: false,
+          isSecret: false,
+        },
+      ],
+    });
+    const answered = await fixture.postOperation('question.answer', {
+      actor: makeActor(OWNER_USER_ID),
+      requestId: randomUUID(),
+      body: {
+        userInputRequestId: questionId,
+        workspaceId: WORKSPACE_ID,
+        threadId: THREAD_ID,
+        answers: { q1: ['yes'] },
+      },
+    });
+    expect(answered.status).toBe(200);
+    const answersFor = async (caller: typeof OWNER_CALLER) =>
+      (await getGate(fixture.dataRoot, fixture.target, questionId, caller))?.answerMap;
+    expect(await answersFor(OWNER_CALLER)).toEqual({ q1: ['yes'] });
+    expect(await answersFor(SECOND_MEMBER_CALLER)).toBeNull();
 
     // Denied `authorize` stops execution BEFORE handler runs (handlerRuns stays 0).
     let handlerRuns = 0;
@@ -3769,6 +3812,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         identity_json: string;
         read_metadata_json: string;
       }>;
+      // [C-I1]
       expect(
         itemARevs.map((r) => ({ revision: r.revision, is_current: r.is_current, status: r.status }))
       ).toEqual([
@@ -3813,6 +3857,7 @@ describe('reclass-087ae12d0 shared-path regressions', () => {
         identity_json: string;
         read_metadata_json: string;
       }>;
+      // [C-I2]
       expect(
         itemBRevs.map((r) => ({ revision: r.revision, is_current: r.is_current, status: r.status }))
       ).toEqual([
@@ -4466,7 +4511,7 @@ describe('CR-LIFECYCLE-ENF-1222 Reviewer Stop Checks & Gate vertical slice', () 
           `SELECT request_id, state FROM pending_requests WHERE request_id IN (?, ?) ORDER BY request_id`
         )
         .all(rbGateA, rbGateB) as Array<{ request_id: string; state: string }>;
-      expect(states.every((r) => r.state === 'pending')).toBe(true);
+      expect(states.map((r) => r.state)).toEqual(['pending', 'pending']);
       expect(
         (
           rbCheck.prepare(`SELECT COUNT(*) AS n FROM lifecycle_original_commits`).get() as {

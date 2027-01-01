@@ -11,6 +11,7 @@ import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
 import type { StorageReadTx } from '../storage/core-write-operation-table.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
+import { workspaceApprovalUsedInTx } from './policy-revision-sql.js';
 import { type StoragePolicyActor, StoragePolicyActorSchema } from './policy-storage.js';
 
 /** The native Worker reads the same captured terms, without loading the App operation registry. */
@@ -110,13 +111,8 @@ export function verifyResourcePolicyGrantInTx(
     input.decidingActor.userId
   );
   if (!row || (input.threadId && input.threadId !== row.thread_id)) refuse();
-  const used = tx.get(
-    `SELECT 1 FROM policy_revisions WHERE scope_kind = 'workspace' AND scope_id = ? AND approval_request_id = ? AND revision_id <> ?`,
-    workspaceId,
-    input.approvalRequestId,
-    writtenRevisionId ?? ''
-  );
-  if (used) refuse();
+  if (workspaceApprovalUsedInTx(tx, workspaceId, input.approvalRequestId, writtenRevisionId))
+    refuse();
   let captured: unknown;
   let credential: unknown;
   try {

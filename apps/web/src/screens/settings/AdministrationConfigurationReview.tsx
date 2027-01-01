@@ -2,14 +2,15 @@ import type {
   ApplyAdministrationConfigurationResponse,
   ConfigurationCandidateArtifact,
 } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
 import {
   PolicyConfigurationCandidateSchema,
   type PolicyConfigurationWarning,
   type ShippedContextPreset,
 } from '@openkit/protocol';
 import { useMutation, useMutationState, useQueryClient } from '@tanstack/react-query';
+import { sha256DigestOfUtf8 } from '../../app/content-digest';
 import { useCoreClient } from '../../app/core-client';
+import { operationFailure } from '../../app/operation-failure';
 import {
   Button,
   Card,
@@ -334,6 +335,7 @@ function ApplyResultCard({
 
 /** Core recorded that it refused before the write. Its reason is in the answer of this visit only. */
 function NotWritten({ error }: { error: unknown }) {
+  const failure = operationFailure(error);
   return (
     <div
       role="alert"
@@ -341,8 +343,8 @@ function NotWritten({ error }: { error: unknown }) {
       className="rounded-ok border border-border bg-sunken p-3"
     >
       <p className="text-sm font-bold text-negative-fg">The configuration was not written</p>
-      {error instanceof ApiCallError && error.code ? (
-        <p className="text-sm text-fg">{error.message}</p>
+      {failure.kind === 'refused' && failure.reason ? (
+        <p className="text-sm text-fg">{failure.reason}</p>
       ) : null}
       <p className="text-sm text-fg">
         Nothing was changed by this command. Prepare a new candidate from the current configuration.
@@ -390,13 +392,8 @@ async function configurationRequestId(
     candidate.artifactVersion,
     candidate.contentDigest,
   ]);
-  const bytes = await globalThis.crypto.subtle.digest(
-    'SHA-256',
-    new TextEncoder().encode(identity)
-  );
-  const hash = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join(
-    ''
-  );
+  const { digest } = await sha256DigestOfUtf8(identity);
+  const hash = digest.slice('sha256:'.length);
   const variant = ((Number.parseInt(hash[16]!, 16) & 0x3) | 0x8).toString(16);
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-${variant}${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 }

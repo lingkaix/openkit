@@ -1,7 +1,11 @@
-import type { OperationInput } from '@openkit/app-api-schemas';
-import type { GoalCard, GoalDelegationRecord, GoalRecord } from '@openkit/protocol/retained';
+import type { OperationInput, OperationOutput } from '@openkit/app-api-schemas';
 import { looksLikeIdentifier } from '../chat/timeline/present';
 
+export type GoalView = OperationOutput<'goal.read'>;
+export type GoalRecord = NonNullable<GoalView['goal']>;
+export type GoalCard = GoalView['cards'][number];
+export type GoalSettings = GoalRecord['settings'];
+export type GoalDelegationRecord = NonNullable<GoalRecord['intentHistory'][number]['delegation']>;
 export type GoalDelegationProposal = NonNullable<OperationInput<'goal.create'>['delegation']>;
 export type GoalPermissionAction = GoalDelegationProposal['scope']['actions'][number];
 

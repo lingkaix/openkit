@@ -20,7 +20,7 @@ import {
 import { DEFAULT_FILE_RESERVE_BYTES } from '../storage/file-reserve.js';
 import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { ensureLayout, readDataRootLayoutMarker } from '../storage/fs-layout.js';
-import { openRuntimeConfig } from '../test-support/runtime-config.js';
+import { openRuntimeConfig, reviewConfigWrite } from '../test-support/runtime-config.js';
 import {
   createLocalWorkspaceFixture,
   type WorkspaceFixture,
@@ -140,7 +140,6 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
         dataRoot,
         vaultUnlockState: vault,
         policyInterception: new PolicyInterception(),
-        readRuntimePolicy: () => ({ schemaVersion: 1, statements: [] }),
         stopWorkersOf: async (ids) => new Map(ids.map((id) => [id, 'proved' as const])),
         closeMcpCredentialGrants: async () => {},
       });
@@ -162,15 +161,16 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
 
     const applyProvider = async (document: Record<string, unknown>, reason: string) => {
       const current = await client.operations['config.read']({ key: OPENAI_PROVIDER_KEY });
-      return client.operations['config.apply']({
-        key: OPENAI_PROVIDER_KEY,
-        expectedRevisionId: current.currentRevisionId,
-        text: providerApplyText(document, document.credentialSource as Record<string, unknown>),
-        remove: false,
-        reason,
-        requestId: randomUUID(),
-        targetGeneration: current.targetGeneration,
-      });
+      return client.operations['config.apply'](
+        await reviewConfigWrite(client.operations, {
+          key: OPENAI_PROVIDER_KEY,
+          expectedReadSet: current.readSet,
+          text: providerApplyText(document, document.credentialSource as Record<string, unknown>),
+          remove: false,
+          reason,
+          requestId: randomUUID(),
+        })
+      );
     };
     const createUnusedProviderKey = async () => {
       const referenceId = allocateEntityId('vault');
@@ -202,16 +202,19 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
     };
     const remove = async () => {
       const current = await client.operations['config.read']({ key: OPENAI_PROVIDER_KEY });
-      await client.operations['config.apply']({
-        key: OPENAI_PROVIDER_KEY,
-        expectedRevisionId: current.currentRevisionId,
-        text: null,
-        remove: true,
-        reason: 'Remove the openai provider.',
-        requestId: randomUUID(),
-        targetGeneration: current.targetGeneration,
-        ...(current.providerKeyBinding ? { expectedProviderKey: current.providerKeyBinding } : {}),
-      });
+      await client.operations['config.apply'](
+        await reviewConfigWrite(client.operations, {
+          key: OPENAI_PROVIDER_KEY,
+          expectedReadSet: current.readSet,
+          text: null,
+          remove: true,
+          reason: 'Remove the openai provider.',
+          requestId: randomUUID(),
+          ...(current.providerKeyBinding
+            ? { expectedProviderKey: current.providerKeyBinding }
+            : {}),
+        })
+      );
     };
 
     return {
@@ -406,6 +409,7 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
       await expect(save(null)).rejects.toMatchObject({
         status: 400,
         code: 'provider_api_key_not_supported',
+        message: expect.stringMatching(/config\.apply/i),
       });
       const after = await client.operations['config.read']({ key: OPENAI_PROVIDER_KEY });
       expect((after.document as { credentialSource?: { kind?: string } }).credentialSource).toEqual(
@@ -413,6 +417,41 @@ describe('removed provider API-key reference refusal and hot-swap recovery', () 
           kind: 'none',
         }
       );
+
+      const localKey = {
+        scopeKind: 'server' as const,
+        ownerId: 'server',
+        kind: 'provider' as const,
+        instanceId: 'local_no_key',
+      };
+      const localBefore = await client.operations['config.read']({ key: localKey });
+      await client.operations['config.apply'](
+        await reviewConfigWrite(client.operations, {
+          key: localKey,
+          expectedReadSet: localBefore.readSet,
+          text: JSON.stringify({
+            schemaVersion: 2,
+            id: 'local_no_key',
+            kind: 'local',
+            displayName: 'Local No Key',
+            models: ['local-chat'],
+            credentialSource: { kind: 'none' },
+          }),
+          remove: false,
+          reason: 'Create keyless local provider to verify no first-key guidance',
+          requestId: randomUUID(),
+        })
+      );
+      await expect(
+        vaultOps['vault.provider-api-key-set'](
+          { providerId: 'local_no_key', expectedSecretRef: null, apiKey: 'unused' },
+          context
+        )
+      ).rejects.toMatchObject({
+        status: 400,
+        code: 'provider_api_key_not_supported',
+        message: expect.not.stringMatching(/config\.apply/i),
+      });
     } finally {
       await stop();
     }

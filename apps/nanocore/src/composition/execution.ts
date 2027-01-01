@@ -7,6 +7,7 @@ import { computeReadiness, isAgentLaunchable } from '../agents/readiness.js';
 import { selectAgent } from '../agents/selector.js';
 import { resolveAgentSetup } from '../agents/setup-resolver.js';
 import { evaluateOpenKitAccessTokenUsability } from '../auth/access-token.js';
+import { DeploymentAdminRequiredError } from '../auth/access-token-store.js';
 import { auditAuthenticationFromActor, resolveDelegatedBy } from '../auth/audit-attribution.js';
 import { type Actor, isDeploymentAdminActor } from '../auth/identity.js';
 import { readCoreAuthorityOffMain } from '../auth/identity-storage.js';
@@ -17,7 +18,7 @@ import {
   resolveDefaultAgentId,
   selectAdmittedTurnConfigRefs,
 } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import { reportWorkerImageNotice } from '../diagnostics/setup.js';
 import type { CapturedCall } from '../history/approved-commands.js';
 import { closedThreadsOf, policyAuthorFacts } from '../history/thread-access.js';
@@ -33,6 +34,7 @@ import { OperationError } from '../operation-error.js';
 import {
   authorizeWorkspace,
   isCurrentDeploymentAdministrator,
+  isUsablePresentedCredential,
   isWorkspaceOperationAuthorized,
   requireAdministratorOperation,
 } from '../policy/operation-authorizer.js';
@@ -91,6 +93,7 @@ import {
 } from '../runtime/worker-storage-binding-storage-ops.js';
 import { createWorkerTools, type WorkerToolPorts } from '../runtime/worker-tools.js';
 import { createWorkerTurnRunner, type WorkerTurnRunner } from '../runtime/worker-turn-runner.js';
+import { storageGaveNoAnswer } from '../storage/control-store-errors.js';
 import { commandInputHash } from '../storage/control-store-input.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
 import { cancelMonotonicTimer, scheduleMonotonicTimer } from '../storage/core-write-time.js';
@@ -145,6 +148,7 @@ export interface ExecutionCoreModule extends CoreModule {
   readonly workerControlGateway: WorkerControlGateway;
   /** Stops the Workers that got a withdrawn credential. */
   readonly stopWorkersOf: StopWorkersOf;
+  readonly workspaceArchive: WorkerTurnRunner['workspaceArchive'];
   /** Gives a running Worker a newer version of a secret in the file that it has. */
   readonly replaceSecretFile: ReplaceSecretFile;
   readonly inspectWorkerImage: WorkerEnvironmentRuntimeEffects['inspectImage'];
@@ -197,7 +201,7 @@ export function createExecutionModule(
     const extraUserIds = new Set<string>([actor.userId]);
     const includeAdminTokensForUserIds = new Set<string>();
     for (const workspaceId of uniqueWorkspaceIds) {
-      const authors = policyAuthorFacts({ runtimeConfig }, workspaceId);
+      const authors = policyAuthorFacts({ dataRoot }, workspaceId);
       for (const userId of authors.includeAdminTokensForUserIds ?? []) {
         includeAdminTokensForUserIds.add(userId);
       }
@@ -220,104 +224,57 @@ export function createExecutionModule(
     );
   };
 
+  /**
+   * Null when the credential that started the preparation does not count any more. A person whose
+   * credential still counts, but who may no longer prepare, is refused.
+   */
   const resumePreparationActor = async (
     workspaceId: string,
     userId: string,
     originalAuth: PreparationCredentialRef
   ): Promise<WorkerEnvironmentPreparationContext | null> => {
-    try {
-      if (originalAuth.kind === 'local') {
-        if (mode !== 'local') return null;
-        const authority = await readCoreAuthorityOffMain(dataRoot, {
-          dataRoot,
-          mode: 'none',
-          extraUserIds: [userId],
-        });
-        const user = authority.authority.users[userId];
-        if (!user?.active || user.kind !== 'local' || user.personalWorkspaceId !== workspaceId) {
-          return null;
-        }
-        const actor: Actor = { kind: 'local', userId };
-        await requireCurrentAdministrator(actor);
-        const closed = await loadAdminClosed(actor, [workspaceId]);
-        return {
-          actor,
-          caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed },
-          signal: shutdown,
-        };
+    if (originalAuth.kind === 'local' && mode !== 'local') return null;
+    const credential: Actor =
+      originalAuth.kind === 'local'
+        ? { kind: 'local', userId }
+        : originalAuth.kind === 'session'
+          ? { kind: 'session', userId, sessionId: originalAuth.id }
+          : { kind: 'token', userId, tokenId: originalAuth.id, tokenScope: 'server-admin' };
+    const { authority } = await readCoreAuthorityOffMain(dataRoot, {
+      dataRoot,
+      mode: 'none',
+      actor: credential,
+      includeAdminTokensForUserIds: [userId],
+    });
+    const user = authority.users[userId];
+    if (!user?.active || (credential.kind === 'local' && user.kind !== 'local')) return null;
+    const now = new Date();
+    const usableTokens = (user.ownedServerAdminTokens ?? []).filter(
+      (token) => evaluateOpenKitAccessTokenUsability(token, now).usable
+    );
+    const { tokenId: adminTokenId } =
+      usableTokens.find(({ tokenId }) => tokenId === user.defaultServerAdminTokenId) ??
+      usableTokens[0] ??
+      {};
+    const actor: Actor =
+      credential.kind === 'session' && adminTokenId ? { ...credential, adminTokenId } : credential;
+    const isUsable = await withWorkerWorkspaceMembership(
+      admission,
+      { ...workspaceAuthority(admission, actor), mode: 'all' },
+      () => {
+        if (!isUsablePresentedCredential(admission, actor)) return false;
+        if (user.personalWorkspaceId !== workspaceId) throw new DeploymentAdminRequiredError();
+        requireAdministratorOperation(admission, actor, 'workspace.configure');
+        return true;
       }
-      if (originalAuth.kind === 'session') {
-        const authority = await readCoreAuthorityOffMain(dataRoot, {
-          dataRoot,
-          mode: 'none',
-          actor: { kind: 'session', userId, sessionId: originalAuth.id },
-          includeAdminTokensForUserIds: [userId],
-        });
-        const user = authority.authority.users[userId];
-        const session = authority.authority.presentedSession;
-        const now = new Date();
-        if (
-          !user?.active ||
-          user.personalWorkspaceId !== workspaceId ||
-          !session ||
-          session.userId !== userId ||
-          session.expiresAt <= now.getTime()
-        ) {
-          return null;
-        }
-        const usableTokens = (user.ownedServerAdminTokens ?? []).filter(
-          (token) => evaluateOpenKitAccessTokenUsability(token, now).usable
-        );
-        const adminTokenId =
-          user.defaultServerAdminTokenId &&
-          usableTokens.some((token) => token.tokenId === user.defaultServerAdminTokenId)
-            ? user.defaultServerAdminTokenId
-            : usableTokens[0]?.tokenId;
-        if (mode === 'server' && !adminTokenId) return null;
-        const actor: Actor = {
-          kind: 'session',
-          userId,
-          sessionId: originalAuth.id,
-          ...(adminTokenId ? { adminTokenId } : {}),
-        };
-        await requireCurrentAdministrator(actor);
-        const closed = await loadAdminClosed(actor, [workspaceId]);
-        return {
-          actor,
-          caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed },
-          signal: shutdown,
-        };
-      }
-      const authority = await readCoreAuthorityOffMain(dataRoot, {
-        dataRoot,
-        mode: 'none',
-        actor: {
-          kind: 'token',
-          userId,
-          tokenId: originalAuth.id,
-          tokenScope: 'server-admin',
-        },
-      });
-      const user = authority.authority.users[userId];
-      if (!user?.active || user.personalWorkspaceId !== workspaceId) {
-        return null;
-      }
-      const actor: Actor = {
-        kind: 'token',
-        userId,
-        tokenId: originalAuth.id,
-        tokenScope: 'server-admin',
-      };
-      await requireCurrentAdministrator(actor);
-      const closed = await loadAdminClosed(actor, [workspaceId]);
-      return {
-        actor,
-        caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed },
-        signal: shutdown,
-      };
-    } catch {
-      return null;
-    }
+    );
+    if (!isUsable) return null;
+    const closed = await loadAdminClosed(actor, [workspaceId]);
+    return {
+      actor,
+      caller: { kind: 'user', userId, isDeploymentAdministrator: true, closed },
+      signal: shutdown,
+    };
   };
 
   const resolvePersonalWorkspaceId = async (userId: string): Promise<string> => {
@@ -495,6 +452,8 @@ export function createExecutionModule(
           signal: shutdown,
         });
       },
+      withdraw: ({ objectId, targetId }) =>
+        hosts.objectExchange.withdrawImageObject(objectId, targetId),
     },
     requireCurrentAdministrator,
     resumeActor: resumePreparationActor,
@@ -596,8 +555,10 @@ export function createExecutionModule(
       );
       if (
         !selectedConfig ||
-        selectedConfig.revisionId !== input.configuration.revision ||
-        selectedConfig.targetGeneration !== input.targetGeneration ||
+        !isDeepStrictEqual(selectedConfig.readSet, {
+          ...candidate.resolved.configuration,
+          expectedRevision: input.configuration.revision,
+        }) ||
         selectedConfig.document.runtime.image.kind !== 'reference' ||
         selectedConfig.document.runtime.image.pullPolicy !== 'never' ||
         selectedConfig.document.runtime.image.ref !== candidate.resolved.image.digest
@@ -873,7 +834,7 @@ export function createExecutionModule(
           }
         }
       );
-      const workspaceConfig = findWorkspaceConfig(snapshot, replaceNow.workspaceId)?.config;
+      const workspaceConfig = projectedWorkspaceSettings(snapshot, replaceNow.workspaceId)?.config;
       const userConfig = snapshot.userConfigs.find(({ userId }) => userId === actor.userId)?.config;
       selectedAgent = selectAgent(
         { defaultAgentId: resolveDefaultAgentId(snapshot, replaceNow.workspaceId, actor.userId) },
@@ -1230,7 +1191,7 @@ export function createExecutionModule(
       return { kind: 'refused', reason: 'authority_denied' };
     }
 
-    const workspaceConfig = findWorkspaceConfig(snapshot, occurrence.workspaceId)?.config;
+    const workspaceConfig = projectedWorkspaceSettings(snapshot, occurrence.workspaceId)?.config;
     const userConfig = snapshot.userConfigs.find(
       ({ userId }) => userId === responsibleUserId
     )?.config;
@@ -1401,7 +1362,11 @@ export function createExecutionModule(
           },
           input
         )
-        .catch(() => undefined),
+        .catch((error: unknown) => {
+          // Without an answer of storage nobody can tell whether this Turn is a preparation.
+          if (storageGaveNoAnswer(error)) throw error;
+          return undefined;
+        }),
     ]);
     const startWait = turnRunner.turnExecution.startWait(input.turnId);
     const endedAt = turnRunner.turnExecution.endedAt(input.turnId);
@@ -1443,6 +1408,7 @@ export function createExecutionModule(
       turnInterruptAdmissionRef = admitInterrupt;
     },
     stopWorkersOf: turnRunner.stopWorkersOf,
+    workspaceArchive: turnRunner.workspaceArchive,
     replaceSecretFile: turnRunner.replaceSecretFile,
     owner: 'Execution',
     facts: { waitingTurnResults: turnRunner.waitingResults },

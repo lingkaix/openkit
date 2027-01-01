@@ -260,5 +260,5 @@ Deliberate trade-offs:
 - Active measures MUST stay within explicitly authorized systems and MUST NOT induce unauthorized access, damage or disclosure. (`A-SEC-9`; tier 1; enforced by: review)
 - An authorized stop of monitoring MUST record its alarm before detection stops. (`A-SEC-10`; tier 1; enforced by: review)
 - An advisory feed MUST NOT close, lower or silence a finding. (`A-SEC-11`; tier 1; enforced by: review)
-- Exploitable finding details MUST NOT be sent to a public destination. (`A-SEC-12`; tier 1; enforced by: review)
+- Exploitable finding details MUST NOT be sent to a public destination. (`A-SEC-12`; tier 1; enforced by: `apps/nanocore/src/diagnostics/security-posture.contract.test.ts` case "Case 1: enforces administrator-only admission and leaks no secrets or host paths", review)
 - A required security guarantee MUST be enforced outside the agent loop. A runtime backend that cannot provide it MUST be qualified out or refused for that work. (`A-SEC-13`; tier 1; enforced by: review)

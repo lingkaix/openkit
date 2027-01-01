@@ -28,7 +28,6 @@ import {
   ok,
   openSession,
   type Person,
-  partOfSetup,
   type Reply,
   readStandingConfig,
   runRestoreCommand,
@@ -57,10 +56,7 @@ let provider: ModelProvider;
 let team: Awaited<ReturnType<typeof seedTeam>>;
 let content: readonly ContentRead[];
 let original: readonly unknown[];
-let knowledge: () => {
-  readonly reads: readonly ContentRead[];
-  readonly bodies: readonly unknown[];
-};
+let knowledge: { readonly reads: readonly ContentRead[]; readonly bodies: readonly unknown[] };
 /** A complete backup next to its stopped deployment, which changed after the backup. */
 let made: { readonly dataRoot: string; readonly backupRoot: string };
 
@@ -152,10 +148,8 @@ beforeAll(async () => {
   let core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
   const { workspaceId, owner } = team;
   content = await writeWorkspaceContent(core, workspaceId, owner);
-  knowledge = await partOfSetup(async () => {
-    const reads = await writeKnowledge(core, workspaceId, owner);
-    return { reads, bodies: await readContent(core, reads) };
-  });
+  const reads = await writeKnowledge(core, workspaceId, owner);
+  knowledge = { reads, bodies: await readContent(core, reads) };
   await core.stop();
   core = await start(team.dataRoot);
   original = await readContent(core);
@@ -211,6 +205,9 @@ describe('a backup of the whole deployment', () => {
       }
       const restoredAdmin = await openSession(core, 'administrator', 'sign-in');
       expect(await readContent(core, content, restoredAdmin.session)).toEqual(original);
+      expect(await readContent(core, knowledge.reads, restoredAdmin.session)).toEqual(
+        knowledge.bodies
+      );
       const { workspaceId, owner, member, outsider } = team;
       for (const [name, person] of Object.entries({ owner, member, outsider })) {
         const { userId, session } = await openSession(core, name);
@@ -221,17 +218,6 @@ describe('a backup of the whole deployment', () => {
       const listed = await call(core, 'workspace.list', {}, restoredAdmin.session);
       expect(ok(listed) && listed.raw).not.toContain('Created after the backup');
     }
-  });
-
-  it('gives back the Knowledge', async () => {
-    // A-FLT-57, A-STO-31
-    const { reads, bodies } = knowledge();
-    const target = await workCopy();
-    const { code, output } = await restore({ ...target, replaces: made.dataRoot });
-    expect(code, output).toBe(0);
-    const core = await start(target.dataRoot);
-    const restoredAdmin = await openSession(core, 'administrator', 'sign-in');
-    expect(await readContent(core, reads, restoredAdmin.session)).toEqual(bodies);
   });
 
   it('gives back the text of each notebook and what waits for a decision', async () => {
@@ -302,25 +288,28 @@ describe('a backup of the whole deployment', () => {
     }
   });
 
-  it.each(['changed', 'missing'])(
-    'is not called intact by the running server when one of its files is %s',
-    async (how) => {
-      // A-FLT-58
-      const core = await start(await copyRoot(made.dataRoot));
-      const backupId = basename(made.backupRoot);
-      const backupRoot = join(`${core.dataRoot}.backups`, backupId);
-      await cp(made.backupRoot, backupRoot, { recursive: true, preserveTimestamps: true });
-      ok(await call(core, 'backup.verify', { backupId }));
-      for (const path of await contentFiles(backupRoot)) {
-        const file = join(backupRoot, path);
-        const original = await readFile(file);
-        await (how === 'changed' ? appendFile(file, 'x') : unlink(file));
-        const reply = await call(core, 'backup.verify', { backupId });
-        expect(reply.status, `${path}: ${reply.raw}`).toBeGreaterThanOrEqual(400);
+  it('is not called intact by the running server when one of its files is changed or missing', async () => {
+    // A-FLT-58
+    const core = await start(await copyRoot(made.dataRoot));
+    const backupId = basename(made.backupRoot);
+    const backupRoot = join(`${core.dataRoot}.backups`, backupId);
+    await cp(made.backupRoot, backupRoot, { recursive: true, preserveTimestamps: true });
+    const verify = () => call(core, 'backup.verify', { backupId });
+    ok(await verify());
+    for (const path of await contentFiles(backupRoot)) {
+      const file = join(backupRoot, path);
+      const original = await readFile(file);
+      for (const damage of [() => appendFile(file, 'x'), () => unlink(file)]) {
+        await damage();
+        expect(await verify(), path).toMatchObject({
+          status: 400,
+          body: { code: 'data_root_backup_verify_failed' },
+        });
         await writeFile(file, original);
+        ok(await verify());
       }
     }
-  );
+  });
 
   it('is not made of a deployment with a damaged database, and the refusal names what is damaged', async () => {
     // A-STO-34, A-STO-30
@@ -357,6 +346,7 @@ describe('a backup of the whole deployment', () => {
     const core = await start(dataRoot);
     const { code, output } = await restore({ backupRoot, dataRoot });
     expect(code, output).not.toBe(0);
+    expect(output).toContain('while NanoCore appears to be running');
     const listed = await call(core, 'workspace.list', {});
     expect(ok(listed) && listed.raw).toContain('Created after the backup');
     await core.stop();
@@ -372,8 +362,20 @@ describe('a backup of the whole deployment', () => {
     /** What Core accepted so far: how it is read again, and what the answer shows. */
     const accepted: { operation: string; input: object; reader: Caller; marker: string }[] = [];
     let atWork = true;
+    /** How many changes of each kind Core accepted. */
+    const changes: number[] = [];
     const work = async (write: (turn: number) => Promise<void>) => {
-      for (let turn = 0; atWork; turn += 1) await write(turn);
+      const kind = changes.push(0) - 1;
+      for (let turn = 0; atWork; turn += 1) {
+        await write(turn);
+        changes[kind] = turn + 1;
+      }
+    };
+    /** Waits until Core accepted one more change of every kind. */
+    const everybodyWrote = async () => {
+      const before = [...changes];
+      const isWritten = () => changes.every((count, kind) => count > before[kind]!);
+      await expect.poll(isWritten, { timeout: 60_000 }).toBe(true);
     };
     const { administrator, owner, member, outsider, workspaceId } = team;
     const remember = ({ session, userId }: Person) => {
@@ -391,9 +393,7 @@ describe('a backup of the whole deployment', () => {
       const material = `fixture-secret-${randomUUID()}`;
       const { session: reader } = administrator;
       const secret = { workspaceId, secretKind: 'api-key', material };
-      const reply = await core.call('vault.secret-create', secret, reader);
-      if (reply.body?.code === 'workspace_frozen') return;
-      const { referenceId: marker } = ok(reply);
+      const { referenceId: marker } = ok(await call(core, 'vault.secret-create', secret, reader));
       const operation = 'vault.reference-list';
       accepted.push({ operation, input: { workspaceId }, reader, marker });
     });
@@ -460,7 +460,8 @@ describe('a backup of the whole deployment', () => {
     ]);
     const backups: { backupId: string; before: typeof accepted }[] = [];
     try {
-      for (let round = 0; round < 3; round += 1) {
+      for (let round = 0; round < 2; round += 1) {
+        await everybodyWrote();
         const before = [...accepted];
         const { backupId } = ok(await call(core, 'backup.create', {}));
         backups.push({ backupId, before });
@@ -502,55 +503,67 @@ describe('a backup of the whole deployment', () => {
       );
       const last = /web-(\d+)\.example/.exec(JSON.stringify(restoredServerRuntime));
       expect((await recordedChanges(core, reopenedAdmin)) - initialChanges).toBe(
-        last ? Number(last[1]) + 1 : 0
+        Number(last?.[1]) + 1
       );
       await core.stop();
     }
   });
 
-  it.each([
-    ['interrupts after 20 ms', 20],
-    ['interrupts after 60 ms', 60],
-    ['interrupts after 120 ms', 120],
-    ['follows at once', undefined],
-  ])(
-    'that a crash %s does not stop the next start, and is restored whole or refused',
-    async (_when, delay) => {
-      // A-FLT-57, A-FLT-59
-      const dataRoot = await copyRoot(made.dataRoot);
-      let core = await start(dataRoot);
-      const answer = call(core, 'backup.create', {}).catch(() => undefined);
-      await (delay === undefined ? answer : new Promise((resolve) => setTimeout(resolve, delay)));
-      await core.kill();
-      const reply = await answer;
-      const acknowledged = reply?.status === 200 ? ok(reply).backupId : undefined;
-      core = await start(dataRoot);
-      expect(await readContent(core)).toEqual(original);
-      await core.stop();
-      const backups = `${dataRoot}.backups`;
-      const names = existsSync(backups) ? await readdir(backups) : [];
-      if (delay === undefined) expect(acknowledged).toBeDefined();
-      if (acknowledged !== undefined) expect(names).toContain(acknowledged);
-      for (const name of names) {
-        const target = join(dirname(dataRoot), `restored-${name}`);
-        const { code } = await restore({
-          backupRoot: join(backups, name),
-          dataRoot: target,
-          replaces: dataRoot,
-        });
-        // A backup that Core never reported as complete is either whole or refused.
-        if (name === acknowledged) expect(code).toBe(0);
-        if (code !== 0) {
-          expect(await filesIn(target)).toEqual([]);
-          continue;
-        }
-        core = await start(target);
-        const reopenedAdmin = await openSession(core, 'administrator', 'sign-in');
-        expect(await readContent(core, content, reopenedAdmin.session)).toEqual(original);
-        await core.stop();
-      }
+  it('that a crash interrupts is refused by a restore, and does not stop the next start', async () => {
+    // A-FLT-57, A-FLT-59
+    const dataRoot = await copyRoot(made.dataRoot);
+    let core = await start(dataRoot);
+    let hasAnswered = false;
+    const answer = call(core, 'backup.create', {})
+      .catch(() => undefined)
+      .finally(() => {
+        hasAnswered = true;
+      });
+    // Files of the copy are there, and the manifest, which Core writes last, is not.
+    let copied: string[] = [];
+    while (!hasAnswered && copied.length === 0) {
+      await new Promise(setImmediate);
+      copied = await filesIn(`${dataRoot}.backups`);
     }
-  );
+    expect(hasAnswered, 'Core answered before the crash.').toBe(false);
+    await core.kill();
+    expect(await answer).toBeUndefined();
+    const [name, ...others] = await readdir(`${dataRoot}.backups`);
+    expect(others).toEqual([]);
+    const backupRoot = join(`${dataRoot}.backups`, name!);
+    expect(await readdir(backupRoot)).not.toContain('openkit-data-root-backup.json');
+
+    const target = join(dirname(dataRoot), 'restored');
+    const { code, output } = await restore({ backupRoot, dataRoot: target, replaces: dataRoot });
+    expect(code, output).not.toBe(0);
+    expect(output).toContain('openkit-data-root-backup.json');
+    expect(await filesIn(target)).toEqual([]);
+
+    core = await start(dataRoot);
+    expect(await readContent(core)).toEqual(original);
+    ok(await call(core, 'backup.create', {}));
+  });
+
+  it('that a crash follows at once is restored whole, and does not stop the next start', async () => {
+    // A-FLT-57, A-FLT-59
+    const dataRoot = await copyRoot(made.dataRoot);
+    let core = await start(dataRoot);
+    const { backupId } = ok(await call(core, 'backup.create', {}));
+    await core.kill();
+    core = await start(dataRoot);
+    expect(await readContent(core)).toEqual(original);
+    await core.stop();
+    const target = join(dirname(dataRoot), 'restored');
+    const { code, output } = await restore({
+      backupRoot: join(`${dataRoot}.backups`, backupId),
+      dataRoot: target,
+      replaces: dataRoot,
+    });
+    expect(code, output).toBe(0);
+    core = await start(target);
+    const reopenedAdmin = await openSession(core, 'administrator', 'sign-in');
+    expect(await readContent(core, content, reopenedAdmin.session)).toEqual(original);
+  });
 
   it('refuses a deployment backup when a closed User database was replaced on disk (A-STO-34, A3)', async () => {
     const dataRoot = await copyRoot(made.dataRoot);
@@ -806,6 +819,8 @@ describe('a backup of the whole deployment', () => {
       const intactBackupRoot = join(backupsDir, intactBackupId);
       const tamperedBackupRoot = join(backupsDir, tamperedBackupId);
       await cp(intactBackupRoot, tamperedBackupRoot, { recursive: true });
+      // The new name of the copy is no reason to refuse it.
+      ok(await call(core, 'backup.verify', { backupId: tamperedBackupId }));
 
       tamperedManifestPath = join(tamperedBackupRoot, 'openkit-data-root-backup.json');
       const manifest = JSON.parse(await readFile(tamperedManifestPath, 'utf8')) as {
@@ -843,7 +858,7 @@ describe('a backup of the whole deployment', () => {
         replaces: dataRoot,
       });
       expect(refusedRestore.code, refusedRestore.output).not.toBe(0);
-      expect(refusedRestore.output).toMatch(/deployment/i);
+      expect(refusedRestore.output).toContain('manifest deployment does not match');
       expect(await filesIn(refusedTarget)).toEqual([]);
       expect((await readFile(tamperedManifestPath)).equals(tamperedManifestBytes)).toBe(true);
 

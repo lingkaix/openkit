@@ -14,17 +14,21 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import type { Worker, WorkerOptions } from 'node:worker_threads';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import {
+  assertScopeAdmitted,
   computeBootReadinessSnapshot,
   createBootId,
   isScopeAdmitted,
   scopeAuthorityFailure,
+  scopeQuarantineCheck,
   withScopeAdmissionReadiness,
 } from '../bootstrap/readiness.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
@@ -54,7 +58,10 @@ import {
   createWorkspaceOffMain,
   recoverRestoringWorkspaces,
 } from '../workspace/workspace-provisioning.js';
-import { inspectWorkspaceRecovery } from '../workspace/workspace-recovery-service.js';
+import {
+  inspectWorkspaceRecovery,
+  retireQuarantinedWorkspace,
+} from '../workspace/workspace-recovery-service.js';
 import {
   abandonWorkspaceRestoreAttempt,
   finishWorkspaceRestoreAttempt,
@@ -64,10 +71,16 @@ import {
   inspectWorkspaceRestoreComparison,
   restoreWorkspaceWithChoice,
 } from '../workspace/workspace-restore-evidence.js';
-import { admittedServerPolicyWithHead } from '../workspace/workspace-restore-steps.js';
+import {
+  admitReturned,
+  admittedServerPolicyWithHead,
+  removeReplacedWorkspace,
+} from '../workspace/workspace-restore-steps.js';
 import { captureWorkspaceBackupOffMain } from '../workspace/workspace-snapshot-service.js';
 import { prepareDatabases } from './boot-preparation.js';
 import { controlStoreFor } from './control-store.js';
+import { ControlStoreBusyError } from './control-store-errors.js';
+import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import {
   getCoreStorageClient,
   shutdownAllCoreStorageClients,
@@ -83,8 +96,14 @@ import {
   workspaceRestorePredecessorDir,
   workspaceRestoreSlotDir,
 } from './fs-layout.js';
-import { applyNativeScopeMigrations } from './migrate.js';
+import {
+  applyNativeScopeMigrations,
+  hasPendingScopedMigrations,
+  listAppliedNativeMigrationIds,
+} from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import { rewindSqliteDatabaseToMigration } from './test-support/drizzle-rewind.js';
+import { holdDatabase } from './test-support/held-database.js';
 import { seedRestoreActor } from './test-support/workspace-restore-actor.js';
 import { coreTarget } from './workspace-target.js';
 
@@ -1499,5 +1518,262 @@ it.each(['finish', 'abandon', 'repair', 'intact'] as const)(
       request_id: requestId,
       response_id: restoreOriginalKey,
     });
+  }
+);
+
+const needsUpgrade = (path: string) =>
+  stored(path, (db) => hasPendingScopedMigrations(db, 'workspace'));
+
+/** Makes a stopped Workspace database one of the release before the last migration. */
+function oneMigrationBehind(path: string) {
+  const [before] = stored(path, (db) => listAppliedNativeMigrationIds(db, 'workspace')).slice(-2);
+  rewindSqliteDatabaseToMigration(path, {
+    scope: 'workspace',
+    throughTag: before!.slice('workspace_'.length),
+  });
+  expect(needsUpgrade(path)).toBe(true);
+}
+
+/**
+ * An upgrade that meets a reader: Core commits it, but cannot close the file clean. Each step that
+ * upgrades translates that failure itself.
+ */
+function upgradeUnderReader(dataRoot: string, workspaceId: string) {
+  const path = workspaceGenerationPath(workspaceLiveDir(dataRoot, workspaceId), workspaceId, 1);
+  oneMigrationBehind(path);
+  return {
+    dataRoot,
+    workspaceId,
+    path,
+    against: 'clean close' as const,
+    start: () => recoverRestoringWorkspaces(dataRoot),
+    kept: () =>
+      stored(coreDbPath(dataRoot), (db) =>
+        db
+          .prepare(
+            'SELECT status, active_db_generation FROM workspace_registry WHERE workspace_id=?'
+          )
+          .get(workspaceId)
+      ),
+    reached: async () => expect(needsUpgrade(path)).toBe(false),
+  };
+}
+
+/** A crash left a first creation complete but unpublished. */
+async function stagedCreation() {
+  const { dataRoot, identity } = await fixture();
+  const { caller } = identity;
+  const { userId } = caller;
+  const client = getCoreStorageClient(dataRoot);
+  const { ops } = workspaceStorageOperations;
+  const { value } = await client.write(coreTarget(dataRoot), ops.personalWorkspaceReserve, {
+    caller: CORE_CALLER,
+    reserve: { userId },
+  });
+  const { workspaceId } = value;
+  await client.write(coreTarget(dataRoot), ops.generationStage, {
+    caller: CORE_CALLER,
+    stage: {
+      dataRoot,
+      workspaceId,
+      ownerUserId: userId,
+      generation: 1,
+      name: 'Personal',
+      workspaceKind: 'personal',
+    },
+  });
+  await stop();
+  return { dataRoot, workspaceId, caller };
+}
+
+/** The next release starts after that crash. */
+async function unpublishedCreation() {
+  const { dataRoot, workspaceId } = await stagedCreation();
+  return {
+    ...upgradeUnderReader(dataRoot, workspaceId),
+    later: async () => {
+      expect(registryState(dataRoot, workspaceId)).toMatchObject({ lifecycle_state: 'restoring' });
+      await recoverRestoringWorkspaces(dataRoot);
+      expect(registryState(dataRoot, workspaceId)).toMatchObject({ lifecycle_state: 'active' });
+    },
+  };
+}
+
+/** A restore stopped before it changed the Workspace, and the next release starts and puts it back. */
+async function returnedWorkspace() {
+  const { dataRoot, workspaceId } = await stopped();
+  await stop();
+  return {
+    ...upgradeUnderReader(dataRoot, workspaceId),
+    later: async () => {
+      expect(registryState(dataRoot, workspaceId)).toMatchObject({ lifecycle_state: 'archived' });
+      expect(await admitReturned(dataRoot, workspaceId, undefined)).toBeNull();
+    },
+  };
+}
+
+/** A restore is committed, and the start checks the kept copy before it removes what was replaced. */
+async function replacedWorkspace(by: 'file worker' | 'main thread') {
+  const { dataRoot, workspaceId, done } = await publishedWithPredecessor();
+  const { w7Revision } = done.attemptKey;
+  const slot = workspaceRestoreSlotDir(dataRoot, workspaceId, w7Revision);
+  const copy = done.attempt.predecessor.preservationBackupId!;
+  const files = await import('./file-worker-client.js');
+  const inWorker = vi.spyOn(files, 'fileWorkerVerifyKeptWorkspace');
+  return {
+    dataRoot,
+    workspaceId,
+    path: join(workspaceBackupDir(dataRoot, workspaceId, copy), 'db', 'workspace.sqlite'),
+    against: 'every use' as const,
+    start: async () => {
+      if (by === 'file worker') await recoverRestoringWorkspaces(dataRoot);
+      else
+        await prepareDatabases(dataRoot, {
+          freshInitialization: true,
+          releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+        });
+    },
+    kept: () => restoreTreeState(slot),
+    reached: async () => {
+      const answers = inWorker.mock.results.map(({ value }) => value);
+      inWorker.mockRestore();
+      expect(answers).toHaveLength(by === 'file worker' ? 1 : 0);
+      for (const answer of answers)
+        await expect(answer).rejects.toBeInstanceOf(ControlStoreBusyError);
+    },
+    later: async () => {
+      await removeReplacedWorkspace(dataRoot, { workspaceId, w7Revision });
+      expect(existsSync(slot)).toBe(false);
+    },
+  };
+}
+
+// A-FLT-64
+it.each([
+  ['the upgrade of an unpublished creation', unpublishedCreation],
+  ['the upgrade of a Workspace that comes back from a stopped restore', returnedWorkspace],
+  ['the check of a kept copy before the databases open', () => replacedWorkspace('main thread')],
+  ['the check of a kept copy in the file worker', () => replacedWorkspace('file worker')],
+])(
+  'a database in use during %s keeps the Workspace unavailable, never damaged',
+  async (_step, arrange) => {
+    const { dataRoot, workspaceId, path, against, start, kept, reached, later } = await arrange();
+    const release = holdDatabase(path, against);
+    const before = kept();
+    await start();
+    const failure = scopeAuthorityFailure(dataRoot, 'workspace', workspaceId);
+    expect(failure?.reasonCategory).toBe('unavailable');
+    expect(scopeQuarantineCheck(failure)).toBeNull();
+    await reached();
+    expect(kept()).toEqual(before);
+    release();
+    await later();
+  }
+);
+
+// A-FLT-64
+it('withholds a Workspace whose publication got no answer, and takes that as no reason to retire it', async () => {
+  const { dataRoot, workspaceId, caller } = await stagedCreation();
+  const client = getCoreStorageClient(dataRoot);
+  const write = client.write.bind(client);
+  vi.spyOn(client, 'write').mockImplementation(async (...args) => {
+    const answer = await write(...args);
+    if (args[1] === workspaceStorageOperations.ops.lifecycleActivate)
+      throw new ControlStoreWorkerError('unavailable', 'unknown');
+    return answer;
+  });
+  await recoverRestoringWorkspaces(dataRoot);
+
+  const published = registryState(dataRoot, workspaceId) as { readonly revision: number };
+  expect(published).toMatchObject({ lifecycle_state: 'active' });
+  const { reasons } = withScopeAdmissionReadiness(
+    computeBootReadinessSnapshot({ bootId: createBootId() }),
+    dataRoot
+  ).subsystems.storage;
+  expect
+    .soft(reasons)
+    .toMatchObject([{ code: 'storage.scope-unavailable', blocks: [`workspace:${workspaceId}`] }]);
+  // Nobody saw another process, so the operator must not go and look for one.
+  expect.soft(reasons[0]?.message).not.toMatch(/in use|another process/i);
+  await expect
+    .soft(
+      retireQuarantinedWorkspace(dataRoot, {
+        caller,
+        request: {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRegistryRevision: published.revision,
+          confirmation: `retire-quarantined-workspace:${workspaceId}:${published.revision}`,
+        },
+      })
+    )
+    .rejects.toMatchObject({ code: 'workspace_not_quarantined' });
+  expect(registryState(dataRoot, workspaceId)).toEqual(published);
+});
+
+/**
+ * The storage thread that starts next cannot undo a migration, because SQLite says that the database
+ * is in use. Only the undo is replaced, and it leaves a line in the returned file.
+ */
+function undoMeetsLock(dataRoot: string) {
+  const undone = join(dataRoot, 'undo-met-a-lock');
+  const threads = createRequire(import.meta.url)('node:worker_threads') as {
+    Worker: typeof Worker;
+  };
+  const Thread = threads.Worker;
+  const fault = `
+    import { appendFileSync } from 'node:fs';
+    import { createRequire } from 'node:module';
+    const Database = createRequire(${JSON.stringify(import.meta.url)})('better-sqlite3');
+    const { prepare } = Database.prototype;
+    Database.prototype.prepare = function (sql) {
+      if (sql !== 'ROLLBACK') return prepare.call(this, sql);
+      appendFileSync(${JSON.stringify(undone)}, 'ROLLBACK\\n');
+      throw new Database.SqliteError('database is locked', 'SQLITE_BUSY');
+    };
+  `;
+  threads.Worker = class extends Thread {
+    constructor(file: string | URL, options?: WorkerOptions) {
+      const preload = ['--import', `data:text/javascript,${encodeURIComponent(fault)}`];
+      const storage = String(file).includes('storage-worker-entry');
+      super(file, storage ? { ...options, execArgv: preload } : options);
+    }
+  };
+  syncBuiltinESMExports();
+  onTestFinished(() => {
+    threads.Worker = Thread;
+    syncBuiltinESMExports();
+  });
+  return undone;
+}
+
+// A-FLT-64
+it.each([
+  ['an unpublished creation', stagedCreation],
+  [
+    'a Workspace that comes back from a stopped restore',
+    async () => {
+      const arranged = await stopped();
+      await stop();
+      return arranged;
+    },
+  ],
+])(
+  'a failed upgrade of %s stays a failure when its undo meets a lock',
+  async (_workspace, arrange) => {
+    const { dataRoot, workspaceId } = await arrange();
+    const path = workspaceGenerationPath(workspaceLiveDir(dataRoot, workspaceId), workspaceId, 1);
+    oneMigrationBehind(path);
+    // The last migration drops this index, so without it the upgrade fails by itself.
+    stored(path, (db) => db.exec('DROP INDEX idx_turn_feedback_turn_request'));
+    const undone = undoMeetsLock(dataRoot);
+    await recoverRestoringWorkspaces(dataRoot);
+
+    expect(readFileSync(undone, 'utf8')).toBe('ROLLBACK\n');
+    expect(() => assertScopeAdmitted(dataRoot, 'workspace', workspaceId)).toThrow(
+      expect.objectContaining({ code: 'recovery_required', status: 409 })
+    );
+    await stop();
+    expect(needsUpgrade(path)).toBe(true);
   }
 );

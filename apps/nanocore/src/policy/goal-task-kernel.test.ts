@@ -340,7 +340,8 @@ describe('Goal Task native Kernel projection', () => {
       mutating: false,
     });
     expect(humanKernel.effect).toBe('deny');
-    expect(evaluateGoalTaskAccess(input({ humanKernel })).kernel).toEqual(humanKernel);
+    const refusal = structuredClone(humanKernel);
+    expect(evaluateGoalTaskAccess(input({ humanKernel })).kernel).toEqual(refusal);
   });
 
   it('derives required and optional Plan setup rights from credentials, harness login, and Sandbox network', () => {

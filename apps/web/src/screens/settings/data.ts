@@ -5,12 +5,15 @@ import {
   type QueryClient,
   useInfiniteQuery,
   useMutation,
+  useMutationState,
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useCallback } from 'react';
+import { useCallback, useEffect } from 'react';
 import { useCoreClient } from '../../app/core-client';
+import { operationFailure } from '../../app/operation-failure';
 import { useObservedQuery } from '../../primitives';
+import { accountGeneration } from '../account/generation';
 import { accountAdmissionKey } from '../account/session';
 import {
   chatKeys,
@@ -37,6 +40,8 @@ export const settingsKeys = {
     ['settings', 'aep-snapshot', workspaceId, snapshotId] as const,
   usage: (workspaceId: string) => ['settings', 'usage', workspaceId] as const,
   aiInterface: ['settings', 'ai-interface'] as const,
+  unarchiveMutation: (callerKey: string, workspaceId: string) =>
+    ['settings', 'workspace-unarchive', callerKey, workspaceId] as const,
 };
 
 /** One bounded governance page. Omitted limit returns the whole remainder. */
@@ -191,6 +196,7 @@ export function effectiveCodexSubscriptionSettings(
 
 /** Safe connected-app row for the Gateway surface. */
 export interface ConnectedAppRow {
+  readSet: ProviderSubscriptionAccountsPayload['accounts'][number]['readSet'];
   identity: string;
   accountSlotId: string;
   displayName: string;
@@ -1156,6 +1162,7 @@ export function projectConnectedApps(
           : undefined;
       return {
         identity: `${account.subscriptionProviderId}:${account.accountSlotId}`,
+        readSet: raw!.readSet,
         accountSlotId: account.accountSlotId,
         displayName: account.displayName ?? `Account ${account.accountSlotId}`,
         status: account.status,
@@ -1199,6 +1206,7 @@ export function overlayConnectedAppAccount(
   const interaction = snapshot.status === 'pending' ? snapshot.interaction : undefined;
   return {
     ...current,
+    readSet: snapshot.readSet,
     displayName: snapshot.displayName
       ? (projectSafeValue(snapshot.displayName) as string)
       : account.displayName,
@@ -1553,6 +1561,144 @@ export function useRefreshWorkspaceDiscovery() {
     await queryClient.cancelQueries({ exact: true, queryKey: chatKeys.workspaces });
     await queryClient.refetchQueries({ exact: true, queryKey: chatKeys.workspaces });
   }, [queryClient]);
+}
+
+/** Refreshes both Workspace discovery and detail reads after an unfinished or uncertain lifecycle command. */
+export function useRefreshWorkspaceLifecycleState(workspaceId: string | null) {
+  const queryClient = useQueryClient();
+  return useCallback(async () => {
+    if (!workspaceId) return;
+    await cancelWorkspaceLifecycleReads(queryClient, workspaceId);
+    await Promise.all([
+      queryClient.refetchQueries({ exact: true, queryKey: chatKeys.workspaces }),
+      queryClient.refetchQueries({ exact: true, queryKey: settingsKeys.workspace(workspaceId) }),
+    ]);
+  }, [queryClient, workspaceId]);
+}
+
+/** Exact confirmed Workspace archive command; `requestId` rides in `x-openkit-request-id`. */
+export interface ArchiveWorkspaceVariables {
+  workspaceId: string;
+  confirmCascadeDigest?: string;
+  requestId: string;
+}
+
+/** Exact confirmed Workspace unarchive command; `requestId` rides in `x-openkit-request-id`. */
+export interface UnarchiveWorkspaceVariables {
+  workspaceId: string;
+  requestId: string;
+}
+
+/** True when Core accepted `W4` (`archiving`) and is still draining running work or host records. */
+export function isArchiveDrainingError(error: unknown): boolean {
+  if (!(error instanceof ApiCallError) || error.status !== 409) return false;
+  if (
+    error.code === 'workspace_lifecycle_conflict' &&
+    /waiting for an outstanding Turn effect/i.test(error.message)
+  ) {
+    return true;
+  }
+  return (
+    error.code === 'recovery_required' &&
+    /^The archive is accepted and not finished yet\b/i.test(error.message)
+  );
+}
+
+/** True when a lifecycle command lost its reply or failed without proving whether Core committed it. */
+export function isUnknownLifecycleOutcome(error: unknown): boolean {
+  if (isArchiveDrainingError(error)) return false;
+  return operationFailure(error).kind === 'unknown';
+}
+
+/** Archives one Workspace with exact command replay and cascade-digest confirmation. */
+export function useArchiveWorkspace() {
+  const client = useCoreClient();
+  const queryClient = useQueryClient();
+  return useMutation({
+    retry: false,
+    mutationFn: ({ confirmCascadeDigest, requestId, workspaceId }: ArchiveWorkspaceVariables) =>
+      client.operations['workspace.archive'](
+        {
+          workspaceId,
+          ...(confirmCascadeDigest ? { confirmCascadeDigest } : {}),
+        },
+        { requestId }
+      ),
+    onSuccess: (_result, variables) => {
+      void invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId);
+    },
+    onError: (error, variables) => {
+      if (isArchiveDrainingError(error)) {
+        void invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId);
+      }
+    },
+  });
+}
+
+function useLifecycleCallerKey(): string {
+  const selectionUserKey = useWorkspaceStore((state) => state.selectionUserKey);
+  return `${accountGeneration()}:${selectionUserKey ?? 'local'}`;
+}
+
+/** Reopens an archived or archiving Workspace with exact command replay. */
+export function useUnarchiveWorkspace(workspaceId?: string) {
+  const client = useCoreClient();
+  const queryClient = useQueryClient();
+  const callerKey = useLifecycleCallerKey();
+  return useMutation({
+    ...(workspaceId ? { mutationKey: settingsKeys.unarchiveMutation(callerKey, workspaceId) } : {}),
+    retry: false,
+    mutationFn: ({ requestId, workspaceId: targetWorkspaceId }: UnarchiveWorkspaceVariables) =>
+      client.operations['workspace.unarchive']({ workspaceId: targetWorkspaceId }, { requestId }),
+    onSuccess: (_result, variables) => {
+      void Promise.all([
+        invalidateWorkspaceLifecycleQueries(queryClient, variables.workspaceId),
+        queryClient.invalidateQueries({ queryKey: chatKeys.threads(variables.workspaceId) }),
+        queryClient.invalidateQueries({ queryKey: chatKeys.navigation(variables.workspaceId) }),
+      ]);
+    },
+  });
+}
+
+/** Shares one in-flight or unresolved unknown Reopen request identity across every entry point for the same caller and Workspace. */
+export function useSharedUnarchiveWorkspaceState(
+  workspaceId: string,
+  workspaceStatus: WorkspaceRecord['status']
+) {
+  const queryClient = useQueryClient();
+  const callerKey = useLifecycleCallerKey();
+  const states = useMutationState({
+    filters: { exact: true, mutationKey: settingsKeys.unarchiveMutation(callerKey, workspaceId) },
+    select: (mutation) => ({
+      status: mutation.state.status,
+      error: mutation.state.error,
+      variables: mutation.state.variables as UnarchiveWorkspaceVariables | undefined,
+    }),
+  });
+  useEffect(() => {
+    if (workspaceStatus !== 'active') return;
+    const cache = queryClient.getMutationCache();
+    for (const entry of cache.findAll({
+      exact: true,
+      mutationKey: settingsKeys.unarchiveMutation(callerKey, workspaceId),
+    })) {
+      cache.remove(entry);
+    }
+  }, [callerKey, queryClient, workspaceId, workspaceStatus]);
+  const latest = states.at(-1);
+  const isPending = latest?.status === 'pending';
+  const unresolvedUnknownRequestId =
+    workspaceStatus !== 'active' &&
+    latest?.status === 'error' &&
+    latest.variables?.workspaceId === workspaceId &&
+    latest.variables.requestId &&
+    isUnknownLifecycleOutcome(latest.error)
+      ? latest.variables.requestId
+      : null;
+  return {
+    isPending,
+    unresolvedUnknownRequestId,
+  };
 }
 
 /**

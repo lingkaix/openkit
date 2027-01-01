@@ -116,6 +116,7 @@ export function createActionOperations(
     const decision = await decideAction(context, target, operation);
     return {
       ...resolved.description,
+      ...(resolved.loginRequired ? { loginRequired: { renewer: null } } : {}),
       ...(target.effect === 'write' || decision.decision === 'ask'
         ? { requiresApproval: decision.decision === 'ask' }
         : {}),

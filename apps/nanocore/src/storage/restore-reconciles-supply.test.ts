@@ -1,6 +1,8 @@
 // openkit-test-platform: posix
+
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { ConfigReadSet } from '@openkit/app-api-schemas';
 import Database from 'better-sqlite3';
 import { afterAll, describe, expect, it } from 'vitest';
 import { runOpenKitOperatorCli } from '../auth/admin-recovery.js';
@@ -32,7 +34,7 @@ async function createAndEnableWorkspaceMcp(
   operator: Caller,
   input: {
     readonly id: string;
-    readonly expectedRevision: number;
+    readonly expectedReadSet: ConfigReadSet;
     readonly displayName: string;
     readonly allowedTools: readonly string[];
     readonly endpoint: string;
@@ -40,7 +42,7 @@ async function createAndEnableWorkspaceMcp(
 ): Promise<{
   readonly mcpId: string;
   readonly bindingRevision: number;
-  readonly revision: number;
+  readonly readSet: ConfigReadSet;
 }> {
   const created = ok(
     await core.call(
@@ -48,7 +50,7 @@ async function createAndEnableWorkspaceMcp(
       {
         workspaceId,
         id: input.id,
-        expectedRevision: input.expectedRevision,
+        expectedReadSet: input.expectedReadSet,
         displayName: input.displayName,
         allowedTools: [...input.allowedTools],
         declaration: { kind: 'http', endpoint: input.endpoint },
@@ -56,12 +58,12 @@ async function createAndEnableWorkspaceMcp(
       operator
     )
   ) as { revision: number; entry: { id: string; bindingRevision: number } };
-  const bound = ok(
+  ok(
     await core.call(
       'catalog.mcp-binding',
       {
         workspaceId,
-        expectedRevision: created.revision,
+        expectedReadSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
         mcpId: created.entry.id,
         allowedTools: [...input.allowedTools],
         bindingRevision: created.entry.bindingRevision,
@@ -71,7 +73,7 @@ async function createAndEnableWorkspaceMcp(
       },
       operator
     )
-  ) as { revision: number };
+  );
   const listed = ok(await core.call('catalog.mcp-list', { workspaceId }, operator)) as {
     items: Array<{ id: string; bindingRevision: number }>;
   };
@@ -80,7 +82,7 @@ async function createAndEnableWorkspaceMcp(
   return {
     mcpId: created.entry.id,
     bindingRevision: entry!.bindingRevision,
-    revision: bound.revision,
+    readSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
   };
 }
 
@@ -95,7 +97,7 @@ async function createAndEnableServerMcp(
   }
 ): Promise<{ readonly mcpId: string }> {
   const listed = ok(await core.call('administration.server-mcp-list', {}, operator)) as {
-    revision: number;
+    readSet: ConfigReadSet;
   };
   ok(
     await core.call(
@@ -105,20 +107,24 @@ async function createAndEnableServerMcp(
         displayName: input.displayName,
         allowedTools: [...input.allowedTools],
         declaration: { kind: 'http', endpoint: input.endpoint },
-        expectedRevision: listed.revision,
+        expectedReadSet: listed.readSet,
       },
       operator
     )
   );
   const read = ok(
     await core.call('administration.server-mcp-read', { mcpId: input.id }, operator)
-  ) as { revision: number; entry: { bindingRevision: number }; credentialBindings: unknown[] };
+  ) as {
+    readSet: ConfigReadSet;
+    entry: { bindingRevision: number };
+    credentialBindings: unknown[];
+  };
   ok(
     await core.call(
       'administration.server-mcp-update-binding',
       {
         mcpId: input.id,
-        expectedRevision: read.revision,
+        expectedReadSet: read.readSet,
         bindingRevision: read.entry.bindingRevision,
         allowedTools: [...input.allowedTools],
         enabled: true,
@@ -142,21 +148,21 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
     // Create 3 enabled Workspace MCPs: one stays unchanged, one is disabled after backup, one has allowedTools narrowed.
     const wsKept = await createAndEnableWorkspaceMcp(core, workspaceId, operator, {
       id: 'ws-kept',
-      expectedRevision: 0,
+      expectedReadSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
       displayName: 'WS Kept Tool',
       allowedTools: ['search_docs', 'read_doc'],
       endpoint: 'https://ws-kept.example.invalid/mcp',
     });
     const wsDisabled = await createAndEnableWorkspaceMcp(core, workspaceId, operator, {
       id: 'ws-disabled',
-      expectedRevision: wsKept.revision,
+      expectedReadSet: wsKept.readSet,
       displayName: 'WS Disabled Tool',
       allowedTools: ['search_docs'],
       endpoint: 'https://ws-disabled.example.invalid/mcp',
     });
     const wsNarrowed = await createAndEnableWorkspaceMcp(core, workspaceId, operator, {
       id: 'ws-narrowed',
-      expectedRevision: wsDisabled.revision,
+      expectedReadSet: wsDisabled.readSet,
       displayName: 'WS Narrowed Tool',
       allowedTools: ['search_docs', 'read_doc'],
       endpoint: 'https://ws-narrowed.example.invalid/mcp',
@@ -190,12 +196,12 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
 
     // After backup: disable wsDisabled + srvDisabled, and narrow allowedTools on wsNarrowed + srvNarrowed.
     {
-      const wsDisRes = ok(
+      ok(
         await core.call(
           'catalog.mcp-binding',
           {
             workspaceId,
-            expectedRevision: wsNarrowed.revision,
+            expectedReadSet: wsNarrowed.readSet,
             mcpId: wsDisabled.mcpId,
             allowedTools: ['search_docs'],
             bindingRevision: wsDisabled.bindingRevision,
@@ -205,13 +211,13 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
           },
           operator
         )
-      ) as { revision: number };
+      );
       ok(
         await core.call(
           'catalog.mcp-binding',
           {
             workspaceId,
-            expectedRevision: wsDisRes.revision,
+            expectedReadSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
             mcpId: wsNarrowed.mcpId,
             allowedTools: ['search_docs'],
             bindingRevision: wsNarrowed.bindingRevision,
@@ -225,13 +231,17 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
 
       const srvDisRead = ok(
         await core.call('administration.server-mcp-read', { mcpId: srvDisabled.mcpId }, operator)
-      ) as { revision: number; entry: { bindingRevision: number }; credentialBindings: unknown[] };
+      ) as {
+        readSet: ConfigReadSet;
+        entry: { bindingRevision: number };
+        credentialBindings: unknown[];
+      };
       ok(
         await core.call(
           'administration.server-mcp-update-binding',
           {
             mcpId: srvDisabled.mcpId,
-            expectedRevision: srvDisRead.revision,
+            expectedReadSet: srvDisRead.readSet,
             bindingRevision: srvDisRead.entry.bindingRevision,
             allowedTools: ['list_items'],
             enabled: false,
@@ -244,13 +254,17 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
       );
       const srvNarRead = ok(
         await core.call('administration.server-mcp-read', { mcpId: srvNarrowed.mcpId }, operator)
-      ) as { revision: number; entry: { bindingRevision: number }; credentialBindings: unknown[] };
+      ) as {
+        readSet: ConfigReadSet;
+        entry: { bindingRevision: number };
+        credentialBindings: unknown[];
+      };
       ok(
         await core.call(
           'administration.server-mcp-update-binding',
           {
             mcpId: srvNarrowed.mcpId,
-            expectedRevision: srvNarRead.revision,
+            expectedReadSet: srvNarRead.readSet,
             bindingRevision: srvNarRead.entry.bindingRevision,
             allowedTools: ['list_items'],
             enabled: true,
@@ -520,14 +534,14 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
     const core = await startCore({ dataRoot: team.dataRoot, mode: 'server', identified: true });
     const operator = await openOperator(core, administrator);
 
-    const openPersonOnlyMcp = async (id: string, expectedRevision: number) => {
+    const openPersonOnlyMcp = async (id: string, expectedReadSet: ConfigReadSet) => {
       const created = ok(
         await core.call(
           'catalog.mcp-create',
           {
             workspaceId,
             id,
-            expectedRevision,
+            expectedReadSet,
             displayName: `Person MCP ${id}`,
             allowedTools: ['search_docs'],
             declaration: { kind: 'http', endpoint: `https://${id}.example.invalid/mcp` },
@@ -535,12 +549,12 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
           operator
         )
       ) as { revision: number; entry: { id: string; bindingRevision: number } };
-      const bound = ok(
+      ok(
         await core.call(
           'catalog.mcp-binding',
           {
             workspaceId,
-            expectedRevision: created.revision,
+            expectedReadSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
             mcpId: created.entry.id,
             allowedTools: ['search_docs'],
             bindingRevision: created.entry.bindingRevision,
@@ -551,7 +565,7 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
           },
           operator
         )
-      ) as { revision: number };
+      );
       const listed = ok(await core.call('catalog.mcp-list', { workspaceId }, operator)) as {
         items: Array<{ id: string; bindingRevision: number }>;
       };
@@ -560,12 +574,15 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
       return {
         mcpId: created.entry.id,
         bindingRevision: entry!.bindingRevision,
-        revision: bound.revision,
+        readSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
       };
     };
 
-    const kept = await openPersonOnlyMcp('ws-person-kept', 0);
-    const closed = await openPersonOnlyMcp('ws-person-closed', kept.revision);
+    const kept = await openPersonOnlyMcp(
+      'ws-person-kept',
+      ok(await core.call('catalog.read', { workspaceId }, operator)).readSet
+    );
+    const closed = await openPersonOnlyMcp('ws-person-closed', kept.readSet);
 
     const { backupId } = ok(await core.call('backup.create', {}, administrator.session)) as {
       backupId: string;
@@ -578,7 +595,7 @@ describe('whole-deployment restore reconciles tools and connectors (A-FLT-71)', 
         'catalog.mcp-binding',
         {
           workspaceId,
-          expectedRevision: closed.revision,
+          expectedReadSet: closed.readSet,
           mcpId: closed.mcpId,
           allowedTools: ['search_docs'],
           bindingRevision: closed.bindingRevision,

@@ -46,7 +46,7 @@ A running NanoCore is a list of owner modules. `apps/nanocore/src/composition/mo
 | `app-update` | The exchange with the host helper that updates the server | `app-update/` |
 | `entry` | Health, search, attention, and the entry for outside agents | `entry/` |
 
-Each owner module has its own directories (`auth/` holds `identity`, `runtime/` holds `execution`); the root of `apps/nanocore/src/` holds only server and operation platform code, and `storage/` holds only the storage engine and table schemas. The composition file decides.
+Each owner module has its own directories (`auth/` holds `identity`, `runtime/` holds `execution`); the root of `apps/nanocore/src/` holds only server and operation platform code. The composition file decides. `storage/` holds the storage engine, the table schemas, and the Volume lifecycle binding in `apps/nanocore/src/storage/lifecycle-bindings-execution.ts`. That binding accepts erasure evidence for transition V7, including a proof from an earlier admitted Host epoch on the same receipt store.
 
 ## Rules Between Modules
 
@@ -57,7 +57,7 @@ Each owner module has its own directories (`auth/` holds `identity`, `runtime/` 
 - Production code outside an owner uses its public entry files for both values and types. Directories of the same owner share their internals. The owner’s composition file builds the module, the storage operation bundles and worker entry assemble its storage operations, and `workspace-record-families.ts` imports its `*-copy.ts` hooks for backup and restore.
 - Each entry serves a caller outside those roles. A storage implementation (`*-storage.ts`), a backend (`*-backend.ts`) or a file that only forwards exports cannot be an entry. The check rejects files consisting only of imports and re-exports, including a default export of a directly imported name, while a reviewer judges expressions such as `export default impl.read`.
 
-[`module-map.json`](module-map.json) declares the entry files and caller needs for `agents`, `app-update`, `diagnostics`, `entry` and `evaluation`. An empty entry list keeps the directory private. `scripts/check-structure.mjs` checks these boundaries, import cycles and shared decisions. It lists the other running owners as “not checked yet” for a reviewer to check by hand.
+[`module-map.json`](module-map.json) lists each checked owner, its entry files and the caller need for each entry. An empty entry list keeps the directory private. `scripts/check-structure.mjs` checks these boundaries, import cycles and shared decisions. It lists the other running owners as “not checked yet” for a reviewer to check by hand.
 
 `scripts/check-storage-path.mjs` guards the storage path and `scripts/check-package-boundaries.mjs` guards the packages.
 

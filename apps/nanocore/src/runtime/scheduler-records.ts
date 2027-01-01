@@ -13,7 +13,6 @@ import {
 import type { MaterializedWorkspaceRoot } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { commandInputHash } from '../storage/control-store-input.js';
-import type { CoreDb } from '../storage/db.js';
 import type {
   SchedulerAdmissionDenialReason,
   SchedulerAdmissionStatus,
@@ -308,33 +307,6 @@ function workspaceQueueInputRef(workspaceId: string, ref: WorkInputRef): WorkInp
 }
 
 /**
- * Reads one admission entry or throws.
- *
- * @param coreDb Open Core database handle.
- * @param queueEntryId Queue entry id.
- * @param ownership Optional user and workspace ownership guard.
- * @returns Stored admission entry.
- * @throws Error when the entry does not exist in the guarded owner scope.
- */
-export function requireSchedulerAdmissionEntry(
-  coreDb: CoreDb,
-  queueEntryId: string,
-  ownership?: { readonly workspaceId: string }
-): CoreSchedulerQueueEntry {
-  const row = coreDb.sqlite
-    .prepare(`${schedulerAdmissionSelectSql()} WHERE queue_entry_id = ?`)
-    .get(queueEntryId) as SchedulerAdmissionEntryRow | undefined;
-
-  if (!row || (ownership !== undefined && row.workspace_id !== ownership.workspaceId)) {
-    throw new SchedulerAdmissionTransitionError(
-      `Scheduler admission entry not found: ${queueEntryId}`
-    );
-  }
-
-  return mapSchedulerAdmissionEntryRow(row);
-}
-
-/**
  * Returns the shared scheduler admission SELECT list.
  *
  * @returns SQL select fragment.
@@ -515,20 +487,4 @@ export interface SchedulerExecutionLineage {
   readonly turnId: string;
   readonly launchId: string;
   readonly packageSnapshotId: string;
-}
-
-/** Reads the exact original admission for an attempt without reconstructing a placement graph. */
-export function requireSchedulerExecutionAttemptAdmissionContext(
-  coreDb: CoreDb,
-  attemptId: string
-): CoreSchedulerQueueEntry {
-  const row = coreDb.sqlite
-    .prepare(`SELECT admission.*, admission.schema_version AS schemaVersion
-    FROM scheduler_execution_attempts attempt
-    JOIN scheduler_admission_entries admission ON admission.queue_entry_id = attempt.queue_entry_id
-    WHERE attempt.attempt_id = ? AND admission.workspace_id = attempt.workspace_id
-      AND admission.thread_id = attempt.thread_id AND admission.turn_id = attempt.turn_id`)
-    .get(attemptId) as SchedulerAdmissionEntryRow | undefined;
-  if (!row) throw new Error('Execution attempt has no exact admission owner.');
-  return mapSchedulerAdmissionEntryRow(row);
 }

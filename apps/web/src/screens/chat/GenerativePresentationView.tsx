@@ -1,11 +1,12 @@
 import type { ReactComponentImplementation } from '@a2ui/react/v0_9';
 import { A2uiSurface } from '@a2ui/react/v0_9';
 import { MessageProcessor } from '@a2ui/web_core/v0_9';
-import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { workspaceIdForOwner } from '@openkit/protocol';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useCoreClient } from '../../app/core-client';
+import { changeKey, held, threadHome, useSentChanges } from '../../app/sent-change';
 import { nativeGenerativeCatalog } from '../../generative/native-catalog';
 import type { GenerativeTextSource } from '../../generative/source-groups';
 import { Card, InlineAlert, ItemCard, ObservedState, useObservedQuery } from '../../primitives';
@@ -57,8 +58,9 @@ export function GenerativePresentationView({
       externalError: refreshError,
     }
   );
-  const [conflict, setConflict] = useState<string | null>(null);
-  const submitRequestId = useRef<string | null>(null);
+  const changes = useSentChanges(client);
+  const key = changeKey('presentation', itemWorkspaceId, item.presentationId);
+  const actionState = changes.get(key);
   const draft = useRef<Record<string, string | boolean>>({});
   const [hasDraft, setHasDraft] = useState(false);
   const presentation = query.kind === 'observed' ? query.data : undefined;
@@ -84,7 +86,10 @@ export function GenerativePresentationView({
       setRefreshError(null);
       setRefreshed(true);
       // A pending Save owns the next committed revision; a clear or replacement ends this writer.
-      if (!submit.isPending && queryClient.getQueryData(presentationKey) === snapshot) {
+      if (
+        changes.get(key)?.phase !== 'sending' &&
+        queryClient.getQueryData(presentationKey) === snapshot
+      ) {
         queryClient.setQueryData(presentationKey, {
           ...snapshot,
           messages: [...snapshot.messages.slice(0, 2), ...result.messages],
@@ -98,56 +103,6 @@ export function GenerativePresentationView({
       );
     },
   });
-  const submit = useMutation({
-    mutationFn: async ({
-      event,
-    }: {
-      event: {
-        name: string;
-        surfaceId: string;
-        sourceComponentId: string;
-        context: Record<string, unknown>;
-      };
-      presentationSnapshot: NonNullable<typeof presentation>;
-    }) => {
-      submitRequestId.current ??= createRequestId();
-      return client.operations['generative-ui.action']({
-        workspaceId: workspaceIdForOwner(item.owner),
-        presentationId: item.presentationId,
-        version: 'v0.9',
-        action: {
-          name: event.name,
-          surfaceId: event.surfaceId,
-          sourceComponentId: event.sourceComponentId,
-          timestamp: new Date().toISOString(),
-          context: event.context,
-        },
-        requestId: submitRequestId.current,
-      });
-    },
-    onSuccess: (result, submitted) => {
-      const snapshot = submitted.presentationSnapshot;
-      draft.current = readDraft(surface, snapshot.messages, submitted.event.context.values);
-      setConflict(null);
-      submitRequestId.current = null;
-      setRefreshed(true);
-      // A command-denial clear or a newer verification ends this older writer's authority.
-      if (queryClient.getQueryData(presentationKey) === snapshot) {
-        queryClient.setQueryData(presentationKey, {
-          ...snapshot,
-          messages: [...snapshot.messages.slice(0, 2), ...result.messages],
-          observedAt: result.observedAt,
-        });
-      }
-    },
-    onError: (error) => {
-      if (error instanceof ApiCallError && error.code !== null) {
-        submitRequestId.current = null;
-      }
-      setConflict(error instanceof Error ? error.message : 'The record could not be updated.');
-    },
-  });
-
   const actionHandler = useRef<
     (action: {
       name: string;
@@ -174,17 +129,35 @@ export function GenerativePresentationView({
       });
       return;
     }
-    if (submit.isPending) {
-      return;
-    }
-    submit.mutate({
-      event: {
-        name: action.name,
-        surfaceId,
-        sourceComponentId,
-        context: structuredClone(action.context ?? {}),
+    const context = structuredClone(action.context ?? {});
+    void changes.send({
+      key,
+      words: 'your changes were saved',
+      operation: 'generative-ui.action',
+      home: threadHome(workspaceIdForOwner(item.owner), item.threadId),
+      input: {
+        workspaceId: workspaceIdForOwner(item.owner),
+        presentationId: item.presentationId,
+        version: 'v0.9',
+        action: {
+          name: action.name,
+          surfaceId,
+          sourceComponentId,
+          timestamp: new Date().toISOString(),
+          context,
+        },
       },
-      presentationSnapshot: presentation,
+      confirmed: (result) => {
+        draft.current = readDraft(surface, presentation.messages, context.values);
+        setRefreshed(true);
+        if (queryClient.getQueryData(presentationKey) === presentation) {
+          queryClient.setQueryData(presentationKey, {
+            ...presentation,
+            messages: [...presentation.messages.slice(0, 2), ...result.messages],
+            observedAt: result.observedAt,
+          });
+        }
+      },
     });
   };
 
@@ -254,8 +227,16 @@ export function GenerativePresentationView({
         </div>
         {hasDraft ? <p className="text-xs text-fg-muted">Unsaved changes</p> : null}
         {refreshError ? <InlineAlert message="The view could not be refreshed." /> : null}
-        {conflict ? <InlineAlert message={conflict} /> : null}
-        <A2uiSurface surface={surface} />
+        <ChangeStatus
+          changes={changes}
+          state={actionState}
+          refresh={() =>
+            queryClient.invalidateQueries({ queryKey: presentationKey }, { throwOnError: true })
+          }
+        />
+        <fieldset disabled={held(actionState)} className="min-w-0">
+          <A2uiSurface surface={surface} />
+        </fieldset>
         {source ? (
           <details className="text-sm text-fg-muted">
             <summary>

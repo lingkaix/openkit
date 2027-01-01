@@ -16,7 +16,7 @@ import { getTurnMetadata, type WorkspaceHistoryScope } from '../history/work-his
 import { answerWithModel, refused, selectRoleModel } from '../internal-agents/assistant-answer.js';
 import type { AssistantRun, AssistantTurns } from '../internal-agents/assistant-turn.js';
 import { assembleBuiltInSystemPrompt } from '../internal-agents/builtin-prompts.js';
-import { redactInternalAgentText } from '../internal-agents/redaction.js';
+import { redactInternalAgentText } from '../lib/redaction.js';
 import type { AdmittedOperationContext, OperationImplementations } from '../operation-contract.js';
 import { OperationError } from '../operation-error.js';
 import { assertAgentWorkNotPaused } from '../runtime/agent-work-pause.js';

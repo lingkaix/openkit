@@ -3,7 +3,7 @@ import { createCoreClient } from '@openkit/core-client';
 import { type Browser, expect, type Page, test } from '@playwright/test';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
 import { postWhenCaptureAllows } from './_lib/capture-fence.js';
-import { openLoadedView } from './_lib/loaded-view.js';
+import { openGallery, openLoadedView } from './_lib/loaded-view.js';
 import {
   type IsolatedWebStack,
   ownerCookie,
@@ -50,14 +50,14 @@ test.beforeAll(async ({ request }) => {
       { timeout: 30_000 }
     )
     .toBe(true);
-  taskPath = `/tasks/${workspaceId}/${thread.id}`;
+  taskPath = `/w/${workspaceId}/t/${thread.id}`;
 });
 test.afterAll(async () => {
   await stack?.stop();
   stack = null;
 });
 
-const MAIN_ROUTES = ['/attention', '/assistant', '/knowledge', '/artifacts', '/automations'];
+const MAIN_ROUTES = ['/needs-you', '/assistant', '/knowledge', '/artifacts', '/automations'];
 
 async function newPage(browser: Browser, touch: boolean): Promise<Page> {
   const context = await browser.newContext({
@@ -120,11 +120,6 @@ for (const touch of [false, true]) {
   });
 }
 
-async function openGallery(page: Page) {
-  await page.goto(`${stack!.webUrl}/settings/appearance/components`);
-  await expect(page.getByRole('heading', { level: 3, name: 'Generative UI' })).toBeVisible();
-}
-
 const height = async (locator: ReturnType<Page['locator']>) =>
   Math.round((await locator.boundingBox())?.height ?? 0);
 
@@ -136,7 +131,7 @@ test('shows the Actions specimen with S2 action sizes and keyboard toggles', asy
   browser,
 }) => {
   const page = await newPage(browser, false);
-  await openGallery(page);
+  await openGallery(page, stack!.webUrl);
   const buttons = page
     .getByRole('heading', { level: 4, name: 'Buttons', exact: true })
     .locator('..');
@@ -183,7 +178,7 @@ test('shows the Actions specimen with S2 action sizes and keyboard toggles', asy
  */
 test('keeps S action controls apart on touch so hit areas do not overlap', async ({ browser }) => {
   const page = await newPage(browser, true);
-  await openGallery(page);
+  await openGallery(page, stack!.webUrl);
   const row = page.getByRole('group', { name: 'Row actions' });
   await row.scrollIntoViewIfNeeded();
   const controls = await row.getByRole('button').evaluateAll((elements) =>

@@ -1,12 +1,16 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  type AppApproval,
+  AppApprovalSchema,
   ConnectorApprovalSchema,
   type OperationInput,
   type OperationOutput,
 } from '@openkit/app-api-schemas';
 import { canonicalJsonText, responsibleUserIdForActor } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
+import type { LightAppAdmittedSchema } from '@openkit/protocol/retained';
+import { z } from 'zod';
 import { findActionReceiptOffMain } from '../capability/usage-ledger.js';
 import { prepareConnectorCall } from '../catalog/connector-compiler.js';
 import {
@@ -21,15 +25,17 @@ import { type CapturedCall, changedNothing } from '../history/approved-commands.
 import type { GateRecord } from '../history/gate.js';
 import type { OperationAdmissionOwner } from '../operation-admission.js';
 import type { AdmittedOperationContext, ApprovalRequirement } from '../operation-contract.js';
-import { OperationError } from '../operation-error.js';
+import { ActionLoginRequiredError, OperationError } from '../operation-error.js';
 import { createOperationEngine } from '../operation-invocation.js';
 import { requireMcpToolArguments } from '../runtime/team-tools.js';
 import { contentMount } from '../storage/content-body.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
+import { sessionApprovalBinding } from '../vault/vault-port.js';
 import { decideAction } from './action-decision.js';
 import { type ActionDescription, describeAction } from './action-descriptions.js';
+import { lightAppRoot, readVerifiedAppDefinitionSchema } from './app-db.js';
 import type { ActionCall } from './app-operations.js';
 import {
   callLightAppAction,
@@ -91,12 +97,12 @@ const conflict = () =>
     'This requestId was already used for another call.',
     409
   );
-const recovery = () =>
-  new OperationError(
-    'recovery_required',
-    'The original write cannot be proved. Inspect the external system before making a new request.',
-    409
-  );
+const recoveryDetails = [
+  'recovery_required',
+  'The original write cannot be proved. Inspect the external system before making a new request.',
+  409,
+] as const;
+const recovery = () => new OperationError(...recoveryDetails);
 const stale = () =>
   new OperationError(
     'policy_changed',
@@ -166,6 +172,114 @@ function approvalKeyFor(
     appId: key.origin === 'app' ? key.appId : ACTION_APPROVAL_NAMESPACES[key.origin],
   };
 }
+const APP_ACTION_CONSEQUENCE = 'Runs this Action once with exactly the values of this request.';
+
+async function previewAppActionApproval(
+  dataRoot: string,
+  gate: GateRecord,
+  captured: CallInput
+): Promise<AppApproval | null> {
+  if (captured.key.origin !== 'app') return null;
+  const appKey = captured.key;
+  if (!z.string().uuid().safeParse(appKey.appId).success) return null;
+  const worker = gate.serverId === 'openkit-generative';
+  if (worker && gate.toolName !== 'action_call') return null;
+  if (!worker && (gate.serverId !== ACTION_SERVER || gate.toolName !== 'action.call')) {
+    return null;
+  }
+  if (captured.workspaceId !== undefined && captured.workspaceId !== gate.workspaceId) {
+    return null;
+  }
+  if (!worker && captured.workspaceId !== gate.workspaceId) return null;
+
+  let actor: AppApproval['actor'];
+  let requestId: string;
+  let requiredApprover: AppApproval['requiredApprover'];
+  if (worker) {
+    if (!gate.agentId || !gate.launchId || !gate.packageDigest || !gate.raisingTurnId) {
+      return null;
+    }
+    const original = await getCoreStorageClient(dataRoot).read(
+      await workspaceTarget(dataRoot, gate.workspaceId, { access: 'read' }),
+      actionApprovalOperations.ops.find,
+      {
+        owner: { kind: 'workspace', workspaceId: gate.workspaceId },
+        caller: CORE_CALLER,
+        approvalId: gate.requestId,
+      }
+    );
+    if (
+      !original?.workerRequestId ||
+      original.argumentsDigest !== gate.argumentsDigest ||
+      original.catalogRevision !== gate.catalogRevision
+    ) {
+      return null;
+    }
+    requestId = original.workerRequestId;
+    actor = { kind: 'agent', id: gate.agentId, responsibleUserId: gate.responsibleUserId };
+    requiredApprover = {
+      kind: 'responsible-person-or-admin',
+      responsibleUserId: gate.responsibleUserId,
+    };
+  } else {
+    let intent: Intent;
+    try {
+      intent = readGovernedIntent(gate.governedIntent, 'app');
+    } catch {
+      return null;
+    }
+    const ids = actionApprovalIds(approvalKeyFor(captured, 'action.call'));
+    if (
+      intent.operation !== 'action.call' ||
+      ids.approvalId !== gate.requestId ||
+      ids.threadId !== gate.threadId ||
+      ids.turnId !== gate.raisingTurnId ||
+      intent.requester.credential.userId !== gate.responsibleUserId ||
+      responsibleUserIdForActor(intent.requester.actorRef) !== gate.responsibleUserId
+    ) {
+      return null;
+    }
+    actor = intent.requester.actorRef;
+    requestId = captured.requestId;
+    requiredApprover = {
+      kind: 'responsible-person',
+      responsibleUserId: gate.responsibleUserId,
+    };
+  }
+
+  let schema: LightAppAdmittedSchema;
+  try {
+    schema = readVerifiedAppDefinitionSchema(
+      lightAppRoot(dataRoot, gate.workspaceId, appKey.appId),
+      captured.version
+    );
+  } catch {
+    return null;
+  }
+  if (schema.appId !== appKey.appId || schema.schemaRevision !== captured.bindingRevision) {
+    return null;
+  }
+  const exportedAction = schema.exports?.find((item) => item.id === appKey.actionId);
+  if (!exportedAction) return null;
+
+  const parsed = AppApprovalSchema.safeParse({
+    key: appKey,
+    version: captured.version,
+    bindingRevision: captured.bindingRevision,
+    requestId,
+    turnId: gate.raisingTurnId,
+    actor,
+    representedPerson: gate.responsibleUserId,
+    requiredApprover,
+    effect: 'write',
+    appTitle: schema.title,
+    purpose: exportedAction.purpose,
+    arguments: captured.arguments,
+    consequence: APP_ACTION_CONSEQUENCE,
+  });
+  return parsed.success ? parsed.data : null;
+}
+
 /** Authorized detail only. The public request and the Worker Tool have distinct capture owners. */
 export async function previewActionApproval(dataRoot: string, gate: GateRecord) {
   const { serverId, toolName, canonicalArgumentsJson, argumentsDigest, workspaceId } = gate;
@@ -177,7 +291,10 @@ export async function previewActionApproval(dataRoot: string, gate: GateRecord) 
   )
     return null;
   const plain = { serverId, toolName, argumentsDigest, arguments: captured };
-  if (captured.key.origin === 'app') return { detail: plain };
+  if (captured.key.origin === 'app') {
+    const action = await previewAppActionApproval(dataRoot, gate, captured);
+    return action ? { detail: plain, action } : { detail: plain };
+  }
   if (!gate.catalogRevision) return null;
   const worker = serverId === 'openkit-generative';
   const operation = worker
@@ -376,7 +493,8 @@ async function proposal(
   runtime: ExternalActionRuntime,
   input: CallInput,
   operation: Operation,
-  context: AdmittedOperationContext
+  context: AdmittedOperationContext,
+  reviewed?: Intent['binding']
 ) {
   const { key, workspaceId, version, bindingRevision } = input;
   const resolved =
@@ -398,17 +516,30 @@ async function proposal(
     conditions: decision.approvalRequirement.conditions,
   };
   const endpoint = 'pin' in resolved ? resolved.pin.connection.endpoint : resolved.endpoint;
+  const identity = { version, bindingRevision, endpoint, accountId: target.accountId ?? null };
+  if (reviewed) {
+    const { credentialVersions, ...original } = reviewed;
+    if (
+      !isDeepStrictEqual(original, identity) ||
+      credentialVersions.length !== resolved.credentials.length
+    )
+      throw stale();
+  }
   const binding = {
-    version,
-    bindingRevision,
-    endpoint,
-    accountId: target.accountId ?? null,
-    credentialVersions: resolved.credentials.map(({ grantId, field, secretVersion }) => ({
-      grantId,
-      field,
-      secretVersion,
-    })),
+    ...identity,
+    credentialVersions: resolved.credentials.map((slot, index) => {
+      const pin = sessionApprovalBinding(
+        slot,
+        slot.secretVersion,
+        reviewed?.credentialVersions[index]
+      );
+      if (!pin) throw stale();
+      return pin;
+    }),
   };
+  // Neither supported binding supplies an interactive selection. The connection hash and
+  // single-credential fact therefore retain the exact inspected versions used by Policy.
+  const facts = decision.invalidatingFacts;
   const words =
     'pin' in resolved
       ? connectorActionApprovalWords({
@@ -423,7 +554,7 @@ async function proposal(
             description: 'Policy requires approval before contacting this external system.',
           }
         : mcpActionApprovalWords(resolved.serverId, target.actionId, resolved.description.purpose);
-  return { resolved, requirement, binding, words, decision };
+  return { resolved, requirement, binding, words, decision, facts };
 }
 function validateArguments({ resolved }: Awaited<ReturnType<typeof proposal>>, input: CallInput) {
   try {
@@ -664,7 +795,8 @@ export function createActionCalls(
         409,
         { details }
       );
-    await proposal(runtime, input, 'action.call', context);
+    const live = await proposal(runtime, input, 'action.call', context);
+    if (live.resolved.loginRequired) throw new ActionLoginRequiredError('unknown');
     return receipt.resultOmitted
       ? {
           result: null,
@@ -716,16 +848,18 @@ export function createActionCalls(
     // A refused or failed request stays terminal even if its target no longer exists.
     if (gate && gate.state !== 'pending' && gate.disposition !== 'approved-executed')
       throw withoutResult(gate);
-    const first = await proposal(runtime, input, operation, context);
-    const { binding, requirement, decision, words } = first;
-    const catalogRevision = `sha256:${sha256CanonicalJson({ operation, input, subject: decision.decisionEvidence.subject, facts: decision.invalidatingFacts, requirement })}`;
+    const first = await proposal(runtime, input, operation, context, previous?.binding);
+    const { binding, requirement, decision, words, facts } = first;
+    const catalogRevision = `sha256:${sha256CanonicalJson({ operation, input, subject: decision.decisionEvidence.subject, facts, requirement })}`;
     if (
       previous &&
-      (captured?.catalogRevision !== catalogRevision ||
-        !isDeepStrictEqual(previous.binding, binding) ||
+      (!previous.binding ||
+        captured?.catalogRevision !== catalogRevision ||
         !isDeepStrictEqual(previous.requirement, requirement))
     )
       throw stale();
+    if (first.resolved.loginRequired && context.kind !== 'worker')
+      throw new ActionLoginRequiredError('failed');
     if (gate) {
       if (
         operation === 'action.read' &&
@@ -736,30 +870,10 @@ export function createActionCalls(
       throw withoutResult(gate);
     }
     validateArguments(first, input);
-    const current = {
-      ...context,
-      recheckAdmission: async () => {
-        context.signal?.throwIfAborted();
-        const live = await proposal(runtime, input, operation, context);
-        if (
-          !isDeepStrictEqual(live.decision.invalidatingFacts, decision.invalidatingFacts) ||
-          !isDeepStrictEqual(
-            live.decision.decisionEvidence.subject,
-            decision.decisionEvidence.subject
-          ) ||
-          !isDeepStrictEqual(live.requirement, requirement) ||
-          !isDeepStrictEqual(live.binding, binding) ||
-          live.decision.decisionEvidence.matchedExceptionStatementId !==
-            decision.decisionEvidence.matchedExceptionStatementId
-        )
-          throw stale();
-      },
-    };
-    let approvalId = approved?.requestId;
-    if (context.kind === 'worker') {
-      if (!context.reviewAction) throw actionNotFound();
+    const reviewWorker = (loginRequired?: boolean) => {
+      if (context.kind !== 'worker' || !context.reviewAction) throw actionNotFound();
       const { requestId: _transport, ...effect } = input;
-      approvalId = await context.reviewAction({
+      return context.reviewAction({
         digest: sha256CanonicalJson({
           operation,
           effect,
@@ -767,12 +881,54 @@ export function createActionCalls(
           lineage: context.lineage,
           binding,
           requirement,
-          facts: decision.invalidatingFacts,
+          facts,
           subject: decision.decisionEvidence.subject,
         }),
         required: !!requirement,
+        ...(loginRequired ? { loginRequired: true as const } : {}),
         words,
       });
+    };
+    let writeRecorded = false;
+    // An adapter may reduce an admission refusal to a generic denial. Keep only our own stop.
+    let loginStopped = false;
+    const checkCurrent = async () => {
+      context.signal?.throwIfAborted();
+      const live = await proposal(runtime, input, operation, context, binding);
+      if (
+        !isDeepStrictEqual(live.facts, facts) ||
+        !isDeepStrictEqual(
+          live.decision.decisionEvidence.subject,
+          decision.decisionEvidence.subject
+        ) ||
+        !isDeepStrictEqual(live.requirement, requirement) ||
+        live.decision.decisionEvidence.matchedExceptionStatementId !==
+          decision.decisionEvidence.matchedExceptionStatementId
+      )
+        throw stale();
+      if (live.resolved.loginRequired) {
+        if (context.kind === 'worker') await reviewWorker(true);
+        loginStopped = true;
+        throw new ActionLoginRequiredError(writeRecorded ? 'unknown' : 'failed');
+      }
+    };
+    const current = {
+      ...context,
+      recheckAdmission: async () => {
+        try {
+          await checkCurrent();
+        } catch (error) {
+          // Withholding a recorded write cannot turn its winning receipt into a failed call.
+          if (writeRecorded && !(error instanceof ActionLoginRequiredError))
+            throw new OperationError(...recoveryDetails, { cause: error });
+          throw error;
+        }
+      },
+    };
+    let approvalId = approved?.requestId;
+    if (context.kind === 'worker') {
+      approvalId = await reviewWorker(first.resolved.loginRequired);
+      if (first.resolved.loginRequired) throw new ActionLoginRequiredError('failed');
     } else if (!approved && requirement) {
       if (!identified)
         throw new OperationError(
@@ -814,7 +970,10 @@ export function createActionCalls(
         threadId: approved?.threadId ?? lineage?.threadId ?? null,
         turnId: approved?.raisingTurnId ?? lineage?.turnId ?? null,
         ...(identified && operation === 'action.read' ? { commandRequestId: input.requestId } : {}),
-        onWriteRecorded,
+        onWriteRecorded: () => {
+          writeRecorded = true;
+          onWriteRecorded?.();
+        },
       },
     };
     await current.recheckAdmission();
@@ -836,7 +995,25 @@ export function createActionCalls(
             audited,
             activeWrites,
             approved?.requestId
-          ));
+          )
+    ).catch(async (error: unknown) => {
+      if (!loginStopped && !(error instanceof ActionLoginRequiredError)) throw error;
+      // A wrapped refusal during discovery still precedes the write. Only the Action's
+      // dispatch decision can establish an uncertain effect after a local stop.
+      const unknown =
+        operation === 'action.call' &&
+        (writeRecorded ||
+          (error instanceof OperationError &&
+            (error.code === 'outcome_unknown' || error.code === 'recovery_required')));
+      try {
+        await current.recheckAdmission();
+      } catch (refusal) {
+        if (refusal instanceof ActionLoginRequiredError)
+          throw new ActionLoginRequiredError(unknown ? 'unknown' : 'failed', { cause: refusal });
+        if (!unknown) throw refusal;
+      }
+      throw unknown ? recovery() : stale();
+    });
     await current.recheckAdmission();
     return result;
   }
@@ -913,7 +1090,7 @@ export function createActionCalls(
       return {
         disposition: !unknown && changedNothing(error) ? 'execution-error' : 'outcome-unknown',
         reason: error instanceof OperationError ? error.code : 'effect-unproven',
-        result: null,
+        result: error instanceof ActionLoginRequiredError ? error.details : null,
       };
     }
   };

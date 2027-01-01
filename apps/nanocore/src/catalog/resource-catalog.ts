@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { McpBindingMutationResponse } from '@openkit/app-api-schemas';
 import {
@@ -9,7 +9,6 @@ import {
   type CatalogTargetKind,
   digestMcpConfig,
   digestOpenKitTree,
-  EMPTY_RESOURCE_CATALOG,
   hashOpenKitTreeEntries,
   isKnownMcpPersonActionEffect,
   type LightAppDefinitionVersionRecord,
@@ -48,7 +47,6 @@ import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { LightAppSchemaInputSchema } from '@openkit/protocol/retained';
 import {
   assertCanonicalDirectory,
-  directoryContainsFiles,
   ensureCanonicalDirectory,
   materializePrivateTreeSync,
   materializeSnapshot,
@@ -56,7 +54,6 @@ import {
 } from '@openkit/storage';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { ZodError, z } from 'zod';
-import { writeFileAtomic } from '../storage/atomic-file-write.js';
 import { ensureWorkspaceLayout, resolveDataRootPath } from '../storage/fs-layout.js';
 import { actionRegistry } from './action-registry.js';
 import {
@@ -225,12 +222,6 @@ export interface CatalogTargetRef {
   readonly targetId: string;
 }
 
-/** Admission Audit stamp recorded on `catalog.json` for every target touched by a publication. */
-export interface CatalogPublicationAuditStamp {
-  readonly admissionAuditEventId: string;
-  readonly targets: readonly CatalogTargetRef[];
-}
-
 /** Returns the validated stable `publicationAuditRefs` key for one Supply target. */
 export function catalogTargetKey(target: CatalogTargetRef): CatalogTargetKey {
   return CatalogTargetKeySchema.parse(`${target.targetKind}:${target.targetId}`);
@@ -357,30 +348,6 @@ export function computeCatalogTargetDigest(
   }
 }
 
-function mergePublicationAuditRefs(
-  current: ResourceCatalogDocument['publicationAuditRefs'],
-  candidate: ResourceCatalogDocument['publicationAuditRefs'],
-  stamp?: CatalogPublicationAuditStamp | undefined
-): Record<CatalogTargetKey, string> | undefined {
-  const merged = new Map<CatalogTargetKey, string>();
-  for (const source of [current, candidate]) {
-    if (!source) continue;
-    for (const [key, value] of Object.entries(source)) {
-      if (value !== undefined) {
-        merged.set(CatalogTargetKeySchema.parse(key), value);
-      }
-    }
-  }
-  if (stamp) {
-    for (const target of stamp.targets) {
-      merged.set(catalogTargetKey(target), stamp.admissionAuditEventId);
-    }
-  }
-  if (merged.size === 0) return undefined;
-  const sortedEntries = [...merged.entries()].sort(([a], [b]) => compareCodeUnits(a, b));
-  return Object.fromEntries(sortedEntries) as Record<CatalogTargetKey, string>;
-}
-
 type ConnectorCatalog = NonNullable<ResourceCatalogDocument['connectors']>;
 
 /** Validate every retained digest and the complete scoped selection before exposing any entry. */
@@ -415,13 +382,11 @@ function validateConnectors(catalog: ResourceCatalogDocument, owner: ResourceCat
 }
 
 type ConnectorPublishInput = {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly owner: ResourceCatalogOwner;
   readonly expectedRevision: number;
   readonly entryId: string;
-  readonly persist?: boolean;
-  readonly publicationAuditAdmissionId?: string | undefined;
 } & (
   | {
       kind: 'stage';
@@ -453,9 +418,8 @@ function prepareConnectorPublication(input: ConnectorPublishInput): {
   readonly catalog: ResourceCatalogDocument;
   readonly versionDigest?: string;
 } {
-  const { dataRoot, owner, expectedRevision, entryId } = input;
-  const catalog = input.baseCatalog ?? readResourceCatalog(dataRoot, owner);
-  if (catalog.revision !== expectedRevision) throw new CatalogConflictError();
+  const { owner, expectedRevision, entryId } = input;
+  const catalog = requireBaseCatalog(input.baseCatalog, expectedRevision, owner);
   const connectors: ConnectorCatalog = structuredClone(
     catalog.connectors ?? { entries: [], versions: [] }
   );
@@ -618,177 +582,14 @@ function inspectConnectorPublish(input: ConnectorPublishInput): {
 /** Keep the reviewed source and Connection in the same publication. No network or Vault material is involved. */
 function publishConnector(input: ConnectorPublishInput) {
   const prepared = prepareConnectorPublication(input);
-  if (input.persist === false) {
-    return {
-      ...prepared.catalog,
-      ...(prepared.versionDigest !== undefined ? { versionDigest: prepared.versionDigest } : {}),
-    };
-  }
-  const published = publishResourceCatalog({
-    dataRoot: input.dataRoot,
-    owner: input.owner,
-    expectedRevision: input.expectedRevision,
-    catalog: prepared.catalog,
-    ...(input.publicationAuditAdmissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: input.publicationAuditAdmissionId,
-            targets: [{ targetKind: 'connector', targetId: input.entryId }],
-          },
-        }
-      : {}),
-  });
+  const validated = validateNextCatalog(prepared.catalog, input.owner);
   return {
-    ...published,
+    ...validated,
     ...(prepared.versionDigest !== undefined ? { versionDigest: prepared.versionDigest } : {}),
   };
 }
 
 export const connectorCatalog = { ...actionRegistry, inspectConnectorPublish, publishConnector };
-
-/** Reads retained history at its trusted owner; scope never comes from a projected binding. */
-function readResourceCatalog(
-  dataRoot: string,
-  owner: ResourceCatalogOwner
-): ResourceCatalogDocument {
-  return readResourceCatalogAt(resourceCatalogDocumentPath(dataRoot, owner), owner);
-}
-
-/** Reads a catalog from the file that holds it, so that a copy is read as the original is. */
-export function readResourceCatalogAt(
-  path: string,
-  owner: ResourceCatalogOwner
-): ResourceCatalogDocument {
-  if (existsSync(path)) {
-    const catalog = parseResourceCatalogDocument(JSON.parse(readFileSync(path, 'utf8')));
-    assertCatalogScope(catalog, owner);
-    validateLightAppDefinitionCatalog(catalog);
-    validateConnectors(catalog, owner);
-    return catalog;
-  }
-  if (catalogHasPublishedResidue(dirname(path))) {
-    throw new CatalogIntegrityError('Catalog authority is missing after publication.');
-  }
-  return { ...EMPTY_RESOURCE_CATALOG, scope: owner.kind };
-}
-
-/** Parses and validates one pre-read resource catalog JSON text without touching the filesystem. */
-export function parseLoadedResourceCatalogText(
-  raw: string,
-  owner: ResourceCatalogOwner
-): ResourceCatalogDocument {
-  const catalog = parseResourceCatalogDocument(JSON.parse(raw));
-  assertCatalogScope(catalog, owner);
-  validateLightAppDefinitionCatalog(catalog);
-  validateConnectors(catalog, owner);
-  return ResourceCatalogDocumentViewSchema.parse(catalog);
-}
-
-/** Reads known catalog fields without forwarding retained descriptive additions into effects. */
-export function loadResourceCatalog(
-  dataRoot: string,
-  owner: ResourceCatalogOwner
-): ResourceCatalogDocument {
-  return ResourceCatalogDocumentViewSchema.parse(readResourceCatalog(dataRoot, owner));
-}
-
-/** Loads the Workspace catalog used by Skill and plugin consumers. */
-export function loadWorkspaceResourceCatalog(
-  dataRoot: string,
-  workspaceId: string
-): ResourceCatalogDocument {
-  return loadResourceCatalog(dataRoot, { kind: 'workspace', workspaceId });
-}
-
-/** Reads owned history for Workspace-only Skill, plugin and Light App mutations. */
-export function readWorkspaceResourceCatalog(
-  dataRoot: string,
-  workspaceId: string
-): ResourceCatalogDocument {
-  return readResourceCatalog(dataRoot, { kind: 'workspace', workspaceId });
-}
-
-interface ResourceCatalogPublication {
-  readonly catalog: ResourceCatalogDocument;
-  readonly expectedRevision: number;
-  readonly owner: ResourceCatalogOwner;
-  readonly publicationAudit?: CatalogPublicationAuditStamp | undefined;
-}
-
-function publishResourceCatalog(
-  input: ResourceCatalogPublication & { readonly dataRoot: string }
-): ResourceCatalogDocument {
-  return publishResourceCatalogAt(resourceCatalogDocumentPath(input.dataRoot, input.owner), input);
-}
-
-/** The single revision-protected catalog writer. A restore uses it for its private copy. */
-export function publishResourceCatalogAt(
-  path: string,
-  input: ResourceCatalogPublication
-): ResourceCatalogDocument {
-  // First publication follows immutable payload installation. Existing mutators read authority before installing those payloads.
-  const current =
-    !existsSync(path) && input.expectedRevision === 0
-      ? { ...EMPTY_RESOURCE_CATALOG, scope: input.owner.kind }
-      : readResourceCatalogAt(path, input.owner);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
-  assertCatalogScope(input.catalog, input.owner);
-  const publicationAuditRefs = mergePublicationAuditRefs(
-    current.publicationAuditRefs,
-    input.catalog.publicationAuditRefs,
-    input.publicationAudit
-  );
-  const { publicationAuditRefs: _ignoredRefs, ...catalogWithoutRefs } = input.catalog;
-  const next = parseResourceCatalogDocument({
-    ...catalogWithoutRefs,
-    ...(publicationAuditRefs ? { publicationAuditRefs } : {}),
-    revision: current.revision + 1,
-  });
-  validateLightAppDefinitionCatalog(current);
-  validateLightAppDefinitionCatalog(next);
-  validateConnectors(next, input.owner);
-  ensureCanonicalDirectory(dirname(path), 0o777);
-  writeFileAtomic(path, `${JSON.stringify(next, null, 2)}\n`);
-  const readBack = readResourceCatalogAt(path, input.owner);
-  if (readBack.revision !== next.revision) {
-    throw new CatalogIntegrityError('Catalog publication read-back revision mismatch.');
-  }
-  const readBackView = prepareCatalogDigestView(readBack);
-  if (input.publicationAudit) {
-    const nextView = prepareCatalogDigestView(next);
-    for (const target of input.publicationAudit.targets) {
-      const key = catalogTargetKey(target);
-      if (readBack.publicationAuditRefs?.[key] !== input.publicationAudit.admissionAuditEventId) {
-        throw new CatalogIntegrityError(
-          `Catalog publication read-back marker mismatch for ${key}.`
-        );
-      }
-      if (
-        computeCatalogTargetDigest(readBack, input.owner, target, readBackView) !==
-        computeCatalogTargetDigest(next, input.owner, target, nextView)
-      ) {
-        throw new CatalogIntegrityError(
-          `Catalog publication read-back target digest mismatch for ${key}.`
-        );
-      }
-    }
-  }
-  return readBackView;
-}
-
-/** Writes a Workspace catalog after its Skill or plugin payloads exist. */
-export function publishWorkspaceResourceCatalog(input: {
-  readonly catalog: ResourceCatalogDocument;
-  readonly dataRoot: string;
-  readonly expectedRevision: number;
-  readonly publicationAudit?: CatalogPublicationAuditStamp | undefined;
-  readonly workspaceId: string;
-}): ResourceCatalogDocument {
-  return publishResourceCatalog({
-    ...input,
-    owner: { kind: 'workspace', workspaceId: input.workspaceId },
-  });
-}
 
 /** Enforces the closed owner and selection semantics at both read and write boundaries. */
 function assertCatalogScope(catalog: ResourceCatalogDocument, owner: ResourceCatalogOwner): void {
@@ -801,9 +602,30 @@ function assertCatalogScope(catalog: ResourceCatalogDocument, owner: ResourceCat
   }
 }
 
+function requireBaseCatalog(
+  baseCatalog: ResourceCatalogDocument,
+  expectedRevision: number,
+  owner: ResourceCatalogOwner
+): ResourceCatalogDocument {
+  assertCatalogScope(baseCatalog, owner);
+  if (baseCatalog.revision !== expectedRevision) throw new CatalogConflictError();
+  return baseCatalog;
+}
+
+function validateNextCatalog(
+  next: ResourceCatalogDocument,
+  owner: ResourceCatalogOwner
+): ResourceCatalogDocument {
+  const parsed = parseResourceCatalogDocument(next);
+  assertCatalogScope(parsed, owner);
+  validateLightAppDefinitionCatalog(parsed);
+  validateConnectors(parsed, owner);
+  return parsed;
+}
+
 /** Validates Skill import preconditions without touching snapshot files or catalog storage. */
 export function inspectWorkspaceSkillImport(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly baseDigest?: string | null;
   readonly dataRoot: string;
   readonly displayName: string;
@@ -817,9 +639,10 @@ export function inspectWorkspaceSkillImport(input: {
   readonly entries: readonly OpenKitTreeEntry[];
   readonly id: string;
 } {
-  const current =
-    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, {
+    kind: 'workspace',
+    workspaceId: input.workspaceId,
+  });
   SkillEntryRecordSchema.shape.displayName.parse(input.displayName);
   const { entries, digest } = validateCatalogTree(input.tree);
   validateSkillTree(entries);
@@ -861,18 +684,16 @@ export function inspectWorkspaceSkillImport(input: {
  */
 export function importWorkspaceSkill(input: {
   readonly activate: boolean;
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly baseDigest?: string | null;
   readonly createdAt: string;
   readonly dataRoot: string;
   readonly displayName: string;
   readonly expectedRevision: number;
   readonly id?: string;
-  readonly persist?: boolean;
   readonly pluginMemberKey?: string | null;
   readonly pluginVersionDigest?: string | null;
   readonly producer: CatalogProducer;
-  readonly publicationAuditAdmissionId?: string | undefined;
   readonly sourceCommit?: string | null;
   readonly sourceLocator?: string;
   readonly sourceSubpath?: string | null;
@@ -934,37 +755,24 @@ export function importWorkspaceSkill(input: {
   const versions = retainedVersion
     ? current.skills.versions.map((item) => (item === retainedVersion ? version : item))
     : [...current.skills.versions, version];
-  const nextCatalog = parseResourceCatalogDocument({
-    ...current,
-    skills: { ...current.skills, entries: nextEntries, versions },
-  });
-  if (input.persist === false) {
-    return { catalog: nextCatalog, version };
-  }
-  const catalog = publishWorkspaceResourceCatalog({
-    catalog: nextCatalog,
-    dataRoot: input.dataRoot,
-    expectedRevision: input.expectedRevision,
-    ...(input.publicationAuditAdmissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: input.publicationAuditAdmissionId,
-            targets: [{ targetKind: 'skill', targetId: id }],
-          },
-        }
-      : {}),
-    workspaceId: input.workspaceId,
-  });
-  // Public results use the known-field projection; retained annotations stay in catalog storage.
+  const nextCatalog = validateNextCatalog(
+    {
+      ...current,
+      skills: { ...current.skills, entries: nextEntries, versions },
+    },
+    { kind: 'workspace', workspaceId: input.workspaceId }
+  );
   return {
-    catalog,
-    version: catalog.skills.versions.find((item) => item.entryId === id && item.digest === digest)!,
+    catalog: nextCatalog,
+    version: nextCatalog.skills.versions.find(
+      (item) => item.entryId === id && item.digest === digest
+    )!,
   };
 }
 
 /** Validates Skill candidate submission preconditions without writing snapshots or catalog metadata. */
 export function inspectWorkspaceSkillCandidateSubmit(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly baseDigest: string | null;
   readonly dataRoot: string;
   readonly entryId: string;
@@ -976,9 +784,10 @@ export function inspectWorkspaceSkillCandidateSubmit(input: {
   readonly tree: readonly CatalogTreeFile[];
   readonly workspaceId: string;
 }): { readonly candidateDigest: string; readonly current: ResourceCatalogDocument } {
-  const current =
-    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, {
+    kind: 'workspace',
+    workspaceId: input.workspaceId,
+  });
   SkillCandidateRecordSchema.shape.summary.parse(input.summary);
   SkillCandidateRecordSchema.shape.evidenceRefs.parse(input.evidenceRefs ?? []);
   SkillCandidateRecordSchema.shape.submitter.parse(input.submitter ?? input.producer);
@@ -1003,7 +812,7 @@ export function inspectWorkspaceSkillCandidateSubmit(input: {
 
 /** Submits a Skill candidate without changing the current pointer. */
 export function submitWorkspaceSkillCandidate(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly baseDigest: string | null;
   readonly candidateId?: string | undefined;
   readonly createdAt: string;
@@ -1011,18 +820,15 @@ export function submitWorkspaceSkillCandidate(input: {
   readonly entryId: string;
   readonly evidenceRefs?: readonly string[];
   readonly expectedRevision: number;
-  readonly persist?: boolean;
   readonly producer: CatalogProducer;
-  readonly publicationAuditAdmissionId?: string | undefined;
   readonly summary: string;
   readonly submitter?: CatalogProducer;
   readonly tree: readonly CatalogTreeFile[];
   readonly uploadedSourceId?: string | null;
   readonly workspaceId: string;
 }): { candidate: SkillCandidateRecord; catalog: ResourceCatalogDocument } {
-  const current =
-    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, owner);
   SkillCandidateRecordSchema.shape.summary.parse(input.summary);
   const evidenceRefs = SkillCandidateRecordSchema.shape.evidenceRefs.parse(
     input.evidenceRefs ?? []
@@ -1046,7 +852,6 @@ export function submitWorkspaceSkillCandidate(input: {
     displayName: entry?.displayName ?? input.entryId,
     expectedRevision: input.expectedRevision,
     id: input.entryId,
-    persist: false,
     producer: input.producer,
     tree: input.tree,
     uploadedSourceId: input.uploadedSourceId ?? null,
@@ -1065,40 +870,23 @@ export function submitWorkspaceSkillCandidate(input: {
     summary: input.summary,
     submitter,
   };
-  const nextCatalog: ResourceCatalogDocument = {
-    ...imported.catalog,
-    skills: {
-      ...imported.catalog.skills,
-      candidates: [...imported.catalog.skills.candidates, candidate],
+  const nextCatalog = validateNextCatalog(
+    {
+      ...imported.catalog,
+      skills: {
+        ...imported.catalog.skills,
+        candidates: [...imported.catalog.skills.candidates, candidate],
+      },
     },
-  };
-  if (input.persist === false) {
-    return { candidate, catalog: nextCatalog };
-  }
-  const catalog = publishWorkspaceResourceCatalog({
-    catalog: nextCatalog,
-    dataRoot: input.dataRoot,
-    expectedRevision: input.expectedRevision,
-    ...(input.publicationAuditAdmissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: input.publicationAuditAdmissionId,
-            targets: [
-              { targetKind: 'skill-candidate', targetId: candidate.id },
-              { targetKind: 'skill', targetId: input.entryId },
-            ],
-          },
-        }
-      : {}),
-    workspaceId: input.workspaceId,
-  });
-  return { candidate, catalog };
+    owner
+  );
+  return { candidate, catalog: nextCatalog };
 }
 
 /** Validates Skill candidate decision preconditions without publishing the catalog. */
 export function inspectWorkspaceSkillCandidateDecision(input: {
   readonly actor: CatalogProducer;
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly candidateId: string;
   readonly configurationOwner?: boolean;
   readonly dataRoot: string;
@@ -1108,9 +896,10 @@ export function inspectWorkspaceSkillCandidateDecision(input: {
   readonly missingAsIntegrity?: boolean;
   readonly workspaceId: string;
 }): { readonly candidate: SkillCandidateRecord; readonly current: ResourceCatalogDocument } {
-  const current =
-    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, {
+    kind: 'workspace',
+    workspaceId: input.workspaceId,
+  });
   const candidate = current.skills.candidates.find((item) => item.id === input.candidateId);
   if (!candidate || candidate.disposition !== 'proposed') {
     throw new CatalogNotFoundError(`Skill candidate not found: ${input.candidateId}`);
@@ -1152,7 +941,7 @@ export function inspectWorkspaceSkillCandidateDecision(input: {
 
 /** Promotes, rejects, or withdraws one proposed candidate. */
 export function decideWorkspaceSkillCandidate(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly candidateId: string;
   readonly dataRoot: string;
   readonly decision: 'promoted' | 'rejected' | 'withdrawn';
@@ -1161,8 +950,6 @@ export function decideWorkspaceSkillCandidate(input: {
   readonly expectedCurrentDigest?: string | null;
   readonly expectedRevision: number;
   readonly missingAsIntegrity?: boolean;
-  readonly persist?: boolean;
-  readonly publicationAuditAdmissionId?: string | undefined;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
   if (!input.decisionContext)
@@ -1171,7 +958,7 @@ export function decideWorkspaceSkillCandidate(input: {
     );
   const { candidate, current } = inspectWorkspaceSkillCandidateDecision({
     actor: input.decisionContext.actor,
-    ...(input.baseCatalog === undefined ? {} : { baseCatalog: input.baseCatalog }),
+    baseCatalog: input.baseCatalog,
     candidateId: input.candidateId,
     ...(input.configurationOwner === undefined
       ? {}
@@ -1187,54 +974,33 @@ export function decideWorkspaceSkillCandidate(input: {
       : { missingAsIntegrity: input.missingAsIntegrity }),
     workspaceId: input.workspaceId,
   });
-  const decisionTargets: CatalogTargetRef[] =
-    input.decision === 'promoted'
-      ? [
-          { targetKind: 'skill-candidate', targetId: candidate.id },
-          { targetKind: 'skill', targetId: candidate.entryId },
-        ]
-      : [{ targetKind: 'skill-candidate', targetId: candidate.id }];
-  const nextCatalog: ResourceCatalogDocument = {
-    ...current,
-    skills: {
-      ...current.skills,
-      candidates: current.skills.candidates.map((item) =>
-        item.id === candidate.id
-          ? { ...item, decision: input.decisionContext, disposition: input.decision }
-          : item
-      ),
-      entries:
-        input.decision === 'promoted'
-          ? current.skills.entries.map((entry) =>
-              entry.id === candidate.entryId
-                ? { ...entry, currentDigest: candidate.candidateDigest }
-                : entry
-            )
-          : current.skills.entries,
+  return validateNextCatalog(
+    {
+      ...current,
+      skills: {
+        ...current.skills,
+        candidates: current.skills.candidates.map((item) =>
+          item.id === candidate.id
+            ? { ...item, decision: input.decisionContext, disposition: input.decision }
+            : item
+        ),
+        entries:
+          input.decision === 'promoted'
+            ? current.skills.entries.map((entry) =>
+                entry.id === candidate.entryId
+                  ? { ...entry, currentDigest: candidate.candidateDigest }
+                  : entry
+              )
+            : current.skills.entries,
+      },
     },
-  };
-  if (input.persist === false) {
-    return nextCatalog;
-  }
-  return publishWorkspaceResourceCatalog({
-    catalog: nextCatalog,
-    dataRoot: input.dataRoot,
-    expectedRevision: input.expectedRevision,
-    ...(input.publicationAuditAdmissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: input.publicationAuditAdmissionId,
-            targets: decisionTargets,
-          },
-        }
-      : {}),
-    workspaceId: input.workspaceId,
-  });
+    { kind: 'workspace', workspaceId: input.workspaceId }
+  );
 }
 
 /** Validates Skill pin preconditions without publishing the catalog. */
 export function inspectWorkspaceSkillPin(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly digest: string | null;
   readonly entryId: string;
@@ -1243,9 +1009,10 @@ export function inspectWorkspaceSkillPin(input: {
   readonly missingAsIntegrity?: boolean;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
-  const current =
-    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, {
+    kind: 'workspace',
+    workspaceId: input.workspaceId,
+  });
   const entry = current.skills.entries.find((item) => item.id === input.entryId);
   if (!entry) throw new CatalogNotFoundError(`Skill not found: ${input.entryId}`);
   const prior = current.skills.pins.find((pin) => pin.entryId === input.entryId)?.digest ?? null;
@@ -1264,17 +1031,15 @@ export function inspectWorkspaceSkillPin(input: {
 
 /** Sets or clears one Workspace Skill pin. */
 export function setWorkspaceSkillPin(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly digest: string | null;
   readonly entryId: string;
   readonly expectedRevision: number;
   readonly expectedPinDigest?: string | null;
   readonly missingAsIntegrity?: boolean;
-  readonly persist?: boolean;
   /** Winning command admission; omitted attribution stays unknown. */
   readonly pinAuditRef?: string;
-  readonly publicationAuditAdmissionId?: string | undefined;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
   const current = inspectWorkspaceSkillPin(input);
@@ -1293,30 +1058,15 @@ export function setWorkspaceSkillPin(input: {
             ...(input.pinAuditRef === undefined ? {} : { pinAuditRef: input.pinAuditRef }),
           },
         ];
-  const nextCatalog: ResourceCatalogDocument = { ...current, skills: { ...current.skills, pins } };
-  if (input.persist === false) {
-    return nextCatalog;
-  }
-  const admissionId = input.publicationAuditAdmissionId ?? input.pinAuditRef;
-  return publishWorkspaceResourceCatalog({
-    catalog: nextCatalog,
-    dataRoot: input.dataRoot,
-    expectedRevision: input.expectedRevision,
-    ...(admissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: admissionId,
-            targets: [{ targetKind: 'skill', targetId: input.entryId }],
-          },
-        }
-      : {}),
-    workspaceId: input.workspaceId,
-  });
+  return validateNextCatalog(
+    { ...current, skills: { ...current.skills, pins } },
+    { kind: 'workspace', workspaceId: input.workspaceId }
+  );
 }
 
 /** Validates Skill default selection preconditions without publishing the catalog. */
 export function inspectWorkspaceSkillDefault(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
@@ -1325,9 +1075,10 @@ export function inspectWorkspaceSkillDefault(input: {
   readonly missingAsIntegrity?: boolean;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
-  const current =
-    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, {
+    kind: 'workspace',
+    workspaceId: input.workspaceId,
+  });
   const entry = current.skills.entries.find((item) => item.id === input.entryId);
   if (
     Object.hasOwn(input, 'expectedCurrentDigest') &&
@@ -1346,57 +1097,40 @@ export function inspectWorkspaceSkillDefault(input: {
 
 /** Selects the current Skill default digest. */
 export function selectWorkspaceSkillDefault(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
   readonly expectedRevision: number;
   readonly expectedCurrentDigest?: string | null;
   readonly missingAsIntegrity?: boolean;
-  readonly persist?: boolean;
-  readonly publicationAuditAdmissionId?: string | undefined;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
   const current = inspectWorkspaceSkillDefault(input);
-  const nextCatalog: ResourceCatalogDocument = {
-    ...current,
-    skills: {
-      ...current.skills,
-      entries: current.skills.entries.map((entry) =>
-        entry.id === input.entryId ? { ...entry, currentDigest: input.digest } : entry
-      ),
+  return validateNextCatalog(
+    {
+      ...current,
+      skills: {
+        ...current.skills,
+        entries: current.skills.entries.map((entry) =>
+          entry.id === input.entryId ? { ...entry, currentDigest: input.digest } : entry
+        ),
+      },
     },
-  };
-  if (input.persist === false) {
-    return nextCatalog;
-  }
-  return publishWorkspaceResourceCatalog({
-    catalog: nextCatalog,
-    dataRoot: input.dataRoot,
-    expectedRevision: input.expectedRevision,
-    ...(input.publicationAuditAdmissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: input.publicationAuditAdmissionId,
-            targets: [{ targetKind: 'skill', targetId: input.entryId }],
-          },
-        }
-      : {}),
-    workspaceId: input.workspaceId,
-  });
+    { kind: 'workspace', workspaceId: input.workspaceId }
+  );
 }
 
 /** Reads and verifies the exact retained Skill tree without source lookup or selection changes. */
 export function readWorkspaceSkillSnapshot(input: {
-  readonly catalog?: ResourceCatalogDocument;
+  readonly catalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
   readonly missingAsIntegrity?: boolean;
   readonly workspaceId: string;
 }) {
-  const catalog = input.catalog ?? loadWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  const version = catalog.skills.versions.find(
+  const version = input.catalog.skills.versions.find(
     (item) => item.entryId === input.entryId && item.digest === input.digest
   );
   if (!version)
@@ -1474,15 +1208,16 @@ export function verifySkillSnapshotAt(
 
 /** Validates Skill removal preconditions without publishing the catalog. */
 export function inspectWorkspaceSkillRemove(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly entryId: string;
   readonly expectedRevision: number;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
-  const current =
-    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, {
+    kind: 'workspace',
+    workspaceId: input.workspaceId,
+  });
   if (!current.skills.entries.some((entry) => entry.id === input.entryId))
     throw new CatalogNotFoundError(`Skill not found: ${input.entryId}`);
   return current;
@@ -1490,48 +1225,32 @@ export function inspectWorkspaceSkillRemove(input: {
 
 /** Blocks future selection while retaining exact history, pins and snapshot bytes. */
 export function removeWorkspaceSkill(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly entryId: string;
   readonly expectedRevision: number;
-  readonly persist?: boolean;
-  readonly publicationAuditAdmissionId?: string | undefined;
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
   const current = inspectWorkspaceSkillRemove(input);
-  const nextCatalog: ResourceCatalogDocument = {
-    ...current,
-    skills: {
-      ...current.skills,
-      entries: current.skills.entries.map((entry) =>
-        entry.id === input.entryId
-          ? { ...entry, availability: 'removed', currentDigest: null }
-          : entry
-      ),
+  return validateNextCatalog(
+    {
+      ...current,
+      skills: {
+        ...current.skills,
+        entries: current.skills.entries.map((entry) =>
+          entry.id === input.entryId
+            ? { ...entry, availability: 'removed', currentDigest: null }
+            : entry
+        ),
+      },
     },
-  };
-  if (input.persist === false) {
-    return nextCatalog;
-  }
-  return publishWorkspaceResourceCatalog({
-    catalog: nextCatalog,
-    dataRoot: input.dataRoot,
-    expectedRevision: input.expectedRevision,
-    ...(input.publicationAuditAdmissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: input.publicationAuditAdmissionId,
-            targets: [{ targetKind: 'skill', targetId: input.entryId }],
-          },
-        }
-      : {}),
-    workspaceId: input.workspaceId,
-  });
+    { kind: 'workspace', workspaceId: input.workspaceId }
+  );
 }
 
 /** Inspects catalog and external retention references before purging one Skill version. */
 export function inspectWorkspaceSkillPurge(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
@@ -1539,9 +1258,10 @@ export function inspectWorkspaceSkillPurge(input: {
   readonly retainedReferences: readonly string[] | null | (() => readonly string[] | null);
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
-  const current =
-    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, {
+    kind: 'workspace',
+    workspaceId: input.workspaceId,
+  });
   if (
     !current.skills.versions.some(
       (version) => version.entryId === input.entryId && version.digest === input.digest
@@ -1591,9 +1311,6 @@ function finalizeWorkspaceSkillPurgeSync(
     readonly dataRoot: string;
     readonly digest: string;
     readonly entryId: string;
-    readonly expectedRevision: number;
-    readonly persist?: boolean;
-    readonly publicationAuditAdmissionId?: string | undefined;
     readonly workspaceId: string;
   },
   current: ResourceCatalogDocument
@@ -1601,34 +1318,20 @@ function finalizeWorkspaceSkillPurgeSync(
   const path = skillSnapshotPath(input.dataRoot, input.workspaceId, input.entryId, input.digest);
   try {
     removeCanonicalTreeSync(path);
-    const nextCatalog: ResourceCatalogDocument = {
-      ...current,
-      skills: {
-        ...current.skills,
-        versions: current.skills.versions.map((version) =>
-          version.entryId === input.entryId && version.digest === input.digest
-            ? { ...version, contentState: 'purged' }
-            : version
-        ),
+    return validateNextCatalog(
+      {
+        ...current,
+        skills: {
+          ...current.skills,
+          versions: current.skills.versions.map((version) =>
+            version.entryId === input.entryId && version.digest === input.digest
+              ? { ...version, contentState: 'purged' }
+              : version
+          ),
+        },
       },
-    };
-    if (input.persist === false) {
-      return nextCatalog;
-    }
-    return publishWorkspaceResourceCatalog({
-      catalog: nextCatalog,
-      dataRoot: input.dataRoot,
-      expectedRevision: input.expectedRevision,
-      ...(input.publicationAuditAdmissionId
-        ? {
-            publicationAudit: {
-              admissionAuditEventId: input.publicationAuditAdmissionId,
-              targets: [{ targetKind: 'skill', targetId: input.entryId }],
-            },
-          }
-        : {}),
-      workspaceId: input.workspaceId,
-    });
+      { kind: 'workspace', workspaceId: input.workspaceId }
+    );
   } catch (cause) {
     // The receipt owner retains admitted intent; a new request must inspect any unacknowledged deletion.
     throw new CatalogIntegrityError(
@@ -1642,13 +1345,11 @@ function finalizeWorkspaceSkillPurgeSync(
 export function purgeWorkspaceSkillVersionSync(input: {
   /** Runs synchronously inside the owning storage transaction after retention checks pass. */
   readonly onAdmitted?: (current: ResourceCatalogDocument) => void;
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
   readonly expectedRevision: number;
-  readonly persist?: boolean;
-  readonly publicationAuditAdmissionId?: string | undefined;
   readonly retainedReferences: readonly string[] | null | (() => readonly string[] | null);
   readonly workspaceId: string;
 }): ResourceCatalogDocument {
@@ -1657,29 +1358,9 @@ export function purgeWorkspaceSkillVersionSync(input: {
   return finalizeWorkspaceSkillPurgeSync(input, current);
 }
 
-/** Purges only after complete reference admission by the existing external retention owners. */
-export async function purgeWorkspaceSkillVersion(input: {
-  /** Persists required native deletion admission after reference checks and before any deletion. */
-  readonly admitDeletion?: () => void | Promise<void>;
-  readonly dataRoot: string;
-  readonly digest: string;
-  readonly entryId: string;
-  readonly expectedRevision: number;
-  readonly retainedReferences: readonly string[] | null | (() => readonly string[] | null);
-  readonly workspaceId: string;
-}): Promise<ResourceCatalogDocument> {
-  // The original deletion admission now waits for FULL; repeat current catalog and retention proofs after that wait.
-  let current = inspectWorkspaceSkillPurge(input);
-  if (input.admitDeletion) {
-    await input.admitDeletion();
-    current = inspectWorkspaceSkillPurge(input);
-  }
-  return finalizeWorkspaceSkillPurgeSync(input, current);
-}
-
 /** Validates MCP create or stage-version preconditions without writing directories or catalog files. */
 export function inspectMcpConfigCreate(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly declaration: unknown;
   readonly displayName: string;
@@ -1695,8 +1376,7 @@ export function inspectMcpConfigCreate(input: {
   if (id === 'openkit-generative') {
     throw new CatalogForbiddenError('Catalog id is reserved for a built-in Worker MCP surface.');
   }
-  const current = input.baseCatalog ?? readResourceCatalog(input.dataRoot, input.owner);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, input.owner);
   const entry = current.mcp.entries.find((item) => item.id === id);
   if (input.requireExistingEntry && !entry) {
     throw new CatalogNotFoundError('MCP entry not found.');
@@ -1708,7 +1388,7 @@ export function inspectMcpConfigCreate(input: {
 /** Creates an inactive MCP configuration version and optional binding. */
 export function createMcpConfig(input: {
   readonly allowedTools?: readonly string[];
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly createdAt: string;
   readonly dataRoot: string;
   readonly declaration: unknown;
@@ -1716,10 +1396,8 @@ export function createMcpConfig(input: {
   readonly expectedRevision: number;
   readonly id?: string;
   readonly packageRootDigest?: string | null;
-  readonly persist?: boolean;
   readonly pluginMemberKey?: string | null;
   readonly pluginVersionDigest?: string | null;
-  readonly publicationAuditAdmissionId?: string | undefined;
   readonly selectCurrent?: boolean;
   readonly owner: ResourceCatalogOwner;
 }): { catalog: ResourceCatalogDocument; version: McpConfigVersionRecord } {
@@ -1730,7 +1408,7 @@ export function createMcpConfig(input: {
   if (id === 'openkit-generative') {
     throw new CatalogForbiddenError('Catalog id is reserved for a built-in Worker MCP surface.');
   }
-  const current = input.baseCatalog ?? readResourceCatalog(input.dataRoot, input.owner);
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, input.owner);
   const existingBinding = current.mcp.bindings.find((item) => item.entryId === id);
   const entry = current.mcp.entries.find((item) => item.id === id);
   if (entry?.availability === 'removed') throw new CatalogNotFoundError('MCP entry was removed.');
@@ -1785,28 +1463,14 @@ export function createMcpConfig(input: {
       timeoutMs: 60_000,
     });
   }
-  const nextCatalog = parseResourceCatalogDocument({
-    ...current,
-    mcp: { ...current.mcp, bindings, entries, versions },
-  });
-  if (input.persist === false) {
-    return { catalog: nextCatalog, version };
-  }
-  const catalog = publishResourceCatalog({
-    catalog: nextCatalog,
-    dataRoot: input.dataRoot,
-    expectedRevision: input.expectedRevision,
-    owner: input.owner,
-    ...(input.publicationAuditAdmissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: input.publicationAuditAdmissionId,
-            targets: [{ targetKind: 'mcp', targetId: id }],
-          },
-        }
-      : {}),
-  });
-  return { catalog, version };
+  const nextCatalog = validateNextCatalog(
+    {
+      ...current,
+      mcp: { ...current.mcp, bindings, entries, versions },
+    },
+    input.owner
+  );
+  return { catalog: nextCatalog, version };
 }
 
 /** Projects a binding's open person Actions into the redacted update response summary. */
@@ -1886,7 +1550,7 @@ function validateMcpPersonActionsWrite(
 
 /** Validates MCP binding update preconditions without creating data directories or publishing. */
 export function inspectMcpBindingUpdate(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly binding: Omit<McpBindingRecord, 'entryId' | 'packageDataKey' | 'personActions'> & {
     readonly packageDataKey?: string;
     readonly personActions?: McpBindingRecord['personActions'] | null | undefined;
@@ -1902,11 +1566,8 @@ export function inspectMcpBindingUpdate(input: {
   readonly packageDataKey: string;
   readonly downgradedWriteTools: readonly string[];
 } {
-  const current = input.baseCatalog ?? readResourceCatalog(input.dataRoot, input.owner);
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, input.owner);
   const existing = current.mcp.bindings.find((item) => item.entryId === input.entryId);
-  if (current.revision !== input.expectedRevision) {
-    throw new CatalogConflictError();
-  }
   if (current.mcp.entries.find((entry) => entry.id === input.entryId)?.availability === 'removed') {
     throw new CatalogNotFoundError('MCP entry was removed.');
   }
@@ -1957,7 +1618,7 @@ export function inspectMcpBindingUpdate(input: {
 
 /** Validates one MCP binding against its current transport before compare-and-set publication. */
 export function updateMcpBinding(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly binding: Omit<McpBindingRecord, 'entryId' | 'packageDataKey' | 'personActions'> & {
     readonly packageDataKey?: string;
     readonly personActions?: McpBindingRecord['personActions'] | null | undefined;
@@ -1966,43 +1627,27 @@ export function updateMcpBinding(input: {
   readonly entryId: string;
   readonly expectedRevision: number;
   readonly owner: ResourceCatalogOwner;
-  readonly persist?: boolean;
-  readonly publicationAuditAdmissionId?: string | undefined;
 }): ResourceCatalogDocument {
   const { current, nextBinding, packageDataKey } = inspectMcpBindingUpdate(input);
   prepareMcpData(input.dataRoot, input.owner, packageDataKey);
-  const nextCatalog: ResourceCatalogDocument = {
-    ...current,
-    mcp: {
-      ...current.mcp,
-      bindings: [
-        ...current.mcp.bindings.filter((item) => item.entryId !== input.entryId),
-        nextBinding,
-      ],
+  return validateNextCatalog(
+    {
+      ...current,
+      mcp: {
+        ...current.mcp,
+        bindings: [
+          ...current.mcp.bindings.filter((item) => item.entryId !== input.entryId),
+          nextBinding,
+        ],
+      },
     },
-  };
-  if (input.persist === false) {
-    return nextCatalog;
-  }
-  return publishResourceCatalog({
-    catalog: nextCatalog,
-    dataRoot: input.dataRoot,
-    expectedRevision: input.expectedRevision,
-    owner: input.owner,
-    ...(input.publicationAuditAdmissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: input.publicationAuditAdmissionId,
-            targets: [{ targetKind: 'mcp', targetId: input.entryId }],
-          },
-        }
-      : {}),
-  });
+    input.owner
+  );
 }
 
 /** Validates MCP version selection preconditions without publishing the catalog. */
 export function inspectMcpVersionSelect(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly digest: string;
   readonly entryId: string;
@@ -2010,8 +1655,7 @@ export function inspectMcpVersionSelect(input: {
   readonly expectedCurrentDigest?: string | null;
   readonly owner: ResourceCatalogOwner;
 }): ResourceCatalogDocument {
-  const current = input.baseCatalog ?? readResourceCatalog(input.dataRoot, input.owner);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, input.owner);
   const entry = current.mcp.entries.find((item) => item.id === input.entryId);
   if (entry?.availability !== 'available') throw new CatalogNotFoundError('MCP entry not found.');
   if (
@@ -2029,7 +1673,7 @@ export function inspectMcpVersionSelect(input: {
 }
 
 export function requireMcpRestrictions(
-  dataRoot: string,
+  _dataRoot: string,
   owner: ResourceCatalogOwner,
   entryId: string,
   previous: McpBindingRecord | undefined,
@@ -2042,9 +1686,12 @@ export function requireMcpRestrictions(
   const applicable = restrictions.filter((rule) => {
     if (owner.kind === 'workspace') return rule.workspaceId === owner.workspaceId;
     if (!visible.has(rule.workspaceId)) {
-      const wsCatalog = workspaceCatalogReader
-        ? workspaceCatalogReader(rule.workspaceId)
-        : loadWorkspaceResourceCatalog(dataRoot, rule.workspaceId);
+      if (!workspaceCatalogReader) {
+        throw new CatalogIntegrityError(
+          'Server MCP restriction checks require a Workspace reader.'
+        );
+      }
+      const wsCatalog = workspaceCatalogReader(rule.workspaceId);
       visible.set(rule.workspaceId, !hiddenServerMcpIds(wsCatalog).has(entryId));
     }
     return visible.get(rule.workspaceId);
@@ -2055,7 +1702,7 @@ export function requireMcpRestrictions(
 
 /** Selects one existing MCP configuration version as current. */
 export function selectMcpVersion(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly policyRestrictions?: readonly SupplyPolicyRestrictionFact[];
   readonly workspaceCatalogReader?: (workspaceId: string) => ResourceCatalogDocument;
   readonly dataRoot: string;
@@ -2064,8 +1711,6 @@ export function selectMcpVersion(input: {
   readonly expectedRevision: number;
   readonly expectedCurrentDigest?: string | null;
   readonly owner: ResourceCatalogOwner;
-  readonly persist?: boolean;
-  readonly publicationAuditAdmissionId?: string | undefined;
 }): ResourceCatalogDocument {
   const current = inspectMcpVersionSelect(input);
   const entry = current.mcp.entries.find((item) => item.id === input.entryId);
@@ -2104,48 +1749,32 @@ export function selectMcpVersion(input: {
       input.workspaceCatalogReader
     );
   }
-  const nextCatalog: ResourceCatalogDocument = {
-    ...current,
-    mcp: {
-      ...current.mcp,
-      bindings,
-      entries: current.mcp.entries.map((item) =>
-        item.id === input.entryId ? { ...item, currentVersionDigest: input.digest } : item
-      ),
+  return validateNextCatalog(
+    {
+      ...current,
+      mcp: {
+        ...current.mcp,
+        bindings,
+        entries: current.mcp.entries.map((item) =>
+          item.id === input.entryId ? { ...item, currentVersionDigest: input.digest } : item
+        ),
+      },
     },
-  };
-  if (input.persist === false) {
-    return nextCatalog;
-  }
-  return publishResourceCatalog({
-    catalog: nextCatalog,
-    dataRoot: input.dataRoot,
-    expectedRevision: input.expectedRevision,
-    owner: input.owner,
-    ...(input.publicationAuditAdmissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: input.publicationAuditAdmissionId,
-            targets: [{ targetKind: 'mcp', targetId: input.entryId }],
-          },
-        }
-      : {}),
-  });
+    input.owner
+  );
 }
 
 /** Imports one Agent Plugin package tree and optionally installs selected members. */
 export function importWorkspacePlugin(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly createdAt: string;
   readonly dataRoot: string;
   readonly expectedRevision: number;
   readonly install: boolean;
-  readonly persist?: boolean;
   readonly producer: CatalogProducer;
   /** Explicit scoped targets preserve original package names without normalization. */
   readonly pluginId?: string;
   readonly memberIds?: Readonly<Record<string, string>>;
-  readonly publicationAuditAdmissionId?: string | undefined;
   readonly selectedPackageKeys?: readonly string[];
   readonly treeRoot: string;
   readonly workspaceId: string;
@@ -2155,11 +1784,8 @@ export function importWorkspacePlugin(input: {
   touchedTargets: readonly CatalogTargetRef[];
   version: PluginVersionRecord;
 } {
-  const current =
-    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) {
-    throw new CatalogConflictError();
-  }
+  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, owner);
   const packageTree = digestOpenKitTree(input.treeRoot, {
     maxBytes: 64 * 1024 * 1024,
     maxEntries: 4_096,
@@ -2281,7 +1907,6 @@ export function importWorkspacePlugin(input: {
       displayName: skill.displayName,
       expectedRevision: input.expectedRevision,
       id: skill.id,
-      persist: false,
       pluginMemberKey: skill.packageKey,
       pluginVersionDigest: packageTree.digest,
       producer: input.producer,
@@ -2301,7 +1926,6 @@ export function importWorkspacePlugin(input: {
       expectedRevision: input.expectedRevision,
       id: mcp.id,
       packageRootDigest: packageTree.digest,
-      persist: false,
       pluginMemberKey: mcp.packageKey,
       pluginVersionDigest: packageTree.digest,
       owner: { kind: 'workspace', workspaceId: input.workspaceId },
@@ -2336,56 +1960,42 @@ export function importWorkspacePlugin(input: {
     ...skills.map((skill) => ({ targetKind: 'skill' as const, targetId: skill.id })),
     ...mcpMembers.map((mcp) => ({ targetKind: 'mcp' as const, targetId: mcp.id })),
   ];
-  const nextCatalog: ResourceCatalogDocument = {
-    ...catalog,
-    plugins: {
-      ...catalog.plugins,
-      entries: catalog.plugins.entries.some((entry) => entry.id === pluginId)
-        ? catalog.plugins.entries.map((entry) =>
-            entry.id === pluginId
-              ? { ...entry, description: parsed.description, displayName: parsed.displayName }
-              : entry
-          )
-        : [
-            ...catalog.plugins.entries,
-            {
-              availability: 'available',
-              description: parsed.description,
-              displayName: parsed.displayName,
-              id: pluginId,
-            },
-          ],
-      installations: installation
-        ? [
-            ...catalog.plugins.installations.filter((item) => item.pluginId !== pluginId),
-            installation,
-          ]
-        : catalog.plugins.installations,
-      versions: catalog.plugins.versions.some(
-        (item) => item.entryId === pluginId && item.digest === version.digest
-      )
-        ? catalog.plugins.versions
-        : [...catalog.plugins.versions, version],
+  const nextCatalog = validateNextCatalog(
+    {
+      ...catalog,
+      plugins: {
+        ...catalog.plugins,
+        entries: catalog.plugins.entries.some((entry) => entry.id === pluginId)
+          ? catalog.plugins.entries.map((entry) =>
+              entry.id === pluginId
+                ? { ...entry, description: parsed.description, displayName: parsed.displayName }
+                : entry
+            )
+          : [
+              ...catalog.plugins.entries,
+              {
+                availability: 'available',
+                description: parsed.description,
+                displayName: parsed.displayName,
+                id: pluginId,
+              },
+            ],
+        installations: installation
+          ? [
+              ...catalog.plugins.installations.filter((item) => item.pluginId !== pluginId),
+              installation,
+            ]
+          : catalog.plugins.installations,
+        versions: catalog.plugins.versions.some(
+          (item) => item.entryId === pluginId && item.digest === version.digest
+        )
+          ? catalog.plugins.versions
+          : [...catalog.plugins.versions, version],
+      },
     },
-  };
-  if (input.persist === false) {
-    return { catalog: nextCatalog, diagnostics: parsed.diagnostics, touchedTargets, version };
-  }
-  catalog = publishWorkspaceResourceCatalog({
-    catalog: nextCatalog,
-    dataRoot: input.dataRoot,
-    expectedRevision: input.expectedRevision,
-    ...(input.publicationAuditAdmissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: input.publicationAuditAdmissionId,
-            targets: touchedTargets,
-          },
-        }
-      : {}),
-    workspaceId: input.workspaceId,
-  });
-  return { catalog, diagnostics: parsed.diagnostics, touchedTargets, version };
+    owner
+  );
+  return { catalog: nextCatalog, diagnostics: parsed.diagnostics, touchedTargets, version };
 }
 
 /** Projects enabled MCP bindings into the Gateway's effective catalog. */
@@ -2437,13 +2047,6 @@ export function resourceCatalogDocumentPath(dataRoot: string, owner: ResourceCat
     : resolveDataRootPath(dataRoot, 'server', 'catalog', 'catalog.json');
 }
 
-/** Returns true when canonical payloads survive without their owner document. */
-function catalogHasPublishedResidue(root: string): boolean {
-  return ['skill-snapshots', 'plugin-snapshots', 'mcp-data'].some((name) =>
-    directoryContainsFiles(join(root, name))
-  );
-}
-
 /** Shares one installation key, preserving retained binding identity across later versions. */
 function mcpDataKey(
   catalog: ResourceCatalogDocument,
@@ -2489,31 +2092,6 @@ function prepareMcpData(dataRoot: string, owner: ResourceCatalogOwner, key: stri
   }
 }
 
-/** Joins current shared supply without copying Server declarations into Workspace authority. */
-export function composeWorkspaceMcpCatalog(input: {
-  readonly dataRoot: string;
-  readonly workspaceId: string;
-  readonly workspaceCatalog?: WorkspaceMcpServerCatalog;
-}): WorkspaceMcpServerCatalog {
-  // An unpublished Server adds no dependency or read-side layout effect to the admitted Workspace view.
-  if (
-    input.workspaceCatalog &&
-    !existsSync(resourceCatalogDocumentPath(input.dataRoot, { kind: 'server' }))
-  ) {
-    return {
-      schemaVersion: 1,
-      servers: input.workspaceCatalog.servers.filter(
-        (entry) => entry.scope !== 'server' && entry.transport.kind === 'http'
-      ),
-    };
-  }
-  return joinMcpServers(
-    loadResourceCatalog(input.dataRoot, { kind: 'workspace', workspaceId: input.workspaceId }),
-    loadResourceCatalog(input.dataRoot, { kind: 'server' }),
-    input.workspaceCatalog
-  );
-}
-
 /** Local identity hides the shared binding even after removal. Disabling is a separate veto. */
 export function hiddenServerMcpIds(
   local: ResourceCatalogDocument,
@@ -2554,64 +2132,46 @@ export function joinMcpServers(
 
 /** Validates shared-MCP disable preconditions without publishing the catalog. */
 export function inspectSharedMcpSetDisabled(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly workspaceId: string;
   readonly expectedRevision: number;
 }): ResourceCatalogDocument {
   const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
-  const current = input.baseCatalog ?? readResourceCatalog(input.dataRoot, owner);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
-  return current;
+  return requireBaseCatalog(input.baseCatalog, input.expectedRevision, owner);
 }
 
 /** Disables or restores a shared entry through the consuming Workspace's existing CAS owner. */
 export function setSharedMcpDisabled(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly workspaceId: string;
   readonly mcpId: string;
   readonly disabled: boolean;
   readonly expectedRevision: number;
-  readonly persist?: boolean;
-  readonly publicationAuditAdmissionId?: string | undefined;
 }): ResourceCatalogDocument {
   const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
   const current = inspectSharedMcpSetDisabled(input);
   const disabledServerIds = current.mcp.disabledServerIds.filter((id) => id !== input.mcpId);
   if (input.disabled) disabledServerIds.push(input.mcpId);
-  const nextCatalog: ResourceCatalogDocument = {
-    ...current,
-    mcp: { ...current.mcp, disabledServerIds },
-  };
-  if (input.persist === false) {
-    return nextCatalog;
-  }
-  return publishResourceCatalog({
-    ...input,
-    owner,
-    catalog: nextCatalog,
-    ...(input.publicationAuditAdmissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: input.publicationAuditAdmissionId,
-            targets: [{ targetKind: 'shared-mcp-disable', targetId: input.mcpId }],
-          },
-        }
-      : {}),
-  });
+  return validateNextCatalog(
+    {
+      ...current,
+      mcp: { ...current.mcp, disabledServerIds },
+    },
+    owner
+  );
 }
 
 /** Validates MCP removal preconditions without publishing the catalog. */
 export function inspectMcpRemove(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly owner: ResourceCatalogOwner;
   readonly mcpId: string;
   readonly expectedRevision: number;
 }): ResourceCatalogDocument {
-  const current = input.baseCatalog ?? readResourceCatalog(input.dataRoot, input.owner);
-  if (current.revision !== input.expectedRevision) throw new CatalogConflictError();
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, input.owner);
   if (!current.mcp.entries.some((entry) => entry.id === input.mcpId))
     throw new CatalogNotFoundError('MCP entry not found.');
   return current;
@@ -2619,46 +2179,32 @@ export function inspectMcpRemove(input: {
 
 /** Tombstones a scope-owned MCP entry without deleting versions or reviving its binding. */
 export function removeMcpEntry(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly owner: ResourceCatalogOwner;
   readonly mcpId: string;
   readonly expectedRevision: number;
-  readonly persist?: boolean;
-  readonly publicationAuditAdmissionId?: string | undefined;
 }): ResourceCatalogDocument {
   const current = inspectMcpRemove(input);
-  const nextCatalog: ResourceCatalogDocument = {
-    ...current,
-    mcp: {
-      ...current.mcp,
-      bindings: current.mcp.bindings.map((binding) => {
-        if (binding.entryId !== input.mcpId) return binding;
-        const { personActions: _cleared, ...rest } = binding;
-        return { ...rest, enabled: false, revision: binding.revision + 1 };
-      }),
-      entries: current.mcp.entries.map((entry) =>
-        entry.id === input.mcpId
-          ? { ...entry, availability: 'removed' as const, currentVersionDigest: null }
-          : entry
-      ),
+  return validateNextCatalog(
+    {
+      ...current,
+      mcp: {
+        ...current.mcp,
+        bindings: current.mcp.bindings.map((binding) => {
+          if (binding.entryId !== input.mcpId) return binding;
+          const { personActions: _cleared, ...rest } = binding;
+          return { ...rest, enabled: false, revision: binding.revision + 1 };
+        }),
+        entries: current.mcp.entries.map((entry) =>
+          entry.id === input.mcpId
+            ? { ...entry, availability: 'removed' as const, currentVersionDigest: null }
+            : entry
+        ),
+      },
     },
-  };
-  if (input.persist === false) {
-    return nextCatalog;
-  }
-  return publishResourceCatalog({
-    ...input,
-    catalog: nextCatalog,
-    ...(input.publicationAuditAdmissionId
-      ? {
-          publicationAudit: {
-            admissionAuditEventId: input.publicationAuditAdmissionId,
-            targets: [{ targetKind: 'mcp', targetId: input.mcpId }],
-          },
-        }
-      : {}),
-  });
+    input.owner
+  );
 }
 
 /** Writes one validated API tree into a confined root. */
@@ -2671,84 +2217,6 @@ export function materializeCatalogTree(
   hashOpenKitTreeEntries(entries, bounds);
   materializePrivateTreeSync(root, entries);
   return entries;
-}
-
-/**
- * Replaces the Workspace MCP module with one effective Gateway catalog.
- *
- * @param input Data root, Workspace, and current effective servers.
- * @returns Published catalog document.
- */
-export function replaceWorkspaceEffectiveMcpCatalog(input: {
-  readonly catalog: WorkspaceMcpServerCatalog;
-  readonly createdAt?: string;
-  readonly dataRoot: string;
-  readonly workspaceId: string;
-}): ResourceCatalogDocument {
-  const current = readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  const createdAt = input.createdAt ?? new Date().toISOString();
-  const entries: ResourceCatalogDocument['mcp']['entries'] = [];
-  const versions: ResourceCatalogDocument['mcp']['versions'] = [];
-  const bindings: ResourceCatalogDocument['mcp']['bindings'] = [];
-  for (const server of input.catalog.servers) {
-    if (server.id === 'openkit-generative') {
-      throw new CatalogForbiddenError('Catalog id is reserved for a built-in Worker MCP surface.');
-    }
-    const declaration: McpValidatedDeclaration = {
-      endpoint: server.transport.endpoint,
-      headers: { ...server.transport.headers },
-      kind: 'http',
-    };
-    const packageRootDigest = server.packageRootDigest ?? null;
-    const digest = digestMcpConfig(declaration, packageRootDigest);
-    const packageDataKey = `mcp_${server.id}`;
-    prepareMcpData(
-      input.dataRoot,
-      { kind: 'workspace', workspaceId: input.workspaceId },
-      packageDataKey
-    );
-    entries.push({
-      availability: 'available',
-      currentVersionDigest: digest,
-      displayName: server.id,
-      id: server.id,
-    });
-    versions.push({
-      createdAt,
-      declaration,
-      digest,
-      digestFormat: 'openkit-mcp-config-v1',
-      entryId: server.id,
-      packageRootDigest,
-      pluginVersionDigest: null,
-      provenance: {
-        pluginMemberKey: null,
-        sourceCommit: null,
-        uploadedSourceId: null,
-      },
-      publisherLabel: null,
-    });
-    bindings.push({
-      allowedTools: [...server.allowedTools],
-      credentialBindings: [...server.credentialBindings],
-      enabled: server.enabled,
-      entryId: server.id,
-      packageDataKey,
-      pinnedSchemaSnapshotId: server.pinnedSchemaSnapshotId,
-      revision: 1,
-      schemaPolicy: server.schemaPolicy,
-      timeoutMs: server.timeoutMs,
-    });
-  }
-  return publishWorkspaceResourceCatalog({
-    catalog: {
-      ...current,
-      mcp: { ...current.mcp, bindings, entries, versions },
-    },
-    dataRoot: input.dataRoot,
-    expectedRevision: current.revision,
-    workspaceId: input.workspaceId,
-  });
 }
 
 /** Project one canonical declaration at the shared Gateway connection seam without asserting Worker admission. */
@@ -3024,54 +2492,9 @@ export function inspectPluginPackageTree(tree: readonly CatalogTreeFile[]): {
   };
 }
 
-/** Resolves the plugin and member targets a plugin import touches without enforcing `expectedRevision`. */
-export function resolvePluginImportTargets(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
-  readonly dataRoot: string;
-  readonly pluginId?: string;
-  readonly memberIds?: Readonly<Record<string, string>>;
-  readonly tree: readonly CatalogTreeFile[];
-  readonly workspaceId: string;
-}): readonly CatalogTargetRef[] {
-  const current =
-    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  const parsed = parsePluginPackage(treeFilesToEntries(input.tree));
-  const parsedId = ResourceCatalogIdSchema.safeParse(input.pluginId ?? parsed.displayName);
-  if (!parsedId.success) {
-    throw new CatalogInputError('Plugin catalog id requires explicit remapping.');
-  }
-  const pluginId = parsedId.data;
-  const mapping = new Map<string, string>();
-  for (const version of current.plugins.versions.filter((item) => item.entryId === pluginId)) {
-    for (const member of version.members) {
-      if (!mapping.has(member.packageKey)) {
-        mapping.set(member.packageKey, member.catalogId);
-      }
-    }
-  }
-  const targets: CatalogTargetRef[] = [{ targetKind: 'plugin', targetId: pluginId }];
-  for (const skill of parsed.skills) {
-    const id = ResourceCatalogIdSchema.safeParse(
-      input.memberIds?.[skill.packageKey] ?? mapping.get(skill.packageKey) ?? skill.displayName
-    );
-    if (id.success) {
-      targets.push({ targetKind: 'skill', targetId: id.data });
-    }
-  }
-  for (const mcp of parsed.mcp) {
-    const id = ResourceCatalogIdSchema.safeParse(
-      input.memberIds?.[mcp.packageKey] ?? mapping.get(mcp.packageKey) ?? mcp.displayName
-    );
-    if (id.success) {
-      targets.push({ targetKind: 'mcp', targetId: id.data });
-    }
-  }
-  return targets;
-}
-
 /** Validates Agent Plugin import preconditions in memory without staging snapshots or publishing. */
 export function inspectWorkspacePluginImport(input: {
-  readonly baseCatalog?: ResourceCatalogDocument;
+  readonly baseCatalog: ResourceCatalogDocument;
   readonly dataRoot: string;
   readonly expectedRevision: number;
   readonly install: boolean;
@@ -3086,11 +2509,10 @@ export function inspectWorkspacePluginImport(input: {
   readonly diagnostics: Array<{ packageKey: string; reason: string }>;
   readonly touchedTargets: readonly CatalogTargetRef[];
 } {
-  const current =
-    input.baseCatalog ?? readWorkspaceResourceCatalog(input.dataRoot, input.workspaceId);
-  if (current.revision !== input.expectedRevision) {
-    throw new CatalogConflictError();
-  }
+  const current = requireBaseCatalog(input.baseCatalog, input.expectedRevision, {
+    kind: 'workspace',
+    workspaceId: input.workspaceId,
+  });
   const entries = treeFilesToEntries(input.tree);
   const digest = hashOpenKitTreeEntries(entries, {
     maxBytes: 64 * 1024 * 1024,
@@ -3255,7 +2677,7 @@ export function publicSkillCandidate(candidate: SkillCandidateRecord) {
 }
 
 /** Projects redacted MCP entries from a loaded resource catalog. */
-export function mcpEntries(catalog: ReturnType<typeof loadResourceCatalog>) {
+export function mcpEntries(catalog: ResourceCatalogDocument) {
   return catalog.mcp.entries.map((entry) => {
     const version = catalog.mcp.versions.find(
       (item) => item.entryId === entry.id && item.digest === entry.currentVersionDigest

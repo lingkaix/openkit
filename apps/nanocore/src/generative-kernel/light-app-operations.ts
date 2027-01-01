@@ -7,7 +7,8 @@ import {
   ResourceCatalogIdSchema,
   ResourceDigestSchema,
 } from '@openkit/config-schema';
-import { AccessTokenIdSchema, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
+import { ConfigReadSetSchema } from '@openkit/config-schema/config-identity';
+import { RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { LightAppSchemaInputSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
@@ -15,9 +16,19 @@ import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
 import {
   publishSupplyCatalogDocumentInTx,
   readSupplyCatalogDocumentInTx,
+  reviewedSupplyHistoryInTx,
+  supplyCatalogConfigKey,
+  supplyReadSetInTx,
 } from '../catalog/supply-catalog-sql.js';
 import { assertS2ConfigWriteAdmitted } from '../config/boot-config.js';
+import { hasAnyConfigHeadInTx } from '../config/config-spine-sql.js';
 import { OperationError } from '../operation-error-core.js';
+import {
+  authorizeSupplyPublicationInTx,
+  recheckSupplyPublication,
+} from '../policy/config-publication-authority.js';
+import type { SupplyPublicationOperation } from '../policy/config-scope-authority.js';
+import { type StoragePolicyActor, StoragePolicyActorSchema } from '../policy/policy-storage.js';
 import {
   defineOwnerStorageOperations,
   StorageOperationRefusalError,
@@ -25,7 +36,6 @@ import {
   type StorageReadTx,
   type StorageWriteContext,
 } from '../storage/core-write-operation-table.js';
-import { authorizeServerCaller } from '../storage/storage-caller.js';
 import {
   authorize,
   executionIdentity,
@@ -48,10 +58,11 @@ import {
   readWorkspaceLightAppDefinition,
 } from './light-app-catalog.js';
 
+const command = { requestId: RequestIdSchema, expectedReadSet: ConfigReadSetSchema };
+type Command = Scope & { requestId: string; expectedReadSet: z.output<typeof ConfigReadSetSchema> };
 const workspace = { workspaceId: WorkspaceIdSchema };
 const entry = { ...workspace, entryId: ResourceCatalogIdSchema };
 const revision = z.int().nonnegative();
-const command = { ...workspace, expectedRevision: revision, requestId: RequestIdSchema };
 const digest = ResourceDigestSchema;
 const published = z.strictObject({
   entryId: ResourceCatalogIdSchema,
@@ -59,7 +70,6 @@ const published = z.strictObject({
   digest: digest.nullable(),
 });
 type Scope = { workspaceId: string };
-type Command = Scope & { requestId: string; expectedRevision: number };
 
 function root(ctx: StorageReadContext | StorageWriteContext) {
   if (!ctx.dataRoot) throw new StorageOperationRefusalError('unavailable');
@@ -72,8 +82,7 @@ function assertLightAppRootWriteAdmitted(
   check: string,
   stage: 'authorize' | 'handler'
 ): void {
-  const hasAnyHead =
-    tx.get<{ readonly ok: number }>('SELECT 1 AS ok FROM config_heads LIMIT 1')?.ok === 1;
+  const hasAnyHead = hasAnyConfigHeadInTx(tx);
   try {
     assertS2ConfigWriteAdmitted(dataRoot, hasAnyHead);
   } catch (error) {
@@ -95,12 +104,16 @@ function read<I extends Scope, O>(
   op: string,
   schema: z.ZodType<I>,
   output: z.ZodType<O>,
-  project: (input: I & { dataRoot: string; catalog: ResourceCatalogDocument }) => O
+  project: (
+    input: I & { dataRoot: string; catalog: ResourceCatalogDocument },
+    ctx: StorageReadContext
+  ) => O
 ) {
   return {
     kind: 'read',
     op,
     families: ['workspace'],
+    readsCore: true,
     bindSubject: workspaceSubject,
     authorize,
     validateInput: (value: unknown) => parseRead(schema, value),
@@ -111,36 +124,18 @@ function read<I extends Scope, O>(
           kind: 'workspace',
           workspaceId: input.workspaceId,
         });
-        return project({ ...input, dataRoot: root(ctx), catalog });
+        return project({ ...input, dataRoot: root(ctx), catalog }, ctx);
       }),
   } as const;
 }
 
 export interface SupplyWrite<I> extends Write<I> {
-  delegatedCredentialId: string | null;
-}
-function authorizeSupply(ctx: StorageReadContext, request: SupplyWrite<Scope>) {
-  const membership = authorize(ctx, request);
-  if (!membership.allowed) return membership;
-  const admin = authorizeServerCaller(request.caller);
-  const { delegatedCredentialId, sender } = request;
-  const { authentication } = sender;
-  const token =
-    delegatedCredentialId !== null &&
-    authentication?.credentialKind === 'token' &&
-    authentication.credentialId === delegatedCredentialId;
-  const person =
-    delegatedCredentialId === null &&
-    request.caller.kind === 'user' &&
-    sender.actor.kind === 'user' &&
-    (authentication?.credentialKind === 'session' || authentication?.credentialKind === 'local');
-  if (!admin.allowed || !(person || token)) throw new StorageOperationRefusalError('forbidden');
-  return admin;
+  actor: StoragePolicyActor;
 }
 
 /** The Workspace receipt locates the entry. Its Audit fact identifies the immutable version, even after a new default. */
 function mutation<I extends Command>(
-  op: string,
+  op: Extract<SupplyPublicationOperation, `catalog.light-app-${string}`>,
   schema: z.ZodType<I>,
   id: (input: I) => string,
   prepare: (
@@ -149,6 +144,16 @@ function mutation<I extends Command>(
     now: string
   ) => { catalog: ResourceCatalogDocument; digest?: string }
 ) {
+  function admit(ctx: StorageReadContext, { input, sender, actor, caller }: SupplyWrite<I>) {
+    return authorizeSupplyPublicationInTx(ctx, {
+      operation: op,
+      actor,
+      sender,
+      caller,
+      requestId: input.requestId,
+      key: supplyCatalogConfigKey({ kind: 'workspace', workspaceId: input.workspaceId }),
+    });
+  }
   function event(tx: StorageReadTx, input: I) {
     return tx.get<{ resource: string; revision: number }>(
       'SELECT resource,resource_revision AS revision FROM audit_events WHERE workspace_id=? AND request_id=? AND action=?',
@@ -161,16 +166,15 @@ function mutation<I extends Command>(
     kind: 'write',
     op,
     families: ['workspace'],
+    readsCore: true,
     bindSubject: workspaceSubject,
-    authorize: authorizeSupply,
+    authorize: admit,
+    beforeCommit: recheckSupplyPublication,
     validateInput: (value: unknown): SupplyWrite<I> => {
-      const parsed = z
-        .object({ delegatedCredentialId: AccessTokenIdSchema.nullable() })
-        .passthrough()
-        .safeParse(value);
+      const parsed = z.object({ actor: StoragePolicyActorSchema }).passthrough().safeParse(value);
       if (!parsed.success) throw new StorageOperationRefusalError('forbidden');
-      const { delegatedCredentialId, ...request } = parsed.data;
-      return { ...parseWrite(schema, request), delegatedCredentialId };
+      const { actor, ...request } = parsed.data;
+      return { ...parseWrite(schema, request), actor };
     },
     validateOutput: (value: unknown) => published.parse(value),
     receipt: {
@@ -183,7 +187,7 @@ function mutation<I extends Command>(
         responseKind: 'light_app_definition',
         responseId: id(input),
       }),
-      authorizeReplay: authorizeSupply,
+      authorizeReplay: admit,
       checkPriorEffectOnMiss: (tx: StorageReadTx, { input }: Write<I>) => {
         // The event proves the change. It keeps a digest of the result, not what was asked.
         if (event(tx, input)) return 'key-used';
@@ -199,7 +203,13 @@ function mutation<I extends Command>(
         const prefix = `light-app-definition:${id(input)}`;
         if (
           !row ||
-          row.revision !== input.expectedRevision + 1 ||
+          row.revision !==
+            reviewedSupplyHistoryInTx(
+              tx,
+              { kind: 'workspace', workspaceId: input.workspaceId },
+              input.expectedReadSet
+            ).ordinal +
+              1 ||
           !(row.resource === prefix || row.resource.startsWith(`${prefix}:sha256:`))
         )
           throw new StorageOperationRefusalError('recovery_required');
@@ -213,8 +223,9 @@ function mutation<I extends Command>(
     handler: (ctx: StorageWriteContext, { input, sender }: Write<I>) => {
       const dataRoot = root(ctx);
       assertLightAppRootWriteAdmitted(ctx.readTx, dataRoot, `${op}-root-authority`, 'handler');
-      const { workspaceId, requestId, expectedRevision } = input;
+      const { workspaceId, requestId } = input;
       const owner = { kind: 'workspace' as const, workspaceId };
+      const reviewed = supplyReadSetInTx(ctx, owner);
       const current = catalogCall(() => readSupplyCatalogDocumentInTx(ctx.readTx, owner));
       const candidate = catalogCall(() =>
         prepare({ ...input, dataRoot, catalog: current }, sender, ctx.now)
@@ -227,7 +238,7 @@ function mutation<I extends Command>(
         category: 'command',
         action: op,
         resource,
-        resourceRevision: expectedRevision + 1,
+        resourceRevision: current.revision + 1,
         outcome: 'succeeded',
         summary: 'Changed the Light App definition catalog.',
         now: new Date(ctx.now),
@@ -235,14 +246,15 @@ function mutation<I extends Command>(
       catalogCall(() =>
         publishSupplyCatalogDocumentInTx(ctx.tx, {
           owner,
-          expectedRevision,
+          expectedReadSet: input.expectedReadSet,
+          targetGeneration: reviewed.targetGeneration,
+          resolvedDependencies: reviewed.dependencies,
           document: candidate.catalog,
           proposer: sender.actor,
           reason: op,
           decisionId: auditEvent.id,
           auditEventId: auditEvent.id,
           publishedAt: ctx.now,
-          targetGeneration: String(ctx.generation ?? 0),
           requestKey: `${op}:${requestId}`,
           inputHash: sha256CanonicalJson({ input, execution: executionIdentity(sender) }),
         })
@@ -256,19 +268,30 @@ export const definitionOperations = defineOwnerStorageOperations('Light Apps', {
   list: read(
     'catalog.light-app-list',
     z.strictObject(workspace),
-    z.strictObject({ revision, entries: z.array(LightAppDefinitionEntryRecordSchema) }),
-    listWorkspaceLightAppDefinitions
+    z.strictObject({
+      revision,
+      readSet: ConfigReadSetSchema,
+      entries: z.array(LightAppDefinitionEntryRecordSchema),
+    }),
+    (input, ctx) => ({
+      ...listWorkspaceLightAppDefinitions(input),
+      readSet: supplyReadSetInTx(ctx, { kind: 'workspace', workspaceId: input.workspaceId }),
+    })
   ),
   read: read(
     'catalog.light-app-read',
     z.strictObject(entry),
     z.strictObject({
       revision,
+      readSet: ConfigReadSetSchema,
       entry: LightAppDefinitionEntryRecordSchema,
       versions: z.array(LightAppDefinitionVersionRecordSchema),
       pin: LightAppDefinitionPinRecordSchema.nullable(),
     }),
-    readWorkspaceLightAppDefinition
+    (input, ctx) => ({
+      ...readWorkspaceLightAppDefinition(input),
+      readSet: supplyReadSetInTx(ctx, { kind: 'workspace', workspaceId: input.workspaceId }),
+    })
   ),
   export: read(
     'catalog.light-app-export',
@@ -304,6 +327,7 @@ export const definitionOperations = defineOwnerStorageOperations('Light Apps', {
   history: mutation(
     'catalog.light-app-history-import',
     z.strictObject({
+      ...workspace,
       ...command,
       entryId: ResourceCatalogIdSchema.optional(),
       export: DefinitionExportSchema,

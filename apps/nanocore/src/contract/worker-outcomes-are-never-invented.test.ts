@@ -1,14 +1,20 @@
 // openkit-test-platform: posix
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { type Core, disposeCores, ok, startCore } from '../test-support/core-process.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  type Core,
+  disposeCores,
+  MOVABLE_CLOCK,
+  ok,
+  startCore,
+} from '../test-support/core-process.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   CANCELLED,
   completeTurn,
   endOfTask,
   eventually,
+  type HarnessCommand,
   holdAnswer,
-  type OutsideHost,
   openWorkers,
   readTask,
   seedWorkers,
@@ -18,6 +24,7 @@ import {
   workerTurn,
 } from '../test-support/outside-host.js';
 import { released } from '../test-support/worker-files.js';
+import { sharedWorkers } from '../test-support/worker-tools.js';
 
 const ANSWER = 'The answer of the Worker';
 
@@ -35,7 +42,24 @@ afterAll(async () => {
 });
 
 const running = (turn: WorkerTurn) => turn.start();
-const moment = (ms = 3000) => new Promise((resolve) => setTimeout(resolve, ms));
+const answering = async (turn: WorkerTurn) => {
+  await turn.start();
+  turn.say(ANSWER);
+  await turn.finish();
+};
+
+const { opened, run, endWithCase } = sharedWorkers(
+  () => seed,
+  (from) => openWorkers(from, undefined, MOVABLE_CLOCK)
+);
+/** The owner gives the shared deployment a Task, whose Worker ends with the case. */
+const startHere = async () => {
+  const { workspaceId, owner } = seed.team;
+  const { core, host } = opened();
+  const task = await startTask(core, workspaceId, owner);
+  endWithCase(task, owner);
+  return { core, host, task, owner };
+};
 
 /** The answers that a person reads in one Turn. */
 const answers = (turn: { items: { type: string; text?: string }[] }) =>
@@ -44,14 +68,8 @@ const answers = (turn: { items: { type: string; text?: string }[] }) =>
 describe('the end that a person sees of a Worker Turn', () => {
   it('stays completed with its answer, also when an interrupt comes too late', async () => {
     // A-FLT-59, A-STO-44
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    host.worker = async (turn) => {
-      await turn.start();
-      turn.say(ANSWER);
-      await turn.finish();
-    };
-    const task = await startTask(core, workspaceId, owner);
+    opened().host.worker = answering;
+    const { core, host, task, owner } = await startHere();
     const turn = await endOfTask(core, host, task, owner);
     expect(turn).toMatchObject({ status: 'completed', error: null });
     expect(answers(turn)).toEqual([ANSWER]);
@@ -63,65 +81,52 @@ describe('the end that a person sees of a Worker Turn', () => {
 
   it('is a failure when Core cannot read what the Worker left', async () => {
     // A-FLT-59, A-FLT-87
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    host.exported = (path, turn) =>
-      path.endsWith('events.jsonl') ? Buffer.from('not a transcript\n') : turn.transcript(path);
-    const task = await startTask(core, workspaceId, owner);
+    Object.assign(opened().host, {
+      worker: completeTurn,
+      exported: (path: string, turn: WorkerTurn) =>
+        path.endsWith('events.jsonl') ? Buffer.from('not a transcript\n') : turn.transcript(path),
+    });
+    const { core, host, task, owner } = await startHere();
     expect(await endOfTask(core, host, task, owner)).toMatchObject({
       status: 'failed',
-      error: { code: expect.any(String), message: expect.any(String) },
+      error: { code: 'worker_transcript_invalid' },
     });
   });
 
   it('is not completed when the record of its work did not arrive', async () => {
     // A-FLT-87, A-STO-44
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    let missing = 0;
-    host.exported = () => {
-      missing += 1;
-      return null;
-    };
-    const task = await startTask(core, workspaceId, owner);
-    await eventually('the collection', async () => missing || undefined, host);
-    await moment();
-    expect((await readTask(core, task, owner)).status).not.toBe('completed');
+    Object.assign(opened().host, { worker: completeTurn, exported: () => null });
+    const { core, host, task, owner } = await startHere();
+    expect(await endOfTask(core, host, task, owner)).toMatchObject({
+      status: 'failed',
+      error: { code: 'worker_transcript_missing' },
+    });
   });
 
   it('names the part that could not be collected, and keeps the answer that arrived', async () => {
     // A-FLT-87, A-STO-44
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    host.collected = (mode) => (mode === 'capture' ? { outcome: 'effect_failed' } : undefined);
-    host.worker = async (turn) => {
-      await turn.start();
-      turn.say(ANSWER);
-      await turn.finish();
-    };
-    const task = await startTask(core, workspaceId, owner);
-    const turn = await eventually(
-      'a report of the missing part',
-      async () => {
-        const seen = await readTask(core, task, owner);
-        return seen.error ? seen : undefined;
-      },
-      host
-    );
-    expect(turn.error).toMatchObject({ code: expect.any(String), message: expect.any(String) });
-    expect(turn.status).not.toBe('completed');
+    opened().host.worker = answering;
+    opened().host.collected = (mode) =>
+      mode === 'capture' ? { outcome: 'effect_failed' } : undefined;
+    const { core, host, task, owner } = await startHere();
+    const turn = await endOfTask(core, host, task, owner);
+    expect(turn).toMatchObject({
+      status: 'failed',
+      error: { code: 'workspace_collection_failed' },
+    });
     expect(answers(turn)).toEqual([ANSWER]);
   });
 
   it('stays open while the connection to the Host is broken, and is the real one afterwards', async () => {
     // A-FLT-59, A-FLT-60
     const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
+    const { core, host } = await openWorkers(seed, undefined, MOVABLE_CLOCK);
     host.worker = running;
     const task = await startTask(core, workspaceId, owner);
     const worker = await workerTurn(host, task);
     await host.disconnect();
-    await moment();
+    // Core gives a Host up one minute after its last call.
+    await core.passTime(45_000);
     expect(await readTask(core, task, owner)).toMatchObject({ status: 'running', error: null });
 
     await host.connect();
@@ -135,11 +140,7 @@ describe('the end that a person sees of a Worker Turn', () => {
 
   it('is an interruption only after the Worker confirmed that it stopped', async () => {
     // A-FLT-59
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    host.worker = running;
-    const task = await startTask(core, workspaceId, owner);
-    const worker = await workerTurn(host, task);
+    const { core, host, task, owner, worker } = await run();
     await eventually('the first report', async () =>
       (await readTask(core, task, owner)).status === 'running' ? true : undefined
     );
@@ -158,13 +159,14 @@ describe('the end that a person sees of a Worker Turn', () => {
 
   it('is a cancellation without any work when a person stops it before the Worker got its start', async () => {
     // A-FLT-59
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    const { asked, letGo } = holdAnswer(host, 'session.open');
-    const task = await startTask(core, workspaceId, owner);
-    await asked;
-    ok(await core.call('turn.interrupt', { ...task }, owner.session));
-    letGo();
+    const { asked, letGo } = holdAnswer(opened().host, 'session.open');
+    const { core, host, task, owner } = await startHere();
+    try {
+      await asked;
+      ok(await core.call('turn.interrupt', { ...task }, owner.session));
+    } finally {
+      letGo();
+    }
     expect(await endOfTask(core, host, task, owner)).toMatchObject({
       ...{ status: 'cancelled', error: null },
     });
@@ -180,29 +182,93 @@ describe('the end that a person sees of a Worker Turn', () => {
     'comes in the time that a stop has, also when the Worker never says %s',
     async (_, silentAbout) => {
       // A-FLT-59
-      const { workspaceId, owner } = seed.team;
-      const { core, host } = await openWorkers(seed);
-      host.worker = running;
-      const { asked, letGo } = holdAnswer(host, silentAbout);
-      const task = await startTask(core, workspaceId, owner);
-      if (silentAbout === 'turn.steer') {
-        await workerTurn(host, task);
-        const instruction = { ...task, input: 'Look at the tests.' };
-        await eventually('the instruction at the Worker', async () => {
-          const isSent = host.commands.some(({ operation }) => operation === silentAbout);
-          // A Worker that is not ready yet refuses, and an instruction under way makes this call wait.
-          if (!isSent) void core.call('task.steer', instruction, owner.session).catch(() => {});
-          return isSent || undefined;
+      opened().host.worker = running;
+      const { asked, letGo } = holdAnswer(opened().host, silentAbout);
+      const { core, host, task, owner } = await startHere();
+      try {
+        if (silentAbout === 'turn.steer') {
+          await workerTurn(host, task);
+          const instruction = { ...task, input: 'Look at the tests.' };
+          // A Worker that is not ready yet refuses. The call that reaches it waits for its answer.
+          await eventually('the instruction at the Worker', () => {
+            const refused = core.call('task.steer', instruction, owner.session);
+            return Promise.race([asked.then(() => true), refused.then(() => undefined)]);
+          });
+        }
+        await asked;
+        ok(await core.call('turn.interrupt', { ...task }, owner.session));
+        // A stop has 30 seconds.
+        await core.passTime(31_000);
+        // Nobody knows what this Worker did, so the end names the time that ran out and no confirmed stop.
+        expect(await endOfTask(core, host, task, owner)).toMatchObject({
+          ...{ status: 'interrupted', error: { code: 'worker_deadline_exceeded' } },
         });
+      } finally {
+        letGo();
       }
-      await asked;
-      ok(await core.call('turn.interrupt', { ...task }, owner.session));
-      // Nobody knows what this Worker did, so the end names the time that ran out and no confirmed stop.
-      expect(await endOfTask(core, host, task, owner)).toMatchObject({
-        ...{ status: 'interrupted', error: { code: 'worker_deadline_exceeded' } },
-      });
-      letGo();
       await released(core, seed);
+    }
+  );
+
+  it.each([
+    ['its start', 'turn.start'],
+    ['an instruction', 'turn.steer'],
+  ])(
+    'comes soon after a person stops a Worker, also when %s was lost on its way to it',
+    async (_, operation) => {
+      // A-FLT-59
+      const { host } = opened();
+      host.worker = running;
+      let isStopped = false;
+      const lost = new Promise<HarnessCommand & { before: number }>((resolve) => {
+        host.loses = (command) => {
+          if (isStopped || command.operation !== operation) return false;
+          resolve({ ...command, before: host.commands.length });
+          return true;
+        };
+      });
+      const { core, task, owner } = await startHere();
+      try {
+        if (operation === 'turn.steer') {
+          await workerTurn(host, task);
+          const instruction = { ...task, input: 'Look at the tests.' };
+          // A Worker that is not ready yet refuses. The call for the lost instruction waits for its result.
+          await eventually('the lost instruction', () => {
+            const refused = core.call('task.steer', instruction, owner.session);
+            return Promise.race([lost.then(() => true), refused.then(() => undefined)]);
+          });
+        }
+        const { before, harnessInstanceId, sequence, body } = await lost;
+        ok(await core.call('turn.interrupt', { ...task }, owner.session));
+        isStopped = true;
+        // A Harness takes a stop only for its own session, and an interrupt only for the Turn that it runs.
+        const { launchId, harnessHandleId, leaseId } = body;
+        const session = { launchId, harnessHandleId };
+        // A Turn that never began has nothing to interrupt, so Core may close its session at once.
+        const stops: Record<string, object> = {
+          'turn.interrupt': { ...session, leaseId, turnId: task.turnId },
+          'session.close': session,
+        };
+        const later = () => host.commands.slice(before);
+        // A stop has 30 seconds, and the clock does not move here. A stop that waits for that end is too late.
+        const stop = await vi.waitUntil(() => later().find((command) => stops[command.operation]), {
+          timeout: 20_000,
+          interval: 50,
+        });
+        expect(stop).toMatchObject({ harnessInstanceId, body: stops[stop.operation] });
+        for (const turn of host.turns) await turn.finish(CANCELLED);
+        // A lost start may count as never begun or as unknown. Neither is a failure or a success.
+        const { status } = await endOfTask(core, host, task, owner);
+        expect(['cancelled', 'interrupted']).toContain(status);
+        await released(core, seed);
+        // A Harness takes only the next number, and the lost command used none.
+        expect(later().map((command) => [command.harnessInstanceId, command.sequence])).toEqual(
+          later().map((_command, index) => [harnessInstanceId, sequence + index])
+        );
+        expect(later().map((command) => command.operation)).not.toContain(operation);
+      } finally {
+        isStopped = true;
+      }
     }
   );
 
@@ -251,10 +317,11 @@ describe('the files a Host sends for a Worker', () => {
     ['omits whether those files are still changing', { outcome: 'no_new_head' }],
     ['names that with text', { outcome: 'no_new_head', unstable: 'false' }],
   ])('are not taken when the Host %s', async (_how, report) => {
-    const { workspaceId, owner } = seed.team;
-    const { core, host } = await openWorkers(seed);
-    host.collected = (mode) => (mode === 'capture' ? report : undefined);
-    const task = await startTask(core, workspaceId, owner);
+    Object.assign(opened().host, {
+      worker: completeTurn,
+      collected: (mode: string) => (mode === 'capture' ? report : undefined),
+    });
+    const { core, host, task, owner } = await startHere();
     expect(await endOfTask(core, host, task, owner)).toMatchObject({
       status: 'failed',
       error: { code: 'workspace_collection_failed' },
@@ -266,8 +333,6 @@ describe('the files a Host sends for a Worker', () => {
         summary: expect.stringContaining('the Host could not read or send them'),
       }),
     ]);
-    await host.disconnect();
-    await core.stop();
   });
 
   it.each([true, false])(
@@ -363,7 +428,8 @@ describe('a Worker Task after a crash of Core', () => {
       );
       expect(retry.status).toBe(person === outsider ? 403 : 409);
     }
-    await moment();
+    // Core is done with the lost Worker, and no other one came.
+    await released(next, seed);
     expect(host.failure).toBeUndefined();
     expect(host.turns).toHaveLength(1);
     expect(await readTask(next, task, owner)).toEqual(turn);
@@ -380,7 +446,8 @@ describe('a Worker Task after a crash of Core', () => {
     const next = await startCore({ dataRoot: core.dataRoot, mode: 'server', identified: true });
     await host.connect();
     expect(await endOfTask(next, host, task, owner)).toMatchObject({ status: 'completed' });
-    await moment();
+    await released(next, seed);
+    expect(host.commands.filter(({ operation }) => operation === 'turn.start')).toHaveLength(1);
     expect(host.turns).toHaveLength(1);
   });
 });

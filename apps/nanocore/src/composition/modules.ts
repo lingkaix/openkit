@@ -70,6 +70,7 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
   execution.bindTurnInterruptAdmission((input, context, options) =>
     admission.interrupt(input, context, options)
   );
+  const channels = createChannelsModule(services);
   const history = createHistoryModule(
     services,
     execution.readTurnFacts,
@@ -79,7 +80,8 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     admission,
     () => [...steerDeliveries.keys()],
     execution.turnExecution.startWait,
-    execution.readTurnSandboxDrain
+    execution.readTurnSandboxDrain,
+    channels.readWorkspaceConnectedChannels
   );
   const goals = createGoalsModule(
     services,
@@ -88,7 +90,6 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
     admission,
     execution.bindGoalScan
   );
-  const channels = createChannelsModule(services);
   const owners: readonly CoreModule[] = [
     // Hydrate standing S2 configuration once before any recovery consumer (Workspace, Gateway,
     // Execution, Channels, Assistant). Config has no start/stop hooks, so start and reverse-stop
@@ -141,7 +142,11 @@ export function createModules(services: CoreServices): readonly CoreModule[] {
         ),
       extensionKeys: channels.keys,
     }),
-    createWorkspaceModule(services),
+    createWorkspaceModule(
+      services,
+      channels.readWorkspaceConnectedChannels,
+      execution.workspaceArchive
+    ),
     createPolicyModule(services, configurationRevisions),
     gateway,
     createVaultModule(services, gateway, execution),

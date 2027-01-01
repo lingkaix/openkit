@@ -7,6 +7,7 @@ export {
   coreStorageTarget,
   disableCanonicalUserOffMain,
   isCanonicalUserActiveOffMain,
+  lookupActiveDisplayNamesOffMain,
   lookupCanonicalUserOffMain,
   readCoreAuthorityOffMain,
   readWorkspaceMembershipOffMain,

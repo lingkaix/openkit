@@ -1,30 +1,26 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { type ReactNode, useCallback, useMemo, useSyncExternalStore } from 'react';
+import { hashKey, useQueryClient } from '@tanstack/react-query';
+import { type ReactNode, useCallback, useEffect, useMemo, useSyncExternalStore } from 'react';
 import { useLocation, useParams } from 'react-router-dom';
+import { ChangeStatus } from '../../../app/ChangeStatus';
 import { useCoreClient } from '../../../app/core-client';
+import { changeKey, held, threadHome, useSentChanges } from '../../../app/sent-change';
 import {
   type SteerController,
   SteerControllerProvider,
-  type SteerReplay,
+  type SteerNote,
 } from '../../../primitives/steer-context';
 import {
   chatKeys,
+  refreshActiveTimeline,
   useConversationTargets,
   useCurrentWorkspaceId,
   useThreadDashboard,
 } from '../data';
 import { getDisplayedTimeline, subscribeDisplayedTimeline } from './displayed-timeline';
-import {
-  classifySteerError,
-  composerLiveMode,
-  receiptCoversRequest,
-  type SteerFailureView,
-  steerErrorCode,
-  steerReasonSentence,
-  steerReceiptsFromWindows,
-} from './steer';
+import { composerDraftKey } from './draft-undo';
+import { composerLiveMode, steerReceiptsFromWindows } from './steer';
 import { timelineReadAvailable, useTimelineWindow } from './use-timeline-window';
-import { anchorFromSearch } from './window';
+import { anchorFromSearch, timelineKey } from './window';
 
 /**
  * Supplies steer mode and receipt state for the open thread.
@@ -42,7 +38,8 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
   const runningTurn = dashboard.data?.turns.findLast((turn) => turn.status === 'running') ?? null;
   const waiting = dashboard.data?.turns.some((turn) => turn.status === 'pending') ?? false;
   const anchor = anchorFromSearch(location.search);
-  const anchorKey = JSON.stringify(anchor);
+  const key = timelineKey(routeWorkspaceId, threadId, anchor);
+  const keyHash = hashKey(key);
   const timeline = useTimelineWindow({
     workspaceId: ownerId,
     threadId,
@@ -70,20 +67,11 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
           if (event.type !== 'added' && event.type !== 'updated' && event.type !== 'removed') {
             return;
           }
-          const key = event.query.queryKey;
-          if (
-            key[0] !== 'thread-timeline' ||
-            key[1] !== routeWorkspaceId ||
-            key[2] !== threadId ||
-            JSON.stringify(key[3]) !== anchorKey
-          ) {
-            return;
-          }
-          onChange();
+          if (event.query.queryHash === keyHash) onChange();
         }),
-      [anchorKey, queryClient, routeWorkspaceId, threadId]
+      [keyHash, queryClient]
     ),
-    () => queryClient.getQueryData(['thread-timeline', routeWorkspaceId, threadId, anchor]) ?? null,
+    () => queryClient.getQueryData(key) ?? null,
     () => null
   );
   const current =
@@ -94,57 +82,75 @@ export function SteerProvider({ mode, children }: { mode: 'chat' | 'task'; child
     runningTurnId: runningTurn?.id ?? null,
     targets: targets.data?.targets,
   });
-  const mutation = useMutation({
-    mutationKey: ['task', 'steer', ownerId, threadId] as const,
-    mutationFn: async (replay: SteerReplay) => {
-      if (!ownerId) throw new Error('Workspace is unavailable.');
-      return client.operations['task.steer']({
-        workspaceId: ownerId,
-        threadId,
-        turnId: replay.turnId,
-        requestId: replay.requestId,
-        input: replay.text,
-      });
-    },
-    onSettled: () => {
-      if (!ownerId) return;
-      void queryClient.invalidateQueries({
-        queryKey: ['thread-timeline', ownerId, threadId],
-      });
-      void queryClient.invalidateQueries({ queryKey: chatKeys.items(ownerId, threadId) });
-      void queryClient.invalidateQueries({ queryKey: chatKeys.dashboard(ownerId, threadId) });
-    },
-  });
-  const recorded = receiptCoversRequest(receipts, mutation.variables?.requestId);
-  const failure: SteerFailureView | null =
-    mutation.isError && mutation.variables && !recorded
-      ? {
-          kind: classifySteerError(mutation.error),
-          reason: steerReasonSentence(steerErrorCode(mutation.error)),
-          replay: mutation.variables,
-        }
-      : null;
-  const submit = useCallback(
-    (replay: SteerReplay) => {
-      if (mutation.isPending) return Promise.reject(new Error('A steer attempt is already open.'));
-      return mutation.mutateAsync(replay);
-    },
-    [mutation.isPending, mutation.mutateAsync]
-  );
-  const replay = useCallback(
-    (target: SteerReplay) => {
-      if (mutation.isPending) return;
-      mutation.mutate(target);
-    },
-    [mutation.isPending, mutation.mutate]
-  );
   const receipt = useCallback((itemId: string) => receipts.get(itemId) ?? null, [receipts]);
+  const changes = useSentChanges(client);
+  const draftKey = composerDraftKey(ownerId ?? '', threadId);
+  const sent = changes.get(draftKey);
+  const home = threadHome(ownerId ?? '', threadId);
+  const snapshots = changes.read();
+  useEffect(() => {
+    for (const sent of snapshots) {
+      if (sent.operation !== 'task.steer' || sent.home !== home || !held(sent)) continue;
+      for (const receipt of receipts.values()) {
+        if (receipt.requestId === sent.requestId)
+          changes.receipt(
+            sent.key,
+            receipt.requestId,
+            receipt.state,
+            receipt.turnId,
+            receipt.reason ?? undefined
+          );
+      }
+    }
+  }, [receipts, changes, home, snapshots]);
+  function look() {
+    if (!ownerId) return;
+    for (const queryKey of [
+      timelineKey(ownerId, threadId),
+      chatKeys.items(ownerId, threadId),
+      chatKeys.dashboard(ownerId, threadId),
+    ])
+      void queryClient.invalidateQueries({ queryKey });
+  }
+  async function submit(note: SteerNote, key = draftKey) {
+    if (!ownerId || live?.mode !== 'steer' || live.turnId !== note.turnId) return false;
+    const result = await changes.send({
+      key,
+      home,
+      operation: 'task.steer',
+      words: 'the Worker received your note',
+      context: key === draftKey ? { draft: { input: note.text } } : undefined,
+      input: { workspaceId: ownerId, threadId, turnId: note.turnId, input: note.text },
+      settled: look,
+    });
+    return result?.phase === 'confirmed';
+  }
   const value: SteerController = {
-    live,
-    pending: (mutation.isPending || mutation.isSuccess) && !recorded,
-    failure,
     submit,
-    replay,
+    retryFor: (original) => {
+      const key = changeKey('steer-retry', home, original.requestId);
+      const state = changes.get(key);
+      const active = live?.mode === 'steer' && live.turnId === original.turnId;
+      return {
+        send:
+          active && !held(state) && state?.phase !== 'confirmed'
+            ? (note) => void submit(note, key)
+            : undefined,
+        status: state && (
+          <ChangeStatus
+            changes={changes}
+            state={state}
+            allowRepeat={active}
+            refresh={
+              ownerId ? () => refreshActiveTimeline(queryClient, ownerId, threadId) : undefined
+            }
+          />
+        ),
+      };
+    },
+    look,
+    pending: sent?.operation === 'task.steer' && sent.phase === 'sending',
+    live,
     receipt,
   };
   return <SteerControllerProvider value={value}>{children}</SteerControllerProvider>;

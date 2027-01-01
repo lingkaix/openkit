@@ -1,13 +1,17 @@
 // openkit-test-platform: posix
-import { existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
+import { cpSync, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EMPTY_RESOURCE_CATALOG } from '@openkit/config-schema';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { shutdownCoreStorageClient } from '../storage/core-write-entry.js';
+import {
+  publishStoppedWorkspaceCatalog,
+  readStoppedWorkspaceCatalog,
+} from '../test-support/stopped-supply-catalog.js';
+import { createLocalWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import {
   importWorkspaceSkill,
-  loadWorkspaceResourceCatalog,
-  publishWorkspaceResourceCatalog,
   readWorkspaceSkillSnapshot,
   skillSnapshotPath,
 } from './resource-catalog.js';
@@ -35,6 +39,22 @@ vi.mock('node:fs', async (importOriginal) => {
   };
 });
 
+let template: { dataRoot: string; workspaceId: string; userId: `usr_${string}` };
+
+beforeAll(async () => {
+  const created = await createLocalWorkspaceFixture();
+  await shutdownCoreStorageClient(created.dataRoot);
+  template = {
+    dataRoot: created.dataRoot,
+    workspaceId: created.workspaceId,
+    userId: created.memberIds[0]! as `usr_${string}`,
+  };
+});
+
+afterAll(() => {
+  if (template) rmSync(template.dataRoot, { recursive: true, force: true });
+});
+
 const roots: string[] = [];
 afterEach(() => {
   io.failWrite = false;
@@ -43,16 +63,23 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
+const readWorkspaceCatalog = readStoppedWorkspaceCatalog;
+const publishWorkspaceCatalog = (
+  dataRoot: string,
+  workspaceId: string,
+  document: Parameters<typeof publishStoppedWorkspaceCatalog>[0]['document']
+) => publishStoppedWorkspaceCatalog({ dataRoot, workspaceId, userId: template.userId, document });
+
 /** Uses the catalog owners to admit authority and a complete bounded Skill tree. */
 function fixture() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-catalog-physical-'));
+  cpSync(template.dataRoot, dataRoot, { recursive: true });
   roots.push(dataRoot);
-  const workspaceId = 'ws_00000000-0000-7000-8000-000000000001';
-  publishWorkspaceResourceCatalog({
-    catalog: EMPTY_RESOURCE_CATALOG,
-    dataRoot,
-    expectedRevision: 0,
-    workspaceId,
+  const workspaceId = template.workspaceId;
+  publishWorkspaceCatalog(dataRoot, workspaceId, {
+    ...EMPTY_RESOURCE_CATALOG,
+    scope: 'workspace',
+    revision: 1,
   });
   const header =
     '---\nname: physical\ndescription: Preserve exact retained bytes.\n---\n# Physical\n';
@@ -83,17 +110,21 @@ function fixture() {
     workspaceId,
     header,
     script,
-    publish: () =>
-      importWorkspaceSkill({
+    publish: () => {
+      const imported = importWorkspaceSkill({
         activate: true,
+        baseCatalog: readWorkspaceCatalog(dataRoot, workspaceId),
         createdAt: '2026-09-08T00:00:00.000Z',
         dataRoot,
         displayName: 'Physical',
         expectedRevision: 1,
-        producer: { id: 'usr_00000000-0000-7000-8000-000000000001', kind: 'user' },
+        producer: { id: template.userId, kind: 'user' },
         tree,
         workspaceId,
-      }),
+      });
+      const catalog = publishWorkspaceCatalog(dataRoot, workspaceId, imported.catalog);
+      return { ...imported, catalog };
+    },
   };
 }
 
@@ -102,6 +133,7 @@ describe('catalog physical snapshot publication', () => {
     const f = fixture();
     const { version } = f.publish();
     const snapshot = readWorkspaceSkillSnapshot({
+      catalog: readWorkspaceCatalog(f.dataRoot, f.workspaceId),
       dataRoot: f.dataRoot,
       workspaceId: f.workspaceId,
       entryId: version.entryId,
@@ -140,6 +172,6 @@ describe('catalog physical snapshot publication', () => {
     expect(io.staged).not.toBe('');
     expect(existsSync(io.staged)).toBe(false);
     expect(existsSync(io.target)).toBe(false);
-    expect(loadWorkspaceResourceCatalog(f.dataRoot, f.workspaceId).skills.versions).toEqual([]);
+    expect(readWorkspaceCatalog(f.dataRoot, f.workspaceId).skills.versions).toEqual([]);
   });
 });

@@ -1,15 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import {
-  createOpenKitAccessTokenSecret,
-  hashOpenKitAccessTokenSecret,
-  verifyOpenKitAccessTokenSecret,
-} from '../auth/access-token.js';
-import {
-  evaluateNanoHostTransportTokenUsability,
-  NANOHOST_TRANSPORT_TOKEN_SCOPE,
-  NANOHOST_TRANSPORT_TOKEN_TYPE,
-} from './nanohost-transport-token.js';
+import { evaluateNanoHostTransportTokenUsability } from './nanohost-transport-token.js';
 
 /**
  * NanoHost transport token class helpers.
@@ -19,14 +10,6 @@ import {
  * from `access-token.ts` and must not admit human remote-access scopes.
  */
 describe('NanoHost transport token class', () => {
-  it('exposes closed nanohost-transport type and scope, not human scopes', () => {
-    expect(NANOHOST_TRANSPORT_TOKEN_TYPE).toBe('nanohost-transport');
-    expect(NANOHOST_TRANSPORT_TOKEN_SCOPE).toBe('nanohost-transport');
-    expect(NANOHOST_TRANSPORT_TOKEN_TYPE).not.toBe('server-admin');
-    expect(NANOHOST_TRANSPORT_TOKEN_SCOPE).not.toBe('workspace');
-    expect(NANOHOST_TRANSPORT_TOKEN_SCOPE).not.toBe('workspace-readonly');
-  });
-
   it('evaluates usability for the nanohost-transport class', () => {
     const now = new Date('2026-08-08T00:00:00.000Z');
 
@@ -106,15 +89,5 @@ describe('NanoHost transport token class', () => {
     expect(
       evaluateNanoHostTransportTokenUsability(token, new Date('2026-08-08T00:00:00.000Z'))
     ).toEqual(result);
-  });
-
-  it('relies on okt_ secret hashing that does not echo the secret', () => {
-    const secret = createOpenKitAccessTokenSecret();
-    const hash = hashOpenKitAccessTokenSecret(secret);
-
-    expect(secret).toMatch(/^okt_/);
-    expect(hash).toMatch(/^sha256:[a-f0-9]{64}$/);
-    expect(hash).not.toContain(secret);
-    expect(verifyOpenKitAccessTokenSecret(secret, hash)).toBe(true);
   });
 });

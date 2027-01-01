@@ -83,7 +83,6 @@ export function installBrowserProbe(scope: { workspaceId: string; threadId: stri
       typeof p.measureOpening === 'boolean' &&
       typeof p.readOnly === 'boolean' &&
       typeof p.mode === 'string' &&
-      typeof p.lens === 'string' &&
       typeof p.anchor === 'object' &&
       p.anchor !== null
     );
@@ -98,17 +97,17 @@ export function installBrowserProbe(scope: { workspaceId: string; threadId: stri
       const at = performance.now();
       roots.push(at);
       const candidates = new Set<Fiber>();
-      let scopedLens = false;
+      let scopedTimeline = false;
       const walk = (f: Fiber | undefined) => {
         if (!f) return;
-        if (f.memoizedProps?.['data-timeline-lens'] != null) {
+        if (String(f.memoizedProps?.className).startsWith('ok-timeline ')) {
           let ancestor = f.return;
           while (ancestor) {
             if (
               ancestor.memoizedProps?.workspaceId === scope.workspaceId &&
               ancestor.memoizedProps.threadId === scope.threadId
             )
-              scopedLens = true;
+              scopedTimeline = true;
             if (isOwner(ancestor)) candidates.add(ancestor);
             ancestor = ancestor.return;
           }
@@ -118,7 +117,7 @@ export function installBrowserProbe(scope: { workspaceId: string; threadId: stri
       };
       walk(root.current);
       if (!candidates.size) {
-        if (scopedLens) ownerErrors.push('ThreadStream boundary missing');
+        if (scopedTimeline) ownerErrors.push('ThreadStream boundary missing');
         return;
       }
       ownerEvidence.push({
@@ -400,7 +399,7 @@ export function installBrowserProbe(scope: { workspaceId: string; threadId: stri
         !held ||
         !records.some((r) =>
           (r.target instanceof Element ? r.target : r.target.parentElement)?.closest(
-            '[data-timeline-lens]'
+            '[data-timeline-scroll]'
           )
         )
       )

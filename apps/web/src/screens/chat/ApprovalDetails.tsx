@@ -65,7 +65,13 @@ export function ApprovalDetails({
         <div key={field.position} className="min-w-0">
           <dt className="whitespace-pre-wrap text-xs font-bold text-fg-muted">
             {depth >= 5 ? <span className="mr-2 font-normal">Level {depth + 1}</span> : null}
-            <bdi>{fieldName(field.label)}</bdi>
+            <bdi>
+              {depth === 0 &&
+              field.label === 'action' &&
+              !effect.fields.some((f) => f.depth === 0 && f.label === 'Action')
+                ? 'Action'
+                : fieldName(field.label)}
+            </bdi>
           </dt>
           <dd>
             <ApprovalValue field={field} />

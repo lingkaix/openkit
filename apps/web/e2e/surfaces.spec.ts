@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { type Browser, expect, type Locator, type Page, test } from '@playwright/test';
 import { expectNoSeriousAxeViolations } from './_lib/axe.js';
-import { openLoadedView } from './_lib/loaded-view.js';
+import { openGallery, openLoadedView } from './_lib/loaded-view.js';
 import { type IsolatedWebStack, startIsolatedWebStack } from './_lib/servers.js';
 
 let stack: IsolatedWebStack | null = null;
@@ -29,11 +29,6 @@ async function newPage(
   return context.newPage();
 }
 
-async function openGallery(page: Page) {
-  await page.goto(`${stack!.webUrl}/settings/appearance/components`);
-  await expect(page.getByRole('heading', { level: 3, name: 'Generative UI' })).toBeVisible();
-}
-
 const style = (locator: Locator, property: string) =>
   locator.evaluate((node, name) => getComputedStyle(node).getPropertyValue(name), property);
 
@@ -53,7 +48,7 @@ for (const touch of [false, true]) {
   const scale = SCALE[touch ? 'touch' : 'desktop'];
   test(`draws the S2 surfaces at the ${touch ? 'touch' : 'desktop'} scale`, async ({ browser }) => {
     const page = await newPage(browser, touch);
-    await openGallery(page);
+    await openGallery(page, stack!.webUrl);
 
     // Dialog: S2 widths on desktop, a full-height sheet below 800px; 22/27 title at 800.
     await page.getByRole('button', { name: 'Open dialog', exact: true }).click();
@@ -160,7 +155,7 @@ test('nests no card inside another card on the main routes', async ({ browser })
 /** Motion guard: with reduced motion, transitions and animations end at once. */
 test('ends every transition at once with reduced motion', async ({ browser }) => {
   const page = await newPage(browser, false, 'reduce');
-  await openGallery(page);
+  await openGallery(page, stack!.webUrl);
   const durations = await page.evaluate(() =>
     [...document.querySelectorAll('.ok-button, .ok-switch-handle, .ok-tab, .ok-item-card')]
       .slice(0, 40)
@@ -179,7 +174,7 @@ test('ends every transition at once with reduced motion', async ({ browser }) =>
 /** axe on the Overlays, Data and Work specimens, with the dialog and the menu open. */
 test('passes axe on the surface specimens and an open dialog and menu', async ({ browser }) => {
   const page = await newPage(browser, false);
-  await openGallery(page);
+  await openGallery(page, stack!.webUrl);
   await page.getByRole('grid', { name: 'Worker readiness' }).scrollIntoViewIfNeeded();
   await expectNoSeriousAxeViolations(page, 'A5 gallery surfaces');
   await page.getByRole('button', { name: 'Open large dialog' }).click();

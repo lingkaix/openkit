@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { ActorRef, CoreOwnerModuleId } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import { type ParseError, parse, parseTree, printParseErrorCode } from 'jsonc-parser';
 import { z } from 'zod';
 import { acquireDataRootLock, DataRootLockError } from '../bootstrap/lock.js';
 import { OperationError } from '../operation-error-core.js';
@@ -24,6 +23,7 @@ import {
 import { CORE_CALLER, parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
 import { coreTarget, workspaceTarget } from '../storage/workspace-target.js';
+import { configReviewMismatch } from './config-spine-sql.js';
 
 export type { RevisionGenerationContext };
 
@@ -397,76 +397,13 @@ const RevisionScopeSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('workspace'), workspaceId: z.string().min(1) }),
 ]);
 
-/**
- * Strictly parses bounded JSONC text into an object, rejecting syntax errors and duplicate keys at
- * any nesting depth before object decoding. Comments are ignored and never decide authority.
- */
-export function parseStrictRevisionJsonc(
-  text: string,
-  maxBytes: number,
-  sourceName = 'revision JSONC'
-): Record<string, unknown> {
-  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
-    throw new OperationError(
-      'invalid_request',
-      `${sourceName} exceeds the maximum allowed size of ${maxBytes} bytes.`,
-      400
-    );
-  }
-  const errors: ParseError[] = [];
-  const tree = parseTree(text, errors, {
-    allowTrailingComma: true,
-    disallowComments: false,
-  });
-  if (errors.length > 0 || !tree || tree.type !== 'object') {
-    const detail = errors
-      .map((error) => `${printParseErrorCode(error.error)}@${error.offset}`)
-      .join(', ');
-    throw new OperationError(
-      'invalid_request',
-      `Invalid JSONC in ${sourceName}${detail ? `: ${detail}` : ''}.`,
-      400
-    );
-  }
-  const checkDuplicateKeys = (node: NonNullable<typeof tree>): void => {
-    if (node.type === 'object' && node.children) {
-      const seen = new Set<string>();
-      for (const prop of node.children) {
-        const keyNode = prop.children?.[0];
-        const valueNode = prop.children?.[1];
-        if (!keyNode || typeof keyNode.value !== 'string') {
-          throw new OperationError('invalid_request', `Malformed property in ${sourceName}.`, 400);
-        }
-        if (seen.has(keyNode.value)) {
-          throw new OperationError(
-            'invalid_request',
-            `Duplicate JSONC key "${keyNode.value}" in ${sourceName}.`,
-            400
-          );
-        }
-        seen.add(keyNode.value);
-        if (valueNode) checkDuplicateKeys(valueNode);
-      }
-    } else if (node.type === 'array' && node.children) {
-      for (const child of node.children) checkDuplicateKeys(child);
-    }
-  };
-  checkDuplicateKeys(tree);
-  const parsed = parse(text, errors, {
-    allowTrailingComma: true,
-    disallowComments: false,
-  }) as unknown;
-  if (errors.length > 0 || !parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new OperationError('invalid_request', `Invalid JSONC object in ${sourceName}.`, 400);
-  }
-  return parsed as Record<string, unknown>;
-}
-
 /** Computes the canonical review-context digest binding exact scope, base, input, and generation. */
 export function computeReviewContextDigest(input: {
   readonly kind: string;
-  readonly scope: RevisionScope;
-  readonly expectedHeadRevisionId: string;
+  readonly scope:
+    | RevisionScope
+    | { readonly kind: 'server' | 'workspace' | 'user'; readonly ownerId: string };
+  readonly expectedHeadRevisionId: string | readonly (readonly [string, string | null])[];
   readonly canonicalInput: Record<string, unknown>;
   readonly generationDigest: string;
 }): string {
@@ -1067,13 +1004,6 @@ export function createKindRevisionStorageOperations<
     handler: (ctx: StorageWriteContext, payload: PublishWritePayload): RevisionPublishResult => {
       const canonical = kind.compare.canonicalPublishInput(payload.scope, payload.input);
       const head = requireHeadRevisionInTx(kind, ctx.readTx, payload.scope);
-      if (canonical.expectedHeadRevisionId !== head.revisionId) {
-        throw new StorageOperationRefusalError('conflict', {
-          owner: kind.ownerModule,
-          check: 'revision-publish-stale-head',
-          stage: 'apply',
-        });
-      }
       const generation = readRevisionGenerationContextInTx(
         coreTxOf(ctx, payload.scope),
         kind.authority.relevantWorkspaceIdsForPublish(payload.scope, payload.input),
@@ -1086,10 +1016,18 @@ export function createKindRevisionStorageOperations<
         canonicalInput: canonical.canonicalInput,
         generationDigest: generation.generationDigest,
       });
-      if (canonical.reviewContextDigest !== reviewContextDigest) {
+      const mismatch = configReviewMismatch(
+        {
+          expectedRevision: canonical.expectedHeadRevisionId,
+          reviewContextDigest: canonical.reviewContextDigest,
+        },
+        { expectedRevision: head.revisionId, reviewContextDigest }
+      );
+      if (mismatch) {
         throw new StorageOperationRefusalError('conflict', {
           owner: kind.ownerModule,
-          check: 'revision-review-context-stale',
+          check:
+            mismatch === 'head' ? 'revision-publish-stale-head' : 'revision-review-context-stale',
           stage: 'apply',
         });
       }

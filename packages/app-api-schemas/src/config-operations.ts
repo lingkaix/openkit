@@ -6,12 +6,12 @@ import {
   ConfigActivationHorizonSchema,
   ConfigEntityKeySchema,
   ConfigKindIdSchema,
+  ConfigReadSetSchema,
   ConfigScopeKindSchema,
   ResourceDigestSchema,
 } from '@openkit/config-schema/config-identity';
 import { z } from 'zod';
-import type { OperationDefinition } from './operation-contract.js';
-import { ConfigReadSetSchema } from './runtime-config.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Located warning emitted when authored descriptive input carries an unknown additive member. */
 export const ConfigExtensionWarningSchema = z
@@ -91,10 +91,10 @@ export const ConfigReadResponseSchema = z
     key: ConfigEntityKeySchema,
     targetGeneration: ResourceDigestSchema,
     currentRevisionId: ResourceDigestSchema.nullable(),
+    readSet: ConfigReadSetSchema,
     selectedRevision: ConfigRevisionSummarySchema.nullable(),
     document: z.record(z.string(), z.unknown()).nullable(),
     providerKeyBinding: ConfigProviderKeyBindingSchema.optional(),
-    readSet: ConfigReadSetSchema.optional(),
   })
   .strict();
 
@@ -162,6 +162,8 @@ export const ConfigValidateRequestSchema = z
 export const ConfigValidateResponseSchema = z
   .object({
     valid: z.boolean(),
+    currentReadSet: ConfigReadSetSchema.optional(),
+    readSet: ConfigReadSetSchema.optional(),
     key: ConfigEntityKeySchema,
     targetGeneration: ResourceDigestSchema,
     documentDigest: ResourceDigestSchema.nullable(),
@@ -171,8 +173,6 @@ export const ConfigValidateResponseSchema = z
     widening: z.boolean(),
     nonLockoutOk: z.boolean(),
     errors: z.array(z.string().min(1)),
-    currentReadSet: ConfigReadSetSchema.optional(),
-    readSet: ConfigReadSetSchema.optional(),
   })
   .strict();
 
@@ -180,9 +180,7 @@ export const ConfigApplyRequestSchema = z
   .object({
     requestId: z.string().min(1),
     key: ConfigEntityKeySchema,
-    targetGeneration: z.string().min(1),
-    expectedRevisionId: ResourceDigestSchema.nullable(),
-    expectedReadSet: ConfigReadSetSchema.optional(),
+    expectedReadSet: ConfigReadSetSchema,
     text: z.string().nullable(),
     remove: z.boolean().default(false),
     reason: z.string().trim().min(1),
@@ -242,8 +240,6 @@ export const ConfigBundleApplyRequestSchema = z
     requestId: z.string().min(1),
     scopeKind: ConfigScopeKindSchema,
     ownerId: z.string().min(1),
-    targetGeneration: z.string().min(1),
-    expectedRevisions: z.record(z.string().min(1), ResourceDigestSchema.nullable()),
     manifest: ConfigBundleManifestV1Schema,
     files: z.record(z.string().min(1), z.string()),
     bindings: ConfigBundleTargetBindingsSchema.default({
@@ -251,6 +247,8 @@ export const ConfigBundleApplyRequestSchema = z
       principals: {},
       resources: {},
     }),
+    expectedReadSets: z.record(z.string().min(1), ConfigReadSetSchema),
+    reviewDigest: ResourceDigestSchema.optional(),
     dryRun: z.boolean().default(false),
     reason: z.string().trim().min(1),
   })
@@ -259,6 +257,7 @@ export const ConfigBundleApplyRequestSchema = z
 export const ConfigBundleApplyResponseSchema = z
   .object({
     dryRun: z.boolean(),
+    reviewDigest: ResourceDigestSchema.optional(),
     scopeKind: ConfigScopeKindSchema,
     ownerId: z.string().min(1),
     missingBindings: z.array(z.string().min(1)),
@@ -267,6 +266,7 @@ export const ConfigBundleApplyResponseSchema = z
         .object({
           key: ConfigEntityKeySchema,
           revisionId: ResourceDigestSchema.nullable(),
+          readSet: ConfigReadSetSchema,
           documentDigest: ResourceDigestSchema,
           horizons: z.array(ConfigFieldHorizonSchema),
           warnings: z.array(ConfigExtensionWarningSchema),
@@ -287,7 +287,7 @@ export const ListenerTlsRenewResponseSchema = z
 /**
  * Every operation routes through the Policy Kernel on exact `(scopeKind, ownerId, kind, instanceId)`.
  */
-export const CONFIG_OPERATION_DEFINITIONS = {
+export const CONFIG_OPERATION_DEFINITIONS = defineApiOperations({
   'config.read': {
     stability: 'release-coupled',
     description:
@@ -295,11 +295,7 @@ export const CONFIG_OPERATION_DEFINITIONS = {
     inputSchema: ConfigReadRequestSchema,
     outputSchema: ConfigReadResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'config-scope' },
     target: { kind: 'configured-runtime-target' },
-    policyOperation: 'api.call',
-    mutating: false,
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
@@ -309,11 +305,7 @@ export const CONFIG_OPERATION_DEFINITIONS = {
     inputSchema: ConfigListRequestSchema,
     outputSchema: ConfigListResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'config-scope' },
     target: { kind: 'configured-runtime-target' },
-    policyOperation: 'api.call',
-    mutating: false,
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
@@ -323,11 +315,7 @@ export const CONFIG_OPERATION_DEFINITIONS = {
     inputSchema: ConfigListRevisionsRequestSchema,
     outputSchema: ConfigListRevisionsResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'config-scope' },
     target: { kind: 'configured-runtime-target' },
-    policyOperation: 'api.call',
-    mutating: false,
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
@@ -337,11 +325,7 @@ export const CONFIG_OPERATION_DEFINITIONS = {
     inputSchema: ConfigExportRequestSchema,
     outputSchema: ConfigExportResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'server' },
     target: { kind: 'server' },
-    policyOperation: 'api.call',
-    mutating: false,
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
@@ -351,11 +335,7 @@ export const CONFIG_OPERATION_DEFINITIONS = {
     inputSchema: ConfigValidateRequestSchema,
     outputSchema: ConfigValidateResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'config-scope' },
     target: { kind: 'configured-runtime-target' },
-    policyOperation: 'api.call',
-    mutating: false,
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
@@ -365,11 +345,7 @@ export const CONFIG_OPERATION_DEFINITIONS = {
     inputSchema: ConfigApplyRequestSchema,
     outputSchema: ConfigApplyResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'config-scope' },
     target: { kind: 'configured-runtime-target' },
-    policyOperation: 'api.call',
-    mutating: true,
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     inputSensitivity: 'secret stdin',
@@ -380,11 +356,7 @@ export const CONFIG_OPERATION_DEFINITIONS = {
     inputSchema: ConfigBundleExportRequestSchema,
     outputSchema: ConfigBundleExportResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'server' },
     target: { kind: 'server' },
-    policyOperation: 'api.call',
-    mutating: false,
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
@@ -394,11 +366,7 @@ export const CONFIG_OPERATION_DEFINITIONS = {
     inputSchema: ConfigBundleApplyRequestSchema,
     outputSchema: ConfigBundleApplyResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'server' },
     target: { kind: 'server' },
-    policyOperation: 'api.call',
-    mutating: true,
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
@@ -409,12 +377,8 @@ export const CONFIG_OPERATION_DEFINITIONS = {
     inputSchema: z.object({}).strict(),
     outputSchema: ListenerTlsRenewResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'server' },
     target: { kind: 'server' },
-    policyOperation: 'api.call',
-    mutating: true,
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

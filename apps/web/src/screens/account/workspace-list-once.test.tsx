@@ -53,22 +53,19 @@ function TransitionProbe() {
   const mutation = useAccountMutation();
   useAccountAdmission({ enabled: false });
   return (
-    <>
-      <button
-        type="button"
-        onClick={() =>
-          mutation.mutate({
-            operation: 'signOut',
-            email: '',
-            name: '',
-            password: '',
-          })
-        }
-      >
-        Switch account
-      </button>
-      <output aria-label="Transition state">{mutation.status}</output>
-    </>
+    <button
+      type="button"
+      onClick={() =>
+        mutation.mutate({
+          operation: 'signOut',
+          email: '',
+          name: '',
+          password: '',
+        })
+      }
+    >
+      Switch account
+    </button>
   );
 }
 
@@ -132,9 +129,6 @@ describe('workspace discovery at account admission', () => {
     await settle(queryClient);
     const beforeSwitch = list.mock.calls.length;
     fireEvent.click(screen.getByRole('button', { name: 'Switch account' }));
-    await waitFor(() => {
-      expect(screen.getByLabelText('Transition state')).toHaveTextContent('success');
-    });
     await screen.findByText('Second account', { selector: 'output' });
     await settle(queryClient);
     expect(signOut).toHaveBeenCalledTimes(1);

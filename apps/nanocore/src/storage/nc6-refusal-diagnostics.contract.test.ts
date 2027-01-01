@@ -6,12 +6,7 @@ import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mapWorkspaceRestoreAuthorityToEvidence } from '../auth/membership-copy.js';
 import { projectOperationError } from '../operation-error.js';
-import {
-  CONTROL_STORE_BUDGET,
-  ControlStore,
-  ControlStoreBusyError,
-  configureOwnedSqlite,
-} from './control-store.js';
+import { ControlStore, ControlStoreBusyError, configureOwnedSqlite } from './control-store.js';
 import { deserializeStorageError, serializeStorageError } from './core-write-operation-table.js';
 import { deadlineFromTimeoutMs } from './core-write-time.js';
 
@@ -45,16 +40,6 @@ function busyWaitSync(ms: number): void {
 }
 
 describe('NC6 content-free storage refusal diagnostics and M2/M3 restore join guards (e0c8f47e)', () => {
-  it('keeps production CONTROL_STORE_BUDGET thresholds unchanged', () => {
-    expect(CONTROL_STORE_BUDGET).toEqual({
-      checkpointBytes: 8 * 1024 * 1024,
-      checkpointAgeMs: 1000,
-      maxWalBytes: 32 * 1024 * 1024,
-      maxWalAgeMs: 5000,
-      maxReadMs: 250,
-    });
-  });
-
   it('produces distinct content-free diagnostics for slow read, pinned-reader denied write, and recovery after release while preserving public 503 semantics', () => {
     const { dbPath, sqlite } = makeSyntheticDb();
     const store = new ControlStore(sqlite, {

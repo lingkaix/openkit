@@ -64,12 +64,10 @@ import type { CapturedCall } from '../history/approved-commands.js';
 import type { GateRecord } from '../history/gate.js';
 import { type ShownCall, serverCallDecisionId } from '../history/server-call-item.js';
 import { closedThreadsOf, policyAuthorFacts } from '../history/thread-access.js';
-import {
-  redactInternalAgentBeginning,
-  redactInternalAgentText,
-} from '../internal-agents/redaction.js';
+import { redactInternalAgentBeginning, redactInternalAgentText } from '../lib/redaction.js';
 import { serveStatelessMcp } from '../mcp-stateless-http.js';
 import {
+  ActionLoginRequiredError,
   OperationError,
   WORKSPACE_ACCESS_DENIED,
   WorkerControlGatewayError,
@@ -544,10 +542,7 @@ export function createWorkerTools(
   /** What limits the Tools of this Worker now: the Policy, and the Goal that it works for. */
   async function readToolLimits({ environment, kernel, goal, decisionSubject }: PolicyWorker) {
     const { workspaceId } = environment.scope;
-    const document = await readAdmittedPolicyDocumentOffMain(
-      dataRoot,
-      runtimeConfig.current().openKitConfig.policy?.mediation
-    );
+    const document = await readAdmittedPolicyDocumentOffMain(dataRoot);
     /** The Worker of a Task may use what its message names, and only as far as the Plan gives it. */
     const isInTask = (serverId: string, toolName: string) =>
       !goal ||
@@ -882,10 +877,7 @@ export function createWorkerTools(
       };
     const worker = await authorize();
     const { workspaceId, threadId, turnId } = environment.scope;
-    const document = await readAdmittedPolicyDocumentOffMain(
-      dataRoot,
-      runtimeConfig.current().openKitConfig.policy?.mediation
-    );
+    const document = await readAdmittedPolicyDocumentOffMain(dataRoot);
     const proposal = workerToolProposal(worker, server, toolName, callId, input);
     // Required gates survive author authority loss via statementAuthorApplies; any non-restriction
     // or agent accountability check fails closed here without an author snapshot.
@@ -945,12 +937,7 @@ export function createWorkerTools(
       });
       const decisionId = decision.routineBaselineCallAllow ? undefined : decision.decisionId;
       const recorded = decisionId !== undefined;
-      const current = policyDigest(
-        await readAdmittedPolicyDocumentOffMain(
-          dataRoot,
-          runtimeConfig.current().openKitConfig.policy?.mediation
-        )
-      );
+      const current = policyDigest(await readAdmittedPolicyDocumentOffMain(dataRoot));
       if (current !== policyRevision || signal.aborted)
         return recorded && decision.result !== 'allow'
           ? {
@@ -1109,7 +1096,12 @@ export function createWorkerTools(
             : null,
         result:
           answer && beginningOf(JSON.stringify(answer.shown), answer.isWhole, jsonBytes(result)),
-        error: status === 'succeeded' ? null : redactInternalAgentText(String(result.message)),
+        error:
+          status === 'succeeded'
+            ? null
+            : redactInternalAgentText(
+                result.status === 'login-required' ? 'Login required.' : String(result.message)
+              ),
       };
     };
     const decidedRefusal = Symbol('decided');
@@ -1134,7 +1126,7 @@ export function createWorkerTools(
       signal,
       ...(connector
         ? {
-            reviewAction: async ({ digest, required, words }) => {
+            reviewAction: async ({ digest, required, words, loginRequired }) => {
               const worker = await authorize();
               const limits = await readToolLimits(worker);
               const conditions = limits.conditionsOf(server.id)(toolName);
@@ -1143,15 +1135,15 @@ export function createWorkerTools(
               // One captured call, including the accepted Turn, selected Connection and both current Policy checks.
               const catalogRevision = `sha256:${sha256CanonicalJson({ catalog: server.catalogRevision, request: approval?.requestId ?? `ap_${id}`, policy: limits.policyRevision, digest })}`;
               checkingAction = false;
-              if (approval) {
-                if (approval.catalogRevision !== catalogRevision)
-                  throw new OperationError(
-                    'policy_changed',
-                    'The approved Worker Action changed. Request a fresh review.',
-                    409
-                  );
-                return approval.requestId;
-              } else if (required || conditions.length) {
+              if (approval && approval.catalogRevision !== catalogRevision)
+                throw new OperationError(
+                  'policy_changed',
+                  'The approved Worker Action changed. Request a fresh review.',
+                  409
+                );
+              if (loginRequired) return undefined;
+              if (approval) return approval.requestId;
+              if (required || conditions.length) {
                 pendingAction = await requestApproval(
                   worker,
                   { ...server, catalogRevision },
@@ -1717,7 +1709,17 @@ export function createWorkerTools(
               )
             );
           }
-          return endFor(error, failure);
+          const refusal = endFor(error, failure);
+          if (refusal.result.status === 'login-required') {
+            try {
+              createSecretCheck(ports.secretsOf(turnId))(Buffer.from(resultText(refusal.result)));
+              if (jsonBytes(asResult(refusal)) <= MCP_RESULT_MAX_BYTES) return refusal;
+            } catch {
+              // A refused label or result must not reach the Turn or deferred delivery.
+            }
+            return refusal.status === 'unknown' ? unknownOutcome() : leftSupply();
+          }
+          return refusal;
         }
       }));
     // What a server answered is only for a person who may still use it.
@@ -2042,6 +2044,9 @@ function endFor(
   error: unknown,
   failure = error instanceof WorkerMcpGatewayCallError ? mcpCallFailure(error, 'read') : null
 ): CallEnd {
+  const login = error instanceof UnknownToolOutcomeError ? error.login : error;
+  if (login instanceof ActionLoginRequiredError)
+    return { status: login.details.outcome, code: login.code, result: login.details };
   if (error instanceof UnknownToolOutcomeError || failure?.status === 'unknown')
     return unknownOutcome();
   if (error instanceof OperationError || error instanceof WorkerControlGatewayError)

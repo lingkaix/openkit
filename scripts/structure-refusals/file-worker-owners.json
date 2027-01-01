@@ -1,0 +1,22 @@
+[
+  {
+    "scope": "apps/nanocore/src/storage/file-worker-protocol.ts",
+    "literal": "type FileWorkerRequest =\n  |",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/storage/file-worker-client.ts",
+    "literal": "type FileWorkerCallRequest =\n  |",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/storage/file-worker-client.ts",
+    "literal": "function isMutatingFileWorkerRequest(",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/storage/file-worker-entry.ts",
+    "literal": "function handleRequest(",
+    "allowedModules": []
+  }
+]

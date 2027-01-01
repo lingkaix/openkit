@@ -18,6 +18,12 @@ vi.mock('../../app/core-client', async (original) => ({
 }));
 
 const workspaceId = allocateEntityId('ws');
+const listSet = {
+  expectedRevision: `sha256:${'7'.repeat(64)}`,
+  targetGeneration: `sha256:${'f'.repeat(64)}`,
+  dependencies: [],
+};
+const detailSet = { ...listSet, expectedRevision: `sha256:${'d'.repeat(64)}` };
 const digest = `sha256:${'a'.repeat(64)}`;
 const earlier = `sha256:${'b'.repeat(64)}`;
 const appId = '1c88387c-6540-4502-a9db-a68d910b8761';
@@ -58,10 +64,12 @@ function fixture() {
   const operations = client.operations;
   vi.spyOn(operations, 'catalog.light-app-list').mockResolvedValue({
     revision: 7,
+    readSet: listSet,
     entries: [entry],
   });
   vi.spyOn(operations, 'catalog.light-app-read').mockResolvedValue({
     revision: 7,
+    readSet: detailSet,
     entry,
     versions: [version, { ...version, digest: earlier, parentDigest: null }],
     pin: null,
@@ -171,7 +179,7 @@ describe('Light App definitions in the Workspace Catalog', () => {
           entryId: 'my-notes',
           displayName: 'My notes',
           definition,
-          expectedRevision: 7,
+          expectedReadSet: { ...listSet },
           selectDefault: false,
         })
       )
@@ -186,7 +194,7 @@ describe('Light App definitions in the Workspace Catalog', () => {
           entryId: 'notes',
           digest: earlier,
           expectedCurrentDigest: digest,
-          expectedRevision: 7,
+          expectedReadSet: { ...detailSet },
         })
       )
     );
@@ -198,6 +206,7 @@ describe('Light App definitions in the Workspace Catalog', () => {
     const { client, imported, select, activate } = fixture();
     vi.mocked(client.operations['catalog.light-app-read']).mockResolvedValue({
       revision: 7,
+      readSet: detailSet,
       entry: { ...entry, currentDigest: null },
       versions: [version, { ...version, digest: earlier, parentDigest: null }],
       pin: null,
@@ -261,7 +270,7 @@ describe('Light App definitions in the Workspace Catalog', () => {
           entryId: 'notes',
           digest: earlier,
           expectedPinDigest: null,
-          expectedRevision: 7,
+          expectedReadSet: { ...detailSet },
         })
       )
     );
@@ -320,7 +329,7 @@ describe('Light App definitions in the Workspace Catalog', () => {
       expect(historyImport).toHaveBeenCalledWith(
         expect.objectContaining({
           workspaceId,
-          expectedRevision: 7,
+          expectedReadSet: { ...listSet },
           export: history,
         })
       )

@@ -15,6 +15,7 @@ import {
 } from '../auth/workspace-membership-worker-read.js';
 import { readToolServersOffMain } from '../catalog/supply-storage.js';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
+import { projectedWorkspaceSettings } from '../config/workspace-config-lookup.js';
 import { goalTaskOperations } from '../goals/goal-task-operations.js';
 import type { ThreadAudience } from '../history/history-operations.js';
 import {
@@ -335,7 +336,7 @@ function deriveTurnSharingSubject(
 
   if (decisionSubject.credential.kind === 'token') {
     const token = readTokenFromAuthoritySnapshot(owner, decisionSubject.credential.tokenId);
-    if (!token || token.runSubject !== null) {
+    if (!token) {
       return { ok: false, missingFact: false };
     }
     const sharingGroupKey = `sharing-v1:token:${sha256CanonicalJson({
@@ -578,9 +579,7 @@ function resolveLiveAgentSetupLimits(
   const snapshot = owner.runtimeConfig.current();
   const manifest = snapshot.agentManifests?.find((entry) => entry.id === agentId);
   if (!manifest) return null;
-  const workspaceConfig = snapshot.workspaceConfigs?.find(
-    (entry) => entry.workspaceId === workspaceId
-  )?.config;
+  const workspaceConfig = projectedWorkspaceSettings(snapshot, workspaceId)?.config;
   const workspaceBinding = workspaceConfig?.workspace?.agents?.find(
     (entry) => entry.agentId === agentId
   );
@@ -1474,11 +1473,7 @@ async function loadSharedContext(input: {
       listVaultReferencesOffMain(owner.dataRoot, { ownerScope: 'workspace', workspaceId }),
       listVaultGrantsOffMain(owner.dataRoot, { ownerScope: 'server' }, { status: 'active' }),
       listVaultReferencesOffMain(owner.dataRoot, { ownerScope: 'server' }),
-      readAdmittedPolicyDocumentOffMain(
-        owner.dataRoot,
-        owner.runtimeConfig.current().openKitConfig?.policy?.mediation,
-        owner.runtimeConfig.current().compiledServerPolicy
-      ),
+      readAdmittedPolicyDocumentOffMain(owner.dataRoot),
       readToolServersOffMain(owner.dataRoot, workspaceId, CORE_CALLER),
       Promise.all(
         workers.map(

@@ -217,7 +217,7 @@ function secretDeliveryProjection(id, definition) {
         'Human administrator in Web or administrator CLI with delegated invitation authority.',
       outputSensitivity: 'New private file path and nonsecret setup link only.',
       inputSchema: flatRequest(definition.inputSchema, {
-        destination: z.string().min(1).describe('Path for a new private setup code file.'),
+        destination: z.string().min(1).describe('Path for a new private invitation code file.'),
       }),
       handler: async ({ endpoint, client, requestId }, input) => {
         const { destination: destinationPath, ...request } = input;
@@ -255,7 +255,9 @@ function secretDeliveryProjection(id, definition) {
             ? client.operations[id](request, { requestId })
             : client.operations[id](request));
           checkFile();
-          writeFileSync(fd, delivered.code, 'utf8');
+          const fragmentLink = new URL('/?register=1', new URL(endpoint).origin);
+          fragmentLink.hash = delivered.code;
+          writeFileSync(fd, `${delivered.code}\n${fragmentLink.href}\n`, 'utf8');
           checkFile();
           return { destinationPath, setupLink };
         } catch (cause) {
@@ -531,14 +533,14 @@ export const operationExclusions = [
     name: 'knowledge.package.export',
     reason:
       'Knowledge package streams have a native HTTP binding; the CLI has no package file sink.',
-    owner: 'legacy:docs/specs/20261018-file_storage_and_knowledge_packages.md',
+    owner: 'packages/app-api-schemas/src/knowledge-package-operations.ts',
   },
   {
     source: 'app-api',
     name: 'knowledge.package.import',
     reason:
       'Knowledge package streams have a native HTTP binding; the CLI has no package file input.',
-    owner: 'legacy:docs/specs/20261018-file_storage_and_knowledge_packages.md',
+    owner: 'packages/app-api-schemas/src/knowledge-package-operations.ts',
   },
   ...['vault.secret-reveal', 'vault.user-secret-reveal'].map((name) => ({
     source: 'app-api',
@@ -817,76 +819,8 @@ export function describeOperation(id, { schema = false } = {}) {
   const inputSchema = z.toJSONSchema(operation.inputSchema, { target: 'draft-7', io: 'input' });
   return {
     ...publicMetadata(operation),
-    inputSchema: schema ? inputSchema : compactInputContract(inputSchema),
+    inputSchema: schema ? inputSchema : appSchemas.compactInputContract(inputSchema),
   };
-}
-
-/**
- * Preserves each accepted flat input alternative and its required fields.
- * Nested product values use field summaries instead of expanding their contents.
- *
- * @param {Record<string, unknown>} schema Shared input schema or root alternative.
- * @returns {Record<string, unknown>} Shallow input contract.
- */
-function compactInputContract(schema) {
-  const contract = compactValueContract(schema);
-  if (schema.properties) {
-    contract.properties = Object.fromEntries(
-      Object.entries(schema.properties).map(([name, property]) => [
-        name,
-        compactValueContract(property),
-      ])
-    );
-  }
-  if (schema.required) contract.required = schema.required;
-  if (Object.hasOwn(schema, 'additionalProperties')) {
-    contract.additionalProperties = schema.additionalProperties;
-  }
-  for (const key of ['anyOf', 'oneOf', 'allOf']) {
-    if (Array.isArray(schema[key])) {
-      contract[key] = schema[key].map(compactInputContract);
-    }
-  }
-  return contract;
-}
-
-/**
- * Keeps value kinds and scalar constraints without expanding nested product structures.
- * This is discovery guidance; the complete shared schema remains the validation authority.
- *
- * @param {Record<string, unknown>} schema Shared JSON schema node.
- * @returns {Record<string, unknown>} Compact field guidance.
- */
-function compactValueContract(schema) {
-  const contract = {};
-  for (const key of [
-    'type',
-    'enum',
-    'const',
-    'description',
-    'format',
-    'pattern',
-    'minimum',
-    'maximum',
-    'exclusiveMinimum',
-    'exclusiveMaximum',
-    'multipleOf',
-    'minLength',
-    'maxLength',
-    'minItems',
-    'maxItems',
-    'uniqueItems',
-    'minProperties',
-    'maxProperties',
-  ]) {
-    if (Object.hasOwn(schema, key)) contract[key] = schema[key];
-  }
-  for (const key of ['anyOf', 'oneOf', 'allOf']) {
-    if (Array.isArray(schema[key])) {
-      contract[key] = schema[key].map(compactValueContract);
-    }
-  }
-  return contract;
 }
 
 /**

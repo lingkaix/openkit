@@ -25,7 +25,6 @@ import {
   workspaceContainerResource,
 } from '../goals/goal-task-plan.js';
 import { policyAuthorFacts } from '../history/thread-access.js';
-import { NanoHostEffectNotEnqueuedError } from '../hosts/nanohost-effect-identity.js';
 import { OperationError } from '../operation-error.js';
 import { PolicyInterception } from '../policy/interception.js';
 import type { WorkspaceAuthorityOptions } from '../policy/operation-authorizer.js';
@@ -98,8 +97,8 @@ export type SendSecretFile = (file: {
   readonly slot: 'runtime-credential' | 'runtime-credential-replace';
   readonly relativePath: string;
   readonly body: Buffer;
-  /** Runs right before the bytes leave Core. When it fails, they do not leave. */
-  readonly beforeDelivery: () => Promise<void>;
+  /** Checks the version at admission and fetch. Only the byte writer calls the returned function. */
+  readonly beforeDelivery: () => Promise<void | (() => void)>;
 }) => Promise<unknown>;
 
 /** The opened secrets of one Worker. */
@@ -384,7 +383,7 @@ export async function openWorkerSecrets(
     );
     const workspaceResource = workspaceContainerResource(workspaceId);
     const person = selectorForSchedulerAdmission(authority);
-    const authors = policyAuthorFacts({ runtimeConfig }, workspaceId);
+    const authors = policyAuthorFacts({ dataRoot }, workspaceId);
     return withWorkerWorkspaceMembership(
       { dataRoot },
       {
@@ -408,7 +407,7 @@ export async function openWorkerSecrets(
             `This Agent needs the secret ${declaration.id}, and its person may not use the Vault.`
           );
         return decideWorkspaceVaultEffect(
-          { coreDb: { dataRoot }, runtimeConfigManager: runtimeConfig, policyInterception },
+          { coreDb: { dataRoot }, policyInterception },
           {
             userId: decisionSubject.responsibleHumanId,
             subject: decisionSubject.subject,
@@ -703,15 +702,28 @@ export async function openWorkerSecrets(
     const previousUseId = file.useId;
     const previousWireReceiptId = file.wireReceiptId;
     const nextWireReceiptId = `${binding.receiptId}_${requestId}`;
+    let submitted = false;
     let mayBeSent = false;
+    let finished = false;
+    let versionFailure: OperationError | undefined;
+    const checkReplacement = (version: number) => {
+      if (materialVersion === version && materialVersion !== file.version) return;
+      // A refusal during fetch reaches the Host. Keep its reason here for the caller.
+      versionFailure = new OperationError(
+        'credential_material_changed',
+        'This is not a newer current version of the secret of this file.',
+        409
+      );
+      throw versionFailure;
+    };
+    const handoff = () => {
+      // An admitted transfer can still ask for bytes after its caller has seen a failure.
+      if (finished || versionFailure) throw noSuchFile();
+      mayBeSent = true;
+    };
     try {
       const supply = await current(declaration);
-      if (materialVersion !== supply.reference.currentVersion || materialVersion === file.version)
-        throw new OperationError(
-          'credential_material_changed',
-          'This is not a newer current version of the secret of this file.',
-          409
-        );
+      checkReplacement(supply.reference.currentVersion);
       const { useId: nextUseId, value, bytes } = await open(declaration, supply);
       keep(value);
       if (!Buffer.from(value, 'utf8').equals(bytes)) {
@@ -729,11 +741,16 @@ export async function openWorkerSecrets(
         body,
         beforeDelivery: async () => {
           // The request is decided before the Host hears of it. After that it goes on without its caller.
-          if (!mayBeSent) await beforeSubmit();
-          await requireVersion(declaration, materialVersion);
-          mayBeSent = true;
+          if (!submitted) {
+            await beforeSubmit();
+            submitted = true;
+          }
+          checkReplacement((await current(declaration)).reference.currentVersion);
+          return handoff;
         },
       });
+      // A successful reply also covers a transfer the Host already completed.
+      mayBeSent = true;
       const proof = provedFileDelivery(
         binding,
         nextWireReceiptId,
@@ -759,8 +776,12 @@ export async function openWorkerSecrets(
       file.isClosed = false;
       return proof;
     } catch (cause) {
-      if (!mayBeSent || cause instanceof NanoHostEffectNotEnqueuedError) {
+      if (!mayBeSent) {
         file.isClosed = false;
+        if (versionFailure && versionFailure !== cause) {
+          const { code, message, status } = versionFailure;
+          throw new OperationError(code, message, status, { cause });
+        }
         if (cause instanceof OperationError) throw cause;
         throw new OperationError(
           'credential_binding_not_live',
@@ -771,6 +792,8 @@ export async function openWorkerSecrets(
       }
       // The file can have the earlier value, the new one or a part of it; keep file closed and ask caller to stop Worker.
       throw new SecretFileUnknownError({ cause });
+    } finally {
+      finished = true;
     }
   }
 

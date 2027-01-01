@@ -22,7 +22,9 @@ import {
   operationHttpPath,
   operationModelInput,
   operationToolName,
+  operationUsesBootstrapSecret,
   PRODUCT_OPERATION_DEFINITIONS,
+  WORKSPACE_OPERATION_DEFINITIONS,
 } from './operation-definitions.js';
 import { VAULT_OPERATION_DEFINITIONS } from './vault-operations.js';
 import { WORKSPACE_LIFECYCLE_OPERATION_DEFINITIONS } from './workspace-lifecycle-operations.js';
@@ -369,19 +371,47 @@ it('marks every API and native operation with a closed stability class', () => {
 
 describe('protocol static operation metadata parity', () => {
   it('matches live OPERATION_REGISTRY, NON_API_EXPOSURE_DEFINITIONS, and VAULT_OPERATION_DEFINITIONS', () => {
-    assertOperationMetadataParity(
-      OPERATION_REGISTRY,
-      VAULT_OPERATION_DEFINITIONS,
-      OPERATION_METADATA,
-      VAULT_OPERATION_IDS
-    );
+    expect(Object.keys(OPERATION_REGISTRY)).toEqual(Object.keys(OPERATION_METADATA));
+    expect(Object.keys(VAULT_OPERATION_DEFINITIONS)).toEqual(VAULT_OPERATION_IDS);
     expect(NON_API_EXPOSURE_DEFINITIONS).toBe(NON_API_EXPOSURE_METADATA);
     expect(Object.isFrozen(OPERATION_METADATA)).toBe(true);
     expect(Object.isFrozen(NON_API_EXPOSURE_METADATA)).toBe(true);
     expect(Object.isFrozen(VAULT_OPERATION_IDS)).toBe(true);
   });
 
-  it('rejects missing, extra, changed, or stale metadata entries as negative controls', () => {
+  it('preserves Workspace creation policy and Workspace read admission', () => {
+    for (const operations of [WORKSPACE_OPERATION_DEFINITIONS, OPERATION_DEFINITIONS]) {
+      expect(operations['workspace.create']).toMatchObject({
+        policyOperation: 'workspace.write',
+        mutating: true,
+      });
+      expect(operations['workspace.read'].scope).toEqual({
+        kind: 'body-workspace',
+        field: 'workspaceId',
+      });
+    }
+  });
+
+  it('selects bootstrap admission exclusively from App credentials', () => {
+    const bootstrap = OPERATION_DEFINITIONS['bootstrap.consume'];
+    expect(bootstrap.credentials).toEqual(['bootstrap-secret']);
+    expect(operationUsesBootstrapSecret({ ...bootstrap, credentials: ['user-session'] })).toBe(
+      false
+    );
+    for (const [id, definition] of Object.entries(OPERATION_DEFINITIONS))
+      expect(operationUsesBootstrapSecret(definition), id).toBe(id === 'bootstrap.consume');
+  });
+
+  it('preserves the native MCP dispatch stages defined by Mediation', () => {
+    expect(OPERATION_REGISTRY['mcp.call-tool'].stages).toEqual([
+      'propose',
+      'decide',
+      'commit',
+      'completed',
+    ]);
+  });
+
+  it('rejects missing and extra operation IDs and stale Vault membership', () => {
     const { 'workspace.create': _removed, ...missingEntry } = OPERATION_METADATA;
     expect(() =>
       assertOperationMetadataParity(OPERATION_REGISTRY, VAULT_OPERATION_DEFINITIONS, missingEntry)
@@ -394,76 +424,6 @@ describe('protocol static operation metadata parity', () => {
     expect(() =>
       assertOperationMetadataParity(OPERATION_REGISTRY, VAULT_OPERATION_DEFINITIONS, extraEntry)
     ).toThrow(/key mismatch/);
-
-    const changedPolicy = {
-      ...OPERATION_METADATA,
-      'workspace.create': {
-        ...OPERATION_METADATA['workspace.create'],
-        policyOperation: 'workspace.read' as const,
-      },
-    };
-    expect(() =>
-      assertOperationMetadataParity(OPERATION_REGISTRY, VAULT_OPERATION_DEFINITIONS, changedPolicy)
-    ).toThrow(/policyOperation mismatch for workspace\.create/);
-
-    const changedMutating = {
-      ...OPERATION_METADATA,
-      'workspace.create': {
-        ...OPERATION_METADATA['workspace.create'],
-        mutating: false,
-      },
-    };
-    expect(() =>
-      assertOperationMetadataParity(
-        OPERATION_REGISTRY,
-        VAULT_OPERATION_DEFINITIONS,
-        changedMutating
-      )
-    ).toThrow(/mutating mismatch for workspace\.create/);
-
-    const changedScope = {
-      ...OPERATION_METADATA,
-      'workspace.read': {
-        ...OPERATION_METADATA['workspace.read'],
-        scope: { kind: 'user' as const },
-      },
-    };
-    expect(() =>
-      assertOperationMetadataParity(OPERATION_REGISTRY, VAULT_OPERATION_DEFINITIONS, changedScope)
-    ).toThrow(/scope mismatch for workspace\.read/);
-
-    const changedBootstrap = {
-      ...OPERATION_METADATA,
-      'bootstrap.consume': {
-        ...OPERATION_METADATA['bootstrap.consume'],
-        usesBootstrapSecret: false,
-      },
-    };
-    expect(() =>
-      assertOperationMetadataParity(
-        OPERATION_REGISTRY,
-        VAULT_OPERATION_DEFINITIONS,
-        changedBootstrap
-      )
-    ).toThrow(/usesBootstrapSecret mismatch for bootstrap\.consume/);
-
-    const changedNativePoints = {
-      ...OPERATION_METADATA,
-      'mcp.call-tool': {
-        ...OPERATION_METADATA['mcp.call-tool'],
-        insertionPoints: {
-          ...OPERATION_METADATA['mcp.call-tool'].insertionPoints,
-          stages: ['decide' as const],
-        },
-      },
-    };
-    expect(() =>
-      assertOperationMetadataParity(
-        OPERATION_REGISTRY,
-        VAULT_OPERATION_DEFINITIONS,
-        changedNativePoints
-      )
-    ).toThrow(/insertionPoints mismatch for mcp\.call-tool/);
 
     expect(() =>
       assertOperationMetadataParity(

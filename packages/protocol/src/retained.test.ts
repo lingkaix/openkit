@@ -992,6 +992,9 @@ describe('@openkit/protocol/retained U09+U10 cohort', () => {
       }).success
     ).toBe(true);
     expect(HumanDisplayNameInputLimitSchema.safeParse('Alice').success).toBe(true);
+    expect(HumanDisplayNameInputLimitSchema.safeParse('😀'.repeat(256)).success).toBe(true);
+    expect(HumanDisplayNameInputLimitSchema.safeParse('😀'.repeat(257)).success).toBe(false);
+    expect(HumanDisplayNameInputLimitSchema.safeParse('a'.repeat(257)).success).toBe(false);
     expect(HumanEmailInputLimitSchema.safeParse('a@example.com').success).toBe(true);
     expect(
       CreateOpenKitAccessTokenRequestSchema.parse({

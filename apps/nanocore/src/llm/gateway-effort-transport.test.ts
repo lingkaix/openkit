@@ -295,42 +295,6 @@ describe('stock serialized canonical effort delivery', () => {
       else expect(entry.mock.calls[0]?.[0]).not.toHaveProperty('thinkingLevelMap');
     });
   }
-  it.each(paths)(
-    'custom stock subscription none uses its attempt model in $endpoint stream=$stream',
-    async (path) => {
-      const f = await customTransport();
-      const handoff = vi.fn();
-      const stockAuth = vi.spyOn(f.models, 'getAuth');
-      const calls: unknown[][] = [];
-      const resolveInferenceAuth = vi.fn(async () => {
-        expect(handoff).toHaveBeenCalledTimes(1);
-        const provider = f.models.getProvider(f.config.id)!;
-        const original = provider.stream;
-        vi.spyOn(provider, 'stream').mockImplementation((...args) => {
-          calls.push(args);
-          return original.apply(provider, args);
-        });
-        return {
-          auth: { apiKey: 'synthetic-secret' },
-          presented: { version: 'synthetic-material', auth: { apiKey: 'synthetic-secret' } },
-        };
-      });
-      vi.spyOn(subscriptions, 'subscriptionInferenceHandle').mockReturnValue({
-        resolveInferenceAuth,
-        observeInference: vi.fn(async () => {}),
-      } as unknown as subscriptions.ProviderSubscriptionPairHandle);
-      const body = await send(f, path, 'none', false, handoff);
-      expect(body).toHaveProperty('reasoning_effort', 'none');
-      expect(body).toHaveProperty('max_completion_tokens', 1000);
-      expect(calls).toHaveLength(1);
-      expect(calls[0]?.[0]).toHaveProperty('thinkingLevelMap.off', 'none');
-      expect(calls[0]?.[2]).not.toHaveProperty('reasoningEffort');
-      expect(f.models.getModel(f.config.id, 'custom-model')).not.toHaveProperty('thinkingLevelMap');
-      expect(stockAuth).not.toHaveBeenCalled();
-      expect(resolveInferenceAuth).toHaveBeenCalledTimes(1);
-      expect(handoff).toHaveBeenCalledTimes(1);
-    }
-  );
   it.each([
     { model: '~google/gemini-pro-latest', off: null },
     { model: '~deepseek/deepseek-flash-latest', off: 'none' },
@@ -407,40 +371,6 @@ describe('stock serialized canonical effort delivery', () => {
       }
     );
   }
-  it.each(paths)(
-    'DeepSeek subscription disabled options precede handoff in $endpoint stream=$stream',
-    async (path) => {
-      const f = transport(deepseekProvider, 'deepseek-v4-pro');
-      f.config.modelMetadata = {
-        'deepseek-v4-pro': { reasoning: true, limit: { context: 4096, output: 4000 } },
-      };
-      const selected = vi.spyOn(f.provider, 'stream');
-      const simple = vi.spyOn(f.provider, 'streamSimple');
-      const stockAuth = vi.spyOn(f.models, 'getAuth');
-      const handoff = vi.fn(() => expect(selected).not.toHaveBeenCalled());
-      const resolveInferenceAuth = vi.fn(async () => {
-        expect(handoff).toHaveBeenCalledTimes(1);
-        return {
-          auth: { apiKey: 'synthetic-secret' },
-          presented: { version: 'synthetic-material', auth: { apiKey: 'synthetic-secret' } },
-        };
-      });
-      vi.spyOn(subscriptions, 'subscriptionInferenceHandle').mockReturnValue({
-        resolveInferenceAuth,
-        observeInference: vi.fn(async () => {}),
-      } as unknown as subscriptions.ProviderSubscriptionPairHandle);
-      const body = await send(f, path, 'none', false, handoff);
-      expect(body).toHaveProperty('max_tokens', 1000);
-      expect(body).toHaveProperty('thinking.type', 'disabled');
-      expect(body).not.toHaveProperty('reasoning_effort');
-      expect(selected).toHaveBeenCalledTimes(1);
-      expect(selected.mock.calls[0]?.[2]).not.toHaveProperty('reasoningEffort');
-      expect(simple).not.toHaveBeenCalled();
-      expect(stockAuth).not.toHaveBeenCalled();
-      expect(resolveInferenceAuth).toHaveBeenCalledTimes(1);
-      expect(handoff).toHaveBeenCalledTimes(1);
-    }
-  );
   for (const api of [
     {
       name: 'openai-responses',

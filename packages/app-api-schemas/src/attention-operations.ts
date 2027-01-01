@@ -1,7 +1,7 @@
 import { WorkspaceIdSchema } from '@openkit/protocol';
 import { z } from 'zod';
 import { ListHumanAttentionResponseSchema } from './action-center.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** Credentials already used by the public Workspace, Thread and Turn families. */
 const publicCredentials = [
@@ -14,10 +14,9 @@ const publicCredentials = [
 const workspaceSelector = { workspaceId: WorkspaceIdSchema };
 
 /** Action Center remains the single projection of human attention. */
-export const ATTENTION_OPERATION_DEFINITIONS = {
+export const ATTENTION_OPERATION_DEFINITIONS = defineApiOperations({
   'attention.list': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description:
@@ -25,9 +24,6 @@ export const ATTENTION_OPERATION_DEFINITIONS = {
     inputSchema: z.object(workspaceSelector).strict(),
     outputSchema: ListHumanAttentionResponseSchema,
     credentials: publicCredentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: { kind: 'workspace' },
-    policyOperation: 'audit.read',
-    mutating: false,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

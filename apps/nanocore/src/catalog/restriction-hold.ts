@@ -3,6 +3,7 @@ import {
   CatalogScopeSchema,
   type ResourceCatalogOwner,
 } from '@openkit/config-schema/action-declaration';
+import { ResourceDigestSchema } from '@openkit/config-schema/config-identity';
 import { z } from 'zod';
 
 /**
@@ -39,6 +40,7 @@ const SupplyPolicyRestrictionSchema = z.strictObject({
 });
 export type SupplyPolicyRestrictionFact = z.infer<typeof SupplyPolicyRestrictionSchema>;
 export const SupplyPolicyReviewSchema = z.strictObject({
+  revisionId: ResourceDigestSchema,
   writes: z.int().nonnegative(),
   restrictions: z.array(SupplyPolicyRestrictionSchema),
 });

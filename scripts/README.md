@@ -29,7 +29,7 @@ Two directories have their own guide: [`docker/`](docker/README.md) for the imag
 | `validate-openapi-codegen-imports.mjs` | See [Generated App API Code](#generated-app-api-code) |
 | `check-replaced-error-cause.mjs` | A `throw` in a `catch` block that loses the original error |
 | `check-package-boundaries.mjs` | A package that imports an app, and a schema package that depends on a runtime |
-| `check-structure.mjs` | A new copy of a shared decision, a new import cycle or a [retired file or symbol](#retired-files-and-symbols). See the [toolchain guide](../docs/toolchain.md#structural-fitness-check). It also runs the lifecycle check below. |
+| `check-structure.mjs` | A new copy of a shared decision, a new import cycle or a [retired file or symbol](#retired-files-and-symbols). See the [toolchain guide](../docs/toolchain.md#structural-fitness-check). It also runs the lifecycle check below. D1 counts raw Web commands and request ID references outside the [sent change owner](../apps/web/src/app/sent-change.ts). The remaining file and operation pairs in the baseline can only decrease. |
 | `quality-trend.mjs` | Nothing. It prints one non-blocking quality trend line for PR and L0-L2 CI runs and exits non-zero on unreadable or malformed inputs; [the toolchain guide](../docs/toolchain.md#structural-fitness-check) defines each number. |
 | `check-lifecycle-contract.mjs` | Invalid lifecycle tables and differences between the frozen graph and Protocol registration. The runtime gate checks each transition and writer. |
 | `check-storage-path.mjs` | See [Storage Path](#storage-path) |
@@ -78,6 +78,8 @@ The string `production` covers the TypeScript files that the structure check sca
 - a test outside `apps/nanocore/src/storage/` and `packages/storage/` that reaches the database directly or contains raw SQL;
 - a NanoCore test outside the storage owner that uses the test support of storage. The files that still do are a fixed list that only becomes shorter (`docs/decisions/20261224-one_storage_rule_for_tests_and_their_support.md`).
 
+The repository gate also refuses a Node test file that routine CI does not run exactly once. The root suite takes the JavaScript test files in `tests/`, `scripts/`, `containers/workers/` and `apps/nanocore/e2e/` (`rootNodeInventory` in `release-tests.mjs`). A test that starts a container needs its own job in the full gate. A file in another place can need Cargo or a container, so choose its runner: move it to one of these places, or add its place there. A TypeScript test cannot use `node:test`, because Vitest and Playwright own those files.
+
 Prepare the state of a test through operations of its owner or through shared builders. The check sees literal code; it does not see SQL that is built at run time. It also prints how many raw SQL writes remain and which test files are long. Both are for information.
 
 The repository gate also checks new and changed tests, specs and fixtures. W1 refuses direct SQL writes, including in storage tests. W2 refuses writes to configuration paths, JSONC files and `catalog.json`. Use an owner operation or a reviewed helper in `test-support/`. When a fault needs a direct write after valid setup, put `// write-time-exception: <what is damaged and why the owner cannot produce it>` after that write. This leaves all whole-tree checks in force. W3 keeps review IDs, round numbers and dated review names out of case and suite titles and new filenames. Cite the contract in a comment.
@@ -104,7 +106,7 @@ The [private additions workflow](../.github/workflows/README.md#security-checks)
 
 ## Tests In CI
 
-- `release-tests.mjs` runs the test suites (`pnpm test:ci`, `pnpm test:root`). `--node-inventory` prints which script tests it takes.
+- `release-tests.mjs` runs the test suites (`pnpm test:ci`, `pnpm test:root`). `--node-inventory` prints which Node test files the root suite runs and which the full host gate runs.
 - `ci-l0-l2.mjs` divides the suites into parts for CI and joins the results. The join fails when a file or case is missing or was run twice, so a new part never loses a test. `OPENKIT_CI_COVERAGE=off` runs the same cases without coverage.
 - `ci-vitest-sequencer.mjs` spreads the NanoCore test files over the parts by the times in `ci-nanocore-timings.json`. A file without a time still runs. `generate-ci-nanocore-timings.mjs RUN_ID LOG [OUTPUT]` makes the times from the log of a run. The sequencer also names the latency tests, which run alone, one after the other.
 - `coverage-numbers.mjs` prints the coverage beside its threshold. A number below the threshold does not fail the run; a missing number does.

@@ -1,4 +1,7 @@
-import type { SubmitConversationRequest } from '@openkit/app-api-schemas';
+import type {
+  SubmitConversationRequest,
+  SubmitConversationResponse,
+} from '@openkit/app-api-schemas';
 import type { ActorRef, DelegatedBy, Item, Thread, Turn } from '@openkit/protocol';
 import type { Actor } from '../auth/identity.js';
 import type { CoreServices } from '../composition/core-module.js';
@@ -10,6 +13,7 @@ import { openTurnFile } from '../history/turn-files.js';
 import type { WorkspaceHistoryScope } from '../history/work-history.js';
 import { type AssistantRun, assistantResultItem } from '../internal-agents/assistant-turn.js';
 import { OperationError } from '../operation-error.js';
+import { projectProductTurn } from '../turns/turn-error-presentation.js';
 
 /*
  * One message of a person: what a receiver stores of it, the words that a receiver reads, and what
@@ -181,26 +185,65 @@ function shownText(identity: string, text: string, byteLength: number): string {
 }
 
 /**
- * The Item that ended the Turn of a message. A Turn that ended without one is reported with its stored
- * reason, on each repeat of the request too.
+ * Builds the settled response for a stored Turn that ended without an answer (`failed`,
+ * `interrupted`, or `cancelled`), so every caller sees both that Core recorded the message and the
+ * recorded run outcome. A repeat of the same request returns this exact response.
+ *
+ * Preserves the explicit Assistant Stop refusal contract (`499 provider_call_aborted`) when the
+ * person interrupted an Assistant Turn so the composer retains the draft and stopped guidance.
+ * Throws `409 recovery_required` if a stored non-completed Turn is missing its recorded result Item.
  */
-export function requireResult(turn: Turn): Item {
-  const item = assistantResultItem(turn);
-  if (turn.status === 'completed' && item) return item;
+export function settledNonCompletedResponse(
+  turn: Turn,
+  workspaceId: string,
+  targetRef: string
+): SubmitConversationResponse {
   const code = turn.error?.code ?? 'internal_agent_aborted';
-  const message = turn.error?.message ?? 'The request ended without an answer.';
   if (
     turn.status === 'interrupted' &&
     turn.agentId === QUICK_CHAT_AGENT_ID &&
     (code === 'provider_call_aborted' || code === 'internal_agent_aborted')
   ) {
-    throw new OperationError('provider_call_aborted', message, 499);
+    throw new OperationError(
+      'provider_call_aborted',
+      turn.error?.message ?? 'The request ended without an answer.',
+      499
+    );
   }
-  // A failed Turn without an Agent asked no model: what it wanted to change had changed meanwhile.
-  const isModelFailure = turn.status === 'failed' && turn.agentId !== null;
+  const item = assistantResultItem(turn);
+  if (!item) {
+    throw new OperationError(
+      'recovery_required',
+      'The result of this message is missing. Inspect its Thread before a new request.',
+      409
+    );
+  }
+  const projected = projectProductTurn(turn);
+  return {
+    outcome: 'refused',
+    explanation: projected.error?.message?.trim() || 'The request ended without an answer.',
+    turn: projected,
+    item,
+    handoff: null,
+    originatingWorkspaceId: workspaceId,
+    originatingThreadId: projected.threadId,
+    receivingWorkspaceId: workspaceId,
+    receivingThreadId: projected.threadId,
+    targetRef,
+    logicalModelId: projected.internalExecution?.logicalModelId ?? null,
+  };
+}
+
+/**
+ * The Item that ended a completed Turn of a message. Throws `409 recovery_required` if a stored
+ * completed Turn is missing its recorded result Item.
+ */
+export function requireCompletedResult(turn: Turn): Item {
+  const item = assistantResultItem(turn);
+  if (turn.status === 'completed' && item) return item;
   throw new OperationError(
-    code,
-    message,
-    code === 'context_permission_denied' ? 403 : isModelFailure ? 502 : 409
+    'recovery_required',
+    'The result of this message is missing. Inspect its Thread before a new request.',
+    409
   );
 }

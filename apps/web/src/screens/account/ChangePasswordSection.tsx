@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { type FormEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { Button, Card, InlineAlert, TextField } from '../../primitives';
+import { notSentMessage } from './account-visit';
 import { accountGeneration } from './generation';
 import { credentialsKey } from './session';
 
@@ -36,6 +37,8 @@ export interface ChangePasswordController {
 }
 
 function changePasswordFailureMessage(error: unknown): string {
+  const local = notSentMessage(error);
+  if (local) return local;
   if (error instanceof ApiCallError) {
     if (error.code === 'INVALID_PASSWORD') {
       return 'Your current password is incorrect. Your password was not changed.';

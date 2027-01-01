@@ -9,6 +9,7 @@ import {
   type WorkspaceSettingsConfigV2,
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
+import { ExistingConfigReadSetSchema } from '@openkit/config-schema/config-identity';
 import {
   type ActorRef,
   allocateEntityId,
@@ -78,6 +79,8 @@ import {
   workspaceSettingsKindDescriptor,
 } from '../config/config-kind-descriptors.js';
 import {
+  checkConfigReadSet,
+  hasConfigHeadsTableInTx,
   initializeConfigRevisionInTx,
   publishConfigRevisionInTx,
   readConfigHeadInTx,
@@ -132,9 +135,14 @@ import {
   type StoragePolicyActor,
   StoragePolicyActorSchema,
 } from '../policy/policy-storage.js';
+import {
+  countUnclosedWorkspaceAttemptsInTx,
+  nanoHostStoreStatusInCoreTx,
+} from '../runtime/execution-barrier.js';
 import { readWorkerCheckpointInTx } from '../runtime/worker-checkpoint-storage-ops.js';
 import { isTerminalWorkerTurnStage } from '../runtime/worker-stage.js';
 import { CONTENT_BODY_LIMITS, contentMount } from '../storage/content-body.js';
+import { isTemporaryStorageRefusal } from '../storage/control-store-errors.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
@@ -162,6 +170,7 @@ import {
   workspaceRestorePredecessorDir,
 } from '../storage/fs-layout.js';
 import { readImmutableContentBytes } from '../storage/immutable-content-read.js';
+import { readTrustedGenerationDigestInTx } from '../storage/installation-audit.js';
 import { goalState, readAgent, readGoal } from '../storage/lifecycle-bindings-agents.js';
 import {
   GATE_BINDING,
@@ -198,19 +207,16 @@ import {
 } from '../storage/storage-caller.js';
 import { readWorkspaceIdentityInTx } from '../storage/workspace-identity-read.js';
 import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-codecs.js';
-import {
-  coreTarget,
-  nanohostTarget,
-  workspaceTargetOperations,
-} from '../storage/workspace-target.js';
+import { coreTarget, workspaceTargetOperations } from '../storage/workspace-target.js';
 import { recordConfirmation, recordRestore } from '../vault/restore-history.js';
-import { sealWorkspaceVaultInTx } from '../vault/vault-derived-native.js';
 import { workspaceVaultRestoreId } from '../vault/vault-restore-merge.js';
+import { hasBlockingWorkerEndInTx } from '../vault/vault-storage.js';
 import {
   channelsRequested,
   channelsSettled,
   hasOpenChannelRefusal,
 } from '../workspace/channel-refusal.js';
+import { publicWorkspaceRepositoryUrl } from '../workspace/repository-source.js';
 import {
   DATABASE_CHECK,
   ServerWorkspaceBackupPurposeSchema,
@@ -226,6 +232,7 @@ import {
   countUnfinishedWorkInTx,
   settleWorkspaceWork,
 } from '../workspace/workspace-drain.js';
+import { currentConfigReadSet } from './config.js';
 
 /** Minimal serializable Artifact origin facts passed into off-Main Workspace product projections. */
 export interface WorkspaceProjectionArtifactOriginInput {
@@ -435,34 +442,6 @@ function resolvePersonalWorkspaceTargetInTx(
   return { workspaceId: primary, bound: false };
 }
 
-function nanoHostStoreStatusInCoreTx(
-  tx: StorageReadTx,
-  dataRoot: string
-): 'never-created' | 'present' | 'unavailable' {
-  const hostDbPath = nanohostTarget(dataRoot).dbPath;
-  const recorded =
-    tx.get<{ readonly ok: number }>(
-      'SELECT 1 AS ok FROM server_settings WHERE key = ? LIMIT 1',
-      'storage.server-owner:nanohost'
-    ) !== undefined;
-  if (existsSync(hostDbPath)) {
-    try {
-      return statSync(hostDbPath).size > 0 ? 'present' : 'unavailable';
-    } catch {
-      return 'unavailable';
-    }
-  }
-  if (
-    recorded ||
-    existsSync(`${hostDbPath}-wal`) ||
-    existsSync(`${hostDbPath}-shm`) ||
-    existsSync(`${hostDbPath}-journal`)
-  ) {
-    return 'unavailable';
-  }
-  return 'never-created';
-}
-
 const archiveStartKey = (workspaceId: string, revision: number) =>
   `workspace-w4:${workspaceId}:${revision}`;
 
@@ -540,7 +519,16 @@ function archiveDrain(ctx: StorageReadContext, input: DrainInput) {
     owner
   ).root;
   return {
-    reader: { tx: ctx.tx, owner, contentRoot },
+    reader: {
+      tx: ctx.tx,
+      coreTx: ctx.coreTx,
+      nanohostTx: ctx.nanohostTx,
+      nanohostUnavailable: ctx.nanohostUnavailable,
+      dataRoot: ctx.dataRoot,
+      now: ctx.now,
+      owner,
+      contentRoot,
+    },
     drain: {
       workspaceId,
       actorUserId: start.actor.id,
@@ -683,7 +671,7 @@ function countActiveUnsettledWorkForCaptureInTx(tx: StorageReadTx, workspaceId: 
       if (task.taskId !== id || task.threadId !== threadId || task.workspaceId !== workspaceId) {
         throw refusal('recovery_required', 'workspace-backup-task-row', 'read');
       }
-      if (task.cleanup_unresolved || task.state === 'Active' || task.state === 'Stopping') {
+      if (task.state === 'Active' || task.state === 'Stopping') {
         count += 1;
       }
     }
@@ -732,15 +720,22 @@ function countUnfinishedHostingInTx(
   generation: number
 ): number {
   // J2 disposes a member. Only S12/S13 stop its incarnation; neither proof implies the other.
-  // A backend session is a continuation reference and is not a live claim.
+  // An uncleaned backend session with a sandbox binding before participant join is still a live claim.
   const row = tx.get<{ count: number }>(
     `SELECT
     (SELECT count(*) FROM sandbox_participants p
      LEFT JOIN sandbox_runtime_records s ON s.sandbox_runtime_id=p.sandbox_incarnation
      WHERE p.workspace_id=? AND p.db_generation=?
        AND (p.state IS NOT 'disposed' OR s.lifecycle_state IS NOT 'stopped')) +
+    (SELECT count(*) FROM worker_backend_sessions b
+     WHERE b.workspace_id=? AND b.state <> 'cleaned' AND b.sandbox_binding_ref IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM sandbox_participants p WHERE p.attempt_id = b.attempt_id)) +
     (SELECT count(*) FROM worker_storage_bindings
-     WHERE workspace_id=? AND state='purge-pending') +
+     WHERE workspace_id=? AND (
+       state IN ('attached', 'purge-pending')
+       OR writer_hold <> 0
+       OR (state = 'unknown' AND current_sandbox_binding_ref IS NOT NULL)
+     )) +
     -- V1 can reserve the Sandbox before the first participant joins.
     (SELECT count(*) FROM worker_storage_bindings v
      LEFT JOIN sandbox_runtime_records s ON s.sandbox_binding_ref=v.current_sandbox_binding_ref
@@ -749,6 +744,7 @@ function countUnfinishedHostingInTx(
        AND s.lifecycle_state IS NOT 'stopped') AS count`,
     workspaceId,
     generation,
+    workspaceId,
     workspaceId,
     workspaceId
   );
@@ -1560,16 +1556,18 @@ const MemberAdmitRecoveryPayloadSchema = z.strictObject({
   requestId: RequestIdSchema,
 });
 
-const WorkspaceRecordUpdatePayloadSchema = z.strictObject({
-  dataRoot: z.string().min(1).optional(),
-  workspaceId: WorkspaceIdSchema,
-  requestId: RequestIdSchema,
-  updatedAt: z.string().datetime(),
-  name: z.string().min(1).optional(),
-  kind: WorkspaceKindSchema.optional(),
-  channels: z.enum(['on', 'off']).optional(),
-  targetGeneration: z.string().min(1).optional(),
-});
+const WorkspaceRecordUpdatePayloadSchema = z
+  .strictObject({
+    dataRoot: z.string().min(1).optional(),
+    workspaceId: WorkspaceIdSchema,
+    requestId: RequestIdSchema,
+    updatedAt: z.string().datetime(),
+    name: z.string().min(1).optional(),
+    kind: WorkspaceKindSchema.optional(),
+    channels: z.enum(['on', 'off']).optional(),
+    expectedReadSet: ExistingConfigReadSetSchema.optional(),
+  })
+  .refine((input) => (input.channels === 'on') === (input.expectedReadSet !== undefined));
 
 const WorkspaceRecordUpdateConfirmPayloadSchema = z.strictObject({
   workspaceId: WorkspaceIdSchema,
@@ -2994,11 +2992,13 @@ type ArchiveCommand = 'workspace.archive' | 'workspace.unarchive';
 type ArchiveCommit = z.output<typeof WorkspaceLifecycleArchiveCommitSchema>;
 const ArchiveModelRoleSchema = z.enum(['coordinator', 'worker', 'other']).nullable();
 const ArchiveCascadeDigestSchema = z.string().regex(/^sha256:[0-9a-f]{64}$/);
+const ArchiveConnectedChannelsSchema = z.array(z.string().min(1)).nullable();
 type ArchiveInput = {
   caller: StorageCaller;
   commit: ArchiveCommit;
   modelRole?: 'coordinator' | 'worker' | 'other' | null | undefined;
   confirmCascadeDigest?: string | undefined;
+  connectedChannelIds?: readonly string[] | null | undefined;
 };
 type ArchiveRecordResult = CoreWorkspaceRegistryRecord & {
   readonly affected?: CascadeAffectedSummary | undefined;
@@ -3247,6 +3247,7 @@ function archiveStep<const Op extends string>(
         commit?: unknown;
         modelRole?: unknown;
         confirmCascadeDigest?: unknown;
+        connectedChannelIds?: unknown;
       } | null;
       const caller = parseStorageCaller(obj?.caller);
       const parsed = WorkspaceLifecycleArchiveCommitSchema.safeParse(obj?.commit);
@@ -3279,11 +3280,20 @@ function archiveStep<const Op extends string>(
         }
         confirmCascadeDigest = parsedDigest.data;
       }
+      let connectedChannelIds: readonly string[] | null | undefined;
+      if (obj?.connectedChannelIds !== undefined) {
+        const parsedChannels = ArchiveConnectedChannelsSchema.safeParse(obj.connectedChannelIds);
+        if (!parsedChannels.success) {
+          throw refusal('invalid_request', 'workspace-archive-channels', 'validate');
+        }
+        connectedChannelIds = parsedChannels.data;
+      }
       return {
         caller,
         commit: parsed.data,
         modelRole,
         ...(confirmCascadeDigest !== undefined ? { confirmCascadeDigest } : {}),
+        ...(connectedChannelIds !== undefined ? { connectedChannelIds } : {}),
       };
     },
     bindSubject: () => 'core',
@@ -3366,9 +3376,10 @@ function archiveStep<const Op extends string>(
         const planned = planAndProjectCascadeInTx(
           ctx.ownerTx,
           { workspaceId: commit.workspaceId, action: 'workspace.archive' },
-          caller
+          caller,
+          { connectedChannelIds: input.connectedChannelIds ?? null }
         );
-        if (planned.confirmationRequired) {
+        if (planned.confirmationRequired || input.confirmCascadeDigest !== undefined) {
           if (input.confirmCascadeDigest !== planned.confirmationDigest) {
             throw new StorageOperationRefusalError('cascade_confirmation_required', {
               owner: 'Workspace',
@@ -3432,8 +3443,19 @@ function archiveStep<const Op extends string>(
         }
         let liveWork: number;
         try {
+          if (
+            hasBlockingWorkerEndInTx(
+              ctx.ownerTx,
+              ctx.tx,
+              ctx.nanohostTx,
+              row.workspace_id,
+              row.active_db_generation
+            )
+          )
+            throw refusal('recovery_required', 'workspace-archive-worker-end', 'execute');
           liveWork = countUnfinishedWorkInTx(ctx.ownerTx, commit.workspaceId);
         } catch (error) {
+          if (error instanceof StorageOperationRefusalError) throw error;
           logRedactedErrorCause('workspace-archive-w5-work-read', error);
           throw new StorageOperationRefusalError(
             'recovery_required',
@@ -3441,6 +3463,7 @@ function archiveStep<const Op extends string>(
             { cause: error }
           );
         }
+        const liveAttempts = countUnclosedWorkspaceAttemptsInTx(ctx.tx, commit.workspaceId);
         const liveHosting = liveHostingCount(
           ctx,
           dataRoot,
@@ -3449,7 +3472,7 @@ function archiveStep<const Op extends string>(
         );
         evidence = {
           ...commit.evidence,
-          unfinishedWork: Math.max(commit.evidence.unfinishedWork, liveWork),
+          unfinishedWork: Math.max(commit.evidence.unfinishedWork, liveWork + liveAttempts),
           unfinishedHosting: Math.max(commit.evidence.unfinishedHosting, liveHosting),
         };
       }
@@ -3740,6 +3763,7 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
     kind: 'write',
     op,
     whileFrozen: (input: DeleteInput) => input.del.workspaceId,
+    readsNanoHost: 'optional' as const,
     readsOwnerOf: (input: DeleteInput) => ({
       scope: 'workspace' as const,
       workspaceId: input.del.workspaceId,
@@ -3909,8 +3933,19 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       }
       let holdIds: readonly string[];
       try {
+        if (
+          hasBlockingWorkerEndInTx(
+            ctx.ownerTx,
+            ctx.tx,
+            ctx.nanohostTx,
+            row.workspace_id,
+            row.active_db_generation
+          )
+        )
+          throw refusal('recovery_required', 'workspace-delete-worker-end', 'execute');
         holdIds = readWorkspaceLegalHoldIdsInTx(ctx.ownerTx, del.workspaceId);
       } catch (error) {
+        if (error instanceof StorageOperationRefusalError) throw error;
         logRedactedErrorCause('workspace-delete-hold-read', error);
         throw new StorageOperationRefusalError(
           'recovery_required',
@@ -3985,9 +4020,6 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
           { cause: error }
         );
       }
-      // RG-B5: seal origin-scoped Vault tokens, plans, and active receipts in this SAME transaction
-      // BEFORE W8 so the mandatory W8 binding guard verifies the live Vault seal rows in Core DB.
-      sealWorkspaceVaultInTx(ctx.tx, del.workspaceId, new Date(ctx.now));
       runLifecycleTransition(ctx.tx, {
         object: 'Workspace',
         ownerModule: 'Workspace',
@@ -5556,6 +5588,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
   recordUpdate: {
     kind: 'write',
     op: 'workspace.record.update',
+    readsCore: true,
     families: ['workspace'],
     validateInput: (payload: unknown) => {
       const caller = requireUserCaller(
@@ -5659,6 +5692,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ...(input.update.name !== undefined ? { name: input.update.name } : {}),
           ...(input.update.kind !== undefined ? { kind: input.update.kind } : {}),
           ...(input.update.channels !== undefined ? { channels: input.update.channels } : {}),
+          ...(input.update.expectedReadSet
+            ? { expectedReadSet: input.update.expectedReadSet }
+            : {}),
         },
         responseKind: 'workspace',
         responseId: input.update.workspaceId,
@@ -5790,7 +5826,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ? channelsRequested(input.update.channels)
           : 'Workspace metadata updated.',
       });
-      appendAuditEvent(ctx.tx, updateAudit);
       if (input.update.channels !== undefined && channelsDecisionId !== null) {
         const { channels: _prevChannels, ...baseSettings } = identity.settingsHead.document;
         const nextSettingsDoc: WorkspaceSettingsConfigV2 = WorkspaceSettingsConfigV2Schema.parse({
@@ -5812,62 +5847,74 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             changes: ctx.tx.run(sql, ...params).changes,
           }),
         };
-        const targetGeneration =
-          input.update.targetGeneration ??
-          ctx.tx.get<{ readonly targetGeneration: string }>(
-            'SELECT target_generation AS targetGeneration FROM config_revisions WHERE revision_id = ?',
-            identity.settingsHead.revisionId
-          )?.targetGeneration ??
-          '1';
         const policySnapshotId =
           readPolicyHeadIdInTx(ctx.tx, {
             kind: 'workspace',
             workspaceId: input.update.workspaceId,
           }) ?? 'initial';
-        recordProductPermissionDecisionInTx(ctx.tx, {
-          ownerScope: 'workspace',
-          workspaceId: input.update.workspaceId,
-          decision: {
-            decisionId: channelsDecisionId,
-            action: 'workspace.configure',
-            result: 'allow',
-            reasonCode: 'granted',
-            policyEngineVersion: 'nanocore-policy:v1',
-            policySnapshotId,
-            subjectSummary: { principal: { kind: 'human', id: input.caller.userId } },
-            resourceSummary: {
-              kind: 'config',
-              scope: 'workspace',
-              workspaceId: input.update.workspaceId,
-              configKind: 'workspace.settings',
-            },
-            contextSummary: {
-              operation: 'workspace.update',
-              requestId: input.update.requestId,
-              channels: input.update.channels,
-            },
-            enforcementPoint: 'workspace.update@decide',
-            auditEventId: updateAudit.id,
-            now: input.update.updatedAt,
-          },
-        });
+        const targetGeneration = readTrustedGenerationDigestInTx(
+          ctx,
+          'workspace',
+          input.update.workspaceId
+        );
+        const reviewed = currentConfigReadSet(
+          wsSql,
+          ctx.coreTx,
+          settingsKey,
+          identity.settingsHead,
+          targetGeneration
+        );
+        const expectedReadSet =
+          input.update.channels === 'off' ? reviewed : input.update.expectedReadSet!;
         publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
           key: settingsKey,
-          expectedRevisionId: identity.settingsHead.revisionId,
+          expectedReadSet,
+          resolvedDependencies: reviewed.dependencies,
           document: nextSettingsDoc,
           proposer: { kind: 'user', id: input.caller.userId },
           reason: channelsRequested(input.update.channels),
-          decisionId: channelsDecisionId,
-          auditEventId: updateAudit.id,
+          recordDecision: () => {
+            appendAuditEvent(ctx.tx, updateAudit);
+            recordProductPermissionDecisionInTx(ctx.tx, {
+              ownerScope: 'workspace',
+              workspaceId: input.update.workspaceId,
+              decision: {
+                decisionId: channelsDecisionId,
+                action: 'workspace.configure',
+                result: 'allow',
+                reasonCode: 'granted',
+                policyEngineVersion: 'nanocore-policy:v1',
+                policySnapshotId,
+                subjectSummary: { principal: { kind: 'human', id: input.caller.userId } },
+                resourceSummary: {
+                  kind: 'config',
+                  scope: 'workspace',
+                  workspaceId: input.update.workspaceId,
+                  configKind: 'workspace.settings',
+                },
+                contextSummary: {
+                  operation: 'workspace.update',
+                  requestId: input.update.requestId,
+                  channels: input.update.channels,
+                },
+                enforcementPoint: 'workspace.update@decide',
+                auditEventId: updateAudit.id,
+                now: input.update.updatedAt,
+              },
+            });
+            return { decisionId: channelsDecisionId, auditEventId: updateAudit.id };
+          },
           publishedAt: input.update.updatedAt,
           targetGeneration,
           requestKey: `workspace.update:${input.update.workspaceId}:${input.update.requestId}`,
           inputHash: sha256CanonicalJson({
             workspaceId: input.update.workspaceId,
             channels: input.update.channels,
-            expectedRevisionId: identity.settingsHead.revisionId,
+            expectedReadSet,
           }),
         });
+      } else {
+        appendAuditEvent(ctx.tx, updateAudit);
       }
       appendAuditEvent(
         ctx.tx,
@@ -6612,12 +6659,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             ctx.now,
             ctx.now
           );
-          const hasConfigSpine =
-            wsTx.get<{ readonly ok: number }>(
-              `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
-            )?.ok === 1;
           if (
-            hasConfigSpine &&
+            hasConfigHeadsTableInTx(wsTx) &&
             (!ctx.dataRoot || classifyDataRootConfigAuthority(ctx.dataRoot) === 's2-sqlite')
           ) {
             const wsSql = {
@@ -6852,6 +6895,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           requireCleanAtRest: true,
         });
       } catch (error) {
+        if (isTemporaryStorageRefusal(error)) throw error;
         logRedactedErrorCause('workspace-activate-migration-failed', error, {
           workspaceId: activate.workspaceId,
           generation: activate.generation,
@@ -7182,6 +7226,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           requireCleanAtRest: row.lifecycle_state !== 'active',
         });
       } catch (error) {
+        if (isTemporaryStorageRefusal(error)) throw error;
         logRedactedErrorCause('workspace-returned-migration-failed', error, {
           workspaceId: prepare.workspaceId,
           generation: row.active_db_generation,
@@ -7445,6 +7490,7 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     families: ['workspace'],
     lifecycleObjects: ['Turn', 'Gate', 'Item', 'Agent', 'Task', 'Goal'],
     readsCore: true,
+    readsNanoHost: 'optional',
     whileArchiving: true,
     validateInput: (payload: unknown): DrainInput => ({
       // Both the effects declaration and the write use this worker clock sample, never a caller deadline.
@@ -9480,7 +9526,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (requiresServerPolicyNarrowing) {
         if (
           !activate.serverPolicyNarrowing ||
-          activate.serverPolicyNarrowing.expectedHeadRevisionId !== currentServerPolicyHeadId ||
           activate.serverPolicyNarrowing.plan.blocked.length > 0 ||
           !isDeepStrictEqual(activate.serverPolicyNarrowing.loss, expectedPolicyLoss) ||
           !isDeepStrictEqual(activate.serverPolicyNarrowing.plan, currentPolicyPlan)
@@ -10039,7 +10084,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             throw new Error('Selected Workspace generation is missing control_workspaces row.');
           }
           if (requireIdleCut) {
-            unfinishedWork = countActiveUnsettledWorkForCaptureInTx(wsTx, workspaceId);
+            unfinishedWork =
+              countActiveUnsettledWorkForCaptureInTx(wsTx, workspaceId) +
+              countUnclosedWorkspaceAttemptsInTx(ctx.tx, workspaceId);
           }
           knowledgeBaseIds = wsTx
             .all<{ readonly knowledge_base_id: string }>(
@@ -10425,12 +10472,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     validateInput: (payload: unknown) => {
       const record = payload as {
         readonly caller?: unknown;
+        readonly expectedReadSet?: unknown;
         readonly actor?: unknown;
         readonly workspaceId?: unknown;
         readonly url?: unknown;
         readonly commit?: unknown;
-        readonly expectedRevision?: unknown;
-        readonly expectedTargetGeneration?: unknown;
         readonly authentication?: unknown;
         readonly dataRoot?: unknown;
       } | null;
@@ -10442,28 +10488,24 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         .strictObject({
           actor: StoragePolicyActorSchema.optional(),
           workspaceId: WorkspaceIdSchema,
+          expectedReadSet: ExistingConfigReadSetSchema,
           url: z.string().min(1),
           commit: z.string().regex(/^[0-9a-f]{40}$/),
-          expectedRevision: z.string().min(1).nullable(),
-          expectedTargetGeneration: z.string().min(1).optional(),
           authentication: z.unknown().optional(),
           dataRoot: z.string().min(1).optional(),
         })
         .safeParse({
           ...(record?.actor !== undefined ? { actor: record.actor } : {}),
           workspaceId: record?.workspaceId,
+          expectedReadSet: record?.expectedReadSet,
           url: record?.url,
           commit: record?.commit,
-          expectedRevision: record?.expectedRevision,
-          ...(record?.expectedTargetGeneration !== undefined
-            ? { expectedTargetGeneration: record.expectedTargetGeneration }
-            : {}),
           ...(record?.authentication !== undefined
             ? { authentication: record.authentication }
             : {}),
           ...(record?.dataRoot !== undefined ? { dataRoot: record.dataRoot } : {}),
         });
-      if (!parsed.success || !isPublicGitHubRepositoryUrl(parsed.data.url)) {
+      if (!parsed.success || publicWorkspaceRepositoryUrl(parsed.data.url) !== parsed.data.url) {
         throw refusal('invalid_request', 'workspace-repository-supply-input', 'validate');
       }
       return { caller, ...parsed.data };
@@ -10475,7 +10517,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly caller: UserStorageCaller;
         readonly actor?: StoragePolicyActor | undefined;
         readonly workspaceId: string;
-        readonly expectedTargetGeneration?: string | undefined;
       }
     ) => {
       const authority = authorizeWorkspaceMutationInTx(ctx, {
@@ -10483,9 +10524,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         caller: input.caller,
         action: 'workspace.configure',
         ...(input.actor !== undefined ? { actor: input.actor } : {}),
-        ...(input.expectedTargetGeneration !== undefined
-          ? { expectedTargetGeneration: input.expectedTargetGeneration }
-          : {}),
       });
       return { allowed: true as const, grant: authority };
     },
@@ -10533,11 +10571,10 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       input: {
         readonly caller: UserStorageCaller;
         readonly actor?: StoragePolicyActor | undefined;
+        readonly expectedReadSet: z.output<typeof ExistingConfigReadSetSchema>;
         readonly workspaceId: string;
         readonly url: string;
         readonly commit: string;
-        readonly expectedRevision: string | null;
-        readonly expectedTargetGeneration?: string | undefined;
         readonly authentication?: unknown;
         readonly dataRoot?: string | undefined;
       },
@@ -10572,16 +10609,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (!currentHead || currentHead.removed || !currentHead.document) {
         throw refusal('recovery_required', 'workspace-repository-supply-head-missing', 'execute');
       }
-      const isUntouchedEmptySeed =
-        currentHead.origin === 'shipped-defaults' && currentHead.document.sources.length === 0;
-      const effectiveCurrentRevision = isUntouchedEmptySeed ? null : currentHead.revisionId;
-      if (
-        input.expectedRevision !== effectiveCurrentRevision &&
-        !(isUntouchedEmptySeed && input.expectedRevision === currentHead.revisionId)
-      ) {
-        throw refusal('revision_conflict', 'workspace-repository-supply-revision', 'execute');
-      }
-
       const existingSources = currentHead.document.sources;
       let existingAttached: WorkspaceDataSourcesConfigV2['sources'][number] | undefined;
       if (existingSources.length > 0) {
@@ -10599,12 +10626,16 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           only.repository?.role === 'primary' &&
           only.repository.worktreeMode === 'public-readonly' &&
           only.locator.kind === 'git' &&
-          isPublicGitHubRepositoryUrl(only.locator.url) &&
+          publicWorkspaceRepositoryUrl(only.locator.url) === only.locator.url &&
           only.locator.commit.length === 40;
         if (!isManagedAttachment || only.locator.kind !== 'git' || only.locator.url !== input.url) {
           throw refusal('conflict', 'workspace-repository-supply-unavailable', 'execute');
         }
         if (only.locator.commit === input.commit) {
+          checkConfigReadSet(
+            input.expectedReadSet,
+            currentConfigReadSet(wsSql, ctx.coreTx, dsKey, currentHead, grant.generationDigest)
+          );
           return;
         }
         existingAttached = only;
@@ -10641,67 +10672,71 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       });
 
       const decisionId = allocateEntityId('pd');
-      const changedFields = existingAttached
-        ? ['locator']
-        : ['id', 'kind', 'locator', 'access', 'sensitivity', 'allowedSlotKinds', 'status'];
-      const audit = prepareAuditEvent({
-        workspaceId: input.workspaceId,
-        category: 'system',
-        action: 'data_source_catalog.authority.update',
-        actor: { kind: 'user', id: input.caller.userId },
-        ...(input.authentication
-          ? {
-              authentication: input.authentication as Parameters<
-                typeof prepareAuditEvent
-              >[0]['authentication'],
-            }
-          : {}),
-        resource: `data-source-catalog:${WORKSPACE_REPOSITORY_SOURCE_ID}`,
-        outcome: 'succeeded',
-        severity: 'info',
-        permissionDecisionId: decisionId,
-        summary: `Workspace data source catalog authority changed for ${WORKSPACE_REPOSITORY_SOURCE_ID}: ${changedFields.join(', ')}. Public commit: ${input.commit}.`,
-      });
-      appendAuditEvent(ctx.tx, audit);
-      recordProductPermissionDecisionInTx(ctx.tx, {
-        ownerScope: 'workspace',
-        workspaceId: input.workspaceId,
-        decision: {
-          decisionId,
-          action: 'workspace.configure',
-          result: 'allow',
-          reasonCode: 'granted',
-          policyEngineVersion: 'nanocore-policy:v1',
-          policySnapshotId: grant.policySnapshotId,
-          ...(grant.evaluatedRules !== undefined ? { evaluatedRules: grant.evaluatedRules } : {}),
-          subjectSummary: { principal: { kind: 'human', id: input.caller.userId } },
-          resourceSummary: {
-            kind: 'config',
-            scope: 'workspace',
-            workspaceId: input.workspaceId,
-            configKind: 'workspace.data-sources',
-          },
-          contextSummary: {
-            operation: 'workspace.repository-supply',
-            repositoryUrl: input.url,
-            commit: input.commit,
-            targetGeneration: grant.generationDigest,
-          },
-          enforcementPoint: 'workspace.repository-supply@decide',
-          auditEventId: audit.id,
-          now: ctx.now,
-        },
-      });
       publishConfigRevisionInTx(wsSql, workspaceDataSourcesKindDescriptor, {
         key: dsKey,
-        expectedRevisionId: currentHead.revisionId,
+        expectedReadSet: input.expectedReadSet,
+        resolvedDependencies: [],
         document: nextDoc,
         proposer: { kind: 'user', id: input.caller.userId },
         reason: existingAttached
           ? `Refresh Workspace repository commit to ${input.commit}`
           : `Attach Workspace repository at ${input.commit}`,
-        decisionId,
-        auditEventId: audit.id,
+        recordDecision: () => {
+          const changedFields = existingAttached
+            ? ['locator']
+            : ['id', 'kind', 'locator', 'access', 'sensitivity', 'allowedSlotKinds', 'status'];
+          const audit = prepareAuditEvent({
+            workspaceId: input.workspaceId,
+            category: 'system',
+            action: 'data_source_catalog.authority.update',
+            actor: { kind: 'user', id: input.caller.userId },
+            ...(input.authentication
+              ? {
+                  authentication: input.authentication as Parameters<
+                    typeof prepareAuditEvent
+                  >[0]['authentication'],
+                }
+              : {}),
+            resource: `data-source-catalog:${WORKSPACE_REPOSITORY_SOURCE_ID}`,
+            outcome: 'succeeded',
+            severity: 'info',
+            permissionDecisionId: decisionId,
+            summary: `Workspace data source catalog authority changed for ${WORKSPACE_REPOSITORY_SOURCE_ID}: ${changedFields.join(', ')}. Public commit: ${input.commit}.`,
+          });
+          appendAuditEvent(ctx.tx, audit);
+          recordProductPermissionDecisionInTx(ctx.tx, {
+            ownerScope: 'workspace',
+            workspaceId: input.workspaceId,
+            decision: {
+              decisionId,
+              action: 'workspace.configure',
+              result: 'allow',
+              reasonCode: 'granted',
+              policyEngineVersion: 'nanocore-policy:v1',
+              policySnapshotId: grant.policySnapshotId,
+              ...(grant.evaluatedRules !== undefined
+                ? { evaluatedRules: grant.evaluatedRules }
+                : {}),
+              subjectSummary: { principal: { kind: 'human', id: input.caller.userId } },
+              resourceSummary: {
+                kind: 'config',
+                scope: 'workspace',
+                workspaceId: input.workspaceId,
+                configKind: 'workspace.data-sources',
+              },
+              contextSummary: {
+                operation: 'workspace.repository-supply',
+                repositoryUrl: input.url,
+                commit: input.commit,
+                targetGeneration: grant.generationDigest,
+              },
+              enforcementPoint: 'workspace.repository-supply@decide',
+              auditEventId: audit.id,
+              now: ctx.now,
+            },
+          });
+          return { decisionId, auditEventId: audit.id };
+        },
         publishedAt: ctx.now,
         targetGeneration: grant.generationDigest,
         requestKey: `workspace.repository-supply:${input.workspaceId}:${decisionId}`,
@@ -10709,7 +10744,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           workspaceId: input.workspaceId,
           url: input.url,
           commit: input.commit,
-          expectedRevisionId: currentHead.revisionId,
         }),
       });
     },
@@ -10723,12 +10757,11 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
     validateInput: (payload: unknown) => {
       const record = payload as {
         readonly caller?: unknown;
+        readonly expectedReadSet?: unknown;
         readonly policyActor?: unknown;
         readonly actor?: unknown;
         readonly workspaceId?: unknown;
         readonly knowledgeBaseId?: unknown;
-        readonly expectedRevisionId?: unknown;
-        readonly expectedTargetGeneration?: unknown;
         readonly requestId?: unknown;
         readonly mode?: unknown;
         readonly mounts?: unknown;
@@ -10746,9 +10779,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
             })
             .optional(),
           workspaceId: WorkspaceIdSchema,
+          expectedReadSet: ExistingConfigReadSetSchema,
           knowledgeBaseId: KnowledgeBaseIdSchema,
-          expectedRevisionId: z.string().min(1),
-          expectedTargetGeneration: z.string().min(1).optional(),
           requestId: RequestIdSchema,
           mode: z.enum(['import', 'rollback']),
           mounts: KnowledgeMountsSchema.nullable(),
@@ -10758,11 +10790,8 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ...(record?.policyActor !== undefined ? { policyActor: record.policyActor } : {}),
           ...(record?.actor !== undefined ? { actor: record.actor } : {}),
           workspaceId: record?.workspaceId,
+          expectedReadSet: record?.expectedReadSet,
           knowledgeBaseId: record?.knowledgeBaseId,
-          expectedRevisionId: record?.expectedRevisionId,
-          ...(record?.expectedTargetGeneration !== undefined
-            ? { expectedTargetGeneration: record.expectedTargetGeneration }
-            : {}),
           requestId: record?.requestId,
           mode: record?.mode,
           mounts: record?.mounts,
@@ -10780,7 +10809,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly caller: StorageCaller;
         readonly policyActor?: StoragePolicyActor | undefined;
         readonly workspaceId: string;
-        readonly expectedTargetGeneration?: string | undefined;
       }
     ) => {
       const authority = authorizeWorkspaceMutationInTx(ctx, {
@@ -10788,9 +10816,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         caller: input.caller,
         action: 'knowledge.write',
         ...(input.policyActor !== undefined ? { actor: input.policyActor } : {}),
-        ...(input.expectedTargetGeneration !== undefined
-          ? { expectedTargetGeneration: input.expectedTargetGeneration }
-          : {}),
       });
       return { allowed: true as const, grant: authority };
     },
@@ -10839,10 +10864,9 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
         readonly caller: StorageCaller;
         readonly policyActor?: StoragePolicyActor | undefined;
         readonly actor?: ActorRef | undefined;
+        readonly expectedReadSet: z.output<typeof ExistingConfigReadSetSchema>;
         readonly workspaceId: string;
         readonly knowledgeBaseId: string;
-        readonly expectedRevisionId: string;
-        readonly expectedTargetGeneration?: string | undefined;
         readonly requestId: string;
         readonly mode: 'import' | 'rollback';
         readonly mounts: z.output<typeof KnowledgeMountsSchema> | null;
@@ -10878,9 +10902,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
       if (!currentHead || currentHead.removed || !currentHead.document) {
         throw refusal('recovery_required', 'workspace-knowledge-mounts-head', 'execute');
       }
-      if (currentHead.revisionId !== input.expectedRevisionId) {
-        throw refusal('revision_conflict', 'workspace-knowledge-mounts-revision', 'execute');
-      }
       if (input.mode === 'import') {
         const expectedCreation = creationManagedKnowledgeMount(input.knowledgeBaseId);
         const existingMounts = currentHead.document.knowledgeMounts;
@@ -10908,70 +10929,80 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           ? { kind: 'user', id: input.caller.userId }
           : { kind: 'system', id: 'nanocore', responsibleUserId: null });
       const decisionId = allocateEntityId('pd');
-      const audit = prepareAuditEvent({
-        workspaceId: input.workspaceId,
-        category: 'knowledge',
-        action:
-          input.mode === 'import'
-            ? 'workspace.knowledge-mounts.import'
-            : 'workspace.knowledge-mounts.rollback',
-        actor: actorRef,
-        requestId: input.requestId,
-        outcome: 'succeeded',
-        resource: `workspace:${input.workspaceId}`,
-        severity: 'info',
-        permissionDecisionId: decisionId,
-        summary:
-          input.mode === 'import'
-            ? 'Updated Workspace Knowledge mounts for package import.'
-            : 'Restored prior Workspace Knowledge mounts after aborted package import.',
-      });
-      appendAuditEvent(ctx.tx, audit);
-      recordProductPermissionDecisionInTx(ctx.tx, {
-        ownerScope: 'workspace',
-        workspaceId: input.workspaceId,
-        decision: {
-          decisionId,
-          action: 'knowledge.write',
-          result: 'allow',
-          reasonCode: 'granted',
-          policyEngineVersion: 'nanocore-policy:v1',
-          policySnapshotId: grant.policySnapshotId,
-          ...(grant.evaluatedRules !== undefined ? { evaluatedRules: grant.evaluatedRules } : {}),
-          subjectSummary: {
-            principal:
-              actorRef.kind === 'user'
-                ? { kind: 'human', id: actorRef.id }
-                : { kind: actorRef.kind, id: actorRef.id },
-          },
-          resourceSummary: {
-            kind: 'config',
-            scope: 'workspace',
-            workspaceId: input.workspaceId,
-            configKind: 'workspace.settings',
-          },
-          contextSummary: {
-            operation: 'knowledge.package.import',
-            requestId: input.requestId,
-            mode: input.mode,
-            targetGeneration: grant.generationDigest,
-          },
-          enforcementPoint: 'knowledge.package.import@decide',
-          auditEventId: audit.id,
-          now: ctx.now,
-        },
-      });
       publishConfigRevisionInTx(wsSql, workspaceSettingsKindDescriptor, {
         key: settingsKey,
-        expectedRevisionId: currentHead.revisionId,
+        expectedReadSet: input.expectedReadSet,
+        resolvedDependencies: currentConfigReadSet(
+          wsSql,
+          ctx.coreTx,
+          settingsKey,
+          currentHead,
+          grant.generationDigest
+        ).dependencies,
         document: nextSettingsDoc,
         proposer: actorRef,
         reason:
           input.mode === 'import'
             ? 'Update Workspace Knowledge mounts during package import'
             : 'Restore Workspace Knowledge mounts after aborted package import',
-        decisionId,
-        auditEventId: audit.id,
+        recordDecision: () => {
+          const audit = prepareAuditEvent({
+            workspaceId: input.workspaceId,
+            category: 'knowledge',
+            action:
+              input.mode === 'import'
+                ? 'workspace.knowledge-mounts.import'
+                : 'workspace.knowledge-mounts.rollback',
+            actor: actorRef,
+            requestId: input.requestId,
+            outcome: 'succeeded',
+            resource: `workspace:${input.workspaceId}`,
+            severity: 'info',
+            permissionDecisionId: decisionId,
+            summary:
+              input.mode === 'import'
+                ? 'Updated Workspace Knowledge mounts for package import.'
+                : 'Restored prior Workspace Knowledge mounts after aborted package import.',
+          });
+          appendAuditEvent(ctx.tx, audit);
+          recordProductPermissionDecisionInTx(ctx.tx, {
+            ownerScope: 'workspace',
+            workspaceId: input.workspaceId,
+            decision: {
+              decisionId,
+              action: 'knowledge.write',
+              result: 'allow',
+              reasonCode: 'granted',
+              policyEngineVersion: 'nanocore-policy:v1',
+              policySnapshotId: grant.policySnapshotId,
+              ...(grant.evaluatedRules !== undefined
+                ? { evaluatedRules: grant.evaluatedRules }
+                : {}),
+              subjectSummary: {
+                principal:
+                  actorRef.kind === 'user'
+                    ? { kind: 'human', id: actorRef.id }
+                    : { kind: actorRef.kind, id: actorRef.id },
+              },
+              resourceSummary: {
+                kind: 'config',
+                scope: 'workspace',
+                workspaceId: input.workspaceId,
+                configKind: 'workspace.settings',
+              },
+              contextSummary: {
+                operation: 'knowledge.package.import',
+                requestId: input.requestId,
+                mode: input.mode,
+                targetGeneration: grant.generationDigest,
+              },
+              enforcementPoint: 'knowledge.package.import@decide',
+              auditEventId: audit.id,
+              now: ctx.now,
+            },
+          });
+          return { decisionId, auditEventId: audit.id };
+        },
         publishedAt: ctx.now,
         targetGeneration: grant.generationDigest,
         requestKey: `knowledge.package.import:${input.workspaceId}:${input.requestId}:${input.mode}:${decisionId}`,
@@ -10979,7 +11010,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
           workspaceId: input.workspaceId,
           mode: input.mode,
           mounts: input.mounts,
-          expectedRevisionId: currentHead.revisionId,
         }),
       });
     },
@@ -10987,16 +11017,6 @@ export const workspaceStorageOperations = defineOwnerStorageOperations('Workspac
 });
 
 const WORKSPACE_REPOSITORY_SOURCE_ID = 'workspace-repository';
-
-function isPublicGitHubRepositoryUrl(value: string): boolean {
-  const match = /^https:\/\/github\.com\/([a-z0-9-]{1,39})\/([a-z0-9_.-]{1,100})\.git$/i.exec(
-    value
-  );
-  if (!match) return false;
-  const [, owner, repository] = match;
-  if (!owner || !repository || repository === '.' || repository === '..') return false;
-  return value === `https://github.com/${owner.toLowerCase()}/${repository.toLowerCase()}.git`;
-}
 
 /** Off-Main Core Workspace registry read helper. */
 export async function readCoreWorkspaceRegistryOffMain(

@@ -20,7 +20,7 @@ test('the local owner can submit and reopen an Assistant reply in Personal and s
       });
       expect(thread.visibility).toBe('private');
 
-      await page.goto(`${stack.webUrl}/chat/${workspaceId}/${thread.id}`);
+      await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${thread.id}`);
       await page.getByRole('textbox', { name: 'Message' }).fill('Please reply to this message.');
       const submit = page.waitForResponse(
         (response) =>

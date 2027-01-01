@@ -1,10 +1,10 @@
-import { isDeepStrictEqual } from 'node:util';
 import {
   type ConfigReadSet,
   type ConfigurationCandidateArtifact,
   ConfigurationCandidateArtifactSchema,
   type ProposeAdministrationConfigurationRequest,
   ProposeAdministrationConfigurationRequestSchema,
+  sameConfigReadSet,
 } from '@openkit/app-api-schemas';
 import {
   AgentConfigV2Schema,
@@ -153,18 +153,14 @@ async function resolveProposalReadSetThroughCore(
   if (!validation.valid || !validation.readSet || !validation.currentReadSet) {
     fail('configuration_dependency_unavailable');
   }
-  if (!isDeepStrictEqual(reviewedReadSet, validation.currentReadSet)) {
+  if (!sameConfigReadSet(reviewedReadSet, validation.currentReadSet)) {
     throw new OperationError(
       'config_read_set_conflict',
-      'The reviewed configuration revision, installation generation, or dependencies changed. Read the current configuration and propose again.',
+      'The reviewed configuration changed. Read it again before proposing.',
       409
     );
   }
-  return {
-    expectedRevision: reviewedReadSet.expectedRevision,
-    targetGeneration: reviewedReadSet.targetGeneration,
-    dependencies: validation.readSet.dependencies,
-  };
+  return validation.readSet;
 }
 
 /** Finds one registered Agent by its identity off Main, with the revision and read set of that document. */

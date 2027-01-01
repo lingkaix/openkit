@@ -5,10 +5,12 @@ import {
   VaultGrantRequestTermsSchema,
   type VaultGrantRequestView,
 } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
+import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { threadHome, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -19,7 +21,12 @@ import {
   TextField,
 } from '../../primitives';
 import { availableApprovalEffect } from '../chat/approval-effect';
-import { useDecisionItem, usePendingRequestDecision, useThreadDashboard } from '../chat/data';
+import {
+  decisionKey,
+  useDecisionItem,
+  usePendingRequestDecision,
+  useThreadDashboard,
+} from '../chat/data';
 import { ApprovalActions } from '../chat/timeline/decision-sheet';
 import { useHumanAttention, workspaceKeys } from '../workspace/data';
 import type { VaultReferenceRow } from './data';
@@ -51,6 +58,7 @@ export function VaultGrantRequestsPanel({
 }) {
   const agents = useVaultAgents(workspaceId);
   const client = useCoreClient();
+  const changes = useSentChanges(client);
   const cache = useQueryClient();
   const shares = useQuery({
     queryKey: ['settings', 'vault-workspace-shares', workspaceId],
@@ -173,7 +181,7 @@ export function VaultGrantRequestsPanel({
           await client.operations['vault.grant-request']({
             workspaceId,
             threadId,
-            requestId: crypto.randomUUID(),
+            requestId: createRequestId(),
             terms: input.terms,
           });
         else
@@ -278,6 +286,14 @@ export function VaultGrantRequestsPanel({
         <p>Connection unavailable. Requests may be stale; actions are disabled.</p>
       ) : null}
       {notice ? <p role="status">{notice}</p> : null}
+      {threadId && reviewedId && (
+        <EarlierChanges
+          changes={changes}
+          home={threadHome(workspaceId, threadId)}
+          forKey={decisionKey(workspaceId, threadId, reviewedId)}
+          refresh={() => requests.refetch({ throwOnError: true })}
+        />
+      )}
       <Button variant="secondary" isDisabled={busy} onPress={refresh}>
         Refresh credential requests
       </Button>
@@ -543,8 +559,8 @@ function GrantReview({
       disabled ||
       dashboard.isError ||
       attention.isError ||
-      (!dashboard.isFetchedAfterMount && dashboard.isFetching) ||
-      (!attention.isFetchedAfterMount && attention.isFetching)
+      dashboard.isFetching ||
+      attention.isFetching
         ? 'Check the current request before continuing.'
         : undefined,
   });
@@ -601,17 +617,12 @@ function GrantReview({
           onWithdraw={control.onWithdraw}
         />
       )}
-      {control?.failed ? (
-        <InlineAlert
-          message="Couldn’t confirm the decision. Check the request before trying again."
-          onRetry={refresh}
+      {control?.outcome && (
+        <ChangeStatus
+          {...control.outcome}
+          allowRepeat={control.outcome.allowRepeat && (control.action !== 'granted' || canApprove)}
         />
-      ) : null}
-      {control?.retry && (control.action !== 'granted' || canApprove) ? (
-        <Button variant="secondary" onPress={control.retry}>
-          Retry
-        </Button>
-      ) : null}
+      )}
     </>
   );
 }

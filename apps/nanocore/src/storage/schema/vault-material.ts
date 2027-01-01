@@ -13,9 +13,26 @@ export const vaultMaterial = sqliteTable(
   {
     referenceId: text('reference_id').primaryKey().notNull(),
     materialVersion: integer('material_version').notNull(),
+    loginVersion: integer('login_version'),
+    loginStartedAt: text('login_started_at'),
+    verifiedAccount: text('verified_account'),
+    sessionExpiresAt: text('session_expires_at'),
+    sessionInvalidatedAt: text('session_invalidated_at'),
     ...sealed(),
   },
   (table) => [check('positive_material_version', sql`${table.materialVersion} > 0`)]
+);
+
+export const vaultSessionFields = sqliteTable(
+  'vault_session_fields',
+  {
+    referenceId: text('reference_id').notNull(),
+    materialVersion: integer('material_version').notNull(),
+    fieldId: text('field_id').notNull(),
+    required: integer('required', { mode: 'boolean' }).notNull(),
+    expiresAt: text('expires_at'),
+  },
+  (table) => [primaryKey({ columns: [table.referenceId, table.materialVersion, table.fieldId] })]
 );
 
 export const vaultKeyCheck = sqliteTable(

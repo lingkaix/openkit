@@ -16,6 +16,12 @@ import {
   useSelfLeave,
   useWorkspaceMemberManagement,
 } from './data';
+import { InvitePerson } from './InvitePerson';
+
+function personWithId(displayName: string | null | undefined, userId: string): string {
+  const trimmed = displayName?.trim();
+  return trimmed ? `${trimmed} (${userId})` : userId;
+}
 
 /** Compact collection placeholder labelled for its independently loading owner read. */
 function CollectionLoading({ label }: { label: string }) {
@@ -136,10 +142,10 @@ function WorkspaceMembers({
   const leaveError =
     selfLeave.leave.variables?.workspaceId === workspaceId ? selfLeave.leave.error : null;
   const transferSuccess = management.transferOwnership.data?.workspace;
-  const transferConflict =
-    management.transferOwnership.error?.resource === 'workspace'
-      ? management.transferOwnership.error.current
-      : undefined;
+  const activeMemberName = (userId: string) =>
+    management.members.data?.items.find(
+      (member) => member.userId === userId && member.status === 'active'
+    )?.displayName ?? null;
 
   return (
     <div className="flex min-w-0 flex-col gap-6 wrap-anywhere">
@@ -197,14 +203,9 @@ function WorkspaceMembers({
           aria-label="Workspace ownership transfer"
           className="text-sm text-positive-fg"
         >
-          Ownership transferred to {transferSuccess.ownerUserId}. All active members have full
-          Workspace eligibility.
-        </p>
-      ) : null}
-      {transferConflict && 'ownerUserId' in transferConflict ? (
-        <p role="status" aria-label="Workspace sharing conflict" className="text-sm text-notice-fg">
-          Current owner: {transferConflict.ownerUserId}. All active members have full Workspace
-          eligibility.
+          Ownership transferred to{' '}
+          {personWithId(activeMemberName(transferSuccess.ownerUserId), transferSuccess.ownerUserId)}
+          . All active members have full Workspace eligibility.
         </p>
       ) : null}
       {management.transferOwnership.isError ? (
@@ -217,7 +218,10 @@ function WorkspaceMembers({
             <Card className="flex flex-col gap-3">
               <div>
                 <h2 className="text-lg font-heading text-fg-strong">Workspace members</h2>
-                <p className="mt-1 text-xs text-fg-muted">Current owner: {workspace.ownerUserId}</p>
+                <p className="mt-1 text-xs text-fg-muted">
+                  Current owner:{' '}
+                  {personWithId(activeMemberName(workspace.ownerUserId), workspace.ownerUserId)}
+                </p>
               </div>
               {management.members.isPending ? (
                 <CollectionLoading label="Workspace members" />
@@ -241,6 +245,9 @@ function WorkspaceMembers({
                       {management.members.data.items.map((member: AccountWorkspaceMember) => {
                         const isOwner = member.isOwner;
                         const activeNonOwner = member.status === 'active' && !isOwner;
+                        const memberName =
+                          member.status === 'active' ? member.displayName?.trim() || null : null;
+                        const memberIdentity = personWithId(memberName, member.userId);
                         return (
                           <tr
                             key={JSON.stringify([
@@ -251,7 +258,14 @@ function WorkspaceMembers({
                             className="align-top"
                           >
                             <td className="min-w-0 py-3 pr-3">
-                              <p className="text-sm font-bold text-fg-strong">{member.userId}</p>
+                              <p className="text-sm font-bold text-fg-strong">
+                                {memberName ?? member.userId}
+                              </p>
+                              {memberName ? (
+                                <p className="mt-0.5 font-mono text-xs text-fg-muted">
+                                  {member.userId}
+                                </p>
+                              ) : null}
                               <div className="mt-1 flex items-center gap-2">
                                 <StatusLight
                                   tone={member.status === 'removed' ? 'neutral' : 'informative'}
@@ -271,7 +285,7 @@ function WorkspaceMembers({
                                 <div className="flex flex-wrap items-end justify-end gap-2">
                                   <ConfirmAction
                                     label="Remove member"
-                                    message={`Remove ${member.userId} from this Workspace?`}
+                                    message={`Remove ${memberIdentity} from this Workspace?`}
                                     pending={paused || management.removeMember.isPending}
                                     onConfirm={() =>
                                       management.removeMember.mutate({
@@ -283,7 +297,7 @@ function WorkspaceMembers({
                                   />
                                   <ConfirmAction
                                     label="Transfer ownership"
-                                    message={`Transfer Workspace ownership to ${member.userId}?`}
+                                    message={`Transfer Workspace ownership to ${memberIdentity}?`}
                                     pending={paused || management.transferOwnership.isPending}
                                     onConfirm={() =>
                                       management.transferOwnership.mutate({
@@ -311,8 +325,17 @@ function WorkspaceMembers({
           <section aria-label="Workspace invitations">
             <Card className="flex flex-col gap-3">
               <h2 className="text-lg font-heading text-fg-strong">Workspace invitations</h2>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <h3 className="text-sm font-bold">Invite by email</h3>
+                <InvitePerson
+                  workspace={workspace.workspace}
+                  disabled={
+                    paused || !management.invitations.isSuccess || management.invitations.isFetching
+                  }
+                />
+              </div>
               <form
-                className="mt-3 flex flex-wrap items-end gap-2"
+                className="flex flex-wrap items-end gap-2"
                 aria-label="Create Workspace invitation"
                 onSubmit={(event) => {
                   event.preventDefault();
@@ -389,47 +412,74 @@ function WorkspaceMembers({
                   >
                     <tbody>
                       {management.invitations.data.items.map(
-                        (invitation: AccountWorkspaceInvitation) => (
-                          <tr key={JSON.stringify([invitation.invitationId, invitation.revision])}>
-                            <td className="min-w-0 py-3 pr-3">
-                              <p className="text-sm font-bold text-fg-strong">
-                                {invitation.inviteeUserId ?? 'Invitation link'}
-                              </p>
-                              <div className="mt-1 flex items-center gap-2">
-                                <StatusLight
-                                  tone={
-                                    invitation.effectiveStatus === 'pending' ? 'notice' : 'neutral'
-                                  }
-                                >
-                                  {invitation.effectiveStatus}
-                                </StatusLight>
-                                <span className="text-xs text-fg-muted">Full member access</span>
-                                <span className="text-xs text-fg-muted">
-                                  Expires{' '}
-                                  <time dateTime={invitation.expiresAt}>
-                                    {new Date(invitation.expiresAt).toLocaleString()}
-                                  </time>
-                                </span>
-                              </div>
-                            </td>
-                            {invitation.effectiveStatus === 'pending' ? (
-                              <td className="py-3 text-right">
-                                <ConfirmAction
-                                  label="Revoke invitation"
-                                  message={`Revoke the invitation for ${invitation.inviteeUserId ?? 'this link'}?`}
-                                  pending={paused || management.revokeInvitation.isPending}
-                                  onConfirm={() =>
-                                    management.revokeInvitation.mutate({
-                                      expectedRevision: invitation.revision,
-                                      invitationId: invitation.invitationId,
-                                      workspaceId,
-                                    })
-                                  }
-                                />
+                        (invitation: AccountWorkspaceInvitation) => {
+                          const inviteeName = invitation.inviteeName?.trim() || null;
+                          const inviterName = invitation.inviterName?.trim() || null;
+                          const revokeLabel =
+                            inviteeName && invitation.inviteeUserId
+                              ? `${inviteeName} (${invitation.inviteeUserId})`
+                              : (inviteeName ?? invitation.inviteeUserId ?? 'this link');
+                          return (
+                            <tr
+                              key={JSON.stringify([
+                                invitation.invitationId,
+                                invitation.revision,
+                                inviteeName,
+                                inviterName,
+                              ])}
+                            >
+                              <td className="min-w-0 py-3 pr-3">
+                                <p className="text-sm font-bold text-fg-strong">
+                                  {inviteeName ?? invitation.inviteeUserId ?? 'Invitation link'}
+                                </p>
+                                {inviteeName && invitation.inviteeUserId ? (
+                                  <p className="mt-0.5 font-mono text-xs text-fg-muted">
+                                    {invitation.inviteeUserId}
+                                  </p>
+                                ) : null}
+                                <div className="mt-1 flex flex-wrap items-center gap-2">
+                                  <StatusLight
+                                    tone={
+                                      invitation.effectiveStatus === 'pending'
+                                        ? 'notice'
+                                        : 'neutral'
+                                    }
+                                  >
+                                    {invitation.effectiveStatus}
+                                  </StatusLight>
+                                  {inviterName ? (
+                                    <span className="text-xs text-fg-muted">
+                                      Invited by {inviterName}
+                                    </span>
+                                  ) : null}
+                                  <span className="text-xs text-fg-muted">Full member access</span>
+                                  <span className="text-xs text-fg-muted">
+                                    Expires{' '}
+                                    <time dateTime={invitation.expiresAt}>
+                                      {new Date(invitation.expiresAt).toLocaleString()}
+                                    </time>
+                                  </span>
+                                </div>
                               </td>
-                            ) : null}
-                          </tr>
-                        )
+                              {invitation.effectiveStatus === 'pending' ? (
+                                <td className="py-3 text-right">
+                                  <ConfirmAction
+                                    label="Revoke invitation"
+                                    message={`Revoke the invitation for ${revokeLabel}?`}
+                                    pending={paused || management.revokeInvitation.isPending}
+                                    onConfirm={() =>
+                                      management.revokeInvitation.mutate({
+                                        expectedRevision: invitation.revision,
+                                        invitationId: invitation.invitationId,
+                                        workspaceId,
+                                      })
+                                    }
+                                  />
+                                </td>
+                              ) : null}
+                            </tr>
+                          );
+                        }
                       )}
                     </tbody>
                   </table>

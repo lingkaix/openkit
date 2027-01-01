@@ -129,7 +129,7 @@ test('a member reads which App gets which entry, approves it, and sees that it w
   await page.setViewportSize({ width: 1280, height: 900 });
   await operation('task.start', { workspaceId, threadId, input: `Add my feedback: ${slow}` });
   await workerFinished;
-  await page.goto(`${webUrl}/chat/${workspaceId}/${threadId}`);
+  await page.goto(`${webUrl}/w/${workspaceId}/t/${threadId}`);
   await approve(slow);
   expect(await entries()).toEqual([slow]);
 
@@ -186,7 +186,7 @@ test('a member reads which App gets which entry, approves it, and sees that it w
   expect(code).toBe('approval_required');
   expect(await entries()).toEqual([slow]);
   await page.setViewportSize({ width: 390, height: 844 });
-  await page.goto(`${webUrl}/chat/${workspaceId}/${details.threadId}`);
+  await page.goto(`${webUrl}/w/${workspaceId}/t/${details.threadId}`);
   await approve(dark);
   expect(await entries()).toEqual([dark, slow]);
 });

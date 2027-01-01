@@ -1624,7 +1624,8 @@ export function applyNanoHostDesiredObjectsMutation(
   obligationHooks: HostDesiredSyncObligationHooks,
   rawPinnedReady: DesiredAuthoritativeReadyContext | null,
   rawObservedAt: string,
-  closingAttemptId: string | null = null
+  closingAttemptId: string | null = null,
+  writtenAt: string = rawObservedAt
 ): ControlNanoHostDesiredObjectsResult {
   const input = parseRawDesiredObjectsCommand(rawInput);
   const pinnedReady = parseAuthoritativeReadyPin(rawPinnedReady);
@@ -1859,6 +1860,14 @@ export function applyNanoHostDesiredObjectsMutation(
         }
       : null;
 
+  const inventoryDigest = sha256CanonicalJson(inventory);
+  const { lastSync } = state.targetRevision;
+  const isExactRepeat =
+    lastSync !== null &&
+    lastSync.epoch === inventory.session.physicalEpoch &&
+    lastSync.generation === inventory.session.connectionGeneration &&
+    lastSync.seq === inventory.seq &&
+    lastSync.digest === inventoryDigest;
   const activeById = new Map(state.activeObjects.map((row) => [row.objectId, row]));
   const reportFactsByObjectId: Record<
     string,
@@ -1873,7 +1882,7 @@ export function applyNanoHostDesiredObjectsMutation(
     }
   > = {};
 
-  for (const status of inventory.objects) {
+  for (const status of isExactRepeat ? [] : inventory.objects) {
     const row = activeById.get(status.id);
     const facts = prep.facts.get(status.id);
     if (row === undefined || facts === undefined) continue;
@@ -1980,7 +1989,7 @@ export function applyNanoHostDesiredObjectsMutation(
   // The Host cannot prove an older Epoch stopped. Include retained Native proof
   // even on the first inventory of a successor, before it sees the old Run.
   const priorEpochStops = new Set<string>();
-  if (authoritativeReady) {
+  if (authoritativeReady && !isExactRepeat) {
     for (const row of state.activeObjects) {
       if (
         row.kind === 'sandbox' &&
@@ -2009,10 +2018,12 @@ export function applyNanoHostDesiredObjectsMutation(
       priorEpochStops,
       pinnedReady,
       inventory,
-      inventoryDigest: sha256CanonicalJson(inventory),
+      inventoryDigest,
+      isExactRepeat,
       observer,
       reportFactsByObjectId,
       observedAt,
+      writtenAt,
     },
     obligationHooks,
     prep

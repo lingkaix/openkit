@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { randomUUID } from 'node:crypto';
 import type {
   ConnectorConnection,
@@ -7,8 +8,12 @@ import type {
 import { afterAll, beforeAll, expect, it, onTestFinished } from 'vitest';
 import { compileConnectorDeclaration } from '../catalog/connector-compiler.js';
 import { readSupplyPolicy } from '../catalog/connector-review.js';
-import { selectConnectorOffMain, stageConnectorOffMain } from '../catalog/supply-storage.js';
-import { createRuntimeConfigManager, loadStartupBootAndConfig } from '../config/runtime-config.js';
+import {
+  readServerCatalogOffMain,
+  selectConnectorOffMain,
+  stageConnectorOffMain,
+} from '../catalog/supply-storage.js';
+import { loadStartupBootAndConfig } from '../config/runtime-config.js';
 import { createAuditOperations } from '../entry/audit-operations.js';
 import { createActionCalls } from '../generative-kernel/action-calls.js';
 import { createActionOperations } from '../generative-kernel/action-operations.js';
@@ -36,6 +41,7 @@ import {
   startCore,
   WEB_ORIGIN,
 } from '../test-support/core-process.js';
+import { supplyAdministrator } from '../test-support/supply-administrator.js';
 
 let team: Awaited<ReturnType<typeof seedActionRequesters>>;
 beforeAll(async () => {
@@ -75,7 +81,7 @@ async function setup() {
     await readAdmittedPolicyDocumentOffMain(dataRoot)
   );
   onTestFinished(registerLoadedServerPolicy(dataRoot, () => compiledServerPolicy));
-  const sender = { actor: { kind: 'user' as const, id: administrator.userId } };
+  const admin = await supplyAdministrator(dataRoot, administrator.userId);
   const entryId = 'orders';
   const scope = { kind: 'server' as const };
   const version = compileConnectorDeclaration(declaration).digest;
@@ -90,25 +96,23 @@ async function setup() {
     grants: {},
   };
   const stage = await stageConnectorOffMain(dataRoot, {
-    caller: CORE_CALLER,
-    sender,
+    ...admin,
     command: {
       catalogScope: scope,
       entryId,
-      expectedRevision: 0,
+      expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
       requestId: randomUUID(),
       declaration,
     },
   });
-  const selected = await selectConnectorOffMain(dataRoot, {
+  await selectConnectorOffMain(dataRoot, {
     reviewPolicy: readSupplyPolicy,
-    caller: CORE_CALLER,
-    sender,
+    ...admin,
     authorized: true,
     command: {
       catalogScope: scope,
       entryId,
-      expectedRevision: stage.value.revision,
+      expectedReadSet: stage.value.readSet,
       requestId: randomUUID(),
       versionDigest: version,
       connection,
@@ -123,11 +127,7 @@ async function setup() {
     });
     const owner = {
       dataRoot,
-      runtimeConfig: createRuntimeConfigManager({
-        dataRoot,
-        initialSnapshot: startup.initialSnapshot,
-        s2ConfigActive: startup.s2ConfigActive,
-      }),
+      runtimeConfig: startup.runtimeConfig,
       readers: {},
     };
     const actions = createActionCalls(owner, {
@@ -208,23 +208,20 @@ async function setup() {
     invoke = connect();
   };
   let bindingRevision = 1;
-  let catalogRevision = selected.value.revision;
   const reselect = async (value: ConnectorConnection) => {
-    const result = await selectConnectorOffMain(dataRoot, {
+    await selectConnectorOffMain(dataRoot, {
       reviewPolicy: readSupplyPolicy,
-      caller: CORE_CALLER,
-      sender,
+      ...admin,
       authorized: true,
       command: {
         catalogScope: scope,
         entryId,
         versionDigest: version,
         connection: value,
-        expectedRevision: catalogRevision,
+        expectedReadSet: (await readServerCatalogOffMain(dataRoot, CORE_CALLER)).readSet,
         requestId: randomUUID(),
       },
     });
-    catalogRevision = result.value.revision;
     bindingRevision++;
   };
   const target = (actionId: string) => ({

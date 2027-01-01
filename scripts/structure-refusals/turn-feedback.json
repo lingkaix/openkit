@@ -1,0 +1,27 @@
+[
+  {
+    "scope": "production",
+    "symbol": "turn_feedback",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "literal": "records/turn-feedback.jsonl",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "file": "apps/nanocore/src/history/feedback.ts",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "file": "apps/nanocore/src/storage/schema/turn-feedback.ts",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "file": "packages/app-api-schemas/src/feedback.ts",
+    "allowedModules": []
+  }
+]

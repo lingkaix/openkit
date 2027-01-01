@@ -1,4 +1,4 @@
-import { createCoreClient, type GetArtifactResponse } from '@openkit/core-client';
+import { type CoreClient, createCoreClient, type GetArtifactResponse } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
@@ -14,9 +14,10 @@ import { TimelineToasts } from '../chat/timeline/TimelineToasts';
 import { resetToastPolicy } from '../chat/timeline/toast-policy';
 import { useMaterialProposalText } from '../material/data';
 import { useWorkspaceStore } from '../workspace-store';
+import { AccountScope } from './AccountScope';
 import { useSelfLeave } from './data';
 import { bindWorkspaceFetch, resumeWorkspaceReads, workspaceReadsHalted } from './leave-scope';
-import { accountAdmissionKey, useAccountAdmission } from './session';
+import { accountAdmissionKey, useAccountAdmission, useAccountMutation } from './session';
 
 const WORKSPACE = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
 const OTHER = 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6';
@@ -199,7 +200,9 @@ function installFetch(controls: 200 | 403 | TransportControls = 200) {
     started,
     held,
     resolvers,
-    settleLeave: () => resolveLeave?.(),
+    get settleLeave() {
+      return resolveLeave ?? (() => undefined);
+    },
     client: createCoreClient({
       baseUrl: 'http://openkit.invalid',
       fetch: bindWorkspaceFetch(fetchImpl),
@@ -232,6 +235,18 @@ function Probe() {
       onClick={() => leave.mutate({ expectedRevision: 17, workspaceId: WORKSPACE })}
     >
       Leave
+    </button>
+  );
+}
+
+function NewSignIn() {
+  const change = useAccountMutation();
+  return (
+    <button
+      type="button"
+      onClick={() => change.mutate({ operation: 'signIn', email: '', password: '', name: '' })}
+    >
+      Sign in
     </button>
   );
 }
@@ -269,7 +284,6 @@ function MutationAndReadProbe() {
             draft: {
               artifactRefs: [],
               input: 'Keep my thread',
-              requestId: '00000000-0000-4000-8000-000000000099',
               targetRef: 'assistant',
             },
             visibility: 'workspace',
@@ -387,6 +401,37 @@ describe('self-leave race', () => {
       startedBeforeLeave
     );
     expect(queryClient.getQueryState(['attention', OTHER])?.fetchStatus).toBe('fetching');
+  });
+
+  it('starts Workspace reads and leave afresh on a new sign-in', async () => {
+    const transport = installFetch({ leaveStatus: 'hold' });
+    const client = {
+      ...transport.client,
+      auth: { email: { signIn: async () => undefined } },
+    } as unknown as CoreClient;
+    renderWithClient(
+      client,
+      <AccountScope>
+        <NewSignIn />
+        <Probe />
+      </AccountScope>
+    );
+    const leave = () => userEvent.click(screen.getByRole('button', { name: 'Leave' }));
+    const starts = (operation: string) =>
+      transport.started.filter((key) => key === `${operation}:${WORKSPACE}`);
+    await waitFor(() => expect(starts('workspace.read')).toHaveLength(1));
+    await leave();
+    await waitFor(() => expect(starts('workspace.leave')).toHaveLength(1));
+    expect(workspaceReadsHalted(WORKSPACE)).toBe(true);
+    const firstLeave = transport.settleLeave;
+    await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    await waitFor(() => expect(workspaceReadsHalted(WORKSPACE)).toBe(false));
+    await waitFor(() => expect(starts('workspace.read')).toHaveLength(2));
+    await leave();
+    await waitFor(() => expect(starts('workspace.leave')).toHaveLength(2));
+    await act(async () => firstLeave());
+    expect(workspaceReadsHalted(WORKSPACE)).toBe(true);
+    await act(async () => transport.settleLeave());
   });
 
   it('resumes Workspace reads when leave fails', async () => {

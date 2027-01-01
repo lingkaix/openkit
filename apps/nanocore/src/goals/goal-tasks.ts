@@ -5,7 +5,6 @@ import {
   closeOutRequests,
   closeoutEffects,
   closeoutTurnId,
-  hasExecutingRequest,
   requestsToCloseOut,
 } from '../history/gate-closeout.js';
 import { endPendingGate, SELECT_GATE_COLUMNS } from '../history/gate-records.js';
@@ -23,7 +22,6 @@ import {
 import { agentScopeKey } from '../storage/lifecycle-bindings-agents.js';
 import type { StoredGateRow } from '../storage/lifecycle-bindings-history.js';
 import {
-  hasStopped,
   isOutcomeUnknown,
   isTaskEnded,
   type TaskRow,
@@ -35,7 +33,7 @@ import {
   runObjectFactWrite,
 } from '../storage/lifecycle-commit-p03.js';
 import { type GoalTaskLink, writeTaskLink } from './goal-cards.js';
-import { taskKey } from './goal-task-state.js';
+import { taskCanSettle, taskKey } from './goal-task-state.js';
 
 /*
  * The Tasks of a Goal. Each one is a Worker Thread that works for one card.
@@ -253,11 +251,14 @@ export function stopTask(
 /** What the end of a stopped Task closes, or null while something still works for it. */
 function endOf(reader: HistoryReader, task: TaskRow) {
   const { tx } = reader;
-  const { state, threadId, workspaceId, taskId } = task.fact;
-  if (state !== 'Stopping' || !hasStopped(tx, task) || hasExecutingRequest(tx, threadId))
-    return null;
+  const { threadId, workspaceId, taskId } = task.fact;
+  const evidence = taskCanSettle(reader, task);
+  if (!evidence) return null;
+  const unresolvedIds = [...evidence.unresolvedIds];
   return {
-    failed: isOutcomeUnknown(tx, task),
+    evidence,
+    unresolvedIds,
+    failed: isOutcomeUnknown(tx, task) || unresolvedIds.length > 0,
     closed: requestsToCloseOut(tx, threadId, 'task-stopped'),
     turnId: closeoutTurnId({ workspaceId, threadId, requestId: `task-end:${taskId}` }),
   };
@@ -313,7 +314,15 @@ export function settleTask(writer: HistoryWriter, task: TaskRow, actor: ActorRef
     originalKey,
     committedAt: writer.now,
     requestId: writer.requestId,
-    decide: () => ({ authorized: true, patch: { terminalReceiptKey: originalKey } }),
+    evidence: end.evidence,
+    decide: () => ({
+      authorized: true,
+      patch: {
+        terminalReceiptKey: originalKey,
+        cleanup_unresolved: end.unresolvedIds.length > 0,
+        unresolvedIds: end.unresolvedIds,
+      },
+    }),
   });
   closeTaskWorkGrants(
     writer,

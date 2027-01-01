@@ -142,6 +142,7 @@ it('ends every other pending request when expiry or withdrawal ends the waiting 
     actorAuthority: AUTHORITY,
     requestId: allocateEntityId('cap'),
   });
+  // [C-T7]
   expect(turnRow().status).toBe('Cancelled');
   expect(storedGates()).toEqual({ [other.requestId]: 'ended', [owning.requestId]: 'ended' });
   expect((await getTurn(history(), turnId)).status).toBe('cancelled');
@@ -155,6 +156,7 @@ it('ends a request that expires later when an earlier expiry fails the waiting T
     ...ending(owning),
     now: new Date(Date.now() + 90_000).toISOString(),
   });
+  // [C-T6]
   expect(turnRow().status).toBe('Failed');
   expect(storedGates()).toEqual({ [later.requestId]: 'ended', [owning.requestId]: 'ended' });
 });
@@ -417,20 +419,38 @@ it('answers with the decided request when the handler returns another one', asyn
   });
 });
 
-it('closes the stream of a Turn that expiry or withdrawal ends', async () => {
-  const soon = new Date(Date.now() + 60_000).toISOString();
-  const owning = await approval({ expiresAt: soon });
-  await expireGate(fixture.dataRoot, await target(), {
-    ...ending(owning),
-    now: new Date(Date.now() + 90_000).toISOString(),
-  });
-  expect(await getTurn(history(), turnId)).toMatchObject({
-    status: 'failed',
-    error: { code: 'pending_request_expired' },
-  });
+it.each([
+  [
+    'expiry',
+    { status: 'failed', error: { code: 'pending_request_expired' } },
+    'error',
+    async () => {
+      const owning = await approval({ expiresAt: new Date(Date.now() + 60_000).toISOString() });
+      await expireGate(fixture.dataRoot, await target(), {
+        ...ending(owning),
+        now: new Date(Date.now() + 90_000).toISOString(),
+      });
+    },
+  ],
+  [
+    'withdrawal',
+    { status: 'cancelled' },
+    'aborted',
+    async () => {
+      await withdrawGate(fixture.dataRoot, await target(), {
+        ...ending(await approval()),
+        actorId: USER_ID,
+        actorAuthority: AUTHORITY,
+        requestId: allocateEntityId('cap'),
+      });
+    },
+  ],
+])('closes the stream of a Turn that %s ends', async (_name, turn, stopReason, end) => {
+  await end();
+  expect(await getTurn(history(), turnId)).toMatchObject(turn);
   expect((await getTurnEvents(history(), turnId)).at(-1)).toMatchObject({
     event: 'turn.completed',
-    data: { stopReason: 'error' },
+    data: { stopReason },
   });
 });
 

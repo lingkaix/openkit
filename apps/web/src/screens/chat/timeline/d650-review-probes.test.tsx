@@ -2,20 +2,20 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Composer } from '../../../primitives';
+import { deferred } from '../../../test/deferred';
 import { ThreadStream } from '../ThreadStream';
 import {
   client,
   dashboard,
-  Frame,
   note,
   page,
-  queryOwner,
   RECENT,
   run,
   THREAD,
   TURN,
   WS,
 } from './__fixtures__/tw9verify';
+import { Harness, queryOwner } from './__fixtures__/tw57fix';
 import { timelineCopy } from './copy';
 import {
   ShortcutStubObserver,
@@ -36,26 +36,16 @@ function cache() {
   return value;
 }
 
-function deferred<T>() {
-  let resolve: (value: T) => void = () => {};
-  let reject: (reason?: unknown) => void = () => {};
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, resolve, reject };
-}
-
 function renderTimeline(includeComposer = false) {
   return render(
-    <Frame api={shortcutApi()} cache={cache()}>
+    <Harness api={shortcutApi()} cache={cache()}>
       <ThreadStream workspaceId={WS} threadId={THREAD} mode="task" anchor={{ kind: 'catch-up' }} />
       {includeComposer ? (
         <div data-composer-dock="true">
           <Composer />
         </div>
       ) : null}
-    </Frame>
+    </Harness>
   );
 }
 
@@ -83,13 +73,12 @@ describe('D650 review regressions', () => {
     await settleShortcutTimeline();
     const composer = screen.getByRole('textbox', { name: 'Message' });
     await user.type(composer, 'Unsent draft');
-    const discard = screen.getByRole('button', { name: 'Discard draft' });
-    expect(discard).toBeEnabled();
-    discard.focus();
-    expect(discard).toHaveFocus();
+    const add = screen.getByRole('button', { name: 'Add artifact or upload attachment' });
+    expect(add).toBeEnabled();
+    add.focus();
+    expect(add).toHaveFocus();
     for (const digit of ['1', '2', '3', '4', '5']) await shortcutChord(user, digit);
-    expect(discard).toHaveFocus();
-    expect(document.querySelector('[data-timeline-lens="work"]')).not.toBeNull();
+    expect(add).toHaveFocus();
     expect(screen.queryByRole('dialog', { name: 'Timeline shortcuts' })).toBeNull();
   });
 
@@ -104,7 +93,7 @@ describe('D650 review regressions', () => {
       return initial;
     });
     render(
-      <Frame
+      <Harness
         api={client({
           'thread.timeline': read,
           'attention.list': async () => ({ items: [shortcutDecisionRow()] }),
@@ -118,7 +107,7 @@ describe('D650 review regressions', () => {
           anchor={{ kind: 'catch-up' }}
         />
         <Composer />
-      </Frame>
+      </Harness>
     );
     await settleShortcutTimeline();
     await shortcutChord(user, '2');
@@ -144,7 +133,7 @@ describe('D650 review regressions', () => {
       return initial;
     });
     render(
-      <Frame
+      <Harness
         api={client({
           'thread.timeline': read,
           'attention.list': async () => ({ items: [shortcutDecisionRow()] }),
@@ -157,7 +146,7 @@ describe('D650 review regressions', () => {
           mode="task"
           anchor={{ kind: 'catch-up' }}
         />
-      </Frame>
+      </Harness>
     );
     await settleShortcutTimeline();
     const firstItem = document
@@ -181,9 +170,9 @@ describe('D650 review regressions', () => {
   it('offers the same latest-focus command visibly when the latest window is already loaded', async () => {
     const user = userEvent.setup();
     render(
-      <Frame api={shortcutApi()} cache={cache()}>
+      <Harness api={shortcutApi()} cache={cache()}>
         <ThreadStream workspaceId={WS} threadId={THREAD} mode="task" anchor={{ kind: 'latest' }} />
-      </Frame>
+      </Harness>
     );
     await settleShortcutTimeline();
     await shortcutChord(user, '2');
@@ -197,7 +186,7 @@ describe('D650 review regressions', () => {
     const user = userEvent.setup();
     const onJumpToCatchUp = vi.fn();
     render(
-      <Frame api={shortcutApi()} cache={cache()}>
+      <Harness api={shortcutApi()} cache={cache()}>
         <ThreadStream
           workspaceId={WS}
           threadId={THREAD}
@@ -205,7 +194,7 @@ describe('D650 review regressions', () => {
           anchor={{ kind: 'catch-up' }}
           onJumpToCatchUp={onJumpToCatchUp}
         />
-      </Frame>
+      </Harness>
     );
     await settleShortcutTimeline();
     expect(document.querySelector('[data-catch-up-divider]')).toBeNull();
@@ -229,7 +218,7 @@ describe('D650 review regressions', () => {
     window.addEventListener('error', capture);
     try {
       render(
-        <Frame
+        <Harness
           api={client({
             'thread.dashboard': async () => ({ ...dashboard(), turns: [] }),
             'thread.timeline': async () => empty,
@@ -242,7 +231,7 @@ describe('D650 review regressions', () => {
             mode="task"
             anchor={{ kind: 'latest' }}
           />
-        </Frame>
+        </Harness>
       );
       await screen.findByText(timelineCopy.emptyTaskTitle);
       expect(document.querySelector('[data-timeline-entry]')).toBeNull();
@@ -265,7 +254,7 @@ describe('D650 review regressions', () => {
     window.addEventListener('error', capture);
     try {
       render(
-        <Frame
+        <Harness
           api={client({
             'thread.dashboard': async () => ({ ...dashboard(), turns: [] }),
             'thread.timeline': async () => pending.promise,
@@ -278,7 +267,7 @@ describe('D650 review regressions', () => {
             mode="task"
             anchor={{ kind: 'latest' }}
           />
-        </Frame>
+        </Harness>
       );
       await shortcutChord(user, '3');
       expect(errors).toEqual([]);
@@ -293,7 +282,7 @@ describe('D650 review regressions', () => {
 
   it('does not open Timeline shortcuts from Shift+Slash outside the timeline', async () => {
     render(
-      <Frame api={shortcutApi()} cache={cache()}>
+      <Harness api={shortcutApi()} cache={cache()}>
         <button type="button">Outside action</button>
         <ThreadStream
           workspaceId={WS}
@@ -301,7 +290,7 @@ describe('D650 review regressions', () => {
           mode="task"
           anchor={{ kind: 'catch-up' }}
         />
-      </Frame>
+      </Harness>
     );
     await settleShortcutTimeline();
     const button = screen.getByRole('button', { name: 'Outside action' });

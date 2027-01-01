@@ -13,10 +13,15 @@ import { createOperationEngine } from '../operation-invocation.js';
 import { ensureInitialPolicyRevisionInTx } from '../policy/policy-revision-kind.js';
 import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import { admitPolicy } from '../test-support/conversation-policy.js';
+import { supplyAdministrator } from '../test-support/supply-administrator.js';
 import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
 import { controlStoreFor } from './control-store.js';
 import { CORE_CALLER } from './storage-caller.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  readFixtureSupplySet,
+  type StorageFixture,
+} from './test-support/storage-fixture.js';
 
 /**
  * What happens after Core decided about a read of Actions, and before it reads the first App. Core also
@@ -237,15 +242,8 @@ describe('a read of Actions during which the right to call them ends', () => {
       },
       prohibit,
       publishExternalMcp: async () => {
-        const caller = {
-          kind: 'user' as const,
-          userId: OWNER,
-          isDeploymentAdministrator: false,
-        };
-        const sender = {
-          actor: { kind: 'user' as const, id: OWNER },
-        };
-        const { value: created } = await createMcpOffMain(dataRoot, {
+        const { caller, sender } = await supplyAdministrator(dataRoot, OWNER);
+        await createMcpOffMain(dataRoot, {
           caller,
           sender,
           command: {
@@ -258,7 +256,7 @@ describe('a read of Actions during which the right to call them ends', () => {
               kind: 'http',
               endpoint: 'https://mcp.example.test/v1',
             },
-            expectedRevision: 0,
+            expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
           },
         });
         await updateMcpBindingOffMain(dataRoot, {
@@ -269,7 +267,7 @@ describe('a read of Actions during which the right to call them ends', () => {
             workspaceId,
             requestId: randomUUID(),
             mcpId: 'notes',
-            expectedRevision: created.revision,
+            expectedReadSet: await readFixtureSupplySet(fixture, 'workspace'),
             bindingRevision: 0,
             allowedTools: ['read_note', 'write_note'],
             enabled: true,

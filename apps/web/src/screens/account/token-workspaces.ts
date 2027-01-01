@@ -1,12 +1,11 @@
-/** Both ways of granting Token access require a name that identifies just one Workspace. */
+import { workspaceOfferText } from './workspace-offer-label';
+
+/** Token access keeps a name that is not an email address and not the Workspace id. Equal names stay. */
 export function tokenWorkspaceChoices(workspaces: readonly { id: string; name: string }[]) {
-  const names = workspaces.map(({ name }) => name.trim());
-  const counts = new Map<string, number>();
-  for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
-  return workspaces.flatMap(({ id }, index) => {
-    const label = names[index];
-    return label && !label.includes('@') && label !== id && counts.get(label) === 1
-      ? [{ id, label }]
+  return workspaces.flatMap(({ id, name }) => {
+    const label = name.trim();
+    return label && !label.includes('@') && label !== id
+      ? [{ id, label: workspaceOfferText(label, id) }]
       : [];
   });
 }

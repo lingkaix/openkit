@@ -1,3 +1,12 @@
+export {
+  formatSubscriptionInstanceId,
+  ProviderSubscriptionAccountSlotIdSchema,
+} from '@openkit/config-schema/provider-subscription';
+
+import {
+  ConfigReadSetSchema,
+  ExistingConfigReadSetSchema,
+} from '@openkit/config-schema/config-identity';
 import {
   ProviderSubscriptionAccountSlotIdSchema,
   SubscriptionProviderIdSchema,
@@ -67,6 +76,7 @@ const InferenceObservationSchema = z
   .meta({ minProperties: 1 });
 
 const AccountBaseShape = {
+  readSet: ExistingConfigReadSetSchema,
   subscriptionProviderId: SubscriptionProviderIdSchema,
   accountSlotId: ProviderSubscriptionAccountSlotIdSchema,
   boundProviderIds: SortedProviderIdsSchema,
@@ -94,6 +104,7 @@ const LoginInteractionSchema = z
 /** Strict create body; the account owner classifies supplied slot-string syntax. */
 export const CreateProviderSubscriptionAccountRequestSchema = z
   .object({
+    expectedReadSet: ConfigReadSetSchema,
     accountSlotId: z.string(),
     displayName: DisplayNameSchema.optional(),
   })
@@ -102,6 +113,7 @@ export const CreateProviderSubscriptionAccountRequestSchema = z
 /** Strict request body for updating one provider-subscription account slot. */
 export const UpdateProviderSubscriptionAccountRequestSchema = z
   .object({
+    expectedReadSet: ExistingConfigReadSetSchema,
     displayName: DisplayNameSchema,
   })
   .strict();
@@ -117,7 +129,10 @@ export const CodexSubscriptionSettingsSchema = z
 
 /** Strict request body for updating Codex account settings, separate from display-name updates. */
 export const UpdateProviderSubscriptionCodexSettingsRequestSchema = z
-  .object({ settings: CodexSubscriptionSettingsSchema })
+  .object({
+    settings: CodexSubscriptionSettingsSchema,
+    expectedReadSet: ExistingConfigReadSetSchema,
+  })
   .strict();
 
 /** Strict request body identifying one manual Codex reset attempt, not its selected credit. */

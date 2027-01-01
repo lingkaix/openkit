@@ -3,6 +3,17 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "files": [
+    "dist",
+    "drizzle/app",
+    "drizzle/core",
+    "drizzle/extensions",
+    "drizzle/services",
+    "drizzle/user",
+    "drizzle/workspace",
+    "data-templates",
+    "THIRD-PARTY-NOTICES.md"
+  ],
   "bin": {
     "openkit-operator": "dist/openkit-operator.js",
     "openkit-restore": "dist/openkit-restore.js"

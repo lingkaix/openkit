@@ -17,6 +17,7 @@ import { shutdownFileWorker } from '../storage/file-worker-client.js';
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
 import { publishServerPolicy } from './conversation-policy.js';
+import { readSubscriptionBase } from './runtime-config.js';
 import { createWorkspaceFixture } from './workspace-fixture.js';
 
 export const feature = 'gateway.routing.v1';
@@ -134,7 +135,10 @@ export async function subscriptions(now = () => new Date().toISOString()) {
     subscriptionProviderId: 'openai-codex' | 'xai' = 'openai-codex'
   ) {
     const pair = { accountSlotId, subscriptionProviderId };
-    await manager.createAccount(pair);
+    await manager.createAccount({
+      ...pair,
+      expectedReadSet: await readSubscriptionBase(dataRoot, pair),
+    });
     const handle = await manager.getPairHandle(pair);
     const credential = (version: string) => ({
       type: 'oauth' as const,

@@ -1795,6 +1795,122 @@ describe('The deletion of a Worker storage', () => {
     }
   });
 
+  it.each(['the request of an administrator', 'Core itself'] as const)(
+    'is complete when %s settles it after its time, and the process of the Host that proved it in time was replaced',
+    async (first) => {
+      // V7, V8
+      const env = await setupAdminFixture({ initializePolicy: true });
+      const { fixture, actor, caller, admission, workThreadId } = env;
+      const { dataRoot, workspaceId } = fixture;
+      const targetId = 'nh_v7_replaced';
+      const deploymentId = allocateEntityId('dep');
+      const [before, after] = [allocateEntityId('hepoch'), allocateEntityId('hepoch')];
+      await bringHostOnline(dataRoot, targetId, deploymentId, before, STORE_ID);
+      const host = { targetId, identityId: targetId, deploymentId };
+      const readinessOf = (physicalEpoch: string, connectionGeneration: number) => ({
+        ...host,
+        ...{ physicalEpoch, connectionGeneration, receiptStoreId: STORE_ID },
+        connectionId: `${targetId}:${physicalEpoch}:${connectionGeneration}`,
+      });
+      const exchangeWith = (readiness: ReturnType<typeof readinessOf>) =>
+        createNanoHostObjectExchange({
+          requireExchangeReadiness: () => readiness,
+          readCurrentReadiness: () => readiness,
+          readFallbackTargetId: () => targetId,
+          readNativeStorage: () => undefined,
+          readCoreDb: () => ({ dataRoot }),
+          onReport: () => {},
+          readSettledPreparedImage: async () => null,
+          settlePreparedImage: async () => {},
+        });
+
+      const { storageRef, revision } = await seedMaterializedIdleVolume({
+        ...{ fixture, dataRoot, workspaceId, threadId: workThreadId, userId: env.adminUserId },
+        ...{ targetId, deploymentId, physicalEpoch: before, receiptStoreId: STORE_ID },
+      });
+      const deleteRequestId = randomUUID();
+      const deadline = Date.now() + 2_000;
+      const pending = await mutateWorkerStorageBindingOffMain(dataRoot, {
+        ...{ kind: 'purge-pending', storageRef, expectedRevision: revision, deleteRequestId },
+        deleteDeadlineAt: new Date(deadline).toISOString(),
+      });
+
+      // The first process of the Host erases the files, and Core has its proof before the time is over.
+      const { attachmentGeneration } = pending;
+      const objectId = workerEnvironmentEffectRequestId(deleteRequestId, 'storage.purge');
+      const firstProcess = exchangeWith(readinessOf(before, 1));
+      await firstProcess.admitStorageObject({
+        ...{ objectId, targetId, operation: 'storage.purge' },
+        spec: { operation: 'purge', storageRef, attachmentGeneration },
+        volumeTarget: {
+          ...host,
+          ...{ connectionGeneration: 1, physicalEpoch: before, hostStoreId: STORE_ID },
+        },
+      });
+      const report = async (seq: number, appliedRevision: number, objects: readonly object[]) =>
+        firstProcess.exchange(
+          {},
+          Buffer.from(
+            JSON.stringify({
+              schemaVersion: 1,
+              session: {
+                ...{ physicalEpoch: before, connectionGeneration: 1, receiptStoreId: STORE_ID },
+              },
+              ...{ appliedRevision, seq, objects },
+              health: { status: 'healthy', ownerReviewLagMs: 0 },
+            })
+          )
+        );
+      const { revision: ordered } = await report(1, 0, []);
+      await report(2, ordered, [
+        {
+          ...{ id: objectId, kind: 'storage', phase: 'succeeded', attempt: 1 },
+          result: { storageRef, state: 'purged' },
+        },
+      ]);
+
+      // Another process of the same Host takes over, with the same receipts.
+      const observedAt = new Date().toISOString();
+      await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        ...{ kind: 'close', targetId, closedGeneration: 1, authoritativeGeneration: null },
+        observedAt,
+      });
+      await mutateNanoHostRuntimeTargetOffMain(dataRoot, { kind: 'allocate', ...host, observedAt });
+      await mutateNanoHostRuntimeTargetOffMain(dataRoot, {
+        ...{ kind: 'ready', ...host, connectionGeneration: 2, physicalEpoch: after },
+        ...{ predecessorFenced: true, ready: true, freshEmpty: true, receiptStoreId: STORE_ID },
+        ...{ hostSequence: 1, observedAt, slotCount: 2 },
+      });
+      const secondProcess = exchangeWith(readinessOf(after, 2));
+      const proof = await secondProcess.readStoragePurgeProof(objectId, targetId);
+      expect(proof).toMatchObject({ storageRef, physicalEpoch: before });
+      expect(Date.parse(proof!.observedAt)).toBeLessThan(deadline);
+      expect(await readWorkerStorageBindingOffMain(dataRoot, storageRef)).toEqual(pending);
+      await new Promise((resolve) => setTimeout(resolve, deadline + 50 - Date.now()));
+
+      const orders = vi.spyOn(secondProcess, 'runStorageObject');
+      if (first === 'Core itself') {
+        await settleExpiredWorkerStoragePurgesOffMain(dataRoot, { storageRef });
+      } else {
+        const operations = createWorkerEnvironmentOperations({
+          ...{ dataRoot, admission },
+          runtimeEffects: createWorkerEnvironmentRuntimeEffects({ objectExchange: secondProcess }),
+        });
+        const { outcome } = await operations.purge(
+          { actor, caller, workspaceId },
+          purgeInput({ storageRef, expectedRevision: pending.revision, requestId: randomUUID() })
+        );
+        expect.soft(outcome).toBe('purged');
+      }
+      expect(await readWorkerStorageBindingOffMain(dataRoot, storageRef)).toMatchObject({
+        ...{ state: 'purged', deleteRequestId },
+      });
+      // Nobody asks the Host to erase the files a second time.
+      expect(orders).not.toHaveBeenCalled();
+    },
+    30_000
+  );
+
   it('accepts a timely purge proof after the Host restarts on its pinned store, and refuses unadmitted Epochs, late proofs, or a fenced Host', async () => {
     // A-STO-99, A-STO-101, V7, V8
     const env = await setupAdminFixture();
@@ -2079,7 +2195,6 @@ describe('The deletion of a Worker storage', () => {
       connectionGeneration: 2,
       physicalEpoch: epoch2,
       receiptStoreId: STORE_ID,
-      deleteRepeatSupported: true,
       liveSandboxes: [],
       liveMounts: [],
       physicalConnection: {},

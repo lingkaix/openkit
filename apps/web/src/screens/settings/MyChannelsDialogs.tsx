@@ -11,6 +11,7 @@ import {
   Tag,
   TextField,
 } from '../../primitives';
+import { WorkspaceOfferLabel, workspaceOfferText } from '../account/workspace-offer-label';
 import { type CredentialsState, DesktopPairFields } from './MyChannelsPairs';
 import {
   addablePrograms,
@@ -53,8 +54,19 @@ function Name({ kind, number, name }: { kind: string; number: string | undefined
 }
 
 /** A Workspace of a set; those that the person no longer sees are numbered and never left out. */
-function WorkspaceName({ id, among, view }: { id: string; among: readonly string[]; view: View }) {
+function WorkspaceName({
+  id,
+  among,
+  view,
+  choice,
+}: {
+  id: string;
+  among: readonly string[];
+  view: View;
+  choice?: boolean;
+}) {
   const visible = view.workspaces.find((workspace) => workspace.id === id);
+  if (visible && choice) return <WorkspaceOfferLabel name={visible.name} id={id} />;
   if (visible) return <Name kind="Workspace" number={view.counts.get(id)} name={visible.name} />;
   const unseen = among.filter((other) => !view.workspaces.some((item) => item.id === other));
   const number = unseen.length > 1 ? ` ${unseen.indexOf(id) + 1} of ${unseen.length}` : '';
@@ -425,11 +437,20 @@ function Fields({
             value={values.owner ? ownerKey(values.owner) : ''}
             onChange={(owner) => onEnter({ owner })}
             isDisabled={frozen}
-            items={owners.map((owner) => ({
-              id: ownerKey(owner),
-              label: ownerLabel(owner, view),
-              content: <bdi>{ownerLabel(owner, view)}</bdi>,
-            }))}
+            items={owners.map((owner) => {
+              const label =
+                owner.kind === 'workspace'
+                  ? workspaceOfferText(
+                      view.workspaces.find(({ id }) => id === owner.id)?.name,
+                      owner.id
+                    )
+                  : ownerLabel(owner, view);
+              return {
+                id: ownerKey(owner),
+                label,
+                content: <bdi className="break-words">{label}</bdi>,
+              };
+            })}
           />
           {owners.length < list.connectionOwners.length ? (
             <p className="text-xs text-fg-muted">
@@ -574,7 +595,7 @@ function InsideFields({
                 })
               }
             >
-              <WorkspaceName id={id} among={offered} view={view} />
+              <WorkspaceName id={id} among={chosen} view={view} choice />
             </Switch>
           ))}
         </div>

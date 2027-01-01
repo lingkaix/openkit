@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   chmod,
+  cp,
   mkdir,
   open,
   readdir,
@@ -25,15 +26,16 @@ import {
   type Core,
   copyRoot,
   disposeCores,
-  fixtureRoot,
   ok,
+  openSession,
   type Reply,
   readStandingConfig,
   seedTeam,
   startCore,
 } from '../test-support/core-process.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
-import { coreDbPath, workspaceGenerationPath } from './fs-layout.js';
+import { workspaceGenerationPath } from './fs-layout.js';
+import { holdDatabase } from './test-support/held-database.js';
 
 const BUSY = ['workspace_frozen', 'capacity-exceeded'];
 const BACKUP = 'wsbak_01a29bf6-0000-7000-8000-000000000001';
@@ -45,12 +47,14 @@ let team: Awaited<ReturnType<typeof seedTeam>>;
 let archived: string;
 /** Directories that a case made unreadable. */
 const closedPaths: string[] = [];
+/** The administrator signed in again to a Core that starts after the first session ended. */
+const laterSessions = new WeakMap<Core, Caller>();
 
 async function call(
   core: Core,
   operation: string,
   input: Readonly<Record<string, unknown>>,
-  caller: Caller = team.administrator.session,
+  caller: Caller = laterSessions.get(core) ?? team.administrator.session,
   requestId = input.requestId as string | undefined
 ): Promise<Reply> {
   const deadline = Date.now() + 30_000;
@@ -61,12 +65,17 @@ async function call(
   }
 }
 
-const start = (dataRoot: string) => startCore({ dataRoot, mode: 'server', identified: true });
+async function start(dataRoot: string, daysLater = 0): Promise<Core> {
+  const core = await startCore({ dataRoot, mode: 'server', identified: true, daysLater });
+  if (daysLater) laterSessions.set(core, (await openSession(core, 'administrator')).session);
+  return core;
+}
 
 const slots = (dataRoot: string) => join(dataRoot, 'workspaces', '.restore', team.workspaceId);
 
 async function restoreInput(core: Core) {
-  const choice = await reviewedRestore(core, team.workspaceId, BACKUP, team.administrator.session);
+  const caller = laterSessions.get(core) ?? team.administrator.session;
+  const choice = await reviewedRestore(core, team.workspaceId, BACKUP, caller);
   return { ...choice, requestId: randomUUID() };
 }
 
@@ -110,29 +119,6 @@ function recover(
   );
 }
 
-/** Lets eight days pass for the receipts of a stopped Core. (A-PRT-109) */
-function expireReceipts(dataRoot: string, requestIds: readonly string[]): void {
-  const day = 86_400_000;
-  const created = Date.now() - 8 * day;
-  const core = new Database(coreDbPath(dataRoot));
-  try {
-    for (const requestId of requestIds)
-      expect(
-        core
-          .prepare(
-            'UPDATE idempotency_requests SET created_at = ?, expires_at = ? WHERE request_id = ?'
-          )
-          .run(
-            new Date(created).toISOString(),
-            new Date(created + 7 * day).toISOString(),
-            requestId
-          ).changes
-      ).toBe(1);
-  } finally {
-    core.close();
-  }
-}
-
 async function threadNames(core: Core): Promise<string[]> {
   const { workspaceId, owner } = team;
   const { items } = ok(await call(core, 'thread.list', { workspaceId }, owner.session));
@@ -154,6 +140,12 @@ async function auditOf(core: Core, action: string) {
   return auditEvents.filter((item: { action: string }) => item.action === action);
 }
 
+const exists = (path: string) =>
+  stat(path).then(
+    () => true,
+    () => false
+  );
+
 /** The moments of a restore: its copy is being built, or it has just taken the live place. */
 type Moment = 'candidate' | 'predecessor';
 
@@ -165,7 +157,8 @@ async function placeCopy(dataRoot: string, slot: string, place: (typeof COPY_PLA
   const live = join(dataRoot, 'workspaces', team.workspaceId);
   const copy = join(slot, 'candidate');
   const [from, to] = place === COPY_PLACES[0] ? [live, copy] : [copy, live];
-  if (await stat(from).catch(() => undefined)) await rename(from, to);
+  if (!(await exists(to))) await rename(from, to);
+  expect([await exists(from), await exists(to)]).toEqual([false, true]);
 }
 
 /** The copy that the restore made of the Workspace, identified by its preservation manifest rather than directory-entry count. */
@@ -195,43 +188,75 @@ async function keptCopy(dataRoot: string, requestId?: string): Promise<string> {
   return matched[0]!;
 }
 
+/** Ends Core as soon as the restore slot holds this directory. Finds nothing when the request ended first. */
+async function killAt(core: Core, moment: Moment, request: Promise<unknown>) {
+  let answered = false;
+  const reply = request
+    .catch(() => undefined)
+    .finally(() => {
+      answered = true;
+    });
+  const find = async () => {
+    const [revision] = await readdir(slots(core.dataRoot)).catch(() => [] as string[]);
+    return revision !== undefined && (await exists(join(slots(core.dataRoot), revision, moment)))
+      ? revision
+      : undefined;
+  };
+  while (!answered && !(await find()));
+  const isInProgress = !answered;
+  await core.kill();
+  await reply;
+  return isInProgress ? await find() : undefined;
+}
+
 /** Ends Core at one moment of a restore, so that the Workspace stays in the restore. */
-async function interruptRestore(moment: Moment, source = archived) {
-  for (let attempt = 0; attempt < 20; attempt += 1) {
-    const core = await start(await copyRoot(source));
+async function interruptRestore(moment: Moment, source: string, daysLater = 0) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const core = await start(await copyRoot(source), daysLater);
     const input = await restoreInput(core);
-    let answered = false;
-    const reply = core
-      .call('workspace.backup-restore', input, team.administrator.session, input.requestId)
-      .catch(() => undefined)
-      .finally(() => {
-        answered = true;
-      });
-    const find = async () => {
-      const [revision] = await readdir(slots(core.dataRoot)).catch(() => [] as string[]);
-      const slot = revision && join(slots(core.dataRoot), revision);
-      return slot && (await stat(join(slot, moment)).catch(() => undefined)) ? slot : undefined;
-    };
-    while (!answered && !(await find()));
-    await core.kill();
-    await reply;
-    const slot = await find();
-    if (slot) return { dataRoot: core.dataRoot, input, slot };
+    const caller = laterSessions.get(core) ?? team.administrator.session;
+    const request = core.call('workspace.backup-restore', input, caller, input.requestId);
+    const revision = await killAt(core, moment, request);
+    if (!revision) continue;
+    // A copy that is still being built has not moved the Workspace away.
+    const slot = join(slots(core.dataRoot), revision);
+    if (moment === 'candidate' && (await exists(join(slot, 'predecessor')))) continue;
+    return { dataRoot: core.dataRoot, input, revision };
   }
   throw new Error('No attempt ended Core during a restore.');
+}
+
+/** One interrupted restore for each moment. A case works on its own copy of what the crash left. */
+const interrupted = new Map<Moment, ReturnType<typeof interruptRestore>>();
+async function interruptedRestore(moment: Moment) {
+  const known = interrupted.get(moment) ?? interruptRestore(moment, archived);
+  interrupted.set(moment, known);
+  const { dataRoot: source, input, revision } = await known;
+  const dataRoot = await copyRoot(source);
+  return { dataRoot, input, slot: join(slots(dataRoot), revision) };
 }
 
 /** The start of Core cannot read what the interrupted restore left, so it cannot undo it. */
 async function stopRestore(
   moment: Moment = 'candidate',
-  source?: string,
-  copyPlace?: (typeof COPY_PLACES)[number]
+  {
+    copyPlace,
+    after,
+  }: {
+    readonly copyPlace?: (typeof COPY_PLACES)[number];
+    /** A stopped deployment that restores again, this many days later. */
+    readonly after?: { readonly dataRoot: string; readonly daysLater: number };
+  } = {}
 ) {
-  const { dataRoot, input, slot } = await interruptRestore(moment, source);
+  const left = after
+    ? await interruptRestore(moment, after.dataRoot, after.daysLater)
+    : await interruptedRestore(moment);
+  const { dataRoot, input } = left;
+  const slot = 'slot' in left ? left.slot : join(slots(dataRoot), left.revision);
   if (copyPlace) await placeCopy(dataRoot, slot, copyPlace);
   closedPaths.push(slot);
   await chmod(slot, 0o000);
-  const core = await start(dataRoot);
+  const core = await start(dataRoot, after?.daysLater);
   const selection = await stoppedAttempt(core, input.requestId);
   return { core, input, selection, slot, repair: () => chmod(slot, 0o700) };
 }
@@ -240,6 +265,15 @@ beforeAll(async () => {
   team = await seedTeam();
   const { workspaceId, owner } = team;
   const core = await start(team.dataRoot);
+  // The first token of the administrator ends after an hour. Some cases go on eight days later.
+  ok(
+    await call(core, 'token.create', {
+      scope: 'server-admin',
+      workspaceIds: [],
+      ownerUserId: team.administrator.userId,
+      expiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+    })
+  );
   const thread = (name: string) =>
     call(core, 'thread.create', { workspaceId, name, visibility: 'workspace' }, owner.session);
   ok(await thread('First'));
@@ -343,7 +377,7 @@ describe('a restore that stopped', () => {
 
   it.each(COPY_PLACES)('is undone by the next start when its copy is %s', async (copyPlace) => {
     // A-FLT-57
-    const { dataRoot, slot } = await interruptRestore('predecessor');
+    const { dataRoot, slot } = await interruptedRestore('predecessor');
     await placeCopy(dataRoot, slot, copyPlace);
     if (copyPlace === COPY_PLACES[0]) {
       // The crash can also end the copy in the middle of a record.
@@ -361,7 +395,7 @@ describe('a restore that stopped', () => {
     'leaves the Workspace as it was when a person abandons it, also when its copy is %s',
     async (copyPlace) => {
       // A-FLT-57
-      const { core, selection, repair } = await stopRestore('predecessor', archived, copyPlace);
+      const { core, selection, repair } = await stopRestore('predecessor', { copyPlace });
       await repair();
       const done = {
         disposition: 'abandoned',
@@ -409,7 +443,7 @@ describe('a restore that stopped', () => {
             body: { code: 'recovery_required' },
           });
       };
-      const { dataRoot, input, slot } = await interruptRestore('predecessor');
+      const { dataRoot, input, slot } = await interruptedRestore('predecessor');
       await placeCopy(dataRoot, slot, COPY_PLACES[1]);
       if (path === 'settings') {
         await shutdownAllCoreStorageClients({ drain: true });
@@ -501,12 +535,11 @@ describe('a restore that stopped', () => {
 
   it('can be finished or undone after a crash interrupts the finish as well', async () => {
     // A-FLT-57, A-FLT-58
-    const { core: first, selection, repair } = await stopRestore();
+    const { core: first, selection, slot, repair } = await stopRestore();
     await repair();
-    const reply = recover(first, 'finish', selection).catch(() => undefined);
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    await first.kill();
-    await reply;
+    expect(await exists(join(slot, 'predecessor'))).toBe(false);
+    // The finish has moved the Workspace away, and has not ended yet.
+    expect(await killAt(first, 'predecessor', recover(first, 'finish', selection))).toBeDefined();
     const core = await start(first.dataRoot);
     const { disposition } = ok(await recover(core, 'inspect', selection));
     expect(['abandoned', 'restored']).toContain(disposition);
@@ -571,9 +604,11 @@ describe('a restore that stopped', () => {
       if (step === 'finish')
         ok(await call(first.core, 'workspace.archive', { workspaceId }, owner.session));
       await first.core.stop();
-      if (receipt === 'expired') expireReceipts(first.core.dataRoot, [request, noChange]);
 
-      const { core, selection, repair } = await stopRestore('candidate', first.core.dataRoot);
+      // A receipt lives for seven days.
+      const { core, selection, repair } = await stopRestore('candidate', {
+        after: { dataRoot: first.core.dataRoot, daysLater: receipt === 'expired' ? 8 : 0 },
+      });
       await repair();
       expect(selection.restoreOriginalKey).not.toBe(first.selection.restoreOriginalKey);
       expect(selection.w7Revision).not.toBe(first.selection.w7Revision);
@@ -624,19 +659,14 @@ describe('a restore that stopped', () => {
   it('keeps the replaced Workspace also after the restore, until its kept copy is complete', async () => {
     // A-FLT-64, A-STO-37
     let core = await start(await copyRoot(archived));
-    ok(
-      await call(core, 'workspace.backup-capture', {
-        workspaceId: team.workspaceId,
-        backupId: 'wsbak_01a29bf6-0000-7000-8000-000000000002',
-        purpose: 'backup',
-      })
-    );
     const input = await restoreInput(core);
     const { attempt } = ok(await call(core, 'workspace.backup-restore', input));
     const selection = selectAttempt(attempt);
     await core.stop();
     const left = join(slots(core.dataRoot), String(selection.w7Revision), 'predecessor');
-    await mkdir(left, { recursive: true, mode: 0o700 });
+    await cp(join(archived, 'workspaces', team.workspaceId), left, { recursive: true });
+    const work = () => readFile(workspaceGenerationPath(left, team.workspaceId, 1), 'base64');
+    const before = await work();
     const database = join(await keptCopy(core.dataRoot, input.requestId), 'db', 'workspace.sqlite');
     const aside = join(core.dataRoot, 'aside.sqlite');
     await rename(database, aside);
@@ -646,7 +676,7 @@ describe('a restore that stopped', () => {
       nextAction: 'inspect',
     });
     expect((await recover(core, 'finish', selection)).status).toBe(409);
-    expect((await stat(left)).isDirectory()).toBe(true);
+    expect((await work()) === before).toBe(true);
     await rename(aside, database);
     expect(ok(await recover(core, 'inspect', selection)).nextAction).toBe('finish');
     expect(ok(await recover(core, 'finish', selection)).disposition).toBe('restored');
@@ -785,51 +815,14 @@ describe('a Workspace that Core cannot trust', () => {
       1
     );
     const beforeBytes = await readFile(dbPath);
-    const preloadPath = join(await fixtureRoot(), 'retire-unavailable-stall-preload.mjs');
-    await writeFile(
-      preloadPath,
-      [
-        'import { createRequire } from "node:module";',
-        'import { join } from "node:path";',
-        'const require = createRequire(join(process.cwd(), "package.json"));',
-        'const Database = require("better-sqlite3");',
-        'const targetWs = process.env.OPENKIT_TEST_STALL_WS ?? "";',
-        'const stallMs = Number(process.env.OPENKIT_TEST_STALL_MS ?? "0");',
-        'const stallNs = BigInt(stallMs) * 1_000_000n;',
-        'const realHrtimeBigint = process.hrtime.bigint.bind(process.hrtime);',
-        'const realPerfNow = globalThis.performance.now.bind(globalThis.performance);',
-        'let fired = false;',
-        'let offsetMs = 0;',
-        'let offsetNs = 0n;',
-        'process.hrtime.bigint = () => realHrtimeBigint() + offsetNs;',
-        'globalThis.performance.now = () => realPerfNow() + offsetMs;',
-        'const realPrepare = Database.prototype.prepare;',
-        'Database.prototype.prepare = function (sql, ...rest) {',
-        '  if (!fired && targetWs && String(this?.name ?? "").includes(targetWs) && String(sql).includes("quick_check")) {',
-        '    fired = true;',
-        '    offsetMs += stallMs;',
-        '    offsetNs += stallNs;',
-        '  }',
-        '  return realPrepare.call(this, sql, ...rest);',
-        '};',
-      ].join('\n')
-    );
 
-    core = await startCore({
-      dataRoot: core.dataRoot,
-      mode: 'server',
-      identified: true,
-      env: {
-        NODE_OPTIONS: `--import=${preloadPath}`,
-        OPENKIT_TEST_STALL_WS: workspaceId,
-        OPENKIT_TEST_STALL_MS: '300',
-      },
-    });
+    const release = holdDatabase(dbPath);
+    core = await start(core.dataRoot);
     const diag = ok(await call(core, 'diagnostics.app', {}));
     expect(diag.boot.subsystems.storage.reasons).toEqual([
       {
         code: 'storage.scope-unavailable',
-        message: `storage: workspace ${workspaceId}; check=database; stage=scope-admission. reason=unavailable.`,
+        message: expect.stringContaining(workspaceId),
         blocks: [`workspace:${workspaceId}`],
       },
     ]);
@@ -854,6 +847,7 @@ describe('a Workspace that Core cannot trust', () => {
     expect(
       ok(await call(core, 'thread.list', { workspaceId: healthy }, owner.session)).items
     ).toEqual([]);
+    release();
     await core.stop();
     expect((await readFile(dbPath)).equals(beforeBytes)).toBe(true);
   });

@@ -6,6 +6,35 @@ const SHA256_DIGEST = /^sha256:[a-f0-9]{64}$/;
 /** Canonical lowercase SHA-256 digest. */
 export const ResourceDigestSchema = z.string().regex(SHA256_DIGEST);
 
+/** Ordered, non-secret observations of the references used by a proposed configuration. */
+export const ConfigReadSetDependencySchema = z.strictObject({
+  kind: z.string().min(1),
+  target: z.string().min(1),
+  status: z.enum([
+    'resolved',
+    'retained-unavailable',
+    'dependent-unavailable',
+    'initial-provision',
+  ]),
+  revisionId: ResourceDigestSchema.nullable().optional(),
+  digest: ResourceDigestSchema.nullable().optional(),
+  detail: z.string().min(1).optional(),
+});
+export type ConfigReadSetDependency = z.infer<typeof ConfigReadSetDependencySchema>;
+
+/** Only a key that has never been published has no revision. Removal leaves a revision. */
+export const ConfigReadSetSchema = z.strictObject({
+  expectedRevision: ResourceDigestSchema.nullable(),
+  targetGeneration: ResourceDigestSchema,
+  dependencies: z.array(ConfigReadSetDependencySchema),
+});
+export type ConfigReadSet = z.infer<typeof ConfigReadSetSchema>;
+
+/** An edit of an existing document cannot be based on absence. */
+export const ExistingConfigReadSetSchema = ConfigReadSetSchema.extend({
+  expectedRevision: ResourceDigestSchema,
+});
+
 /** Closed authority extension envelope: v1 accepts no unregistered keys. */
 export const ClosedAuthorityExtensionEnvelopeSchema = z
   .object({

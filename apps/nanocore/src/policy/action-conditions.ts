@@ -9,7 +9,6 @@ import {
 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest } from '@openkit/protocol/digest';
 import type { Actor } from '../auth/identity.js';
-import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import type { OperationInvocationContext } from '../operation-contract.js';
 import {
   admittedPolicyWrites,
@@ -37,7 +36,6 @@ import {
 } from './policy-port.js';
 import {
   type ActionConditionRight,
-  type ExactExternalActionTarget,
   type HumanCondition,
   selectExternalActionWriteExceptions,
   selectHumanActionConditions,
@@ -54,9 +52,7 @@ export type {
 type Thread = import('zod').infer<typeof ThreadSchema>;
 
 /** What the Action conditions and unified Action authority are read from: loaded authority facts and current Policy. */
-export interface ActionConditionOwner extends AuthorityDataRoot {
-  readonly runtimeConfig: Pick<RuntimeConfigManager, 'current'>;
-}
+export type ActionConditionOwner = AuthorityDataRoot;
 
 type DirectOrDelegatedCaller = {
   readonly kind: 'direct' | 'delegated';
@@ -352,10 +348,7 @@ export function evaluateActionAuthority(
   let policyRevision: string;
   let policyWrites: number;
   try {
-    policyDocument = readAdmittedPolicyDocument(
-      owner,
-      owner.runtimeConfig.current().openKitConfig.policy?.mediation
-    );
+    policyDocument = readAdmittedPolicyDocument(owner);
     policyRevision = compiledPolicyDigest(policyDocument);
     policyWrites = admittedPolicyWrites(owner);
   } catch (error) {
@@ -678,10 +671,7 @@ export function actionConditionsWithDigests(
       memberName: app.actionId,
     });
   if (member?.memberName === null) throw new Error('App authority requires an exact member.');
-  const document = readAdmittedPolicyDocument(
-    owner,
-    owner.runtimeConfig.current().openKitConfig.policy?.mediation
-  );
+  const document = readAdmittedPolicyDocument(owner);
   return selectHumanActionConditions({
     document,
     workspaceId,
@@ -692,37 +682,6 @@ export function actionConditionsWithDigests(
       entry.kind === 'worker'
         ? (workerPeople ?? [responsibleUserIdForActor(entry.actor) ?? ''])
         : peopleBehind(owner, entry.actor),
-  }).map((condition) => ({
-    condition,
-    digest: effectivePolicyStatementDigest(condition, document),
-  }));
-}
-
-/**
- * Returns active, current-author outside-write approval exception statements matching one exact
- * Workspace, Action version, Connection and individually named people, with their effective digests.
- */
-export function externalActionWriteExceptionsWithDigests(
-  owner: ActionConditionOwner,
-  entry: Exclude<OperationInvocationContext, { kind: 'bootstrap' }>,
-  target: ExactExternalActionTarget,
-  workerPeople?: readonly string[],
-  now = new Date()
-): { readonly condition: HumanCondition; readonly digest: string }[] {
-  const document = readAdmittedPolicyDocument(
-    owner,
-    owner.runtimeConfig.current().openKitConfig.policy?.mediation
-  );
-  const userIds =
-    entry.kind === 'worker'
-      ? (workerPeople ?? [responsibleUserIdForActor(entry.actor) ?? ''])
-      : peopleBehind(owner, entry.actor);
-  return selectExternalActionWriteExceptions({
-    document,
-    target,
-    userIds,
-    now: now.getTime(),
-    authorCurrent: (authorId) => isCurrentServerPolicyAuthor(owner, authorId, now.getTime()),
   }).map((condition) => ({
     condition,
     digest: effectivePolicyStatementDigest(condition, document),

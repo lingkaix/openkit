@@ -34,6 +34,7 @@ interface ExpectedProviderSubscriptionOperations {
   ): Promise<ProviderSubscriptionAccount>;
   /** Deletes one provider-scoped account slot. */
   'provider-subscription.account-delete'(input: {
+    expectedReadSet: Extract<ProviderSubscriptionAccount, { status: 'logged_in' }>['readSet'];
     subscriptionProviderId: string;
     accountSlotId: string;
   }): Promise<null>;

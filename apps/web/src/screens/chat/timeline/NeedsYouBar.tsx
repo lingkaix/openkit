@@ -152,13 +152,13 @@ export function NeedsYouBar({
 
 /** Goal and its linked Tasks. The board strip stays above this bar. */
 export function GoalNeedsYou({
-  workspaceId,
+  attention,
   threadIds,
   taskLabels,
   cardByThread,
   onFocusCard,
 }: {
-  workspaceId: string;
+  attention: readonly HumanAttentionRow[];
   threadIds: readonly string[];
   taskLabels: ReadonlyMap<string, string>;
   cardByThread?: ReadonlyMap<string, string>;
@@ -166,8 +166,7 @@ export function GoalNeedsYou({
 }) {
   const navigate = useNavigate();
   const reducedMotion = useReducedMotion();
-  const attention = useTimelineAttention(workspaceId);
-  const rows = orderNeedsYou(scopeNeedsYou(attention.data ?? [], threadIds)).map((row) =>
+  const rows = orderNeedsYou(scopeNeedsYou(attention, threadIds)).map((row) =>
     toNeedsYouRow(row, openHrefForRow(row), row.threadId ? taskLabels.get(row.threadId) : undefined)
   );
   if (rows.length === 0) return null;

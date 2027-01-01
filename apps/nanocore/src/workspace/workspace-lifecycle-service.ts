@@ -6,7 +6,6 @@ import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { invalidateWorkspaceMembershipSnapshot } from '../auth/identity-port.js';
 import { assertScopeAdmitted, refuseScope } from '../bootstrap/readiness.js';
 import type { FileStorageAdmission } from '../files/file-admission.js';
-import { agentOperations } from '../history/agent-storage.js';
 import { formatCascadeConfirmationRefusal, previewCascadeImpact } from '../history/work-lineage.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
 import { wakeDeletedWorkspaceStorageRemoval } from '../runtime/deleted-workspace-storages.js';
@@ -19,7 +18,6 @@ import {
   fileWorkerRemoveUnusedDeletionCopies,
   fileWorkerSealWorkspaceDeletionClosure,
 } from '../storage/file-worker-client.js';
-import type { DeletedWorkspace } from '../storage/file-worker-protocol.js';
 import type { WorkspaceEdgeEvidence } from '../storage/lifecycle-bindings-workspace.js';
 import { CORE_CALLER, type StorageCaller } from '../storage/storage-caller.js';
 import { coreTarget, nanohostTarget, workspaceTarget } from '../storage/workspace-target.js';
@@ -29,8 +27,14 @@ import {
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
 import { notifyVaultEnding } from '../vault/vault-endings.js';
+import {
+  settleWorkerUsesOffMain,
+  workerEndBarrier,
+  workspaceWorkerUses,
+} from '../vault/vault-stop-wishes.js';
 import { remainingBackupIds } from './backup-removal.js';
 import { settleInterruptedWorkspaceExports } from './export-service.js';
+import type { DeletedWorkspace } from './file-operations.js';
 import { readWorkspaceMemberStatusOffMain, throwWorkspaceError } from './workspace-provisioning.js';
 import {
   captureWorkspaceBackupOffMain,
@@ -78,8 +82,17 @@ const waits = new WeakMap<CoreStorageClient, Map<string, () => void>>();
 const FIRST_PAUSE_MS = 1_000;
 const LONGEST_PAUSE_MS = 5 * 60_000;
 
+/** The current selection decides whether Execution must wait, resume or stop. */
+export type WorkspaceArchive = (
+  workspaceId: string,
+  generation: number,
+  state: 'pending' | 'active' | 'archiving',
+  registryRevision: number
+) => void;
+
 /** The archives and deletions that a running Core has to finish. */
 interface UnfinishedWork {
+  readonly workspaceArchive?: WorkspaceArchive | undefined;
   readonly shutdown: AbortSignal;
   readonly fileAdmission?: FileStorageAdmission | undefined;
   /** The next attempt of each Workspace that waits for one. */
@@ -89,6 +102,28 @@ interface UnfinishedWork {
 }
 /** A process that only reads or repairs a Data Root has no entry, and then nothing runs by itself. */
 const unfinished = new WeakMap<CoreStorageClient, UnfinishedWork>();
+
+/** Only a decision made under the publisher gate can release a suspended delivery. */
+function observeArchive(
+  client: CoreStorageClient,
+  record: CoreWorkspaceRegistryRecord,
+  pending = false
+): void {
+  const { workspaceId, activeDbGeneration, lifecycleState, registryRevision } = record;
+  if (
+    activeDbGeneration === null ||
+    (lifecycleState !== 'active' && lifecycleState !== 'archiving')
+  )
+    return;
+  unfinished
+    .get(client)
+    ?.workspaceArchive?.(
+      workspaceId,
+      activeDbGeneration,
+      pending ? 'pending' : lifecycleState,
+      registryRevision
+    );
+}
 
 /** Runs a part of the unfinished work, so that the stop of Core waits for its end. */
 async function runUnfinished<T>(client: CoreStorageClient, part: () => Promise<T>): Promise<T> {
@@ -157,6 +192,7 @@ async function goOn(
   const attempt = async () => {
     if (options.signal?.aborted) return true;
     let record = await read();
+    if (record?.lifecycleState === 'active') observeArchive(client, record);
     if (record?.lifecycleState === 'archiving')
       record = await finishArchive(dataRoot, record, CORE_CALLER, options);
     else if (record?.lifecycleState === 'archived' && record.deleteAfter)
@@ -228,6 +264,7 @@ async function finishArchive(
       'Archiving Workspace has no selected database generation.',
       500
     );
+  observeArchive(getCoreStorageClient(dataRoot), record);
   const { evidence, actorUserId, requestId } = await measureWorkspaceDrainEvidenceOffMain(
     dataRoot,
     record,
@@ -238,8 +275,14 @@ async function finishArchive(
   const operation = record.deleteAfter
     ? workspaceStorageOperations.ops.lifecycleArchiveForDeletion
     : workspaceStorageOperations.ops.lifecycleArchiveFinish;
-  const w5 = await client.withWorkspaceFreeze(workspaceId, () =>
-    client.write(coreTarget(dataRoot), operation, {
+  // A Worker may have ended before Vault could record it. Do the write before the freeze.
+  const checkExternal =
+    evidence.kind === 'drained' && !evidence.unfinishedHosting && !evidence.unfinishedWork
+      ? await requireWorkerEnds(dataRoot, record)
+      : undefined;
+  const w5 = await client.withWorkspaceFreeze(workspaceId, async () => {
+    await checkExternal?.();
+    return client.write(coreTarget(dataRoot), operation, {
       caller,
       commit: {
         workspaceId,
@@ -250,10 +293,56 @@ async function finishArchive(
         deleteAfter: record.deleteAfter,
         evidence,
       },
-    })
-  );
+    });
+  });
   invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
   return w5.value.deleteAfter ? continueArchiveDeletion(dataRoot, w5.value, options) : w5.value;
+}
+
+// The selected Workspace is checked again by storage. Its suppliers have separate read views.
+async function requireWorkerEnds(dataRoot: string, record: CoreWorkspaceRegistryRecord) {
+  const { workspaceId, lifecycleState, deleteAfter } = record;
+  const pending =
+    lifecycleState === 'archiving'
+      ? 'The archive is accepted and not finished yet. OpenKit goes on with it by itself. The same request tells how far it is.'
+      : 'OpenKit cannot confirm all Worker ends for this Workspace.';
+  const read = async () => {
+    try {
+      return await workspaceWorkerUses(dataRoot, workspaceId);
+    } catch (cause) {
+      throw new OperationError('recovery_required', pending, 409, { cause });
+    }
+  };
+  let selected = await read();
+  if (selected.uses.length && lifecycleState === 'archiving') {
+    try {
+      await settleWorkerUsesOffMain(dataRoot, selected.uses);
+    } catch (cause) {
+      throw new OperationError('recovery_required', pending, 409, { cause });
+    }
+    selected = await read();
+  }
+  const check = (uses: typeof selected.uses) =>
+    workerEndBarrier(dataRoot, uses, record.activeDbGeneration).catch((cause) => {
+      throw new OperationError('recovery_required', pending, 409, { cause });
+    });
+  const barrier = await check(selected.uses);
+  if (barrier !== 'clear') {
+    if (lifecycleState === 'archived' && !deleteAfter && barrier === 'unrecorded')
+      throw new OperationError(
+        'workspace_lifecycle_conflict',
+        'Unarchive this Workspace so OpenKit can finish recording stopped Workers. Archive it again before deletion.',
+        409
+      );
+    throw new OperationError('recovery_required', pending, 409);
+  }
+  return async () => {
+    const uses = await selected.external().catch((cause) => {
+      throw new OperationError('recovery_required', pending, 409, { cause });
+    });
+    if ((await check(uses)) !== 'clear')
+      throw new OperationError('recovery_required', pending, 409);
+  };
 }
 
 async function measureWorkspaceDrainEvidenceOffMain(
@@ -345,6 +434,9 @@ type LifecycleRequest = {
 type ArchiveWorkspaceRequest = LifecycleRequest & {
   readonly modelRole: 'coordinator' | 'worker' | 'other' | null;
   readonly confirmCascadeDigest?: string | undefined;
+  readonly readWorkspaceConnectedChannels?:
+    | ((workspaceId: string) => Promise<readonly string[] | null>)
+    | undefined;
 };
 async function checkAttempt(
   dataRoot: string,
@@ -422,34 +514,60 @@ export async function archiveWorkspaceOffMain(
               readonly affected?: CascadeAffectedSummary | undefined;
             };
           };
+          const connectedChannelIds = input.readWorkspaceConnectedChannels
+            ? await input.readWorkspaceConnectedChannels(input.workspaceId)
+            : null;
           try {
-            w4 = await client.withWorkspaceFreeze(input.workspaceId, () =>
-              client.write(core, workspaceStorageOperations.ops.lifecycleArchiveCommit, {
-                caller: input.caller,
-                modelRole: input.modelRole,
-                ...(input.confirmCascadeDigest !== undefined
-                  ? { confirmCascadeDigest: input.confirmCascadeDigest }
-                  : {}),
-                commit: {
-                  dataRoot,
-                  workspaceId: input.workspaceId,
-                  edgeId: 'W4',
-                  expectedRegistryRevision: currentRecord.registryRevision,
-                  deleteAfter: Boolean(input.deleteAfter),
-                  requestId: input.requestId,
-                },
-              })
-            );
+            w4 = await client.withWorkspaceFreeze(input.workspaceId, async () => {
+              observeArchive(client, currentRecord, true);
+              try {
+                const result = await client.write(
+                  core,
+                  workspaceStorageOperations.ops.lifecycleArchiveCommit,
+                  {
+                    caller: input.caller,
+                    modelRole: input.modelRole,
+                    ...(input.confirmCascadeDigest !== undefined
+                      ? { confirmCascadeDigest: input.confirmCascadeDigest }
+                      : {}),
+                    connectedChannelIds,
+                    commit: {
+                      dataRoot,
+                      workspaceId: input.workspaceId,
+                      edgeId: 'W4',
+                      expectedRegistryRevision: currentRecord.registryRevision,
+                      deleteAfter: Boolean(input.deleteAfter),
+                      requestId: input.requestId,
+                    },
+                  }
+                );
+                observeArchive(client, result.value);
+                return result;
+              } catch (error) {
+                // A lost reply leaves delivery suspended until goOn reads the selected state.
+                if (
+                  error instanceof StorageOperationRefusalError ||
+                  error instanceof OperationError ||
+                  (error instanceof ControlStoreWorkerError && error.commit === 'not-committed')
+                )
+                  observeArchive(client, currentRecord);
+                throw error;
+              }
+            });
           } catch (error) {
             if (
               (error instanceof StorageOperationRefusalError || error instanceof OperationError) &&
               error.code === 'cascade_confirmation_required'
             ) {
+              const freshConnectedChannelIds = input.readWorkspaceConnectedChannels
+                ? await input.readWorkspaceConnectedChannels(input.workspaceId)
+                : null;
               const fresh = await previewCascadeImpact(
                 dataRoot,
                 { workspaceId: input.workspaceId, action: 'workspace.archive' },
                 input.caller,
-                input.signal
+                input.signal,
+                { connectedChannelIds: freshConnectedChannelIds }
               );
               const refusal = formatCascadeConfirmationRefusal({
                 action: 'workspace.archive',
@@ -529,26 +647,6 @@ export async function archiveWorkspaceOffMain(
   });
 }
 
-async function reopenUnarchivedChatAgents(
-  dataRoot: string,
-  workspaceId: string,
-  requestId: string,
-  signal?: AbortSignal
-): Promise<void> {
-  try {
-    const target = await workspaceTarget(dataRoot, workspaceId, { access: 'write', signal });
-    await getCoreStorageClient(dataRoot).write(
-      target,
-      agentOperations.ops.reopenUnarchived,
-      { workspaceId, requestId, caller: CORE_CALLER },
-      { signal }
-    );
-  } catch (error) {
-    // W6/W9 already committed Active in Core; the next Task admission completes A4 itself.
-    logRedactedErrorCause('workspace_unarchive_agent_reopen_deferred', error, { workspaceId });
-  }
-}
-
 /** Unarchives one Workspace off-Main through `W9` or `W6` (`workspace.unarchive`). */
 export async function unarchiveWorkspaceOffMain(
   dataRoot: string,
@@ -583,13 +681,8 @@ export async function unarchiveWorkspaceOffMain(
       const reg = await checkAttempt(dataRoot, input, 'workspace.unarchive');
       if (reg.replayed) {
         if (reg.record.lifecycleState === 'active') {
+          goOnLater(getCoreStorageClient(dataRoot), input.workspaceId);
           await publishActivatedWorkspace();
-          await reopenUnarchivedChatAgents(
-            dataRoot,
-            input.workspaceId,
-            input.requestId,
-            input.signal
-          );
         }
         return { workspaceId: input.workspaceId, state: reg.record.lifecycleState };
       }
@@ -603,6 +696,8 @@ export async function unarchiveWorkspaceOffMain(
       const edgeId = reg.record.lifecycleState === 'archiving' ? 'W9' : 'W6';
       const registryRevision = reg.record.registryRevision;
       const client = getCoreStorageClient(dataRoot);
+      // W9 may be the first observer of a committed archive whose reply was lost.
+      if (edgeId === 'W9') observeArchive(client, reg.record);
       const unarchived = await client.withWorkspaceFreeze(input.workspaceId, () =>
         client.write(coreTarget(dataRoot), workspaceStorageOperations.ops.lifecycleReopen, {
           caller: input.caller,
@@ -624,11 +719,13 @@ export async function unarchiveWorkspaceOffMain(
           409
         );
       }
+      observeArchive(client, unarchived.value);
       invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
       await publishActivatedWorkspace();
-      await reopenUnarchivedChatAgents(dataRoot, input.workspaceId, input.requestId, input.signal);
       return { workspaceId: input.workspaceId, state: unarchived.value.lifecycleState };
     } catch (error) {
+      if (error instanceof ControlStoreWorkerError && error.commit === 'unknown')
+        goOnLater(getCoreStorageClient(dataRoot), input.workspaceId);
       throwWorkspaceError(error);
     }
   });
@@ -979,6 +1076,7 @@ async function deleteUnderGate(
       );
     }
 
+    const checkExternal = await requireWorkerEnds(dataRoot, reg.record);
     // 2. One freeze covers the last copy, the closure, W8 and the first removal.
     const deleteInputHash = chain
       ? `sha256:${sha256CanonicalJson({ workspaceId: input.workspaceId, deleteAfter: true })}`
@@ -1013,6 +1111,7 @@ async function deleteUnderGate(
         if (currentReg.record.registryRevision !== input.expectedRegistryRevision) {
           throw new OperationError('revision_conflict', 'Workspace revision conflict.', 409);
         }
+        await checkExternal();
         const closedGeneration = currentReg.record.activeDbGeneration;
 
         // An earlier attempt can have ended after it sealed its copies. This one takes its own.
@@ -1075,6 +1174,7 @@ async function deleteUnderGate(
           input.signal
         );
 
+        await checkExternal();
         let committedBackupId: string = recoveryBackupId;
         let committedManifestDigest = finalManifestDigest;
         let committedClosureId = closureId;
@@ -1268,14 +1368,23 @@ async function settleDeletedWorkspaces(
 export async function recoverWorkspaceLifecyclesOffMain(
   dataRoot: string,
   shutdown?: AbortSignal,
-  options?: { readonly fileAdmission?: FileStorageAdmission | undefined }
+  options?: {
+    readonly fileAdmission?: FileStorageAdmission | undefined;
+    readonly workspaceArchive?: WorkspaceArchive | undefined;
+  }
 ): Promise<void> {
   // The stop can be over before the start comes to this work, and nobody would wait for it then.
   if (shutdown?.aborted) return;
   const client = getCoreStorageClient(dataRoot);
   const fileAdmission = options?.fileAdmission;
   if (shutdown)
-    unfinished.set(client, { shutdown, fileAdmission, next: new Map(), running: new Set() });
+    unfinished.set(client, {
+      shutdown,
+      fileAdmission,
+      workspaceArchive: options?.workspaceArchive,
+      next: new Map(),
+      running: new Set(),
+    });
   // The stop can arrive while Core still starts.
   await runUnfinished(client, async () => {
     for (const kind of ['delete-after-list', 'archiving-list'] as const) {

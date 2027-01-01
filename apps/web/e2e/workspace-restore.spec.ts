@@ -162,8 +162,7 @@ async function prepareWorkspace(stack: IsolatedWebStack, page: Page, name: 'Gard
     };
     await operation('config.apply', {
       key: dataSourcesKey,
-      expectedRevisionId: dataSourcesPrior.currentRevisionId,
-      targetGeneration: dataSourcesPrior.targetGeneration,
+      expectedReadSet: dataSourcesPrior.readSet,
       text: JSON.stringify({ schemaVersion: 2, sources: [source] }),
       remove: false,
       reason: 'Save Workspace data source link for restore fixture.',
@@ -266,7 +265,7 @@ for (const name of ['Garden', 'Studio'] as const) {
         await page.getByRole('button', { name: 'Show backups' }).click();
       } else {
         await main.getByRole('button', { name: /Workspace(?! not listed)/ }).click();
-        await page.getByRole('option', { name, exact: true }).click();
+        await page.getByRole('option', { name: `${name} (${workspaceId})`, exact: true }).click();
       }
       const backup = page.getByRole('button', { name: /Verified backup/ });
       const review = async () => {

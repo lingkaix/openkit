@@ -270,7 +270,11 @@ async function smart(id: string) {
   const a = await accounts.login('first');
   const b = await accounts.login('second');
   for (const slot of [a, b])
-    await accounts.manager.updateCodexSettings(slot.pair, { codexUseCredits: true });
+    await accounts.manager.updateCodexSettings(
+      slot.pair,
+      { codexUseCredits: true },
+      (await accounts.manager.getStatus(slot.pair)).readSet
+    );
   const routes = supply(
     gateway(model(id, [leaf('first', 'a', 'gpt-5.4'), leaf('second', 'b', 'gpt-5.4')], 'smart')),
     [subscription('first'), subscription('second')],

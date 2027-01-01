@@ -196,6 +196,23 @@ export const pairOtherEnd = (pair: DesktopPair, user: string) =>
 export const offerOtherUser = (offer: DesktopOffer, user: string) =>
   offer.owner === user ? offer.peerUser : offer.owner;
 
+/** Formats one person's identity with their authorized display name first when Core supplied one. */
+export function formatPersonLabel(userId: string, displayName?: string | null): string {
+  const trimmed = displayName?.trim();
+  return trimmed ? `${trimmed} (${userId})` : userId;
+}
+
+/** Numbers active Workspace members whose normalized display names look alike ("1 of N"). */
+export function memberNameCounts(
+  members: readonly { readonly userId: string; readonly displayName?: string | null }[]
+): ReadonlyMap<string, string> {
+  const namedMembers = members.flatMap((member) => {
+    const trimmed = member.displayName?.trim();
+    return trimmed ? [{ id: member.userId, key: nameKey(trimmed) }] : [];
+  });
+  return new Map(count(namedMembers, (entry) => entry.key));
+}
+
 /** Whether either member currently holds a pause on this pair. */
 export const hasMemberPause = (pair: DesktopPair) => pair.pausedBy !== 'neither';
 
@@ -275,13 +292,17 @@ export function workspaceLabel(id: string, { workspaces, counts }: View) {
 
 export const pairLabel = (pair: DesktopPair, view: View) => {
   const number = view.counts.get(`pair:${pair.id}`);
-  const other = pairOtherEnd(pair, view.user).user;
+  const otherEnd = pairOtherEnd(pair, view.user);
+  const other = formatPersonLabel(otherEnd.user, otherEnd.displayName);
   return `desktop pair ${number ? `${number} ` : ''}with ${other} in ${workspaceLabel(pair.workspaceId, view)}`;
 };
 
 export const offerLabel = (offer: DesktopOffer, view: View) => {
   const number = view.counts.get(`offer:${offer.id}`);
-  const other = offerOtherUser(offer, view.user);
+  const other =
+    offer.owner === view.user
+      ? formatPersonLabel(offer.peerUser, offer.second?.displayName ?? offer.peerDisplayName)
+      : formatPersonLabel(offer.owner, offer.first.displayName);
   return `desktop pair proposal ${number ? `${number} ` : ''}with ${other} in ${workspaceLabel(offer.workspaceId, view)}`;
 };
 

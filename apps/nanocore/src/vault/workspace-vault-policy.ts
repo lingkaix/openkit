@@ -8,11 +8,9 @@ import {
   PolicySubjectV1Schema,
 } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
-import type { RuntimeConfigManager } from '../config/runtime-config.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
 import { type AdmittedOperationContext, publicOperationActor } from '../operation-contract.js';
 import { OperationError, WORKSPACE_ACCESS_DENIED } from '../operation-error.js';
-import { readAdmittedPolicyDocument } from '../policy/admitted-document.js';
+import { requireScopedPolicy } from '../policy/admitted-document.js';
 import { statementAuthorApplies } from '../policy/default-policy.js';
 import type { InterceptionInput, PolicyInterception } from '../policy/interception.js';
 import {
@@ -28,9 +26,7 @@ import type { GoalTaskAccessResult } from '../policy/workspace-access.js';
 /** What the saved Policy of a Workspace needs to decide about its Vault. */
 export interface WorkspaceVaultPolicyOwner {
   readonly coreDb?: AuthorityDataRoot | undefined;
-  readonly runtimeConfigManager?: RuntimeConfigManager | undefined;
   readonly policyInterception?: PolicyInterception | undefined;
-  readonly readRuntimePolicy?: (() => PolicyDocumentV1 | undefined) | undefined;
 }
 
 const denied = () =>
@@ -130,29 +126,21 @@ export async function decideWorkspaceVaultEffect<T>(
   effect: WorkspaceVaultEffect<T>
 ): Promise<T> {
   const { operation, workspaceId, references, lineage, readFacts } = effect;
-  const { coreDb, policyInterception, readRuntimePolicy, runtimeConfigManager } = owner;
-  if (!coreDb || !policyInterception || (!readRuntimePolicy && !runtimeConfigManager))
+  const { coreDb, policyInterception } = owner;
+  if (!coreDb || !policyInterception)
     throw new OperationError(effect.unavailable.code, effect.unavailable.message, 503);
   const { userId, decideRight } = caller;
   const readPolicy = (): {
     readonly document: PolicyDocumentV1;
     readonly documentScope: PolicyDocumentScopeV1;
   } => {
-    const configured =
-      runtimeConfigManager &&
-      findWorkspaceConfig(runtimeConfigManager.current(), workspaceId)?.config.workspace.policy
-        ?.mediation;
-    if (configured?.statements.length)
-      return {
-        document: readCurrentWorkspacePolicy({ coreDb, workspaceId, policy: configured }),
-        documentScope: 'workspace',
-      };
-    const runtimePolicy =
-      readRuntimePolicy?.() ?? runtimeConfigManager?.current().openKitConfig.policy?.mediation;
-    return {
-      document: readAdmittedPolicyDocument(coreDb, runtimePolicy),
-      documentScope: 'server',
-    };
+    const { workspace, server } = requireScopedPolicy(coreDb.dataRoot, workspaceId);
+    return workspace.statements.length
+      ? {
+          document: readCurrentWorkspacePolicy({ coreDb, workspaceId, policy: workspace }),
+          documentScope: 'workspace',
+        }
+      : { document: server, documentScope: 'server' };
   };
   await caller.recheck?.();
   const { document, documentScope } = readPolicy();

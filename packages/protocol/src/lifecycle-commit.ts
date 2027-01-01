@@ -54,7 +54,7 @@ export type LifecycleVersionEvidence =
       readonly actual: number | string | null | undefined;
     };
 
-/** Precondition gate input for one directed edge in the 70-edge transition table. */
+/** Precondition gate input for one directed edge in the transition table. */
 export interface LifecycleGateInput {
   readonly ownerModule: CoreOwnerModuleId;
   readonly object: CoreObjectName;

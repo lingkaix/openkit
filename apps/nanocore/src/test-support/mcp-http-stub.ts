@@ -73,7 +73,8 @@ export async function createMcpHttpStub(
       required: string[];
       additionalProperties: boolean;
     };
-    readonly recordEffect?: (params: unknown) => void;
+    /** Sees each call. The server answers when it returns, or when its promise ends. */
+    readonly recordEffect?: (params: unknown) => void | Promise<void>;
     /** `2026-07-28` serves the stateless era. Omitted servers stay on the session era. */
     readonly protocolEra?: '2026-07-28';
   } = {}
@@ -167,7 +168,7 @@ export async function createMcpHttpStub(
     mcp.setRequestHandler('tools/call', async (request) => {
       const message = String(request.params.arguments?.message);
       if (options.recordEffect) {
-        options.recordEffect(request.params);
+        await options.recordEffect(request.params);
         return mcp.projectCallToolResult(
           { content: [{ type: 'text', text: 'Recorded effect.' }] },
           undefined

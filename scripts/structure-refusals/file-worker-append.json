@@ -1,0 +1,12 @@
+[
+  {
+    "scope": "apps/nanocore/src/storage/",
+    "symbol": "fileWorkerAppendTextDurable",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/nanocore/src/storage/",
+    "literal": "append-text-durable",
+    "allowedModules": []
+  }
+]

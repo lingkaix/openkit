@@ -1,0 +1,8 @@
+[
+  {
+    "scope": ["apps/web/src/screens/account/session.ts"],
+    "literal": "queryClient.removeQueries(",
+    "allowedModules": [],
+    "message": "Start a fresh account visit instead of selecting query groups."
+  }
+]

@@ -3,17 +3,19 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   type PrepareWorkerEnvironmentRequest,
-  RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema,
   type WorkerEnvironmentAuthoredCandidateArtifact,
   WorkerEnvironmentAuthoredCandidateArtifactSchema,
+  type WorkerEnvironmentCandidateRef,
   workerEnvironmentActivationConfirmation,
 } from '@openkit/app-api-schemas';
 import { type AgentConfigV2, AgentConfigV2Schema } from '@openkit/config-schema';
-import { allocateEntityId, type Item, type PolicyDocumentV1 } from '@openkit/protocol';
+import { allocateEntityId, type PolicyDocumentV1 } from '@openkit/protocol';
 import { effectivePolicyStatementDigest } from '@openkit/protocol/digest';
 import type Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendAuditEvent, prepareAuditEvent } from '../audit-events.js';
+import { DeploymentAdminRequiredError } from '../auth/access-token-store.js';
+import type { Actor } from '../auth/identity.js';
 import { disableCanonicalUserOffMain } from '../auth/identity-storage.js';
 import { createExecutionModule } from '../composition/execution.js';
 import {
@@ -27,12 +29,6 @@ import {
   createConfigurationRevisionService,
 } from '../config/configuration-revisions.js';
 import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
-import { artifactReference, createArtifact } from '../history/artifact-storage-operations.js';
-import { contentDigestOf } from '../history/artifact-version-records.js';
-import type { HistoryWriter } from '../history/history-events.js';
-import { putItems } from '../history/history-items.js';
-import { readThreadRow } from '../history/history-records.js';
-import { createTurn as createTurnInTx, endTurn as endTurnInTx } from '../history/history-turns.js';
 import { getTurn, listThreadTurns, workspaceHistory } from '../history/work-history.js';
 import { createThread, createTurn, endTurn } from '../history/work-history-writes.js';
 import {
@@ -64,9 +60,9 @@ import { configStorageOperations } from '../storage-operations/config.js';
 import { openRuntimeConfig } from '../test-support/runtime-config.js';
 import { createTurnAdmission } from '../turns/turn-admission.js';
 import { admitStartedTurn, recordTurnInterruption } from '../turns/turn-commands.js';
+import { imagePreparationInterrupted } from '../turns/turn-error-presentation.js';
 import {
   createWorkerEnvironmentActivation,
-  parseRetainedActivationResultBody,
   planWorkerImageSelection,
   publishSelectedAgentConfigurationOffMain,
 } from '../worker-environments/worker-environment-activation.js';
@@ -74,7 +70,6 @@ import {
   type CreateWorkerEnvironmentPreparationInput,
   createWorkerEnvironmentPreparation,
   materializeRuntimeImage,
-  parseRetainedWorkerEnvironmentCandidatePair,
   readSelectedAgentConfigurationOffMain,
   readWorkerEnvironmentTargetManifest,
   type SelectedAgentConfigurationSnapshot,
@@ -87,23 +82,17 @@ import {
   listPendingWorkerEnvironmentPreparationsOffMain,
   readWorkerEnvironmentPreparationOffMain,
   verifyPendingWorkerEnvironmentPrepareOffMain,
-  workerEnvAuthoredArtifactId,
-  workerEnvCandidateRef,
-  workerEnvPreparationStatusItemId,
-  workerEnvPreparationTurnId,
-  workerEnvResolvedArtifactId,
 } from '../worker-environments/worker-environment-storage-ops.js';
-import { contentMount } from './content-body.js';
 import { controlStoreFor } from './control-store.js';
 import { commandInputHash } from './control-store-input.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownCoreStorageClient } from './core-write-entry.js';
-import { resolveDataRootPath } from './fs-layout.js';
 import {
   readRevisionGenerationContextInTx,
   writeInstallationAuditIdInTx,
 } from './installation-audit.js';
-import { CORE_CALLER, type StorageCaller } from './storage-caller.js';
+import { CORE_CALLER } from './storage-caller.js';
+import { seedFixtureSession } from './test-support/storage-fixture.js';
 import {
   bringHostOnline,
   closeWorkerEnvironmentFixtures,
@@ -141,6 +130,22 @@ function sampleAgentV2(
   ).document;
 }
 
+async function selectedAgentSet(
+  dataRoot: string,
+  expectedRevision: string,
+  targetGeneration: string
+) {
+  const selected = await readSelectedAgentConfigurationOffMain(dataRoot, 'agent_codex_host');
+  if (
+    !selected ||
+    selected.readSet.expectedRevision !== expectedRevision ||
+    selected.readSet.targetGeneration !== targetGeneration
+  ) {
+    throw new Error('The selected test Agent changed before review.');
+  }
+  return selected.readSet;
+}
+
 function makeSelectedAgentSnapshot(
   expectedRevision: string,
   imageRef = 'openkit/codex:latest',
@@ -150,9 +155,8 @@ function makeSelectedAgentSnapshot(
   const doc = sampleAgentV2(imageRef, agentId);
   return {
     agentId,
-    revisionId: expectedRevision,
+    readSet: { expectedRevision, targetGeneration, dependencies: [] },
     documentDigest: agentKindDescriptor.computeDocumentDigest(doc),
-    targetGeneration,
     document: doc,
     text: agentKindDescriptor.formatExportText(doc),
   };
@@ -265,169 +269,6 @@ async function recordSettledImageViaHostOwner(input: {
   });
 }
 
-/** Seeds a genuine historical pre-9007 completed Turn + Artifact pair directly in Workspace SQLite for read-only inspection proof. */
-function seedHistoricLegacyPreparationInSqlite(input: {
-  readonly dataRoot: string;
-  readonly workspaceDb: Database.Database;
-  readonly workspaceId: string;
-  readonly threadId: string;
-  readonly userId: string;
-  readonly caller: StorageCaller;
-  readonly requestId: string;
-  readonly authoredBody: Record<string, unknown>;
-  readonly image: Record<string, unknown>;
-}): {
-  readonly turnId: string;
-  readonly authoredCandidate: {
-    readonly artifactId: string;
-    readonly artifactVersion: 1;
-    readonly contentDigest: string;
-  };
-  readonly resolvedCandidate: {
-    readonly artifactId: string;
-    readonly artifactVersion: 1;
-    readonly contentDigest: string;
-  };
-} {
-  const workspaceRoot = resolveDataRootPath(input.dataRoot, 'workspaces', input.workspaceId);
-  const owner = { kind: 'workspace' as const, workspaceId: input.workspaceId };
-  const contentRoot = contentMount(input.dataRoot, owner).root;
-  const turnId = workerEnvPreparationTurnId(input.userId, input.threadId, input.requestId);
-  const authoredId = workerEnvAuthoredArtifactId(
-    input.workspaceId,
-    input.threadId,
-    input.requestId
-  );
-  const authoredBodyJson = JSON.stringify(input.authoredBody);
-  const nowIso = new Date().toISOString();
-  let authoredCandidate!: {
-    readonly artifactId: string;
-    readonly artifactVersion: 1;
-    readonly contentDigest: string;
-  };
-  let resolvedCandidate!: {
-    readonly artifactId: string;
-    readonly artifactVersion: 1;
-    readonly contentDigest: string;
-  };
-  controlStoreFor(input.workspaceDb).write((tx) => {
-    const threadRow = readThreadRow(tx, owner, input.threadId);
-    if (!threadRow) throw new Error('Expected administration thread row.');
-    const actor = { kind: 'user' as const, id: input.userId };
-    const writer: HistoryWriter = {
-      tx,
-      owner,
-      contentRoot,
-      requestId: input.requestId,
-      now: nowIso,
-    };
-    createTurnInTx(writer, threadRow, {
-      turn: {
-        id: turnId,
-        owner,
-        threadId: input.threadId,
-        triggerActor: actor,
-        triggerSource: { kind: 'user-input', summary: null },
-        error: null,
-        agentId: null,
-        agentProfileId: null,
-        configVersion: null,
-        startedAt: nowIso,
-        completedAt: null,
-        durationMs: null,
-      },
-      preview: 'Prepare Worker environment',
-      start: true,
-      captureCoverage: null,
-    });
-    const authoredArtifact = createArtifact(
-      tx,
-      { workspaceId: input.workspaceId, caller: input.caller, workspaceRoot },
-      {
-        artifactId: authoredId,
-        kind: 'report',
-        title: 'Authored environment for agent_codex_host',
-        content: { format: 'json', body: authoredBodyJson },
-        contentDigest: contentDigestOf(authoredBodyJson),
-        origin: {
-          kind: 'turn-output',
-          threadId: input.threadId,
-          turnId,
-          requestId: input.requestId,
-        },
-        producer: actor,
-      },
-      nowIso
-    );
-    authoredCandidate = workerEnvCandidateRef(authoredArtifact);
-    const statusItem: Item = {
-      id: workerEnvPreparationStatusItemId(turnId),
-      causationId: input.requestId,
-      owner,
-      threadId: input.threadId,
-      turnId,
-      type: 'status',
-      status: 'completed',
-      level: 'info',
-      title: 'Preparing Worker environment',
-      summary: 'Worker environment preparation request received.',
-      createdAt: nowIso,
-      completedAt: nowIso,
-    };
-    const authoredRefItem = artifactReference(authoredArtifact, {
-      owner,
-      threadId: input.threadId,
-      turnId,
-      at: nowIso,
-    });
-    putItems(writer, turnId, [statusItem, authoredRefItem]);
-
-    const resolvedId = workerEnvResolvedArtifactId(authoredCandidate);
-    const resolvedBodyJson = JSON.stringify({
-      affectedStorage: [],
-      authoredCandidate,
-      configuration: input.authoredBody.configuration,
-      image: input.image,
-      kind: 'worker-environment-resolved-candidate',
-      replaceNow: null,
-      schemaVersion: 1,
-      target: input.authoredBody.target,
-    });
-    const resolvedArtifact = createArtifact(
-      tx,
-      { workspaceId: input.workspaceId, caller: CORE_CALLER, workspaceRoot },
-      {
-        artifactId: resolvedId,
-        kind: 'report',
-        title: 'Resolved environment for agent_codex_host',
-        content: { format: 'json', body: resolvedBodyJson },
-        contentDigest: contentDigestOf(resolvedBodyJson),
-        origin: {
-          kind: 'turn-output',
-          threadId: input.threadId,
-          turnId,
-          requestId: input.requestId,
-        },
-        producer: actor,
-      },
-      nowIso
-    );
-    resolvedCandidate = workerEnvCandidateRef(resolvedArtifact);
-    const resolvedRefItem = artifactReference(resolvedArtifact, {
-      owner,
-      threadId: input.threadId,
-      turnId,
-      at: nowIso,
-    });
-    endTurnInTx(writer, turnId, {
-      outcome: 'completed',
-      completedAt: nowIso,
-      items: [resolvedRefItem],
-    });
-  });
-  return { turnId, authoredCandidate, resolvedCandidate };
-}
-
 function seedCoreAgentInSqlite(
   fixture: { readonly dataRoot: string; readonly core: Database.Database },
   agentDoc: AgentConfigV2
@@ -523,6 +364,7 @@ describe('The preparation of a Worker environment', () => {
     } | null = null;
     const imageObjects = {
       waitForReady: vi.fn(async () => {}),
+      ...{ withdraw: async () => {} },
       describe: vi.fn((_op: 'image.acquire' | 'image.build') => ({
         spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:latest' },
       })),
@@ -580,10 +422,7 @@ describe('The preparation of a Worker environment', () => {
     const request: Extract<PrepareWorkerEnvironmentRequest, { mode: 'prepare' }> = {
       mode: 'prepare',
       administrationThreadId: adminThreadId,
-      configuration: {
-        expectedRevision,
-        targetGeneration: DEFAULT_TARGET_GENERATION,
-      },
+      configuration: makeSelectedAgentSnapshot(expectedRevision).readSet,
       declaration: {
         kind: 'reference',
         pullPolicy: 'if-not-present',
@@ -770,8 +609,30 @@ describe('The preparation of a Worker environment', () => {
     const expectedRevision = `sha256:${'2'.repeat(64)}`;
     const updatedRevision = `sha256:${'3'.repeat(64)}`;
 
+    const selectedAgent = makeSelectedAgentSnapshot(expectedRevision);
+    selectedAgent.document.models.allowedLogicalModelIds = ['smart'];
+    const reviewed = {
+      expectedRevision,
+      targetGeneration: DEFAULT_TARGET_GENERATION,
+      dependencies: [
+        {
+          kind: 'agent-logical-model',
+          target: 'smart',
+          status: 'resolved' as const,
+          revisionId: `sha256:${'6'.repeat(64)}`,
+          digest: `sha256:${'7'.repeat(64)}`,
+        },
+      ],
+    };
     const readSelectedAgentConfig = vi.fn(async (agentId: string) =>
-      agentId === 'agent_codex_host' ? makeSelectedAgentSnapshot(expectedRevision) : null
+      agentId === 'agent_codex_host'
+        ? {
+            ...selectedAgent,
+            readSet: structuredClone(reviewed),
+            documentDigest: agentKindDescriptor.computeDocumentDigest(selectedAgent.document),
+            text: agentKindDescriptor.formatExportText(selectedAgent.document),
+          }
+        : null
     );
     const publishAgentConfig = vi.fn(async () => ({
       revisionId: updatedRevision,
@@ -780,7 +641,7 @@ describe('The preparation of a Worker environment', () => {
     }));
 
     const selected = await readWorkerEnvironmentTargetManifest(readSelectedAgentConfig, {
-      configuration: { expectedRevision, targetGeneration: DEFAULT_TARGET_GENERATION },
+      configuration: structuredClone(reviewed),
       target: { kind: 'agent', agentId: 'agent_codex_host' },
     });
     expect(selected.agentId).toBe('agent_codex_host');
@@ -798,7 +659,7 @@ describe('The preparation of a Worker environment', () => {
     };
     const authored: WorkerEnvironmentAuthoredCandidateArtifact = {
       affectedStorage: [],
-      configuration: { expectedRevision, targetGeneration: DEFAULT_TARGET_GENERATION },
+      configuration: structuredClone(reviewed),
       declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:latest' },
       kind: 'worker-environment-authored-candidate',
       replaceNow: null,
@@ -895,10 +756,37 @@ describe('The preparation of a Worker environment', () => {
     expect(publishAgentConfig).toHaveBeenCalledTimes(1);
     expect(publishAgentConfig).toHaveBeenCalledWith(
       expect.objectContaining({
-        expectedRevisionId: expectedRevision,
-        targetGeneration: DEFAULT_TARGET_GENERATION,
+        expectedReadSet: {
+          expectedRevision,
+          targetGeneration: DEFAULT_TARGET_GENERATION,
+          dependencies: [
+            {
+              kind: 'agent-logical-model',
+              target: 'smart',
+              status: 'resolved',
+              revisionId: `sha256:${'6'.repeat(64)}`,
+              digest: `sha256:${'7'.repeat(64)}`,
+            },
+          ],
+        },
       })
     );
+
+    // A new confirmation of the live dependency cannot change the prepared Artifact's review.
+    const preparedDependency = reviewed.dependencies[0]!;
+    reviewed.dependencies = [{ ...preparedDependency, revisionId: `sha256:${'8'.repeat(64)}` }];
+    const substituted = { ...activationRequest, configuration: reviewed, requestId: randomUUID() };
+    await expect(
+      activation.activate(
+        { actor, caller },
+        {
+          ...substituted,
+          confirmation: workerEnvironmentActivationConfirmation({ ...substituted, image }),
+        }
+      )
+    ).rejects.toMatchObject({ code: 'candidate_conflict' });
+    expect(publishAgentConfig).toHaveBeenCalledTimes(1);
+    reviewed.dependencies = [preparedDependency];
 
     // A later superseding or removed head during reconciliation never authorizes resident replacement.
     seedCoreAgentInSqlite(fixture, sampleAgentV2());
@@ -1560,10 +1448,11 @@ describe('The preparation of a Worker environment', () => {
     const prepAccepted = (await prepOp(
       {
         administrationThreadId: adminThreadId,
-        configuration: {
+        configuration: await selectedAgentSet(
+          fixture.dataRoot,
           expectedRevision,
-          targetGeneration: seededAgent.targetGeneration,
-        },
+          seededAgent.targetGeneration
+        ),
         declaration: {
           kind: 'reference',
           pullPolicy: 'if-not-present',
@@ -1675,7 +1564,7 @@ describe('The preparation of a Worker environment', () => {
       fixture.dataRoot,
       'agent_codex_host'
     );
-    expect(persistedAfter?.revisionId).toBe(activated.configuration?.revision);
+    expect(persistedAfter?.readSet.expectedRevision).toBe(activated.configuration?.revision);
     expect(persistedAfter?.document.runtime.image).toEqual({
       kind: 'reference',
       pullPolicy: 'never',
@@ -2052,10 +1941,11 @@ describe('The preparation of a Worker environment', () => {
       const accepted = (await prepOp(
         {
           administrationThreadId: adminThreadId,
-          configuration: {
-            expectedRevision: input.expectedRevision,
-            targetGeneration: input.targetGeneration,
-          },
+          configuration: await selectedAgentSet(
+            fixture.dataRoot,
+            input.expectedRevision,
+            input.targetGeneration
+          ),
           declaration: {
             kind: 'reference',
             pullPolicy: 'if-not-present',
@@ -2150,8 +2040,11 @@ describe('The preparation of a Worker environment', () => {
           caller,
           requestId: randomUUID(),
           agentId: 'agent_codex_host',
-          expectedRevisionId: seededAgent.revisionId,
-          targetGeneration: seededAgent.targetGeneration,
+          expectedReadSet: await selectedAgentSet(
+            fixture.dataRoot,
+            seededAgent.revisionId,
+            seededAgent.targetGeneration
+          ),
           text: agentKindDescriptor.formatExportText(sameImageDoc),
           reason: 'Competing edit preserving the exact same image',
         }
@@ -2165,8 +2058,8 @@ describe('The preparation of a Worker environment', () => {
       expect((await getTurn(history, turnU1))?.status).toBe('running');
       expect(await listThreadTurns(history, workThreadId)).toHaveLength(1);
       expect(
-        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
-          ?.revisionId
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))?.readSet
+          .expectedRevision
       ).toBe(revSameImage.revisionId);
 
       // --- 2. Edit AFTER publication commits and BEFORE interrupt: published stays, replacement not done ("unchanged") ---
@@ -2222,8 +2115,11 @@ describe('The preparation of a Worker environment', () => {
               caller,
               requestId: randomUUID(),
               agentId: 'agent_codex_host',
-              expectedRevisionId: committed.revisionId,
-              targetGeneration: seededAgent.targetGeneration,
+              expectedReadSet: await selectedAgentSet(
+                fixture.dataRoot,
+                committed.revisionId,
+                seededAgent.targetGeneration
+              ),
               text: agentKindDescriptor.formatExportText(postEditDoc),
               reason: 'Competing edit after publication before interrupt',
             }
@@ -2279,8 +2175,8 @@ describe('The preparation of a Worker environment', () => {
       expect((await getTurn(history, turnU1))?.status).toBe('running');
       expect(await listThreadTurns(history, workThreadId)).toHaveLength(1);
       expect(
-        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
-          ?.revisionId
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))?.readSet
+          .expectedRevision
       ).toBe(competingAfterCand2Rev);
 
       // --- 3. Resident Turn completes on its own before interrupt: keep its own result, zero interrupt, zero successor ---
@@ -2364,8 +2260,8 @@ describe('The preparation of a Worker environment', () => {
       ]);
       expect(await listThreadTurns(history, workThread2)).toHaveLength(1);
       expect(
-        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
-          ?.revisionId
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))?.readSet
+          .expectedRevision
       ).toBe(unprovedFenceRes.configuration?.revision);
 
       // Exact replay returns the first result and repeats zero interrupts or successor admissions.
@@ -2392,6 +2288,7 @@ describe('The preparation of a Worker environment', () => {
       'Dockerfile input is 300000 UTF-8 bytes, exceeding the 262144-byte limit.';
     const imageObjects = {
       waitForReady: vi.fn(async () => {}),
+      ...{ withdraw: async () => {} },
       describe: vi.fn((_op: 'image.acquire' | 'image.build') => ({
         spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:latest' },
       })),
@@ -2432,7 +2329,7 @@ describe('The preparation of a Worker environment', () => {
       {
         mode: 'prepare',
         administrationThreadId: adminThreadId,
-        configuration: { expectedRevision, targetGeneration: DEFAULT_TARGET_GENERATION },
+        configuration: makeSelectedAgentSnapshot(expectedRevision).readSet,
         declaration: {
           kind: 'reference',
           pullPolicy: 'if-not-present',
@@ -2471,7 +2368,7 @@ describe('The preparation of a Worker environment', () => {
       {
         mode: 'prepare',
         administrationThreadId: adminThreadId,
-        configuration: { expectedRevision, targetGeneration: DEFAULT_TARGET_GENERATION },
+        configuration: makeSelectedAgentSnapshot(expectedRevision).readSet,
         declaration: {
           kind: 'reference',
           pullPolicy: 'if-not-present',
@@ -2510,7 +2407,7 @@ describe('The preparation of a Worker environment', () => {
     const oversizedDigest = `sha256:${createHash('sha256').update(oversized, 'utf8').digest('hex')}`;
     const retainedAuthored = WorkerEnvironmentAuthoredCandidateArtifactSchema.parse({
       affectedStorage: [],
-      configuration: { expectedRevision, targetGeneration: DEFAULT_TARGET_GENERATION },
+      configuration: makeSelectedAgentSnapshot(expectedRevision).readSet,
       declaration: {
         arguments: {},
         contextDigest: 'sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
@@ -2555,6 +2452,7 @@ describe('The preparation of a Worker environment', () => {
       shutdown: shutdown.signal,
       imageObjects: {
         waitForReady: vi.fn(async () => {}),
+        ...{ withdraw: async () => {} },
         describe: vi.fn((_op: 'image.acquire' | 'image.build', image) => {
           if (image.kind !== 'build') throw new Error('expected build');
           const body = Buffer.from(image.input.content, 'utf8');
@@ -2628,135 +2526,341 @@ describe('The preparation of a Worker environment', () => {
     await new Promise((resolve) => setTimeout(resolve, 50));
   });
 
-  it('keeps a preparation pending when Host store stays busy until deadline (nanohost_object_write_cancelled) and resolves on next resume', async () => {
-    const env = await setupAdminFixture();
-    const { fixture, actor, caller, adminThreadId } = env;
-    const expectedRevision = `sha256:${'4'.repeat(64)}`;
-    const readSelectedAgentConfig = vi.fn(async (agentId: string) =>
-      agentId === 'agent_codex_host' ? makeSelectedAgentSnapshot(expectedRevision) : null
-    );
+  describe('when a step of it fails', () => {
+    const steps = [
+      'looks for an earlier request',
+      'checks the person who asked while it asks for the image',
+      'asks for the image',
+      'reads what it asked for',
+      'waits for the image',
+      'reads the image that the Host has',
+      'checks the person who asked before it inspects the image',
+      'asks the Host for the image that it keeps',
+      'reads until the end of the time whether the Host has the image',
+    ] as const;
+    type Step = (typeof steps)[number] | 'checks the person who asked at the start';
 
-    let storeBusy = true;
-    let admittedRecord: Awaited<
-      ReturnType<CreateWorkerEnvironmentPreparationInput['imageObjects']['read']>
-    > = null;
-    const imageObjects: CreateWorkerEnvironmentPreparationInput['imageObjects'] = {
-      waitForReady: vi.fn(async () => {}),
-      describe: vi.fn((_op: 'image.acquire' | 'image.build') => ({
-        spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:latest' },
-      })),
-      read: vi.fn(async () => admittedRecord),
-      admit: vi.fn(async (binding) => {
-        if (storeBusy) {
-          throw new NanoHostObjectExchangeError(
-            409,
-            'nanohost_object_write_cancelled',
-            'NanoHost desired-object write timed out before commit because storage remained busy.'
-          );
+    /** The Host has the image at once. A step can fail or change the original sign-in. */
+    async function preparing(
+      before: (step: Step, dataRoot: string) => unknown,
+      /** The Host was asked to check the image so long ago, and gives no answer. */
+      silentForMs?: number
+    ) {
+      const env = await setupAdminFixture();
+      const { fixture, actor, caller, adminThreadId } = env;
+      const expectedRevision = `sha256:${'4'.repeat(64)}`;
+      let asked: Awaited<
+        ReturnType<CreateWorkerEnvironmentPreparationInput['imageObjects']['read']>
+      > = null;
+      const tell = (step: Step) => before(step, fixture.dataRoot);
+      // The Host was asked to check the image as soon as it had it.
+      const since = new Date(Date.now() - (silentForMs ?? 0)).toISOString();
+      let waited = false;
+      let checks: Step | null = 'checks the person who asked at the start';
+      let signedOut = false;
+      let nextSessionId: string | undefined;
+      const signedIn = (current: Actor, step: Step | null) => {
+        if (current.kind !== 'session') return false;
+        if (current.sessionId === nextSessionId) {
+          if (step) tell(step);
+          return true;
         }
-        admittedRecord = {
-          objectId: binding.objectId,
-          targetId: 'nh_target_1',
-          kind: 'image',
-          spec: binding.spec,
-          settlementMeta: binding.settlementMeta,
-          settledAt: '2026-12-25T18:25:00.000Z',
-          lastStatus: {
-            id: binding.objectId,
-            kind: 'image',
-            phase: 'succeeded',
-            attempt: 1,
-            result: { digest: IMAGE_DIGEST },
+        if (current.sessionId !== env.sessionId || signedOut) return false;
+        if (step && tell(step) === 'signed out') signedOut = true;
+        return !signedOut;
+      };
+      const admissions = vi.fn();
+      /** For each check of the image, whether its time was already over when it began. */
+      const deadlines: boolean[] = [];
+      const shutdown = new AbortController();
+      const preparation = createWorkerEnvironmentPreparation({
+        dataRoot: fixture.dataRoot,
+        imageObjects: {
+          waitForReady: async () => {},
+          ...{ withdraw: async () => {} },
+          describe: () => ({
+            spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:latest' },
+          }),
+          read: async (objectId) => {
+            checks = null;
+            tell(
+              !asked
+                ? 'looks for an earlier request'
+                : waited
+                  ? 'reads the image that the Host has'
+                  : 'reads what it asked for'
+            );
+            if (!asked || objectId === asked.objectId) return asked;
+            if (silentForMs === undefined) return null;
+            return { ...asked, objectId, createdAt: since, settledAt: null, lastStatus: null };
           },
-        };
-      }),
-      result: vi.fn(async () => ({ digest: IMAGE_DIGEST })),
-    };
-
-    const shutdown = new AbortController();
-    const preparation = createWorkerEnvironmentPreparation({
-      dataRoot: fixture.dataRoot,
-      imageObjects,
-      shutdown: shutdown.signal,
-      requireCurrentAdministrator: async () => {},
-      resumeActor: async (_ws, _uid, originalAuth) =>
-        originalAuth.kind === 'session' && originalAuth.id === env.sessionId
-          ? { actor, caller }
-          : null,
-      resolvePersonalWorkspaceId: async () => fixture.workspaceId,
-      deriveAffectedStorage: async () => [],
-      readSelectedAgentConfig,
-      runtimeEffects: {
-        prepareImage: vi.fn(),
-        inspectImage: vi.fn(
-          async (): Promise<PreparedWorkerEnvironmentImage> => ({
-            imageDigest: IMAGE_DIGEST,
-            layout: SAMPLE_LAYOUT,
-            layoutDigest: `sha256:${'c'.repeat(64)}`,
-            environmentDefaults: {
-              defaultsDigest: DEFAULTS_DIGEST,
-              values: { NODE_ENV: 'test' },
-            },
-          })
-        ),
-        recoverImageEffect: vi.fn(),
-        inspectStorage: vi.fn(),
-        purgeStorage: vi.fn(),
-      },
-    });
-
-    const accepted = await preparation.accept(
-      { actor, caller },
-      {
-        mode: 'prepare',
-        administrationThreadId: adminThreadId,
-        configuration: { expectedRevision, targetGeneration: DEFAULT_TARGET_GENERATION },
-        declaration: {
-          kind: 'reference',
-          pullPolicy: 'if-not-present',
-          ref: 'openkit/codex:latest',
+          admit: async (binding) => {
+            checks = 'checks the person who asked while it asks for the image';
+            const allowed = await binding.authorize();
+            checks = null;
+            if (!allowed) throw new Error('Worker image authorization changed.');
+            tell('asks for the image');
+            admissions();
+            asked = {
+              objectId: binding.objectId,
+              targetId: 'nh_target_1',
+              kind: 'image',
+              spec: binding.spec,
+              settlementMeta: binding.settlementMeta,
+              settledAt: since,
+              lastStatus: {
+                id: binding.objectId,
+                kind: 'image',
+                phase: 'succeeded',
+                attempt: 1,
+                result: { digest: IMAGE_DIGEST },
+              },
+            };
+          },
+          result: async () => {
+            tell('waits for the image');
+            waited = true;
+            return { digest: IMAGE_DIGEST };
+          },
         },
-        replaceNow: null,
-        requestId: randomUUID(),
-        target: { kind: 'agent', agentId: 'agent_codex_host' },
-      }
-    );
-
-    await new Promise((resolve) => setTimeout(resolve, 150));
-    const whileBusy = await preparation.observe(
-      { actor, caller },
-      {
-        workspaceId: accepted.workspaceId,
-        threadId: adminThreadId,
-        turnId: accepted.turnId,
-      }
-    );
-    expect(whileBusy?.preparation).toEqual({ state: 'pending' });
-    expect(whileBusy?.turn.status).toBe('running');
-
-    // Once storage is no longer busy, the next resume completes and resolves the preparation.
-    storeBusy = false;
-    await preparation.resumePendingInWorkspaces([fixture.workspaceId]);
-
-    let resolved: Awaited<ReturnType<typeof preparation.observe>>;
-    for (let attempt = 0; attempt < 40; attempt += 1) {
-      resolved = await preparation.observe(
+        shutdown: shutdown.signal,
+        requireCurrentAdministrator: async (current) => {
+          // Acceptance precedes the first check of the original sign-in by the background work.
+          const step = checks === 'checks the person who asked at the start' ? null : checks;
+          if (!signedIn(current, step)) throw new DeploymentAdminRequiredError();
+        },
+        resumeActor: async (_workspace, _user, auth) => {
+          if (auth.kind !== 'session' || auth.id !== env.sessionId) return null;
+          return signedIn(actor, checks) ? { actor, caller } : null;
+        },
+        resolvePersonalWorkspaceId: async () => fixture.workspaceId,
+        deriveAffectedStorage: async () => [],
+        readSelectedAgentConfig: async (agentId) =>
+          agentId === 'agent_codex_host' ? makeSelectedAgentSnapshot(expectedRevision) : null,
+        runtimeEffects: {
+          prepareImage: vi.fn(),
+          inspectImage: async ({ authorize, answerDeadline }) => {
+            checks = 'checks the person who asked before it inspects the image';
+            const allowed = await Promise.resolve(authorize()).finally(() => {
+              checks = null;
+            });
+            if (!allowed) throw new Error('Worker environment operation is not authorized.');
+            tell('asks the Host for the image that it keeps');
+            tell('reads until the end of the time whether the Host has the image');
+            if (silentForMs !== undefined) {
+              const late = answerDeadline ?? new AbortController().signal;
+              deadlines.push(late.aborted);
+              await new Promise((resolve) => late.addEventListener('abort', resolve));
+              throw new Error('The Host is late.', { cause: late.reason });
+            }
+            return {
+              imageDigest: IMAGE_DIGEST,
+              layout: SAMPLE_LAYOUT,
+              layoutDigest: `sha256:${'c'.repeat(64)}`,
+              environmentDefaults: {
+                defaultsDigest: DEFAULTS_DIGEST,
+                values: { NODE_ENV: 'test' },
+              },
+            };
+          },
+          recoverImageEffect: vi.fn(),
+          inspectStorage: vi.fn(),
+          purgeStorage: vi.fn(),
+        },
+      });
+      const { workspaceId, turnId } = await preparation.accept(
         { actor, caller },
         {
-          workspaceId: accepted.workspaceId,
-          threadId: adminThreadId,
-          turnId: accepted.turnId,
+          mode: 'prepare',
+          administrationThreadId: adminThreadId,
+          configuration: makeSelectedAgentSnapshot(expectedRevision).readSet,
+          declaration: {
+            kind: 'reference',
+            pullPolicy: 'if-not-present',
+            ref: 'openkit/codex:latest',
+          },
+          replaceNow: null,
+          requestId: randomUUID(),
+          target: { kind: 'agent', agentId: 'agent_codex_host' },
         }
       );
-      if (resolved && resolved.preparation.state !== 'pending') break;
-      await new Promise((resolve) => setTimeout(resolve, 25));
+      const read = async () =>
+        (await preparation.observe(
+          { actor, caller },
+          { workspaceId, threadId: adminThreadId, turnId }
+        ))!;
+      return {
+        ...{ admissions, deadlines, read },
+        /** Both recovery requests use one new sign-in. The original session stays signed out. */
+        signInAgain: () => {
+          const next = seedFixtureSession(fixture.dataRoot, actor.userId, 'administrator');
+          nextSessionId = next.actor.sessionId;
+          const context = { actor: next.actor, caller };
+          return (requestId: string, recoverFrom: WorkerEnvironmentCandidateRef) =>
+            preparation.recover(context, {
+              mode: 'recover',
+              administrationThreadId: adminThreadId,
+              recoverFrom,
+              requestId,
+            });
+        },
+        ended: () =>
+          vi.waitFor(
+            async () => {
+              const { preparation: result } = await read();
+              expect(result.state).not.toBe('pending');
+              return result;
+            },
+            { timeout: 5_000 }
+          ),
+        close: async () => {
+          shutdown.abort();
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        },
+      };
     }
-    expect(resolved?.preparation.state).toBe('resolved');
-    shutdown.abort();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    /** What a step gets when storage gave no answer in its time. */
+    function noTime(step: Step): Error {
+      const busy = new ControlStoreWorkerError('busy', 'not-committed');
+      if (step.startsWith('checks the person')) return busy;
+      if (step === 'asks for the image')
+        return new NanoHostObjectExchangeError(
+          409,
+          'nanohost_object_write_cancelled',
+          'NanoHost desired-object write timed out before commit because storage remained busy.'
+        );
+      const unavailable = new NanoHostObjectExchangeError(
+        503,
+        'nanohost_object_storage_unavailable',
+        'Core durable desired-object storage is unavailable.',
+        {
+          // Nobody knows whether this write is stored. The next one has the same identity.
+          cause:
+            step === 'asks the Host for the image that it keeps'
+              ? new ControlStoreWorkerError('unavailable', 'unknown')
+              : busy,
+        }
+      );
+      return step === 'reads until the end of the time whether the Host has the image'
+        ? new Error('The Host did not make the Worker image ready in time.', { cause: unavailable })
+        : unavailable;
+    }
+
+    it.each(steps)(
+      'stays open while storage has no time when it %s, and then resolves',
+      async (slow) => {
+        // A-FLT-39, A-FLT-57. Slow storage says nothing about the image or about the person who asked.
+        let isSlow = true;
+        let failures = 0;
+        const { admissions, read, ended, close } = await preparing((step) => {
+          if (!isSlow || step !== slow) return;
+          failures += 1;
+          throw noTime(step);
+        });
+        await vi.waitFor(() => expect(failures).toBeGreaterThan(0), { timeout: 5_000 });
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const { preparation, turn } = await read();
+        expect(preparation).toEqual({ state: 'pending' });
+        expect(turn.status).toBe('running');
+
+        isSlow = false;
+        expect((await ended()).state).toBe('resolved');
+        // The Host fetches the image once.
+        expect(admissions).toHaveBeenCalledTimes(1);
+        await close();
+      }
+    );
+
+    it.each([
+      ['at the start', 'asks for the image'],
+      ['while it asks for the image', 'asks for the image'],
+      ['before it inspects the image', 'asks the Host for the image that it keeps'],
+    ] as const)(
+      'requires recovery when the person who asked signs out %s',
+      async (moment, never) => {
+        // A-PRT-116. What Core reads of the image after sign-out cannot restore the session.
+        for (const storageHasTime of [true, false]) {
+          const seen: Step[] = [];
+          let signedOut = false;
+          const { ended, close } = await preparing((step) => {
+            seen.push(step);
+            if (step === `checks the person who asked ${moment}`) {
+              signedOut = true;
+              return 'signed out';
+            }
+            if (signedOut && !storageHasTime) throw noTime(step);
+          });
+          expect((await ended()).state).toBe('recovery-required');
+          expect(seen).not.toContain(never);
+          await close();
+        }
+      }
+    );
+
+    it.each([
+      'checks the person who asked before it inspects the image',
+      'asks the Host for the image that it keeps',
+    ] as const)(
+      'after a new sign-in gives the result on retry when storage had no time as it %s',
+      async (slow) => {
+        // A-PRT-115
+        let is: 'preparing' | 'slow' | 'well' = 'preparing';
+        const { admissions, ended, signInAgain, close } = await preparing((step) => {
+          if (is === 'slow' && step === slow) throw noTime(step);
+          if (is === 'preparing' && step.endsWith('before it inspects the image'))
+            return 'signed out';
+        });
+        const lost = await ended();
+        if (lost.state !== 'recovery-required') throw new Error(`Unexpected ${lost.state}.`);
+
+        const recover = signInAgain();
+        is = 'slow';
+        const requestId = randomUUID();
+        let error: unknown = await recover(requestId, lost.authoredCandidate).catch((e) => e);
+        const causes: unknown[] = [];
+        for (; error instanceof Error; error = error.cause) causes.push(error);
+        expect(causes.some((cause) => cause instanceof ControlStoreWorkerError)).toBe(true);
+
+        is = 'well';
+        await expect(recover(requestId, lost.authoredCandidate)).resolves.toMatchObject({
+          requestId,
+        });
+        expect(admissions).toHaveBeenCalledTimes(1);
+        await close();
+      }
+    );
+
+    it('ends as interrupted when the time that its first check of the image began is over', async () => {
+      // A-FLT-57. A later attempt has only what is left of the 300 seconds.
+      const { deadlines, ended, read, close } = await preparing(() => {}, 299_000);
+      expect((await ended()).state).toBe('recovery-required');
+      expect((await read()).turn.error).toMatchObject(imagePreparationInterrupted);
+      expect(deadlines).toEqual([false]);
+      await close();
+    });
+
+    it('keeps its stored result when only the answer of storage is lost', async () => {
+      // A-PRT-115
+      let lost = 0;
+      const { admissions, ended, close } = await preparing((step, dataRoot) => {
+        if (step !== 'asks the Host for the image that it keeps') return;
+        const client = getCoreStorageClient(dataRoot);
+        const write = client.write.bind(client);
+        vi.spyOn(client, 'write').mockImplementationOnce(async (...input) => {
+          await write(...input);
+          lost += 1;
+          throw new ControlStoreWorkerError('unavailable', 'unknown');
+        });
+      });
+      expect((await ended()).state).toBe('resolved');
+      expect(lost).toBe(1);
+      expect(admissions).toHaveBeenCalledTimes(1);
+      await close();
+    });
   });
 
-  it('refuses stale equal-content A->B->A revisions, wrong-Agent and historic fileId candidates while keeping historic evidence readable and persisting committed activation across restart', async () => {
+  it('refuses stale equal-content A->B->A revisions, wrong Agent and fileId candidates and persists committed activation across restart', async () => {
     const env = await setupAdminFixture();
     const { fixture, actor, caller, admission, adminThreadId } = env;
     const actorRef = { kind: 'user' as const, id: env.adminUserId };
@@ -2798,6 +2902,7 @@ describe('The preparation of a Worker environment', () => {
       shutdown: shutdown.signal,
       imageObjects: {
         waitForReady: async () => {},
+        ...{ withdraw: async () => {} },
         describe: () => ({
           spec: { operation: 'acquire' as const, imageReference: 'openkit/codex:v3' },
         }),
@@ -2870,14 +2975,15 @@ describe('The preparation of a Worker environment', () => {
       requireCurrentAdministrator: async () => {},
     });
 
-    // Wrong Agent target, missing targetGeneration, and retired fileId input refuse without effect.
+    const originalSet = await selectedAgentSet(fixture.dataRoot, revA1, seeded.targetGeneration);
+    // Wrong Agent and retired fileId inputs refuse without effect.
     await expect(
       preparation.accept(
         { actor, caller },
         {
           mode: 'prepare',
           administrationThreadId: adminThreadId,
-          configuration: { expectedRevision: revA1, targetGeneration: seeded.targetGeneration },
+          configuration: originalSet,
           declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
           replaceNow: null,
           requestId: randomUUID(),
@@ -2892,10 +2998,9 @@ describe('The preparation of a Worker environment', () => {
           mode: 'prepare',
           administrationThreadId: adminThreadId,
           configuration: {
-            expectedRevision: revA1,
-            targetGeneration: seeded.targetGeneration,
+            ...originalSet,
             fileId: 'agents/codex.agent.jsonc',
-          } as unknown as { expectedRevision: string; targetGeneration: string },
+          } as typeof originalSet,
           declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
           replaceNow: null,
           requestId: randomUUID(),
@@ -2910,7 +3015,7 @@ describe('The preparation of a Worker environment', () => {
       {
         mode: 'prepare',
         administrationThreadId: adminThreadId,
-        configuration: { expectedRevision: revA1, targetGeneration: seeded.targetGeneration },
+        configuration: originalSet,
         declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
         replaceNow: null,
         requestId: randomUUID(),
@@ -2932,8 +3037,7 @@ describe('The preparation of a Worker environment', () => {
 
     // Publish B and then equal-content A through ordered applyTextCore.
     const client = getCoreStorageClient(fixture.dataRoot);
-    const beforeB = await readSelectedAgentConfig('agent_codex_host');
-    const gen1 = beforeB!.targetGeneration;
+    const gen1 = originalSet.targetGeneration;
     const applyB = await client.write(
       coreTarget(fixture.dataRoot),
       configStorageOperations.ops.applyTextCore,
@@ -2944,11 +3048,10 @@ describe('The preparation of a Worker environment', () => {
         serverMode: true,
         requestId: randomUUID(),
         key: agentKey,
-        expectedRevisionId: revA1,
+        expectedReadSet: originalSet,
         text: agentKindDescriptor.formatExportText(docB),
         remove: false,
         reason: 'Switch to B',
-        targetGeneration: gen1,
         rollbackSourceRevisionId: null,
         approvedCandidateId: null,
       }
@@ -2964,11 +3067,10 @@ describe('The preparation of a Worker environment', () => {
         serverMode: true,
         requestId: randomUUID(),
         key: agentKey,
-        expectedRevisionId: revB,
+        expectedReadSet: await selectedAgentSet(fixture.dataRoot, revB, gen1),
         text: agentKindDescriptor.formatExportText(docA),
         remove: false,
         reason: 'Return to equal-content A',
-        targetGeneration: gen1,
         rollbackSourceRevisionId: null,
         approvedCandidateId: null,
       }
@@ -2983,7 +3085,7 @@ describe('The preparation of a Worker environment', () => {
         { actor, actorRef, caller },
         {
           affectedStorage: [],
-          configuration: { expectedRevision: revA1, targetGeneration: gen1 },
+          configuration: originalSet,
           confirmation: staleResult.activationConfirmation,
           replaceNow: null,
           requestId: randomUUID(),
@@ -2992,15 +3094,18 @@ describe('The preparation of a Worker environment', () => {
         }
       )
     ).rejects.toMatchObject({ code: 'revision_conflict' });
-    expect((await readSelectedAgentConfig('agent_codex_host'))?.revisionId).toBe(revA2);
+    expect((await readSelectedAgentConfig('agent_codex_host'))?.readSet.expectedRevision).toBe(
+      revA2
+    );
 
     // Prepare candidate bound to (revA2, gen1), then advance installation generation to gen2 while keeping revA2 unchanged.
+    const beforeDrift = await selectedAgentSet(fixture.dataRoot, revA2, gen1);
     const genDriftPrep = await preparation.accept(
       { actor, caller },
       {
         mode: 'prepare',
         administrationThreadId: adminThreadId,
-        configuration: { expectedRevision: revA2, targetGeneration: gen1 },
+        configuration: beforeDrift,
         declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
         replaceNow: null,
         requestId: randomUUID(),
@@ -3051,7 +3156,7 @@ describe('The preparation of a Worker environment', () => {
         {
           mode: 'prepare',
           administrationThreadId: adminThreadId,
-          configuration: { expectedRevision: revA2, targetGeneration: gen1 },
+          configuration: beforeDrift,
           declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
           replaceNow: null,
           requestId: randomUUID(),
@@ -3064,7 +3169,7 @@ describe('The preparation of a Worker environment', () => {
         { actor, actorRef, caller },
         {
           affectedStorage: [],
-          configuration: { expectedRevision: revA2, targetGeneration: gen1 },
+          configuration: beforeDrift,
           confirmation: genDriftResult.activationConfirmation,
           replaceNow: null,
           requestId: randomUUID(),
@@ -3073,27 +3178,28 @@ describe('The preparation of a Worker environment', () => {
         }
       )
     ).rejects.toMatchObject({ code: 'revision_conflict' });
-    expect((await readSelectedAgentConfig('agent_codex_host'))?.revisionId).toBe(revA2);
+    expect((await readSelectedAgentConfig('agent_codex_host'))?.readSet.expectedRevision).toBe(
+      revA2
+    );
 
-    // New-write storage operations refuse legacy fileId and missing targetGeneration candidates outright.
-    const historicAuthored = RetainedWorkerEnvironmentAuthoredCandidateArtifactSchema.parse({
+    const fileCandidate = {
       affectedStorage: [],
       configuration: { expectedRevision: revA2, fileId: 'agents/codex.agent.jsonc' },
       declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
       kind: 'worker-environment-authored-candidate',
       replaceNow: null,
       schemaVersion: 1,
-      target: { kind: 'agent', agentId: 'agent_codex_host' },
-    });
+      target: staleResult.target,
+    };
     await expect(
       acceptWorkerEnvironmentPrepareOffMain(fixture.dataRoot, {
         workspaceId: fixture.workspaceId,
         caller,
         threadId: adminThreadId,
         requestId: randomUUID(),
-        authoredBody: historicAuthored as unknown as WorkerEnvironmentAuthoredCandidateArtifact,
+        authoredBody: fileCandidate as unknown as WorkerEnvironmentAuthoredCandidateArtifact,
         credentialRef: { kind: 'session', id: env.sessionId },
-        semanticInput: { configuration: historicAuthored.configuration },
+        semanticInput: { configuration: fileCandidate.configuration },
       })
     ).rejects.toMatchObject({ code: 'invalid_request' });
     await expect(
@@ -3115,107 +3221,24 @@ describe('The preparation of a Worker environment', () => {
             artifactVersion: 1,
             contentDigest: `sha256:${'a'.repeat(64)}`,
           },
-          configuration: historicAuthored.configuration,
+          configuration: fileCandidate.configuration,
           image: staleResult.image,
           kind: 'worker-environment-resolved-candidate',
           replaceNow: null,
           schemaVersion: 1,
-          target: historicAuthored.target,
+          target: fileCandidate.target,
         } as never,
       })
     ).rejects.toMatchObject({ code: 'invalid_request' });
 
-    // Genuine pre-9007 historical Turn/Artifact pair stays readable as immutable evidence,
-    // never authorizes current recovery/activation, and never replays for a current-shape prepare.
-    const historicRequestId = randomUUID();
-    const historicSeeded = seedHistoricLegacyPreparationInSqlite({
-      dataRoot: fixture.dataRoot,
-      workspaceDb: fixture.workspace,
-      workspaceId: fixture.workspaceId,
-      threadId: adminThreadId,
-      userId: env.adminUserId,
-      caller,
-      requestId: historicRequestId,
-      authoredBody: historicAuthored as unknown as Record<string, unknown>,
-      image: staleResult.image as unknown as Record<string, unknown>,
-    });
-    const historicTurn = await getTurn(
-      workspaceHistory(fixture.dataRoot, fixture.workspaceId, caller),
-      historicSeeded.turnId
-    );
-    expect(historicTurn.status).toBe('completed');
-    const rawHistoric = await readWorkerEnvironmentPreparationOffMain(fixture.dataRoot, {
-      workspaceId: fixture.workspaceId,
-      caller,
-      threadId: adminThreadId,
-      turnId: historicSeeded.turnId,
-    });
-    expect(rawHistoric?.state).toBe('resolved');
-    if (rawHistoric?.state !== 'resolved') throw new Error('expected raw historic resolved pair');
-    const decodedHistoric = parseRetainedWorkerEnvironmentCandidatePair(rawHistoric.pair);
-    expect(decodedHistoric.isLegacy).toBe(true);
-    expect(decodedHistoric.authored.configuration).toEqual({
-      expectedRevision: revA2,
-      fileId: 'agents/codex.agent.jsonc',
-    });
-    const historicResultJson = JSON.stringify({
-      affected: [],
-      configuration: { fileId: 'agents/codex.agent.jsonc', revision: revA2 },
-      replaceNow: null,
-      requestId: randomUUID(),
-      resolvedCandidate: rawHistoric.pair.resolvedCandidate,
-      target: { agentId: 'agent_codex_host', kind: 'agent' },
-    });
-    expect(parseRetainedActivationResultBody(historicResultJson).configuration).toEqual({
-      fileId: 'agents/codex.agent.jsonc',
-      revision: revA2,
-    });
-    expect(
-      await preparation.observe(
-        { actor, caller },
-        {
-          workspaceId: fixture.workspaceId,
-          threadId: adminThreadId,
-          turnId: historicSeeded.turnId,
-        }
-      )
-    ).toBeUndefined();
-    await expect(
-      preparation.readResolved({ actor, caller }, rawHistoric.pair.resolvedCandidate)
-    ).rejects.toMatchObject({ code: 'candidate_conflict' });
-    await expect(
-      preparation.recover(
-        { actor, caller },
-        {
-          mode: 'recover',
-          administrationThreadId: adminThreadId,
-          recoverFrom: historicSeeded.authoredCandidate,
-          requestId: randomUUID(),
-        }
-      )
-    ).rejects.toMatchObject({ code: 'candidate_conflict' });
-    await expect(
-      preparation.accept(
-        { actor, caller },
-        {
-          mode: 'prepare',
-          administrationThreadId: adminThreadId,
-          configuration: { expectedRevision: revA2, targetGeneration: gen2 },
-          declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
-          replaceNow: null,
-          requestId: historicRequestId,
-          target: { kind: 'agent', agentId: 'agent_codex_host' },
-        }
-      )
-    ).rejects.toMatchObject({ code: 'idempotency_key_conflict' });
-
     // Fresh candidate bound to current (revA2, gen2) activates cleanly through ordered applyTextCore and survives real restart.
+    const afterDrift = await selectedAgentSet(fixture.dataRoot, revA2, gen2);
     const freshPrepAccepted = await preparation.accept(
       { actor, caller },
       {
         mode: 'prepare',
         administrationThreadId: adminThreadId,
-        configuration: { expectedRevision: revA2, targetGeneration: gen2 },
+        configuration: afterDrift,
         declaration: { kind: 'reference', pullPolicy: 'if-not-present', ref: 'openkit/codex:v3' },
         replaceNow: null,
         requestId: randomUUID(),
@@ -3254,7 +3277,7 @@ describe('The preparation of a Worker environment', () => {
       { actor, actorRef, caller },
       {
         affectedStorage: [],
-        configuration: { expectedRevision: revA2, targetGeneration: gen2 },
+        configuration: afterDrift,
         confirmation: freshResult.activationConfirmation,
         replaceNow: null,
         requestId: randomUUID(),
@@ -3414,7 +3437,7 @@ describe('The preparation of a Worker environment', () => {
       fixture.dataRoot,
       'agent_codex_host'
     );
-    expect(afterRestart?.revisionId).toBe(activated.configuration!.revision);
+    expect(afterRestart?.readSet.expectedRevision).toBe(activated.configuration!.revision);
     expect(afterRestart?.document.runtime.image).toEqual({
       kind: 'reference',
       pullPolicy: 'never',
@@ -3550,8 +3573,8 @@ describe('The preparation of a Worker environment', () => {
     await write1();
 
     const afterFirst = await readSelectedAgentConfig(agentDoc.id);
-    expect(afterFirst?.revisionId).toMatch(/^sha256:[a-f0-9]{64}$/);
-    expect(afterFirst?.revisionId).not.toBe(initialRevisionId);
+    expect(afterFirst?.readSet.expectedRevision).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(afterFirst?.readSet.expectedRevision).not.toBe(initialRevisionId);
     expect(afterFirst?.document.runtime.image).toEqual({
       kind: 'reference',
       pullPolicy: 'never',
@@ -3565,7 +3588,7 @@ describe('The preparation of a Worker environment', () => {
          WHERE scope_kind = 'server' AND owner_id = 'server' AND kind = 'agent'
            AND instance_id = ? AND revision_id = ?`
       )
-      .get(agentDoc.id, afterFirst!.revisionId) as {
+      .get(agentDoc.id, afterFirst!.readSet.expectedRevision) as {
       readonly revision_id: string;
       readonly predecessor_id: string | null;
       readonly decision_id: string | null;
@@ -4135,8 +4158,11 @@ describe('The preparation of a Worker environment', () => {
           caller,
           requestId: randomUUID(),
           agentId: 'agent_codex_host',
-          expectedRevisionId,
-          targetGeneration: seededAgent.targetGeneration,
+          expectedReadSet: await selectedAgentSet(
+            fixture.dataRoot,
+            expectedRevisionId,
+            seededAgent.targetGeneration
+          ),
           text: agentKindDescriptor.formatExportText(nextDoc),
           reason: displayName,
         }
@@ -4302,10 +4328,11 @@ describe('The preparation of a Worker environment', () => {
       const accepted = (await prepOp(
         {
           administrationThreadId: adminThreadId,
-          configuration: {
-            expectedRevision: input.expectedRevision,
-            targetGeneration: seededAgent.targetGeneration,
-          },
+          configuration: await selectedAgentSet(
+            fixture.dataRoot,
+            input.expectedRevision,
+            seededAgent.targetGeneration
+          ),
           declaration: {
             kind: 'reference',
             pullPolicy: 'if-not-present',
@@ -4493,8 +4520,8 @@ describe('The preparation of a Worker environment', () => {
       ]);
       expect(countCorePublicationRows()).toEqual(countsRightBeforePublish);
       expect(
-        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
-          ?.revisionId
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))?.readSet
+          .expectedRevision
       ).toBe(seededAgent.revisionId);
       expect(replaceSpy1).not.toHaveBeenCalled();
 
@@ -4581,8 +4608,8 @@ describe('The preparation of a Worker environment', () => {
       expect(revAfterOrder1Ctrl).toMatch(/^sha256:[a-f0-9]{64}$/);
       expect(revAfterOrder1Ctrl).not.toBe(seededAgent.revisionId);
       expect(
-        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
-          ?.revisionId
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))?.readSet
+          .expectedRevision
       ).toBe(revAfterOrder1Ctrl);
       expect((await getTurn(history, resident1Ctrl.turnId))?.status).toBe('completed');
       expect(await listThreadTurns(history, thread1Ctrl)).toHaveLength(1);
@@ -4656,8 +4683,8 @@ describe('The preparation of a Worker environment', () => {
       expect((await getTurn(history, resident2Real.turnId))?.status).toBe('running');
       expect(await listThreadTurns(history, thread2Real)).toHaveLength(1);
       expect(
-        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
-          ?.revisionId
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))?.readSet
+          .expectedRevision
       ).toBe(order2RealRevR2);
 
       // Order 2 post-commit control: real turn.interrupt commits with matching expectedAgentConfig;
@@ -4741,7 +4768,7 @@ describe('The preparation of a Worker environment', () => {
             'agent_codex_host'
           );
           const r2 = await publishSameImageEdit(
-            headNow!.revisionId,
+            headNow!.readSet.expectedRevision,
             imageV4,
             'Same-image R2 during getTurnMetadata before controlled invoke'
           );
@@ -4793,7 +4820,7 @@ describe('The preparation of a Worker environment', () => {
             'agent_codex_host'
           );
           const r2 = await publishSameImageEdit(
-            headNow!.revisionId,
+            headNow!.readSet.expectedRevision,
             imageV2,
             'Same-image R2 committed during gateway.observeSupply before successor start tx'
           );
@@ -4839,8 +4866,8 @@ describe('The preparation of a Worker environment', () => {
         ).n
       ).toBe(0);
       expect(
-        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))
-          ?.revisionId
+        (await readSelectedAgentConfigurationOffMain(fixture.dataRoot, 'agent_codex_host'))?.readSet
+          .expectedRevision
       ).toBe(order3RevR2);
 
       // Order 3 post-commit control: real admitStartedTurn commits with matching expectedAgentConfig;

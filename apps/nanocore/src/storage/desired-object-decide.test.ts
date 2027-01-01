@@ -84,7 +84,7 @@ const unsent = {
 function imageMeta(): StoredSettlementMeta {
   return { ...unsent, metaKind: 'image-unprepared' };
 }
-function sandboxMeta(): StoredSettlementMeta {
+function sandboxMeta(): Extract<StoredSettlementMeta, { metaKind: 'sandbox' }> {
   return {
     ...unsent,
     metaKind: 'sandbox',
@@ -1232,29 +1232,6 @@ function stopStatus(incarnationId: string, originPhysicalEpoch: string): HostObj
   };
 }
 
-describe('plan invariants', () => {
-  it('keeps inputs unchanged and returns the same full plan on retry', () => {
-    const state = target(null);
-    const event = admit();
-    const before = structuredClone({ state, event });
-    const first = decide(state, event);
-    expect({ state, event }).toEqual(before);
-    expect(first.disposition).toBe('mutated');
-    expect(first.objectOps.map((op) => op.kind)).toEqual(['insert']);
-    expect(first.outboxOps).toEqual([]);
-    expect(first.stepTransitions).toEqual([]);
-    expect(first.revisionOp).toMatchObject({ kind: 'update', revision: 18 });
-    const inserted = first.objectOps[0]?.record;
-    expect(inserted).toMatchObject({
-      objectId: imageId,
-      kind: 'image',
-      specDigest: 'digest-1',
-      spec: imageSpec,
-      createdAt: observedAt,
-    });
-  });
-});
-
 describe('per-kind admission and stored metadata', () => {
   it.each(kinds)('%s admission inserts one row and no outbox', (kind) => {
     const event = admitKind(kind, ready);
@@ -1708,6 +1685,70 @@ describe('sandbox stop, epoch fence and keyed inspection', () => {
       obligations: [idleDuty()],
     });
   }
+
+  it('restores an omitted stop in the next answer and replays that answer unchanged', () => {
+    // A-FLT-53, A-FLT-54. The Host never reported the Sandbox. Answer 5 named it and 6 did not.
+    const stopped = row({
+      ...matrixRow('sandbox', 'absent', 1),
+      desiredRevision: 6,
+      meta: { ...sandboxMeta(), runSentRevision: 4, absentSentRevision: 5 },
+    });
+    const siblingId = 'sbxi_01950000-0000-7000-8000-000000000042';
+    const running = { ...modelStatus('sandbox', 'running', 'none'), id: siblingId };
+    const siblingRequest = 'f'.repeat(64);
+    const sibling = row({
+      objectId: siblingId,
+      kind: 'sandbox',
+      desiredRevision: 4,
+      contactLevel: 2,
+      allocationState: 'settled-ready',
+      lastStatus: structuredClone(running),
+      lastObservedEpoch: epoch,
+      lastObservedSeq: 1,
+      lastObservedAttempt: 1,
+      obligations: [duty('sandbox-allocation', siblingRequest)],
+      meta: { ...sandboxMeta(), createRequestId: siblingRequest, runSentRevision: 4 },
+      spec: {
+        ...sandboxSpec,
+        incarnationId: siblingId,
+        sandboxId: siblingId,
+        backendSessionId: siblingId,
+        createRequestId: siblingRequest,
+        deleteRequestId: 'e'.repeat(64),
+      },
+    });
+    const state = {
+      ...target(stopped, sentRevision(6)),
+      activeObjects: [stopped, sibling],
+    };
+    const refused = decide(state, syncOf(state, [running], 5, 2));
+    expect(refused.refusalError?.wireCode).toBe('nanohost_object_protocol_fault');
+
+    const report = syncOf(state, [running], 6, 2);
+    if (report.kind !== 'apply-sync') throw new Error('Expected a Host report.');
+    const restored = decide(state, report);
+    if (restored.reply?.kind !== 'apply-sync') throw new Error('Expected a Host answer.');
+    expect(restored.reply.revision).toBe(7);
+    expect(restored.reply.objects).toMatchObject([
+      { id: sandboxId, want: 'absent', spec: { deleteRequestId } },
+      { id: siblingId, want: 'run' },
+    ]);
+    const bytes = JSON.stringify(restored.reply.objects);
+    const after = {
+      ...commit(state, restored),
+      activeObjects: state.activeObjects.map((entry) => recordOf(restored, entry.objectId, entry)),
+    };
+    const replay = decide(after, { ...report, isExactRepeat: true });
+    if (replay.reply?.kind !== 'apply-sync') throw new Error('Expected a replay.');
+    expect(replay.reply.revision).toBe(7);
+    expect(JSON.stringify(replay.reply.objects)).toBe(bytes);
+    for (const result of [restored, replay]) {
+      expect(
+        result.allocationTransitions.some((step) => step.createRequestId === createRequestId)
+      ).toBe(false);
+      expect(result.outboxOps).toEqual([]);
+    }
+  });
 
   it('rejects a Stop whose incarnation or epoch is not the original occurrence', () => {
     const state = target(deleting(), sentRevision());

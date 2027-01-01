@@ -7,14 +7,14 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import {
+  knowledgeNotebookPageFixture,
+  knowledgePageContentDigest,
+} from '../../test/knowledge-fixtures';
 import { useWorkspaceStore } from '../workspace-store';
 import { workspaceKeys } from './data';
 import { KnowledgeScreen } from './KnowledgeScreen';
 import { readKnowledgePageDisplay } from './knowledge-okf';
-import {
-  knowledgeNotebookPageFixture,
-  knowledgePageContentDigest,
-} from './knowledge-test-fixtures';
 
 const FIXTURE_NOTEBOOK_REVISION = '1'.repeat(64);
 const FIXTURE_NOTEBOOK_REVISION_NEXT = '2'.repeat(64);

@@ -1,4 +1,7 @@
-import type { ThreadDashboardResponse } from '@openkit/app-api-schemas';
+import type {
+  ListAuthorizedWorkspacesResponse,
+  ThreadDashboardResponse,
+} from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import {
   ArtifactReferenceItemSchema,
@@ -7,18 +10,28 @@ import {
   TurnSchema,
   WorkspaceRecordSchema,
 } from '@openkit/protocol';
-import type { AuthorizedWorkspaceSummary } from '@openkit/protocol/retained';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { focusManager, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter, useNavigate } from 'react-router-dom';
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
+import {
+  leaveChange,
+  lookAgain,
+  repeatChange,
+  repeatLabel,
+  unknownOutcome,
+} from '../../test/sent-change';
+import { stopTheRun } from '../../test/stop-run';
+import { advanceAccountGeneration } from '../account/generation';
 import { useWorkspaceStore } from '../workspace-store';
 import { ORDINARY_DIFF, ORDINARY_DIFF_PATHS } from '../workspace-sync/__fixtures__/ordinary-diff';
-import { chatKeys } from './data';
+import { chatKeys, threadRouteState } from './data';
 
 const THREAD = {
   id: 'th_00000000-0000-70a0-9cde-4561f64881c6',
@@ -188,17 +201,6 @@ function pendingActions(kind: 'question' | 'approval') {
 
 type CoreOverrides = Partial<Record<string, unknown>>;
 type AppOverrides = Partial<Record<string, unknown>>;
-
-/** Creates a caller-controlled promise for proving pre-settlement UI state. */
-function createDeferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
-  });
-  return { promise, reject, resolve };
-}
 
 /** Build a fake CoreClient; per-test overrides replace individual methods. */
 function makeClient(
@@ -420,6 +422,21 @@ const STREAMING_ITEM = {
  * @param initialState Optional explicit router handoff for this entry.
  * @returns The isolated TanStack Query client used by the render.
  */
+/** Chooses a command of the open Thread in its More menu. */
+async function chooseFromMore(user: ReturnType<typeof userEvent.setup>, name: string) {
+  await user.click(await screen.findByRole('button', { name: 'More' }));
+  await user.click(await screen.findByRole('menuitem', { name }));
+}
+
+async function saveNewName(user: ReturnType<typeof userEvent.setup>, title: string) {
+  if (!screen.queryByRole('textbox', { name: 'Thread name' }))
+    await chooseFromMore(user, 'Rename thread');
+  const input = await screen.findByRole('textbox', { name: 'Thread name' });
+  await user.clear(input);
+  await user.type(input, title);
+  await user.click(screen.getByRole('button', { name: 'Save' }));
+}
+
 function renderApp(
   path: string,
   client: CoreClient,
@@ -454,10 +471,10 @@ function renderApp(
 }
 
 /** Opens one chat route. The Assistant list keeps a single row, so a second chat has no sidebar button. */
-function OpenChatRoute({ path }: { path: string }) {
+function OpenChatRoute({ path, state }: { path: string; state?: unknown }) {
   const navigate = useNavigate();
   return (
-    <button type="button" onClick={() => navigate(path)}>
+    <button type="button" onClick={() => navigate(path, { state })}>
       Open the other thread
     </button>
   );
@@ -511,17 +528,23 @@ beforeEach(() => {
 });
 
 describe.each([
-  ['starter', '/new'],
+  ['starter', '/new', undefined],
   [
     'Thread',
-    `/chat/${THREAD.owner.kind === 'workspace' ? THREAD.owner.workspaceId : ''}/${THREAD.id}`,
+    `/w/${THREAD.owner.kind === 'workspace' ? THREAD.owner.workspaceId : ''}/t/${THREAD.id}`,
+    threadRouteState('chat'),
   ],
-])('Composer client file drafts on %s', (_surface, path) => {
+])('Composer client file drafts on %s', (_surface, path, state) => {
   it('keeps arbitrary files local and removes them without publishing an Artifact', async () => {
     const user = userEvent.setup();
     const imported = vi.fn();
     const submit = vi.fn();
-    renderApp(path, makeClient({}, { 'artifact.import': imported, 'conversation.submit': submit }));
+    renderApp(
+      path,
+      makeClient({}, { 'artifact.import': imported, 'conversation.submit': submit }),
+      undefined,
+      state
+    );
     const trigger = await screen.findByRole('button', {
       name: 'Add artifact or upload attachment',
     });
@@ -547,12 +570,22 @@ describe.each([
     const user = userEvent.setup();
     const submit = vi
       .fn()
-      .mockRejectedValueOnce(new Error('Response lost.'))
-      .mockResolvedValue(CHAT_MODE_RESPONSE);
+      .mockRejectedValueOnce(new TypeError('Response lost.'))
+      .mockRejectedValueOnce(
+        await coreFailure(400, 'file_input_bytes_required', 'Bytes required.')
+      );
     const imported = vi.fn();
-    const queryClient = renderApp(
+    const transfer = vi
+      .fn()
+      .mockResolvedValue(path === '/new' ? STARTER_CHAT_MODE_RESPONSE : CHAT_MODE_RESPONSE);
+    renderApp(
       path,
-      makeClient({}, { 'artifact.import': imported, 'conversation.submit': submit })
+      {
+        ...makeClient({}, { 'artifact.import': imported, 'conversation.submit': submit }),
+        conversationFiles: { submit: transfer },
+      },
+      undefined,
+      state
     );
     const trigger = await screen.findByRole('button', {
       name: 'Add artifact or upload attachment',
@@ -564,40 +597,53 @@ describe.each([
     const read = vi.fn(async () => bytes.buffer.slice(0));
     Object.defineProperty(file, 'slice', { value: () => ({ arrayBuffer: read }) });
     await user.upload(document.querySelector('input[type="file"]') as HTMLInputElement, file);
+    expect(screen.getByRole('button', { name: 'Remove file arbitrary.bin' })).toBeEnabled();
+    await user.type(screen.getByRole('textbox', { name: 'Message' }), 'Read this file');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
     await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
-    expect(
-      await screen.findByText("We couldn't confirm OpenKit received this. Check.")
-    ).toHaveAttribute('role', 'alert');
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Send message' })).toBeEnabled());
-    expect(screen.getByRole('button', { name: 'Remove file arbitrary.bin' })).toBeInTheDocument();
-    const retained = queryClient
-      .getMutationCache()
-      .findAll({ mutationKey: chatKeys.submitMutation })
-      .at(-1)?.state.variables as { draft: { files: File[] } };
-    expect(retained.draft.files[0]).toBe(file);
+    await waitFor(() => {
+      expect(screen.queryByRole('heading', { name: 'What can we get done?' })).toBeNull();
+      expect(screen.getByText(unknownOutcome.message)).toBeVisible();
+    });
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Read this file');
+    expect(screen.getByText('arbitrary.bin')).toBeVisible();
+    expect(screen.queryByRole('button', { name: 'Remove file arbitrary.bin' })).toBeNull();
+    expect(transfer).not.toHaveBeenCalled();
+    const first = structuredClone(submit.mock.calls[0]!);
+    expect(first[0].requestId).toEqual(expect.any(String));
     expect(imported).not.toHaveBeenCalled();
     expect(read).toHaveBeenCalledTimes(1);
-    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    await repeatChange(user);
     await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
-    expect(submit.mock.calls[0]).toEqual(submit.mock.calls[1]);
+    expect(submit.mock.calls[1]).toEqual(first);
+    await waitFor(() => expect(transfer).toHaveBeenCalledTimes(1));
+    expect(transfer.mock.calls[0]![0]).toEqual(first[0]);
+    expect(transfer.mock.calls[0]![1]).toHaveLength(1);
+    expect(transfer.mock.calls[0]![1][0]).toBe(file);
     expect(read).toHaveBeenCalledTimes(1);
     expect(imported).not.toHaveBeenCalled();
   });
 });
 
 describe.each([
-  ['starter', '/new', 'th_00000000-0000-75c2-bada-0a01c17d153e'],
-  ['starter with immediate acceptance', '/new', 'th_00000000-0000-75c2-bada-0a01c17d153e'],
+  ['starter', '/new', 'th_00000000-0000-75c2-bada-0a01c17d153e', undefined],
+  [
+    'starter with immediate acceptance',
+    '/new',
+    'th_00000000-0000-75c2-bada-0a01c17d153e',
+    undefined,
+  ],
   [
     'Thread',
-    '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+    '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
     'th_00000000-0000-70a0-9cde-4561f64881c6',
+    threadRouteState('task'),
   ],
-])('successful %s submission selection', (_surface, path, threadId) => {
+])('successful %s submission selection', (_surface, path, threadId, state) => {
   it('retains the chosen agent and model for a fresh second request', async () => {
     const user = userEvent.setup();
-    const first = createDeferred<typeof CHAT_MODE_RESPONSE>();
+    const first = deferred<typeof CHAT_MODE_RESPONSE>();
     const logicalModels = [
       { id: 'worker-default', label: 'Worker default', capabilities: ['chat'] },
       { id: 'orcarouter', label: 'OrcaRouter', capabilities: ['chat'] },
@@ -652,7 +698,9 @@ describe.each([
             targets: [assistantTarget, selectedTarget],
           }),
         }
-      )
+      ),
+      undefined,
+      state
     );
     await screen.findByRole('textbox', { name: 'Message' });
     if (_surface === 'Thread') {
@@ -715,66 +763,139 @@ describe.each([
 
 describe('conversation failure identity', () => {
   it.each([
-    ['network failure', new TypeError('Private network failure'), 'internal-role:assistant'],
-    ['untyped abort', { status: 499, code: 'provider_call_aborted' }, 'internal-role:assistant'],
-    [
-      'wrong status',
-      new ApiCallError(500, 'Private failure', { code: 'provider_call_aborted' }),
-      'internal-role:assistant',
-    ],
-    [
-      'wrong code',
-      new ApiCallError(499, 'Private failure', { code: 'other_abort' }),
-      'internal-role:assistant',
-    ],
-    [
-      'another target',
-      new ApiCallError(499, 'Private failure', { code: 'provider_call_aborted' }),
-      'new-task-worker',
-    ],
-  ])('keeps exact retry for %s', async (_name, error, targetRef) => {
+    ['target_missing', 'Choose another recipient.'],
+    ['model_not_allowed', 'Choose another model.'],
+    ['scheduler_queue_full', 'Send again when a Turn has started.'],
+    ['agent_work_paused', 'Work is paused. Send again when it resumes.'],
+    ['target_unavailable', 'Ask the administrator to prepare this model.'],
+  ])('shows the Core reason and keeps an editable first message for %s', async (code, reason) => {
     const user = userEvent.setup();
-    const submitConversation = vi.fn().mockRejectedValue(error);
+    const submit = vi.fn().mockRejectedValue(await coreFailure(409, code, reason));
     renderApp(
-      targetRef === 'new-task-worker'
-        ? '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6'
-        : '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      makeClient({}, { 'conversation.submit': submit })
+    );
+    const box = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(box, 'First message');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(await screen.findByText(reason)).toBeVisible();
+    expect(box).toBeEnabled();
+    expect(box).toHaveValue('First message');
+    expect(screen.queryByRole('button', { name: 'Check' })).toBeNull();
+  });
+
+  it('keeps a lost message frozen after a refused check until Core returns the stored result', async () => {
+    const user = userEvent.setup();
+    const submit = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('lost'))
+      .mockRejectedValueOnce(await coreFailure(409, 'agent_work_paused', 'Work is paused.'))
+      .mockResolvedValue(CHAT_MODE_RESPONSE);
+    renderApp(
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      makeClient({}, { 'conversation.submit': submit })
+    );
+    const box = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(box, 'One request');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    await screen.findByText(unknownOutcome.message);
+    const original = structuredClone(submit.mock.calls[0]);
+    await repeatChange(user);
+    expect(await screen.findByText("Couldn't check just now: Work is paused.")).toBeVisible();
+    expect(screen.getByText(unknownOutcome.message)).toBeVisible();
+    expect(box).toBeDisabled();
+    expect(box).toHaveValue('One request');
+    await repeatChange(user);
+    await waitFor(() => expect(box).toHaveValue(''));
+    expect(submit).toHaveBeenCalledTimes(3);
+    expect(submit.mock.calls[1]).toEqual(original);
+    expect(submit.mock.calls[2]).toEqual(original);
+    expect(submit.mock.calls[2][0]).not.toHaveProperty('checking');
+  });
+
+  it.each([
+    ['network failure', new TypeError('Private network failure')],
+    ['untyped abort', { status: 499, code: 'provider_call_aborted' }],
+    ['wrong status', coreFailure(500, 'provider_call_aborted', 'Private failure')],
+  ] as const)('checks the same frozen request after %s', async (_name, failure) => {
+    const user = userEvent.setup();
+    const submitConversation = vi.fn().mockRejectedValue(await failure);
+    renderApp(
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient({}, { 'conversation.submit': submitConversation })
     );
-    if (targetRef === 'new-task-worker') await chooseNewTaskWorker(user);
-    await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Retained request');
+    const box = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(box, 'Retained request');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
-    const uncertain =
-      error instanceof TypeError ||
-      (error instanceof ApiCallError &&
-        (error.status === 0 ||
-          error.status === 408 ||
-          error.status === 504 ||
-          error.status >= 500));
-    expect(
-      await screen.findByText(
-        uncertain
-          ? "We couldn't confirm OpenKit received this. Check."
-          : "Couldn't send that message. Try again."
-      )
-    ).toBeInTheDocument();
-    const first = submitConversation.mock.calls[0];
-    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.message);
+    expect(box).toBeDisabled();
+    expect(box).toHaveValue('Retained request');
+    expect(document.body).not.toHaveTextContent('This run was stopped');
+    expect(document.body).not.toHaveTextContent('Private');
+    expect(submitConversation).toHaveBeenCalledTimes(1);
+    const first = structuredClone(submitConversation.mock.calls[0]);
+    expect(first[0].requestId).toEqual(expect.any(String));
+    if (_name === 'network failure') {
+      await lookAgain(user);
+      expect(
+        await screen.findByText(
+          "Check the conversation above. If your message isn't there, send the same again."
+        )
+      ).toBeVisible();
+      expect(screen.getByText(unknownOutcome.message)).toBeVisible();
+      await waitFor(() => expect(screen.getByRole('button', { name: repeatLabel })).toBeEnabled());
+      expect(submitConversation).toHaveBeenCalledTimes(1);
+    }
+    await repeatChange(user);
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
     expect(submitConversation.mock.calls[1]).toEqual(first);
-    expect(
-      screen.queryByText('This run was stopped. Send starts a new run.')
-    ).not.toBeInTheDocument();
-    expect(document.body).not.toHaveTextContent('Private');
   });
+
+  it.each([
+    ['wrong code', coreFailure(499, 'other_abort', 'Private failure'), 'internal-role:assistant'],
+    [
+      'another target',
+      coreFailure(499, 'provider_call_aborted', 'Private failure'),
+      'new-task-worker',
+    ],
+  ] as const)(
+    'keeps an editable draft after a refusal for %s',
+    async (_name, failure, targetRef) => {
+      const user = userEvent.setup();
+      const submitConversation = vi.fn().mockRejectedValue(await failure);
+      renderApp(
+        '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+        makeClient({}, { 'conversation.submit': submitConversation }),
+        undefined,
+        targetRef === 'new-task-worker' ? threadRouteState('task') : undefined
+      );
+      if (targetRef === 'new-task-worker') await chooseNewTaskWorker(user);
+      const box = await screen.findByRole('textbox', { name: 'Message' });
+      await user.type(box, 'Retained request');
+      await user.click(screen.getByRole('button', { name: 'Send message' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(
+        'The message was not sent. Check the recipient and model.'
+      );
+      expect(box).toBeEnabled();
+      expect(box).toHaveValue('Retained request');
+      expect(screen.queryByRole('button', { name: 'Check' })).toBeNull();
+      expect(document.body).not.toHaveTextContent('This run was stopped');
+      expect(document.body).not.toHaveTextContent('Private');
+      expect(submitConversation).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('names the administrator route when Policy refuses a private reply', async () => {
     const user = userEvent.setup();
-    const submitConversation = vi.fn().mockRejectedValue(
-      new ApiCallError(403, 'Conversation context permission is unavailable.', {
-        code: 'context_permission_denied',
-      })
-    );
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(
+          403,
+          'context_permission_denied',
+          'Conversation context permission is unavailable.'
+        )
+      );
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
@@ -845,9 +966,7 @@ describe('chat starter (board 01)', () => {
 
   it('falls back from an unavailable selected Workspace before loading threads', async () => {
     useWorkspaceStore.setState({ currentWorkspaceId: 'ws_00000000-0000-7afd-8124-c249cdaf069a' });
-    const workspaces = createDeferred<{
-      items: AuthorizedWorkspaceSummary[];
-    }>();
+    const workspaces = deferred<ListAuthorizedWorkspacesResponse>();
     const listConversationNavigation = vi.fn().mockResolvedValue({ items: [] });
     const client = makeClient(
       {
@@ -909,10 +1028,8 @@ describe('chat starter (board 01)', () => {
   });
 
   it('shows Recent empty only after Workspace discovery and navigation succeed', async () => {
-    const workspaces = createDeferred<{
-      items: AuthorizedWorkspaceSummary[];
-    }>();
-    const navigation = createDeferred<{ items: [] }>();
+    const workspaces = deferred<ListAuthorizedWorkspacesResponse>();
+    const navigation = deferred<{ items: [] }>();
     const listWorkspaces = vi.fn().mockReturnValue(workspaces.promise);
     const listConversationNavigation = vi.fn().mockReturnValue(navigation.promise);
     renderApp(
@@ -1362,7 +1479,7 @@ describe('chat starter (board 01)', () => {
     );
     expect(startTurn).not.toHaveBeenCalled();
     // Navigated into the thread screen (its index toggle is present).
-    expect(await screen.findByRole('group', { name: 'Timeline view' })).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { level: 1, name: THREAD.name })).toBeInTheDocument();
     expect(getThread).toHaveBeenCalledWith({
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       threadId: 'th_00000000-0000-75c2-bada-0a01c17d153e',
@@ -1461,7 +1578,7 @@ describe('chat starter (board 01)', () => {
 
   it('opens the created Chat and exposes its running Turn before first submission settles', async () => {
     const user = userEvent.setup();
-    const started = createDeferred<typeof STARTER_CHAT_MODE_RESPONSE>();
+    const started = deferred<typeof STARTER_CHAT_MODE_RESPONSE>();
     const createdThread = {
       ...THREAD,
       id: 'th_00000000-0000-75c2-bada-0a01c17d153e',
@@ -1524,7 +1641,7 @@ describe('chat starter (board 01)', () => {
     'follows the accepted receiving Workspace and Thread %s after a deferred first submit',
     async (receivingThreadId) => {
       const user = userEvent.setup();
-      const started = createDeferred<typeof STARTER_CHAT_MODE_RESPONSE>();
+      const started = deferred<typeof STARTER_CHAT_MODE_RESPONSE>();
       // The listed origin is the caller's private Assistant Timeline.
       const origin = {
         ...THREAD,
@@ -1598,7 +1715,7 @@ describe('chat starter (board 01)', () => {
 
   it('keeps a late first-submit handoff and draft out of another Workspace with a colliding Thread id', async () => {
     const user = userEvent.setup();
-    const started = createDeferred<typeof STARTER_CHAT_MODE_RESPONSE>();
+    const started = deferred<typeof STARTER_CHAT_MODE_RESPONSE>();
     const origin = {
       ...THREAD,
       id: 'th_00000000-0000-75c2-bada-0a01c17d153e',
@@ -1665,11 +1782,15 @@ describe('chat starter (board 01)', () => {
       privateOwnerUserId: 'usr_00000000-0000-7609-aed5-db4b5c95e76c',
     };
     const createThread = vi.fn().mockResolvedValue(privateAssistant);
-    const submitConversation = vi.fn().mockRejectedValue(
-      new ApiCallError(403, 'Conversation context permission is unavailable.', {
-        code: 'context_permission_denied',
-      })
-    );
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(
+          403,
+          'context_permission_denied',
+          'Conversation context permission is unavailable.'
+        )
+      );
     const client = makeClient(
       {
         'thread.create': createThread,
@@ -1694,19 +1815,24 @@ describe('chat starter (board 01)', () => {
     ).not.toBeInTheDocument();
     expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('First private reply');
 
-    const submitted = submitConversation.mock.calls[0];
+    const submitted = structuredClone(submitConversation.mock.calls[0]!);
     await user.click(screen.getByRole('button', { name: 'Send message' }));
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
-    expect(submitConversation.mock.calls[1]).toEqual(submitted);
+    expect(createThread).toHaveBeenCalledTimes(1);
+    expect(submitted[0].requestId).toEqual(expect.any(String));
+    expect(submitConversation.mock.calls[1]).toEqual([
+      { ...submitted[0], requestId: expect.any(String) },
+    ]);
+    expect(submitConversation.mock.calls[1]?.[0].requestId).not.toBe(submitted[0].requestId);
   });
 
-  it('retains the first draft and exact request in the created Thread after submission fails', async () => {
+  it('retains the first draft and exact request in the created Thread after a lost reply', async () => {
     const user = userEvent.setup();
     const createThread = vi
       .fn()
       .mockResolvedValue({ ...THREAD, id: 'th_00000000-0000-75c2-bada-0a01c17d153e' });
     const startTurn = vi.fn();
-    const submitConversation = vi.fn().mockRejectedValue(new Error('chat_mode_unavailable'));
+    const submitConversation = vi.fn().mockRejectedValue(new TypeError('Connection lost'));
     const client = makeClient(
       {
         'thread.create': createThread,
@@ -1721,7 +1847,8 @@ describe('chat starter (board 01)', () => {
     const input = await screen.findByRole('textbox', { name: 'Message' });
     await user.type(input, 'Story thread');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
-    expect(await screen.findByText("Couldn't send that message. Try again.")).toBeInTheDocument();
+    await screen.findByRole('heading', { level: 1, name: THREAD.name });
+    expect(await screen.findByText(unknownOutcome.message)).toBeInTheDocument();
     await waitFor(() =>
       expect(submitConversation).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -1735,18 +1862,21 @@ describe('chat starter (board 01)', () => {
       )
     );
     expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Story thread');
-    const submitted = submitConversation.mock.calls[0];
-    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(submitConversation).toHaveBeenCalledTimes(1);
+    const original = structuredClone(submitConversation.mock.calls[0]);
+    expect(original[0].requestId).toEqual(expect.any(String));
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeDisabled();
+    await repeatChange(user);
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
-    expect(submitConversation.mock.calls[1]).toEqual(submitted);
+    expect(submitConversation.mock.calls[1]).toEqual(original);
     expect(createThread).toHaveBeenCalledTimes(1);
     expect(startTurn).not.toHaveBeenCalled();
   });
 
   it('does not open a workspace A starter result after the current workspace switches to B', async () => {
     const user = userEvent.setup();
-    const started = createDeferred<typeof STARTER_CHAT_MODE_RESPONSE>();
-    const created = createDeferred<typeof THREAD>();
+    const started = deferred<typeof STARTER_CHAT_MODE_RESPONSE>();
+    const created = deferred<typeof THREAD>();
     const createThread = vi.fn().mockReturnValue(created.promise);
     const getThread = vi.fn();
     const submitConversation = vi.fn().mockReturnValue(started.promise);
@@ -1897,7 +2027,6 @@ describe('chat thread (boards 02/03)', () => {
   });
 
   it('responds to an inline approval', async () => {
-    localStorage.setItem('openkit.timeline.lens', 'full');
     const user = userEvent.setup();
     const respondApproval = vi.fn().mockResolvedValue({});
     const client = makeClient(
@@ -2060,6 +2189,62 @@ describe('chat thread (boards 02/03)', () => {
     }
   );
 
+  it('a decision without an answer can be left after its row is gone', async () => {
+    advanceAccountGeneration();
+    const user = userEvent.setup();
+    const answer = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+    const open = pendingActions('question');
+    const items = vi.fn(async () => ({
+      items: answer.mock.calls.length ? [] : USER_INPUT_ITEMS,
+      nextCursor: null,
+    }));
+    const dashboard = vi.fn(async () => ({
+      turns: [APPROVAL_TURN],
+      pendingRequests: answer.mock.calls.length
+        ? []
+        : [
+            {
+              requestId: 'uir1',
+              state: 'pending',
+              resolution: null,
+              ending: null,
+              disposition: null,
+            },
+          ],
+    }));
+    const client = makeClient(
+      {
+        'thread.items': items,
+        'question.answer': answer,
+        'attention.list': async () => (answer.mock.calls.length ? { items: [] } : open()),
+      },
+      { 'thread.dashboard': dashboard }
+    );
+    const queryClient = renderApp(`/w/${THREAD.owner.workspaceId}/t/${THREAD.id}`, client);
+    await user.type(await screen.findByRole('textbox', { name: 'Audience' }), 'Operators');
+    await user.click(screen.getByRole('radio', { name: 'Concise' }));
+    const reads = dashboard.mock.calls.length;
+    const pages = items.mock.calls.length;
+    await user.click(screen.getByRole('button', { name: 'Submit answers' }));
+    await screen.findByText(unknownOutcome.answers);
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
+    await waitFor(() => {
+      expect(dashboard.mock.calls.length).toBeGreaterThan(reads);
+      expect(items.mock.calls.length).toBeGreaterThan(pages);
+      expect(screen.queryByRole('textbox', { name: 'Audience' })).toBeNull();
+    });
+    expect(await screen.findByText(unknownOutcome.answers)).toBeVisible();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    expect(screen.queryByText(/Answers submitted|Decision recorded/i)).toBeNull();
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+    await leaveChange(user);
+    expect(screen.queryByText(unknownOutcome.answers)).toBeNull();
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true);
+    expect(answer).toHaveBeenCalledOnce();
+  });
+
   it('keeps an unanswered approval actionable after its raising Turn ends', async () => {
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
@@ -2160,7 +2345,7 @@ describe('chat thread (boards 02/03)', () => {
   });
 
   it('shows pending approval and retries a failed decision with the same request identity', async () => {
-    const pending = createDeferred<unknown>();
+    const pending = deferred<unknown>();
     const respondApproval = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValue({});
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
@@ -2196,16 +2381,17 @@ describe('chat thread (boards 02/03)', () => {
     await userEvent.click(await screen.findByRole('button', { name: 'Confirm approval' }));
     expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
     expect(screen.getByText('Approving…')).toBeInTheDocument();
-    pending.reject(new Error('request failed'));
-    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't submit this decision.");
-    await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    const first = structuredClone(respondApproval.mock.calls[0]);
+    pending.reject(new TypeError('Response lost'));
+    expect(await screen.findByText(unknownOutcome.approval)).toBeVisible();
+    await repeatChange(userEvent);
     await waitFor(() => expect(respondApproval).toHaveBeenCalledTimes(2));
     expect(respondApproval.mock.calls[0]?.[0].requestId).toEqual(expect.any(String));
-    expect(respondApproval.mock.calls[1]).toEqual(respondApproval.mock.calls[0]);
+    expect(respondApproval.mock.calls[1]).toEqual(first);
   });
 
   it('waits for authoritative task status before exposing approval actions', async () => {
-    const dashboard = createDeferred<Pick<ThreadDashboardResponse, 'turns' | 'pendingRequests'>>();
+    const dashboard = deferred<Pick<ThreadDashboardResponse, 'turns' | 'pendingRequests'>>();
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
@@ -2362,7 +2548,6 @@ describe('chat thread (boards 02/03)', () => {
   });
 
   it('renders every non-secret Gate question and submits one complete answer map', async () => {
-    localStorage.setItem('openkit.timeline.lens', 'full');
     const user = userEvent.setup();
     const answerUserInput = vi.fn().mockResolvedValue({
       requestId: 'uir1',
@@ -2497,7 +2682,7 @@ describe('chat thread (boards 02/03)', () => {
 
   it('keeps Gate answers pending, exposes failure, and retries the same complete map', async () => {
     const user = userEvent.setup();
-    const pending = createDeferred<unknown>();
+    const pending = deferred<unknown>();
     const answerUserInput = vi.fn().mockReturnValueOnce(pending.promise).mockResolvedValueOnce({
       requestId: 'uir1',
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
@@ -2536,11 +2721,14 @@ describe('chat thread (boards 02/03)', () => {
     await user.click(screen.getByRole('radio', { name: 'Concise' }));
     await user.click(screen.getByRole('button', { name: 'Submit answers' }));
     expect(screen.getByRole('button', { name: 'Submitting answers' })).toBeDisabled();
-    pending.reject(new Error('answer rejected'));
-    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't submit answers.");
-    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    const first = structuredClone(answerUserInput.mock.calls[0]);
+    expect(first[0]).toMatchObject({ userInputRequestId: 'uir1', requestId: expect.any(String) });
+    expect(first[0].requestId).not.toBe(first[0].userInputRequestId);
+    pending.reject(new TypeError('Response lost'));
+    expect(await screen.findByText(unknownOutcome.answers)).toBeVisible();
+    await repeatChange(user);
     await waitFor(() => expect(answerUserInput).toHaveBeenCalledTimes(2));
-    expect(answerUserInput.mock.calls[1]).toEqual(answerUserInput.mock.calls[0]);
+    expect(answerUserInput.mock.calls[1]).toEqual(first);
   });
 
   it('correlates an answered request with its response on a later Turn', async () => {
@@ -2879,21 +3067,22 @@ describe('thread lifecycle and attribution (S7)', () => {
     }
   );
 
-  it('keeps the authoritative title through a failed rename and adopts the retry result', async () => {
+  it('keeps the current title until a new Save confirms the name after an unanswered rename', async () => {
     const user = userEvent.setup();
-    const firstRename = createDeferred<typeof THREAD>();
+    const firstRename = deferred<typeof THREAD>();
     const updateThread = vi
       .fn()
       .mockReturnValueOnce(firstRename.promise)
       .mockResolvedValueOnce({ ...THREAD, name: 'Market map' });
-    const client = makeClient({ 'thread.update': updateThread });
+    const read = vi.fn().mockResolvedValue(THREAD);
+    const client = makeClient({ 'thread.update': updateThread, 'thread.read': read });
 
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       client
     );
 
-    await user.click(await screen.findByRole('button', { name: 'Rename thread' }));
+    await chooseFromMore(user, 'Rename thread');
     const name = screen.getByRole('textbox', { name: 'Thread name' });
     await user.clear(name);
     await user.type(name, 'Market map');
@@ -2904,34 +3093,45 @@ describe('thread lifecycle and attribution (S7)', () => {
         workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
         threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
         name: 'Market map',
+        requestId: expect.any(String),
       })
     );
     expect(screen.getByRole('heading', { name: 'Competitive teardown' })).toBeInTheDocument();
 
-    firstRename.reject(new Error('rename rejected'));
-    expect(await screen.findByRole('alert')).toBeInTheDocument();
-    expect(screen.getByRole('heading', { name: 'Competitive teardown' })).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    const original = updateThread.mock.calls[0][0].requestId;
+    firstRename.reject(new TypeError('Response lost'));
+    await screen.findByText(unknownOutcome.rename);
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    const reads = read.mock.calls.length;
+    await lookAgain(user);
+    await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(reads));
+    expect(screen.getByRole('heading', { name: 'Competitive teardown' })).toBeVisible();
+    expect(updateThread).toHaveBeenCalledTimes(1);
+    await leaveChange(user);
+    await saveNewName(user, 'Market map');
     expect(await screen.findByRole('heading', { name: 'Market map' })).toBeInTheDocument();
     expect(updateThread).toHaveBeenCalledTimes(2);
+    expect(updateThread.mock.calls[1][0]).toMatchObject({
+      name: 'Market map',
+      requestId: expect.any(String),
+    });
+    expect(updateThread.mock.calls[1][0].requestId).not.toBe(original);
   });
 
-  it('returns focus to Rename thread when the rename bar is cancelled', async () => {
+  it('returns focus to More when the rename bar is cancelled', async () => {
     const user = userEvent.setup();
     renderApp(
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient()
     );
-    const rename = await screen.findByRole('button', { name: 'Rename thread' });
-    await user.click(rename);
+    await chooseFromMore(user, 'Rename thread');
     await user.click(screen.getByRole('button', { name: 'Cancel' }));
-    expect(rename).toHaveFocus();
+    await waitFor(() => expect(screen.getByRole('button', { name: 'More' })).toHaveFocus());
   });
 
   it('does not project an archive until Core returns the archived thread', async () => {
     const user = userEvent.setup();
-    const archiveResult = createDeferred<typeof THREAD>();
+    const archiveResult = deferred<typeof THREAD>();
     const archiveThread = vi.fn().mockReturnValue(archiveResult.promise);
     const client = makeClient({ 'thread.archive': archiveThread });
 
@@ -2940,8 +3140,9 @@ describe('thread lifecycle and attribution (S7)', () => {
       client
     );
 
-    await user.click(await screen.findByRole('button', { name: 'Archive thread' }));
+    await chooseFromMore(user, 'Archive thread');
     expect(archiveThread).toHaveBeenCalledWith({
+      requestId: expect.any(String),
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
     });
@@ -2951,9 +3152,47 @@ describe('thread lifecycle and attribution (S7)', () => {
     expect(await screen.findByText('Archived')).toBeInTheDocument();
   });
 
+  it('asks before it stops a run, and never stops a later run with the answer for an earlier one', async () => {
+    const user = userEvent.setup();
+    const interruptTurn = vi.fn().mockReturnValue(new Promise(() => {}));
+    let turn: typeof ACTIVE_TURN = ACTIVE_TURN;
+    const client = makeClient(
+      { 'turn.interrupt': interruptTurn },
+      { 'thread.dashboard': vi.fn(async () => ({ turns: [turn] })) }
+    );
+    const queryClient = renderApp(
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client
+    );
+
+    await user.click(await screen.findByRole('button', { name: 'Stop run' }));
+    const question = await screen.findByRole('dialog', { name: 'Stop this run?' });
+    expect(question).toHaveTextContent(
+      'Finished steps and their effects stay. The step in progress is cut short.'
+    );
+    await user.click(within(question).getByRole('button', { name: 'Keep running' }));
+    await waitFor(() => expect(question).not.toBeInTheDocument());
+    expect(interruptTurn).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Stop run' }));
+    expect(await screen.findByRole('dialog', { name: 'Stop this run?' })).toBeVisible();
+    turn = { ...ACTIVE_TURN, id: 'tu_00000000-0000-7da3-a7fc-80982f9b2999' };
+    await act(async () => {
+      await queryClient.invalidateQueries();
+    });
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: 'Stop this run?' })).not.toBeInTheDocument()
+    );
+    expect(interruptTurn).not.toHaveBeenCalled();
+
+    await stopTheRun(user);
+    expect(interruptTurn).toHaveBeenCalledOnce();
+    expect(interruptTurn.mock.calls[0]?.[0]).toMatchObject({ turnId: turn.id });
+  });
+
   it('does not project interruption until Core returns the interrupted turn', async () => {
     const user = userEvent.setup();
-    const interruptResult = createDeferred<Record<string, unknown>>();
+    const interruptResult = deferred<Record<string, unknown>>();
     const interruptTurn = vi.fn().mockReturnValue(interruptResult.promise);
     const subscribeTurnEvents = vi.fn().mockReturnValue({
       [Symbol.asyncIterator]() {
@@ -2989,8 +3228,9 @@ describe('thread lifecycle and attribution (S7)', () => {
       client
     );
 
-    await user.click(await screen.findByRole('button', { name: 'Stop run' }));
+    await stopTheRun(user);
     expect(interruptTurn).toHaveBeenCalledWith({
+      requestId: expect.any(String),
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
       turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
@@ -3014,7 +3254,7 @@ describe('thread lifecycle and attribution (S7)', () => {
     'keeps a pending %s command bound to its original workspace owner',
     async (command) => {
       const user = userEvent.setup();
-      const pending = createDeferred<unknown>();
+      const pending = deferred<unknown>();
       const mutation = vi.fn().mockReturnValue(pending.promise);
       const workspaceBThread = {
         ...THREAD,
@@ -3089,17 +3329,15 @@ describe('thread lifecycle and attribution (S7)', () => {
       );
 
       if (command === 'rename') {
-        await user.click(await screen.findByRole('button', { name: 'Rename thread' }));
+        await chooseFromMore(user, 'Rename thread');
         const name = screen.getByRole('textbox', { name: 'Thread name' });
         await user.clear(name);
         await user.type(name, 'Workspace A renamed');
         await user.click(screen.getByRole('button', { name: 'Save' }));
+      } else if (command === 'archive') {
+        await chooseFromMore(user, 'Archive thread');
       } else {
-        await user.click(
-          await screen.findByRole('button', {
-            name: command === 'archive' ? 'Archive thread' : 'Stop run',
-          })
-        );
+        await stopTheRun(user);
       }
 
       const expectedArgs =
@@ -3119,7 +3357,9 @@ describe('thread lifecycle and attribution (S7)', () => {
                 threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
                 turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
               };
-      await waitFor(() => expect(mutation).toHaveBeenCalledWith(expectedArgs));
+      await waitFor(() =>
+        expect(mutation).toHaveBeenCalledWith({ ...expectedArgs, requestId: expect.any(String) })
+      );
 
       await switchToThread(user, 'Market research', 'Second workspace', 'Workspace B teardown');
       expect(
@@ -3175,13 +3415,13 @@ describe('thread lifecycle and attribution (S7)', () => {
     ['interrupt', 'before'],
     ['interrupt', 'after'],
   ] as const)(
-    'keeps concurrent %s failures and retries owner-bound when B settles %s A retry',
+    'keeps each %s with its own Workspace when B settles %s the next action in A',
     async (command, workspaceBSettlement) => {
       // Null delay skips the per-keystroke timer. A loaded runner otherwise spends the 10s test
       // budget on those waits before the owner-bound retry is reached.
       const user = userEvent.setup({ delay: null });
-      const workspaceARequest = createDeferred<unknown>();
-      const workspaceBRequest = createDeferred<unknown>();
+      const workspaceARequest = deferred<unknown>();
+      const workspaceBRequest = deferred<unknown>();
       const workspaceBThread = {
         ...THREAD,
         owner: { kind: 'workspace', workspaceId: 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6' },
@@ -3216,7 +3456,7 @@ describe('thread lifecycle and attribution (S7)', () => {
                 durationMs: 3_000,
               });
       let workspaceACallCount = 0;
-      const mutation = vi.fn((input: { workspaceId: string }) => {
+      const mutation = vi.fn((input: { workspaceId: string; requestId: string }) => {
         if (input.workspaceId === 'ws_00000000-0000-7ec6-8e33-a3b1d758efc6')
           return workspaceBRequest.promise;
         workspaceACallCount += 1;
@@ -3280,17 +3520,15 @@ describe('thread lifecycle and attribution (S7)', () => {
       );
 
       if (command === 'rename') {
-        await user.click(await screen.findByRole('button', { name: 'Rename thread' }));
+        await chooseFromMore(user, 'Rename thread');
         const name = screen.getByRole('textbox', { name: 'Thread name' });
         await user.clear(name);
         await user.type(name, 'Workspace A renamed');
         await user.click(screen.getByRole('button', { name: 'Save' }));
+      } else if (command === 'archive') {
+        await chooseFromMore(user, 'Archive thread');
       } else {
-        await user.click(
-          await screen.findByRole('button', {
-            name: command === 'archive' ? 'Archive thread' : 'Stop run',
-          })
-        );
+        await stopTheRun(user);
       }
 
       const workspaceAArgs =
@@ -3310,7 +3548,10 @@ describe('thread lifecycle and attribution (S7)', () => {
                 threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
                 turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
               };
-      await waitFor(() => expect(mutation).toHaveBeenCalledWith(workspaceAArgs));
+      await waitFor(() =>
+        expect(mutation).toHaveBeenCalledWith({ ...workspaceAArgs, requestId: expect.any(String) })
+      );
+      const first = structuredClone(mutation.mock.calls[0]!);
 
       await switchToThread(user, 'Market research', 'Second workspace', 'Workspace B teardown');
       expect(
@@ -3318,17 +3559,15 @@ describe('thread lifecycle and attribution (S7)', () => {
       ).toBeInTheDocument();
 
       if (command === 'rename') {
-        await user.click(screen.getByRole('button', { name: 'Rename thread' }));
+        await chooseFromMore(user, 'Rename thread');
         const name = screen.getByRole('textbox', { name: 'Thread name' });
         await user.clear(name);
         await user.type(name, 'Workspace B renamed');
         await user.click(screen.getByRole('button', { name: 'Save' }));
+      } else if (command === 'archive') {
+        await chooseFromMore(user, 'Archive thread');
       } else {
-        await user.click(
-          screen.getByRole('button', {
-            name: command === 'archive' ? 'Archive thread' : 'Stop run',
-          })
-        );
+        await stopTheRun(user);
       }
 
       const workspaceBArgs =
@@ -3348,10 +3587,13 @@ describe('thread lifecycle and attribution (S7)', () => {
                 threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
                 turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
               };
-      await waitFor(() => expect(mutation).toHaveBeenCalledWith(workspaceBArgs));
+      await waitFor(() =>
+        expect(mutation).toHaveBeenCalledWith({ ...workspaceBArgs, requestId: expect.any(String) })
+      );
+      const second = structuredClone(mutation.mock.calls[1]!);
 
       await act(async () => {
-        workspaceARequest.reject(new Error(`workspace A ${command} rejected`));
+        workspaceARequest.reject(new TypeError('Connection lost'));
         await workspaceARequest.promise.catch(() => undefined);
       });
       if (workspaceBSettlement === 'before') {
@@ -3372,19 +3614,21 @@ describe('thread lifecycle and attribution (S7)', () => {
         await screen.findByRole('heading', { name: 'Competitive teardown' })
       ).toBeInTheDocument();
 
-      const alert = await screen.findByRole('alert');
-      expect(alert).toHaveTextContent(
-        command === 'rename'
-          ? "Couldn't rename this thread."
-          : command === 'archive'
-            ? "Couldn't archive this thread."
-            : "Couldn't stop this run."
-      );
-      await user.click(screen.getByRole('button', { name: 'Try again' }));
+      await screen.findByText(unknownOutcome[command]);
+      if (command === 'rename') {
+        expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+        await leaveChange(user);
+        await saveNewName(user, 'Workspace A renamed');
+      } else await repeatChange(user);
       await waitFor(() => expect(mutation).toHaveBeenCalledTimes(3));
-      expect(mutation).toHaveBeenNthCalledWith(1, workspaceAArgs);
-      expect(mutation).toHaveBeenNthCalledWith(2, workspaceBArgs);
-      expect(mutation).toHaveBeenNthCalledWith(3, workspaceAArgs);
+      expect(mutation.mock.calls[0]).toEqual(first);
+      expect(mutation.mock.calls[1]).toEqual(second);
+      if (command === 'rename') {
+        expect(mutation.mock.calls[2]).toEqual([
+          { ...workspaceAArgs, requestId: expect.any(String) },
+        ]);
+        expect(mutation.mock.calls[2]![0].requestId).not.toBe(first[0].requestId);
+      } else expect(mutation.mock.calls[2]).toEqual(first);
       await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
 
       if (command === 'rename') {
@@ -3398,12 +3642,13 @@ describe('thread lifecycle and attribution (S7)', () => {
       if (workspaceBSettlement === 'after') {
         await switchToThread(user, 'Market research', 'Second workspace', 'Workspace B teardown');
         expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-        if (command !== 'rename') {
-          expect(
-            await screen.findByRole('button', {
-              name: command === 'archive' ? 'Archive thread' : 'Stop run',
-            })
-          ).toBeDisabled();
+        if (command === 'archive') {
+          await user.click(await screen.findByRole('button', { name: 'More' }));
+          const archive = await screen.findByRole('menuitem', { name: 'Archive thread' });
+          expect(archive).toHaveAttribute('aria-disabled', 'true');
+          await user.keyboard('{Escape}');
+        } else if (command === 'interrupt') {
+          expect(await screen.findByRole('button', { name: 'Stop run' })).toBeDisabled();
         }
 
         await act(async () => {
@@ -3421,12 +3666,13 @@ describe('thread lifecycle and attribution (S7)', () => {
     }
   );
 
-  it('does not attach a rejected interrupt history to a newer active turn', async () => {
+  it('does not attach an unanswered stop to a newer active turn', async () => {
+    advanceAccountGeneration();
     const user = userEvent.setup();
-    const secondInterrupt = createDeferred<unknown>();
+    const secondInterrupt = deferred<unknown>();
     const interruptTurn = vi
       .fn()
-      .mockRejectedValueOnce(new Error('t1 interrupt rejected'))
+      .mockRejectedValueOnce(new TypeError('Failed to fetch'))
       .mockReturnValueOnce(secondInterrupt.promise);
     const secondActiveTurn = TurnSchema.parse({
       ...ACTIVE_TURN,
@@ -3438,27 +3684,14 @@ describe('thread lifecycle and attribution (S7)', () => {
         return { next: vi.fn().mockResolvedValue({ value: undefined, done: true }) };
       },
     });
+    let nextRun = false;
     const client = makeClient(
       { 'turn.interrupt': interruptTurn, subscribeTurnEvents },
       {
-        'thread.dashboard': vi.fn().mockResolvedValue({
-          pendingRequests: [
-            {
-              requestId: 'ap1',
-              canRespond: true,
-              approvalEffect: {
-                status: 'available',
-                summary: 'Summary: Approval',
-                detail: '{"effect":{"amount":5}}',
-              },
-              state: 'pending',
-              resolution: null,
-              ending: null,
-              disposition: null,
-            },
-          ],
-          turns: [ACTIVE_TURN],
-        }),
+        'thread.dashboard': vi.fn(async () => ({
+          turns: nextRun ? [COMPLETED_TURN, secondActiveTurn] : [ACTIVE_TURN],
+          pendingRequests: [],
+        })),
       }
     );
     const queryClient = renderApp(
@@ -3466,34 +3699,42 @@ describe('thread lifecycle and attribution (S7)', () => {
       client
     );
 
-    await user.click(await screen.findByRole('button', { name: 'Stop run' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent("Couldn't stop this run.");
+    await stopTheRun(user);
+    expect(await screen.findByRole('alert')).toHaveTextContent(unknownOutcome.interrupt);
     expect(interruptTurn).toHaveBeenNthCalledWith(1, {
+      requestId: expect.any(String),
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
       turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
     });
+    const firstId = interruptTurn.mock.calls[0]?.[0].requestId;
 
-    act(() =>
-      queryClient.setQueryData(
-        chatKeys.dashboard(
-          'ws_00000000-0000-7b10-9af8-12fd37a880e0',
-          'th_00000000-0000-70a0-9cde-4561f64881c6'
-        ),
-        {
-          turns: [COMPLETED_TURN, secondActiveTurn],
-        }
-      )
-    );
-
-    await waitFor(() => expect(screen.queryByRole('alert')).not.toBeInTheDocument());
+    nextRun = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({
+        queryKey: chatKeys.dashboard(THREAD.owner.workspaceId, THREAD.id),
+      });
+    });
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Stop run' })).toBeEnabled());
+    expect(screen.getByRole('alert')).toHaveTextContent(unknownOutcome.interrupt);
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
     expect(screen.queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Stop run' }));
+    await stopTheRun(user);
     expect(interruptTurn).toHaveBeenNthCalledWith(2, {
+      requestId: expect.any(String),
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
       turnId: 'tu_00000000-0000-7229-8099-120c4bdc703e',
     });
+    expect(interruptTurn.mock.calls[1]?.[0].requestId).not.toBe(firstId);
+    expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(false);
+    await leaveChange(user);
+    expect(screen.queryByText(unknownOutcome.interrupt)).toBeNull();
+    await act(async () => secondInterrupt.resolve({}));
+    await waitFor(() =>
+      expect(window.dispatchEvent(new Event('beforeunload', { cancelable: true }))).toBe(true)
+    );
+    expect(interruptTurn).toHaveBeenCalledTimes(2);
   });
 
   it('never submits a rename draft to a newly selected workspace owner', async () => {
@@ -3520,7 +3761,7 @@ describe('thread lifecycle and attribution (S7)', () => {
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       client
     );
-    await user.click(await screen.findByRole('button', { name: 'Rename thread' }));
+    await chooseFromMore(user, 'Rename thread');
     const name = screen.getByRole('textbox', { name: 'Thread name' });
     await user.clear(name);
     await user.type(name, 'Workspace A draft');
@@ -3540,11 +3781,35 @@ describe('thread lifecycle and attribution (S7)', () => {
     expect(updateThread).not.toHaveBeenCalled();
   });
 
-  it('keeps the active thread visible and retries the exact rejected archive command', async () => {
+  it('keeps the Thread active and offers no repeat after a refused archive', async () => {
     const user = userEvent.setup();
     const archiveThread = vi
       .fn()
-      .mockRejectedValueOnce(new Error('archive rejected'))
+      .mockRejectedValue(
+        await coreFailure(403, 'workspace_access_denied', 'Workspace access denied.')
+      );
+    const client = makeClient({ 'thread.archive': archiveThread });
+
+    renderApp(
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client
+    );
+    await chooseFromMore(user, 'Archive thread');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Workspace access denied.');
+    expect(screen.getByRole('heading', { name: 'Competitive teardown' })).toBeInTheDocument();
+    expect(screen.queryByText('Archived')).not.toBeInTheDocument();
+
+    expect(screen.queryByRole('button', { name: 'Try again' })).toBeNull();
+    expect(archiveThread).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the active thread visible and retries the exact unanswered archive command', async () => {
+    const user = userEvent.setup();
+    const archiveThread = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError('Connection lost'))
       .mockResolvedValueOnce({ ...THREAD, status: 'archived' });
     const client = makeClient({ 'thread.archive': archiveThread });
 
@@ -3552,27 +3817,30 @@ describe('thread lifecycle and attribution (S7)', () => {
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       client
     );
-    await user.click(await screen.findByRole('button', { name: 'Archive thread' }));
+    await chooseFromMore(user, 'Archive thread');
 
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent("Couldn't archive this thread.");
+    expect(alert).toHaveTextContent(unknownOutcome.archive);
     expect(screen.getByRole('heading', { name: 'Competitive teardown' })).toBeInTheDocument();
     expect(screen.queryByText('Archived')).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    await user.click(screen.getByRole('button', { name: 'More' }));
+    expect(await screen.findByRole('menuitem', { name: 'Rename thread' })).toBeEnabled();
+    await user.keyboard('{Escape}');
+
+    const first = structuredClone(archiveThread.mock.calls[0]);
+    await repeatChange(user);
     await waitFor(() => expect(archiveThread).toHaveBeenCalledTimes(2));
     expect(archiveThread).toHaveBeenNthCalledWith(1, {
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
+      requestId: expect.any(String),
     });
-    expect(archiveThread).toHaveBeenNthCalledWith(2, {
-      workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
-      threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
-    });
+    expect(archiveThread.mock.calls[1]).toEqual(first);
     expect(await screen.findByText('Archived')).toBeInTheDocument();
   });
 
-  it('keeps the running turn visible and retries the exact rejected interrupt command', async () => {
+  it('keeps the running Turn visible and repeats the exact unanswered interrupt command', async () => {
     const user = userEvent.setup();
     const interruptedTurn = TurnSchema.parse({
       ...ACTIVE_TURN,
@@ -3582,7 +3850,7 @@ describe('thread lifecycle and attribution (S7)', () => {
     });
     const interruptTurn = vi
       .fn()
-      .mockRejectedValueOnce(new Error('interrupt rejected'))
+      .mockRejectedValueOnce(new TypeError('Response lost'))
       .mockResolvedValueOnce(interruptedTurn);
     const subscribeTurnEvents = vi.fn().mockReturnValue({
       [Symbol.asyncIterator]() {
@@ -3617,22 +3885,24 @@ describe('thread lifecycle and attribution (S7)', () => {
       '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       client
     );
-    await user.click(await screen.findByRole('button', { name: 'Stop run' }));
+    await stopTheRun(user);
 
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent("Couldn't stop this run.");
+    expect(alert).toHaveTextContent(unknownOutcome.interrupt);
     expect(screen.getByRole('button', { name: 'Stop run' })).toBeInTheDocument();
     expect(screen.queryByText('Interrupted')).not.toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: 'Try again' }));
+    const first = structuredClone(interruptTurn.mock.calls[0]);
+    await repeatChange(user);
     await waitFor(() => expect(interruptTurn).toHaveBeenCalledTimes(2));
     const args = {
       workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
       threadId: 'th_00000000-0000-70a0-9cde-4561f64881c6',
       turnId: 'tu_00000000-0000-7da3-a7fc-80982f9b215e',
+      requestId: expect.any(String),
     };
     expect(interruptTurn).toHaveBeenNthCalledWith(1, args);
-    expect(interruptTurn).toHaveBeenNthCalledWith(2, args);
+    expect(interruptTurn.mock.calls[1]).toEqual(first);
     expect(await screen.findByText('Interrupted')).toBeInTheDocument();
   });
 
@@ -3659,11 +3929,12 @@ describe('thread lifecycle and attribution (S7)', () => {
         client
       );
 
-      await screen.findByRole('button', { name: 'Inspect' });
-      const work = document.querySelector('[data-timeline-lens="work"]');
-      expect(work?.textContent ?? '').not.toContain(actorId);
-      await user.click(screen.getByRole('button', { name: 'Inspect' }));
-      const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+      await screen.findByRole('button', { name: 'Details' });
+      const work = document.querySelector('[data-timeline-scroll]');
+      expect(work).not.toBeNull();
+      expect(work?.textContent).not.toContain(actorId);
+      await user.click(screen.getByRole('button', { name: 'Details' }));
+      const inspector = await screen.findByRole('complementary', { name: 'Run details' });
       expect(within(inspector).getByText(actorId)).toBeInTheDocument();
       expect(setupDiagnosticsOperation).not.toHaveBeenCalled();
     }
@@ -3719,46 +3990,6 @@ describe('thread lifecycle and attribution (S7)', () => {
     expect(screen.getByText(/usr_00000000-0000-7580-8c3b-db9da7a361ae/)).toBeInTheDocument();
   });
 
-  it('renders the exact active-turn trigger actor from the typed dashboard projection', async () => {
-    const setupDiagnosticsOperation = vi.fn().mockRejectedValue(new Error('must not be called'));
-    const subscribeTurnEvents = vi.fn().mockReturnValue({
-      [Symbol.asyncIterator]() {
-        return { next: vi.fn().mockResolvedValue({ value: undefined, done: true }) };
-      },
-    });
-    const client = makeClient(
-      {
-        'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
-        subscribeTurnEvents,
-      },
-      {
-        'thread.dashboard': vi.fn().mockResolvedValue({
-          turns: [
-            TurnSchema.parse({
-              ...ACTIVE_TURN,
-              triggerActor: {
-                kind: 'automation',
-                id: 'auto_00000000-0000-77df-8c37-4f4fdb2227b8',
-                responsibleUserId: 'usr_00000000-0000-7968-a053-ad9e71464afe',
-              },
-            }),
-          ],
-        }),
-        'diagnostics.setup': setupDiagnosticsOperation,
-      }
-    );
-
-    renderApp(
-      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
-    );
-
-    expect(
-      await screen.findByText(/auto_00000000-0000-77df-8c37-4f4fdb2227b8/)
-    ).toBeInTheDocument();
-    expect(setupDiagnosticsOperation).not.toHaveBeenCalled();
-  });
-
   it.each([
     {
       label: 'matching viewer',
@@ -3773,8 +4004,18 @@ describe('thread lifecycle and attribution (S7)', () => {
         id: 'auto_00000000-0000-768a-8658-44c33d82c1f5',
         responsibleUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
       },
-      expected: 'Triggered by auto_00000000-0000-768a-8658-44c33d82c1f5',
-      unexpected: ['Administrator', '(You)'],
+      expected: 'Triggered by Automation',
+      unexpected: ['auto_00000000-0000-768a-8658-44c33d82c1f5', 'Administrator', '\\(You\\)'],
+    },
+    {
+      label: 'automation with a name',
+      triggerActor: {
+        kind: 'automation' as const,
+        id: 'auto_00000000-0000-77df-8c37-4f4fdb2227b8',
+        responsibleUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
+      },
+      expected: 'Triggered by Nightly check',
+      unexpected: ['auto_00000000-0000-77df-8c37-4f4fdb2227b8', '\\(You\\)'],
     },
     {
       label: 'Goal Coordinator handing off a Goal Task',
@@ -3784,10 +4025,10 @@ describe('thread lifecycle and attribution (S7)', () => {
         responsibleUserId: 'usr_00000000-0000-768a-8658-44c33d82c1f5',
       },
       expected: 'Triggered by Coordinator',
-      unexpected: ['goal-coordinator', '(You)'],
+      unexpected: ['goal-coordinator', '\\(You\\)'],
     },
   ])(
-    'resolves the running Task trigger for a $label without borrowing another kind',
+    'tells in the details of the run who triggered it ($label), without borrowing another kind',
     async ({ triggerActor, expected, unexpected }) => {
       const subscribeTurnEvents = vi.fn().mockReturnValue({
         [Symbol.asyncIterator]() {
@@ -3822,6 +4063,11 @@ describe('thread lifecycle and attribution (S7)', () => {
                 id: 'goal-coordinator',
                 displayName: 'Coordinator',
               },
+              {
+                kind: 'automation',
+                id: 'auto_00000000-0000-77df-8c37-4f4fdb2227b8',
+                displayName: 'Nightly check',
+              },
             ],
             turns: [TurnSchema.parse({ ...ACTIVE_TURN, triggerActor })],
           }),
@@ -3829,11 +4075,17 @@ describe('thread lifecycle and attribution (S7)', () => {
       );
 
       renderApp(
-        '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-        client
+        '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+        client,
+        undefined,
+        threadRouteState('task')
       );
 
-      expect(await screen.findByText(expected)).toBeInTheDocument();
+      const user = userEvent.setup();
+      await user.click(await screen.findByRole('button', { name: 'More' }));
+      expect(
+        await screen.findByRole('menuitem', { name: 'Details of the run' })
+      ).toHaveAccessibleDescription(expected);
       for (const value of unexpected) {
         expect(screen.queryByText(new RegExp(value))).not.toBeInTheDocument();
       }
@@ -4103,7 +4355,7 @@ describe('live turn subscription (S6)', () => {
   });
 
   it('projects authoritative turn completion into active controls', async () => {
-    const completion = createDeferred<void>();
+    const completion = deferred<void>();
     async function* stream() {
       await completion.promise;
       yield turnStreamEvent(1, 'turn.completed', {
@@ -4170,8 +4422,8 @@ describe('live turn subscription (S6)', () => {
   ] as const)(
     'projects an authoritative %s Turn without touching the items cache',
     async (status, stopReason) => {
-      const release = createDeferred<void>();
-      const processed = createDeferred<void>();
+      const release = deferred<void>();
+      const processed = deferred<void>();
       const terminalTurn = TurnSchema.parse({ ...COMPLETED_TURN, status });
       async function* stream() {
         await release.promise;
@@ -4990,7 +5242,7 @@ describe('open thread external activity', () => {
           ],
         })
       );
-      const completion = createDeferred<void>();
+      const completion = deferred<void>();
       async function* stream() {
         await completion.promise;
         yield turnStreamEvent(1, 'turn.completed', {
@@ -5028,14 +5280,16 @@ describe('open thread external activity', () => {
         vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
       }
       renderApp(
-        '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+        '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
         makeClient(
           {
             'thread.items': vi.fn(async () => ({ items: ITEMS, nextCursor: null })),
             subscribeTurnEvents,
           },
           { 'conversation.targets': getConversationTargets, 'thread.dashboard': getThreadDashboard }
-        )
+        ),
+        undefined,
+        threadRouteState('task')
       );
       await user.click(await screen.findByRole('button', { name: /Conversation agent/ }));
       expect(await screen.findByRole('option', { name: /Current Worker/ })).toHaveAttribute(
@@ -5110,7 +5364,6 @@ describe('open thread external activity', () => {
   )(
     'says that the state cannot be read after a $status refresh with Items=$hasItems until retry succeeds',
     async ({ status, hasItems }) => {
-      localStorage.setItem('openkit.timeline.lens', 'full');
       const user = userEvent.setup();
       const initialDashboard = {
         pendingRequests: [
@@ -5183,7 +5436,7 @@ describe('open thread external activity', () => {
         expect(screen.queryByRole('button', { name: 'Approve' })).not.toBeInTheDocument();
       }
 
-      const recovery = createDeferred<typeof initialDashboard>();
+      const recovery = deferred<typeof initialDashboard>();
       getThreadDashboard.mockImplementation(() => recovery.promise);
       await user.click(screen.getByRole('button', { name: 'Try again' }));
       await waitFor(() =>
@@ -5255,7 +5508,7 @@ describe('open thread external activity', () => {
       taskInputs: verified ? [{ itemId: item.id, objective }] : [],
     }));
     const listThreadItems = vi.fn(async () => ({ items: [item], nextCursor: null }));
-    const completed = createDeferred<void>();
+    const completed = deferred<void>();
     async function* stream() {
       await completed.promise;
       yield turnStreamEvent(1, 'turn.completed', {
@@ -5266,11 +5519,13 @@ describe('open thread external activity', () => {
     }
     const subscribeTurnEvents = vi.fn().mockReturnValue(stream());
     const queryClient = renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         { 'thread.items': listThreadItems, subscribeTurnEvents },
         { 'thread.dashboard': getThreadDashboard }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
     expect(await screen.findByRole('button', { name: 'Stop run' })).toBeInTheDocument();
     expect(screen.getByText('raw-input')).toBeVisible();
@@ -5296,7 +5551,7 @@ describe('open thread external activity', () => {
     ).toBe(true);
     expect(screen.getByRole('button', { name: 'Stop run' })).toBeInTheDocument();
 
-    const late = createDeferred<Awaited<ReturnType<typeof getThreadDashboard>>>();
+    const late = deferred<Awaited<ReturnType<typeof getThreadDashboard>>>();
     getThreadDashboard.mockImplementationOnce(() => late.promise);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000);
@@ -5457,7 +5712,6 @@ describe('open thread external activity', () => {
       makeClient({ 'thread.items': listThreadItems }, { 'thread.dashboard': getThreadDashboard })
     );
     await user.click(await screen.findByRole('button', { name: 'Load earlier' }));
-    await user.click(await screen.findByRole('button', { name: 'Earlier notes (1)' }));
     expect(await screen.findByText('EARLIER_PAGE_GROK')).toBeInTheDocument();
     expect(screen.getByText('On it — gathering the details.')).toBeInTheDocument();
     const scroller = screen.getByText('EARLIER_PAGE_GROK').closest('.overflow-y-auto');
@@ -5605,8 +5859,10 @@ describe('task thread (board 04)', () => {
       'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
     });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     expect(await screen.findByRole('img', { name: 'Task' })).toBeInTheDocument();
     expect(await screen.findByText('Approve $5 spend')).toBeInTheDocument();
@@ -5632,8 +5888,10 @@ describe('task thread (board 04)', () => {
     );
 
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Ship the fix');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
@@ -5666,7 +5924,7 @@ describe('task thread (board 04)', () => {
       text: INITIATING_REQUEST_TEXT,
     });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         { 'thread.items': vi.fn().mockResolvedValue({ items: [item], nextCursor: null }) },
         {
@@ -5685,7 +5943,9 @@ describe('task thread (board 04)', () => {
             taskInputs: [{ itemId: item.id, objective: INITIATING_OBJECTIVE }],
           }),
         }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
 
     const article = await screen.findByRole('article', {
@@ -5693,8 +5953,8 @@ describe('task thread (board 04)', () => {
     });
     expect(within(article).getByText(INITIATING_OBJECTIVE)).toBeVisible();
     expect(within(article).queryByText(INITIATING_REQUEST_TEXT)).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Inspect' }));
-    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+    await user.click(screen.getByRole('button', { name: 'Details' }));
+    const inspector = await screen.findByRole('complementary', { name: 'Run details' });
     const preview = [...inspector.querySelectorAll('pre')].find(
       (node) => node.textContent === INITIATING_REQUEST_TEXT
     );
@@ -5715,7 +5975,7 @@ describe('task thread (board 04)', () => {
       text: '{"schemaVersion":1,"objective":"leave-verbatim"}',
     });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         {
           'thread.items': vi
@@ -5743,7 +6003,9 @@ describe('task thread (board 04)', () => {
             ],
           }),
         }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
 
     const self = await screen.findByRole('article', {
@@ -5822,7 +6084,7 @@ describe('task thread (board 04)', () => {
       text: `${INITIATING_REQUEST_TEXT}\n`,
     });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         {
           'thread.items': vi
@@ -5849,7 +6111,9 @@ describe('task thread (board 04)', () => {
             ],
           }),
         }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
 
     const self = await screen.findByRole('article', {
@@ -5861,8 +6125,8 @@ describe('task thread (board 04)', () => {
     expect(within(self).getByText(INITIATING_OBJECTIVE)).toBeVisible();
     expect(within(agent).getByText(INITIATING_OBJECTIVE)).toBeVisible();
     expect(within(self).queryByText(INITIATING_REQUEST_TEXT)).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'Inspect' }));
-    const inspector = await screen.findByRole('complementary', { name: 'Inspector' });
+    await user.click(screen.getByRole('button', { name: 'Details' }));
+    const inspector = await screen.findByRole('complementary', { name: 'Run details' });
     const bodies = [...inspector.querySelectorAll('pre')].map((node) => node.textContent);
     expect(bodies).toContain(INITIATING_REQUEST_TEXT);
     expect(bodies).toContain(`${INITIATING_REQUEST_TEXT}\n`);
@@ -5926,7 +6190,7 @@ describe('mode entry and feedback (S8)', () => {
 
   it('refreshes only the submitted composer owner after a workspace switch', async () => {
     const user = userEvent.setup();
-    const started = createDeferred<typeof CHAT_MODE_RESPONSE>();
+    const started = deferred<typeof CHAT_MODE_RESPONSE>();
     const submitConversation = vi.fn().mockReturnValue(started.promise);
     const workspaceBThread = {
       ...THREAD,
@@ -6111,8 +6375,8 @@ describe('conversation artifact inspection', () => {
         }),
       })
     );
-    await user.click(await screen.findByRole('button', { name: 'Inspect' }));
-    const panel = await screen.findByRole('complementary', { name: 'Inspector' });
+    await user.click(await screen.findByRole('button', { name: 'Details' }));
+    const panel = await screen.findByRole('complementary', { name: 'Run details' });
     expect(await within(panel).findByText('Saved output · Version 1')).toBeInTheDocument();
     expect(within(panel).getAllByText('Saved output · Version 1')).toHaveLength(1);
     expect(within(panel).getAllByText('Saved output · Version 2')).toHaveLength(1);
@@ -6147,9 +6411,9 @@ describe('conversation artifact inspection', () => {
     });
     expect(within(dialog).getByText('Version 1')).toBeInTheDocument();
     await user.click(within(dialog).getByRole('button', { name: 'Close' }));
-    await user.click(screen.getByRole('button', { name: 'Inspect' }));
+    await user.click(screen.getByRole('button', { name: 'Details' }));
     await user.click(
-      within(screen.getByRole('complementary', { name: 'Inspector' })).getByRole('button', {
+      within(screen.getByRole('complementary', { name: 'Run details' })).getByRole('button', {
         name: 'View content',
       })
     );
@@ -6477,20 +6741,20 @@ it('closes the inspector from inside and returns focus to its toggle', async () 
       'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
     })
   );
-  const toggle = await screen.findByRole('button', { name: 'Inspect' });
+  const toggle = await screen.findByRole('button', { name: 'Details' });
   await user.click(toggle);
-  const panel = await screen.findByRole('complementary', { name: 'Inspector' });
+  const panel = await screen.findByRole('complementary', { name: 'Run details' });
   expect(panel).toHaveClass('w-full', '@min-[47rem]/thread:w-60');
-  const close = within(panel).getByRole('button', { name: 'Close inspector' });
+  const close = within(panel).getByRole('button', { name: 'Close run details' });
   expect(close).toHaveClass('ok-action-icon');
   close.focus();
-  expect(screen.queryByRole('tooltip', { name: 'Close inspector' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('tooltip', { name: 'Close run details' })).not.toBeInTheDocument();
   await user.click(close);
-  expect(screen.queryByRole('complementary', { name: 'Inspector' })).not.toBeInTheDocument();
+  expect(screen.queryByRole('complementary', { name: 'Run details' })).not.toBeInTheDocument();
   expect(toggle).toHaveFocus();
   expect(toggle).toHaveAttribute('aria-expanded', 'false');
   await user.click(toggle);
-  expect(screen.getByRole('complementary', { name: 'Inspector' })).toBeInTheDocument();
+  expect(screen.getByRole('complementary', { name: 'Run details' })).toBeInTheDocument();
   expect(toggle).toHaveAttribute('aria-expanded', 'true');
 });
 
@@ -6596,8 +6860,10 @@ describe('Worker environment Advanced choice', () => {
       }
     );
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Fresh worker');
@@ -6647,7 +6913,7 @@ describe('Worker environment Advanced choice', () => {
       nextCursor: null,
     });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         {
           'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
@@ -6657,7 +6923,9 @@ describe('Worker environment Advanced choice', () => {
           'worker-environment.list': listWorkerEnvironments,
           'worker-environment.select': selectWorkerEnvironment,
         }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
@@ -6715,8 +6983,10 @@ describe('Worker environment Advanced choice', () => {
       }
     );
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await chooseRetainedEnvironment(user);
@@ -6776,7 +7046,7 @@ describe('Worker environment Advanced choice', () => {
       .fn()
       .mockResolvedValue({ items: [WORKER_ENVIRONMENT], nextCursor: null });
     const selectWorkerEnvironment = vi.fn();
-    const submitConversation = vi.fn().mockRejectedValue(new Error('chat_mode_unavailable'));
+    const submitConversation = vi.fn().mockRejectedValue(new TypeError('Connection lost'));
     const client = makeClient(
       {
         'thread.create': createThread,
@@ -6797,8 +7067,10 @@ describe('Worker environment Advanced choice', () => {
       }
     );
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-75c2-bada-0a01c17d153e',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-75c2-bada-0a01c17d153e',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
@@ -6820,18 +7092,21 @@ describe('Worker environment Advanced choice', () => {
     const input = await screen.findByRole('textbox', { name: 'Message' });
     await user.type(input, 'Starter reuse');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
-    expect(await screen.findByText("Couldn't send that message. Try again.")).toBeInTheDocument();
-    await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText(unknownOutcome.message)).toBeInTheDocument();
     expect(createThread).not.toHaveBeenCalled();
     expect(selectWorkerEnvironment).toHaveBeenCalledTimes(1);
-    const submitted = submitConversation.mock.calls[0]?.[0] as { requestId: string };
     expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Starter reuse');
-    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(submitConversation).toHaveBeenCalledTimes(1);
+    const original = structuredClone(submitConversation.mock.calls[0]);
+    expect(original[0].requestId).toEqual(expect.any(String));
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeDisabled();
+    await repeatChange(user);
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(2));
+    expect(submitConversation.mock.calls[1]).toEqual(original);
     expect(submitConversation.mock.calls[1]?.[0]).toMatchObject({
       input: 'Starter reuse',
       artifactRefs: [{ artifactId: 'ar_00000000-0000-7fcd-91a3-6acf6c2aee4e', artifactVersion: 2 }],
-      requestId: submitted.requestId,
+      requestId: original[0].requestId,
       targetRef: 'new-task-worker',
       workerStorageChoice: {
         expectedRevision: 4,
@@ -6840,14 +7115,13 @@ describe('Worker environment Advanced choice', () => {
         storageRef: WORKER_STORAGE_REF,
       },
     });
-    expect(submitConversation.mock.calls[1]).toEqual(submitConversation.mock.calls[0]);
     expect(createThread).not.toHaveBeenCalled();
     expect(selectWorkerEnvironment).toHaveBeenCalledTimes(1);
   });
 
   it.each([
-    '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-75c2-bada-0a01c17d153e',
-    '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+    '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-75c2-bada-0a01c17d153e',
+    '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
   ])(
     'starts a fresh request only on explicit Send from %s after definitive Chat cancellation and retries that identity after transport uncertainty',
     async (path) => {
@@ -6855,18 +7129,10 @@ describe('Worker environment Advanced choice', () => {
       const threadId = path.endsWith('th_00000000-0000-75c2-bada-0a01c17d153e')
         ? 'th_00000000-0000-75c2-bada-0a01c17d153e'
         : 'th_00000000-0000-70a0-9cde-4561f64881c6';
-      const originalId = '00000000-0000-4000-8000-000000000911';
-      const freshId = '00000000-0000-4000-8000-000000000912';
-      const randomUUID = vi
-        .spyOn(crypto, 'randomUUID')
-        .mockReturnValueOnce(originalId)
-        .mockReturnValueOnce(freshId)
-        .mockReturnValue('00000000-0000-4000-8000-000000000913');
-      onTestFinished(() => randomUUID.mockRestore());
       const submitConversation = vi
         .fn()
         .mockRejectedValueOnce(
-          new ApiCallError(499, 'Private cancellation detail', { code: 'provider_call_aborted' })
+          await coreFailure(499, 'provider_call_aborted', 'Private cancellation detail')
         )
         .mockRejectedValue(new TypeError('Private transport detail'));
       renderApp(
@@ -6904,7 +7170,9 @@ describe('Worker environment Advanced choice', () => {
               .fn()
               .mockResolvedValue({ selected: WORKER_ENVIRONMENT }),
           }
-        )
+        ),
+        undefined,
+        threadRouteState('task')
       );
       await user.click(await screen.findByRole('button', { name: /Conversation agent/ }));
       await user.click(await screen.findByRole('option', { name: 'Assistant' }));
@@ -6920,7 +7188,7 @@ describe('Worker environment Advanced choice', () => {
       ).textContent;
       expect(submitConversation).toHaveBeenCalledTimes(1);
       expect(submitConversation.mock.calls[0]?.[0]).toMatchObject({
-        requestId: originalId,
+        requestId: expect.any(String),
         targetRef: 'internal-role:assistant',
         logicalModelId: 'alternate',
       });
@@ -6929,7 +7197,7 @@ describe('Worker environment Advanced choice', () => {
         await screen.findByRole('button', { name: /Alternate model.*Model$/ })
       ).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Remove Existing brief' })).toBeInTheDocument();
-      expect(randomUUID).toHaveBeenCalledTimes(1);
+      const originalId = submitConversation.mock.calls[0][0].requestId;
       expect(document.body).not.toHaveTextContent('Private cancellation detail');
 
       // The cancelled request remains retained while the user prepares different, valid Worker work.
@@ -6937,11 +7205,9 @@ describe('Worker environment Advanced choice', () => {
       await user.type(screen.getByRole('textbox', { name: 'Message' }), 'Replacement work');
       await chooseNewTaskWorker(user);
       await chooseRetainedEnvironment(user);
-      expect(randomUUID).toHaveBeenCalledTimes(1);
+      expect(submitConversation).toHaveBeenCalledTimes(1);
       await user.click(screen.getByRole('button', { name: 'Send message' }));
-      expect(
-        await screen.findByText("We couldn't confirm OpenKit received this. Check.")
-      ).toBeInTheDocument();
+      expect(await screen.findByText(unknownOutcome.message)).toBeInTheDocument();
       expect(submitConversation).toHaveBeenCalledTimes(2);
       const freshDraft = {
         input: 'Replacement work',
@@ -6950,7 +7216,7 @@ describe('Worker environment Advanced choice', () => {
         artifactRefs: [
           { artifactId: 'ar_00000000-0000-7fcd-91a3-6acf6c2aee4e', artifactVersion: 2 },
         ],
-        requestId: freshId,
+        requestId: expect.any(String),
         workerStorageChoice: {
           expectedRevision: 4,
           kind: 'selected',
@@ -6966,19 +7232,13 @@ describe('Worker environment Advanced choice', () => {
         },
       ]);
       expect(cancellationExplanation).toBe('This run was stopped. Send starts a new run.');
-      expect(randomUUID).toHaveBeenCalledTimes(2);
+      const fresh = structuredClone(submitConversation.mock.calls[1]);
+      expect(fresh[0].requestId).not.toBe(originalId);
       expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Replacement work');
       expect(document.body).not.toHaveTextContent('Private transport detail');
-      await user.click(screen.getByRole('button', { name: 'Send message' }));
+      await repeatChange(user);
       await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(3));
-      expect(submitConversation.mock.calls[2]).toEqual([
-        {
-          workspaceId: 'ws_00000000-0000-7b10-9af8-12fd37a880e0',
-          threadId: threadId,
-          ...freshDraft,
-        },
-      ]);
-      expect(randomUUID).toHaveBeenCalledTimes(2);
+      expect(submitConversation.mock.calls[2]).toEqual(fresh);
     }
   );
 
@@ -6988,11 +7248,11 @@ describe('Worker environment Advanced choice', () => {
       .fn()
       .mockResolvedValue({ items: [WORKER_ENVIRONMENT], nextCursor: null });
     const selectWorkerEnvironment = vi.fn().mockResolvedValue({ selected: WORKER_ENVIRONMENT });
-    const submitConversation = vi.fn().mockRejectedValue(
-      new ApiCallError(409, 'Worker environment revision changed.', {
-        code: 'revision_conflict',
-      })
-    );
+    const submitConversation = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(409, 'revision_conflict', 'Worker environment revision changed.')
+      );
     const client = makeClient(
       {
         'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
@@ -7005,15 +7265,23 @@ describe('Worker environment Advanced choice', () => {
       }
     );
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await chooseRetainedEnvironment(user);
     const input = screen.getByRole('textbox', { name: 'Message' });
     await user.type(input, 'Stale reuse');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
-    expect(await screen.findByText("Couldn't send that message. Try again.")).toBeInTheDocument();
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'This record changed. Check the latest version.'
+    );
+    expect(document.body).not.toHaveTextContent('Worker environment revision changed.');
+    expect(document.body).not.toHaveTextContent("couldn't confirm");
+    expect(screen.queryByRole('button', { name: 'Check' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeVisible();
     await waitFor(() => expect(submitConversation).toHaveBeenCalledTimes(1));
     expect(selectWorkerEnvironment).toHaveBeenCalledTimes(1);
     expect(submitConversation.mock.calls[0]?.[0]).toMatchObject({
@@ -7054,8 +7322,10 @@ describe('Worker environment Advanced choice', () => {
       }
     );
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await chooseRetainedEnvironment(user);
@@ -7098,7 +7368,7 @@ describe('Worker environment Advanced choice', () => {
       .mockResolvedValue({ items: [other], nextCursor: null });
     const selectWorkerEnvironment = vi.fn().mockResolvedValue({ selected: WORKER_ENVIRONMENT });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         {
           'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
@@ -7108,7 +7378,9 @@ describe('Worker environment Advanced choice', () => {
           'worker-environment.list': listWorkerEnvironments,
           'worker-environment.select': selectWorkerEnvironment,
         }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await chooseRetainedEnvironment(user);
@@ -7151,14 +7423,16 @@ describe('Worker environment Advanced choice', () => {
       nextCursor: null,
     });
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
       makeClient(
         {
           'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
           'thread.list': vi.fn().mockResolvedValue({ items: [THREAD] }),
         },
         { 'worker-environment.list': listWorkerEnvironments }
-      )
+      ),
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
@@ -7194,8 +7468,10 @@ describe('Worker environment Advanced choice', () => {
       { 'worker-environment.list': listWorkerEnvironments }
     );
     renderApp(
-      '/tasks/ws_00000000-0000-7b10-9af8-12fd37a880e0/th_00000000-0000-70a0-9cde-4561f64881c6',
-      client
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      client,
+      undefined,
+      threadRouteState('task')
     );
     await chooseNewTaskWorker(user);
     await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
@@ -7208,10 +7484,42 @@ describe('Worker environment Advanced choice', () => {
     expect(screen.queryByLabelText(/token/i)).not.toBeInTheDocument();
     expect(document.body).not.toHaveTextContent('deployment_admin_required');
   });
+
+  it('offers no listed Sandbox any more after a refused refresh', async () => {
+    const user = userEvent.setup();
+    const list = vi.fn().mockResolvedValue({ items: [WORKER_ENVIRONMENT], nextCursor: null });
+    renderApp(
+      '/w/ws_00000000-0000-7b10-9af8-12fd37a880e0/t/th_00000000-0000-70a0-9cde-4561f64881c6',
+      makeClient(
+        {
+          'thread.items': vi.fn().mockResolvedValue({ items: ITEMS, nextCursor: null }),
+          'thread.list': vi.fn().mockResolvedValue({ items: [THREAD] }),
+        },
+        { 'worker-environment.list': list }
+      ),
+      undefined,
+      threadRouteState('task')
+    );
+    await chooseNewTaskWorker(user);
+    await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
+    await user.click(screen.getByText('Advanced settings'));
+    await user.click(sandboxButton());
+    expect(await screen.findByRole('option', { name: /^Competitive teardown/ })).toBeVisible();
+    await user.keyboard('{Escape}');
+
+    list.mockRejectedValue(new ApiCallError(403, 'Refused.', { code: 'workspace_access_denied' }));
+    const settings = screen.getByText('Advanced settings');
+    await user.click(settings);
+    await user.click(settings);
+    expect(await screen.findByText('Access denied')).toBeVisible();
+    await user.click(sandboxButton());
+    expect(await screen.findByRole('option', { name: 'Fresh' })).toBeVisible();
+    expect(screen.queryByRole('option', { name: /^Competitive teardown/ })).toBeNull();
+  });
 });
 
 describe('exact Review candidate draft handoff', () => {
-  const path = `/chat/${THREAD.owner.kind === 'workspace' ? THREAD.owner.workspaceId : ''}/${THREAD.id}`;
+  const path = `/w/${THREAD.owner.kind === 'workspace' ? THREAD.owner.workspaceId : ''}/t/${THREAD.id}`;
   const candidate = {
     workspaceId: THREAD.owner.kind === 'workspace' ? THREAD.owner.workspaceId : '',
     threadId: THREAD.id,
@@ -7263,7 +7571,7 @@ describe('exact Review candidate draft handoff', () => {
         'conversation.submit': submit,
       }),
       undefined,
-      { candidateInput: earlier }
+      { ...threadRouteState('chat'), candidateInput: earlier }
     );
     await screen.findByRole('button', { name: 'Remove Reviewed candidate' });
     expect(readExact).toHaveBeenCalledWith({
@@ -7286,7 +7594,7 @@ describe('exact Review candidate draft handoff', () => {
   it('adds only the chosen exact candidate to an explicit next Send and retains uncertain retry', async () => {
     const user = userEvent.setup();
     const read = vi.fn().mockResolvedValue(exactArtifact(artifact));
-    const submit = vi.fn().mockRejectedValue(new Error('Response unavailable'));
+    const submit = vi.fn().mockRejectedValue(new TypeError('Connection lost'));
     renderApp(
       path,
       makeClient({
@@ -7295,7 +7603,7 @@ describe('exact Review candidate draft handoff', () => {
         'conversation.submit': submit,
       }),
       undefined,
-      { candidateInput: candidate }
+      { ...threadRouteState('chat'), candidateInput: candidate }
     );
     await screen.findByRole('button', { name: 'Remove Reviewed candidate' });
     expect(read).toHaveBeenCalledWith({
@@ -7306,7 +7614,8 @@ describe('exact Review candidate draft handoff', () => {
     expect(submit).not.toHaveBeenCalled();
     await user.type(screen.getByRole('textbox', { name: 'Message' }), 'Use this candidate.');
     await user.click(screen.getByRole('button', { name: 'Send message' }));
-    await screen.findByText("Couldn't send that message. Try again.");
+    await screen.findByText(unknownOutcome.message);
+    expect(screen.getByRole('textbox', { name: 'Message' })).toHaveValue('Use this candidate.');
     const first = submit.mock.calls[0]?.[0];
     expect(first).toMatchObject({
       workspaceId: candidate.workspaceId,
@@ -7316,9 +7625,13 @@ describe('exact Review candidate draft handoff', () => {
       ],
       input: 'Use this candidate.',
     });
-    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    expect(submit).toHaveBeenCalledTimes(1);
+    const original = structuredClone(submit.mock.calls[0]);
+    expect(original[0].requestId).toEqual(expect.any(String));
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeDisabled();
+    await repeatChange(user);
     await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
-    expect(submit.mock.calls[1]?.[0]).toEqual(first);
+    expect(submit.mock.calls[1]).toEqual(original);
   });
 
   it('keeps a new candidate draft after completed work and through a current-read refresh', async () => {
@@ -7327,7 +7640,7 @@ describe('exact Review candidate draft handoff', () => {
       .fn()
       .mockResolvedValueOnce(exactArtifact(artifact))
       .mockResolvedValue(exactArtifact({ ...artifact, version: 3 }));
-    const submit = vi.fn();
+    const submit = vi.fn().mockResolvedValue(CHAT_MODE_RESPONSE);
     const cache = renderApp(
       path,
       makeClient({
@@ -7335,34 +7648,19 @@ describe('exact Review candidate draft handoff', () => {
         'artifact.list': vi.fn().mockResolvedValue({ items: [artifact] }),
         'conversation.submit': submit,
       }),
-      (queryClient) => {
-        queryClient.getMutationCache().build(
-          queryClient,
-          { mutationKey: chatKeys.submitMutation },
-          {
-            status: 'success',
-            data: CHAT_MODE_RESPONSE,
-            error: null,
-            failureCount: 0,
-            failureReason: null,
-            isPaused: false,
-            context: undefined,
-            submittedAt: 1,
-            variables: {
-              workspaceId: THREAD.owner.kind === 'workspace' ? THREAD.owner.workspaceId : '',
-              threadId: THREAD.id,
-              draft: {
-                input: 'Previous sent message',
-                targetRef: 'internal-role:assistant',
-                artifactRefs: [],
-                requestId: '00000000-0000-4000-8000-000000000001',
-              },
-            },
-          }
-        );
-      },
-      { candidateInput: candidate }
+      undefined,
+      threadRouteState('chat'),
+      <OpenChatRoute
+        path={path}
+        state={{ ...threadRouteState('chat'), candidateInput: candidate }}
+      />
     );
+    const previous = await screen.findByRole('textbox', { name: 'Message' });
+    await user.type(previous, 'Previous sent message');
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(previous).toHaveValue(''));
+    await user.click(screen.getByRole('button', { name: 'Open the other thread' }));
     await screen.findByRole('button', { name: 'Remove Reviewed candidate' });
     const input = screen.getByRole('textbox', { name: 'Message' });
     expect(input).toHaveValue('');
@@ -7385,55 +7683,49 @@ describe('exact Review candidate draft handoff', () => {
       'Keep my next instruction.'
     );
     expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
-    expect(submit).not.toHaveBeenCalled();
+    expect(submit).toHaveBeenCalledTimes(1);
   });
 
   it('preserves an unfinished submission instead of changing its exact retry input', async () => {
     const user = userEvent.setup();
-    const original = {
-      input: 'Original unfinished message',
-      targetRef: 'internal-role:assistant',
-      artifactRefs: [],
-      requestId: '00000000-0000-4000-8000-000000000001',
-    };
-    const submit = vi.fn().mockRejectedValue(new Error('Still unavailable'));
+    const submit = vi.fn().mockRejectedValue(new TypeError('Response unavailable'));
     renderApp(
       path,
-      makeClient({ 'conversation.submit': submit }),
-      (queryClient) => {
-        queryClient.getMutationCache().build(
-          queryClient,
-          { mutationKey: chatKeys.submitMutation },
-          {
-            status: 'error',
-            data: undefined,
-            error: new Error('Response unavailable'),
-            failureCount: 1,
-            failureReason: new Error('Response unavailable'),
-            isPaused: false,
-            context: undefined,
-            submittedAt: 1,
-            variables: {
-              workspaceId: THREAD.owner.kind === 'workspace' ? THREAD.owner.workspaceId : '',
-              threadId: THREAD.id,
-              draft: original,
-            },
-          }
-        );
-      },
-      { candidateInput: candidate }
+      makeClient({
+        'conversation.submit': submit,
+        'artifact.version-read': vi.fn().mockResolvedValue(exactArtifact(artifact)),
+      }),
+      undefined,
+      threadRouteState('chat'),
+      <OpenChatRoute
+        path={path}
+        state={{ ...threadRouteState('chat'), candidateInput: candidate }}
+      />
     );
+    await user.type(
+      await screen.findByRole('textbox', { name: 'Message' }),
+      'Original unfinished message'
+    );
+    await user.click(screen.getByRole('button', { name: 'Send message' }));
+    await screen.findByText(unknownOutcome.message);
+    const original = structuredClone(submit.mock.calls[0]!);
+    expect(original[0]).toMatchObject({
+      input: 'Original unfinished message',
+      artifactRefs: [],
+      requestId: expect.any(String),
+    });
+    await user.click(screen.getByRole('button', { name: 'Open the other thread' }));
     await screen.findByText(
       'The candidate was not added. Finish the existing message, then select Use in the next run again.'
     );
-    expect(await screen.findByRole('textbox', { name: 'Message' })).toHaveValue(original.input);
+    expect(await screen.findByRole('textbox', { name: 'Message' })).toHaveValue(original[0].input);
     expect(
       screen.queryByRole('button', { name: 'Remove Reviewed candidate' })
     ).not.toBeInTheDocument();
-    expect(submit).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: 'Send message' }));
-    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
-    expect(submit.mock.calls[0]?.[0]).toMatchObject(original);
+    expect(submit).toHaveBeenCalledTimes(1);
+    await repeatChange(user);
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
+    expect(submit.mock.calls[1]).toEqual(original);
   });
 
   it('refuses a newer candidate instead of silently adding its version', async () => {
@@ -7448,7 +7740,7 @@ describe('exact Review candidate draft handoff', () => {
         'conversation.submit': submit,
       }),
       undefined,
-      { candidateInput: candidate }
+      { ...threadRouteState('chat'), candidateInput: candidate }
     );
     await screen.findByText(
       'The selected candidate is unavailable or has changed. Return to its review and select an available candidate.'
@@ -7457,4 +7749,154 @@ describe('exact Review candidate draft handoff', () => {
     expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
     expect(submit).not.toHaveBeenCalled();
   });
+});
+
+describe('Archived Workspace conversation composer', () => {
+  it('disables the conversation composer on an archived Workspace while keeping starter recent chats and Thread history readable', async () => {
+    const user = userEvent.setup();
+    const workspaceId = 'ws_00000000-0000-7b10-9af8-12fd37a880e0';
+    const archivedWorkspace = {
+      id: workspaceId,
+      name: 'Market research',
+      kind: 'general' as const,
+      status: 'archived' as const,
+      counts: { threadCount: 1, artifactCount: 0, knowledgeEntryCount: 0 },
+      createdAt: '2026-07-21T00:00:00.000Z',
+      updatedAt: '2026-07-21T00:00:00.000Z',
+    };
+    const submit = vi.fn();
+    const client = makeClient({
+      'conversation.submit': submit,
+      'thread.list': vi.fn().mockResolvedValue({ items: [THREAD] }),
+      'workspace.list': vi.fn().mockResolvedValue({
+        items: [
+          {
+            membershipStatus: 'active' as const,
+            accessCause: 'membership' as const,
+            workspace: archivedWorkspace,
+            isOwner: true,
+            membershipRevision: 1,
+            ownerUserId: 'usr_00000000-0000-7000-8000-000000000001',
+            registryRevision: 1,
+          },
+        ],
+      }),
+    });
+
+    useWorkspaceStore.setState({ currentWorkspaceId: workspaceId });
+    renderApp('/new', client);
+    const starterInput = await screen.findByRole('textbox', { name: 'Message' });
+    await waitFor(() => expect(starterInput).toBeDisabled());
+    expect(starterInput).toHaveAttribute('placeholder', 'This Workspace is archived, read only.');
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
+
+    const main = await screen.findByRole('main', { name: 'Workspace' });
+    const recentButton = await within(main).findByRole('button', { name: 'Competitive teardown' });
+    await user.click(recentButton);
+    expect(
+      await screen.findByRole('heading', { name: 'Competitive teardown' })
+    ).toBeInTheDocument();
+    const threadInput = screen.getByRole('textbox', { name: 'Message' });
+    expect(threadInput).toBeDisabled();
+    expect(threadInput).toHaveAttribute('placeholder', 'This Workspace is archived, read only.');
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
+    expect(submit).not.toHaveBeenCalled();
+  });
+});
+
+it('keeps the open Thread, unsent text and selected file when the same person reconnects', async () => {
+  const user = userEvent.setup();
+  const path = `/w/${THREAD.owner.workspaceId}/t/${THREAD.id}`;
+  const rows = await makeClient().operations['workspace.list']({});
+  const list = vi.fn().mockResolvedValue(rows);
+  const client = makeClient({ 'workspace.list': list });
+  renderApp(path, client, undefined, threadRouteState('chat'));
+  const message = await screen.findByRole('textbox', { name: 'Message' });
+  await user.type(message, 'My unsent message');
+  await user.click(screen.getByRole('button', { name: 'Add artifact or upload attachment' }));
+  const file = new File(['local'], 'notes.txt', { type: 'text/plain' });
+  await user.upload(document.querySelector('input[type=file]') as HTMLInputElement, file);
+  const remove = await screen.findByRole('button', { name: 'Remove file notes.txt' });
+  const offline = new TypeError('Failed to fetch');
+  list.mockRejectedValue(offline);
+  vi.mocked(client.core.meta).mockRejectedValue(offline);
+  focusManager.setFocused(false);
+  focusManager.setFocused(true);
+  await screen.findByText('Offline', undefined, { timeout: 5000 });
+  expect(message).toBeInTheDocument();
+  expect(remove).toBeInTheDocument();
+  list.mockResolvedValue(rows);
+  vi.mocked(client.core.meta).mockResolvedValue(await makeClient().core.meta());
+  const reads = list.mock.calls.length;
+  await user.click(screen.getByRole('button', { name: 'Try again' }));
+  await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(reads));
+  await waitFor(() => expect(screen.queryByText('Offline')).toBeNull());
+  expect(screen.getByRole('textbox', { name: 'Message' })).toBe(message);
+  expect(message).toHaveValue('My unsent message');
+  expect(screen.getByRole('button', { name: 'Remove file notes.txt' })).toBe(remove);
+});
+
+function ThreadHistory({ path }: { path: string }) {
+  const navigate = useNavigate();
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() =>
+          navigate(path, {
+            state: {
+              candidateInput: {
+                workspaceId: THREAD.owner.workspaceId,
+                threadId: THREAD.id,
+                artifactId: 'art_00000000-0000-7000-8000-000000000001',
+                artifactVersion: 1,
+                contentDigest: `sha256:${'a'.repeat(64)}`,
+              },
+            },
+          })
+        }
+      >
+        Open candidate
+      </button>
+      <button type="button" onClick={() => navigate('/new')}>
+        Leave Thread
+      </button>
+      <button type="button" onClick={() => navigate(-1)}>
+        Previous page
+      </button>
+    </>
+  );
+}
+
+it('Back opens a shared Thread with only the current visit’s route state', async () => {
+  const user = userEvent.setup();
+  const path = `/w/${THREAD.owner.workspaceId}/t/${THREAD.id}`;
+  const rows = await makeClient().operations['workspace.list']({});
+  const list = vi.fn().mockResolvedValue(rows);
+  const client = makeClient({
+    'workspace.list': list,
+    'artifact.version-read': vi.fn().mockRejectedValue(new Error('Unavailable')),
+  });
+
+  renderApp('/new', client, undefined, undefined, <ThreadHistory path={path} />);
+  await screen.findByRole('textbox', { name: 'Message' });
+  await user.click(screen.getByText('Open candidate'));
+  await screen.findByText(/selected candidate is unavailable or has changed. Return/);
+  await user.click(screen.getByText('Leave Thread'));
+  await screen.findByRole('textbox', { name: 'Message' });
+  list.mockResolvedValue({
+    items: rows.items.map((row) => ({
+      ...row,
+      ownerUserId: 'usr_00000000-0000-7000-8000-000000000002',
+    })),
+  });
+  const input = screen.getByRole('textbox', { name: 'Message' });
+  focusManager.setFocused(false);
+  focusManager.setFocused(true);
+  await waitFor(() => expect(input).not.toBeInTheDocument());
+  await screen.findByRole('textbox', { name: 'Message' });
+  await user.click(screen.getByText('Previous page'));
+  await screen.findByRole('heading', { name: THREAD.name });
+  await waitFor(() => expect(screen.getByRole('textbox', { name: 'Message' })).toBeEnabled());
+  expect(screen.queryByText(/selected candidate is unavailable/)).toBeNull();
 });

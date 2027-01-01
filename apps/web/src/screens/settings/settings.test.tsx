@@ -3,7 +3,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { createPath, MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
@@ -69,6 +69,11 @@ const PROVIDERS = {
 };
 
 const CODEX_ACCOUNT = {
+  readSet: {
+    expectedRevision: 'sha256:' + '1'.repeat(64),
+    targetGeneration: 'sha256:' + 'f'.repeat(64),
+    dependencies: [],
+  },
   subscriptionProviderId: 'openai-codex' as const,
   accountSlotId: 'primary',
   displayName: 'Codex primary',
@@ -81,6 +86,11 @@ const CODEX_ACCOUNT = {
 };
 
 const XAI_ACCOUNT = {
+  readSet: {
+    expectedRevision: 'sha256:' + '2'.repeat(64),
+    targetGeneration: 'sha256:' + 'f'.repeat(64),
+    dependencies: [],
+  },
   subscriptionProviderId: 'xai' as const,
   accountSlotId: 'primary',
   displayName: 'xAI primary',
@@ -690,7 +700,10 @@ function makeClient(
     },
     repositories: {},
     operations: {
-      'caller.read': vi.fn().mockResolvedValue({ userId: 'local', credential: { kind: 'local' } }),
+      'caller.read': vi.fn().mockResolvedValue({
+        userId: 'usr_00000000-0000-7000-8000-000000000001',
+        credential: { kind: 'local' },
+      }),
       'diagnostics.app': vi.fn().mockResolvedValue(DIAGNOSTICS),
       'config.list': vi.fn().mockResolvedValue({
         targetGeneration: 'sha256:0000000000000000000000000000000000000000000000000000000000000001',
@@ -746,6 +759,11 @@ function makeClient(
           key,
           targetGeneration:
             'sha256:0000000000000000000000000000000000000000000000000000000000000001',
+          readSet: {
+            expectedRevision: 'sha256:' + '1'.repeat(64),
+            targetGeneration: 'sha256:' + '0'.repeat(63) + '1',
+            dependencies: [],
+          },
           currentRevisionId:
             'sha256:1111111111111111111111111111111111111111111111111111111111111111',
           selectedRevision: {
@@ -874,11 +892,11 @@ function renderApp(path: string, client: CoreClient, content: ReactNode = <AppRo
 }
 
 function NavigationRoutes() {
-  const { pathname } = useLocation();
+  const address = createPath(useLocation());
   return (
     <>
       <AppRoutes />
-      <output aria-label="Address">{pathname}</output>
+      <output aria-label="Address">{address}</output>
     </>
   );
 }
@@ -2087,10 +2105,25 @@ describe('General settings (board 10)', () => {
   it('attaches and refreshes a public repository using the Workspace revision', async () => {
     const user = userEvent.setup();
     const url = 'https://github.com/example/project.git';
-    const configured = { state: 'configured', url, revision: 'exact-revision', active: true };
+    const seedSet = {
+      expectedRevision: 'sha256:' + '3'.repeat(64),
+      targetGeneration: 'sha256:' + 'f'.repeat(64),
+      dependencies: [],
+    };
+    const configuredSet = { ...seedSet, expectedRevision: 'sha256:' + '4'.repeat(64) };
+    const configured = {
+      state: 'configured',
+      url,
+      revision: configuredSet.expectedRevision,
+      readSet: configuredSet,
+      active: true,
+    };
     const readWorkspace = vi
       .fn()
-      .mockResolvedValueOnce({ ...WORKSPACE, repositorySupply: { state: 'empty', revision: null } })
+      .mockResolvedValueOnce({
+        ...WORKSPACE,
+        repositorySupply: { state: 'empty', revision: seedSet.expectedRevision, readSet: seedSet },
+      })
       .mockResolvedValue({ ...WORKSPACE, repositorySupply: configured });
     const supply = vi.fn().mockResolvedValue(configured);
     const client = makeClient({
@@ -2111,7 +2144,7 @@ describe('General settings (board 10)', () => {
         workspaceId: WORKSPACE.id,
         url,
         branch: 'main',
-        expectedRevision: null,
+        expectedReadSet: seedSet,
       })
     );
     expect(await screen.findByText('Repository attached.')).toBeInTheDocument();
@@ -2122,7 +2155,7 @@ describe('General settings (board 10)', () => {
         workspaceId: WORKSPACE.id,
         url,
         branch: 'main',
-        expectedRevision: configured.revision,
+        expectedReadSet: configuredSet,
       })
     );
     expect(client.operations['config.list']).not.toHaveBeenCalled();
@@ -2221,6 +2254,15 @@ describe('General settings (board 10)', () => {
 });
 
 describe('Published Settings navigation (DESIGN.md §§3.1, 11 and 13)', () => {
+  it.each([
+    ['/workspace', '/settings/general'],
+    ['/settings/ai-interface', '/settings/gateway'],
+  ])('keeps the query and fragment when replacing %s', async (from, to) => {
+    const suffix = '?view=a%2Fb&view=second#details';
+    renderApp(from + suffix, navigationClient(true), <NavigationRoutes />);
+    await waitFor(() => expect(screen.getByLabelText('Address').textContent).toBe(to + suffix));
+  });
+
   const administratorPages = [
     ['Models and providers', '/settings/gateway', 'Models and providers'],
     ['Portability', '/settings/portability', 'Portability'],

@@ -45,7 +45,7 @@ import {
   ReadKnowledgeProposalRequestSchema,
   ReadKnowledgeProposalResponseSchema,
 } from './knowledge-proposal-preview.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** User ownership is resolved by current authentication, never selected by a Memory request. */
 export const MemoryOwnerSchema = KnowledgeUserOwnerScopeSchema;
@@ -156,10 +156,7 @@ export const SearchMemoryRequestSchema = RetrieveKnowledgeRequestSchema.omit({
 const credentials = ['local-user', 'user-session', 'deployment-administrator'] as const;
 const self = {
   credentials,
-  scope: { kind: 'user' },
   target: { kind: 'user' },
-  policyOperation: 'api.call',
-  binding: 'json',
   returnsOneTimeSecret: false,
   successStatus: 200,
 } as const;
@@ -168,18 +165,16 @@ const self = {
 const clientRead = {
   ...self,
   credentials: [...credentials, 'user-bearer'],
-  policyOperation: 'knowledge.read',
 } as const;
 
 /** Explicit self Memory and literal Source management; no Worker, automatic capture or caller-selected owner is admitted. */
-export const MEMORY_OPERATION_DEFINITIONS = {
+export const MEMORY_OPERATION_DEFINITIONS = defineApiOperations({
   'memory.ask': {
     stability: 'release-coupled',
     ...self,
     description: 'Ask the current User Memory Knowledge Manager from a private Assistant Timeline.',
     inputSchema: KnowledgeAskRequestSchema,
     outputSchema: KnowledgeAskResponseSchema,
-    mutating: false,
   },
   'memory.tell': {
     stability: 'release-coupled',
@@ -187,7 +182,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
     description: 'Send explicit personal information to one bounded User Memory maintenance run.',
     inputSchema: KnowledgeTellRequestSchema,
     outputSchema: KnowledgeMaintenanceResponseSchema,
-    mutating: true,
   },
   'memory.maintain': {
     stability: 'release-coupled',
@@ -196,7 +190,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
       'Request bounded maintenance of current self Memory without learning from other Workspaces.',
     inputSchema: KnowledgeMaintainRequestSchema,
     outputSchema: KnowledgeMaintenanceResponseSchema,
-    mutating: true,
   },
   'memory.proposal.read': {
     stability: 'release-coupled',
@@ -215,7 +208,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
         'An offset requires a path.'
       ),
     outputSchema: ReadKnowledgeProposalResponseSchema,
-    mutating: false,
   },
   'memory.proposal.decide': {
     stability: 'release-coupled',
@@ -225,7 +217,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
       proposalId: z.string().min(1),
     }),
     outputSchema: MemoryProposalDecisionResponseSchema,
-    mutating: true,
   },
   'memory.search': {
     stability: 'settled',
@@ -234,7 +225,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
       'Search current self Memory with a separate budget in the existing private Timeline.',
     inputSchema: SearchMemoryRequestSchema,
     outputSchema: KnowledgeRetrievalResponseSchema,
-    mutating: false,
   },
   'memory.source.register': {
     stability: 'settled',
@@ -242,7 +232,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
     description: 'Capture one exact literal document in the authenticated User Source scope.',
     inputSchema: RegisterUserMemorySourceRequestSchema,
     outputSchema: z.object({ source: UserMemorySourceSchema }),
-    mutating: true,
   },
   'memory.source.list': {
     stability: 'settled',
@@ -250,7 +239,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
     description: 'List explicit User Source metadata under current self authority.',
     inputSchema: z.object({}).strict(),
     outputSchema: z.object({ items: z.array(UserMemorySourceSchema) }),
-    mutating: false,
   },
   'memory.source.read': {
     stability: 'settled',
@@ -260,7 +248,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
     outputSchema: z.object({
       source: UserMemorySourceSchema.extend({ content: z.string() }).nullable(),
     }),
-    mutating: false,
   },
   'memory.list': {
     stability: 'release-coupled',
@@ -271,7 +258,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
       notebookRevision: KnowledgeNotebookRevisionSchema,
       pages: z.array(PageFactsSchema),
     }),
-    mutating: false,
   },
   'memory.read': {
     stability: 'release-coupled',
@@ -284,16 +270,13 @@ export const MEMORY_OPERATION_DEFINITIONS = {
         content: z.string(),
       }).nullable(),
     }),
-    mutating: false,
   },
   'memory.create': {
     stability: 'release-coupled',
     ...clientRead,
-    policyOperation: 'knowledge.write',
     description: 'Save exact personally authored Memory under a new page identity.',
     inputSchema: CreateMemoryPageRequestSchema,
     outputSchema: MemoryPublicationSchema,
-    mutating: true,
   },
   'memory.update': {
     stability: 'release-coupled',
@@ -301,7 +284,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
     description: 'Edit exact personally authored Memory at its current notebook base.',
     inputSchema: ChangeMemoryPageRequestSchema,
     outputSchema: MemoryPublicationSchema,
-    mutating: true,
   },
   'memory.notebook.history': {
     stability: 'release-coupled',
@@ -309,7 +291,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
     description: 'Inspect currently authorized Memory history with forgotten details unavailable.',
     inputSchema: KnowledgeNotebookHistoryRequestSchema,
     outputSchema: KnowledgeNotebookHistoryResponseSchema,
-    mutating: false,
   },
   'memory.notebook.diff': {
     stability: 'release-coupled',
@@ -317,7 +298,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
     description: 'Compare admitted Memory revisions without exposing suppressed content.',
     inputSchema: KnowledgeNotebookDiffRequestSchema,
     outputSchema: KnowledgeNotebookDiffResponseSchema,
-    mutating: false,
   },
   'memory.notebook.restore': {
     stability: 'release-coupled',
@@ -326,7 +306,6 @@ export const MEMORY_OPERATION_DEFINITIONS = {
       'Restore admitted Memory content as a new fixed-base revision without deleting pages.',
     inputSchema: RestoreKnowledgeNotebookRequestSchema.omit({ confirmRemoval: true }),
     outputSchema: MemoryPublicationSchema,
-    mutating: true,
   },
   'memory.forget': {
     stability: 'release-coupled',
@@ -335,6 +314,5 @@ export const MEMORY_OPERATION_DEFINITIONS = {
       'Permanently forget one personal Memory page for its signed-in person after confirming its references and quoted-text notice.',
     inputSchema: ForgetMemoryPageRequestSchema,
     outputSchema: MemoryPublicationSchema,
-    mutating: true,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

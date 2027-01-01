@@ -147,6 +147,93 @@ describe('a new account', () => {
     expect(refused.status, refused.raw).toBeGreaterThanOrEqual(400);
   });
 
+  it('reads an invitation without using it, then shows a renamed display name to someone else', async () => {
+    const beforeSetup = await core.request('/api/auth/registration/lookup', {
+      headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+      body: JSON.stringify({ code: 'A'.repeat(43) }),
+    });
+    expect(beforeSetup.status).toBe(400);
+    expect(beforeSetup.body).toMatchObject({
+      message: 'Registration invitation is invalid or expired.',
+      code: 'REGISTRATION_INVALID',
+    });
+    const closed = await core.request('/api/auth/registration/open', {
+      method: 'GET',
+      headers: { origin: WEB_ORIGIN },
+    });
+    expect(closed.status).toBe(200);
+    expect(closed.body).toEqual({ open: false });
+
+    ok(await setUpAdministrator(core, setupToken));
+    const administrator = await openSession(core, 'administrator');
+    const first = await invite(administrator, 'guest');
+    const replacement = await invite(administrator, 'guest');
+    const replaced = await core.request('/api/auth/registration/lookup', {
+      headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+      body: JSON.stringify({ code: first }),
+    });
+    expect(replaced.status).toBe(400);
+    expect(replaced.body.message).toBe('Registration invitation is invalid or expired.');
+    const lookedUp = await core.request('/api/auth/registration/lookup', {
+      headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+      body: JSON.stringify({ code: replacement }),
+    });
+    expect(lookedUp.status).toBe(200);
+    expect(lookedUp.body.email).toBe('guest@example.invalid');
+    expect(Number.isFinite(Date.parse(lookedUp.body.expiresAt))).toBe(true);
+    expect(Object.keys(lookedUp.body).sort()).toEqual(['email', 'expiresAt']);
+    expect(await known(administrator, ['guest'])).toEqual([]);
+    const again = await core.request('/api/auth/registration/lookup', {
+      headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+      body: JSON.stringify({ code: replacement }),
+    });
+    expect(again.body).toEqual(lookedUp.body);
+    expect(await register(replacement, 'guest')).toBe(200);
+    const used = await core.request('/api/auth/registration/lookup', {
+      headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+      body: JSON.stringify({ code: replacement }),
+    });
+    expect(used.status).toBe(400);
+    expect(used.body.message).toBe(replaced.body.message);
+
+    const guest = await openSession(core, 'guest');
+    const renamed = await core.request(
+      '/api/auth/update-user',
+      {
+        headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+        body: JSON.stringify({ name: 'River Guest' }),
+      },
+      guest.session
+    );
+    expect(renamed.status).toBe(200);
+    const seen = ok(
+      await core.call(
+        'user.lookup',
+        { selector: { email: 'guest@example.invalid' } },
+        administrator.session
+      )
+    );
+    expect(seen.displayName).toBe('River Guest');
+    const withEmail = await core.request(
+      '/api/auth/update-user',
+      {
+        headers: { 'content-type': 'application/json', origin: WEB_ORIGIN },
+        body: JSON.stringify({ name: 'Other', email: 'other@example.invalid' }),
+      },
+      guest.session
+    );
+    expect(withEmail.status).toBeGreaterThanOrEqual(400);
+    const unchanged = ok(
+      await core.call(
+        'user.lookup',
+        { selector: { email: 'guest@example.invalid' } },
+        administrator.session
+      )
+    );
+    expect(unchanged.displayName).toBe('River Guest');
+    expect(unchanged.userId).toBe(seen.userId);
+  });
+
   it('has one personal Workspace that this person owns, also when its first requests arrive together', async () => {
     // A-IDN-22, A-STO-57
     ok(await setUpAdministrator(core, setupToken));

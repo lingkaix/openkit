@@ -7,6 +7,13 @@ import { CoreClientProvider } from '../../app/core-client';
 import { WorkspaceAccessRecoveryScreen } from './WorkspaceAccessRecoveryScreen';
 
 const workspaceId = 'ws_00000000-0000-7981-ab18-24cc470147b4';
+/** A Workspace shows with its name and its id, because two Workspaces can have the same name. */
+const RESEARCH = `Research (${workspaceId})`;
+const PLANNING = 'Planning (ws_00000000-0000-7981-ab18-24cc470147b1)';
+const DUPLICATES = [
+  'Duplicate (ws_00000000-0000-7981-ab18-24cc470147b2)',
+  'Duplicate (ws_00000000-0000-7981-ab18-24cc470147b3)',
+];
 const recovery = {
   workspaceId,
   ownerUserId: 'usr_00000000-0000-7011-88df-c2b1e8466b6f',
@@ -59,14 +66,15 @@ async function openRecovery() {
   await user.click(screen.getByRole('button', { name: /Workspace/ }));
   const list = within(screen.getByRole('listbox'));
   expect(list.queryByRole('option', { name: 'Duplicate' })).toBeNull();
-  await user.click(list.getByRole('option', { name: 'Research' }));
+  for (const name of DUPLICATES) expect(list.getByRole('option', { name })).toBeVisible();
+  await user.click(list.getByRole('option', { name: RESEARCH }));
   await user.click(inspect);
   expect(await screen.findByText('No active membership')).toBeVisible();
   expect(operations['workspace.access-recovery-read']).toHaveBeenCalledExactlyOnceWith({
     workspaceId,
   });
   expect(screen.getByText('7')).toBeVisible();
-  expect(container.textContent).not.toContain(workspaceId);
+  expect(container.textContent?.replaceAll(RESEARCH, '')).not.toContain(workspaceId);
   expect(container.textContent).not.toContain(recovery.ownerUserId);
   return { operations, user, container, queryClient };
 }
@@ -76,7 +84,9 @@ describe('workspace.access-recovery-read and workspace.access-recover · named t
     const { operations, user, container, queryClient } = await openRecovery();
     await user.click(screen.getByRole('button', { name: 'Add myself as member' }));
     const dialog = within(screen.getByRole('dialog'));
-    expect(dialog.getByText(/Join Research/)).toBeVisible();
+    expect(
+      dialog.getByText(`Join ${RESEARCH} as a full member? The current owner will not change.`)
+    ).toBeVisible();
     expect(operations['workspace.access-recover']).not.toHaveBeenCalled();
     await user.click(dialog.getByRole('button', { name: 'Confirm membership' }));
     await screen.findByText('active');
@@ -103,10 +113,12 @@ describe('workspace.access-recovery-read and workspace.access-recover · named t
     const transfer = screen.getByRole('button', { name: 'Transfer ownership to myself' });
     const name = screen.getByLabelText('Confirm Workspace name');
     expect(transfer).toBeDisabled();
-    await user.type(name, 'research');
-    expect(transfer).toBeDisabled();
-    await user.clear(name);
-    await user.type(name, 'Research');
+    for (const wrong of ['Research', RESEARCH.toLowerCase()]) {
+      await user.type(name, wrong);
+      expect(transfer).toBeDisabled();
+      await user.clear(name);
+    }
+    await user.type(name, RESEARCH);
     expect(transfer).toBeEnabled();
     await user.click(transfer);
     await screen.findByText('active');
@@ -117,9 +129,9 @@ describe('workspace.access-recovery-read and workspace.access-recover · named t
       requestId: expect.any(String),
     });
     expect(name).toHaveValue('');
-    await user.type(name, 'Research');
+    await user.type(name, RESEARCH);
     await user.click(screen.getByRole('button', { name: /Workspace/ }));
-    await user.click(screen.getByRole('option', { name: 'Planning' }));
+    await user.click(screen.getByRole('option', { name: PLANNING }));
     expect(name).toHaveValue('');
     expect(screen.queryByText('active')).toBeNull();
     expect(transfer).toBeDisabled();

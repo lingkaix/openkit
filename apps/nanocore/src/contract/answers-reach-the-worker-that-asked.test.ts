@@ -8,11 +8,13 @@ import {
   removeMember,
   startCore,
 } from '../test-support/core-process.js';
+import { dispatchFor, ended, openGoal, toolResource } from '../test-support/goal-work.js';
 import { type ModelProvider, startModelProvider } from '../test-support/model-provider-stub.js';
 import {
   accepted,
   answerQuestion,
   askingTask,
+  askQuestion,
   endOfTask,
   eventually,
   type OutsideHost,
@@ -203,6 +205,176 @@ describe('the answer to a question of a Worker', () => {
     const later = await startTask(core, workspaceId, owner);
     expect((await endOfTask(core, host, later, owner)).status).toBe('completed');
   });
+
+  it('is given back when the Worker of a Goal cannot start, and waits for the next event of the Task', async () => {
+    // A-PRT-65, A-PRT-66
+    const { workspaceId, owner } = seed.team;
+    const resources = [toolResource(workspaceId, 'work_input_request')];
+    let coordinatorCalls = 0;
+    let coordinatorSaw: unknown;
+    const goal = await openGoal(
+      seed,
+      provider,
+      ({ record, results }) => {
+        coordinatorCalls += 1;
+        coordinatorSaw = record.tasks[0]?.turns;
+        return record.tasks.length + results.length === 0
+          ? dispatchFor(record, 'Ask before you go on.', {}, resources)
+          : { text: 'Waiting.' };
+      },
+      owner,
+      { resources }
+    );
+    const { host } = goal;
+    await goal.selectCard();
+    const asking = await goal.worker();
+    const { threadId } = asking.lineage;
+    const requestId = randomUUID();
+    await askQuestion(asking, requestId);
+    accepted(await asking.finish());
+    await ended(goal, asking);
+    const turnsOfTask = async (): Promise<{ readonly turnId: string }[]> =>
+      (await goal.read()).tasks[0].turns;
+
+    // The Host makes no Sandbox, so the Turn that carries the answer ends before its Worker starts.
+    host.creates = false;
+    const task = { workspaceId, threadId, turnId: asking.lineage.turnId };
+    ok(await answerQuestion(goal.core(), owner, task, requestId, 'Left, exactly'));
+    const refused = await eventually('the refused delivery', async () => {
+      const [, delivery] = await turnsOfTask();
+      if (!delivery) return undefined;
+      const turn = await goal.turn(threadId, delivery.turnId);
+      return turn.completedAt ? turn : undefined;
+    });
+    expect(refused).toMatchObject({ status: 'failed', startedAt: null });
+    // The Coordinator may consider that end once. After it nothing happens in the Goal.
+    await moment();
+    const callsAfterTheEnd = coordinatorCalls;
+    await moment();
+    expect(await turnsOfTask()).toHaveLength(2);
+    expect(coordinatorCalls).toBe(callsAfterTheEnd);
+
+    // The person reads the refused Turn, and the Coordinator got the same.
+    const { turns } = (await goal.read()).tasks[0];
+    expect(turns.at(-1)).toMatchObject({ turnId: refused.id, status: 'failed' });
+    expect(refused.error).toMatchObject({ message: expect.any(String) });
+    expect(coordinatorSaw).toEqual(turns);
+
+    // No change of the Goal makes its Host work again, so none of them is such an event.
+    const revision = async () => ({
+      ...goal.address,
+      expectedRevision: (await goal.read()).goal.changeRevision,
+    });
+    const { settings } = (await goal.read()).goal;
+    const otherCard = { disposition: 'backlog' };
+    const changes = {
+      cadence: async () =>
+        goal.call('goal.settings.update', {
+          ...(await revision()),
+          settings: { ...settings, reviewCadenceSeconds: 86_400 },
+        }),
+      'another card': async () => {
+        const { cards } = await goal.selectCard('Write a file later', otherCard);
+        const { cardId, revision: expectedRevision } = cards.find(
+          (card: { disposition: string }) => card.disposition === 'backlog'
+        );
+        const description = 'Write a file next week';
+        const edit = { cardId, expectedRevision, description, ...otherCard };
+        return goal.call('goal.card.edit', { ...goal.address, ...edit });
+      },
+      pause: async () =>
+        goal.call('goal.pause', { ...(await revision()), reason: 'The Host needs a repair.' }),
+      resume: async () => goal.call('goal.resume', await revision()),
+    };
+    for (const [change, make] of Object.entries(changes)) {
+      ok(await make());
+      await moment();
+      expect(await turnsOfTask(), change).toHaveLength(2);
+    }
+
+    // The next Turn of the Task takes the answer with it.
+    host.creates = true;
+    const { turn } = ok(await goal.call('task.start', { threadId, input: 'Go on now.' }));
+    const next = await goal.worker([asking]);
+    expect(next.lineage.turnId).toBe(turn.id);
+    expect(next.input.split('Left, exactly')).toHaveLength(2);
+    expect(next.input).toContain(requestId);
+    accepted(await next.finish());
+    await ended(goal, next);
+    await moment();
+    expect(await turnsOfTask()).toHaveLength(3);
+    expect(turnsIn(host, task)).toHaveLength(2);
+  }, 120_000);
+
+  it('waits while other work takes the only place of the Goal, and then reaches its Worker once', async () => {
+    // A-PRT-65, A-PRT-67
+    const { workspaceId, owner } = seed.team;
+    const resources = [toolResource(workspaceId, 'work_input_request')];
+    let coordinatorCalls = 0;
+    const goal = await openGoal(
+      seed,
+      provider,
+      ({ record, results }) => {
+        coordinatorCalls += 1;
+        const { tasks, cards } = record;
+        const free = cards.find(
+          ({ cardId }: { cardId: string }) =>
+            !tasks.some((task: { cardId: string }) => task.cardId === cardId)
+        );
+        if (results.length > 0 || !free) return { text: 'Waiting.' };
+        const card = { cardId: free.cardId, cardRevision: free.revision };
+        return dispatchFor(record, 'Ask before you go on.', card, resources);
+      },
+      owner,
+      { resources }
+    );
+    const { host } = goal;
+    await goal.selectCard();
+    const asking = await goal.worker();
+    const { threadId, turnId } = asking.lineage;
+    const task = { workspaceId, threadId, turnId };
+    const requestId = randomUUID();
+    await askQuestion(asking, requestId);
+    accepted(await asking.finish());
+    await ended(goal, asking);
+    /** The Turns of the Task that asked, also one that waits or never reached the Host. */
+    const turnsOfTask = async (): Promise<string[]> =>
+      (await goal.read()).tasks
+        .find((found: { threadId: string }) => found.threadId === threadId)
+        .turns.map((turn: { turnId: string }) => turn.turnId);
+
+    // The Goal may have one Task at work, and that is another one.
+    await moment();
+    const { changeRevision: expectedRevision, settings } = (await goal.read()).goal;
+    ok(
+      await goal.call('goal.settings.update', {
+        ...goal.address,
+        expectedRevision,
+        settings: { ...settings, maxConcurrentTasks: 1 },
+      })
+    );
+    await goal.selectCard('Write the other file');
+    const other = await goal.worker([asking]);
+    expect(other.lineage.threadId).not.toBe(threadId);
+    await moment();
+    const callsBeforeTheAnswer = coordinatorCalls;
+    ok(await answerQuestion(goal.core(), owner, task, requestId, 'Left, exactly'));
+    await moment();
+    expect(turnsIn(host, task)).toHaveLength(1);
+    expect(await turnsOfTask()).toEqual([turnId]);
+    expect(coordinatorCalls).toBe(callsBeforeTheAnswer);
+
+    accepted(await other.finish());
+    await ended(goal, other);
+    const next = await eventually('the answer', async () => turnsIn(host, task)[1], host);
+    expect(next.input.split('Left, exactly')).toHaveLength(2);
+    expect(next.input).toContain(requestId);
+    accepted(await next.finish());
+    await ended(goal, next);
+    await moment();
+    expect(turnsIn(host, task)).toHaveLength(2);
+    expect(await turnsOfTask()).toEqual([turnId, next.lineage.turnId]);
+  }, 120_000);
 
   it('is not sent again after a crash during its delivery, and is not reported as handled', async () => {
     // A-FLT-2, A-FLT-59, A-FLT-60, A-PRT-67

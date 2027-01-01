@@ -5,7 +5,7 @@ import {
   ListInterruptedWorkerStatesResponseSchema,
   RetryInterruptedWorkerCheckpointRequestSchema,
 } from './dashboard.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 const credentials = [
   'local-user',
@@ -14,37 +14,29 @@ const credentials = [
   'deployment-administrator',
 ] as const;
 /** Recovery projection retains the original attempt and exact request identity. */
-export const RECOVERY_OPERATION_DEFINITIONS = {
+export const RECOVERY_OPERATION_DEFINITIONS = defineApiOperations({
   'recovery.worker-list': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'List interrupted worker states in authorized Workspaces.',
     credentials,
-    scope: { kind: 'authorized-workspace-set' },
     target: { kind: 'authorized-workspaces' },
-    policyOperation: 'workspace.read',
-    mutating: false,
     inputSchema: z.object({}).strict(),
     outputSchema: ListInterruptedWorkerStatesResponseSchema,
   },
   'recovery.checkpoint-retry': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Release one interrupted worker attempt for a later fresh start.',
     credentials,
-    scope: { kind: 'body-workspace', field: 'workspaceId' },
     target: {
       kind: 'addressed-turn',
       lineage: 'recovery-checkpoint',
       threadField: 'threadId',
       turnField: 'turnId',
     },
-    policyOperation: 'turn.run',
-    mutating: true,
     inputSchema: RetryInterruptedWorkerCheckpointRequestSchema.extend({
       workspaceId: WorkspaceIdSchema,
       threadId: ThreadIdSchema,
@@ -52,4 +44,4 @@ export const RECOVERY_OPERATION_DEFINITIONS = {
     }),
     outputSchema: RetryInterruptedWorkerCheckpointResponseSchema,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

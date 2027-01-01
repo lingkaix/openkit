@@ -21,7 +21,6 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { RuntimeConfigManager } from '../config/runtime-config.js';
 import { workspaceHistory } from '../history/work-history.js';
 import { createThread } from '../history/work-history-writes.js';
-import { compileServerPolicy } from '../policy/admitted-document.js';
 import {
   ensureInitialPolicyRevisionInTx,
   readActiveCompiledPolicyInTx,
@@ -42,6 +41,7 @@ import {
   SHARED_SANDBOX_EXPOSURE_VERSION,
   type StoredOpenParticipantRef,
 } from '../runtime/sandbox-sharing-admission.js';
+import { workspaceSettingsFixture } from '../test-support/runtime-config.js';
 import { controlStoreFor } from './control-store.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { serverStoragePath } from './fs-layout.js';
@@ -97,7 +97,6 @@ function makeManifest(workspaceId: string): SandboxStaticManifest {
 function makeRuntimeConfig(
   workspaceId: string,
   options?: {
-    readonly serverPolicy?: PolicyDocumentV1;
     readonly agentManifests?: readonly AgentManifestStub[];
     readonly workspaceAgents?: ReadonlyArray<{
       readonly agentId: string;
@@ -115,36 +114,15 @@ function makeRuntimeConfig(
     mcp: [],
     profiles: [],
   }));
-  const compiledServerPolicy = compileServerPolicy(options?.serverPolicy);
-  const serverMediation =
-    options?.serverPolicy !== undefined
-      ? compiledServerPolicy.invalidError
-        ? options.serverPolicy
-        : compiledServerPolicy.document
-      : undefined;
+  const settings = workspaceSettingsFixture(workspaceId, 'M5 Continuity Workspace', {
+    agents: options?.workspaceAgents ?? [],
+  });
   return {
     current: () =>
       ({
-        openKitConfig: {
-          schemaVersion: 1,
-          ...(serverMediation !== undefined ? { policy: { mediation: serverMediation } } : {}),
-        },
-        compiledServerPolicy,
+        openKitConfig: { schemaVersion: 1 },
         agentManifests: manifests,
-        workspaceConfigs: [
-          {
-            workspaceId,
-            workspaceRoot: `/tmp/${workspaceId}`,
-            config: {
-              schemaVersion: 1,
-              workspace: {
-                id: workspaceId,
-                name: 'M5 Continuity Workspace',
-                ...(options?.workspaceAgents ? { agents: options.workspaceAgents } : {}),
-              },
-            },
-          },
-        ],
+        ...settings,
       }) as unknown as ReturnType<RuntimeConfigManager['current']>,
   };
 }

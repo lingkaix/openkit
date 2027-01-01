@@ -7,6 +7,7 @@ import type {
   OperationTarget,
 } from '@openkit/protocol/operations';
 import type { OpenKitAccessTokenScope } from '@openkit/protocol/retained';
+import { configEntryLimits } from './config-scope-authority.js';
 
 /** What an entry requires before it runs an operation. */
 export interface PublicOperationAccess {
@@ -113,6 +114,70 @@ export function statementAuthorApplies(
 ): boolean {
   if (isPolicyRestriction(statement)) return true;
   return statement.author.kind === 'human' && authorCurrent(statement.author.id);
+}
+
+/**
+ * Admission shape of the only human-authored ordinary allow: one Workspace and this one right.
+ *
+ * @param statement Authored Policy statement.
+ * @param workspaceId Workspace that must anchor and scope the statement.
+ * @returns True for an active, unlimited-use, human-only allowance of `vault.delegate-refresh`.
+ */
+export function isExactDelegatedRefreshAllowance(
+  statement: PolicyDocumentV1['statements'][number],
+  workspaceId: string
+): statement is Extract<PolicyStatement, { kind: 'permission' }> {
+  if (
+    statement.kind !== 'permission' ||
+    statement.state !== 'active' ||
+    statement.effect !== 'allow' ||
+    statement.grant.kind !== 'ordinary' ||
+    statement.authority.kind !== 'human' ||
+    statement.author.kind !== 'human' ||
+    statement.author.id !== statement.authority.userId
+  )
+    return false;
+  const anchor = statement.lifetime.anchor;
+  const [resource] = statement.scope.resources;
+  return (
+    anchor.kind === 'workspace' &&
+    anchor.owner.kind === 'workspace' &&
+    anchor.owner.workspaceId === workspaceId &&
+    anchor.id === workspaceId &&
+    statement.lifetime.uses === undefined &&
+    statement.scope.actions.length === 1 &&
+    statement.scope.actions[0] === 'vault.delegate-refresh' &&
+    statement.scope.subjects.length > 0 &&
+    statement.scope.subjects.every((subject) => subject.kind === 'human') &&
+    statement.scope.resources.length === 1 &&
+    resource?.kind === 'container' &&
+    resource.container.kind === 'workspace' &&
+    resource.container.owner.kind === 'workspace' &&
+    resource.container.owner.workspaceId === workspaceId &&
+    resource.container.id === workspaceId
+  );
+}
+
+/* A human allowance stops with its deadline or its author's authority, including for administrators. */
+export function delegatedRefreshAllowance(
+  document: PolicyDocumentV1,
+  workspaceId: string,
+  now: number,
+  authorCurrent: (authorId: string) => boolean
+) {
+  return {
+    allows: (userId: string) =>
+      document.statements.some(
+        (statement) =>
+          isExactDelegatedRefreshAllowance(statement, workspaceId) &&
+          (statement.lifetime.notAfter === undefined ||
+            Date.parse(statement.lifetime.notAfter) > now) &&
+          statement.scope.subjects.some(
+            (subject) => subject.kind === 'human' && subject.id === userId
+          ) &&
+          statementAuthorApplies(statement, authorCurrent)
+      ),
+  };
 }
 
 /** Filters active non-restrictive statements whose author lost authority; restrictions stay and read errors propagate. */
@@ -248,7 +313,6 @@ export const SUPPLY_OPERATION_IDS = [
   'administration.server-mcp-update-binding',
   'administration.server-mcp-remove',
   'administration.mcp-discovery-preview',
-  'catalog.shared-mcp-set-disabled',
   'catalog.mcp-create',
   'catalog.mcp-stage-version',
   'catalog.mcp-select',
@@ -435,11 +499,8 @@ const ENTRY_CLASS_RULES = [
   entryClassRule('owner-entry', ['token.set-delegation'], ['session-or-admin-bearer']),
 ] as const;
 
-export const RUNTIME_FILE_SUPPLY_BY_KIND = [] as const satisfies readonly ApiOperationId[];
-
 /** Operations whose entry-class rules depend on input fields inside `entryClasses`. */
 const CONDITIONAL_ENTRY_CLASS_OPERATION_IDS = [
-  ...RUNTIME_FILE_SUPPLY_BY_KIND,
   'config.apply',
   'config.bundle-apply',
   'goal.cancel',
@@ -472,6 +533,7 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'automation.update',
   'backup.create',
   'bootstrap.consume',
+  'catalog.shared-mcp-set-disabled',
   'catalog.skill-candidate-submit',
   'catalog.skill-candidate-withdraw',
   'channel.close',
@@ -533,7 +595,6 @@ const UNRESTRICTED_MUTATING_OPERATION_IDS = [
   'thread.mark-read',
   'thread.message-append',
   'thread.update',
-  'turn.feedback',
   'turn.interrupt',
   'turn.server.interrupt',
   'turn.start',
@@ -588,24 +649,6 @@ export const UNRESTRICTED_MUTATING_OPERATIONS: ReadonlySet<MutatingApiOperationI
   UNRESTRICTED_MUTATING_OPERATION_IDS
 );
 
-function configBundleMemberKinds(input: Readonly<Record<string, unknown>>): readonly string[] {
-  const manifest = input.manifest;
-  if (typeof manifest !== 'object' || manifest === null) return [];
-  const documents = (manifest as { documents?: unknown }).documents;
-  if (!Array.isArray(documents)) return [];
-  const kinds: string[] = [];
-  for (const doc of documents) {
-    if (
-      typeof doc === 'object' &&
-      doc !== null &&
-      typeof (doc as { kind?: unknown }).kind === 'string'
-    ) {
-      kinds.push((doc as { kind: string }).kind);
-    }
-  }
-  return kinds;
-}
-
 /** Independent associations for client, role, and credential ceilings. Resource authority is still required. */
 export function entryClasses({
   operationId,
@@ -633,25 +676,10 @@ export function entryClasses({
   };
   const classes: [string, boolean][] = [];
   if (operationId !== null) {
-    const applyKind =
-      operationId === 'config.apply' && typeof input.key === 'object' && input.key !== null
-        ? (input.key as { kind?: unknown }).kind
-        : undefined;
-    const bundleMemberKinds =
-      operationId === 'config.bundle-apply' ? configBundleMemberKinds(input) : [];
-    const runtimeSupply =
-      (RUNTIME_FILE_SUPPLY_BY_KIND.some((id) => id === operationId) &&
-        (input.kind === 'gateway' || input.kind === 'provider')) ||
-      (operationId === 'config.apply' &&
-        (applyKind === 'gateway' || applyKind === 'provider' || applyKind === 'supply.catalog')) ||
-      (operationId === 'config.bundle-apply' &&
-        (input.scopeKind === 'server' || bundleMemberKinds.includes('supply.catalog')));
-    const runtimeIdentity =
-      (operationId === 'config.apply' && applyKind === 'subscription') ||
-      (operationId === 'config.bundle-apply' && bundleMemberKinds.includes('subscription'));
-    if (SUPPLY_OPERATIONS.has(operationId) || runtimeSupply)
+    const config = configEntryLimits(operationId, input);
+    if (SUPPLY_OPERATIONS.has(operationId) || config?.supply)
       classes.push(['administrator', administrator], ['supply', human || delegatedAdmin]);
-    if (IDENTITY_ENTRY_OPERATIONS.has(operationId) || runtimeIdentity) {
+    if (IDENTITY_ENTRY_OPERATIONS.has(operationId) || config?.identity) {
       const bootstrapEnrollment =
         operationId === 'nanohost.enroll' &&
         serverAdmin &&

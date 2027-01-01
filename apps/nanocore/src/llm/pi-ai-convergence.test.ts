@@ -17,7 +17,6 @@ import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-code
 import { xaiProvider } from '@earendil-works/pi-ai/providers/xai';
 import { describe, expect, it, vi } from 'vitest';
 import type { ResolvedLLMProviderConfig } from '../providers/llm-config.js';
-import { asPiAiGatewayClientDouble } from '../test-support/pi-ai-gateway-client-double.js';
 import type { OpenAICompatibleResponsesResponse } from './openai-compatible-client.js';
 import { PiAiGatewayClient } from './pi-ai-client.js';
 import { LLMGatewayProviderDispatcher } from './provider-dispatcher.js';
@@ -1041,24 +1040,6 @@ describe('Gateway stock IR convergence', () => {
       expect(faux.state.callCount).toBe(0);
     }
   );
-
-  it('keeps the Chat dispatcher on its exact public mapping seam', async () => {
-    const { provider } = setup('openai-responses');
-    const chat = vi.fn(async () => ({ choices: [] }));
-    const responses = vi.fn();
-    const dispatcher = new LLMGatewayProviderDispatcher({
-      piAiClient: asPiAiGatewayClientDouble({
-        createChatCompletion: chat,
-        createResponses: responses,
-      }),
-    });
-    await dispatcher.createChatCompletion(provider, {
-      model: 'physical',
-      messages: [{ role: 'user', content: 'hello' }],
-    });
-    expect(chat).toHaveBeenCalledOnce();
-    expect(responses).not.toHaveBeenCalled();
-  });
 });
 
 it.each([false, true])(

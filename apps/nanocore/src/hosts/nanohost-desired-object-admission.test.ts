@@ -84,7 +84,7 @@ it('admits a desired object only with a full image request ID, and a Sandbox onl
   ).toEqual({ derivedOriginEpochId: 'hepoch_01950000-0000-7000-8000-000000000001' });
 });
 
-it('keeps pre-change createInput bytes and createRequestId identical, requires createInput, and refuses the ten removed Host object fields', () => {
+it('keeps the create request of a Sandbox byte for byte, so that a Host knows it again, and refuses unknown fields', () => {
   const sandboxId = 'sbxi_00000000-0000-7000-8000-000000000001';
   const attemptId = 'attempt_00000000-0000-7000-8000-000000000001';
   const packageSnapshotId = 'aepsnap_host-commands';
@@ -146,28 +146,11 @@ it('keeps pre-change createInput bytes and createRequestId identical, requires c
   delete withoutCreateInput.createInput;
   expect(HostSandboxObjectSpecSchema.safeParse(withoutCreateInput).success).toBe(false);
 
-  for (const [field, value] of [
-    ['credentialBindings', []],
-    ['environment', {}],
-  ] as const) {
-    expect(HostSandboxObjectSpecSchema.safeParse({ ...spec, [field]: value }).success).toBe(false);
-  }
-  for (const [field, value] of [
-    ['ownerUid', 1000],
-    ['ownerGid', 1000],
-    ['workingDirectory', '/workspace'],
-    ['platformOs', 'linux'],
-    ['platformArchitecture', 'x86_64'],
-    ['layoutFamily', 'openkit-worker'],
-    ['layoutVersion', '1'],
-  ] as const) {
-    expect(
-      HostSandboxObjectSpecSchema.safeParse({
-        ...spec,
-        storage: { ...spec.storage, [field]: value },
-      }).success
-    ).toBe(false);
-  }
+  for (const unknown of [
+    { ...spec, unknown: true },
+    { ...spec, storage: { ...spec.storage, unknown: true } },
+  ])
+    expect(HostSandboxObjectSpecSchema.safeParse(unknown).success).toBe(false);
 
   expect(() =>
     buildTurnTransferObjectInput('workspace.collect', {

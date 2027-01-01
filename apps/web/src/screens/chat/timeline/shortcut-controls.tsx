@@ -1,10 +1,5 @@
 import { type Ref, useCallback, useLayoutEffect, useRef } from 'react';
-import {
-  ActionButton,
-  type ActionButtonProps,
-  type OkToggleButtonProps,
-  ToggleButton,
-} from '../../../primitives';
+import { ActionButton, type ActionButtonProps } from '../../../primitives';
 
 function useKeyShortcutsRef(
   keyshortcuts: string | undefined,
@@ -40,18 +35,4 @@ export function ShortcutActionButton({
 }: ShortcutActionButtonProps) {
   const keyRef = useKeyShortcutsRef(keyshortcuts, ref);
   return <ActionButton {...props} ref={keyRef} />;
-}
-
-export interface ShortcutToggleButtonProps extends OkToggleButtonProps {
-  'aria-keyshortcuts'?: string;
-}
-
-/** ToggleButton with valid key-shortcut metadata that React Aria 1.22 does not forward. */
-export function ShortcutToggleButton({
-  ref,
-  'aria-keyshortcuts': keyshortcuts,
-  ...props
-}: ShortcutToggleButtonProps) {
-  const keyRef = useKeyShortcutsRef(keyshortcuts, ref);
-  return <ToggleButton {...props} ref={keyRef} />;
 }

@@ -30,9 +30,7 @@ import {
   type WorkspaceSettingsConfigV2,
   WorkspaceSettingsConfigV2Schema,
 } from '@openkit/config-schema';
-import type { ActorRef } from '@openkit/protocol';
 import { canonicalJsonText } from '@openkit/protocol';
-import { policyDigest } from '@openkit/protocol/digest';
 import type { z } from 'zod';
 import { OperationError } from '../operation-error-core.js';
 import { StorageOperationRefusalError } from '../storage/storage-operation-refusal.js';
@@ -40,16 +38,12 @@ import {
   type ConfigExtensionWarning,
   type ConfigFieldHorizon,
   type ConfigKindDescriptor,
-  type ConfigPolicyAuthorizer,
-  type ConfigSemanticDiff,
   type ConfigSqlHandle,
-  type ConfigStoredRevision,
   collectExtensionWarnings,
   computeCanonicalDocumentDigest,
   formatCanonicalConfigExport,
-  parseStrictConfigJsonc,
 } from './config-spine-contract.js';
-import { publishConfigRevisionInTx, readConfigHeadInTx } from './config-spine-sql.js';
+import { readRevisionExtensionsInTx } from './config-spine-sql.js';
 import { formatZodIssueJsonPath } from './model-presets.js';
 
 function formatDescriptorZodError(kind: ConfigKindId, error: z.ZodError): string {
@@ -164,24 +158,6 @@ function readKnowledgeMountsInTx(
     root: row.root_path,
     default: row.is_default === 1,
   }));
-}
-
-function readRevisionExtensionsInTx(
-  tx: ConfigSqlHandle,
-  key: ConfigEntityKey,
-  revisionId: string
-): Record<string, unknown> | undefined {
-  const row = tx.get<{ extensions_json: string | null }>(
-    `SELECT extensions_json FROM config_revisions
-     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND revision_id = ?`,
-    key.scopeKind,
-    key.ownerId,
-    key.kind,
-    key.instanceId,
-    revisionId
-  );
-  if (!row?.extensions_json) return undefined;
-  return JSON.parse(row.extensions_json) as Record<string, unknown>;
 }
 
 // ---------------------------------------------------------------------------
@@ -878,6 +854,20 @@ export const modelCatalogKindDescriptor: ConfigKindDescriptor<
 // 5. provider/<id> descriptor (C, v2, removable, R1 #5)
 // ---------------------------------------------------------------------------
 
+/** Server provider kinds that authenticate with an API key rather than local or subscription auth. */
+export const API_KEY_PROVIDER_KINDS: ReadonlySet<ProviderConfigV2['kind']> = new Set([
+  'direct',
+  'llm-gateway',
+  'custom',
+]);
+
+/** Returns whether a Server provider document is an API-key kind saved without a key reference. */
+export function isKeylessApiKeyProvider(doc: ProviderConfigV2 | null | undefined): boolean {
+  return Boolean(
+    doc && API_KEY_PROVIDER_KINDS.has(doc.kind) && doc.credentialSource.kind === 'none'
+  );
+}
+
 export const providerKindDescriptor: ConfigKindDescriptor<'provider', ProviderConfigV2> = {
   kind: 'provider',
   ownerModule: 'Gateway',
@@ -898,10 +888,18 @@ export const providerKindDescriptor: ConfigKindDescriptor<'provider', ProviderCo
         400
       );
     }
-    const warnings = collectExtensionWarnings(parsed.data.extensions, 'authority');
+    const warnings = [...collectExtensionWarnings(parsed.data.extensions, 'authority')];
     const doc = { ...parsed.data };
     if (doc.modelMetadata && Object.keys(doc.modelMetadata).length === 0) {
       delete doc.modelMetadata;
+    }
+    if (isKeylessApiKeyProvider(doc)) {
+      warnings.push({
+        path: 'credentialSource',
+        key: 'credentialSource',
+        message:
+          'Provider saved without an API key. Add its first API key later in Settings → Models and providers or through config.apply with credentialSource.kind "vault-key", a fresh vault:// reference, and initialProviderApiKey.',
+      });
     }
     return { document: doc, warnings };
   },
@@ -1084,213 +1082,6 @@ export function findGatewayMembersReferencingProvider(
     }
   }
   return dependents;
-}
-
-/** Vault hook executed inside the winning C transaction for exact Provider key removal (R1 #5). */
-export interface ProviderRemovalVaultHooks {
-  readonly revokeKeyReferenceInTx: (args: {
-    readonly secretRef: string;
-    readonly expectedMaterialVersion?: number | undefined;
-  }) => {
-    readonly status: 'revoked' | 'already-revoked-without-material' | 'absent';
-    readonly needsExternalErasure: boolean;
-  };
-  readonly eraseExternalMaterialAfterCommit?: (
-    secretRef: string
-  ) => Promise<'confirmed' | 'failed' | 'unknown'>;
-}
-
-/**
- * Executes atomic Provider profile removal inside the winning C transaction (S2 §4.7, R1 #5).
- *
- * - Key profiles revoke only their exact Server `secretRef` (never an account pair) inside the same
- *   C transaction as the winning head change; a stale or losing removal withdraws nothing.
- * - Subscription profiles and credentialless profiles trigger ZERO account or key withdrawal.
- * - Gateway routes referencing the removed Provider stay authored and become unavailable.
- */
-/**
- * Synchronous Core-transaction half of Provider profile removal (S2 §4.7, R1 #5).
- * Runs inside the SQLite write transaction so head tombstoning and exact `secretRef` revocation
- * commit atomically, returning `pendingExternalErasureRef` for post-commit external erasure.
- */
-export function removeProviderProfileInCoreTx(args: {
-  readonly tx: ConfigSqlHandle;
-  readonly providerId: string;
-  readonly expectedRevisionId: string;
-  readonly expectedMaterialVersion?: number | undefined;
-  readonly proposer: ActorRef;
-  readonly reason: string;
-  readonly decisionId: string;
-  readonly auditEventId: string;
-  readonly publishedAt: string;
-  readonly targetGeneration: string;
-  readonly requestKey: string;
-  readonly vaultHooks: Pick<ProviderRemovalVaultHooks, 'revokeKeyReferenceInTx'>;
-  readonly authorizer: ConfigPolicyAuthorizer;
-}): {
-  readonly revision: ConfigStoredRevision<ProviderConfigV2>;
-  readonly replayed: boolean;
-  readonly unavailableDependents: readonly string[];
-  readonly pendingExternalErasureRef: string | null;
-} {
-  const key: ConfigEntityKey = {
-    scopeKind: 'server',
-    ownerId: 'server',
-    kind: 'provider',
-    instanceId: args.providerId,
-  };
-  const auth = args.authorizer({
-    actor: args.proposer,
-    action: 'remove',
-    key,
-    widening: false,
-  });
-  if (!auth.allowed) {
-    throw new OperationError(
-      'forbidden',
-      auth.reason ?? 'Provider removal is not authorized.',
-      403
-    );
-  }
-
-  const currentHead = readConfigHeadInTx(args.tx, providerKindDescriptor, key);
-  if (!currentHead || currentHead.removed || !currentHead.document) {
-    throw new OperationError(
-      'config_revision_conflict',
-      `Provider "${args.providerId}" is not active.`,
-      409
-    );
-  }
-  if (currentHead.revisionId !== args.expectedRevisionId) {
-    throw new OperationError(
-      'config_revision_conflict',
-      `Stale Provider revision ${args.expectedRevisionId}; current head is ${currentHead.revisionId}.`,
-      409
-    );
-  }
-
-  const gatewayHead = readConfigHeadInTx(args.tx, gatewayKindDescriptor, {
-    scopeKind: 'server',
-    ownerId: 'server',
-    kind: 'gateway',
-    instanceId: 'default',
-  });
-  const unavailableDependents = findGatewayMembersReferencingProvider(
-    gatewayHead?.document ?? null,
-    args.providerId
-  );
-
-  const inputHash = policyDigest([
-    'openkit.provider.remove.v1',
-    args.providerId,
-    args.expectedRevisionId,
-    args.reason,
-  ]);
-  const published = publishConfigRevisionInTx(args.tx, providerKindDescriptor, {
-    key,
-    expectedRevisionId: args.expectedRevisionId,
-    document: null,
-    remove: true,
-    proposer: args.proposer,
-    reason: args.reason,
-    decisionId: args.decisionId,
-    auditEventId: args.auditEventId,
-    publishedAt: args.publishedAt,
-    targetGeneration: args.targetGeneration,
-    requestKey: args.requestKey,
-    inputHash,
-  });
-
-  if (published.replayed) {
-    return {
-      revision: published.revision,
-      replayed: true,
-      unavailableDependents,
-      pendingExternalErasureRef: null,
-    };
-  }
-
-  const cs = currentHead.document.credentialSource;
-  if (cs.kind !== 'vault-key') {
-    // Subscription and credentialless profiles NEVER withdraw an account or unrelated Vault key.
-    return {
-      revision: published.revision,
-      replayed: false,
-      unavailableDependents,
-      pendingExternalErasureRef: null,
-    };
-  }
-
-  const revoked = args.vaultHooks.revokeKeyReferenceInTx({
-    secretRef: cs.secretRef,
-    expectedMaterialVersion: args.expectedMaterialVersion,
-  });
-
-  return {
-    revision: published.revision,
-    replayed: false,
-    unavailableDependents,
-    pendingExternalErasureRef: revoked.needsExternalErasure ? cs.secretRef : null,
-  };
-}
-
-/**
- * Executes atomic Provider profile removal inside the winning C transaction (S2 §4.7, R1 #5).
- *
- * - Key profiles revoke only their exact Server `secretRef` (never an account pair) inside the same
- *   C transaction as the winning head change; a stale or losing removal withdraws nothing.
- * - Subscription profiles and credentialless profiles trigger ZERO account or key withdrawal.
- * - Gateway routes referencing the removed Provider stay authored and become unavailable.
- */
-export async function removeProviderProfileAtomic(args: {
-  readonly tx: ConfigSqlHandle;
-  readonly providerId: string;
-  readonly expectedRevisionId: string;
-  readonly expectedMaterialVersion?: number | undefined;
-  readonly proposer: ActorRef;
-  readonly reason: string;
-  readonly decisionId: string;
-  readonly auditEventId: string;
-  readonly publishedAt: string;
-  readonly targetGeneration: string;
-  readonly requestKey: string;
-  readonly vaultHooks: ProviderRemovalVaultHooks;
-  readonly authorizer: ConfigPolicyAuthorizer;
-}): Promise<{
-  readonly revision: ConfigStoredRevision<ProviderConfigV2>;
-  readonly replayed: boolean;
-  readonly unavailableDependents: readonly string[];
-  readonly externalErasure?: {
-    readonly status: 'confirmed' | 'failed' | 'unknown';
-    readonly referenceId: string;
-  };
-}> {
-  const txResult = removeProviderProfileInCoreTx(args);
-  if (!txResult.pendingExternalErasureRef || !args.vaultHooks.eraseExternalMaterialAfterCommit) {
-    return {
-      revision: txResult.revision,
-      replayed: txResult.replayed,
-      unavailableDependents: txResult.unavailableDependents,
-    };
-  }
-
-  let erasureStatus: 'confirmed' | 'failed' | 'unknown';
-  try {
-    erasureStatus = await args.vaultHooks.eraseExternalMaterialAfterCommit(
-      txResult.pendingExternalErasureRef
-    );
-  } catch {
-    erasureStatus = 'unknown';
-  }
-  return {
-    revision: txResult.revision,
-    replayed: txResult.replayed,
-    unavailableDependents: txResult.unavailableDependents,
-    externalErasure: {
-      status: erasureStatus,
-      referenceId: txResult.pendingExternalErasureRef,
-    },
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2310,129 +2101,3 @@ export const STANDARD_CONFIG_KIND_DESCRIPTORS: ReadonlyMap<ConfigKindId, AnyConf
     ['workspace.data-sources', eraseDescriptor(workspaceDataSourcesKindDescriptor)],
     ['user.preferences', eraseDescriptor(userPreferencesKindDescriptor)],
   ]);
-
-/**
- * Uniform text round-trip validate + diff + pre-change Policy Kernel authorize + atomic apply
- * for any registered descriptor (S2 §4.8).
- */
-export function applyTextConfigChangeInTx<TDoc>(args: {
-  readonly tx: ConfigSqlHandle;
-  readonly descriptor: ConfigKindDescriptor<ConfigKindId, TDoc>;
-  readonly key: ConfigEntityKey;
-  readonly expectedRevisionId: string | null;
-  readonly text: string | null;
-  readonly remove?: boolean | undefined;
-  readonly proposer: ActorRef;
-  readonly reason: string;
-  readonly decisionId: string;
-  readonly auditEventId: string;
-  readonly publishedAt: string;
-  readonly targetGeneration: string;
-  readonly requestKey: string;
-  readonly rollbackSourceRevisionId?: string | null | undefined;
-  readonly authorizer: ConfigPolicyAuthorizer;
-  readonly existingDependents?: readonly string[] | undefined;
-}): {
-  readonly revision: ConfigStoredRevision<TDoc>;
-  readonly diff: ConfigSemanticDiff;
-  readonly warnings: readonly ConfigExtensionWarning[];
-  readonly replayed: boolean;
-} {
-  const remove = Boolean(args.remove);
-  let parsedDoc: TDoc | null = null;
-  let warnings: readonly ConfigExtensionWarning[] = [];
-  if (!remove) {
-    if (args.text === null) {
-      throw new OperationError(
-        'invalid_request',
-        'Configuration text is required when remove is false.',
-        400
-      );
-    }
-    const rawObj = parseStrictConfigJsonc(
-      args.text,
-      undefined,
-      `${args.key.kind}/${args.key.instanceId}`
-    );
-    const parsed = args.descriptor.parseDocument(rawObj, args.key);
-    parsedDoc = parsed.document;
-    warnings = parsed.warnings;
-  }
-
-  const currentHead = readConfigHeadInTx(args.tx, args.descriptor, args.key);
-  const diff = args.descriptor.diff({
-    key: args.key,
-    base: currentHead?.document ?? null,
-    next: parsedDoc,
-    remove,
-    existingDependents: args.existingDependents,
-  });
-
-  if (!diff.nonLockoutOk) {
-    throw new OperationError(
-      'policy_no_administrator_left',
-      'Configuration change refused: would lock out all deployment administrators.',
-      409
-    );
-  }
-
-  const action = remove
-    ? 'remove'
-    : args.rollbackSourceRevisionId
-      ? 'rollback'
-      : currentHead === null
-        ? 'create'
-        : 'replace';
-
-  const removesChannelRefusal =
-    args.key.kind === 'workspace.settings' &&
-    (currentHead?.document as WorkspaceSettingsConfigV2 | null)?.channels === 'off' &&
-    (parsedDoc as WorkspaceSettingsConfigV2 | null)?.channels !== 'off';
-
-  // Always check PRE-CHANGE Policy authority (ENG-NO-CEILING-FILE-1228).
-  const authResult = args.authorizer({
-    actor: args.proposer,
-    action,
-    key: args.key,
-    widening: diff.widening,
-    removesChannelRefusal,
-  });
-  if (!authResult.allowed) {
-    throw new OperationError(
-      'forbidden',
-      authResult.reason ?? `Not authorized to ${action} ${args.key.kind}/${args.key.instanceId}.`,
-      403
-    );
-  }
-
-  const inputHash = policyDigest([
-    'openkit.config-apply.v1',
-    args.key,
-    args.expectedRevisionId,
-    remove ? 'remove' : args.descriptor.computeDocumentDigest(parsedDoc as TDoc),
-    args.rollbackSourceRevisionId ?? null,
-  ]);
-
-  const published = publishConfigRevisionInTx(args.tx, args.descriptor, {
-    key: args.key,
-    expectedRevisionId: args.expectedRevisionId,
-    document: parsedDoc,
-    remove,
-    proposer: args.proposer,
-    reason: args.reason,
-    decisionId: args.decisionId,
-    auditEventId: args.auditEventId,
-    publishedAt: args.publishedAt,
-    targetGeneration: args.targetGeneration,
-    requestKey: args.requestKey,
-    inputHash,
-    rollbackSourceRevisionId: args.rollbackSourceRevisionId ?? null,
-  });
-
-  return {
-    revision: published.revision,
-    diff: { ...diff, warnings },
-    warnings,
-    replayed: published.replayed,
-  };
-}

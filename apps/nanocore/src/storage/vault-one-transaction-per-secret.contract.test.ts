@@ -15,6 +15,7 @@ import { allocateEntityId } from '@openkit/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ProviderSubscriptionAccountManager } from '../llm/provider-subscription-accounts.js';
 import { revokeVaultProviderCredential } from '../providers/vault-credential-resolver.js';
+import { readSubscriptionBase } from '../test-support/runtime-config.js';
 import { fixtureMaterial } from '../test-support/vault-values.js';
 import { makeVaultHistoryInert } from '../vault/vault-portable.js';
 import {
@@ -25,7 +26,12 @@ import {
 import { createVaultUnlockState } from '../vault/vault-unlock-state.js';
 import { getCoreStorageClient } from './core-write-entry.js';
 import { snapshotSqliteToPortableCopy } from './migrate.js';
-import { createStorageFixture, type StorageFixture } from './test-support/storage-fixture.js';
+import {
+  createStorageFixture,
+  initializeFixturePolicy,
+  type StorageFixture,
+  seedFixtureUsers,
+} from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 // A-VLT-1, A-VLT-2, A-VLT-7, A-VLT-16. Check the stored outcome after an interruption.
@@ -283,6 +289,8 @@ it('names an unreadable owner when the first key check cannot be made', async ()
 });
 
 it('ignores a late sign-in after cancellation and accepts the next completed sign-in', async () => {
+  seedFixtureUsers(fixture);
+  initializeFixturePolicy(fixture);
   const { dataRoot } = fixture;
   await state.unlock({ masterKey });
   const pair = { subscriptionProviderId: 'openai-codex', accountSlotId: 'primary' } as const;
@@ -291,7 +299,10 @@ it('ignores a late sign-in after cancellation and accepts the next completed sig
     vaultBackend: () => state.backend(),
     onReferenceRevoked: async () => {},
   });
-  await accounts.createAccount(pair);
+  await accounts.createAccount({
+    ...pair,
+    expectedReadSet: await readSubscriptionBase(dataRoot, pair),
+  });
   const handle = await accounts.getPairHandle(pair);
   const oauth = handle.models.getProvider(pair.subscriptionProviderId)!.auth.oauth!;
   let cancel = true;

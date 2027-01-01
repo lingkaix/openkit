@@ -1,0 +1,12 @@
+[
+  {
+    "scope": "packages/app-api-schemas/src/operation-definitions.ts",
+    "symbol": "metadataValueEqual",
+    "allowedModules": []
+  },
+  {
+    "scope": "packages/protocol/src/operations.ts",
+    "literal": "usesBootstrapSecret:",
+    "allowedModules": []
+  }
+]

@@ -22,6 +22,7 @@ import {
 } from 'react-aria-components';
 import { useNavigate } from 'react-router-dom';
 import { Icon, InlineAlert } from '../../primitives';
+import { workspaceOfferText } from '../../screens/account/workspace-offer-label';
 import {
   threadPath,
   threadRouteState,
@@ -108,7 +109,7 @@ export function SearchPaletteProvider({ children }: { children: ReactNode }) {
         isDismissable
         isOpen={isOpen}
         onOpenChange={setOpen}
-        className="fixed inset-0 z-50 flex items-start justify-center bg-fg/40 px-6 pt-[12vh]"
+        className="fixed inset-0 z-50 flex items-start justify-center bg-fg/40 px-6 pt-24"
       >
         <Modal className="ok-dialog ok-dialog-l ok-search-palette p-0 outline-none">
           <SearchPalette onClose={() => setOpen(false)} />
@@ -158,7 +159,7 @@ export function SearchPalette({ onClose }: { onClose: () => void }) {
       .map((workspace) => ({
         key: `workspace:${workspace.id}`,
         group: 'workspace',
-        title: workspace.name,
+        title: workspaceOfferText(workspace.name, workspace.id),
         path: '/',
         workspaceId: workspace.id,
       }));

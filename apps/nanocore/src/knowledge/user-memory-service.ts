@@ -56,7 +56,6 @@ import {
   fileWorkerValidateMemoryCandidate,
   fileWorkerWriteAtomic,
 } from '../storage/file-worker-client.js';
-import type { FileWorkerNotebookValidation } from '../storage/file-worker-protocol.js';
 import { userDbPath, userMemoryRoot } from '../storage/fs-layout.js';
 import type { StorageCaller } from '../storage/storage-caller.js';
 import { userTarget } from '../storage/workspace-target.js';
@@ -66,6 +65,7 @@ import {
   userNotebookStorageOperations,
 } from '../storage-operations/knowledge.js';
 import { pageBytesContainCredentialPattern } from './credential-review.js';
+import type { FileWorkerNotebookValidation } from './file-operations.js';
 import {
   deriveKnowledgeSourceId,
   knowledgeProposalId,

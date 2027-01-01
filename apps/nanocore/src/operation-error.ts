@@ -1,6 +1,7 @@
-import { OperationError } from './operation-error-core.js';
+import { isSqliteLockError, OperationError } from './operation-error-core.js';
 
 export {
+  isSqliteError,
   OperationError,
   type OperationErrorOptions,
   WorkspaceCaptureAdmissionError,
@@ -26,13 +27,6 @@ export const WORKSPACE_ACCESS_DENIED = {
   status: 403,
 } as const;
 
-/** True when `error` is a SQLite driver error (`SqliteError` with a `SQLITE_*` code), without importing a native driver on Main. */
-export function isSqliteError(error: unknown): error is Error & { readonly code: string } {
-  if (!(error instanceof Error) || error.name !== 'SqliteError') return false;
-  const code = (error as Error & { readonly code?: unknown }).code;
-  return typeof code === 'string' && code.startsWith('SQLITE_');
-}
-
 /** Whitelists shared HTTP/MCP failure fields; only known native error classes can establish storage contention, never arbitrary thrown objects. */
 export function projectOperationError(error: unknown) {
   // A refusal from the storage worker carries only a code, message and status from a fixed catalog.
@@ -46,9 +40,7 @@ export function projectOperationError(error: unknown) {
     error.diagnostic?.check === WORKSPACE_SELECTION_CHANGED
   )
     return { code: 'workspace_frozen', ...APPROVED_STORAGE_REFUSALS.workspace_frozen };
-  const storageBusy =
-    isControlStoreUnavailableError(error) ||
-    (isSqliteError(error) && /^(SQLITE_BUSY|SQLITE_LOCKED)(_|$)/.test(error.code));
+  const storageBusy = isControlStoreUnavailableError(error) || isSqliteLockError(error);
   const noSpace =
     error instanceof ControlStoreNoSpaceError ||
     (error instanceof ControlStoreWorkerError &&
@@ -101,6 +93,26 @@ export function projectOperationError(error: unknown) {
     ...(failure.details === undefined ? {} : { details: failure.details }),
     ...(failure.path === undefined ? {} : { path: failure.path }),
   };
+}
+
+/** Only an authorized external Action can disclose the current Vault stop. */
+export class ActionLoginRequiredError extends OperationError {
+  declare readonly details: {
+    readonly status: 'login-required';
+    readonly outcome: 'failed' | 'unknown';
+    readonly renewer: null;
+  };
+
+  constructor(outcome: 'failed' | 'unknown', options?: ErrorOptions) {
+    super(
+      outcome === 'unknown' ? 'outcome_unknown' : 'login_required',
+      outcome === 'unknown'
+        ? 'Login required. The write may have taken effect. Inspect the original request before any new call.'
+        : 'Login required to use this connection.',
+      409,
+      { ...options, details: { status: 'login-required', outcome, renewer: null } }
+    );
+  }
 }
 
 /**

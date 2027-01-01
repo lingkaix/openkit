@@ -1,19 +1,14 @@
 import { ApiCallError } from '@openkit/core-client';
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { allocateEntityId } from '@openkit/protocol';
+import { act, cleanup, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DisconnectedBanner } from '../../../app/DisconnectedBanner';
+import { deferred } from '../../../test/deferred';
 import { useLiveThreadItems } from '../data';
-import {
-  client,
-  deferred,
-  Harness,
-  page,
-  queryOwner,
-  THREAD,
-  TURN,
-  WS,
-} from './__fixtures__/tw57fix';
+import { client, Harness, ITEM, page, queryOwner, THREAD, TURN, WS } from './__fixtures__/tw57fix';
+import { timelineFixture } from './tw4fix2-fixture';
 import { useRunItemWindow, useTimelineWindow } from './use-timeline-window';
+import type { TimelineAnchorRequest } from './window';
 
 const owners: ReturnType<typeof queryOwner>[] = [];
 beforeEach(() => {
@@ -32,11 +27,23 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function ResyncReader() {
+/** Every place at which a reader can open the Timeline. */
+const anchors: { [Kind in TimelineAnchorRequest['kind']]: TimelineAnchorRequest & { kind: Kind } } =
+  {
+    latest: { kind: 'latest' },
+    turn: { kind: 'turn', turnId: TURN },
+    item: { kind: 'item', itemId: ITEM },
+    'approval-request': { kind: 'approval-request', approvalRequestId: 'approval-one' },
+    'user-input-request': { kind: 'user-input-request', userInputRequestId: 'question-one' },
+    attention: { kind: 'attention', rowId: 'row-one' },
+    'catch-up': { kind: 'catch-up' },
+  };
+
+function ResyncReader({ anchor }: { anchor: TimelineAnchorRequest }) {
   const runs = useTimelineWindow({
     workspaceId: WS,
     threadId: THREAD,
-    anchor: { kind: 'latest' },
+    anchor,
     enabled: true,
     running: true,
     pending: false,
@@ -66,9 +73,12 @@ function ResyncReader() {
 // Reconnect: cursor expiry requires authoritative snapshots, including in-place
 // edits. TB4's dashboard fixture deliberately has items: [], as the contract requires.
 describe('TW57FIX bounded resync', () => {
-  it.each(['run', 'open Item window'] as const)(
-    'recovers a lost edit in the active %s after cursor expiry',
-    async (target) => {
+  it.each([
+    ...Object.values(anchors).map((anchor) => ['run', anchor.kind] as const),
+    ['open Item window', 'latest'] as const,
+  ])(
+    'recovers a lost edit in the active %s after cursor expiry when the reader came by %s',
+    async (target, kind) => {
       const cache = queryOwner();
       owners.push(cache);
       let edited = false;
@@ -97,7 +107,7 @@ describe('TW57FIX bounded resync', () => {
       render(
         <Harness api={api} cache={cache}>
           <DisconnectedBanner />
-          <ResyncReader />
+          <ResyncReader anchor={anchors[kind]} />
         </Harness>
       );
       await screen.findByText('Run old text');
@@ -118,4 +128,58 @@ describe('TW57FIX bounded resync', () => {
       ).not.toBeInTheDocument();
     }
   );
+});
+
+it('keeps a late page of steps with the run that requested it', async () => {
+  const f = timelineFixture(WS, THREAD);
+  const other = allocateEntityId('tu');
+  const earlier = deferred<ReturnType<typeof f.page>>();
+  const read = vi.fn(async ({ turnId, cursor }: { turnId: string; cursor?: string }) =>
+    cursor
+      ? earlier.promise
+      : f.page([], {
+          view: 'items',
+          items: [f.detail(f.command(turnId, 'Current step'))],
+          beforeCursor: turnId === TURN ? 'earlier' : null,
+        })
+  );
+  const cache = queryOwner();
+  owners.push(cache);
+  const api = client({ 'thread.timeline': read });
+  const { result, rerender } = renderHook(
+    (turnId: string) =>
+      useRunItemWindow({ workspaceId: WS, threadId: THREAD, turnId, enabled: true }),
+    {
+      initialProps: TURN as string,
+      wrapper: ({ children }) => (
+        <Harness api={api} cache={cache}>
+          {children}
+        </Harness>
+      ),
+    }
+  );
+  await waitFor(() => expect(result.current.data?.beforeCursor).toBe('earlier'));
+  act(() => result.current.pageEarlier());
+  await waitFor(() =>
+    expect(read).toHaveBeenCalledWith(expect.objectContaining({ cursor: 'earlier' }))
+  );
+  rerender(other);
+  await waitFor(() => expect(result.current.completeItems[0]?.turnId).toBe(other));
+  expect(result.current.paging).toBe(false);
+  await act(async () => {
+    earlier.resolve(
+      f.page([], {
+        view: 'items',
+        items: [f.detail(f.command(TURN, 'Earlier step'))],
+        beforeCursor: 'oldest',
+      })
+    );
+    await earlier.promise;
+  });
+  rerender(TURN);
+  await waitFor(() => expect(result.current.completeItems).toHaveLength(2));
+  expect(result.current.data?.beforeCursor).toBe('oldest');
+  rerender(other);
+  expect(result.current.completeItems.map((item) => item.turnId)).toEqual([other]);
+  expect(result.current.data?.beforeCursor).toBeNull();
 });

@@ -48,7 +48,10 @@ export type VaultCredentialExposureClass = z.infer<typeof VaultCredentialExposur
 /** Public Human name upper bound only; each entry retains its existing minimum and type policy. */
 export const HumanDisplayNameInputLimitSchema = z
   .string()
-  .max(256, 'Display name must contain at most 256 Unicode code points.')
+  .refine(
+    (value) => [...value].length <= 256,
+    'Display name must contain at most 256 Unicode code points.'
+  )
   .describe('Human display name: at most 256 Unicode code points.');
 
 /** Public Human email byte bound only; each entry retains its existing email grammar. */

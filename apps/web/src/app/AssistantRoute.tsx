@@ -1,6 +1,4 @@
-import { createRequestId } from '@openkit/core-client';
-import { workspaceIdForOwner } from '@openkit/protocol';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { EmptyState, InlineAlert } from '../primitives';
@@ -12,7 +10,9 @@ import {
   useWorkspaceSummaries,
   useWorkspaces,
 } from '../screens/chat/data';
+import { ChangeStatus } from './ChangeStatus';
 import { useCoreClient } from './core-client';
+import { changeKey, useSentChanges } from './sent-change';
 
 /**
  * `/assistant`: the Personal Assistant (DESIGN.md §3.1).
@@ -27,41 +27,42 @@ export function AssistantRoute() {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
   const { search, hash } = useLocation();
-  // The redirected address keeps its search and hash (`/chat?…#…` arrives here first).
-  const tail = useRef('');
-  tail.current = `${search}${hash}`;
   const workspaces = useWorkspaces();
   const summaries = useWorkspaceSummaries();
   const personal = callerQuickChatWorkspace(summaries.data);
-  const request = useRef<{ workspaceId: string; requestId: string } | null>(null);
-  const opening = useMutation({
-    mutationFn: (input: { workspaceId: string; requestId: string }) =>
-      client.operations['thread.create']({ ...input, name: 'Assistant' }),
-    retry: false,
-    onSettled: (_thread, _error, input) => {
-      void queryClient.invalidateQueries({ queryKey: chatKeys.threads(input.workspaceId) });
-    },
-  });
-  const { mutate } = opening;
-
-  function open(input: { workspaceId: string; requestId: string }) {
-    mutate(input, {
-      onSuccess: (thread) =>
-        navigate(`${threadPath(workspaceIdForOwner(thread.owner), thread.id)}${tail.current}`, {
-          replace: true,
-          state: threadRouteState('chat'),
-        }),
+  const personalId = personal?.id ?? null;
+  const changes = useSentChanges(client);
+  const key = changeKey('assistant', personalId);
+  const state = changes.get(key);
+  const opened = useRef<string | null>(null);
+  function open() {
+    if (!personalId) return;
+    void changes.send({
+      key,
+      operation: 'thread.create',
+      words: 'the Personal Assistant opened',
+      input: { workspaceId: personalId, name: 'Assistant' },
+      confirmed: () => {
+        void queryClient.invalidateQueries({ queryKey: chatKeys.threads(personalId) });
+      },
     });
   }
-
-  const personalId = personal?.id ?? null;
-  // biome-ignore lint/correctness/useExhaustiveDependencies: open once per personal Workspace
+  // biome-ignore lint/correctness/useExhaustiveDependencies: open once per visit to the route
   useEffect(() => {
-    if (!personalId || request.current?.workspaceId === personalId) return;
-    request.current = { workspaceId: personalId, requestId: createRequestId() };
-    open(request.current);
-  }, [personalId]);
-
+    if (!personalId) return;
+    opened.current = key;
+    if (!changes.get(key)) open();
+  }, [personalId, key, changes]);
+  // Only the route that is open now can consume a confirmed destination.
+  useEffect(() => {
+    if (!state?.destination || changes.get(key) !== state) return;
+    const { receivingWorkspaceId, receivingThreadId } = state.destination;
+    changes.dismiss(key);
+    navigate(threadPath(receivingWorkspaceId, receivingThreadId) + search + hash, {
+      replace: true,
+      state: threadRouteState('chat'),
+    });
+  }, [changes, key, state, navigate, search, hash]);
   if (workspaces.isError) {
     return (
       <div className="px-4 py-6">
@@ -72,18 +73,16 @@ export function AssistantRoute() {
       </div>
     );
   }
-  if (opening.isError) {
+  if (state && state.phase !== 'sending' && state.phase !== 'confirmed')
     return (
-      <div className="px-4 py-6">
-        <InlineAlert
-          message="Couldn't open Personal Assistant."
-          onRetry={() => {
-            if (request.current) open(request.current);
-          }}
-        />
-      </div>
+      <ChangeStatus
+        changes={changes}
+        state={state}
+        refused={<InlineAlert message="Couldn't open Personal Assistant." onRetry={open} />}
+      />
     );
-  }
+  if (opened.current === key && !state)
+    return <InlineAlert message="Personal Assistant is closed." onRetry={open} />;
   if (workspaces.isSuccess && summaries.isSuccess && !personal) {
     return (
       <EmptyState

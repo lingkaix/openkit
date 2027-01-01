@@ -23,7 +23,7 @@ export function SteerFixtureScreen() {
     const next = new URLSearchParams();
     next.set('scene', 'accepted');
     next.set('text', draft.input);
-    next.set('requestId', draft.requestId);
+    next.set('requestId', 'req_accepted');
     setParams(next, { replace: true });
   }
 
@@ -41,7 +41,8 @@ export function SteerFixtureScreen() {
       {receipt ? (
         <SteerOutcome
           receipt={receipt}
-          onReplay={() => replaySame(receipt.state === 'unknown' ? 'unknown' : 'not-delivered')}
+          onLook={() => replaySame('unknown')}
+          onRetry={() => replaySame('not-delivered')}
         />
       ) : null}
       {scene === 'unqualified' ? (
@@ -51,7 +52,6 @@ export function SteerFixtureScreen() {
             mode: 'keep-draft',
             turnId: TURN_ID,
             consequence: steerCopy.unqualified,
-            actionLabel: steerCopy.keepDraft,
           }}
           phoneRun={
             stopped
@@ -71,9 +71,10 @@ export function SteerFixtureScreen() {
       ) : (
         <Composer
           key={`${scene}:${requestId}`}
+          frozen={scene === 'unknown'}
           initialDraft={
             scene === 'not-delivered' || scene === 'unknown'
-              ? { input: text, targetRef: '', requestId }
+              ? { input: text, targetRef: '' }
               : undefined
           }
           liveInput={{

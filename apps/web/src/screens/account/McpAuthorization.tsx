@@ -4,6 +4,7 @@ import { useMutation, useQuery } from '@tanstack/react-query';
 import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useConnection, useCoreClient } from '../../app/core-client';
+import { operationFailureMessage } from '../../app/operation-failure';
 import { Button, Card, InlineAlert, Picker, RadioGroup, Skeleton } from '../../primitives';
 import { AccountBoundary, AccountFrame } from './SignInScreen';
 import { useAccountAdmission, useAccountIdentity } from './session';
@@ -217,8 +218,8 @@ function Decision({
         {offer.workspaces.length === 0 && <p>Join a Workspace before connecting this client.</p>}
         {choices.length < offer.workspaces.length && (
           <p>
-            Some Workspaces are hidden. Each name must be unique, differ from the Workspace ID and
-            contain no @ sign.
+            Some Workspaces are hidden. Each name must differ from the Workspace ID and contain no @
+            sign.
           </p>
         )}
         {choices.map(({ id, label }) => (
@@ -263,7 +264,13 @@ function Decision({
       />
       {connection.failed && connectionAlert}
       {decision.isError && (
-        <InlineAlert message="Couldn’t confirm your decision. Check Access Tokens before starting again." />
+        <InlineAlert
+          message={operationFailureMessage(
+            decision.error,
+            'OpenKit declined this decision. Check the connection request in your client.',
+            'Couldn’t confirm your decision. Check Access Tokens before starting again.'
+          )}
+        />
       )}
       <div className="flex justify-end gap-2">
         <Button variant="secondary" isDisabled={busy} onPress={() => decision.mutate(false)}>

@@ -9,11 +9,9 @@ import {
   client,
   dashboard,
   EARLY,
-  Frame,
   note,
   OUTSIDE,
   page,
-  queryOwner,
   RECENT,
   run,
   THREAD,
@@ -21,6 +19,7 @@ import {
   USER,
   WS,
 } from './__fixtures__/tw9verify';
+import { Harness, queryOwner } from './__fixtures__/tw57fix';
 import { digestAnchorLocation } from './digest';
 import { SteerProvider } from './steer-context';
 import { anchorFromSearch } from './window';
@@ -58,12 +57,11 @@ it('TW9VERIFY puts the divider after B when only the addressed Item window conta
     afterCursor: null,
   };
   render(
-    <Frame api={client({ 'thread.timeline': async () => response })} cache={cache()}>
+    <Harness api={client({ 'thread.timeline': async () => response })} cache={cache()}>
       <ThreadStream workspaceId={WS} threadId={THREAD} mode="task" anchor={{ kind: 'catch-up' }} />
-    </Frame>
+    </Harness>
   );
   await screen.findByText('Boundary note B');
-  await screen.findByText('All replies read');
   const boundary = screen.getByText('Boundary note B');
   const divider = screen.getByRole('group', { name: 'New since you were here' });
   expect(
@@ -79,7 +77,7 @@ it('TW9VERIFY never reports a loaded unread subset as the exact count or oldest'
   response.beforeCursor = 'an-older-window';
   const read = vi.fn(async (_input: { anchor?: { kind: string; itemId?: string } }) => response);
   render(
-    <Frame
+    <Harness
       api={client({
         'thread.timeline': read,
         'thread.read-state': async () => ({
@@ -91,7 +89,7 @@ it('TW9VERIFY never reports a loaded unread subset as the exact count or oldest'
       cache={cache()}
     >
       <ThreadStream workspaceId={WS} threadId={THREAD} mode="task" anchor={{ kind: 'catch-up' }} />
-    </Frame>
+    </Harness>
   );
   await screen.findByText('Loaded earlier unread');
   await screen.findByRole('button', { name: 'Mark read' });
@@ -118,9 +116,9 @@ it('TW9VERIFY never publishes the previous viewer digest into the next divider',
   };
   previous.afterCursor = 'later-previous';
   const first = render(
-    <Frame api={client({ 'thread.timeline': async () => previous })} cache={cache()}>
+    <Harness api={client({ 'thread.timeline': async () => previous })} cache={cache()}>
       <ThreadStream workspaceId={WS} threadId={THREAD} mode="task" anchor={{ kind: 'catch-up' }} />
-    </Frame>
+    </Harness>
   );
   await screen.findByRole('button', { name: '17 new messages' });
   first.unmount();
@@ -132,7 +130,7 @@ it('TW9VERIFY never publishes the previous viewer digest into the next divider',
   current.afterCursor = 'later-current';
   const published: string[] = [];
   render(
-    <Frame
+    <Harness
       api={client({
         'thread.timeline': async () => current,
         'thread.dashboard': async () => ({
@@ -150,7 +148,7 @@ it('TW9VERIFY never publishes the previous viewer digest into the next divider',
           anchor={{ kind: 'catch-up' }}
         />
       </Profiler>
-    </Frame>
+    </Harness>
   );
   await screen.findByRole('button', { name: '2 new messages' });
   expect(
@@ -218,7 +216,7 @@ it('TW9VERIFY shows the retained outcome of an older steer in the catch-up windo
     },
   });
   render(
-    <Frame api={api} cache={cache()}>
+    <Harness api={api} cache={cache()}>
       <Routes>
         <Route
           path="/w/:workspaceId/t/:threadId"
@@ -234,7 +232,7 @@ it('TW9VERIFY shows the retained outcome of an older steer in the catch-up windo
           }
         />
       </Routes>
-    </Frame>
+    </Harness>
   );
   await screen.findByText('Earlier accepted steer note');
   await screen.findByText('Accepted by the running worker');

@@ -1,7 +1,7 @@
 import { AttemptAbandonmentScopeSchema } from '@openkit/protocol/retained';
 import { z } from 'zod';
 import { AdministratorCleanupReadResponseSchema } from './administrator-cleanup.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /**
  * Explicit scoped abandonment. `administration.cleanup-read` shows the revision and the complete
@@ -37,37 +37,25 @@ export const AdministratorAttemptAbandonOutputSchema = z
   .strict();
 
 /** Current administrator-only observations; source owners retain all cleanup authority. */
-export const ADMINISTRATOR_CLEANUP_OPERATION_DEFINITIONS = {
+export const ADMINISTRATOR_CLEANUP_OPERATION_DEFINITIONS = defineApiOperations({
   'administration.cleanup-read': {
     stability: 'settled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Read bounded cleanup observations from current canonical records.',
     inputSchema: z.object({}).strict(),
     outputSchema: AdministratorCleanupReadResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'server' },
     target: { kind: 'server' },
-    policyOperation: 'audit.read',
-    mutating: false,
   },
   'administration.attempt-abandon': {
     stability: 'release-coupled',
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
     description: 'Abandon a fenced execution attempt for explicitly selected scopes.',
     inputSchema: AdministratorAttemptAbandonInputSchema,
     outputSchema: AdministratorAttemptAbandonOutputSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: {
-      kind: 'opaque-child-workspace',
-      childOwner: 'scheduler-attempt',
-      childField: 'attemptId',
-    },
     target: { kind: 'server', family: 'administration' },
-    policyOperation: 'deployment.recover',
-    mutating: true,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

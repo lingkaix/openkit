@@ -568,8 +568,12 @@ test('independent structure refusals compose and permit only the named neighbor 
   const owner = 'apps/web/src/owner.ts';
   const retired = 'packages/ui/src/old.ts';
   const host = 'apps/nanohost/src/main.rs';
+  const cli = 'skills/openkit-operations.mjs';
   withTree(
     {
+      'rules/cli.json': JSON.stringify([
+        { scope: [cli], literal: 'function compactInputContract(', allowedModules: [] },
+      ]),
       'rules/web.json': JSON.stringify([
         { scope: 'apps/web/src/', symbol: 'oldRoute', allowedModules: [owner] },
         { scope: 'production', file: retired, allowedModules: [] },
@@ -577,6 +581,7 @@ test('independent structure refusals compose and permit only the named neighbor 
       'rules/host.json': JSON.stringify([
         { scope: [host], literal: 'old_call()', allowedModules: [] },
       ]),
+      [cli]: 'appSchemas.compactInputContract(schema);\n',
       [host]: 'fn main() { old_call(); }',
     },
     (root) => {
@@ -590,6 +595,8 @@ test('independent structure refusals compose and permit only the named neighbor 
       );
       assert.throws(() => rules.checkSource(retired, ''), /retired packages\/ui\/src\/old\.ts/);
       assert.throws(() => rules.checkNamed(root), /retired old_call\(\)/);
+      writeFileSync(join(root, cli), 'function compactInputContract(schema) { return schema; }\n');
+      assert.throws(() => rules.checkNamed(root), /retired function compactInputContract\(/);
       rules.assertScopes();
     }
   );
@@ -648,6 +655,129 @@ test('observation intake rejects sizing a retired final record', () => {
     { 'apps/nanocore/src/history/turn-observation-account.ts': 'lastObservationEnvelope(id, ts);' },
     (root) => {
       assert.throws(() => analyzeStructure(root), /retired observation envelope/);
+    }
+  );
+});
+
+// Core 0019 retires openkit_access_tokens.run_subject_json; historical SQL and migration tests stay outside.
+test('NanoCore production and token fixture helper reject retired run-subject identifiers and seal barrel', () => {
+  const fixtureHelper = 'apps/nanocore/src/storage/test-support/worker-environment-fixture.ts';
+  const tokenRefusalJson = readFileSync(
+    new URL('../scripts/structure-refusals/token-run-subject.json', import.meta.url),
+    'utf8'
+  );
+  withTree(
+    {
+      'rules/token-run-subject.json': tokenRefusalJson,
+      'apps/nanocore/drizzle/core/0019_drop_unused_token_run_subject.sql':
+        'ALTER TABLE `openkit_access_tokens` DROP COLUMN `run_subject_json`;\n',
+      'apps/nanocore/src/storage/database-upgrade-admission.contract.test.ts':
+        "export const sql = 'SELECT run_subject_json FROM openkit_access_tokens';\n",
+      'apps/nanocore/src/auth/access-token.ts': 'export const prefix = "okt_";\n',
+      [fixtureHelper]: 'export const ok = 1;\n',
+    },
+    (root) => {
+      assert.doesNotThrow(() => analyzeStructure(root));
+      assert.doesNotThrow(() => loadStructureRefusals(join(root, 'rules')).checkNamed(root));
+    }
+  );
+
+  for (const identifier of [
+    'run_subject_json',
+    'runSubject',
+    'runSubjectJson',
+    'ControlAccessTokenRunSubjectSchema',
+  ]) {
+    withTree(
+      { 'apps/nanocore/src/auth/access-token.ts': `export const retired = '${identifier}';\n` },
+      (root) => {
+        assert.throws(() => analyzeStructure(root), new RegExp(`retired ${identifier}`));
+      }
+    );
+    withTree(
+      {
+        'rules/token-run-subject.json': tokenRefusalJson,
+        [fixtureHelper]: `export const retired = '${identifier}';\n`,
+      },
+      (root) => {
+        assert.throws(
+          () => loadStructureRefusals(join(root, 'rules')).checkNamed(root),
+          new RegExp(`retired ${identifier}`)
+        );
+      }
+    );
+  }
+
+  withTree({ 'apps/nanocore/src/vault/vault-derived-native.ts': 'export {};\n' }, (root) => {
+    assert.throws(
+      () => analyzeStructure(root),
+      /retired apps\/nanocore\/src\/vault\/vault-derived-native\.ts/
+    );
+  });
+});
+
+// Workspace 0019 retires turn_feedback and records/turn-feedback.jsonl; journal SQL and migration tests stay outside.
+test('production rejects retired Turn feedback table, export file, and feedback modules', () => {
+  withTree(
+    {
+      'apps/nanocore/drizzle/workspace/0019_drop_turn_feedback.sql':
+        'DROP TABLE `turn_feedback`;\n',
+      'apps/nanocore/src/storage/boot-archived-workspace-migration.test.ts':
+        "export const sql = 'SELECT * FROM turn_feedback'; export const path = 'records/turn-feedback.jsonl';\n",
+      'apps/nanocore/src/history/history-copy.ts': "export const name = 'conversations';\n",
+    },
+    (root) => {
+      assert.doesNotThrow(() => analyzeStructure(root));
+    }
+  );
+
+  for (const [label, source, pattern] of [
+    [
+      'turn_feedback table symbol',
+      "export const table = 'turn_feedback';\n",
+      /retired turn_feedback/,
+    ],
+    [
+      'records/turn-feedback.jsonl export path',
+      "export const path = 'records/turn-feedback.jsonl';\n",
+      /retired records\/turn-feedback\.jsonl/,
+    ],
+  ]) {
+    withTree({ 'apps/nanocore/src/history/history-copy.ts': source }, (root) => {
+      assert.throws(() => analyzeStructure(root), pattern, label);
+    });
+  }
+
+  for (const retiredFile of [
+    'apps/nanocore/src/history/feedback.ts',
+    'apps/nanocore/src/storage/schema/turn-feedback.ts',
+    'packages/app-api-schemas/src/feedback.ts',
+  ]) {
+    withTree({ [retiredFile]: 'export {};\n' }, (root) => {
+      assert.throws(() => analyzeStructure(root), new RegExp(`retired ${retiredFile}`));
+    });
+  }
+});
+
+test('production rejects retired Web legacy-routes module and legacyTarget helper', () => {
+  withTree(
+    {
+      'apps/web/src/app/routes.tsx': "export const threadRoute = '/w/:workspaceId/t/:threadId';\n",
+      'apps/nanocore/src/storage/restore-target.ts': "export const legacyTarget = 'legacy-data';\n",
+    },
+    (root) => {
+      assert.doesNotThrow(() => analyzeStructure(root));
+    }
+  );
+
+  withTree({ 'apps/web/src/app/legacy-routes.ts': 'export {};\n' }, (root) => {
+    assert.throws(() => analyzeStructure(root), /retired apps\/web\/src\/app\/legacy-routes\.ts/);
+  });
+
+  withTree(
+    { 'apps/web/src/app/routes.tsx': 'export function legacyTarget() { return null; }\n' },
+    (root) => {
+      assert.throws(() => analyzeStructure(root), /retired legacyTarget/);
     }
   );
 });
@@ -1336,5 +1466,39 @@ test('refuses retired preview opener forms and direct Vault claim use outside th
     withTree(files, (root) => {
       assertStructureRefuses(root, pattern, label);
     });
+  }
+});
+
+test('Web changes and their request identities go through the visit owner', () => {
+  const read = "client.operations['workspace.list']({});";
+  const write = "client.operations['thread.archive']({workspaceId, threadId});";
+  const calls = [
+    write,
+    "client.operations['thread.archive']({workspaceId, threadId, requestId});",
+    'const send = client.operations[operation]; send(input);',
+    'client.conversationFiles.submit(input, files);',
+    'client.artifactFiles.import(input, file);',
+    'client.auth.email.updateDisplayName(input);',
+    'const ops = client.operations; ops[key](input);',
+    'createRequestId();',
+  ];
+  const screen = 'apps/web/src/app/page.tsx';
+  const files = {
+    'packages/protocol/src/operations.ts': `export const OPERATION_METADATA = deepFreeze({
+      'workspace.list': { mutating: false }, 'thread.archive': { mutating: true }
+    });`,
+    'apps/web/src/app/sent-change.ts': calls.join('\n'),
+    [screen]: read,
+  };
+  const inspect = (body) =>
+    withTree({ ...files, [screen]: body }, (root) => analyzeStructure(root).findings);
+  const clean = inspect(read);
+  assert.deepEqual(clean.D1, {});
+  for (const call of calls) {
+    const findings = inspect(call);
+    assert.equal(evaluateBaseline(findings, emptyBaseline()).violations.length, 1, call);
+    const previous = snapshotBaseline(findings);
+    assert.equal(evaluateBaseline(inspect(call + call), previous).violations.length, 1);
+    assert.deepEqual(shrinkBaseline(previous, clean), emptyBaseline());
   }
 });

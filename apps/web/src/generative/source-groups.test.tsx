@@ -1,8 +1,8 @@
 /// <reference types="node" />
 
 import { createHash, webcrypto } from 'node:crypto';
+import type { GetGenerativePresentationResponse } from '@openkit/app-api-schemas';
 import type { CoreClient } from '@openkit/core-client';
-import type { GenerativePresentation } from '@openkit/protocol/retained';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
@@ -42,11 +42,18 @@ const presentation = {
     itemId: source.id,
     contentDigest: `sha256:${createHash('sha256').update(source.text).digest('hex')}`,
   },
-} as GenerativePresentation;
+} as GetGenerativePresentationResponse;
 
 afterEach(() => vi.unstubAllGlobals());
 
 describe('exact source and presentation grouping', () => {
+  it('matches the exact source without Web Crypto digest support', async () => {
+    vi.stubGlobal('crypto', { subtle: undefined });
+    expect(await exactGenerativeSource([source], reference, presentation)).toEqual(source);
+    const edited = { ...source, text: `${source.text} ` };
+    expect(await exactGenerativeSource([edited], reference, presentation)).toBeNull();
+  });
+
   it('groups only an exact same-Turn source and keeps Tool attribution', async () => {
     vi.stubGlobal('crypto', webcrypto);
     expect(await exactGenerativeSource([source], reference, presentation)).toEqual(source);
@@ -96,7 +103,7 @@ describe('exact source and presentation grouping', () => {
     const native = {
       ...presentation,
       source: { kind: 'kernel-records' },
-    } as GenerativePresentation;
+    } as GetGenerativePresentationResponse;
     const client = {
       operations: { 'generative-ui.get': vi.fn().mockResolvedValue(native) },
     } as unknown as CoreClient;

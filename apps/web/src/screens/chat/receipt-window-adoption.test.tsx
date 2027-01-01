@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
 import { chatKeys, type ThreadItem, useConversationNavigation } from './data';
 import {
   ThreadReadReceipts,
@@ -47,16 +48,6 @@ function message(index: number, status: 'completed' | 'in_progress' = 'completed
 function messages(count: number) {
   return Array.from({ length: count }, (_, index) => message(index + 1));
 }
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (reason: Error) => void;
-  const promise = new Promise<T>((yes, no) => {
-    resolve = yes;
-    reject = no;
-  });
-  return { promise, resolve, reject };
-}
-
 const queryClients: QueryClient[] = [];
 afterEach(() => {
   cleanup();
@@ -312,7 +303,6 @@ describe('thread-level banner truth and bounded mutations', () => {
     f.mount(f.receipts());
     await screen.findByText('ready');
     await settled(f.queryClient);
-    expect(screen.queryByText('All replies read')).not.toBeInTheDocument();
     expect(screen.getByText(/\b73\b/)).toBeInTheDocument();
     expect(screen.queryByText(/\b999\b/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Mark read/i })).toBeEnabled();
@@ -324,17 +314,16 @@ describe('thread-level banner truth and bounded mutations', () => {
     await screen.findByText('ready');
     await settled(f.queryClient);
     expect(f.read).not.toHaveBeenCalled();
-    expect(screen.queryByText('All replies read')).not.toBeInTheDocument();
     expect(screen.getByText(/\b73\b/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Mark read/i })).toBeEnabled();
   });
 
-  it('uses navigation zero even when the selected window reports unread Items', async () => {
+  it('says nothing about replies when navigation counts zero, whatever the loaded window holds', async () => {
     const f = fixture(messages(2), { navigationCount: 0 });
     f.mount(f.receipts());
     await screen.findByText('ready');
     await settled(f.queryClient);
-    expect(screen.getByText('All replies read')).toBeInTheDocument();
+    expect(screen.queryByText(/\brepl(?:y|ies)\b/i)).not.toBeInTheDocument();
   });
 
   it.each([
@@ -352,24 +341,21 @@ describe('thread-level banner truth and bounded mutations', () => {
     await settled(f.queryClient);
     const unknown = document.querySelector('[data-unread="unknown"]');
     if (kind === 'number') {
-      expect(screen.getByText('4 unread replies')).toBeInTheDocument();
-      expect(screen.queryByText('All replies read')).not.toBeInTheDocument();
+      expect(screen.getByText('4 new replies')).toBeInTheDocument();
       expect(screen.getByRole('button', { name: /Mark read/i })).toBeEnabled();
       expect(unknown).toBeNull();
     } else if (kind === 'zero') {
-      expect(screen.getByText('All replies read')).toBeInTheDocument();
-      expect(screen.queryByText(/\bunread\b/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/\brepl(?:y|ies)\b/i)).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: /Mark read/i })).not.toBeInTheDocument();
       expect(unknown).toBeNull();
     } else {
-      expect(screen.queryByText('All replies read')).not.toBeInTheDocument();
-      expect(screen.queryByText(/\bunread\b/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/\brepl(?:y|ies)\b/i)).not.toBeInTheDocument();
       expect(screen.getByRole('button', { name: /Mark read/i })).toBeEnabled();
       expect(unknown).not.toBeNull();
     }
   });
 
-  it('does not announce all-read or a partial-window count while another chunk is pending', async () => {
+  it('keeps the navigation count while another chunk is pending and after it arrives', async () => {
     const items = messages(201);
     const f = fixture(items, { unread: [], navigationCount: 73 });
     const pending = deferred<ReadState>();
@@ -385,15 +371,14 @@ describe('thread-level banner truth and bounded mutations', () => {
         f.read.mock.calls.some(([input]) => (input.itemIds ?? []).includes(items[200]!.id))
       ).toBe(true)
     );
-    expect(screen.queryByText('All replies read')).not.toBeInTheDocument();
     expect(screen.getByText(/\b73\b/)).toBeInTheDocument();
     pending.resolve({ scope: 'window', readItemIds: [items[200]!.id], unreadItemIds: [] });
     await settled(f.queryClient);
-    expect(screen.queryByText('All replies read')).not.toBeInTheDocument();
+    expect(screen.getByText(/\b73\b/)).toBeInTheDocument();
   });
 
   it.each(['unavailable', 'missing-current-row'] as const)(
-    'makes neither thread count nor all-read claim when navigation is %s',
+    'makes no claim about replies when navigation is %s',
     async (kind) => {
       const f = fixture([], {
         unread: [],
@@ -403,11 +388,8 @@ describe('thread-level banner truth and bounded mutations', () => {
       f.mount(f.receipts());
       await screen.findByText(kind === 'unavailable' ? 'unavailable' : 'ready');
       await settled(f.queryClient);
-      expect(screen.queryByText('All replies read')).not.toBeInTheDocument();
       expect(screen.queryByText(/\b(?:0|73|999)\b/)).not.toBeInTheDocument();
-      expect(
-        screen.queryByText(/\d+\s+(?:unread|replies)|(?:unread|replies)\s*[:(]?\s*\d+/i)
-      ).not.toBeInTheDocument();
+      expect(screen.queryByText(/\brepl(?:y|ies)\b/i)).not.toBeInTheDocument();
       expect(screen.getByRole('button', { name: /Mark read/i })).toBeEnabled();
     }
   );
@@ -440,8 +422,9 @@ describe('thread-level banner truth and bounded mutations', () => {
       expect(input.itemIds!.length).toBeLessThanOrEqual(200);
       expect(input.itemIds!.every((id) => displayed.has(id))).toBe(true);
     }
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['thread-read-state', WS, THREAD, USER] });
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: chatKeys.navigation(WS) });
+    const reads = invalidate.mock.calls.map(([filters]) => filters);
+    expect(reads).toContainEqual({ queryKey: ['thread-read-state', WS, THREAD, USER] });
+    expect(reads).toContainEqual({ queryKey: chatKeys.navigation(WS) });
     // The transport's next read still says unread. Acknowledgement is not optimistic membership.
     expect(observed.ids().has(items[204]!.id)).toBe(true);
   });
@@ -468,11 +451,15 @@ describe('thread-level banner truth and bounded mutations', () => {
     await screen.findByRole('button', { name: /Mark read/i });
     await userEvent.setup().click(screen.getByRole('button', { name: /Mark read/i }));
     await waitFor(() => expect(f.mark).toHaveBeenCalledTimes(1));
-    expect(f.mark.mock.calls[0]![0]).toEqual({ workspaceId: WS, threadId: THREAD });
-    expect(f.mark.mock.calls[0]![0]).not.toHaveProperty('itemIds');
-    await waitFor(() =>
-      expect(invalidate).toHaveBeenCalledWith({ queryKey: ['thread-read-state', WS, THREAD, USER] })
+    expect(f.mark).toHaveBeenCalledWith(
+      { workspaceId: WS, threadId: THREAD },
+      { requestId: expect.any(String) }
     );
-    expect(invalidate).toHaveBeenCalledWith({ queryKey: chatKeys.navigation(WS) });
+    expect(f.mark.mock.calls[0]![0]).not.toHaveProperty('itemIds');
+    await waitFor(() => {
+      const reads = invalidate.mock.calls.map(([filters]) => filters);
+      expect(reads).toContainEqual({ queryKey: ['thread-read-state', WS, THREAD, USER] });
+      expect(reads).toContainEqual({ queryKey: chatKeys.navigation(WS) });
+    });
   });
 });

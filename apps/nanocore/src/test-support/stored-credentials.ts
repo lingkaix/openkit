@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import type { ConfigReadSet } from '@openkit/app-api-schemas';
 import {
   type Caller,
   type Core,
@@ -21,7 +22,7 @@ export interface RegisteredTool {
   readonly scope: CredentialScope;
   readonly mcpId: string;
   readonly versionDigest: string;
-  readonly revision: number;
+  readonly readSet: ConfigReadSet;
 }
 
 /** Gives the encrypted Vault of a stopped current-shape deployment a key file outside its Data Root via `config/boot.jsonc`. */
@@ -67,7 +68,7 @@ export async function registerTool(
     scope.kind === 'server'
       ? ['administration.server-mcp-list', 'administration.server-mcp-create', {}]
       : ['catalog.read', 'catalog.mcp-create', { workspaceId: scope.workspaceId }];
-  const { revision } = ok(await core.call(list, place, operator));
+  const { readSet } = ok(await core.call(list, place, operator));
   const mcpId = 'team-tool';
   const created = ok(
     await core.call(
@@ -78,12 +79,17 @@ export async function registerTool(
         displayName: 'Team tool',
         allowedTools: [],
         declaration: { kind: 'http', endpoint },
-        expectedRevision: revision,
+        expectedReadSet: readSet,
       },
       operator
     )
   );
-  return { scope, mcpId, versionDigest: created.versionDigest, revision: created.revision };
+  return {
+    scope,
+    mcpId,
+    versionDigest: created.versionDigest,
+    readSet: ok(await core.call(list, place, operator)).readSet,
+  };
 }
 
 /** Reads the tools of a registered server with one stored credential, and reports what that server saw. */
@@ -101,7 +107,7 @@ export async function presentCredential(
       catalogScope: tool.scope,
       mcpId: tool.mcpId,
       versionDigest: tool.versionDigest,
-      expectedRevision: tool.revision,
+      expectedReadSet: tool.readSet,
       expectedBindingRevision: null,
       credentialBindings: [
         {

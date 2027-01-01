@@ -1,20 +1,25 @@
+import { accountStorageSlot, defineAccountState } from '../../account/generation';
+
 /**
  * Cross-tab deduplication for Turn outcome toasts (#644).
  * Ensures one Turn outcome toasts at most once across all open tabs of the same origin.
  */
 
-const STORAGE_KEY = 'openkit-turn-outcome-claimed-v1';
+const STORAGE_KEY = accountStorageSlot('openkit-turn-outcome-claimed-v1');
 const CHANNEL_NAME = 'openkit-turn-outcome-toasts';
 const MAX_CLAIMS = 200;
 
-const inMemoryClaims = new Set<string>();
-let channel: BroadcastChannel | null = null;
+const claims = defineAccountState((signal) => {
+  const keys = new Set<string>();
+  const channel = openChannel(keys);
+  signal.addEventListener('abort', () => channel?.close());
+  return { keys, channel };
+});
 
-function ensureChannel(): BroadcastChannel | null {
-  if (channel) return channel;
+function openChannel(inMemoryClaims: Set<string>): BroadcastChannel | null {
   if (typeof BroadcastChannel === 'undefined') return null;
   try {
-    channel = new BroadcastChannel(CHANNEL_NAME);
+    const channel = new BroadcastChannel(CHANNEL_NAME);
     channel.addEventListener('message', (event: MessageEvent) => {
       const data = event.data as { type?: unknown; key?: unknown } | null;
       if (data?.type === 'claim' && typeof data.key === 'string') {
@@ -54,7 +59,7 @@ function writeStoredClaims(keys: readonly string[]): void {
  * Returns `true` if this tab is the first to claim it, `false` if already claimed in this or another tab.
  */
 export function claimCrossTabToast(key: string): boolean {
-  const bc = ensureChannel();
+  const { keys: inMemoryClaims, channel: bc } = claims();
   if (inMemoryClaims.has(key)) return false;
 
   const stored = readStoredClaims();
@@ -75,7 +80,7 @@ export function claimCrossTabToast(key: string): boolean {
 
 /** Clears cross-tab claims when a session resets or in unit tests. */
 export function clearCrossTabToastClaims(): void {
-  inMemoryClaims.clear();
+  claims().keys.clear();
   try {
     window.localStorage.removeItem(STORAGE_KEY);
   } catch {

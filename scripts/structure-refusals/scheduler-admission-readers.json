@@ -1,0 +1,12 @@
+[
+  {
+    "scope": "production",
+    "symbol": "requireSchedulerAdmissionEntry",
+    "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "requireSchedulerExecutionAttemptAdmissionContext",
+    "allowedModules": []
+  }
+]

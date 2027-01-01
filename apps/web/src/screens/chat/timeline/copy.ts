@@ -1,3 +1,5 @@
+import type { TimelineItem } from '@openkit/app-api-schemas';
+
 /**
  * One copy module for user-facing timeline strings.
  * Keys are the registry's copy keys plus the chrome the current screens render.
@@ -80,18 +82,15 @@ export const timelineCopy = {
   runUnavailable: 'This run is not in this conversation.',
   requestUnavailable: 'This request is no longer available',
   selectedRun: 'Selected run',
+  inspectorLabel: 'Run details',
+  closeInspector: 'Close run details',
   stopRun: 'Stop run',
+  stopConsequence: 'Finished steps and their effects stay. The step in progress is cut short.',
   stopFailed: "Couldn't stop this run.",
   runFailed: 'This run failed. Review the conversation before trying again.',
   runStopped: 'This run was stopped. Send starts a new run.',
   candidateNotAdded:
     'The candidate was not added. Finish the existing message, then select Use in the next run again.',
-  lensName: 'Timeline view',
-  lensWork: 'Summary',
-  lensFull: 'All activity',
-  lensWorkName: 'Summary',
-  lensFullName: 'All activity',
-  countedFromRecords: 'from the run record',
   stepsFold: '{count} steps',
   loadEarlier: 'Load earlier',
   loadLater: 'Load later',
@@ -108,18 +107,15 @@ export const timelineCopy = {
   filesChanged: '{count} files changed',
   collectedFile: '{count} file',
   collectedFiles: '{count} files',
-  commandsFailed: '{count} commands failed',
-  earlierNotes: 'Earlier notes ({count})',
   earlierPlans: 'Earlier plans ({count})',
-  inspectRun: 'Inspect',
+  inspectRun: 'Details',
+  partialWork: 'Work',
+  earlierMessages: 'Load earlier messages',
+  seeDetails: 'See details',
+  unknownEnd: "This did not finish. We can't tell whether it changed anything.",
+
   inspectRecordedRun: 'Inspect this run',
-  exactRepeats: '{name} × {count}',
-  overSpan: 'over {duration}',
-  lastFailing: 'last: failing',
-  triedSucceeded: 'Tried {count}×, succeeded on the last',
-  closeInspector: 'Close inspector',
-  inspectorLabel: 'Inspector',
-  usedSources: 'Used {count} sources',
+
   runAccepted: 'Run accepted',
   runFailedTitle: 'Run failed',
   runStoppedTitle: 'Run stopped',
@@ -162,7 +158,6 @@ export const timelineCopy = {
   statusCancelled: 'Cancelled',
   statusFailed: 'Failed',
   statusUnknown: 'Status unavailable',
-  runSeparator: 'Run {index}',
   needsYouRegion: 'Needs you',
   needsYouCount: '{count} need you',
   needsYouNext: 'Next: {title} ›',
@@ -178,7 +173,6 @@ export const timelineCopy = {
   shortcutNextDecision: 'Next decision',
   shortcutLatestEntry: 'Latest entry',
   shortcutCatchUpDivider: 'New-entries divider',
-  shortcutToggleLens: 'Toggle Summary or All activity',
   shortcutInactiveNote: 'Shortcuts do not run in the Composer or editable fields.',
   expandSheet: 'Expand',
   collapseSheet: 'Show less of this sheet',
@@ -230,15 +224,12 @@ export const timelineCopy = {
   policyUnusable:
     "OpenKit can't answer because the Policy of this server can't be used right now. Sending the message again won't help. An administrator has to check the Policy in Settings, Administration.",
   sendUnknown: "We couldn't confirm OpenKit received this. Check.",
-  keepDraft:
-    'This Task is busy. Your message stays here. Send it when the run ends, or stop the run first.',
+  keepDraft: 'Your message stays here. You can send it when this run ends.',
   approving: 'Approving…',
   waitForDecision: 'Wait for this decision to finish.',
   approveConsequence: 'Lets this call run once.',
   denyConsequence: 'The call does not run.',
   answerConsequence: 'The agent receives your answer on its next run.',
-  stopConsequence:
-    'Stop this run? Finished steps and their effects stay. The step in progress is cut short.',
   waitForStop: 'Wait for this run to stop.',
   staleReason: 'This is out of date, so this action is paused.',
   emptyTaskTitle: "This Task hasn't started yet.",
@@ -265,7 +256,7 @@ export const timelineCopy = {
   missingTask: 'This Task is missing.',
   emptyGoalTitle: "The Coordinator's notes will appear here.",
   emptyGoalHint: 'Each run shows its board updates and handoffs.',
-  inspectGoal: 'Inspect goal',
+  inspectGoal: 'Details of the goal',
   goalBoard: 'Goal board',
   awaitingDecision: 'Awaiting a decision',
   decisionRecorded: 'Decision recorded',
@@ -319,4 +310,32 @@ export function runStatusLabel(status: string | undefined): string {
 /** Focus line for a linked run. The status is a plain word; the id stays off the line. */
 export function selectedRunLabel(status: string | undefined): string {
   return `${timelineCopy.selectedRun} · ${runStatusLabel(status)}`;
+}
+
+const stepWords = {
+  'context-summary': [
+    'Summarizing the conversation',
+    'Summarized the conversation',
+    'Conversation summary',
+  ],
+  'knowledge-injection': ['Using Knowledge', 'Used Knowledge', 'Knowledge lookup'],
+  'file-change': ['Changing a file', 'Changed a file', 'File change'],
+  'tool-call': ['Using a tool', 'Used a tool', 'Tool call'],
+  'command-execution': ['Running a command', 'Ran a command', 'Command'],
+  reasoning: ['Thinking through the task', 'Thought through the task', 'Reasoning'],
+} as const;
+
+export function stepLabel({ type, status }: Pick<TimelineItem, 'type' | 'status'>) {
+  if (!(type in stepWords)) return timelineCopy[type];
+  const [active, done, subject] = stepWords[type as keyof typeof stepWords];
+  switch (status) {
+    case 'in_progress':
+      return active;
+    case 'completed':
+      return done;
+    case 'declined':
+      return `${subject} was declined`;
+    case 'failed':
+      return `${subject} failed`;
+  }
 }

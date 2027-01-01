@@ -1,17 +1,22 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient } from '@tanstack/react-query';
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, expect, it, vi } from 'vitest';
 import { axe } from 'vitest-axe';
 import { AppProviders } from '../../app/providers';
 import { AppRoutes } from '../../app/routes';
-import { deferred } from '../chat/timeline/__fixtures__/tw57fix';
+import { deferred } from '../../test/deferred';
+import { coreFailure } from '../../test/operation-failure';
+import { RequestNotSentError } from './account-visit';
 
-const offer = { workspaceName: 'Field studies', inviterName: 'Sam', membershipStatus: null };
-const unavailable = new ApiCallError(403, 'Internal diagnostic', {
-  code: 'workspace_access_denied',
-});
+const offer = {
+  workspaceId: 'ws_field',
+  workspaceName: 'Field studies',
+  inviterName: 'Sam',
+  membershipStatus: null,
+};
+const unavailable = await coreFailure(403, 'workspace_access_denied', 'Internal diagnostic');
 const signedOut = new ApiCallError(401, 'Sign in', { code: 'core.auth.unauthenticated' });
 const route = '/invite/workspace';
 
@@ -38,6 +43,10 @@ function openLink(
       .mockResolvedValue({ invitation: { effectiveStatus: 'declined' } }),
   };
   const email = {
+    lookupRegistration: vi
+      .fn()
+      .mockResolvedValue({ email: 'rae@example.test', expiresAt: '2099-01-01T00:00:00Z' }),
+    completeRegistration: vi.fn().mockResolvedValue({ success: true }),
     signIn: vi.fn(async () => {
       signedIn = true;
     }),
@@ -125,7 +134,7 @@ it('clears the previous join when a new invitation opens in the same tab', async
     window.history.pushState(null, '', `${route}?code=${crypto.randomUUID()}`);
     window.dispatchEvent(new PopStateEvent('popstate'));
   });
-  expect(await screen.findByText('Second project')).toBeVisible();
+  expect(await screen.findByText('Second project (ws_field)')).toBeVisible();
   expect(screen.queryByText(/You joined/)).toBeNull();
   expect(operations['workspace.invitation-redeem']).toHaveBeenCalledTimes(1);
 });
@@ -146,6 +155,47 @@ it('keeps the same link through sign-in and never redeems on arrival', async () 
   expect((args[0]?.[0] as { code: string } | undefined)?.code === code).toBe(true);
   expect(operations['workspace.invitation-redeem']).not.toHaveBeenCalled();
 });
+
+async function setupFromOffer(failure?: Error) {
+  const view = openLink({ signedIn: false });
+  const { email, user } = view;
+  if (failure) email.signIn.mockRejectedValueOnce(failure);
+  await user.click(await screen.findByRole('button', { name: 'Set up your account' }));
+  await user.type(screen.getByLabelText('Invitation code'), 'x'.repeat(43));
+  await user.type(await screen.findByLabelText('Display name'), 'Rae');
+  const password = crypto.randomUUID();
+  await user.type(screen.getByLabelText('New password'), password);
+  await user.click(screen.getByRole('button', { name: 'Finish setup' }));
+  await waitFor(() => expect(email.signIn).toHaveBeenCalledTimes(1));
+  expect(email.signIn).toHaveBeenCalledWith({ email: 'rae@example.test', password });
+  return view;
+}
+
+it('returns to the original offer signed in after setup and waits for acceptance', async () => {
+  const { operations, code } = await setupFromOffer();
+  expect(await screen.findByRole('button', { name: 'Accept' })).toBeVisible();
+  expect(operations['workspace.invitation-preview']).toHaveBeenCalledWith(
+    { code },
+    expect.anything()
+  );
+  expect(operations['workspace.invitation-redeem']).not.toHaveBeenCalled();
+  expect(window.location.search).toBe('');
+});
+
+it.each([signedOut, new TypeError('lost')])(
+  'keeps the offer and only the email if sign-in after setup fails (%#)',
+  async (failure) => {
+    const { user, operations } = await setupFromOffer(failure);
+    expect(await screen.findByText('Your account was created. Sign in to continue.')).toBeVisible();
+    expect(screen.getByLabelText('Email')).toHaveValue('rae@example.test');
+    const password = screen.getByLabelText('Password');
+    expect(password).toHaveValue('');
+    expect(operations['workspace.invitation-preview']).not.toHaveBeenCalled();
+    await user.type(password, crypto.randomUUID());
+    await user.click(screen.getByRole('button', { name: 'Sign in' }));
+    expect(await screen.findByRole('button', { name: 'Accept' })).toBeVisible();
+  }
+);
 
 it('dismisses an open offer without using it', async () => {
   const { operations, user } = openLink();
@@ -206,15 +256,31 @@ it('retries a failed preview without making a decision', async () => {
   expect(operations['workspace.invitation-redeem']).not.toHaveBeenCalled();
 });
 
-it.each([unavailable, new TypeError('diagnostic')])(
-  'never repeats a failed acceptance or shows stale details',
-  async (error) => {
+it('says when accepting the invitation did not send a request', async () => {
+  const { operations, user } = openLink();
+  operations['workspace.invitation-redeem'].mockRejectedValueOnce(new RequestNotSentError());
+  await user.click(await screen.findByRole('button', { name: 'Accept' }));
+  expect(await screen.findByRole('alert')).toHaveTextContent(/not sent/i);
+});
+
+it.each([
+  [
+    await coreFailure(403, 'workspace_access_denied', 'Workspace access denied.'),
+    /used.*expired.*ask for a new invitation/i,
+  ],
+  [
+    await coreFailure(409, 'invitation_not_pending', 'Workspace invitation is no longer pending.'),
+    /used.*expired.*ask for a new invitation/i,
+  ],
+  [new TypeError('diagnostic'), /couldn’t confirm/i],
+] as const)(
+  'never repeats a failed acceptance or shows stale details for %s',
+  async (error, guidance) => {
     const { operations, user } = openLink();
     operations['workspace.invitation-redeem'].mockRejectedValueOnce(error);
     await user.click(await screen.findByRole('button', { name: 'Accept' }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      error === unavailable ? /used.*expired/ : /couldn’t confirm/i
-    );
+    expect(await screen.findByRole('alert')).toHaveTextContent(guidance);
+    expect(document.body).not.toHaveTextContent(error.message);
     expect(document.body.textContent).not.toMatch(/diagnostic|Field studies/);
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
     expect(operations['workspace.invitation-redeem']).toHaveBeenCalledTimes(1);
@@ -244,9 +310,9 @@ it('ignores a late preview after opening another link in the same tab', async ()
     window.history.pushState(null, '', `${route}?code=${next}`);
     window.dispatchEvent(new PopStateEvent('popstate'));
   });
-  expect(await screen.findByText('Second project')).toBeVisible();
+  expect(await screen.findByText('Second project (ws_field)')).toBeVisible();
   await act(async () => pending.resolve(offer));
-  expect(screen.queryByText(offer.workspaceName)).toBeNull();
+  expect(screen.queryByText(/Field studies/)).toBeNull();
   await user.click(screen.getByRole('button', { name: 'Accept' }));
   expect(operations['workspace.invitation-redeem'].mock.calls[0]?.[0].code === next).toBe(true);
 });

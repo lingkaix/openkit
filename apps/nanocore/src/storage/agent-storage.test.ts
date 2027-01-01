@@ -97,15 +97,26 @@ async function setup() {
   return { scope, scopeKey, turn, seed, agent, start, stop };
 }
 
-it('T1 refuses an Agent stopped after queueing, without a claim or a started Turn', async () => {
+it('the start of a queued Turn starts its stopped chat Agent and gives it the Turn', async () => {
   const { scope, turn, seed, agent } = await setup();
   await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'queue', start: false });
-  expect(agent()).toBeUndefined();
   seed('Stopped');
+  await recordTurn(scope, turn.id, { start: true });
+  expect(agent()).toMatchObject({ state: 'Active', active_turn_id: turn.id });
+  expect(await getTurn(scope, turn.id)).toMatchObject({ status: 'running' });
+  await endTurn(scope, turn.id, { outcome: 'completed' });
+  expect(agent()).toMatchObject({ state: 'Active', active_turn_id: null });
+});
+
+it('the start of a queued Turn is refused while its Agent is stopping, and changes nothing', async () => {
+  const { scope, turn, seed, agent } = await setup();
+  await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'queue', start: false });
+  const ending = allocateEntityId('tu');
+  seed('Stopping', ending);
   await expect(recordTurn(scope, turn.id, { start: true })).rejects.toMatchObject({
     code: 'conflict',
   });
-  expect(agent()).toMatchObject({ state: 'Stopped', active_turn_id: null, revision: 9 });
+  expect(agent()).toMatchObject({ state: 'Stopping', active_turn_id: ending, revision: 9 });
   expect(await getTurn(scope, turn.id)).toMatchObject({ status: 'pending', startedAt: null });
 });
 
@@ -124,10 +135,9 @@ it('the first T1 claims a late-bound Agent, freezes its identity and releases on
 it('a user-selected Assistant name does not prove a Core-run Turn', async () => {
   const { scope, turn, seed, agent } = await setup();
   seed('Stopped');
-  await expect(
-    createTurn(scope, { turn: { ...turn, agentId: 'assistant' }, preview: 'run', start: true })
-  ).rejects.toMatchObject({ code: 'conflict' });
-  expect(agent()).toMatchObject({ state: 'Stopped', revision: 9, active_turn_id: null });
+  await createTurn(scope, { turn: { ...turn, agentId: 'assistant' }, preview: 'run', start: true });
+  // A Core-run Turn holds no Agent.
+  expect(agent()).toMatchObject({ state: 'Active', active_turn_id: turn.id });
 });
 
 it('T5 protects the exact slot through the wait and on resume', async () => {
@@ -188,6 +198,7 @@ it('A1 stops an idle Agent without rewriting a repeated stop', async () => {
   seed('Active');
   stop();
   stop();
+  // [C-A1]
   expect(agent()).toMatchObject({ state: 'Stopped', revision: 10, active_turn_id: null });
 });
 
@@ -196,6 +207,7 @@ it('A2 and A3 cancel the exact running Turn and settle the claim in one commit',
   await createTurn(scope, { turn: { ...turn, agentId: 'writer' }, preview: 'run', start: true });
   stop();
   expect(agent()).toMatchObject({ state: 'Stopped', revision: 3, active_turn_id: null });
+  // [C-T11]
   expect(await getTurn(scope, turn.id)).toMatchObject({ status: 'cancelled' });
 });
 
@@ -207,6 +219,7 @@ it('A3 settles a stopping Agent in the same write as its Turn', async () => {
     outcome: 'failed',
     error: { code: 'worker_error', message: 'Worker stopped.' },
   });
+  // [C-A3]
   expect(agent()).toMatchObject({ state: 'Stopped', revision: 10, active_turn_id: null });
 });
 
@@ -248,6 +261,7 @@ it('A4 starts an idle retained Chat Agent once, checks current visibility on rep
   const expected = { scopeKey, state: 'Active', revision: 10 };
   expect((await start()).value).toEqual(expected);
   expect((await start()).value).toEqual(expected);
+  // [C-A4]
   expect(agent()).toMatchObject({ state: 'Active', revision: 10, active_turn_id: null });
   expect(revision()).toBe(before);
   expect(

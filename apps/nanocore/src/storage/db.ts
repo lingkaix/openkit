@@ -16,7 +16,7 @@ import { drizzle } from 'drizzle-orm/better-sqlite3';
 import { assertScopeAdmitted, isScopeAdmitted } from '../bootstrap/readiness.js';
 import { BootConfigError } from '../config/mode.js';
 import type { ReleaseWorkerImageResolution } from '../diagnostics/release-identity.js';
-import { OperationError } from '../operation-error-core.js';
+import { isSqliteLockError, OperationError } from '../operation-error-core.js';
 import { closeVaultReaders } from '../vault/vault-home-readers.js';
 import { configureOwnedSqlite } from './control-store-config.js';
 import {
@@ -822,6 +822,7 @@ export function listChildDirectories(path: string): string[] {
  *
  * @param path SQLite database path.
  * @returns Integrity check result.
+ * @throws The SQLite lock error when another connection holds the database.
  */
 function checkSqliteIntegrity(
   path: string,
@@ -839,6 +840,8 @@ function checkSqliteIntegrity(
 
     return result === 'ok' ? { ok: true } : { ok: false, detail: String(result) };
   } catch (error) {
+    // The check did not run, so it says nothing about the file.
+    if (isSqliteLockError(error)) throw error;
     return { ok: false, detail: error instanceof Error ? error.message : String(error) };
   }
 }

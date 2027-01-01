@@ -4,7 +4,6 @@ import {
   type AgentConfigV2,
   CONFIG_KIND_METADATA,
   ConfigBundleManifestV1Schema,
-  ConfigBundleTargetBindingsSchema,
   type ConfigEntityKey,
   ConfigEntityKeySchema,
   type ConfigKindId,
@@ -18,9 +17,16 @@ import {
   type ServerRuntimeConfigV1,
   type WorkspaceSettingsConfigV2,
 } from '@openkit/config-schema';
+import {
+  type ConfigReadSetDependency,
+  ConfigReadSetSchema,
+  ExistingConfigReadSetSchema,
+  ResourceDigestSchema,
+} from '@openkit/config-schema/config-identity';
 import { type ActorRef, RequestIdSchema, WorkspaceIdSchema } from '@openkit/protocol';
 import { policyDigest } from '@openkit/protocol/digest';
 import { z } from 'zod';
+import { supplyPolicyDependencyInTx } from '../catalog/supply-catalog-sql.js';
 import {
   applyConfigBundleInTx,
   type ConfigBundleApplyResult,
@@ -28,19 +34,23 @@ import {
   type ConfigBundlePreparedCheckMember,
   type ExportedConfigBundle,
   exportConfigBundleInTx,
-  rebindTargetCredentials,
 } from '../config/config-bundle.js';
 import {
   type AnyConfigKindDescriptor,
+  API_KEY_PROVIDER_KINDS,
   agentKindDescriptor,
   findGatewayMembersReferencingProvider,
   gatewayKindDescriptor,
+  isKeylessApiKeyProvider,
   localAiKindDescriptor,
   providerKindDescriptor,
   serverRuntimeKindDescriptor,
   subscriptionKindDescriptor,
 } from '../config/config-kind-descriptors.js';
-import { ALL_S2_CONFIG_KIND_DESCRIPTORS } from '../config/config-kind-registry.js';
+import {
+  ALL_S2_CONFIG_KIND_DESCRIPTORS,
+  genericRemovalError,
+} from '../config/config-kind-registry.js';
 import {
   type ConfigExtensionWarning,
   type ConfigFieldHorizon,
@@ -50,7 +60,12 @@ import {
   parseStrictConfigJsonc,
 } from '../config/config-spine-contract.js';
 import {
+  checkConfigReadSet,
+  findConfigRequestRowInTx,
+  findConfigRevisionByRequestKeyInTx,
+  hasConfigTables,
   listConfigHeadsInTx,
+  listConfigRequestEvidenceInTx,
   listConfigRevisionsInTx,
   publishConfigRevisionInTx,
   type RawRevisionRow,
@@ -82,12 +97,11 @@ import {
   StorageOperationRefusalError,
   type StorageReadContext,
   type StorageReadTx,
-  type StorageScope,
   type StorageWriteContext,
   type StorageWriteTx,
   type StoredIdempotencyReceipt,
 } from '../storage/core-write-operation-table.js';
-import { readRevisionGenerationContextInTx } from '../storage/installation-audit.js';
+import { readTrustedGenerationDigestInTx } from '../storage/installation-audit.js';
 import { parseStorageCaller, type StorageCaller } from '../storage/storage-caller.js';
 import {
   readWorkspaceIdentityInTx,
@@ -99,6 +113,7 @@ import {
   provisionServerProviderKeyInTx,
   withdrawServerProviderKeyInTx,
 } from '../vault/vault-storage.js';
+import { openChannelRefusalDigest } from '../workspace/channel-refusal.js';
 
 const CONFIG_KIND_DESCRIPTORS = ALL_S2_CONFIG_KIND_DESCRIPTORS;
 
@@ -111,33 +126,6 @@ const ActorRefPayloadSchema = z
   .strict();
 
 const SERVER_PROVIDER_KEY_SECRET_REF_RE = /^vault:\/\/[A-Za-z0-9_-]{1,128}$/;
-const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
-
-/** Worker-safe runtime validator matching `@openkit/app-api-schemas` `ConfigReadSetSchema`. */
-const ConfigReadSetDependencyPayloadSchema = z
-  .object({
-    kind: z.string().min(1),
-    target: z.string().min(1),
-    status: z.enum([
-      'resolved',
-      'retained-unavailable',
-      'dependent-unavailable',
-      'initial-provision',
-    ]),
-    revisionId: z.string().regex(SHA256_DIGEST_RE).nullable().optional(),
-    digest: z.string().regex(SHA256_DIGEST_RE).nullable().optional(),
-    detail: z.string().min(1).optional(),
-  })
-  .strict();
-
-/** Worker-safe runtime validator matching `@openkit/app-api-schemas` `ConfigReadSetSchema`. */
-const ConfigReadSetPayloadSchema = z
-  .object({
-    expectedRevision: z.string().regex(SHA256_DIGEST_RE),
-    targetGeneration: z.string().regex(SHA256_DIGEST_RE),
-    dependencies: z.array(ConfigReadSetDependencyPayloadSchema),
-  })
-  .strict();
 
 /** Worker-safe runtime validator matching `@openkit/app-api-schemas` `ConfigProviderKeyBindingSchema`. */
 const ServerProviderKeyBindingPayloadSchema = z.discriminatedUnion('state', [
@@ -188,17 +176,6 @@ function wrapWriteTx(tx: StorageWriteTx): ConfigSqlHandle {
       changes: tx.run(sql, ...params).changes,
     }),
   };
-}
-
-function hasConfigTables(tx: StorageReadTx): boolean {
-  return (
-    tx.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_heads'`
-    )?.ok === 1 &&
-    tx.get<{ readonly ok: number }>(
-      `SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'config_revisions'`
-    )?.ok === 1
-  );
 }
 
 function requireConfigTablesInWriteTx(tx: StorageReadTx): void {
@@ -330,22 +307,20 @@ const ExpectedWorkerStorageBindingSchema = z
 
 const ApplyPayloadRawSchema = z
   .object({
+    expectedReadSet: ConfigReadSetSchema,
     actor: StoragePolicyActorSchema,
     actorRef: ActorRefPayloadSchema,
     caller: z.unknown(),
     serverMode: z.boolean(),
     requestId: RequestIdSchema,
     key: ConfigEntityKeySchema,
-    expectedRevisionId: z.string().min(1).nullable(),
     text: z.string().nullable(),
     remove: z.boolean().default(false),
     reason: z.string().trim().min(1),
-    targetGeneration: z.string().min(1),
     rollbackSourceRevisionId: z.string().min(1).nullable().optional(),
     approvedCandidateId: z.string().min(1).nullable().optional(),
     expectedWorkerStorage: z.array(ExpectedWorkerStorageBindingSchema).optional(),
     expectedProviderKey: ServerProviderKeyBindingPayloadSchema.optional(),
-    expectedReadSet: ConfigReadSetPayloadSchema.optional(),
     initialProviderKeyRequested: z.boolean().optional(),
     initialProviderKey: z
       .object({
@@ -371,8 +346,7 @@ const BundleDryRunPayloadSchema = z
   .object({
     scopeKind: ConfigScopeKindSchema,
     ownerId: z.string().min(1),
-    targetGeneration: z.string().min(1),
-    expectedRevisions: z.record(z.string().min(1), z.string().min(1).nullable()),
+    expectedReadSets: z.record(z.string().min(1), ConfigReadSetSchema),
     manifest: z.unknown(),
     files: z.record(z.string().min(1), z.string()),
     bindings: z
@@ -390,14 +364,14 @@ const BundleDryRunPayloadSchema = z
 
 const BundleApplyPayloadRawSchema = z
   .object({
+    reviewDigest: ResourceDigestSchema,
     actor: StoragePolicyActorSchema,
     actorRef: ActorRefPayloadSchema,
     caller: z.unknown(),
     serverMode: z.boolean(),
     scopeKind: ConfigScopeKindSchema,
     ownerId: z.string().min(1),
-    targetGeneration: z.string().min(1),
-    expectedRevisions: z.record(z.string().min(1), z.string().min(1).nullable()),
+    expectedReadSets: z.record(z.string().min(1), ConfigReadSetSchema),
     manifest: z.unknown(),
     files: z.record(z.string().min(1), z.string()),
     bindings: z
@@ -455,7 +429,7 @@ export interface ConfigReadHeadResult {
 export interface ConfigReadHeadWithGenerationResult extends ConfigReadHeadResult {
   readonly targetGeneration: string;
   readonly providerKeyBinding?: ConfigProviderKeyBinding | undefined;
-  readonly readSet?: ConfigReadSet | undefined;
+  readonly readSet: ConfigReadSet;
 }
 
 export interface ConfigListHeadsWithGenerationResult {
@@ -536,10 +510,9 @@ const WorkerMaintenanceGrantPayloadSchema = z
 
 const ApplyWorkerMaintenanceAgentPayloadSchema = z
   .object({
+    expectedReadSet: ExistingConfigReadSetSchema,
     requestId: RequestIdSchema,
     agentId: z.string().min(1),
-    expectedRevisionId: z.string().regex(/^sha256:[a-f0-9]{64}$/),
-    targetGeneration: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     targetImageDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/),
     text: z.string().min(1),
     reason: z.string().trim().min(1),
@@ -553,6 +526,7 @@ function workerMaintenanceToOrderedInput(
   input: ApplyWorkerMaintenanceAgentPayload
 ): OrderedSingleApplyInput {
   return {
+    expectedReadSet: input.expectedReadSet,
     actorRef: workerMaintenancePublicationActor(input.grant.responsibleUserId),
     requestId: input.requestId,
     key: {
@@ -561,11 +535,9 @@ function workerMaintenanceToOrderedInput(
       kind: 'agent',
       instanceId: input.agentId,
     },
-    expectedRevisionId: input.expectedRevisionId,
     text: input.text,
     remove: false,
     reason: input.reason,
-    targetGeneration: input.targetGeneration,
     rollbackSourceRevisionId: null,
     approvedCandidateId: null,
   };
@@ -578,8 +550,6 @@ const ApplyInitialBrowserOriginPayloadSchema = z
   .object({
     requestId: RequestIdSchema,
     origin: z.string().min(1),
-    expectedRevisionId: z.string().min(1).optional(),
-    targetGeneration: z.string().min(1).optional(),
     text: z.string().min(1).optional(),
   })
   .strict();
@@ -596,10 +566,6 @@ function canonicalInitialBrowserOriginSemanticInput(input: ApplyInitialBrowserOr
     actor: INITIAL_BROWSER_ORIGIN_OPERATOR_ACTOR,
     key: INITIAL_BROWSER_ORIGIN_KEY,
     origin: input.origin,
-    ...(input.expectedRevisionId !== undefined
-      ? { expectedRevisionId: input.expectedRevisionId }
-      : {}),
-    ...(input.targetGeneration !== undefined ? { targetGeneration: input.targetGeneration } : {}),
     ...(input.text !== undefined ? { text: input.text } : {}),
   };
 }
@@ -609,23 +575,6 @@ function initialBrowserOriginCommandInputHash(input: ApplyInitialBrowserOriginPa
     'openkit.config-apply.initial-browser-origin.v1',
     canonicalInitialBrowserOriginSemanticInput(input),
   ]);
-}
-
-function initialBrowserOriginPlaceholderOrderedInput(
-  input: ApplyInitialBrowserOriginPayload
-): OrderedSingleApplyInput {
-  return {
-    actorRef: INITIAL_BROWSER_ORIGIN_OPERATOR_ACTOR,
-    requestId: input.requestId,
-    key: INITIAL_BROWSER_ORIGIN_KEY,
-    expectedRevisionId: input.expectedRevisionId ?? null,
-    text: input.text ?? null,
-    remove: false,
-    reason: INITIAL_BROWSER_ORIGIN_REASON,
-    targetGeneration: input.targetGeneration ?? '',
-    rollbackSourceRevisionId: null,
-    approvedCandidateId: null,
-  };
 }
 
 type BundleApplyPayload = Omit<z.infer<typeof BundleApplyPayloadRawSchema>, 'caller'> & {
@@ -661,15 +610,14 @@ function canonicalSingleCandidateValue(
 function canonicalSingleSemanticInput(input: OrderedSingleApplyInput) {
   return {
     operation: 'config.apply' as const,
+    expectedReadSet: input.expectedReadSet,
     actor: input.actorRef,
     scopeKind: input.key.scopeKind,
     ownerId: input.key.ownerId,
     key: input.key,
-    expectedRevisionId: input.expectedRevisionId,
     remove: input.remove,
     candidate: canonicalSingleCandidateValue(input),
     reason: input.reason,
-    targetGeneration: input.targetGeneration,
     rollbackSourceRevisionId: input.rollbackSourceRevisionId ?? null,
     approvedCandidateId: input.approvedCandidateId ?? null,
     ...(input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0
@@ -684,14 +632,15 @@ function canonicalSingleSemanticInput(input: OrderedSingleApplyInput) {
     ...(input.expectedProviderKey !== undefined
       ? { expectedProviderKey: input.expectedProviderKey }
       : {}),
-    ...(input.expectedReadSet !== undefined ? { expectedReadSet: input.expectedReadSet } : {}),
     ...(input.initialProviderKeyRequested === true || input.initialProviderKey !== undefined
       ? { initialProviderKeyRequested: true }
       : {}),
   };
 }
 
-function singleCommandRequestKey(input: OrderedSingleApplyInput): string {
+function singleCommandRequestKey(
+  input: Pick<OrderedSingleApplyInput, 'key' | 'requestId'>
+): string {
   return `config.apply:${input.key.scopeKind}:${input.key.ownerId}:${input.requestId}`;
 }
 
@@ -700,82 +649,21 @@ function singleCommandInputHash(input: OrderedSingleApplyInput): string {
 }
 
 function canonicalBundleSemanticInput(input: BundleApplyPayload) {
-  const normalizedBindings = {
-    credentials: Object.fromEntries(
-      Object.entries(input.bindings?.credentials ?? {}).sort(([a], [b]) =>
-        a < b ? -1 : a > b ? 1 : 0
-      )
-    ),
-    principals: Object.fromEntries(
-      Object.entries(input.bindings?.principals ?? {}).sort(([a], [b]) =>
-        a < b ? -1 : a > b ? 1 : 0
-      )
-    ),
-    resources: Object.fromEntries(
-      Object.entries(input.bindings?.resources ?? {}).sort(([a], [b]) =>
-        a < b ? -1 : a > b ? 1 : 0
-      )
-    ),
-  };
-  const parsedManifest = ConfigBundleManifestV1Schema.safeParse(input.manifest);
-  const parsedBindings = ConfigBundleTargetBindingsSchema.safeParse(normalizedBindings);
-  const normalizedMembers = parsedManifest.success
-    ? parsedManifest.data.documents.map((doc) => {
-        const rawText = input.files[doc.path];
-        const descriptor = CONFIG_KIND_DESCRIPTORS.get(doc.kind);
-        if (typeof rawText === 'string' && descriptor && parsedBindings.success) {
-          try {
-            const key = ConfigEntityKeySchema.parse({
-              scopeKind: input.scopeKind,
-              ownerId: input.ownerId,
-              kind: doc.kind,
-              instanceId: doc.instanceId,
-            });
-            const rawObj = parseStrictConfigJsonc(rawText, undefined, doc.path);
-            const missing = new Set<string>();
-            const rebound = rebindTargetCredentials(rawObj, parsedBindings.data, missing);
-            if (missing.size === 0) {
-              const parsedDoc = descriptor.parseDocument(rebound, key).document;
-              return {
-                kind: doc.kind,
-                instanceId: doc.instanceId,
-                documentVersion: doc.documentVersion,
-                document: parsedDoc,
-              };
-            }
-          } catch {
-            // Fall back to raw text when invalid JSONC/schema; validation will reject before commit.
-          }
-        }
-        return {
-          kind: doc.kind,
-          instanceId: doc.instanceId,
-          documentVersion: doc.documentVersion,
-          path: doc.path,
-          rawText: rawText ?? null,
-        };
-      })
-    : {
-        invalidManifest: input.manifest,
-        files: Object.fromEntries(
-          Object.entries(input.files).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        ),
-      };
-
   return {
     operation: 'config.bundle-apply' as const,
     actor: input.actorRef,
     scopeKind: input.scopeKind,
     ownerId: input.ownerId,
-    targetGeneration: input.targetGeneration,
-    expectedRevisions: Object.fromEntries(
-      Object.entries(input.expectedRevisions).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    ),
-    requiredFeatures: parsedManifest.success ? parsedManifest.data.requiredFeatures : [],
-    content: parsedManifest.success ? (parsedManifest.data.content ?? []) : [],
-    members: normalizedMembers,
-    bindings: normalizedBindings,
     reason: input.reason,
+    reviewDigest: input.reviewDigest,
+    expectedReadSets: input.expectedReadSets,
+    manifest: input.manifest,
+    files: input.files,
+    bindings: {
+      credentials: input.bindings?.credentials ?? {},
+      principals: input.bindings?.principals ?? {},
+      resources: input.bindings?.resources ?? {},
+    },
   };
 }
 
@@ -801,19 +689,6 @@ interface StagedResultingEntry {
   readonly document: unknown | null;
   readonly documentDigest: string | null;
   readonly removed: boolean;
-}
-
-interface ResolvedDependencyRecord {
-  readonly kind: string;
-  readonly target: string;
-  readonly status:
-    | 'resolved'
-    | 'retained-unavailable'
-    | 'dependent-unavailable'
-    | 'initial-provision';
-  readonly revisionId?: string | null | undefined;
-  readonly digest?: string | null | undefined;
-  readonly detail?: string | undefined;
 }
 
 interface GatewayConcreteRouteOccurrence {
@@ -879,26 +754,84 @@ function readResultingEntityInTx<K extends ConfigKindId, T>(
 ): {
   readonly revisionId: string | null;
   readonly documentDigest: string;
-  readonly document: T;
+  readonly document: T | null;
 } | null {
   const stagedEntry = staged.get(`${key.kind}/${key.instanceId}`);
   if (stagedEntry) {
-    if (stagedEntry.removed || stagedEntry.document === null || !stagedEntry.documentDigest) {
-      return null;
-    }
+    if (!stagedEntry.documentDigest) return null;
     return {
       revisionId: null,
       documentDigest: stagedEntry.documentDigest,
-      document: stagedEntry.document as T,
+      document: stagedEntry.removed ? null : (stagedEntry.document as T),
     };
   }
   const head = readConfigHeadInTx(sql, descriptor, key);
-  if (!head || head.removed || head.document === null) return null;
+  if (!head) return null;
   return {
     revisionId: head.revisionId,
     documentDigest: head.documentDigest,
     document: head.document,
   };
+}
+
+export function currentConfigReadSet(
+  sql: ConfigSqlHandle,
+  coreTx: StorageReadTx | undefined,
+  key: ConfigEntityKey,
+  head: {
+    readonly document: unknown;
+    readonly revisionId: string;
+    readonly removed?: boolean;
+  } | null,
+  targetGeneration: string
+): ConfigReadSet {
+  const dependencies =
+    key.kind === 'supply.catalog' || (head?.document && !head.removed)
+      ? resolveAndValidateDependenciesInTx({
+          sql,
+          coreTx,
+          staged: new Map(),
+          key,
+          nextDoc: head?.document ?? null,
+          previousDoc: head?.document ?? null,
+          remove: false,
+        }).resolvedDependencies
+      : [];
+  return {
+    expectedRevision: head?.revisionId ?? null,
+    targetGeneration,
+    dependencies: [...dependencies],
+  };
+}
+
+/**
+ * Authoritatively checks inside the Core SQLite transaction whether any current non-removed
+ * Server provider profile already assigns `secretRef` as its `vault-key` reference (even if
+ * Vault material has not been stored yet), reading through the Config SQL and descriptor owners.
+ */
+function isServerProviderSecretRefAssignedToLiveProviderInTx(
+  sql: ConfigSqlHandle,
+  secretRef: string
+): boolean {
+  const liveProviderHeads = listConfigHeadsInTx(sql, {
+    scopeKind: 'server',
+    ownerId: 'server',
+    kind: 'provider',
+    includeRemoved: false,
+  });
+  for (const row of liveProviderHeads) {
+    const key: ConfigEntityKey = {
+      scopeKind: 'server',
+      ownerId: 'server',
+      kind: 'provider',
+      instanceId: row.instance_id,
+    };
+    const doc = providerKindDescriptor.readBodyInTx(sql, key, row.revision_id);
+    if (doc.credentialSource.kind === 'vault-key' && doc.credentialSource.secretRef === secretRef) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -915,8 +848,9 @@ function resolveAndValidateDependenciesInTx(args: {
   readonly previousDoc: unknown | null;
   readonly remove: boolean;
   readonly initialProviderKeySecretRef?: string | null | undefined;
+  readonly previewInitialProvider?: boolean;
 }): {
-  readonly resolvedDependencies: readonly ResolvedDependencyRecord[];
+  readonly resolvedDependencies: readonly ConfigReadSetDependency[];
   readonly unavailableDependents: readonly string[];
 } {
   const {
@@ -929,10 +863,12 @@ function resolveAndValidateDependenciesInTx(args: {
     remove,
     initialProviderKeySecretRef = null,
   } = args;
-  const resolved: ResolvedDependencyRecord[] = [];
+  const resolved: ConfigReadSetDependency[] = [];
   const unavailableDependents: string[] = [];
 
-  if (key.kind === 'gateway' && !remove && nextDoc) {
+  if (key.kind === 'supply.catalog') {
+    resolved.push(supplyPolicyDependencyInTx(coreTx));
+  } else if (key.kind === 'gateway' && !remove && nextDoc) {
     const prevRouteOccurrences = new Set(
       extractGatewayConcreteRoutes(previousDoc as GatewayConfigV1 | null).map(
         (r) => r.occurrenceKey
@@ -951,7 +887,10 @@ function resolveAndValidateDependenciesInTx(args: {
         provKey,
         providerKindDescriptor
       );
-      if (resultingProvider && resultingProvider.document.models.includes(route.providerModel)) {
+      if (
+        resultingProvider?.document &&
+        resultingProvider.document.models.includes(route.providerModel)
+      ) {
         resolved.push({
           kind: 'gateway-provider-route',
           target: route.occurrenceKey,
@@ -976,6 +915,8 @@ function resolveAndValidateDependenciesInTx(args: {
           kind: 'gateway-provider-route',
           target: route.occurrenceKey,
           status: 'retained-unavailable',
+          revisionId: resultingProvider?.revisionId ?? null,
+          digest: resultingProvider?.documentDigest ?? null,
         });
         continue;
       }
@@ -1027,10 +968,13 @@ function resolveAndValidateDependenciesInTx(args: {
         }
         const binding = inspectServerProviderKeyBindingInTx(coreTx, cred.secretRef);
         if (
-          initialProviderKeySecretRef !== null &&
-          initialProviderKeySecretRef === cred.secretRef
+          initialProviderKeySecretRef === cred.secretRef ||
+          (args.previewInitialProvider && binding.state === 'absent')
         ) {
-          if (binding.state !== 'absent') {
+          if (
+            binding.state !== 'absent' ||
+            isServerProviderSecretRefAssignedToLiveProviderInTx(sql, cred.secretRef)
+          ) {
             throw new StorageOperationRefusalError('conflict', {
               owner: 'Entry',
               check: 'config-initial-provider-key-already-exists',
@@ -1075,7 +1019,7 @@ function resolveAndValidateDependenciesInTx(args: {
           instanceId: subId,
         };
         const subHead = readResultingEntityInTx(sql, staged, subKey, subscriptionKindDescriptor);
-        if (subHead) {
+        if (subHead?.document) {
           resolved.push({
             kind: 'provider-subscription',
             target: subId,
@@ -1092,6 +1036,8 @@ function resolveAndValidateDependenciesInTx(args: {
             kind: 'provider-subscription',
             target: subId,
             status: 'retained-unavailable',
+            revisionId: subHead?.revisionId ?? null,
+            digest: subHead?.documentDigest ?? null,
           });
         } else {
           throw new StorageOperationRefusalError('conflict', {
@@ -1108,7 +1054,7 @@ function resolveAndValidateDependenciesInTx(args: {
           instanceId: cred.backendId,
         };
         const localHead = readResultingEntityInTx(sql, staged, localKey, localAiKindDescriptor);
-        if (localHead) {
+        if (localHead?.document) {
           resolved.push({
             kind: 'provider-local-backend',
             target: cred.backendId,
@@ -1124,6 +1070,8 @@ function resolveAndValidateDependenciesInTx(args: {
             kind: 'provider-local-backend',
             target: cred.backendId,
             status: 'retained-unavailable',
+            revisionId: localHead?.revisionId ?? null,
+            digest: localHead?.documentDigest ?? null,
           });
         } else {
           throw new StorageOperationRefusalError('conflict', {
@@ -1136,7 +1084,7 @@ function resolveAndValidateDependenciesInTx(args: {
 
       // If a non-removal Provider replacement drops a model still referenced by the resulting
       // Gateway, refuse before writing (S2 §4.8 / configuration-candidate.ts).
-      if (resultingGateway) {
+      if (resultingGateway?.document) {
         const nextModels = new Set(nextProvider.models);
         const prevModels = new Set(prevProvider?.models ?? []);
         for (const route of extractGatewayConcreteRoutes(resultingGateway.document)) {
@@ -1175,9 +1123,9 @@ function resolveAndValidateDependenciesInTx(args: {
     );
     const modelIds = new Set<string>([
       agent.models.preferredLogicalModelId,
-      ...agent.models.allowedLogicalModelIds,
+      ...(agent.models.allowedLogicalModelIds === 'all' ? [] : agent.models.allowedLogicalModelIds),
     ]);
-    const gwModels = new Set(resultingGateway?.document.logicalModels.map((m) => m.id) ?? []);
+    const gwModels = new Set(resultingGateway?.document?.logicalModels.map((m) => m.id) ?? []);
     for (const modelId of [...modelIds].sort()) {
       resolved.push({
         kind: 'agent-logical-model',
@@ -1188,6 +1136,14 @@ function resolveAndValidateDependenciesInTx(args: {
       });
     }
   } else if (key.kind === 'workspace.settings' && !remove && nextDoc && coreTx) {
+    const pending = openChannelRefusalDigest(sql, key.ownerId);
+    if (pending)
+      resolved.push({
+        kind: 'workspace-channel-refusal',
+        target: key.ownerId,
+        status: 'resolved',
+        digest: pending,
+      });
     const settings = nextDoc as WorkspaceSettingsConfigV2;
     const agentIds = new Set<string>();
     if (settings.defaultAgentId) agentIds.add(settings.defaultAgentId);
@@ -1229,24 +1185,6 @@ function resolveAndValidateDependenciesInTx(args: {
     resolvedDependencies: resolved,
     unavailableDependents: [...new Set(unavailableDependents)].sort(),
   };
-}
-
-interface StoredRevisionEvidenceRow {
-  readonly scope_kind: ConfigScopeKind;
-  readonly owner_id: string;
-  readonly kind: ConfigKindId;
-  readonly instance_id: string;
-  readonly revision_id: string;
-  readonly predecessor_id: string | null;
-  readonly document_digest: string;
-  readonly removed: number;
-  readonly published_at: string;
-  readonly decision_id: string | null;
-  readonly audit_event_id: string;
-  readonly target_generation: string;
-  readonly request_key: string | null;
-  readonly input_hash: string | null;
-  readonly rollback_source_revision_id: string | null;
 }
 
 /**
@@ -1294,34 +1232,7 @@ function verifyConfigPublicationEvidenceInTx(
     return args.mode === 'miss' ? 'never-happened' : 'unknown';
   }
   const expectedWorkspaceId = args.scopeKind === 'workspace' ? args.ownerId : null;
-  const rows =
-    args.operation === 'config.apply'
-      ? tx.all<StoredRevisionEvidenceRow>(
-          `SELECT scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
-                  document_digest, removed, published_at, decision_id, audit_event_id,
-                  target_generation, request_key, input_hash, rollback_source_revision_id
-           FROM config_revisions
-           WHERE scope_kind = ? AND owner_id = ? AND request_key = ?
-           ORDER BY kind ASC, instance_id ASC`,
-          args.scopeKind,
-          args.ownerId,
-          args.commandRequestKey
-        )
-      : (() => {
-          const prefix = `${args.commandRequestKey}:`;
-          return tx.all<StoredRevisionEvidenceRow>(
-            `SELECT scope_kind, owner_id, kind, instance_id, revision_id, predecessor_id,
-                    document_digest, removed, published_at, decision_id, audit_event_id,
-                    target_generation, request_key, input_hash, rollback_source_revision_id
-             FROM config_revisions
-             WHERE scope_kind = ? AND owner_id = ? AND substr(request_key, 1, ?) = ?
-             ORDER BY request_key ASC`,
-            args.scopeKind,
-            args.ownerId,
-            prefix.length,
-            prefix
-          );
-        })();
+  const rows = listConfigRequestEvidenceInTx(tx, args, args.operation, args.commandRequestKey);
 
   const requestAudits = tx.all<{
     readonly audit_event_id: string;
@@ -1527,42 +1438,6 @@ function verifyConfigPublicationEvidenceInTx(
   return { repeats: args.commandRequestKey };
 }
 
-function readTrustedGenerationDigestInTx(
-  ctx: {
-    readonly scope: StorageScope;
-    readonly tx?: StorageReadTx | undefined;
-    readonly readTx?: StorageReadTx | undefined;
-    readonly coreTx?: StorageReadTx | undefined;
-    readonly generation?: number | undefined;
-  },
-  scopeKind: ConfigScopeKind,
-  ownerId: string
-): string {
-  const coreTx = ctx.scope === 'core' ? (ctx.readTx ?? ctx.tx) : ctx.coreTx;
-  if (!coreTx) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Entry',
-      check: 'config-core-tx-missing',
-      stage: 'validate',
-    });
-  }
-  const generation = readRevisionGenerationContextInTx(
-    coreTx,
-    scopeKind === 'workspace' ? [ownerId] : []
-  );
-  if (scopeKind === 'workspace') {
-    const ws = generation.workspaces[0];
-    if (!ws || ws.activeDbGeneration !== ctx.generation) {
-      throw new StorageOperationRefusalError('conflict', {
-        owner: 'Entry',
-        check: 'config-workspace-generation-mismatch',
-        stage: 'validate',
-      });
-    }
-  }
-  return generation.generationDigest;
-}
-
 function assertExpectedWorkerStorageInTx(
   ownerTx: StorageReadTx | undefined,
   expected: readonly { readonly storageRef: string; readonly expectedRevision: number }[]
@@ -1606,6 +1481,23 @@ function assertExpectedWorkerStorageInTx(
   }
 }
 
+/**
+ * Single eligibility predicate for atomic first-key provisioning through `config.apply` and
+ * `config.validate`: preserves fresh-create semantics when absent, and restricts both widened
+ * paths (observed removal tombstone and active keyless API-key provider) to API-key candidates
+ * (`direct`, `llm-gateway`, or `custom`) carrying a `vault-key` reference.
+ */
+function canProvisionFirstProviderKey(
+  currentHead: ConfigStoredRevision<unknown> | null,
+  candidate: ProviderConfigV2 | null
+): boolean {
+  if (!candidate || candidate.credentialSource.kind !== 'vault-key') return false;
+  if (currentHead === null) return true;
+  if (!API_KEY_PROVIDER_KINDS.has(candidate.kind)) return false;
+  if (currentHead.removed) return true;
+  return isKeylessApiKeyProvider(currentHead.document as ProviderConfigV2 | null);
+}
+
 function executeOrderedSingleApply(
   ctx: StorageWriteContext,
   input: OrderedSingleApplyInput,
@@ -1625,14 +1517,6 @@ function executeOrderedSingleApply(
     input.key.scopeKind,
     input.key.ownerId
   );
-  if (input.targetGeneration !== trustedGeneration) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Entry',
-      check: 'config-target-generation-stale',
-      stage: 'validate',
-    });
-  }
-
   const sql = wrapWriteTx(ctx.tx);
   const descriptor = requireDescriptor(input.key.kind);
   const meta = CONFIG_KIND_METADATA[input.key.kind];
@@ -1654,7 +1538,6 @@ function executeOrderedSingleApply(
       input.key.ownerId !== 'server' ||
       input.key.kind !== 'provider' ||
       input.remove ||
-      input.expectedRevisionId !== null ||
       rollbackSourceRevisionId !== null ||
       input.expectedProviderKey !== undefined
     ) {
@@ -1666,30 +1549,7 @@ function executeOrderedSingleApply(
     }
   }
 
-  if (
-    input.key.scopeKind === 'server' &&
-    input.key.kind === 'gateway' &&
-    !input.remove &&
-    input.expectedRevisionId !== null &&
-    input.expectedReadSet === undefined
-  ) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Entry',
-      check: 'config-read-set-required',
-      stage: 'validate',
-    });
-  }
-
   const currentHead = readConfigHeadInTx(sql, descriptor, input.key);
-  const currentHeadId = currentHead?.revisionId ?? null;
-  if (input.expectedRevisionId !== currentHeadId) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Entry',
-      check: 'config-expected-revision-stale',
-      stage: 'validate',
-    });
-  }
-
   if (input.expectedWorkerStorage && input.expectedWorkerStorage.length > 0) {
     assertExpectedWorkerStorageInTx(ctx.ownerTx, input.expectedWorkerStorage);
   }
@@ -1705,7 +1565,7 @@ function executeOrderedSingleApply(
   let documentDigest: string | null = null;
   let warnings: readonly ConfigExtensionWarning[] = [];
   if (input.remove) {
-    if (!meta.removable) {
+    if (genericRemovalError(input.key.kind)) {
       throw new StorageOperationRefusalError('invalid_request', {
         owner: 'Entry',
         check: 'config-kind-not-removable',
@@ -1769,7 +1629,7 @@ function executeOrderedSingleApply(
 
   const action: ConfigPublicationMember['action'] = input.remove
     ? 'remove'
-    : input.expectedRevisionId === null
+    : input.expectedReadSet.expectedRevision === null
       ? 'create'
       : rollbackSourceRevisionId !== null
         ? 'rollback'
@@ -1793,6 +1653,35 @@ function executeOrderedSingleApply(
       throw new StorageOperationRefusalError('invalid_request', {
         owner: 'Entry',
         check: 'config-initial-provider-key-mismatch',
+        stage: 'validate',
+      });
+    }
+    const currentHeadId = currentHead?.revisionId ?? null;
+    if (input.expectedReadSet.expectedRevision !== currentHeadId) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-expected-revision-stale',
+        stage: 'validate',
+      });
+    }
+    if (input.expectedReadSet.targetGeneration !== trustedGeneration) {
+      throw new StorageOperationRefusalError('conflict', {
+        owner: 'Entry',
+        check: 'config-target-generation-stale',
+        stage: 'validate',
+      });
+    }
+    if (!canProvisionFirstProviderKey(currentHead, candidateProvider)) {
+      const activeProvider =
+        currentHead && !currentHead.removed
+          ? (currentHead.document as ProviderConfigV2 | null)
+          : null;
+      throw new StorageOperationRefusalError('invalid_request', {
+        owner: 'Entry',
+        check:
+          activeProvider?.credentialSource.kind === 'vault-key'
+            ? 'config-provider-key-already-referenced'
+            : 'config-initial-provider-key-not-allowed',
         stage: 'validate',
       });
     }
@@ -1841,20 +1730,6 @@ function executeOrderedSingleApply(
       : null;
 
   const resolvedDependencies = [...depCheck.resolvedDependencies];
-  if (input.expectedReadSet !== undefined) {
-    if (
-      input.expectedReadSet.expectedRevision !== input.expectedRevisionId ||
-      input.expectedReadSet.targetGeneration !== input.targetGeneration ||
-      input.expectedReadSet.targetGeneration !== trustedGeneration ||
-      !isDeepStrictEqual(input.expectedReadSet.dependencies, resolvedDependencies)
-    ) {
-      throw new StorageOperationRefusalError('conflict', {
-        owner: 'Entry',
-        check: 'config-read-set-stale',
-        stage: 'validate',
-      });
-    }
-  }
   if (removingVaultKeySecretRef !== null) {
     if (!input.expectedProviderKey) {
       throw new StorageOperationRefusalError('invalid_request', {
@@ -1916,7 +1791,7 @@ function executeOrderedSingleApply(
   const member: ConfigPublicationMember = {
     key: input.key,
     action,
-    expectedRevisionId: input.expectedRevisionId,
+    expectedRevisionId: input.expectedReadSet.expectedRevision,
     documentDigest,
     widening: diff.widening,
     removesChannelRefusal,
@@ -1927,18 +1802,17 @@ function executeOrderedSingleApply(
   };
 
   grant.check(member);
-  const { decisionId, auditEventId } = grant.record(ctx, member);
 
   try {
     const published = publishConfigRevisionInTx(sql, descriptor, {
+      expectedReadSet: input.expectedReadSet,
+      resolvedDependencies: depCheck.resolvedDependencies,
       key: input.key,
-      expectedRevisionId: input.expectedRevisionId,
       document: parsedDoc,
       remove: input.remove,
       proposer: input.actorRef as ActorRef,
       reason: input.reason,
-      decisionId,
-      auditEventId,
+      recordDecision: () => grant.record(ctx, member),
       publishedAt: ctx.now,
       targetGeneration: trustedGeneration,
       requestKey: commandRequestKey,
@@ -1975,18 +1849,25 @@ function executeOrderedSingleApply(
       ...(provisionedProviderKeyReference ? { provisionedProviderKeyReference } : {}),
     };
   } catch (error) {
-    rethrowAsStorageRefusal(error, 'config-publish-revision');
+    rethrowAsStorageRefusal(
+      error,
+      error instanceof OperationError && error.code === 'config_revision_conflict'
+        ? 'config-expected-revision-stale'
+        : error instanceof OperationError && error.code === 'config_read_set_conflict'
+          ? 'config-read-set-stale'
+          : 'config-publish-revision'
+    );
   }
 }
 
 function projectSingleApplyAnswer(
   tx: StorageReadTx,
-  input: OrderedSingleApplyInput,
+  input: Pick<OrderedSingleApplyInput, 'key' | 'requestId' | 'text' | 'expectedProviderKey'>,
   source: {
     readonly written?: ConfigApplyTextResult | undefined;
     readonly receipt?: StoredIdempotencyReceipt | null | undefined;
   },
-  options?: { readonly commandInputHashOverride?: string | undefined }
+  commandInputHash: string
 ): ConfigApplyTextResult {
   const commandRequestKey = singleCommandRequestKey(input);
   const evidence = verifyConfigPublicationEvidenceInTx(tx, {
@@ -1995,7 +1876,7 @@ function projectSingleApplyAnswer(
     ownerId: input.key.ownerId,
     requestId: input.requestId,
     commandRequestKey,
-    commandInputHash: options?.commandInputHashOverride ?? singleCommandInputHash(input),
+    commandInputHash,
     expectedSingleKey: input.key,
     mode: source.receipt ? 'live-receipt' : 'miss',
     nowMs: Date.now(),
@@ -2008,29 +1889,18 @@ function projectSingleApplyAnswer(
       stage: 'replay',
     });
   }
-  const row = tx.get<{ readonly revision_id: string }>(
-    `SELECT revision_id FROM config_revisions
-     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND request_key = ?`,
-    input.key.scopeKind,
-    input.key.ownerId,
-    input.key.kind,
-    input.key.instanceId,
-    commandRequestKey
-  );
-  if (!row) {
-    throw new StorageOperationRefusalError('recovery_required', {
-      owner: 'Entry',
-      check: 'config-apply-replay-revision-missing',
-      stage: 'replay',
-    });
-  }
   const sql = wrapReadTx(tx);
   const descriptor = requireDescriptor(input.key.kind);
-  const revision = readConfigRevisionInTx(sql, descriptor, input.key, row.revision_id);
+  const revision = findConfigRevisionByRequestKeyInTx(
+    sql,
+    descriptor,
+    input.key,
+    commandRequestKey
+  );
   if (!revision) {
     throw new StorageOperationRefusalError('recovery_required', {
       owner: 'Entry',
-      check: 'config-apply-replay-body-missing',
+      check: 'config-apply-replay-revision-missing',
       stage: 'replay',
     });
   }
@@ -2085,18 +1955,7 @@ function verifyCommittedInitialBrowserOriginRevisionInTx(
     readonly expectedOrigin?: string | undefined;
   }
 ): { readonly origin: string; readonly previousOrigin: string | null } | null {
-  const row = tx.get<{
-    readonly revision_id: string;
-    readonly decision_id: string | null;
-  }>(
-    `SELECT revision_id, decision_id FROM config_revisions
-     WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND request_key = ?`,
-    INITIAL_BROWSER_ORIGIN_KEY.scopeKind,
-    INITIAL_BROWSER_ORIGIN_KEY.ownerId,
-    INITIAL_BROWSER_ORIGIN_KEY.kind,
-    INITIAL_BROWSER_ORIGIN_KEY.instanceId,
-    args.commandRequestKey
-  );
+  const row = findConfigRequestRowInTx(tx, INITIAL_BROWSER_ORIGIN_KEY, args.commandRequestKey);
   if (!row || !row.decision_id) return null;
 
   const decision = tx.get<{
@@ -2175,9 +2034,9 @@ function projectInitialBrowserOriginAnswer(
   const commandInputHash = initialBrowserOriginCommandInputHash(input);
   const projected = projectSingleApplyAnswer(
     tx,
-    initialBrowserOriginPlaceholderOrderedInput(input),
+    { key: INITIAL_BROWSER_ORIGIN_KEY, requestId: input.requestId, text: input.text ?? null },
     source,
-    { commandInputHashOverride: commandInputHash }
+    commandInputHash
   );
   const verified = verifyCommittedInitialBrowserOriginRevisionInTx(tx, {
     commandRequestKey,
@@ -2196,39 +2055,16 @@ function projectInitialBrowserOriginAnswer(
   };
 }
 
-function executeOrderedBundleApply(
-  ctx: StorageWriteContext,
-  input: BundleApplyPayload,
-  grant: ConfigPublicationGrant
-): ConfigBundleApplyResult {
-  requireConfigTablesInWriteTx(ctx.readTx);
-  const trustedGeneration = readTrustedGenerationDigestInTx(ctx, input.scopeKind, input.ownerId);
-  if (input.targetGeneration !== trustedGeneration) {
-    throw new StorageOperationRefusalError('conflict', {
-      owner: 'Entry',
-      check: 'config-bundle-target-generation-stale',
-      stage: 'validate',
-    });
-  }
-  const expectedKeys = expectedBundleKeyStrings(input.manifest);
-  if (!expectedKeys || expectedKeys.length === 0) {
-    throw new StorageOperationRefusalError('invalid_request', {
-      owner: 'Entry',
-      check: 'config-bundle-empty',
-      stage: 'validate',
-    });
-  }
-
-  const commandRequestKey = bundleCommandRequestKey(input);
-  const commandInputHash = bundleCommandInputHash(input);
+function resolveBundleReadSets(
+  sql: ConfigSqlHandle,
+  coreReadTx: StorageReadTx | undefined,
+  input: BundleApplyPayload | BundleDryRunPayload,
+  trustedGeneration: string,
+  memberDependencyDigests?: Map<string, string>
+) {
   const bindingsDigest = policyDigest(['openkit.config-bundle.bindings.v1', input.bindings ?? {}]);
-  const writeSql = wrapWriteTx(ctx.tx);
-  const coreReadTx = ctx.scope === 'core' ? ctx.readTx : ctx.coreTx;
-  const memberDependencyDigests = new Map<string, string>();
-
-  const validateAndBindResultingSet = (
-    allMembers: readonly ConfigBundlePreparedCheckMember[]
-  ): void => {
+  return (allMembers: readonly ConfigBundlePreparedCheckMember[]) => {
+    const candidates = new Map<string, ConfigReadSet>();
     const staged = new Map<string, StagedResultingEntry>(
       allMembers.map((m) => [
         m.keyString,
@@ -2241,8 +2077,15 @@ function executeOrderedBundleApply(
       ])
     );
     for (const m of allMembers) {
+      if (!('reviewDigest' in input)) {
+        const head = readConfigHeadInTx(sql, requireDescriptor(m.key.kind), m.key);
+        checkConfigReadSet(
+          input.expectedReadSets[m.keyString]!,
+          currentConfigReadSet(sql, coreReadTx, m.key, head, trustedGeneration)
+        );
+      }
       const depCheck = resolveAndValidateDependenciesInTx({
-        sql: writeSql,
+        sql,
         coreTx: coreReadTx,
         staged,
         key: m.key,
@@ -2250,7 +2093,12 @@ function executeOrderedBundleApply(
         previousDoc: m.previousDoc,
         remove: false,
       });
-      memberDependencyDigests.set(
+      candidates.set(m.keyString, {
+        expectedRevision: m.expectedRevisionId,
+        targetGeneration: trustedGeneration,
+        dependencies: [...depCheck.resolvedDependencies],
+      });
+      memberDependencyDigests?.set(
         m.keyString,
         policyDigest([
           'openkit.config-bundle.dependencies.v2',
@@ -2261,7 +2109,31 @@ function executeOrderedBundleApply(
         ])
       );
     }
+    return candidates;
   };
+}
+
+function executeOrderedBundleApply(
+  ctx: StorageWriteContext,
+  input: BundleApplyPayload,
+  grant: ConfigPublicationGrant
+): ConfigBundleApplyResult {
+  requireConfigTablesInWriteTx(ctx.readTx);
+  const trustedGeneration = readTrustedGenerationDigestInTx(ctx, input.scopeKind, input.ownerId);
+  const expectedKeys = expectedBundleKeyStrings(input.manifest);
+  if (!expectedKeys || expectedKeys.length === 0) {
+    throw new StorageOperationRefusalError('invalid_request', {
+      owner: 'Entry',
+      check: 'config-bundle-empty',
+      stage: 'validate',
+    });
+  }
+
+  const commandRequestKey = bundleCommandRequestKey(input);
+  const commandInputHash = bundleCommandInputHash(input);
+  const writeSql = wrapWriteTx(ctx.tx);
+  const coreReadTx = ctx.scope === 'core' ? ctx.readTx : ctx.coreTx;
+  const memberDependencyDigests = new Map<string, string>();
 
   const toPolicyMember = (m: ConfigBundlePreparedCheckMember): ConfigPublicationMember => {
     const dependenciesDigest = memberDependencyDigests.get(m.keyString);
@@ -2291,8 +2163,6 @@ function executeOrderedBundleApply(
       tx: writeSql,
       scopeKind: input.scopeKind,
       ownerId: input.ownerId,
-      targetGeneration: trustedGeneration,
-      expectedRevisions: input.expectedRevisions,
       manifest: input.manifest,
       files: input.files,
       bindings: input.bindings
@@ -2305,14 +2175,19 @@ function executeOrderedBundleApply(
       dryRun: false,
       proposer: input.actorRef as ActorRef,
       reason: input.reason,
-      requestId: input.requestId,
+      targetGeneration: trustedGeneration,
+      expectedReadSets: input.expectedReadSets,
+      reviewDigest: input.reviewDigest,
       requestKeyPrefix: commandRequestKey,
       commandInputHash,
-      decisionIdPrefix: 'unused',
-      auditEventIdPrefix: 'unused',
       publishedAt: ctx.now,
-      authorizer: () => ({ allowed: true }),
-      validateResultingSet: validateAndBindResultingSet,
+      resolveResultingSet: resolveBundleReadSets(
+        writeSql,
+        coreReadTx,
+        input,
+        trustedGeneration,
+        memberDependencyDigests
+      ),
       checkMember: (m) => grant.check(toPolicyMember(m)),
       recordMember: (m) => grant.record(ctx, toPolicyMember(m)),
       descriptors: CONFIG_KIND_DESCRIPTORS,
@@ -2368,28 +2243,12 @@ function projectBundleApplyAnswer(
       instanceId: doc.instanceId,
     });
     const memberRequestKey = `${commandRequestKey}:${key.kind}/${key.instanceId}`;
-    const row = tx.get<{ readonly revision_id: string; readonly document_digest: string }>(
-      `SELECT revision_id, document_digest FROM config_revisions
-       WHERE scope_kind = ? AND owner_id = ? AND kind = ? AND instance_id = ? AND request_key = ?`,
-      key.scopeKind,
-      key.ownerId,
-      key.kind,
-      key.instanceId,
-      memberRequestKey
-    );
-    if (!row) {
-      throw new StorageOperationRefusalError('recovery_required', {
-        owner: 'Entry',
-        check: 'config-bundle-replay-member-missing',
-        stage: 'replay',
-      });
-    }
     const descriptor = requireDescriptor(key.kind);
-    const revision = readConfigRevisionInTx(sql, descriptor, key, row.revision_id);
+    const revision = findConfigRevisionByRequestKeyInTx(sql, descriptor, key, memberRequestKey);
     if (!revision) {
       throw new StorageOperationRefusalError('recovery_required', {
         owner: 'Entry',
-        check: 'config-bundle-replay-body-missing',
+        check: 'config-bundle-replay-member-missing',
         stage: 'replay',
       });
     }
@@ -2404,6 +2263,7 @@ function projectBundleApplyAnswer(
     });
     results.push({
       key,
+      readSet: input.expectedReadSets[`${key.kind}/${key.instanceId}`]!,
       revisionId: revision.revisionId,
       documentDigest: revision.documentDigest,
       horizons: diff.horizons,
@@ -2563,7 +2423,11 @@ function makeOrderedSingleApplySpec<TFamily extends 'core' | 'workspace' | 'user
         output.revision.key.instanceId === input.key.instanceId
           ? singleCommandRequestKey(input)
           : null,
-      project: projectSingleApplyAnswer,
+      project: (
+        tx: StorageReadTx,
+        input: ApplyPayload,
+        source: Parameters<typeof projectSingleApplyAnswer>[2]
+      ) => projectSingleApplyAnswer(tx, input, source, singleCommandInputHash(input)),
     },
     handler: (
       ctx: StorageWriteContext,
@@ -2600,15 +2464,11 @@ function collectBundleReplayMemberKeysInTx(
     keys.set(`${key.kind}/${key.instanceId}`, key);
   }
   if (hasConfigTables(tx)) {
-    const prefix = `${bundleCommandRequestKey(input)}:`;
-    const rows = tx.all<{ readonly kind: string; readonly instance_id: string }>(
-      `SELECT DISTINCT kind, instance_id
-       FROM config_revisions
-       WHERE scope_kind = ? AND owner_id = ? AND substr(request_key, 1, ?) = ?`,
-      input.scopeKind,
-      input.ownerId,
-      prefix.length,
-      prefix
+    const rows = listConfigRequestEvidenceInTx(
+      tx,
+      input,
+      'config.bundle-apply',
+      bundleCommandRequestKey(input)
     );
     for (const row of rows) {
       const parsed = parseStoredConfigKey(
@@ -2799,32 +2659,35 @@ function makeReadHeadWithGenerationSpec<TFamily extends 'core' | 'workspace' | '
         input.key.scopeKind,
         input.key.ownerId
       );
-      if (!hasConfigTables(ctx.tx)) {
-        return { targetGeneration, currentRevisionId: null, selected: null };
-      }
       const sql = wrapReadTx(ctx.tx);
+      if (!hasConfigTables(ctx.tx)) {
+        return {
+          targetGeneration,
+          currentRevisionId: null,
+          selected: null,
+          readSet: currentConfigReadSet(
+            sql,
+            family === 'core' ? ctx.tx : ctx.coreTx,
+            input.key,
+            null,
+            targetGeneration
+          ),
+        };
+      }
       const descriptor = requireDescriptor(input.key.kind);
       const head = readConfigHeadInTx(sql, descriptor, input.key);
       const selected = input.revisionId
         ? readConfigRevisionInTx(sql, descriptor, input.key, input.revisionId)
         : head;
       let providerKeyBinding: ConfigProviderKeyBinding | undefined;
-      let readSet: ConfigReadSet | undefined;
+      const readSet = currentConfigReadSet(
+        sql,
+        family === 'core' ? ctx.tx : ctx.coreTx,
+        input.key,
+        head,
+        targetGeneration
+      );
       if (!input.revisionId && selected && !selected.removed && selected.document !== null) {
-        const depCheck = resolveAndValidateDependenciesInTx({
-          sql,
-          coreTx: family === 'core' ? ctx.tx : ctx.coreTx,
-          staged: new Map(),
-          key: input.key,
-          nextDoc: selected.document,
-          previousDoc: selected.document,
-          remove: false,
-        });
-        readSet = {
-          expectedRevision: selected.revisionId,
-          targetGeneration,
-          dependencies: [...depCheck.resolvedDependencies],
-        };
         if (
           family === 'core' &&
           input.key.scopeKind === 'server' &&
@@ -2844,7 +2707,7 @@ function makeReadHeadWithGenerationSpec<TFamily extends 'core' | 'workspace' | '
         currentRevisionId: head?.revisionId ?? null,
         selected,
         ...(providerKeyBinding ? { providerKeyBinding } : {}),
-        ...(readSet ? { readSet } : {}),
+        readSet,
       };
     },
   };
@@ -2921,14 +2784,20 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
         input.key.ownerId
       );
       const descriptor = requireDescriptor(input.key.kind);
-      const meta = CONFIG_KIND_METADATA[input.key.kind];
       const sql = wrapReadTx(ctx.tx);
       const current = hasConfigTables(ctx.tx)
         ? readConfigHeadInTx(sql, descriptor, input.key)
         : null;
       const errors: string[] = [];
 
-      const currentRevId = current?.revisionId ?? null;
+      const currentReadSet = currentConfigReadSet(
+        sql,
+        family === 'core' ? ctx.tx : ctx.coreTx,
+        input.key,
+        current,
+        targetGeneration
+      );
+      const currentRevId = currentReadSet.expectedRevision;
       if (input.expectedRevisionId !== currentRevId) {
         errors.push(
           `Expected revision ${input.expectedRevisionId ?? 'null'} does not match current head ${currentRevId ?? 'null'}.`
@@ -2936,9 +2805,18 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
       }
 
       if (input.remove) {
-        if (!meta.removable) {
-          errors.push(`Mandatory singleton kind "${input.key.kind}" cannot be removed.`);
-        }
+        if (!current || current.removed) errors.push('Removal requires a current document.');
+        const removal = resolveAndValidateDependenciesInTx({
+          sql,
+          coreTx: family === 'core' ? ctx.tx : ctx.coreTx,
+          staged: new Map(),
+          key: input.key,
+          nextDoc: null,
+          previousDoc: current?.document ?? null,
+          remove: true,
+        });
+        const removalError = genericRemovalError(input.key.kind);
+        if (removalError) errors.push(removalError);
         const diff = descriptor.diff({
           key: input.key,
           base: current?.document ?? null,
@@ -2952,7 +2830,11 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
           documentDigest: null,
           warnings: [],
           horizons: diff.horizons,
-          unavailableDependents: diff.unavailableDependents,
+          currentReadSet,
+          readSet: { ...currentReadSet, dependencies: [...removal.resolvedDependencies] },
+          unavailableDependents: [
+            ...new Set([...diff.unavailableDependents, ...removal.unavailableDependents]),
+          ],
           widening: diff.widening,
           nonLockoutOk: diff.nonLockoutOk,
           errors,
@@ -2998,7 +2880,6 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
           );
         }
         const documentDigest = descriptor.computeDocumentDigest(parsed.document);
-        let currentReadSet: ConfigReadSet | undefined;
         let readSet: ConfigReadSet | undefined;
         let depUnavailable: readonly string[] = [];
         const singleStaged = new Map<string, StagedResultingEntry>([
@@ -3013,39 +2894,21 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
           ],
         ]);
         try {
-          if (current && !current.removed && current.document !== null) {
-            const currentDepCheck = resolveAndValidateDependenciesInTx({
-              sql,
-              coreTx: family === 'core' ? ctx.tx : ctx.coreTx,
-              staged: new Map(),
-              key: input.key,
-              nextDoc: current.document,
-              previousDoc: current.document,
-              remove: false,
-            });
-            currentReadSet = {
-              expectedRevision: current.revisionId,
-              targetGeneration,
-              dependencies: [...currentDepCheck.resolvedDependencies],
-            };
-          }
           const depCheck = resolveAndValidateDependenciesInTx({
             sql,
             coreTx: family === 'core' ? ctx.tx : ctx.coreTx,
             staged: singleStaged,
+            previewInitialProvider:
+              input.key.scopeKind === 'server' &&
+              input.key.kind === 'provider' &&
+              canProvisionFirstProviderKey(current, parsed.document as ProviderConfigV2),
             key: input.key,
             nextDoc: parsed.document,
             previousDoc: current?.document ?? null,
             remove: false,
           });
           depUnavailable = depCheck.unavailableDependents;
-          if (current && !current.removed) {
-            readSet = {
-              expectedRevision: current.revisionId,
-              targetGeneration,
-              dependencies: [...depCheck.resolvedDependencies],
-            };
-          }
+          readSet = { ...currentReadSet, dependencies: [...depCheck.resolvedDependencies] };
         } catch (depError) {
           errors.push(
             depError instanceof StorageOperationRefusalError
@@ -3066,7 +2929,7 @@ function makeValidateTextSpec<TFamily extends 'core' | 'workspace' | 'user'>(
           widening: diff.widening,
           nonLockoutOk: diff.nonLockoutOk,
           errors,
-          ...(currentReadSet ? { currentReadSet } : {}),
+          currentReadSet,
           ...(readSet ? { readSet } : {}),
         };
       } catch (error) {
@@ -3117,6 +2980,59 @@ function makeReadGenerationSpec<TFamily extends 'core' | 'workspace' | 'user'>(
     ): ConfigGenerationContextResult => ({
       targetGeneration: readTrustedGenerationDigestInTx(ctx, input.scopeKind, input.ownerId),
     }),
+  };
+}
+
+function makeBundlePreviewSpec<TFamily extends 'core' | 'workspace' | 'user'>(family: TFamily) {
+  return {
+    kind: 'read' as const,
+    op: `config.spine.bundle-apply-dry-run.${family}`,
+    families: [family] as readonly [TFamily],
+    ...(family === 'core' ? {} : { readsCore: true as const }),
+    validateInput: (payload: unknown): BundleDryRunPayload =>
+      BundleDryRunPayloadSchema.parse(payload),
+    bindSubject: (input: BundleDryRunPayload) => bindScopeDbKey(input.scopeKind, input.ownerId),
+    authorize: () => ({ allowed: true as const, grant: null }),
+    validateOutput: (value: unknown) => value as ConfigBundleApplyResult,
+    handler: (ctx: StorageReadContext, input: BundleDryRunPayload): ConfigBundleApplyResult => {
+      const sql = wrapReadTx(ctx.tx);
+      const effectiveTx: ConfigSqlHandle = hasConfigTables(ctx.tx)
+        ? sql
+        : { get: () => undefined, all: () => [], run: sql.run };
+      try {
+        const targetGeneration = readTrustedGenerationDigestInTx(
+          ctx,
+          input.scopeKind,
+          input.ownerId
+        );
+        return applyConfigBundleInTx({
+          tx: effectiveTx,
+          scopeKind: input.scopeKind,
+          ownerId: input.ownerId,
+          manifest: input.manifest,
+          files: input.files,
+          bindings: input.bindings
+            ? {
+                credentials: input.bindings.credentials ?? {},
+                principals: input.bindings.principals ?? {},
+                resources: input.bindings.resources ?? {},
+              }
+            : undefined,
+          dryRun: true,
+          targetGeneration,
+          expectedReadSets: input.expectedReadSets,
+          resolveResultingSet: resolveBundleReadSets(
+            effectiveTx,
+            ctx.scope === 'core' ? ctx.tx : ctx.coreTx,
+            input,
+            targetGeneration
+          ),
+          descriptors: CONFIG_KIND_DESCRIPTORS,
+        });
+      } catch (error) {
+        rethrowAsStorageRefusal(error, 'config-bundle-dry-run');
+      }
+    },
   };
 }
 
@@ -3294,8 +3210,8 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
       grant: authorizeWorkerMaintenancePublicationInTx(ctx, {
         agentId: input.agentId,
         requestId: input.requestId,
-        targetGeneration: input.targetGeneration,
-        expectedRevisionId: input.expectedRevisionId,
+        targetGeneration: input.expectedReadSet.targetGeneration,
+        expectedRevisionId: input.expectedReadSet.expectedRevision,
         grant: input.grant,
       }),
     }),
@@ -3328,8 +3244,8 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
           {
             agentId: input.agentId,
             requestId: input.requestId,
-            targetGeneration: input.targetGeneration,
-            expectedRevisionId: input.expectedRevisionId,
+            targetGeneration: input.expectedReadSet.targetGeneration,
+            expectedRevisionId: input.expectedReadSet.expectedRevision,
             grant: input.grant,
           },
           { allowStaleGeneration: existingReceipt !== null }
@@ -3394,7 +3310,10 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
           readonly written?: ConfigApplyTextResult | undefined;
           readonly receipt?: StoredIdempotencyReceipt | null | undefined;
         }
-      ) => projectSingleApplyAnswer(tx, workerMaintenanceToOrderedInput(input), source),
+      ) => {
+        const ordered = workerMaintenanceToOrderedInput(input);
+        return projectSingleApplyAnswer(tx, ordered, source, singleCommandInputHash(ordered));
+      },
     },
     handler: (
       ctx: StorageWriteContext,
@@ -3405,10 +3324,10 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
       const ordered = workerMaintenanceToOrderedInput(input);
       const sql = wrapReadTx(ctx.readTx);
       const head = readConfigHeadInTx(sql, agentKindDescriptor, ordered.key);
-      if (!head || head.removed || !head.document || head.revisionId !== input.expectedRevisionId) {
+      if (!head?.document || head.removed) {
         throw new StorageOperationRefusalError('conflict', {
           owner: 'Entry',
-          check: 'worker-maintenance-agent-head-stale',
+          check: 'worker-maintenance-agent-missing',
           stage: 'validate',
         });
       }
@@ -3609,14 +3528,17 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
           ).document
         );
       const ordered: OrderedSingleApplyInput = {
+        expectedReadSet: {
+          expectedRevision: currentHead.revisionId,
+          targetGeneration: trustedGeneration,
+          dependencies: [],
+        },
         actorRef: INITIAL_BROWSER_ORIGIN_OPERATOR_ACTOR,
         requestId: input.requestId,
         key: INITIAL_BROWSER_ORIGIN_KEY,
-        expectedRevisionId: input.expectedRevisionId ?? currentHead.revisionId,
         text: nextText,
         remove: false,
         reason: INITIAL_BROWSER_ORIGIN_REASON,
-        targetGeneration: input.targetGeneration ?? trustedGeneration,
         rollbackSourceRevisionId: null,
         approvedCandidateId: null,
       };
@@ -3668,51 +3590,9 @@ export const configStorageOperations = defineOwnerStorageOperations('Entry', {
     },
   },
 
-  bundleApplyDryRun: {
-    kind: 'read',
-    op: 'config.spine.bundle-apply-dry-run',
-    families: ['core', 'workspace', 'user'],
-    validateInput: (payload: unknown): BundleDryRunPayload =>
-      BundleDryRunPayloadSchema.parse(payload),
-    bindSubject: (input: BundleDryRunPayload) => bindScopeDbKey(input.scopeKind, input.ownerId),
-    authorize: () => ({ allowed: true, grant: null }),
-    validateOutput: (value: unknown) => value as ConfigBundleApplyResult,
-    handler: (ctx, input: BundleDryRunPayload): ConfigBundleApplyResult => {
-      const sql = wrapReadTx(ctx.tx);
-      const effectiveTx: ConfigSqlHandle = hasConfigTables(ctx.tx)
-        ? sql
-        : { get: () => undefined, all: () => [], run: sql.run };
-      try {
-        return applyConfigBundleInTx({
-          tx: effectiveTx,
-          scopeKind: input.scopeKind,
-          ownerId: input.ownerId,
-          targetGeneration: input.targetGeneration,
-          expectedRevisions: input.expectedRevisions,
-          manifest: input.manifest,
-          files: input.files,
-          bindings: input.bindings
-            ? {
-                credentials: input.bindings.credentials ?? {},
-                principals: input.bindings.principals ?? {},
-                resources: input.bindings.resources ?? {},
-              }
-            : undefined,
-          dryRun: true,
-          proposer: input.proposer as ActorRef,
-          reason: input.reason,
-          requestId: input.requestId,
-          decisionIdPrefix: 'dry-run',
-          auditEventIdPrefix: 'dry-run',
-          publishedAt: new Date().toISOString(),
-          authorizer: () => ({ allowed: true }),
-          descriptors: CONFIG_KIND_DESCRIPTORS,
-        });
-      } catch (error) {
-        rethrowAsStorageRefusal(error, 'config-bundle-dry-run');
-      }
-    },
-  },
+  bundleApplyDryRunCore: makeBundlePreviewSpec('core'),
+  bundleApplyDryRunWorkspace: makeBundlePreviewSpec('workspace'),
+  bundleApplyDryRunUser: makeBundlePreviewSpec('user'),
 
   bundleApplyCore: makeOrderedBundleApplySpec('core', 'server'),
   bundleApplyWorkspace: makeOrderedBundleApplySpec('workspace', 'workspace'),

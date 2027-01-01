@@ -16,6 +16,7 @@ import Database from 'better-sqlite3';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { readCoreWorkspaceRegistryOffMain } from '../storage-operations/workspace.js';
 import { removeWorkspaceBackup } from '../workspace/backup-removal.js';
+import type { FileWorkerDeletedWorkspace } from '../workspace/file-operations.js';
 import {
   archiveWorkspaceOffMain,
   deleteWorkspaceOffMain,
@@ -25,7 +26,6 @@ import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
 import { shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import { fileWorkerRemoveDeletedWorkspace } from './file-worker-client.js';
-import type { FileWorkerDeletedWorkspace } from './file-worker-protocol.js';
 import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
 import { applyMigrations } from './migrate.js';
 

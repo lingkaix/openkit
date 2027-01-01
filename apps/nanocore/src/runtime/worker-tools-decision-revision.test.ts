@@ -32,9 +32,10 @@ import { OperationError } from '../operation-error.js';
 import { listWorkspacePermissionDecisionsOffMain } from '../policy/permission-decisions.js';
 import { readActiveServerPolicyOffMain } from '../policy/policy-storage.js';
 import type { SchedulerAdmissionAuthorityRecord } from '../policy/worker-lineage-authorizer.js';
-import { CORE_CALLER, EMPTY_CLOSED_THREADS } from '../storage/storage-caller.js';
+import { CORE_CALLER } from '../storage/storage-caller.js';
 import { workspaceTarget } from '../storage/workspace-target.js';
 import { publishServerPolicy } from '../test-support/conversation-policy.js';
+import { supplyAdministrator } from '../test-support/supply-administrator.js';
 import { createWorkspaceFixture } from '../test-support/workspace-fixture.js';
 import { ensurePersonalWorkspace } from '../workspace/workspace-provisioning.js';
 import { recordAgentEnvironmentPackageSnapshotOffMain } from './aep-snapshot-store.js';
@@ -144,14 +145,8 @@ async function arrangeEcho(
     expiresAt: new Date(now + 3_600_000).toISOString(),
   });
 
-  const caller = {
-    kind: 'user' as const,
-    userId: adminId,
-    isDeploymentAdministrator: true,
-    closed: EMPTY_CLOSED_THREADS,
-  };
-  const sender = { actor: { kind: 'user' as const, id: adminId } };
-  const { value: created } = await createMcpOffMain(dataRoot, {
+  const { caller, sender } = await supplyAdministrator(dataRoot, adminId);
+  await createMcpOffMain(dataRoot, {
     caller,
     sender,
     command: {
@@ -161,7 +156,8 @@ async function arrangeEcho(
       displayName: 'Team Echo',
       allowedTools: [],
       declaration: { kind: 'http', endpoint: 'https://mcp.example.test/v1' },
-      expectedRevision: 0,
+      expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, workspaceId, CORE_CALLER))
+        .readSet,
     },
   });
   await updateMcpBindingOffMain(dataRoot, {
@@ -172,7 +168,8 @@ async function arrangeEcho(
       workspaceId,
       requestId: randomUUID(),
       mcpId: SERVER_ID,
-      expectedRevision: created.revision,
+      expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, workspaceId, CORE_CALLER))
+        .readSet,
       bindingRevision: 0,
       allowedTools: ['echo'],
       enabled: true,

@@ -163,7 +163,10 @@ async function previewDiscovery(
   upstream: McpHttpStub,
   tool: RegisteredTool,
   credentialBindings: readonly PreviewCredentialBinding[],
-  overrides: { readonly expectedRevision?: number } = {}
+  overrides: {
+    readonly expectedReadSet?: RegisteredTool['readSet'];
+    readonly timeoutMs?: number;
+  } = {}
 ): Promise<{ readonly reply: Reply; readonly presented: readonly (string | null)[] }> {
   const before = upstream.observedHeaders.length;
   const reply = await core.call(
@@ -172,10 +175,10 @@ async function previewDiscovery(
       catalogScope: tool.scope,
       mcpId: tool.mcpId,
       versionDigest: tool.versionDigest,
-      expectedRevision: overrides.expectedRevision ?? tool.revision,
+      expectedReadSet: overrides.expectedReadSet ?? tool.readSet,
       expectedBindingRevision: null,
       credentialBindings,
-      timeoutMs: 10_000,
+      timeoutMs: overrides.timeoutMs ?? 10_000,
     },
     caller
   );
@@ -192,7 +195,6 @@ const stageReviewFields = (entryId: string, declaration = RECORDS_CONNECTOR_DECL
     endpoint: RECORDS_ENDPOINT,
     declaration,
   }),
-  expectedPolicyWrites: 0,
 });
 
 describe('Workspace-scoped administration MCP preview and connector operations (A-VLT-13, A-POL-23)', () => {
@@ -215,12 +217,13 @@ describe('Workspace-scoped administration MCP preview and connector operations (
     );
     expect(missingWsConnector.status, missingWsConnector.raw).toBe(404);
 
+    const workspaceBase = ok(await core.call('catalog.read', { workspaceId }, operator)).readSet;
     const refusedWsStageWithReview = await core.call(
       'administration.connector-stage',
       {
         catalogScope: workspaceScope,
         entryId: 'records-ws',
-        expectedRevision: 0,
+        expectedReadSet: workspaceBase,
         declaration: RECORDS_CONNECTOR_DECLARATION,
         ...stageReviewFields('records-ws'),
       },
@@ -234,7 +237,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       {
         catalogScope: workspaceScope,
         entryId: 'records-ws',
-        expectedRevision: 0,
+        expectedReadSet: workspaceBase,
         declaration: RECORDS_CONNECTOR_DECLARATION,
       },
       operator
@@ -265,7 +268,8 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         {
           catalogScope: serverScope,
           entryId: 'records-srv',
-          expectedRevision: 0,
+          expectedReadSet: ok(await core.call('administration.server-mcp-list', {}, operator))
+            .readSet,
           declaration: RECORDS_CONNECTOR_DECLARATION,
           ...stageReviewFields('records-srv'),
         },
@@ -302,7 +306,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         {
           workspaceId,
           mcpId: serverTool.mcpId,
-          expectedRevision: sharedBefore.revision,
+          expectedReadSet: sharedBefore.readSet,
           disabled: true,
         },
         operator
@@ -350,7 +354,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       {
         catalogScope: workspaceScope,
         entryId: 'records-ws-after-archive',
-        expectedRevision: wsTool.revision,
+        expectedReadSet: wsTool.readSet,
         declaration: RECORDS_CONNECTOR_DECLARATION,
         ...stageReviewFields('records-ws-after-archive'),
       },
@@ -372,6 +376,9 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       const origin = new URL(localUpstream.url).origin;
       const firstToken = `preview-token-${randomUUID()}`;
       const firstSession = `preview-session-${randomUUID()}`;
+      const beforeRegistration = ok(
+        await core.call('catalog.read', { workspaceId }, operator)
+      ).readSet;
       const wsTool = await registerTool(core, operator, workspaceScope, localUpstream.url);
       const created = ok(
         await core.call(
@@ -442,7 +449,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       expect(memberPreview.reply.raw).not.toContain(firstSession);
 
       const stalePreview = await previewDiscovery(core, operator, localUpstream, wsTool, bindings, {
-        expectedRevision: wsTool.revision + 1,
+        expectedReadSet: beforeRegistration,
       });
       expect(stalePreview.reply.status, stalePreview.reply.raw).toBe(409);
       expect(stalePreview.reply.body?.code).toBe('conflict');
@@ -678,7 +685,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
           catalogScope: wsTool.scope,
           mcpId: wsTool.mcpId,
           versionDigest: wsTool.versionDigest,
-          expectedRevision: wsTool.revision,
+          expectedReadSet: wsTool.readSet,
           expectedBindingRevision: null,
           credentialBindings: bindings,
           timeoutMs: 10_000,
@@ -702,7 +709,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
               catalogScope: wsTool.scope,
               mcpId: wsTool.mcpId,
               versionDigest: wsTool.versionDigest,
-              expectedRevision: wsTool.revision,
+              expectedReadSet: wsTool.readSet,
               expectedBindingRevision: null,
               credentialBindings: bindings,
               timeoutMs: 10_000,
@@ -801,7 +808,8 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         displayName: 'Team tool',
         allowedTools: [],
         declaration: { kind: 'http' as const, endpoint: localUpstream.url },
-        expectedRevision: 0,
+        expectedReadSet: ok(await core.call('administration.server-mcp-list', {}, operator))
+          .readSet,
       };
       const created = ok(
         await core.call('administration.server-mcp-create', createInput, operator, createReqId)
@@ -852,7 +860,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         requestId: wsStageReqId,
         catalogScope: workspaceScope,
         entryId: 'records-ws-receipt',
-        expectedRevision: 0,
+        expectedReadSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
         declaration: RECORDS_CONNECTOR_DECLARATION,
         ...stageReviewFields('records-ws-receipt'),
       };
@@ -882,7 +890,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         requestId: srvStageReqId,
         catalogScope: serverScope,
         entryId: 'records-srv-receipt',
-        expectedRevision: 1,
+        expectedReadSet: readBack.readSet,
         declaration: RECORDS_CONNECTOR_DECLARATION,
         ...stageReviewFields('records-srv-receipt'),
       };
@@ -914,7 +922,8 @@ describe('Workspace-scoped administration MCP preview and connector operations (
         requestId: disableReqId,
         workspaceId,
         mcpId: 'team-tool',
-        expectedRevision: 0,
+        expectedReadSet: ok(await core.call('catalog.shared-mcp-list', { workspaceId }, operator))
+          .readSet,
         disabled: true,
       };
       const disabled = ok(
@@ -960,7 +969,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
             requestId: srvDisableReqId,
             catalogScope: { kind: 'server' },
             entryId: 'records-srv-receipt',
-            expectedRevision: 2,
+            expectedReadSet: srvStaged.readSet,
           },
           operator,
           srvDisableReqId
@@ -975,7 +984,9 @@ describe('Workspace-scoped administration MCP preview and connector operations (
             requestId: wsReEnableReqId,
             workspaceId,
             mcpId: 'team-tool',
-            expectedRevision: 1,
+            expectedReadSet: ok(
+              await core.call('catalog.shared-mcp-list', { workspaceId }, operator)
+            ).readSet,
             disabled: false,
           },
           operator,
@@ -1058,6 +1069,9 @@ describe('Workspace-scoped administration MCP preview and connector operations (
 
       // 1. Write refusal: retired stdio declaration is refused on administration.server-mcp-create
       //    without disclosing the retired command or arguments.
+      const serverBase = ok(
+        await core.call('administration.server-mcp-list', {}, operator)
+      ).readSet;
       const retiredArg = 'old server.js';
       const writeReqId = randomUUID();
       const writeRefusal = await core.call(
@@ -1067,7 +1081,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
           displayName: 'Retired Stdio Tool',
           allowedTools: ['read'],
           declaration: { kind: 'stdio', command: 'node', args: [retiredArg, '--offline'] },
-          expectedRevision: 0,
+          expectedReadSet: serverBase,
         },
         operator,
         writeReqId
@@ -1086,7 +1100,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
             displayName: 'Healthy HTTP Tool',
             allowedTools: ['ping'],
             declaration: { kind: 'http', endpoint: localUpstream.url },
-            expectedRevision: 0,
+            expectedReadSet: serverBase,
           },
           operator,
           httpServerReqId
@@ -1103,7 +1117,7 @@ describe('Workspace-scoped administration MCP preview and connector operations (
             displayName: 'Workspace HTTP Tool',
             allowedTools: ['ping'],
             declaration: { kind: 'http', endpoint: localUpstream.url },
-            expectedRevision: 0,
+            expectedReadSet: ok(await core.call('catalog.read', { workspaceId }, operator)).readSet,
           },
           operator,
           wsHttpReqId
@@ -1119,6 +1133,132 @@ describe('Workspace-scoped administration MCP preview and connector operations (
       expect(
         wsCatalog.mcp.every((entry: { transportKind: string }) => entry.transportKind === 'http')
       ).toBe(true);
+    } finally {
+      await localUpstream.close();
+    }
+  });
+
+  async function previewWithGrant(localUpstream: McpHttpStub) {
+    const team = await seedTeam();
+    await placeVaultKey(team.dataRoot);
+    const core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+
+    const { workspaceId, administrator } = team;
+    const operator = await openOperator(core, administrator);
+    const origin = new URL(localUpstream.url).origin;
+    const token = `preview-token-${randomUUID()}`;
+    const wsTool = await registerTool(
+      core,
+      operator,
+      { kind: 'workspace', workspaceId },
+      localUpstream.url
+    );
+    const created = ok(
+      await core.call(
+        'vault.secret-create',
+        {
+          workspaceId,
+          secretKind: 'mcp-credential',
+          fields: [{ id: 'token', type: 'concealed', value: token }],
+          destinations: [origin],
+        },
+        administrator.session
+      )
+    );
+    const grant = ok(
+      await core.call(
+        'vault.grant-create',
+        {
+          workspaceId,
+          referenceId: created.referenceId,
+          field: 'token',
+          injectionPath: 'gateway-only',
+          destination: origin,
+        },
+        administrator.session
+      )
+    );
+    const bindings: PreviewCredentialBinding[] = [
+      {
+        slot: 'token',
+        vaultGrantId: grant.grantId,
+        sink: { kind: 'header', name: 'Authorization' },
+        presentation: 'bearer',
+      },
+    ];
+    const revoke = async () => {
+      ok(
+        await core.call(
+          'vault.grant-revoke',
+          { workspaceId, grantId: grant.grantId },
+          administrator.session
+        )
+      );
+    };
+    const preview = (options?: { timeoutMs: number }) =>
+      previewDiscovery(core, operator, localUpstream, wsTool, bindings, options);
+    return { token, preview, revoke };
+  }
+
+  it('refuses a later credentialed preview after grant withdrawal and sends no new material', async () => {
+    const localUpstream = await createMcpHttpStub();
+    try {
+      const { preview, revoke, token } = await previewWithGrant(localUpstream);
+      const first = await preview();
+      expect(first.reply.status).toBe(200);
+      await revoke();
+      const before = localUpstream.observedHeaders.length;
+      const refused = await preview();
+      expect(refused.reply.status).toBeGreaterThanOrEqual(400);
+      expect(refused.presented.some(Boolean)).toBe(false);
+      expect(
+        localUpstream.observedHeaders
+          .slice(before)
+          .some((headers) => headers.get('authorization') === `Bearer ${token}`)
+      ).toBe(false);
+      expect(refused.reply.raw.includes(token)).toBe(false);
+    } finally {
+      await localUpstream.close();
+    }
+  });
+
+  it('closes a preview locally when remote DELETE cannot be proved and reports unconfirmed cleanup', async () => {
+    const localUpstream = await createMcpHttpStub({ hangDelete: true });
+    try {
+      const { preview, token } = await previewWithGrant(localUpstream);
+      const { reply } = await preview({ timeoutMs: 1_000 });
+      expect(reply.status).toBe(409);
+      expect(reply.raw.includes('Inspect before another invocation')).toBe(true);
+      expect(reply.raw.includes(token)).toBe(false);
+    } finally {
+      await localUpstream.close();
+    }
+  });
+
+  it('refuses a credentialed preview DELETE after grant withdrawal and sends no later material', async () => {
+    let revoke: () => Promise<void>;
+    let withdrawn = false;
+    const localUpstream = await createMcpHttpStub({
+      beforeList: async () => {
+        await revoke();
+        withdrawn = true;
+      },
+    });
+    try {
+      const prepared = await previewWithGrant(localUpstream);
+      const { token, preview } = prepared;
+      revoke = prepared.revoke;
+      const before = localUpstream.observed.length;
+      const { reply } = await preview();
+      expect(withdrawn).toBe(true);
+      const sent = localUpstream.observed.slice(before);
+      expect(sent.some((entry) => entry === `Bearer ${token}||POST|tools/list`)).toBe(true);
+      expect(
+        sent.some((entry) => entry.includes('|DELETE|') && entry.startsWith(`Bearer ${token}|`))
+      ).toBe(false);
+      expect(reply.status).toBe(409);
+      expect(reply.body.code).toBe('recovery_required');
+      expect(reply.raw.includes(token)).toBe(false);
     } finally {
       await localUpstream.close();
     }

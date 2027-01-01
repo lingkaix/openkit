@@ -69,8 +69,7 @@ it.each([false, true])(
         'runtime.agent-environment-update',
         {
           agentId: WORKER_AGENT,
-          expectedRevision: shown.persistedRevision,
-          ...(shown.readSet !== undefined ? { readSet: shown.readSet } : {}),
+          expectedReadSet: shown.readSet,
           imageDigest: shown.desired.imageDigest,
           defaultsDigest: shown.desired.defaultsDigest,
           environment: { TEAM_STAGE: 'review' },

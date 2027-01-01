@@ -208,7 +208,14 @@ describe('a proposal', () => {
     let asked = 0;
     provider.answer = () =>
       asked++ === 0 ? { toolCalls: [task()] } : { status: 400, message: 'No.' };
-    expect((await talking.submit()).status).toBeGreaterThanOrEqual(400);
+    expect(await talking.submit()).toMatchObject({
+      status: 200,
+      body: {
+        outcome: 'refused',
+        handoff: null,
+        turn: { status: 'failed' },
+      },
+    });
     expect(await talking.items()).not.toEqual(
       expect.arrayContaining([expect.objectContaining({ type: 'user-input-request' })])
     );
@@ -637,7 +644,7 @@ it('starts nothing when nobody answered in time, and the conversation shows it',
   expect(titled(await items(), 'Task Mode handoff')).toEqual([]);
 });
 
-it('XM2 (INTERRUPT-CONTRACT-1224): stopping an active Assistant chat answers the waiting submission with 499 provider_call_aborted and stores the Turn as interrupted, while a provider failure stays 502', async () => {
+it('stopping an active Assistant chat answers the waiting submission and replay with 499 provider_call_aborted and stores the Turn as interrupted, while a provider failure settles as 200 refused', async () => {
   const { core } = await open(seed);
   const talking = await talk(core);
   const previousAnswer = provider.answer;
@@ -681,8 +688,15 @@ it('XM2 (INTERRUPT-CONTRACT-1224): stopping an active Assistant chat answers the
     // Negative control: a provider failure without a stop must NOT look like a stop.
     provider.answer = () => ({ status: 500, message: 'Upstream down' });
     const failedResponse = await talking.submit('Trigger a provider error without stopping.');
-    expect(failedResponse.status).toBe(502);
-    expect(failedResponse.body.code).not.toBe('provider_call_aborted');
+    expect(ok(failedResponse)).toMatchObject({
+      outcome: 'refused',
+      turn: {
+        status: 'failed',
+        error: { code: expect.any(String) },
+      },
+      item: { type: 'status', level: 'warning' },
+    });
+    expect(failedResponse.body.turn.error.code).not.toBe('provider_call_aborted');
   } finally {
     provider.answer = previousAnswer;
     provider.settle('complete');

@@ -1,0 +1,12 @@
+[
+  {
+    "scope": "production",
+    "file": "apps/web/src/app/legacy-routes.ts",
+    "allowedModules": []
+  },
+  {
+    "scope": "apps/web/src/",
+    "symbol": "legacyTarget",
+    "allowedModules": []
+  }
+]

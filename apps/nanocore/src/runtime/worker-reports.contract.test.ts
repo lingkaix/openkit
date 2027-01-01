@@ -22,6 +22,7 @@ import {
   endOfTask,
   type HostReply,
   openWorkers,
+  restart,
   seedWorkers,
   startTask,
   type WorkerSeed,
@@ -29,7 +30,7 @@ import {
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
-import { crash, restart } from '../test-support/worker-files.js';
+import { crash } from '../test-support/worker-files.js';
 import { readAcceptedWorkerFinalStatusOffMain } from './worker-control-storage-ops.js';
 
 /*
@@ -228,8 +229,7 @@ describe('the end that a Worker reported', () => {
     const reportedBefore = new Date().toISOString();
     await crash({ core, host });
 
-    const next = await restart(core);
-    await host.connect();
+    const next = await restart(core, { host });
     for (const { path, body } of [final, observing]) {
       const reply = await worker.control(path, body);
       accepted(reply);

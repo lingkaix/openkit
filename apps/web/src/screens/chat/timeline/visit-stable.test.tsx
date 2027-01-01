@@ -12,16 +12,15 @@ import {
   client,
   dashboard,
   EARLY,
-  Frame,
   note,
   page,
-  queryOwner,
   run,
   THREAD,
   TURN,
   USER,
   WS,
 } from './__fixtures__/tw9verify';
+import { Harness, queryOwner } from './__fixtures__/tw57fix';
 
 const owners: ReturnType<typeof queryOwner>[] = [];
 const releases: Array<() => void> = [];
@@ -64,10 +63,10 @@ function renderChat(
   leading?: ReactNode
 ) {
   render(
-    <Frame api={client(operations)} cache={cache} entry={`/w/${WS}/t/${THREAD}`}>
+    <Harness api={client(operations)} cache={cache} entry={`/w/${WS}/t/${THREAD}`}>
       {leading}
       <ThreadStream workspaceId={WS} threadId={THREAD} mode="chat" anchor={{ kind: 'catch-up' }} />
-    </Frame>
+    </Harness>
   );
 }
 
@@ -127,14 +126,14 @@ it('keeps a recorded message separate from a later Worker completion on reload',
         'thread.dashboard': async () => ({ ...dashboard(), turns: [runs.at(-1)] }),
       });
       const visit = render(
-        <Frame api={api} cache={ownedCache()} entry={`/w/${WS}/t/${THREAD}`}>
+        <Harness api={api} cache={ownedCache()} entry={`/w/${WS}/t/${THREAD}`}>
           <ThreadStream
             workspaceId={WS}
             threadId={THREAD}
             mode={mode}
             anchor={{ kind: 'latest' }}
           />
-        </Frame>
+        </Harness>
       );
       const entry = await waitFor(() => {
         const row = screen.getByText(text).closest<HTMLElement>('[data-timeline-entry]');
@@ -142,12 +141,13 @@ it('keeps a recorded message separate from a later Worker completion on reload',
         expect(row).toHaveTextContent('You');
         return row;
       });
-      expect(entry).toHaveTextContent('Message recorded');
-      expect(entry).not.toHaveTextContent(/Worker|Agent|Finished|What started this run/);
-      expect(within(entry).getByRole('button', { name: 'Inspect' })).toBeVisible();
+      expect(entry).not.toHaveTextContent(/Worker|Agent|Finished|Worked for|step|Started by/);
+      expect(within(entry).getByRole('button', { name: 'Details' })).toBeVisible();
       if (mode === 'task') {
         const reply = await screen.findByText('The Task finished.');
-        expect(reply.closest('[data-timeline-entry]')).toHaveTextContent('Worker · Finished');
+        const run = reply.closest('[data-timeline-entry]');
+        expect(run).not.toBeNull();
+        expect(run).not.toBe(entry);
       }
       if (phone) {
         const bar = visit.container.querySelector('[data-phone-bar]');
@@ -181,7 +181,7 @@ it('keeps the catch-up divider and the Unread mark after a later read clears unr
   await act(async () => {
     await cache.invalidateQueries({ queryKey: ['thread-read-state'] });
   });
-  await screen.findByText('All replies read');
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull());
   expect(screen.getByRole('group', { name: dividerName })).toBeInTheDocument();
   expect(screen.getByText('Unread')).not.toHaveAttribute('aria-hidden', 'true');
   expect(screen.getByText('Unread')).toBeVisible();
@@ -211,7 +211,7 @@ it('hides Unread marks in place when Mark read is used and keeps the catch-up di
   expect(mark).toHaveAttribute('aria-hidden', 'true');
   expect(mark).toHaveStyle({ visibility: 'hidden' });
   expect(screen.getByRole('group', { name: dividerName })).toBeInTheDocument();
-  await screen.findByText('All replies read');
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull());
   expect(screen.getByText('Unread')).toHaveStyle({ visibility: 'hidden' });
 });
 
@@ -280,7 +280,7 @@ it('focuses a retained catch-up divider after Mark read', async () => {
   expect(divider).toHaveFocus();
 
   await user.click(await screen.findByRole('button', { name: 'Mark read' }));
-  await screen.findByText('All replies read');
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull());
   expect(link).toBeVisible();
   expect(link).toHaveAttribute('aria-keyshortcuts', 'Control+Shift+3');
   expect(screen.queryByRole('button', { name: dividerName })).not.toBeInTheDocument();
@@ -305,7 +305,7 @@ it('does not add a catch-up divider after the thread opened without one', async 
     cache
   );
   await screen.findByText('Boundary note B');
-  await screen.findByText('All replies read');
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull());
   expect(screen.queryByRole('group', { name: dividerName })).not.toBeInTheDocument();
   unread = [B];
   await act(async () => {
@@ -334,7 +334,7 @@ it('keeps a populated conversation visible while the first dashboard read is sti
   await act(async () => {
     releaseDashboard();
   });
-  expect(await screen.findByText('What started this run · Worker')).toBeVisible();
+  await waitFor(() => expect(cache.isFetching()).toBe(0));
   expect(screen.getByText('Boundary note B')).toBeVisible();
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
 });
@@ -348,7 +348,9 @@ it('paints a timeline run after the dashboard answers with no turns', async () =
     },
     cache
   );
-  await screen.findByText('All replies read');
+  await screen.findByText('Boundary note B');
+  await waitFor(() => expect(cache.isFetching()).toBe(0));
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Mark read' })).toBeNull());
   expect(screen.getByText('Boundary note B')).toBeVisible();
   expect(document.querySelector('[aria-busy="true"]')).toBeNull();
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
@@ -399,7 +401,6 @@ it('shows loading instead of an empty state while a stale empty dashboard catche
     releaseCatchUp();
   });
   expect(await screen.findByText('Boundary note B')).toBeVisible();
-  expect(screen.getByText('What started this run · Worker')).toBeVisible();
   expect(screen.queryByText("This conversation hasn't started yet.")).not.toBeInTheDocument();
   expect(document.querySelector('[aria-busy="true"]')).toBeNull();
 
@@ -422,9 +423,10 @@ it('shows loading instead of an empty state while a stale empty dashboard catche
   expect(document.querySelector('[aria-busy="true"]')).toBeNull();
   failDashboard.mockResolvedValue(dashboard());
   await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
-  expect(await screen.findByText('What started this run · Worker')).toBeVisible();
+  await waitFor(() =>
+    expect(screen.queryByText(/state of this thread cannot be read/i)).toBeNull()
+  );
   expect(screen.getByText('Boundary note B')).toBeVisible();
-  expect(screen.queryByText(/state of this thread cannot be read/i)).toBeNull();
 });
 
 it('shows loading until the timeline contains the newly reported run', async () => {
@@ -558,7 +560,6 @@ function SendTestMessageButton() {
             input: 'Hello',
             targetRef: 'target',
             artifactRefs: [],
-            requestId: 'req_00000000-0000-7000-8000-000000000001',
           },
         })
       }
@@ -599,7 +600,7 @@ it('shows an accepted answer while the dashboard lags without resending the mess
   await act(async () => {
     await cache.invalidateQueries({ queryKey: ['thread-dashboard'] });
   });
-  expect(await screen.findByText('What started this run · Worker')).toBeVisible();
+  await waitFor(() => expect(cache.isFetching()).toBe(0));
   expect(screen.getByText('Boundary note B')).toBeVisible();
   // A projection refresh must never repeat an accepted command.
   expect(submit).toHaveBeenCalledTimes(1);

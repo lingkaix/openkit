@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { type ActorRef, allocateEntityId } from '@openkit/protocol';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
+import { OperationError } from '../operation-error.js';
 import { normalizeDestination } from './destination.js';
 import {
   isHolderOpenHere,
@@ -604,8 +605,6 @@ export function createVaultConnectionSecretsPort(
           g.allowedInjectionPaths[0] === 'core-connection'
       );
       const uniqueRefIds = [...new Set(existingActiveGrants.map((g) => g.vaultReferenceId))];
-      const timestamp = getNow();
-      const nowMs = Date.parse(timestamp);
       let canReplaceInPlace: Awaited<ReturnType<typeof getVaultReferenceOffMain>> = null;
       if (uniqueRefIds.length === 1 && existingActiveGrants.length === storeInput.fields.length) {
         const candidateRefId = uniqueRefIds[0]!;
@@ -613,14 +612,9 @@ export function createVaultConnectionSecretsPort(
           !storeInput.expected || storeInput.expected.referenceId === candidateRefId;
         if (matchesExpected) {
           const ref = await getVaultReferenceOffMain(dataRoot, storeInput.owner, candidateRefId);
-          const isExpired =
-            ref?.expiresAt != null &&
-            Number.isFinite(Date.parse(ref.expiresAt)) &&
-            Date.parse(ref.expiresAt) <= nowMs;
           if (
             ref &&
             ref.status === 'active' &&
-            !isExpired &&
             (!storeInput.expected || ref.currentVersion === storeInput.expected.version) &&
             ref.fields &&
             isDeepStrictEqual(ref.fields, declarations) &&
@@ -639,7 +633,7 @@ export function createVaultConnectionSecretsPort(
 
       if (canReplaceInPlace) {
         let captured: StoreConnectionSecretResult | null = null;
-        await backend.rotateFields(
+        const rotation = backend.rotateFields(
           {
             reference: canReplaceInPlace,
             fields: storeInput.fields.map((f) => ({ id: f.id, value: f.value })),
@@ -663,7 +657,6 @@ export function createVaultConnectionSecretsPort(
               destinationsByField: normalizedDestinations,
               expiresAt: storeInput.expiresAt ?? null,
               sealed,
-              now: timestamp,
             });
             captured = {
               referenceId: stored.reference.referenceId,
@@ -675,9 +668,24 @@ export function createVaultConnectionSecretsPort(
             return stored.reference;
           }
         );
-        return captured!;
+        try {
+          await rotation;
+          return captured!;
+        } catch (error) {
+          if (
+            !(error instanceof OperationError) ||
+            error.code !== 'vault_reference_inactive' ||
+            error.storageCheck !== 'connection-replace-expired'
+          ) {
+            throw error;
+          }
+        }
       }
 
+      // An expired item needs a new seal. Bind the new write to the version we tried to rotate.
+      const expected = canReplaceInPlace
+        ? { referenceId: canReplaceInPlace.referenceId, version: canReplaceInPlace.currentVersion }
+        : storeInput.expected;
       const referenceId = allocateEntityId('vault');
       const grantIdsByField: Record<string, string> = {};
       for (const field of storeInput.fields) {
@@ -703,18 +711,14 @@ export function createVaultConnectionSecretsPort(
             connectionId: storeInput.connectionId,
             displayName: storeInput.displayName,
             referenceId,
-            ...(storeInput.expected
-              ? {
-                  expectedReferenceId: storeInput.expected.referenceId,
-                  expectedVersion: storeInput.expected.version,
-                }
+            ...(expected
+              ? { expectedReferenceId: expected.referenceId, expectedVersion: expected.version }
               : {}),
             fields: declarations,
             destinationsByField: normalizedDestinations,
             grantIdsByField,
             expiresAt: storeInput.expiresAt ?? null,
             sealed,
-            now: timestamp,
           });
           captured = {
             referenceId: stored.reference.referenceId,

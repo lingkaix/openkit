@@ -4,6 +4,7 @@ import { openLoadedView } from './_lib/loaded-view.js';
 import {
   completeServerBootstrap,
   type IsolatedWebStack,
+  signInWithSupplyOperator,
   startIsolatedWebStack,
 } from './_lib/servers.js';
 
@@ -277,6 +278,38 @@ test('keeps Settings and Chat usable at 600 and 742 without page overflow', asyn
   await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
+test('keeps Appearance under the pointer when administrator sections arrive', async ({ page }) => {
+  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true });
+  await page.setViewportSize({ width: 800, height: 600 });
+  await signInWithSupplyOperator(stack, page);
+  const credentials = Promise.withResolvers<void>();
+  await page.route('**/api/app/operations/credential.list', async (route) => {
+    await credentials.promise;
+    await route.continue();
+  });
+  try {
+    await page.goto(stack.webUrl);
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    const nav = page.getByRole('navigation', { name: 'Settings sections' });
+    const appearance = nav.getByRole('button', { name: 'Appearance' });
+    const administration = nav.getByRole('button', { name: 'Administration', exact: true });
+    await expect(appearance).toBeVisible();
+    await expect(administration).toHaveCount(0);
+    const before = await appearance.boundingBox();
+    if (!before) throw new Error('Appearance has no pointer target.');
+    await page.mouse.move(before.x + before.width / 2, before.y + before.height / 2);
+    credentials.resolve();
+    await expect(administration).toBeVisible();
+    await expect(nav.getByRole('button', { name: 'General', exact: true })).toBeVisible();
+    expect(await appearance.boundingBox()).toEqual(before);
+    await page.mouse.down();
+    await page.mouse.up();
+    await expect(page.getByRole('button', { name: 'All components' })).toBeVisible();
+  } finally {
+    credentials.resolve();
+  }
+});
+
 /**
  * Shared modal layout keeps an action reachable when dialog content exceeds the viewport.
  */
@@ -347,7 +380,7 @@ test('opens in one more tab while more tabs are open than a browser has connecti
   for (let tab = 1; tab <= 8; tab += 1) {
     const page = await context.newPage();
     const stream = page.waitForRequest((request) => request.url().includes('/turn-outcomes'));
-    await openLoadedView(page, `${stack.webUrl}/attention`);
+    await openLoadedView(page, `${stack.webUrl}/needs-you`);
     await stream;
     // The browser of this test shows every tab, so the test says that this one is left.
     await page.evaluate(() => {

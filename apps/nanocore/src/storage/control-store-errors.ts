@@ -1,4 +1,5 @@
 import { registerOperatorCauseProjector } from '@openkit/protocol/operator-cause-log';
+import { isSqliteLockError } from '../operation-error-core.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 
 /** Closed set of limiting conditions for a non-committed ControlStoreBusyError refusal (NC6). */
@@ -88,6 +89,42 @@ export function isControlStoreUnavailableError(
     (error instanceof ControlStoreWorkerError &&
       (error.code === 'busy' || error.code === 'unavailable' || error.commit === 'unknown'))
   );
+}
+
+/**
+ * True when storage changed nothing and refused only because it was busy: another process used the
+ * database, or the work waited too long for its turn. The condition passes, so it is never evidence
+ * of damage. A code that translates failures passes this one on instead of replacing it. An unknown
+ * result of a commit is not one of these.
+ */
+export function isTemporaryStorageRefusal(error: unknown): boolean {
+  return (
+    isSqliteLockError(error) ||
+    error instanceof ControlStoreBusyError ||
+    (error instanceof ControlStoreWorkerError &&
+      error.code === 'busy' &&
+      error.commit === 'not-committed')
+  );
+}
+
+/**
+ * True when storage did not do its work in time, or nobody knows whether it did: it was busy, gave no
+ * answer or had no space. The callers of storage wrap such an error, so the whole chain of causes
+ * counts. It says nothing about the thing that the caller asked for.
+ */
+export function storageGaveNoAnswer(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  for (let cause = error; cause instanceof Error && !seen.has(cause); cause = cause.cause) {
+    if (
+      isControlStoreUnavailableError(cause) ||
+      isSqliteLockError(cause) ||
+      cause instanceof ControlStoreNoSpaceError ||
+      (cause instanceof ControlStoreWorkerError && cause.code === 'no-space')
+    )
+      return true;
+    seen.add(cause);
+  }
+  return false;
 }
 
 registerOperatorCauseProjector(ControlStoreBusyError, (error) => {

@@ -3,5 +3,10 @@
     "scope": "production",
     "file": "apps/nanocore/src/config/jsonc.ts",
     "allowedModules": []
+  },
+  {
+    "scope": "production",
+    "symbol": "parseStrictRevisionJsonc",
+    "allowedModules": []
   }
 ]

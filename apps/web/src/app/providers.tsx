@@ -1,8 +1,8 @@
 import type { CoreClient } from '@openkit/core-client';
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { QueryClient } from '@tanstack/react-query';
 import type { ReactNode } from 'react';
 import { BrowserRouter } from 'react-router-dom';
-import { CoreClientProvider, getDefaultCoreClient } from './core-client';
+import { CoreClientProvider } from './core-client';
 
 /**
  * Application providers.
@@ -27,12 +27,9 @@ export interface AppProvidersProps {
 
 export function AppProviders({ children, client, queryClient }: AppProvidersProps) {
   const qc = queryClient ?? createQueryClient();
-  const core = client ?? getDefaultCoreClient();
   return (
-    <QueryClientProvider client={qc}>
-      <CoreClientProvider client={core}>
-        <BrowserRouter>{children}</BrowserRouter>
-      </CoreClientProvider>
-    </QueryClientProvider>
+    <CoreClientProvider client={client} queryClient={qc}>
+      <BrowserRouter>{children}</BrowserRouter>
+    </CoreClientProvider>
   );
 }

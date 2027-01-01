@@ -8,7 +8,6 @@ import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CatchUpDivider, EarlierMessages } from './CatchUpDivider';
-import { summaryLine } from './present';
 import type { AgentProfileId } from './profiles';
 import { RunEntry } from './RunEntry';
 import type { TimelineEntry } from './source';
@@ -243,10 +242,7 @@ describe('Open all steps', () => {
         entry={entry}
         items={[]}
         turn={{ id: turnId, status: 'completed' }}
-        lens="work"
         expanded={false}
-        actorName="Worker"
-        omitTrigger={false}
         durationMs={null}
         hiddenIds={new Set()}
         renderItem={() => null}
@@ -255,7 +251,7 @@ describe('Open all steps', () => {
         onOpenAllSteps={onOpenAllSteps}
       />
     );
-    expect(screen.getByRole('button', { name: '501 steps' })).toBeVisible();
+    expect(screen.getByRole('button', { name: /\b501 steps$/ })).toBeVisible();
     await user.click(screen.getByRole('button', { name: 'Open all steps' }));
     expect(onOpenAllSteps).toHaveBeenCalledOnce();
   });
@@ -428,9 +424,6 @@ describe('catch-up opening', () => {
     const stats = entryFromRun(recorded).stats;
     expect(stats.failedStepCount).toBe(3);
     expect(stats.failedCommandCount).toBe(1);
-    expect(summaryLine({ actor: 'Worker', running: false, durationMs: null, stats })).toContain(
-      '1 commands failed'
-    );
     const {
       failedStepCount: _steps,
       failedCommandCount: _commands,
@@ -442,8 +435,5 @@ describe('catch-up opening', () => {
     }).stats;
     expect(missing.failedStepCount).toBeUndefined();
     expect(missing.failedCommandCount).toBeUndefined();
-    expect(
-      summaryLine({ actor: 'Worker', running: false, durationMs: null, stats: missing })
-    ).not.toContain('commands failed');
   });
 });

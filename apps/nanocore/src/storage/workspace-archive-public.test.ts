@@ -76,6 +76,8 @@ it('Deleted discloses only the initiating person’s archive outcome', async () 
     pendingRequests: [],
     totalAffectedCount: 0,
     runningCount: 0,
+    connectedChannelCount: 0,
+    enabledAutomationCount: 0,
     hasRunningDescendants: false,
   };
   expect({ ...result, remainingBackupIds: result.remainingBackupIds.toSorted() }).toEqual({
@@ -136,6 +138,8 @@ it('pending deletion is visible to the current owner and administrator, never to
     pendingRequests: [],
     totalAffectedCount: 0,
     runningCount: 0,
+    connectedChannelCount: 0,
+    enabledAutomationCount: 0,
     hasRunningDescendants: false,
   };
   expect(ok(await core.call('workspace.archive', input, administrator.session, requestId))).toEqual(

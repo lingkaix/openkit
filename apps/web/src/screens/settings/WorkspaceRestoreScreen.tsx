@@ -1,5 +1,5 @@
 import type { WorkspaceRestorePreview, WorkspaceRestoreResult } from '@openkit/app-api-schemas';
-import { ApiCallError } from '@openkit/core-client';
+import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Disclosure, DisclosurePanel } from 'react-aria-components';
@@ -19,6 +19,7 @@ import {
   TextField,
 } from '../../primitives';
 import { accountAdmissionKey, useAccountAdmission } from '../account/session';
+import { workspaceOfferText } from '../account/workspace-offer-label';
 import { chatKeys } from '../chat/data';
 import { useWorkspaceStore } from '../workspace-store';
 
@@ -93,7 +94,7 @@ function RestoreForm() {
   const workspaceItems = workspaces.data?.items ?? [];
   const choices = workspaceItems.map(({ workspace }) => ({
     id: workspace.id,
-    label: workspace.name.trim() || workspace.id,
+    label: workspaceOfferText(workspace.name, workspace.id),
   }));
   const target = choices.find((item) => item.id === workspaceId);
   const missingSelection = Boolean(workspaceId && !target && workspaceId !== enteredId.trim());
@@ -203,7 +204,7 @@ function RestoreForm() {
     const myEpoch = ++epochRef.current;
     setPendingAction('restore');
     setErrorMessage(null);
-    const requestId = restoreRequestId ?? crypto.randomUUID();
+    const requestId = restoreRequestId ?? createRequestId();
     setRestoreRequestId(requestId);
     try {
       const response = await client.operations['workspace.backup-restore']({

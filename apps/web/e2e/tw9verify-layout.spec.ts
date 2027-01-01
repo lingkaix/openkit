@@ -323,12 +323,12 @@ test('TW9VERIFY keeps cumulative CLS at most 0.05 from navigation through divide
       timeout: 30_000,
     });
     await signInStandInOwner(stack, page);
-    await page.goto(`${stack.webUrl}/tasks/${workspaceId}/${threadId}`);
+    await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${threadId}`);
     await streamOpened;
     const live = page.getByText('Scale run 5000').last();
     await expect(live).toBeVisible({ timeout: 20_000 });
     await expect(page.getByRole('group', { name: 'New since you were here' })).toBeVisible();
-    const painted = (await page.locator('[data-timeline-lens]').textContent()) ?? '';
+    const painted = (await page.locator('[data-timeline-scroll]').textContent()) ?? '';
     expect(painted).toContain('Scale run 4970');
     expect(painted).toContain('Scale run 5000');
     expect(painted).not.toContain('Scale run 4969');
@@ -345,7 +345,7 @@ test('TW9VERIFY keeps cumulative CLS at most 0.05 from navigation through divide
     const measured = await page.evaluate(() => {
       const cls = (window as unknown as { __cls?: { value: number } }).__cls?.value ?? 0;
       const deltas = (window as unknown as { __measureDeltas?: number }).__measureDeltas ?? 0;
-      const nodes = document.querySelectorAll('[data-timeline-lens] *').length;
+      const nodes = document.querySelectorAll('[data-timeline-scroll] *').length;
       const runs = document.querySelectorAll('[data-timeline-entry]').length;
       return { cls, deltas, nodes, runs };
     });

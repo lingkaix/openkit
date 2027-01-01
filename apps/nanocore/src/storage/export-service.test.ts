@@ -10,12 +10,18 @@ import { allocateEntityId, deriveEntityId } from '@openkit/protocol';
 import { sha256Hex } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { commandSender } from '../catalog/catalog-operations.js';
 import {
   AGENT_RESOURCE_CATALOG_EXPORT_PATH,
   skillPayloadExportPath,
 } from '../catalog/catalog-portability.js';
-import { createMcpOffMain, importSkillOffMain } from '../catalog/supply-storage.js';
+import {
+  createMcpOffMain,
+  importSkillOffMain,
+  readWorkspaceCatalogOffMain,
+} from '../catalog/supply-storage.js';
 import { legacyMixedServerConfigPath } from '../config/boot-config.js';
+import { SOURCE_BUILD_WORKER_IMAGE } from '../diagnostics/release-identity.js';
 import { FileStorageAdmission } from '../files/file-admission.js';
 import { createKernelOperations } from '../generative-kernel/commands.js';
 import { artifactStorageOperations } from '../history/artifact-storage-operations.js';
@@ -40,14 +46,15 @@ import {
 } from '../workspace/export-service.js';
 import { WORKSPACE_EXPORT_MANIFEST_FILE } from '../workspace/workspace-archive.js';
 import { createWorkspaceOffMain } from '../workspace/workspace-provisioning.js';
+import { prepareDatabases } from './boot-preparation.js';
 import { CONTENT_BODY_LIMITS } from './content-body.js';
 import { ControlStoreWorkerError } from './control-store-worker-error.js';
 import { getCoreStorageClient, shutdownAllCoreStorageClients } from './core-write-entry.js';
 import { openCoreDb } from './db.js';
 import * as fileWorkerClient from './file-worker-client.js';
 import { ensureLayout, workspaceGenerationPath, workspaceLiveDir } from './fs-layout.js';
-import { applyMigrations } from './migrate.js';
 import { CORE_CALLER, EMPTY_CLOSED_THREADS } from './storage-caller.js';
+import { seedFixtureSession } from './test-support/storage-fixture.js';
 import { workspaceTarget } from './workspace-target.js';
 
 const NOW = '2026-12-22T00:00:00.000Z';
@@ -102,6 +109,10 @@ async function openWorkspace() {
   const dataRoot = mkdtempSync(join(tmpdir(), 'openkit-export-'));
   roots.push(dataRoot);
   ensureLayout(dataRoot);
+  await prepareDatabases(dataRoot, {
+    freshInitialization: true,
+    releaseWorkerImage: SOURCE_BUILD_WORKER_IMAGE,
+  });
   const [ownerId, adminId, otherAdminId] = [
     allocateEntityId('usr'),
     allocateEntityId('usr'),
@@ -109,7 +120,6 @@ async function openWorkspace() {
   ];
   const core = openCoreDb(dataRoot);
   try {
-    applyMigrations(core);
     const user = core.sqlite.prepare(
       `INSERT INTO users
          (id, display_name, email, email_verified, kind, status, created_at, updated_at)
@@ -305,16 +315,17 @@ describe('what an export of a Workspace holds', () => {
   it('holds the catalog and the kept bytes of its Skills', async () => {
     const { dataRoot, workspaceId, owner, exportAs, filesOf } = await openWorkspace();
     expect(existsSync(legacyMixedServerConfigPath(dataRoot))).toBe(false);
-    const sender = { actor: { kind: 'user' as const, id: owner.userId } };
-    const { value: catalog } = await createMcpOffMain(dataRoot, {
-      caller: owner,
+    const publisher = seedFixtureSession(dataRoot, owner.userId, 'administrator');
+    const sender = commandSender(publisher);
+    await createMcpOffMain(dataRoot, {
+      caller: publisher.caller,
       sender,
       command: {
         workspaceId,
         requestId: randomUUID(),
         displayName: 'Review Catalog MCP',
         id: 'review-catalog-mcp',
-        expectedRevision: 0,
+        expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, workspaceId, owner)).readSet,
         allowedTools: ['search'],
         declaration: { kind: 'http', endpoint: 'https://mcp.example.com/review' },
       },
@@ -323,14 +334,14 @@ describe('what an export of a Workspace holds', () => {
     const {
       value: { version },
     } = await importSkillOffMain(dataRoot, {
-      caller: owner,
+      caller: publisher.caller,
       sender,
       publicInput: {
         workspaceId,
         requestId: randomUUID(),
         displayName: 'Review Skill',
         id: 'review-skill',
-        expectedRevision: catalog.revision,
+        expectedReadSet: (await readWorkspaceCatalogOffMain(dataRoot, workspaceId, owner)).readSet,
         activate: false,
       },
       tree: [

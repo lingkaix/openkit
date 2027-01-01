@@ -34,10 +34,12 @@ import {
 } from '@openkit/protocol/retained';
 import { projectAgentCatalogEntries } from '../agents/catalog-projection.js';
 import { asOperationError } from '../api-errors.js';
+import { safeDisplayLabel } from '../auth/canonical-user-records.js';
 import type { Actor } from '../auth/identity.js';
 import {
   invalidateWorkspaceMembershipSnapshot,
   listLoadedWorkspaceMembershipSnapshots,
+  lookupActiveDisplayNamesOffMain,
   lookupCanonicalUserOffMain,
   projectWorkspaceInvitationRow,
   projectWorkspaceMemberRow,
@@ -47,7 +49,10 @@ import {
 import { withWorkerWorkspaceMembership } from '../auth/workspace-membership-worker-read.js';
 import type { CoreModule, CoreServices } from '../composition/core-module.js';
 import { publishActiveWorkspaceConfigFromS2Storage } from '../config/config-operation-implementations.js';
-import { findWorkspaceConfig } from '../config/workspace-config-lookup.js';
+import {
+  projectedWorkspaceSettings,
+  workspaceSettingsKey,
+} from '../config/workspace-config-lookup.js';
 import { workspaceResourcePolicy } from '../history/thread-access.js';
 import { mayRead } from '../knowledge/notebook-audience.js';
 import {
@@ -64,6 +69,7 @@ import {
   stillReadableWorkspaces,
 } from '../operation-contract.js';
 import {
+  IdempotencyKeyConflictError,
   OperationError,
   projectOperationError,
   WORKSPACE_ACCESS_DENIED,
@@ -75,7 +81,6 @@ import {
   isWorkspaceOperationAuthorized,
 } from '../policy/operation-authorizer.js';
 import { getCoreStorageClient } from '../storage/core-write-entry.js';
-import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
 import { fileWorkerListNotebookPageOrigins } from '../storage/file-worker-client.js';
 import { resolveDataRootPath } from '../storage/fs-layout.js';
 import { CORE_CALLER, type UserStorageCaller } from '../storage/storage-caller.js';
@@ -226,11 +231,6 @@ function parseWorkspaceInvitationCode(request: {
   return code;
 }
 
-function invitationName(name: string | null | undefined, id: string): string | null {
-  const text = name?.trim();
-  return text && text !== id && !text.includes('@') ? text : null;
-}
-
 function findLoadedInvitation(
   dataRoot: string,
   predicate: (inv: WorkspaceInvitation) => boolean,
@@ -311,6 +311,22 @@ function inviterCanManage(dataRoot: string, invitation: WorkspaceInvitation): bo
       undefined,
       { retainedPolicyAuthor: true, dependencyFailure: 'throw' }
     )
+  );
+}
+
+/** Only a rejected command can undo its provisional block. A failed write cannot. */
+function rejectedWorkspaceUpdate(error: unknown): boolean {
+  if (error instanceof IdempotencyKeyConflictError) return true;
+  if (!(error instanceof OperationError)) return false;
+  if (error.storageCheck === 'authority') {
+    return error.code === WORKSPACE_ACCESS_DENIED.code || error.code === 'forbidden';
+  }
+  return (
+    error.code === 'invalid_request' &&
+    (error.storageCheck === 'workspace-record-update' ||
+      error.storageCheck === 'workspace-name-empty' ||
+      error.storageCheck === 'workspace-kind-immutable' ||
+      error.storageCheck === 'text')
   );
 }
 
@@ -408,9 +424,19 @@ export function createWorkspaceOperations(
   services: Pick<
     CoreServices,
     'dataRoot' | 'runtimeConfig' | 'fileAdmission' | 'releaseWorkerImage'
-  >
+  > & {
+    readonly readWorkspaceConnectedChannels?:
+      | ((workspaceId: string) => Promise<readonly string[] | null>)
+      | undefined;
+  }
 ): NonNullable<CoreModule['operations']> {
-  const { dataRoot, runtimeConfig, fileAdmission, releaseWorkerImage } = services;
+  const {
+    dataRoot,
+    runtimeConfig,
+    fileAdmission,
+    releaseWorkerImage,
+    readWorkspaceConnectedChannels,
+  } = services;
   const owner = { dataRoot };
 
   const shutdownFence = getChannelRefusalShutdownFence(dataRoot);
@@ -466,7 +492,7 @@ export function createWorkspaceOperations(
     return {
       workspaceId,
       workspaceName: () =>
-        findWorkspaceConfig(runtimeConfig.current(), workspaceId)?.config.workspace.name,
+        projectedWorkspaceSettings(runtimeConfig.current(), workspaceId)?.config.workspace.name,
       caller: context.caller,
       actor: publicOperationActor(context),
       recheck: context.recheckAdmission,
@@ -857,21 +883,18 @@ export function createWorkspaceOperations(
         await context.recheckAdmission?.();
         return await withWorkspaceUpdateGate(workspaceId, async () => {
           const client = getCoreStorageClient(dataRoot);
-          // Enter shared Workspace exclusion BEFORE selecting the target and leave only after
-          // file work and confirmation settle (review2-n1-4f0842d45 B1, landing-ws-restore-1222 §1).
+          // Exclude restore from target selection through publication and confirmation.
           const leaveWorkspace = client.enterWorkspace(workspaceId);
           try {
             const target = await workspaceTarget(dataRoot, workspaceId, {
               access: 'write',
               signal: context.signal,
             });
-            const block = () => {
-              if (channels === 'off') runtimeConfig.blockChannels(workspaceId);
-            };
-            // S2 R1 #1: immediately block pending releases and hold live-only refusal through
-            // shutdown BEFORE the fallible publication begins.
+            const priorHold = shutdownFence.hasLiveOnlyRefusal(workspaceId);
+            const priorBlock = runtimeConfig.isBlockingChannels(workspaceId);
+            // Block pending releases before the write, even when this may be a repeat.
             if (channels === 'off') {
-              block();
+              runtimeConfig.blockChannels(workspaceId);
               shutdownFence.recordLiveOnlyRefusal(workspaceId);
             }
             const write = client.write(
@@ -887,24 +910,23 @@ export function createWorkspaceOperations(
                   ...(name !== undefined ? { name } : {}),
                   ...(kind !== undefined ? { kind } : {}),
                   ...(channels !== undefined ? { channels } : {}),
-                  ...(target.generation !== undefined
-                    ? { targetGeneration: String(target.generation) }
-                    : {}),
+                  ...(input.expectedReadSet ? { expectedReadSet: input.expectedReadSet } : {}),
                 },
               },
               { signal: context.signal }
             );
             const committed = await write.catch((error: unknown) => {
               if (channels !== 'off') throw error;
-              if (error instanceof StorageOperationRefusalError) {
-                // Definitive pre-commit refusal (e.g., unauthorized) leaves no live-only hold.
-                shutdownFence.markDurableRefusalRecorded(workspaceId);
+              const failure = projectOperationError(error);
+              if (rejectedWorkspaceUpdate(error) || failure?.code === 'workspace_frozen') {
+                // Roll back only what this request added, not a startup or live-only refusal.
+                if (!priorHold) shutdownFence.markDurableRefusalRecorded(workspaceId);
+                if (!priorBlock && !priorHold) runtimeConfig.unblockChannels(workspaceId);
                 throw error;
               }
               // Without a durable record of the request, keep both the live block and the
               // live-only shutdown hold observable so cutover cannot drop this refusal.
-              block();
-              const { code, status } = projectOperationError(error) ?? {
+              const { code, status } = failure ?? {
                 code: 'recovery_required',
                 status: 409,
               };
@@ -915,67 +937,69 @@ export function createWorkspaceOperations(
                 { cause: error }
               );
             });
-            if (channels === 'off') {
-              // Durable W Audit request evidence is now committed; clear live-only hold while
-              // retaining the runtime block until final settings settlement.
-              shutdownFence.markDurableRefusalRecorded(workspaceId);
-            }
-            // `recordUpdate` already committed `name`, `channels` (`workspace.settings/default`),
-            // and both Audit entries atomically in SQLite (`configSyncCompleted: true`).
             if (name !== undefined || channels !== undefined) {
-              if (!committed.value.configSyncCompleted) {
-                block();
+              const { configSyncCompleted, settingsRevision } = committed.value;
+              if (!configSyncCompleted || (channels !== undefined && !settingsRevision)) {
                 throw new OperationError(
                   'recovery_required',
                   'Workspace update cannot prove whether SQLite configuration publication completed.',
                   409
                 );
               }
-              if (!committed.replayed) {
-                if (committed.value.settingsRevision) {
-                  runtimeConfig.publishCommittedConfigRevision(
-                    {
-                      scopeKind: 'workspace',
-                      ownerId: workspaceId,
-                      kind: 'workspace.settings',
-                      instanceId: 'default',
-                    },
-                    committed.value.settingsRevision.document,
-                    false,
-                    {
-                      revisionId: committed.value.settingsRevision.revisionId,
-                      documentDigest: committed.value.settingsRevision.documentDigest,
-                      ...(name !== undefined ? { workspaceName: name } : {}),
-                    }
-                  );
+              // recordUpdate projects the current settings head even for an older request.
+              // Never patch it with that request's Channels choice or replay an old name.
+              const rename = name !== undefined && !committed.replayed;
+              if (settingsRevision && (channels !== undefined || rename)) {
+                runtimeConfig.publishCommittedConfigRevision(
+                  workspaceSettingsKey(workspaceId),
+                  settingsRevision.document,
+                  false,
+                  {
+                    revisionId: settingsRevision.revisionId,
+                    documentDigest: settingsRevision.documentDigest,
+                    ...(rename ? { workspaceName: name } : {}),
+                  }
+                );
+              }
+              if (channels !== undefined && settingsRevision) {
+                // A new choice settles prior refusals only after installation. A repeat can
+                // confirm a saved refusal but cannot discharge an unrecorded one with an allow.
+                if (
+                  !committed.replayed ||
+                  (channels === 'off' &&
+                    (!priorHold || settingsRevision.document.channels === 'off'))
+                ) {
+                  shutdownFence.markDurableRefusalRecorded(workspaceId);
                 }
-                if (channels !== undefined) {
-                  await runtimeConfig
-                    .publishWorkspaceChannels(workspaceId, channels)
-                    .catch((publishError: unknown) => {
-                      throw new OperationError(
-                        'recovery_required',
-                        'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
-                        409,
-                        { cause: publishError }
-                      );
-                    });
-                  if (!shutdownFence.hasLiveOnlyRefusal(workspaceId)) {
+                if (
+                  !shutdownFence.hasLiveOnlyRefusal(workspaceId) &&
+                  runtimeConfig.isBlockingChannels(workspaceId)
+                ) {
+                  // Startup also blocks on unresolved Audit evidence, independently of the head.
+                  if (
+                    !committed.replayed ||
+                    (await client.read(
+                      target,
+                      workspaceStorageOperations.ops.openChannelRefusal,
+                      { workspaceId },
+                      { signal: context.signal }
+                    )) === false
+                  ) {
                     runtimeConfig.unblockChannels(workspaceId);
                   }
                 }
-                if (name !== undefined) {
-                  await publishActiveWorkspace(workspaceId, context.signal).catch(
-                    (publishError: unknown) => {
-                      throw new OperationError(
-                        'recovery_required',
-                        'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
-                        409,
-                        { cause: publishError }
-                      );
-                    }
-                  );
-                }
+              }
+              if (rename) {
+                await publishActiveWorkspace(workspaceId, context.signal).catch(
+                  (publishError: unknown) => {
+                    throw new OperationError(
+                      'recovery_required',
+                      'Workspace configuration updated, but the running server did not take it over. Change the setting again.',
+                      409,
+                      { cause: publishError }
+                    );
+                  }
+                );
               }
             }
             const administratorEligible = isCurrentDeploymentAdministrator(owner, actor);
@@ -1048,7 +1072,7 @@ export function createWorkspaceOperations(
           throw new StoreRecordNotFoundError(`Workspace not found: ${workspaceId}`);
         }
         const snapshot = runtimeConfig.current();
-        const wsConfig = findWorkspaceConfig(snapshot, workspaceId)?.config;
+        const wsConfig = projectedWorkspaceSettings(snapshot, workspaceId)?.config;
         const counts = {
           threadCount: projection.visibleThreadCount ?? 0,
           artifactCount: projection.visibleOutputArtifactIds?.length ?? 0,
@@ -1107,7 +1131,17 @@ export function createWorkspaceOperations(
           },
           { signal: context.signal }
         );
-        return ListWorkspaceMembersResponseSchema.parse({ items });
+        const names = await lookupActiveDisplayNamesOffMain(
+          dataRoot,
+          items.filter((item) => item.status === 'active').map((item) => item.userId)
+        );
+        await context.recheckAdmission?.();
+        return ListWorkspaceMembersResponseSchema.parse({
+          items: items.map((item) => ({
+            ...item,
+            displayName: item.status === 'active' ? (names.get(item.userId) ?? null) : null,
+          })),
+        });
       } catch (error) {
         throwWorkspaceError(error);
       }
@@ -1116,20 +1150,95 @@ export function createWorkspaceOperations(
     'workspace.invitation-list': async (value, context) => {
       try {
         const actor = publicOperationActor(context);
+        const caller = userCaller(actor, context);
+        const reg = await readCoreWorkspaceRegistryOffMain(dataRoot, {
+          kind: 'registry',
+          workspaceId: value.workspaceId,
+        });
         const target = await workspaceTarget(dataRoot, value.workspaceId, {
           access: 'read',
           signal: context.signal,
         });
-        const items = await getCoreStorageClient(dataRoot).read(
-          target,
-          workspaceStorageOperations.ops.invitationList,
-          {
-            workspaceId: value.workspaceId,
-            caller: userCaller(actor, context),
-          },
-          { signal: context.signal }
+        const client = getCoreStorageClient(dataRoot);
+        const [items, members, projection] = await Promise.all([
+          client.read(
+            target,
+            workspaceStorageOperations.ops.invitationList,
+            { workspaceId: value.workspaceId, caller },
+            { signal: context.signal }
+          ),
+          client.read(
+            target,
+            workspaceStorageOperations.ops.memberList,
+            { workspaceId: value.workspaceId, caller },
+            { signal: context.signal }
+          ),
+          reg.kind === 'registry' &&
+          reg.record?.status === 'active' &&
+          reg.record.lifecycleState === 'active'
+            ? client
+                .read(
+                  target,
+                  workspaceStorageOperations.ops.productProjection,
+                  {
+                    dataRoot,
+                    caller: CORE_CALLER,
+                    projection: {
+                      workspaceId: value.workspaceId,
+                      mode: 'metadata',
+                      lifecycleState: 'active',
+                    },
+                  },
+                  { signal: context.signal }
+                )
+                .catch((error: unknown) => {
+                  if (
+                    context.signal?.aborted ||
+                    (error instanceof Error && error.name === 'AbortError')
+                  ) {
+                    throw error;
+                  }
+                  return null;
+                })
+            : Promise.resolve(null),
+        ]);
+        const workspaceName =
+          projection?.kind === 'ready' && projection.metadata.status === 'active'
+            ? safeDisplayLabel(projection.metadata.name, value.workspaceId)
+            : null;
+        const activeMemberIds = new Set(
+          members.filter((member) => member.status === 'active').map((member) => member.userId)
         );
-        return ListWorkspaceInvitationsResponseSchema.parse({ items });
+        const canSeeUser = (userId: string) =>
+          userId === actor.userId || activeMemberIds.has(userId);
+        const visibleUserIds = new Set<string>();
+        for (const item of items) {
+          if (item.effectiveStatus !== 'pending' && item.effectiveStatus !== 'accepted') continue;
+          if (canSeeUser(item.inviterUserId)) visibleUserIds.add(item.inviterUserId);
+          if (item.inviteeUserId && canSeeUser(item.inviteeUserId)) {
+            visibleUserIds.add(item.inviteeUserId);
+          }
+        }
+        const names = await lookupActiveDisplayNamesOffMain(dataRoot, visibleUserIds);
+        await context.recheckAdmission?.();
+        return ListWorkspaceInvitationsResponseSchema.parse({
+          items: items.map((item) => {
+            if (item.effectiveStatus !== 'pending' && item.effectiveStatus !== 'accepted') {
+              return { ...item, workspaceName: null, inviterName: null, inviteeName: null };
+            }
+            return {
+              ...item,
+              workspaceName,
+              inviterName: canSeeUser(item.inviterUserId)
+                ? (names.get(item.inviterUserId) ?? null)
+                : null,
+              inviteeName:
+                item.inviteeUserId !== null && canSeeUser(item.inviteeUserId)
+                  ? (names.get(item.inviteeUserId) ?? null)
+                  : null,
+            };
+          }),
+        });
       } catch (error) {
         throwWorkspaceError(error);
       }
@@ -1298,13 +1407,14 @@ export function createWorkspaceOperations(
             if (!context.isCurrentUserAuthorized?.()) throw accessDenied();
             const currentOffer = findEligibleOffer(codeDigest, userId, workspaceId);
             if (!inviterCanManage(dataRoot, currentOffer)) throw accessDenied();
-            const inviter = await lookupCanonicalUserOffMain(dataRoot, {
-              targetUserId: currentOffer.inviterUserId,
-            });
+            const inviterNames = await lookupActiveDisplayNamesOffMain(dataRoot, [
+              currentOffer.inviterUserId,
+            ]);
             const member = readLoadedMember(dataRoot, workspaceId, userId);
             return {
-              workspaceName: invitationName(projection.metadata.name, workspaceId),
-              inviterName: invitationName(inviter?.displayName, currentOffer.inviterUserId),
+              workspaceId,
+              workspaceName: safeDisplayLabel(projection.metadata.name, workspaceId),
+              inviterName: inviterNames.get(currentOffer.inviterUserId) ?? null,
               membershipStatus: member?.status ?? null,
               ...(currentOffer.inviteeUserId === userId
                 ? {
@@ -1399,6 +1509,7 @@ export function createWorkspaceOperations(
 
     'workspace.my-invitation-list': async (_value, context) => {
       try {
+        const actor = publicOperationActor(context);
         const activeList = await readCoreWorkspaceRegistryOffMain(dataRoot, {
           kind: 'active-list',
         });
@@ -1409,10 +1520,158 @@ export function createWorkspaceOperations(
                 .map((row) => row.workspaceId)
             : []
         );
+        const invitations = listLoadedMyInvitations(dataRoot, actor.userId).filter((invitation) =>
+          activeIds.has(invitation.workspaceId)
+        );
+        const byWorkspace = new Map<string, WorkspaceInvitation[]>();
+        for (const invitation of invitations) {
+          if (invitation.effectiveStatus !== 'pending' && invitation.effectiveStatus !== 'accepted')
+            continue;
+          const group = byWorkspace.get(invitation.workspaceId);
+          if (group) group.push(invitation);
+          else byWorkspace.set(invitation.workspaceId, [invitation]);
+        }
+
+        const resolvedById = new Map<
+          string,
+          {
+            readonly invitation: WorkspaceInvitation;
+            readonly workspaceName: string | null;
+            readonly inviterUserId: string | null;
+          }
+        >();
+        const visibleInviterIds = new Set<string>();
+        const workspaceEntries = [...byWorkspace.entries()];
+        for (let offset = 0; offset < workspaceEntries.length; offset += 4) {
+          await Promise.all(
+            workspaceEntries.slice(offset, offset + 4).map(async ([workspaceId, group]) => {
+              try {
+                const target = await workspaceTarget(dataRoot, workspaceId, {
+                  access: 'read',
+                  signal: context.signal,
+                });
+                const projection = await getCoreStorageClient(dataRoot).read(
+                  target,
+                  workspaceStorageOperations.ops.productProjection,
+                  {
+                    dataRoot,
+                    caller: CORE_CALLER,
+                    projection: { workspaceId, mode: 'metadata', lifecycleState: 'active' },
+                  },
+                  { signal: context.signal }
+                );
+                if (
+                  projection.kind !== 'ready' ||
+                  projection.metadata.kind === 'personal' ||
+                  projection.metadata.status !== 'active'
+                ) {
+                  return;
+                }
+                const workspaceName = safeDisplayLabel(projection.metadata.name, workspaceId);
+                const inviterIds = [...new Set(group.map((entry) => entry.inviterUserId))];
+                await withWorkerWorkspaceMembership(
+                  owner,
+                  {
+                    mode: 'workspace',
+                    workspaceId,
+                    actor,
+                    inviteeUserId: actor.userId,
+                    memberUserIds: [actor.userId, ...inviterIds],
+                    extraUserIds: inviterIds,
+                    includeAdminTokensForUserIds: inviterIds,
+                  },
+                  () => {
+                    if (context.isCurrentUserAuthorized && !context.isCurrentUserAuthorized()) {
+                      throw accessDenied();
+                    }
+                    const now = new Date();
+                    const callerActive =
+                      readLoadedMember(dataRoot, workspaceId, actor.userId)?.status === 'active';
+                    for (const entry of group) {
+                      const fresh = findLoadedInvitation(
+                        dataRoot,
+                        (candidate) =>
+                          candidate.invitationId === entry.invitationId &&
+                          candidate.workspaceId === workspaceId &&
+                          candidate.inviteeUserId === actor.userId,
+                        now
+                      );
+                      if (!fresh) continue;
+                      if (fresh.effectiveStatus === 'pending') {
+                        if (inviterCanManage(dataRoot, fresh)) {
+                          visibleInviterIds.add(fresh.inviterUserId);
+                          resolvedById.set(entry.invitationId, {
+                            invitation: fresh,
+                            workspaceName,
+                            inviterUserId: fresh.inviterUserId,
+                          });
+                        } else {
+                          resolvedById.set(entry.invitationId, {
+                            invitation: fresh,
+                            workspaceName: null,
+                            inviterUserId: null,
+                          });
+                        }
+                      } else if (fresh.effectiveStatus === 'accepted') {
+                        if (callerActive) {
+                          const inviterActiveMember =
+                            fresh.inviterUserId === actor.userId ||
+                            readLoadedMember(dataRoot, workspaceId, fresh.inviterUserId)?.status ===
+                              'active';
+                          if (inviterActiveMember) visibleInviterIds.add(fresh.inviterUserId);
+                          resolvedById.set(entry.invitationId, {
+                            invitation: fresh,
+                            workspaceName,
+                            inviterUserId: inviterActiveMember ? fresh.inviterUserId : null,
+                          });
+                        } else {
+                          resolvedById.set(entry.invitationId, {
+                            invitation: fresh,
+                            workspaceName: null,
+                            inviterUserId: null,
+                          });
+                        }
+                      } else {
+                        resolvedById.set(entry.invitationId, {
+                          invitation: fresh,
+                          workspaceName: null,
+                          inviterUserId: null,
+                        });
+                      }
+                    }
+                  }
+                );
+              } catch (error) {
+                if (
+                  context.signal?.aborted ||
+                  (error instanceof Error && error.name === 'AbortError') ||
+                  (error instanceof OperationError && error.code === WORKSPACE_ACCESS_DENIED.code)
+                ) {
+                  throw error;
+                }
+                // Fail closed on any unreadable Workspace: its invitation labels stay null.
+              }
+            })
+          );
+        }
+
+        const inviterNames = await lookupActiveDisplayNamesOffMain(dataRoot, visibleInviterIds);
+        await context.recheckAdmission?.();
         return ListWorkspaceInvitationsResponseSchema.parse({
-          items: listLoadedMyInvitations(dataRoot, publicOperationActor(context).userId).filter(
-            (invitation) => activeIds.has(invitation.workspaceId)
-          ),
+          items: invitations.map((entry) => {
+            const resolved = resolvedById.get(entry.invitationId);
+            const current = resolved?.invitation ?? entry;
+            if (current.effectiveStatus !== 'pending' && current.effectiveStatus !== 'accepted') {
+              return { ...current, workspaceName: null, inviterName: null };
+            }
+            return {
+              ...current,
+              workspaceName: resolved?.workspaceName ?? null,
+              inviterName: resolved?.inviterUserId
+                ? (inviterNames.get(resolved.inviterUserId) ?? null)
+                : null,
+            };
+          }),
         });
       } catch (error) {
         throwWorkspaceError(error);
@@ -1805,6 +2064,7 @@ export function createWorkspaceOperations(
           ...(value.confirmCascadeDigest !== undefined
             ? { confirmCascadeDigest: value.confirmCascadeDigest }
             : {}),
+          readWorkspaceConnectedChannels,
           requestId: lifecycleRequestId(context),
           fileAdmission,
           signal: context.signal,

@@ -10,7 +10,6 @@ import type { AdmittedOperationContext, FamilyImplementations } from '../operati
 import { OperationError } from '../operation-error.js';
 import { projectProductTurn } from '../turns/turn-error-presentation.js';
 import { listEvidenceBundles, listRuntimeEvidence } from './evidence-bundle-reads.js';
-import { submitTurnFeedback } from './feedback.js';
 import { getChildActivity } from './turn-observations.js';
 import { getTurn, type WorkspaceHistoryScope, workspaceHistory } from './work-history.js';
 
@@ -37,7 +36,7 @@ type TurnFamily = Pick<
   FamilyImplementations<
     typeof TURN_OPERATION_DEFINITIONS & typeof GOVERNANCE_OPERATION_DEFINITIONS
   >,
-  'turn.read' | 'turn.feedback' | 'evidence.bundle-list' | 'evidence.runtime-list'
+  'turn.read' | 'evidence.bundle-list' | 'evidence.runtime-list'
 >;
 
 /** Reports a missing record and one that this caller may not see in the same way. */
@@ -51,7 +50,7 @@ export async function foundRecord<T>(read: Promise<T>): Promise<T> {
   }
 }
 
-/** Reads and feedback of one Turn, and the evidence that Turns left behind. */
+/** Reads one Turn and the evidence that Turns left behind. */
 export function createTurnOperations(
   dataRoot: string,
   readExecutionFacts: ReadTurnExecutionFacts = async () => ({ contextPackageDigest: null })
@@ -84,14 +83,6 @@ export function createTurnOperations(
         ...(sandboxDrain && !turn.completedAt ? { sandboxDrain } : {}),
         ...(resultStorage && !turn.completedAt ? { resultStorage } : {}),
       };
-    },
-    'turn.feedback': async ({ turnId, requestId, ...submission }, context) => {
-      if (context.scope.kind !== 'workspace')
-        throw new OperationError('not_found', `Turn not found: ${turnId}`, 404);
-      const scope = historyOf(context.scope.workspaceId, context);
-      return foundRecord(
-        submitTurnFeedback(scope, turnId, { ...submission, requestId }, context.actorRef)
-      );
     },
     'evidence.bundle-list': async ({ workspaceId }, context) => ({
       workspaceId,

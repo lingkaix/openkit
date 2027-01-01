@@ -7,6 +7,7 @@ import {
   recordDelivery,
   settleDelivery,
   WAKES_WORKER,
+  waitingGate,
 } from '../runtime/worker-outcomes.js';
 import {
   ANSWERS_NO_RECORD,
@@ -96,15 +97,6 @@ interface ReadyOutcome extends ShownOutcome {
 }
 
 type WaitingWorkerRequest = HistoryRequest & { readonly threadId: string };
-
-/** The outcome that an Agent of this Thread takes first. */
-const waitingGate = (tx: StorageReadTx, threadId: string): StoredGateRow | undefined =>
-  tx.get<StoredGateRow>(
-    `SELECT ${SELECT_GATE_COLUMNS} FROM pending_requests
-     WHERE thread_id = ? AND agent_id IS NOT NULL AND ${WAKES_WORKER}
-     ORDER BY coalesce(decided_at, ended_at), request_id LIMIT 1`,
-    threadId
-  );
 
 function readyOutcomes(tx: StorageReadTx, input: DeliverRequest): ReadyOutcome[] {
   const thread = readThreadRow(tx, input.owner, input.threadId);

@@ -42,6 +42,20 @@ const result = 'goal.completion.accept';
 type Card = { cardId: string; revision: number; requirementRevision: number; description: string };
 type Delivery = { cardId: string; deliveryItemId: string; digest: string };
 
+async function waitForRelease(goal: OpenGoal, worker: WorkerTurn) {
+  await expect
+    .poll(async () => {
+      const { items } = ok(
+        await goal.core().call('administration.cleanup-read', {}, seed.team.administrator.session)
+      );
+      return items.some(
+        ({ target }: { target: { launchId?: string } }) =>
+          target.launchId === worker.lineage.launchId
+      );
+    }, patient)
+    .toBe(false);
+}
+
 /** Use one directed wake, not a dispatch loop that could retry a refused attempt. */
 async function ask(
   goal: OpenGoal,
@@ -686,3 +700,182 @@ it('A-WRK-9/A-PRT-59: Core names accepted deliveries and outstanding cards and r
   expect(acceptedGoal.disposition).toMatchObject({ kind: 'accepted', actorId: goal.person.userId });
   expect(acceptedGoal.disposition.candidate).toEqual(fresh.exactIntent.candidate);
 }, 180_000);
+
+it('archives an accepted leaf card with an idle reusable Task (directly and via approved Gate), refuses work while archived, restores cleanly, never blocks Goal finish or cancel, and suppresses no_next_step on non-open Goals', async () => {
+  // Finding 2 (A) + B #5 + Condition 4
+  const goal = await openGoal(seed, provider, idle);
+  const card = await select(goal, 'Chart the northern inlet');
+  const { worker, delivery } = await deliver(goal, card, 'Northern inlet chart.');
+  const idleTaskThreadId = worker.lineage.threadId;
+  ok(await review(goal, card, delivery, 'accept'));
+
+  // Reusable Task remains linked/Active while idle after delivery acceptance.
+  const beforeArchive = await goal.read();
+  const acceptedCard = beforeArchive.cards.find((c: Card) => c.cardId === card.cardId);
+  expect(acceptedCard.archived).toBeNull();
+  expect(beforeArchive.tasks).toEqual(
+    expect.arrayContaining([expect.objectContaining({ threadId: idleTaskThreadId })])
+  );
+
+  await waitForRelease(goal, worker);
+
+  // Direct card.archive succeeds (200) even though the accepted leaf retains its idle reusable Task.
+  const archivedView = ok(
+    await goal.call('goal.change.propose', {
+      ...goal.address,
+      summary: 'Archive finished inlet chart',
+      applyDirectly: true,
+      operations: [
+        {
+          op: 'card.archive',
+          cardId: card.cardId,
+          expectedRevision: acceptedCard.revision,
+          reason: 'Completed and folded into archive.',
+        },
+      ],
+    })
+  );
+  const archivedCard = archivedView.cards.find((c: Card) => c.cardId === card.cardId);
+  expect(archivedCard.archived).toMatchObject({
+    reason: 'Completed and folded into archive.',
+    actorId: goal.person.userId,
+    at: expect.any(String),
+  });
+  expect(archivedView.board.cardStates[card.cardId]).toMatchObject({
+    status: 'done',
+  });
+
+  // Work dispatch (new or reusing the idle Task Thread) is refused while the card is archived.
+  const turnsBefore = goal.host.turns.length;
+  for (const target of [undefined, idleTaskThreadId]) {
+    expect(await dispatch(goal, archivedCard, target)).toMatchObject({
+      code: 'card_cancelled',
+    });
+  }
+  expect(goal.host.turns).toHaveLength(turnsBefore);
+
+  // Restoring the archived card clears archive fields cleanly; then archiving via an approved Gate
+  // (applyDirectly: false -> gate.respond) also succeeds with the idle reusable Task attached.
+  const restoredView = ok(
+    await goal.call('goal.change.propose', {
+      ...goal.address,
+      summary: 'Restore inlet chart',
+      applyDirectly: true,
+      operations: [
+        {
+          op: 'card.restore',
+          cardId: card.cardId,
+          expectedRevision: archivedCard.revision,
+        },
+      ],
+    })
+  );
+  const restoredCard = restoredView.cards.find((c: Card) => c.cardId === card.cardId);
+  expect(restoredCard.archived).toBeNull();
+
+  ok(
+    await goal.call('goal.change.propose', {
+      ...goal.address,
+      summary: 'Archive finished inlet chart via Gate',
+      applyDirectly: false,
+      operations: [
+        {
+          op: 'card.archive',
+          cardId: card.cardId,
+          expectedRevision: restoredCard.revision,
+          reason: 'Archived via approved Gate before Goal cancel.',
+        },
+      ],
+    })
+  );
+  await goal.decide('goal.change.propose');
+  const gateArchivedView = await goal.read();
+  expect(gateArchivedView.cards.find((c: Card) => c.cardId === card.cardId).archived).toMatchObject(
+    {
+      reason: 'Archived via approved Gate before Goal cancel.',
+    }
+  );
+
+  // Condition 4 (cancel) + B #5: the archived accepted leaf with its idle reusable Task never
+  // blocks Goal cancellation, and the non-open Goal board marks open cards goal_closed without
+  // no_next_step or any ready card.
+  const openSibling = await select(goal, 'Measure western shoals');
+  const latest = await goal.read();
+  const preview = ok(
+    await goal.call('work.cascade-preview', { ...goal.address, action: 'goal.cancel' })
+  );
+  ok(
+    await goal.call('goal.cancel', {
+      ...goal.address,
+      expectedRevision: latest.goal.changeRevision,
+      reason: 'Closing Goal with archived leaf.',
+      ...(preview.confirmationRequired ? { confirmCascadeDigest: preview.confirmationDigest } : {}),
+    })
+  );
+  await expect
+    .poll(async () => (await goal.read()).goal.disposition, patient)
+    .toMatchObject({ kind: 'cancelled', reason: 'Closing Goal with archived leaf.' });
+
+  const closedView = await goal.read();
+  expect(closedView.board.cardStates[openSibling.cardId]).toMatchObject({
+    status: 'blocked',
+    blockedReasons: expect.arrayContaining(['goal_closed']),
+  });
+  expect(
+    closedView.board.issues.some((issue: { code: string }) => issue.code === 'no_next_step')
+  ).toBe(false);
+  for (const state of Object.values(closedView.board.cardStates) as { status: string }[]) {
+    expect(state.status).not.toBe('ready');
+  }
+
+  // Condition 4 (finish): archiving an accepted leaf with its idle reusable Task also never blocks
+  // Goal completion acceptance.
+  const finishGoal = await openGoal(seed, provider, idle);
+  const finishCard = await select(finishGoal, 'Compile final sounding sheet');
+  const { worker: finishWorker, delivery: finishDelivery } = await deliver(
+    finishGoal,
+    finishCard,
+    'Final sounding sheet.'
+  );
+  ok(await review(finishGoal, finishCard, finishDelivery, 'accept'));
+  await waitForRelease(finishGoal, finishWorker);
+  const beforeFinishArchive = await finishGoal.read();
+  const acceptedFinishCard = beforeFinishArchive.cards.find(
+    (c: Card) => c.cardId === finishCard.cardId
+  );
+  ok(
+    await finishGoal.call('goal.change.propose', {
+      ...finishGoal.address,
+      summary: 'Archive finished sounding sheet',
+      applyDirectly: true,
+      operations: [
+        {
+          op: 'card.archive',
+          cardId: finishCard.cardId,
+          expectedRevision: acceptedFinishCard.revision,
+          reason: 'Archived before Goal completion.',
+        },
+      ],
+    })
+  );
+  expect(
+    await ask(finishGoal, (record) => handIn(record, finishDelivery.deliveryItemId))
+  ).not.toHaveProperty('code');
+  const completionPending = await finishGoal.shows('a completion decision', ({ requests }) =>
+    requests.find(
+      (request: { operation: string; state: string }) =>
+        request.operation === result && request.state === 'pending'
+    )
+  );
+  const acceptedFinish = ok(
+    await finishGoal.call(result, {
+      ...finishGoal.address,
+      pendingRequestId: completionPending.requestId,
+      decision: 'granted',
+    })
+  );
+  expect(acceptedFinish.goal.disposition).toMatchObject({
+    kind: 'accepted',
+    actorId: finishGoal.person.userId,
+  });
+}, 240_000);

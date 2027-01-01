@@ -2,10 +2,6 @@ import { lstatSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import { syncCanonicalDirectory } from '@openkit/storage';
 import { WorkerTaskError } from '../storage/file-worker-error.js';
-import type {
-  FileWorkerDeletedWorkspace,
-  FileWorkerSealClosureInput,
-} from '../storage/file-worker-protocol.js';
 import {
   readDataRootLayoutMarker,
   workspaceGenerationPath,
@@ -15,6 +11,7 @@ import { isProvenSqliteSidecarPath, withReadOnlySqliteInWorker } from '../storag
 import { measureTree, removeTree } from '../storage/stored-trees.js';
 import { ownersOf } from '../storage/workspace-copy.js';
 import { WORKSPACE_RECORDS } from '../workspace-record-families.js';
+import type { FileWorkerDeletedWorkspace, FileWorkerSealClosureInput } from './file-operations.js';
 import {
   isLiveLightAppBackupDbPath,
   KEPT_AS_FOUND_FILE,

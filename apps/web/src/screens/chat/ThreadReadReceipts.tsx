@@ -1,5 +1,5 @@
 import type { CoreClient } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   createContext,
   type ReactNode,
@@ -8,11 +8,13 @@ import {
   useEffect,
   useMemo,
   useRef,
+  useState,
 } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
 import { useCoreClient } from '../../app/core-client';
+import { changeKey, held, threadHome, useSentChanges } from '../../app/sent-change';
 import { ActionButton, InlineAlert } from '../../primitives';
 import { chatKeys, type ThreadItem, useConversationNavigation } from './data';
-
 /** Server window for one thread.read-state call. Larger loaded sets are chunked. */
 export const READ_STATE_CHUNK = 200;
 
@@ -21,8 +23,6 @@ type WindowReadState = {
   readItemIds: string[];
   unreadItemIds: string[];
 };
-
-type MarkReadResult = Awaited<ReturnType<CoreClient['operations']['thread.mark-read']>>;
 
 /**
  * Read membership for the loaded completed messages.
@@ -113,9 +113,13 @@ export function useThreadUnreadIds(
 }
 
 /** Display callbacks exist only beneath the current authenticated Thread receipt read. */
-const ReadReceiptContext = createContext<{
+export const ReadReceiptContext = createContext<{
+  markAll?: { run: () => void; pending: boolean };
+  below: readonly string[];
+  feedback?: ReactNode;
   unreadIds: ReadonlySet<string>;
-  displayed: (itemId: string) => void;
+  displayed?: (itemId: string) => void;
+  trackBelow?: (id: string, belowView: boolean) => void;
 } | null>(null);
 
 /** Reads User-owned receipt state and batches actual displayed bodies without optimistic unread changes. */
@@ -125,6 +129,10 @@ export function ThreadReadReceipts({
   viewerUserId,
   items,
   disabled,
+  covered,
+  threadMenu,
+  jumpEarlier,
+  onMarkAll,
   children,
 }: {
   workspaceId: string | null;
@@ -132,6 +140,10 @@ export function ThreadReadReceipts({
   viewerUserId: string | null | undefined;
   items: readonly ThreadItem[];
   disabled: boolean;
+  covered?: boolean;
+  threadMenu?: boolean;
+  jumpEarlier?: () => void;
+  onMarkAll?: () => void;
   children: ReactNode;
 }) {
   const client = useCoreClient();
@@ -147,6 +159,12 @@ export function ThreadReadReceipts({
     ? navigation.data?.find((row) => row.thread.id === threadId)?.unreadCount
     : undefined;
   const exactUnread = typeof threadUnreadCount === 'number' ? threadUnreadCount : null;
+  const countLabel =
+    exactUnread && exactUnread > 0
+      ? exactUnread === 1
+        ? '1 new reply'
+        : `${exactUnread} new replies`
+      : null;
   const pending = useRef(new Set<string>());
   const running = useRef(false);
   const failed = useRef(false);
@@ -157,17 +175,49 @@ export function ThreadReadReceipts({
       mounted.current = false;
     };
   }, []);
-  const mark = useMutation({
-    mutationFn: (input: { itemIds?: string[] }): Promise<MarkReadResult> =>
-      client.operations['thread.mark-read']({ workspaceId: workspaceId!, threadId, ...input }),
-    onSuccess: async () => {
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: queryPrefix }),
-        queryClient.invalidateQueries({ queryKey: chatKeys.navigation(workspaceId!) }),
-      ]);
+  const changes = useSentChanges(client);
+  const key = changeKey('read', workspaceId, threadId);
+  const all = changes.get(key);
+  const refresh = useCallback(async () => {
+    await Promise.all([
+      queryClient.invalidateQueries({ queryKey: queryPrefix }, { throwOnError: true }),
+      queryClient.invalidateQueries(
+        { queryKey: chatKeys.navigation(workspaceId!) },
+        { throwOnError: true }
+      ),
+    ]);
+  }, [queryClient, queryPrefix, workspaceId]);
+  const [displayFailed, setDisplayFailed] = useState(false);
+  const mutateAsync = useCallback(
+    async ({ itemIds }: { itemIds: string[] }) => {
+      try {
+        await changes.markDisplayed(workspaceId!, threadId, itemIds);
+        setDisplayFailed(false);
+        void refresh().catch(() => {});
+      } catch (error) {
+        setDisplayFailed(true);
+        throw error;
+      }
     },
-  });
-  const { mutateAsync } = mark;
+    [changes, workspaceId, threadId, refresh]
+  );
+  function markAll() {
+    if (!workspaceId) return;
+    void changes.send({
+      operation: 'thread.mark-read',
+      home: threadHome(workspaceId, threadId),
+      key,
+      words: 'the messages were marked as read',
+      input: { workspaceId, threadId },
+      confirmed: () => {
+        pending.current.clear();
+        failed.current = false;
+        setDisplayFailed(false);
+        onMarkAll?.();
+        void refresh().catch(() => {});
+      },
+    });
+  }
   const flush = useCallback(
     async function flushDisplayed() {
       if (!mounted.current || running.current || failed.current || pending.current.size === 0)
@@ -198,56 +248,88 @@ export function ThreadReadReceipts({
     () => new Set(state.isSuccess && !disabled ? state.data.unreadItemIds : []),
     [disabled, state.data, state.isSuccess]
   );
-  const context = useMemo(() => ({ unreadIds, displayed }), [unreadIds, displayed]);
+  // An unread body is not a jump target until its observer places it below the view.
+  const [belowView, setBelowView] = useState<ReadonlySet<string>>(new Set());
+  const track = useCallback((id: string, isBelow: boolean) => {
+    setBelowView((previous) => {
+      if (previous.has(id) === isBelow) return previous;
+      const next = new Set(previous);
+      if (isBelow) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }, []);
+  const canMark =
+    viewerUserId &&
+    !disabled &&
+    (unreadIds.size > 0 || countLabel || (!threadMenu && exactUnread == null));
+  const below = belowView.size
+    ? items
+        .filter((item) => belowView.has(item.id) && unreadIds.has(item.id))
+        .map((item) => item.id)
+    : [];
+  function notice(kind: 'read' | 'save', message: string, retry: () => void) {
+    if (!threadMenu) return <InlineAlert message={message} onRetry={retry} />;
+    const id = `receipt-${threadId}-${kind}`;
+    return (
+      <div role="alert" className="flex items-center gap-1 text-sm text-fg-muted">
+        <span id={id}>{message}</span>
+        <ActionButton isQuiet size="sm" aria-describedby={id} onPress={retry}>
+          Try again
+        </ActionButton>
+      </div>
+    );
+  }
+  const feedback =
+    viewerUserId && !disabled && (state.isError || displayFailed || all) ? (
+      <>
+        {state.isError
+          ? notice('read', 'Read state is unavailable.', () => void state.refetch())
+          : null}
+        <ChangeStatus
+          changes={changes}
+          state={all}
+          refresh={refresh}
+          current={<p>{countLabel ?? 'No new replies shown.'}</p>}
+        />
+        {displayFailed
+          ? notice('save', 'Read state was not saved.', () => {
+              failed.current = false;
+              if (pending.current.size > 0) void flush();
+            })
+          : null}
+      </>
+    ) : null;
   return (
-    <ReadReceiptContext.Provider value={context}>
-      {viewerUserId && !disabled ? (
-        <div className="flex min-h-control-md flex-wrap items-center gap-2">
-          {state.isError ? (
-            <InlineAlert
-              message="Read state is unavailable."
-              onRetry={() => void state.refetch()}
-            />
+    <ReadReceiptContext.Provider
+      value={{
+        unreadIds,
+        displayed: covered ? undefined : displayed,
+        below,
+        feedback: threadMenu ? feedback : null,
+        trackBelow: threadMenu ? track : undefined,
+        markAll: canMark ? { run: markAll, pending: held(all) } : undefined,
+      }}
+    >
+      {!threadMenu ? feedback : null}
+      {!threadMenu && canMark ? (
+        <div data-read-dock="bar" className="flex items-center justify-start gap-2">
+          <ActionButton
+            isQuiet
+            size="sm"
+            className="self-start"
+            isDisabled={held(all)}
+            onPress={markAll}
+          >
+            Mark read
+          </ActionButton>
+          {countLabel && jumpEarlier ? (
+            <ActionButton isQuiet size="sm" onPress={jumpEarlier}>
+              {countLabel}
+            </ActionButton>
+          ) : countLabel ? (
+            <p className="text-xs text-fg-muted">{countLabel}</p>
           ) : null}
-          {mark.isError ? (
-            <InlineAlert
-              message="Read state was not saved."
-              onRetry={() => {
-                failed.current = false;
-                if (pending.current.size > 0) void flush();
-                else if (mark.variables) mark.mutate(mark.variables);
-              }}
-            />
-          ) : null}
-          {unreadIds.size > 0 || exactUnread == null || exactUnread > 0 ? (
-            <div data-read-dock="bar" className="flex justify-start">
-              <ActionButton
-                isQuiet
-                size="sm"
-                className="self-start"
-                isDisabled={mark.isPending}
-                onPress={() =>
-                  mark.mutate(
-                    {},
-                    {
-                      onSuccess: () => {
-                        pending.current.clear();
-                        failed.current = false;
-                      },
-                    }
-                  )
-                }
-              >
-                Mark read
-              </ActionButton>
-            </div>
-          ) : null}
-          {exactUnread != null && exactUnread > 0 ? (
-            <p className="text-xs text-fg-muted">
-              {exactUnread === 1 ? '1 unread reply' : `${exactUnread} unread replies`}
-            </p>
-          ) : null}
-          {exactUnread === 0 ? <p className="text-xs text-fg-muted">All replies read</p> : null}
           {navigation.isSuccess && exactUnread == null ? (
             <span
               aria-hidden
@@ -268,18 +350,26 @@ export function useDisplayedMessageBody(itemId: string) {
   const body = useRef<HTMLDivElement>(null);
   const eligible = receipt?.unreadIds.has(itemId) ?? false;
   const displayed = receipt?.displayed;
+  const trackBelow = receipt?.trackBelow;
   useEffect(() => {
     const element = body.current;
     if (!element || !eligible || !displayed || typeof IntersectionObserver === 'undefined') return;
     let observed = false;
     const observer = new IntersectionObserver((entries) => {
       if (observed || document.visibilityState !== 'visible') return;
-      if (
-        !entries.some(
-          (entry) => entry.target === element && entry.isIntersecting && entry.intersectionRatio > 0
-        )
-      )
-        return;
+      const entry = entries.findLast((candidate) => candidate.target === element);
+      if (!entry) return;
+      const visible = entry.isIntersecting && entry.intersectionRatio > 0;
+      if (trackBelow) {
+        const scroller = element.closest('[data-timeline-scroll]');
+        trackBelow(
+          itemId,
+          !visible &&
+            entry.boundingClientRect.top >=
+              (scroller?.getBoundingClientRect().bottom ?? window.innerHeight)
+        );
+      }
+      if (!visible) return;
       observed = true;
       observer.disconnect();
       displayed(itemId);
@@ -293,9 +383,11 @@ export function useDisplayedMessageBody(itemId: string) {
     observer.observe(element);
     document.addEventListener('visibilitychange', refreshVisibleBody);
     return () => {
+      observed = true;
       observer.disconnect();
+      trackBelow?.(itemId, false);
       document.removeEventListener('visibilitychange', refreshVisibleBody);
     };
-  }, [displayed, eligible, itemId]);
+  }, [displayed, eligible, itemId, trackBelow]);
   return body;
 }

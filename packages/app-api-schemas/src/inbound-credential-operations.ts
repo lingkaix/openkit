@@ -4,10 +4,10 @@ import {
   RevokeInboundCredentialRequestSchema,
   RevokeInboundCredentialResponseSchema,
 } from './inbound-credentials.js';
-import type { OperationDefinition } from './operation-contract.js';
+import { defineApiOperations } from './operation-contract.js';
 
 /** One material-free management surface over the original inbound credential owners. */
-export const INBOUND_CREDENTIAL_OPERATION_DEFINITIONS = {
+export const INBOUND_CREDENTIAL_OPERATION_DEFINITIONS = defineApiOperations({
   'credential.list': {
     stability: 'release-coupled',
     description:
@@ -15,11 +15,7 @@ export const INBOUND_CREDENTIAL_OPERATION_DEFINITIONS = {
     inputSchema: z.object({}).strict(),
     outputSchema: ListInboundCredentialsResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'user' },
     target: { kind: 'user' },
-    policyOperation: 'api.call',
-    mutating: false,
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
@@ -30,12 +26,8 @@ export const INBOUND_CREDENTIAL_OPERATION_DEFINITIONS = {
     inputSchema: RevokeInboundCredentialRequestSchema,
     outputSchema: RevokeInboundCredentialResponseSchema,
     credentials: ['local-user', 'user-session', 'deployment-administrator'],
-    scope: { kind: 'user' },
     target: { kind: 'user' },
-    policyOperation: 'api.call',
-    mutating: true,
-    binding: 'json',
     returnsOneTimeSecret: false,
     successStatus: 200,
   },
-} as const satisfies Record<string, OperationDefinition>;
+});

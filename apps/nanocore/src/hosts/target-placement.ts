@@ -4,8 +4,8 @@ import { NANOHOST_OBJECTS_PER_SANDBOX_BUDGET } from '@openkit/worker-protocol';
 /**
  * Pure Core target placement decider.
  *
- * Filters ready, sync-ready, non-fenced Host targets by pinned data affinity, required
- * capabilities, pressure, and available slot/object-budget capacity, then ranks feasible
+ * Filters ready, sync-ready, non-fenced Host targets by pinned data affinity,
+ * pressure, and available slot/object-budget capacity, then ranks feasible
  * targets deterministically by compatible warm residence, health, lower effective load,
  * and stable `targetId` tie-break.
  *
@@ -28,7 +28,6 @@ export interface PlacementTargetCandidate {
   readonly activePreparations: number;
   readonly remainingObjectBudget: number;
   readonly hasObjectHeadroom: boolean;
-  readonly deleteRepeatSupported: boolean;
   /** Live pressure tokens reported by the Host (`host:memory`, `host:disk`). */
   readonly pressureTokens: readonly PlacementPressureToken[];
   /** True when this target already has an accepting compatible shared Sandbox for the Turn. */
@@ -49,8 +48,6 @@ export interface PlacementSelectionRequest {
    * Allows a contention loser to reconsider another eligible target before Host contact.
    */
   readonly excludeTargetIds?: ReadonlySet<string> | undefined;
-  /** True when the caller requires a Host that supports bounded Delete repetition. */
-  readonly requiresDeleteRepeat?: boolean | undefined;
   /** Required object budget per new Sandbox (defaults to `NANOHOST_OBJECTS_PER_SANDBOX_BUDGET`). */
   readonly requiredObjectBudget?: number | undefined;
 }
@@ -77,7 +74,7 @@ export type PlacementSelectionDecision =
     }
   | {
       readonly kind: 'refuse';
-      readonly code: 'pinned_target_fenced' | 'no_capable_target';
+      readonly code: 'pinned_target_fenced';
       readonly reason: string;
     };
 
@@ -168,13 +165,6 @@ export function selectPlacementTarget(
         blockedTargetIds: [pinnedTargetId],
       };
     }
-    if (request.requiresDeleteRepeat && !pinned.deleteRepeatSupported) {
-      return {
-        kind: 'refuse',
-        code: 'no_capable_target',
-        reason: `Pinned target ${pinnedTargetId} does not support required delete repetition.`,
-      };
-    }
     if (excluded?.has(pinned.targetId)) {
       return {
         kind: 'wait',
@@ -223,20 +213,9 @@ export function selectPlacementTarget(
     };
   }
 
-  const capableTargets = activeTargets.filter(
-    (candidate) => !request.requiresDeleteRepeat || candidate.deleteRepeatSupported
-  );
-  if (capableTargets.length === 0) {
-    return {
-      kind: 'refuse',
-      code: 'no_capable_target',
-      reason: 'No ready NanoHost target satisfies the required capabilities.',
-    };
-  }
-
   const unexcludedTargets = excluded
-    ? capableTargets.filter((candidate) => !excluded.has(candidate.targetId))
-    : capableTargets;
+    ? activeTargets.filter((candidate) => !excluded.has(candidate.targetId))
+    : activeTargets;
   const feasible: PlacementTargetCandidate[] = [];
   const pressuredOnly: string[] = [];
   const capacityBlocked: string[] = [];
@@ -281,7 +260,7 @@ export function selectPlacementTarget(
     ...capacityBlocked,
     ...pressuredOnly,
     ...(excluded
-      ? capableTargets.filter((c) => excluded.has(c.targetId)).map((c) => c.targetId)
+      ? activeTargets.filter((c) => excluded.has(c.targetId)).map((c) => c.targetId)
       : []),
   ].sort(compareCodeUnits);
 

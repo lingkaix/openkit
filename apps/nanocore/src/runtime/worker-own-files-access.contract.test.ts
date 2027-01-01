@@ -26,6 +26,7 @@ import {
   type WorkerTurn,
   workerTurn,
 } from '../test-support/outside-host.js';
+import { page } from '../test-support/workspace-content.js';
 
 /*
  * Contract proof for m7-files-1227 (A-POL-39/75, A-IDN-22): a Worker may read files sent in its
@@ -142,6 +143,7 @@ async function packageIndex(core: Core, worker: WorkerTurn) {
   return JSON.parse(await readFile(path, 'utf8')) as {
     sourceFiles: readonly { name: string; packagePath: string }[];
     materialSelections: readonly { packagePath: string }[];
+    knowledgeSelections: readonly { knowledgePageId?: string; packagePath?: string }[];
   };
 }
 
@@ -353,5 +355,131 @@ describe('Worker current-message file access boundaries (m7-files-1227, A-POL-39
       true
     );
     expect(afterParentLoss.text).not.toContain('CURRENT-BOUNDARY-FILE-505');
+  });
+
+  it('refuses a closed Knowledge page as closed regardless of sensitivity through work_source_read', async () => {
+    const { owner, workspaceId } = seed.team;
+    const { core, host } = await openWorkers(seed);
+    host.worker = (turn) => turn.start();
+    const call: Call = async (operation, input, by = owner) =>
+      ok(await core.call(operation, { workspaceId, ...input }, by.session, randomUUID()));
+
+    const { id: originThreadId } = await call('thread.create', {
+      name: 'Lantern origin',
+      visibility: 'workspace',
+    });
+    const { source } = await call('knowledge.source.register', {
+      kind: 'transcript',
+      title: 'Lantern transcript',
+      content: 'The pavilion lantern stays dry.',
+      originatingThreadId: originThreadId,
+    });
+    const sourceRef = `source:${source.id}@${source.contentDigest}`;
+    const workspaceScope = { kind: 'workspace' as const, workspaceId };
+    const plainContent = page(
+      'Pavilion Plain',
+      'The plain pavilion lantern stays dry.',
+      workspaceScope,
+      [sourceRef]
+    );
+    const markedOpenContent = page(
+      'Pavilion Marked',
+      'The marked pavilion lantern stays dry.',
+      workspaceScope,
+      [sourceRef]
+    );
+    const firstHead = await call('knowledge.notebook.list', {});
+    await call('knowledge.notebook.create', {
+      baseRevision: firstHead.notebookRevision,
+      path: 'pavilion-plain.md',
+      summary: 'Write plain pavilion page',
+      content: plainContent,
+    });
+    const secondHead = await call('knowledge.notebook.list', {});
+    await call('knowledge.notebook.create', {
+      baseRevision: secondHead.notebookRevision,
+      path: 'pavilion-marked.md',
+      summary: 'Write marked pavilion page',
+      content: markedOpenContent,
+    });
+
+    const { id: workThreadId } = await call('thread.create', {
+      name: 'Lantern work',
+      visibility: 'workspace',
+    });
+    const { turn } = await call('conversation.submit', {
+      threadId: workThreadId,
+      targetRef: 'new-task-worker',
+      input: 'Which pavilion lantern stays dry?',
+    });
+    const worker = await workerTurn(host, {
+      workspaceId,
+      threadId: turn.threadId,
+      turnId: turn.id,
+    });
+    const pkg = await packageIndex(core, worker);
+    const plainPath = pkg.knowledgeSelections.find(
+      (entry) => entry.knowledgePageId === 'pavilion-plain'
+    )?.packagePath;
+    const markedPath = pkg.knowledgeSelections.find(
+      (entry) => entry.knowledgePageId === 'pavilion-marked'
+    )?.packagePath;
+    expect(plainPath).toBeTruthy();
+    expect(markedPath).toBeTruthy();
+    expect((await readWorkSource(worker, plainPath!)).structuredContent.text).toContain(
+      'plain pavilion lantern'
+    );
+    expect((await readWorkSource(worker, markedPath!)).structuredContent.text).toContain(
+      'marked pavilion lantern'
+    );
+
+    // Mark the second page confidential while its origin Thread is still open to the Worker.
+    const editHead = await call('knowledge.notebook.list', {});
+    await call('knowledge.notebook.update', {
+      baseRevision: editHead.notebookRevision,
+      summary: 'Mark second pavilion page confidential',
+      changes: [
+        {
+          path: 'pavilion-marked.md',
+          content: markedOpenContent.replace(
+            'x-openkit-sensitivity: "normal"',
+            'x-openkit-sensitivity: "confidential"'
+          ),
+        },
+      ],
+    });
+    const openSensitive = await readWorkSource(worker, markedPath!);
+    expect(openSensitive.isError).toBe(true);
+    expect(openSensitive.structuredContent).toMatchObject({
+      code: 'source_unavailable',
+      message:
+        'This source cannot be given now (this page is marked sensitive). Nothing of it was shown.',
+    });
+
+    // Close the origin Thread to the Worker; both pages must now give the same closed answer.
+    await restrictThread(core, workspaceId, owner, {
+      target: originThreadId,
+      readers: [owner],
+      actions: [
+        'thread.read',
+        'turn.run',
+        'runtime.launch',
+        'workspace.read',
+        'workspace.write',
+        'llm.gateway.use',
+      ],
+      agent: { agentId: WORKER_AGENT, actions: ['workspace.write'] },
+    });
+    const closedPlain = await readWorkSource(worker, plainPath!);
+    const closedMarked = await readWorkSource(worker, markedPath!);
+    expect(closedPlain.isError).toBe(true);
+    expect(closedMarked.isError).toBe(true);
+    expect(closedPlain.structuredContent).toMatchObject({
+      code: 'source_unavailable',
+      message: 'This source cannot be given now (this page is closed). Nothing of it was shown.',
+    });
+    expect(closedMarked.structuredContent).toEqual(closedPlain.structuredContent);
+    expect(JSON.stringify(closedMarked)).not.toContain('sensitive');
+    expect(JSON.stringify(closedMarked)).not.toContain('pavilion lantern');
   });
 });

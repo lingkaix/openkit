@@ -4,11 +4,10 @@ import type { OperationAdmissionOwner } from './operation-admission.js';
 import { OperationError } from './operation-error.js';
 import { PolicyInterception } from './policy/interception.js';
 
-type ExposureOwner = Pick<OperationAdmissionOwner, 'dataRoot' | 'runtimeConfig'>;
+type ExposureOwner = Pick<OperationAdmissionOwner, 'dataRoot'>;
 
 const exposureOf = (owner: ExposureOwner, route: SwitchableRoute) => ({
   coreDb: owner,
-  policy: owner.runtimeConfig.current().openKitConfig.policy?.mediation,
   exposure: NON_API_EXPOSURE_DEFINITIONS[route].exposure,
 });
 

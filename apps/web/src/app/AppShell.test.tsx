@@ -3,13 +3,14 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CONVERSATION_NAVIGATION_PAGE_LIMIT } from '../screens/chat/data';
 import { anchorFromSearch } from '../screens/chat/timeline/window';
 import { useWorkspaceStore } from '../screens/workspace-store';
+import { AppShell } from './AppShell';
 import { CoreClientProvider } from './core-client';
 import { AppRoutes } from './routes';
 
@@ -181,6 +182,52 @@ describe('AppShell navigation breakpoints (DESIGN.md §3.4 / §12)', () => {
     await user.click(await screen.findByRole('button', { name: 'Settings' }));
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(await screen.findByRole('heading', { name: 'Account' })).toBeInTheDocument();
+  });
+
+  it('keeps the phone bar hidden through a press outside the draft until release or cancellation', async () => {
+    setViewportWidth(390);
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <CoreClientProvider client={makeClient()}>
+          <MemoryRouter>
+            <Routes>
+              <Route element={<AppShell />}>
+                <Route
+                  index
+                  element={
+                    <>
+                      <textarea aria-label="Message" />
+                      <Link to="/details">Run details</Link>
+                    </>
+                  }
+                />
+                <Route path="/details" element={<h1>Run details</h1>} />
+              </Route>
+            </Routes>
+          </MemoryRouter>
+        </CoreClientProvider>
+      </QueryClientProvider>
+    );
+    const draft = screen.getByRole('textbox', { name: 'Message' });
+    const link = screen.getByRole('link', { name: 'Run details' });
+    await user.click(draft);
+    await waitFor(() => expect(screen.queryByRole('navigation')).toBeNull());
+    fireEvent.pointerDown(link, { pointerId: 2 });
+    act(() => link.focus());
+    expect(screen.queryByRole('navigation')).toBeNull();
+    fireEvent.pointerCancel(link, { pointerId: 2 });
+    expect(await screen.findByRole('navigation')).toBeVisible();
+
+    await user.click(draft);
+    await waitFor(() => expect(screen.queryByRole('navigation')).toBeNull());
+    await user.pointer({ target: link, keys: '[MouseLeft>]' });
+    expect(link).toHaveFocus();
+    expect(screen.queryByRole('navigation')).toBeNull();
+    await user.pointer({ target: link, keys: '[/MouseLeft]' });
+    expect(await screen.findByRole('heading', { name: 'Run details' })).toBeVisible();
+    expect(await screen.findByRole('navigation')).toBeVisible();
   });
 
   it('keeps the phone destinations on Settings at 742px until More opens the drawer', async () => {
@@ -780,7 +827,7 @@ function register_p2_nav_behavior_test_tsx_1() {
       expect(goalRow).toHaveAccessibleDescription(/^Goal(?: ·|$)/);
       expect(
         await within(navigation).findByRole('link', { name: 'Conversation 3' })
-      ).toHaveAccessibleDescription(/^Needs repair(?: ·|$)/);
+      ).toHaveAccessibleDescription(/^Conversation(?: ·|$)/);
       // One list for every type: the glyph tells the type, no Tasks or Goals sections.
       expect(within(navigation).queryByText('Tasks', { exact: true })).not.toBeInTheDocument();
       expect(within(navigation).queryByText('Goals', { exact: true })).not.toBeInTheDocument();

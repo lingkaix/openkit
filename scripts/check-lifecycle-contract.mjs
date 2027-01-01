@@ -90,7 +90,7 @@ const schema = record({
   retained_guarantees: z.array(record({ id: text, subject: text, rule: text })),
   participant_contract: participant,
   thread_binding: z.record(text, text),
-  delete_repeat: z.record(text, text),
+  sandbox_stop: z.record(text, text),
   delta: z.record(text, z.unknown()),
 });
 
@@ -232,10 +232,10 @@ function graph(objects, edges) {
 export function checkLifecycleTable(contract) {
   const counts = validateLifecycleContract(contract);
   const frozen = graph(contract.objects, contract.transitions);
-  // SHA-256 of this projection of transitions-v3_1.frozen-1212.json, not of the mutable repo copy.
+  // Projection of the frozen v3.1 graph with only S11 removed (Sandbox stop delivery).
   if (
     createHash('sha256').update(JSON.stringify(frozen)).digest('hex') !==
-    '13a4459c904d3359ecb2332a979e18c916f7862a31bb54090b22f248a2927c7d'
+    '4a2504a6e5ea966075e9000862ff321cfa55c18d562a8b3f02eff18e7e9c39a3'
   ) {
     throw Error('docs/core/lifecycle-contract.json differs from the frozen v3.1 graph');
   }

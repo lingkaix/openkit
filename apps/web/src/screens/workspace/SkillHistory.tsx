@@ -1,3 +1,4 @@
+import type { ConfigReadSet } from '@openkit/app-api-schemas';
 import { ApiCallError, createRequestId } from '@openkit/core-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
@@ -9,12 +10,12 @@ import { workspaceKeys } from './data';
 export function SkillHistory({
   workspaceId,
   skillId,
-  revision,
+  readSet,
   blocked,
 }: {
   workspaceId: string;
   skillId: string;
-  revision: number;
+  readSet: ConfigReadSet;
   blocked: boolean;
 }) {
   const client = useCoreClient();
@@ -30,7 +31,7 @@ export function SkillHistory({
       client.operations['catalog.skill-remove']({
         workspaceId,
         skillId,
-        expectedRevision: revision,
+        expectedReadSet: readSet,
         requestId: createRequestId(),
       }),
     retry: false,
@@ -66,7 +67,7 @@ export function SkillHistory({
           workspaceId={workspaceId}
           skillId={skillId}
           digest={digest}
-          revision={revision}
+          readSet={readSet}
           blocked={blocked}
           otherDigests={versions
             .map((version) => version.digest)
@@ -111,14 +112,14 @@ function SkillVersionDetails({
   workspaceId,
   skillId,
   digest,
-  revision,
+  readSet,
   blocked,
   otherDigests,
 }: {
   workspaceId: string;
   skillId: string;
   digest: string;
-  revision: number;
+  readSet: ConfigReadSet;
   blocked: boolean;
   otherDigests: readonly string[];
 }) {
@@ -168,7 +169,7 @@ function SkillVersionDetails({
         workspaceId,
         skillId,
         digest,
-        expectedRevision: revision,
+        expectedReadSet: readSet,
         requestId: createRequestId(),
       }),
     retry: false,

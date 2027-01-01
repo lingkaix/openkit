@@ -6,7 +6,7 @@ import {
 import {
   listSubscriptionAccountObservationsInTx,
   reconcileRestoredSubscriptionObservationsInTx,
-} from '../llm/provider-subscription-sql.js';
+} from '../llm/provider-subscription-observations.js';
 import type { StorageReadTx, StorageWriteTx } from '../storage/control-store.js';
 import { transferServerVaultReceipt } from '../storage/core-write-operation-table.js';
 import {
@@ -102,6 +102,7 @@ export function wholeVaultRestore(input: {
           const tables = [
             'vault_references',
             'vault_material',
+            'vault_session_fields',
             'vault_grants',
             'vault_use_records',
           ];

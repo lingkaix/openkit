@@ -1,7 +1,11 @@
+import type { OperationOutput } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
-import type { CandidateSetRecord, EvaluationCandidate } from '@openkit/protocol/retained';
+import type { EvaluationCandidate } from '@openkit/protocol/retained';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCoreClient } from '../../app/core-client';
+
+/** App API response projection of one immutable candidate comparison set. */
+export type CandidateSetView = OperationOutput<'evaluation.candidate-set-read'>;
 
 /** Comparison projections keep Workspace, immutable set and exact byte identities in their keys. */
 export const candidateSetKeys = {
@@ -21,7 +25,7 @@ export function sameCandidate(left: EvaluationCandidate, right: EvaluationCandid
 
 /** Rejects a foreign response before its protected membership or judgements enter this view. */
 function assertSetOwner(
-  set: CandidateSetRecord,
+  set: CandidateSetView,
   workspaceId: string,
   candidateSetId = set.candidateSetId
 ): void {
@@ -64,7 +68,7 @@ export function useCandidateSet(workspaceId: string, candidateSetId: string | nu
 }
 
 /** Admits all exact originals together so a failed member cannot leave a partial comparison. */
-export function useCandidateVersions(workspaceId: string, set: CandidateSetRecord | undefined) {
+export function useCandidateVersions(workspaceId: string, set: CandidateSetView | undefined) {
   const client = useCoreClient();
   return useQuery({
     queryKey: ['candidate-set-versions', workspaceId, set?.candidateSetId, set?.candidates],

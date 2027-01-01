@@ -51,9 +51,8 @@ function agentV2Snapshot(
   });
   return {
     agentId: doc.id,
-    revisionId,
+    readSet: { expectedRevision: revisionId, targetGeneration: digest('b'), dependencies: [] },
     documentDigest: agentKindDescriptor.computeDocumentDigest(doc),
-    targetGeneration: digest('b'),
     document: doc,
     text: agentKindDescriptor.formatExportText(doc),
   };

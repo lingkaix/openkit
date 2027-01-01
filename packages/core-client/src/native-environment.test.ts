@@ -8,6 +8,7 @@ const digest = `sha256:${'a'.repeat(64)}`;
 const view = {
   agentId: 'agent',
   persistedRevision: digest,
+  readSet: { expectedRevision: digest, targetGeneration: digest, dependencies: [] },
   defaults: { A: 'image' },
   overrides: { A: null },
   managedNames: [],
@@ -72,8 +73,7 @@ describe('native environment configuration client', () => {
     );
     const request = {
       agentId: view.agentId,
-      expectedRevision: digest,
-      readSet: { expectedRevision: digest, targetGeneration: digest, dependencies: [] },
+      expectedReadSet: view.readSet,
       imageDigest: digest,
       defaultsDigest: digest,
       environment: { A: null, EMPTY: '' },

@@ -81,6 +81,45 @@ test('permits the explicit retired-file refusal and marker/template modules and 
   );
 });
 
+test('keeps Config and Policy head and history reads with their SQL owners', () => {
+  const config = 'apps/nanocore/src/config/config-spine-sql.ts';
+  const policy = 'apps/nanocore/src/policy/policy-head-read.ts';
+  const revisions = 'apps/nanocore/src/policy/policy-revision-sql.ts';
+  for (const [table, owner, other] of [
+    ['config_heads', config, policy],
+    ['config_revisions', config, revisions],
+    ['policy_heads', policy, config],
+    ['policy_revisions', revisions, config],
+  ]) {
+    for (const verb of ['FROM', 'JOIN']) {
+      const sql = `${verb} ${table}`;
+      assert.deepEqual(checkWorkspaceConfigFileText(owner, sql), []);
+      assert.equal(checkWorkspaceConfigFileText(other, sql).length, 1, sql);
+    }
+  }
+  assert.deepEqual(
+    checkWorkspaceConfigFileText(
+      'apps/nanocore/src/config/config-copy.ts',
+      "['config_heads', 'config_revisions']"
+    ),
+    []
+  );
+});
+
+test('rejects name-only activation, duplicate Server Policy and a second Boot sequence', () => {
+  const opener = 'apps/nanocore/src/test-support/runtime-config.ts';
+  for (const [path, source] of [
+    [
+      'apps/nanocore/src/config/config-operation-implementations.ts',
+      'existing.config.workspace.name === name',
+    ],
+    ['apps/nanocore/src/config/runtime-config.ts', 'compiledServerPolicy'],
+    [opener, 'const startup = loadStartupBootAndConfig({});\ncreateRuntimeConfigManager({});'],
+  ])
+    assert.equal(checkWorkspaceConfigFileText(path, source).length, 1, path);
+  assert.deepEqual(checkWorkspaceConfigFileText(opener, 'createRuntimeConfigManager({});'), []);
+});
+
 test('fails when an allowlist entry is stale or has no reason', () => {
   const stale = checkWorkspaceConfigFiles(REPO_ROOT, {
     ...ALLOWED_MODULES,
@@ -175,6 +214,34 @@ test('blocks retired file configuration operations, services and loaders in prod
   );
   assert.deepEqual(
     checkWorkspaceConfigFileText(`${config}/runtime-config.test.ts`, "'runtime.reload'"),
+    []
+  );
+});
+
+test('configuration publication refuses retired publishers, copied review schemas and count substitutions', () => {
+  const core = 'apps/nanocore/src';
+  for (const [path, source] of [
+    [`${core}/config/config-kind-descriptors.ts`, 'applyTextConfigChangeInTx'],
+    [`${core}/catalog/supply-storage.ts`, 'hasConfigurationAuthority: true,'],
+    [`${core}/generative-kernel/light-app-operations.ts`, 'function authorizeSupply('],
+    [`${core}/config/agent-native-environment.ts`, "actorRef: { kind: 'user', id: actor.userId },"],
+    [`${core}/config/config-bundle.ts`, 'args.expectedRevisions'],
+    [`${core}/storage-operations/config.ts`, 'ConfigReadSetPayloadSchema'],
+    [
+      `${core}/worker-environments/worker-environment-storage-ops.ts`,
+      'retainedWorkerEnvConfigSchema',
+    ],
+    [
+      `${core}/workspace/repository-supply.ts`,
+      'expectedTargetGeneration: current.targetGeneration',
+    ],
+    [`${core}/catalog/supply-catalog-sql.ts`, 'current.revisionCount !== input.expectedRevision'],
+    [`${core}/llm/provider-subscription-sql.ts`, 'expectedRevisionId: currentHeadId'],
+    ['apps/web/src/screens/settings/outside-systems-model.ts', 'state.observedCatalogRevision + 1'],
+  ])
+    assert.equal(checkWorkspaceConfigFileText(path, source).length, 1, path);
+  assert.deepEqual(
+    checkWorkspaceConfigFileText(`${core}/config/config-bundle.ts`, 'args.expectedReadSets'),
     []
   );
 });

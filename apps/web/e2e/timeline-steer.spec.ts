@@ -8,7 +8,7 @@ import {
   ThreadTimelineResponseSchema,
   type TimelineItem,
 } from '@openkit/app-api-schemas';
-import { createCoreClient } from '@openkit/core-client';
+import { type CoreClient, createCoreClient } from '@openkit/core-client';
 import { allocateEntityId, ItemSchema } from '@openkit/protocol';
 import { expect, type Page, test } from '@playwright/test';
 import { postWhenCaptureAllows } from './_lib/capture-fence.js';
@@ -45,6 +45,34 @@ function acceptedInRead(body: unknown, requestId: string): boolean {
   return items.some(
     (item) => item.steer?.state === 'accepted' && item.steer.requestId === requestId
   );
+}
+
+// DESIGN.md §§3.2, 9.2, 9.12. The user can associate the outcome with the submitted note.
+async function expectAcceptedNote(page: Page) {
+  const run = page.getByRole('article').filter({ hasText: NOTE });
+  await expect(run.getByText(NOTE, { exact: true })).toBeVisible({ timeout: 40_000 });
+  await expect(run.getByText('Accepted by the running worker')).toBeVisible();
+}
+
+async function runningWorkerTurn(client: CoreClient, workspaceId: string, threadId: string) {
+  const deadline = Date.now() + 45_000;
+  let turnId = '';
+  let last = 'waiting';
+  while (Date.now() < deadline) {
+    const catalog = await client.operations['conversation.targets']({
+      workspaceId,
+      threadId,
+    });
+    const worker = catalog.targets.find((target) => target.kind === 'running-worker');
+    if (worker?.steerAvailability === 'available' && worker.activeTurnId) {
+      turnId = worker.activeTurnId;
+      break;
+    }
+    last = worker?.steerAvailability ?? 'absent';
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  expect(turnId, `live steer stayed ${last}`).not.toBe('');
+  return turnId;
 }
 
 test('shows Accepted from the real Worker steer after reload and in a second context', async ({
@@ -84,23 +112,7 @@ test('shows Accepted from the real Worker steer after reload and in a second con
     );
     expect(started.status(), await started.text()).toBe(202);
     const requestId = randomUUID();
-    const deadline = Date.now() + 45_000;
-    let turnId = '';
-    let last = 'waiting';
-    while (Date.now() < deadline) {
-      const catalog = await client.operations['conversation.targets']({
-        workspaceId,
-        threadId: thread.id,
-      });
-      const worker = catalog.targets.find((target) => target.kind === 'running-worker');
-      if (worker?.steerAvailability === 'available' && worker.activeTurnId) {
-        turnId = worker.activeTurnId;
-        break;
-      }
-      last = worker?.steerAvailability ?? 'absent';
-      await new Promise((resolve) => setTimeout(resolve, 40));
-    }
-    expect(turnId, `live steer stayed ${last}`).not.toBe('');
+    const turnId = await runningWorkerTurn(client, workspaceId, thread.id);
     const steered = await client.operations['task.steer']({
       workspaceId,
       threadId: thread.id,
@@ -122,39 +134,20 @@ test('shows Accepted from the real Worker steer after reload and in a second con
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
     expect(retained).toBe(true);
-    const taskUrl = `${stack.webUrl}/tasks/${workspaceId}/${thread.id}`;
+    const taskUrl = `${stack.webUrl}/w/${workspaceId}/t/${thread.id}`;
     await page.setViewportSize({ width: 1280, height: 800 });
     await signInStandInOwner(stack, page);
     await page.goto(taskUrl);
-    await expect(page.getByText(NOTE).first()).toBeVisible({ timeout: 40_000 });
-    await expect(page.getByText('Accepted by the running worker')).toBeVisible();
-    await expect(page.locator('[data-steer-state="accepted"]')).toHaveAttribute(
-      'data-request-id',
-      requestId
-    );
-    await expect(page.locator('[data-steer-state="accepted"]')).toHaveAttribute(
-      'data-steer-text',
-      NOTE
-    );
+    await expectAcceptedNote(page);
     expect(new URL(page.url()).search).not.toMatch(/request|steer|scene/);
     await page.reload();
-    await expect(page.getByText('Accepted by the running worker')).toBeVisible();
-    await expect(page.locator('[data-steer-state="accepted"]')).toHaveAttribute(
-      'data-request-id',
-      requestId
-    );
+    await expectAcceptedNote(page);
     const second = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     try {
       const other = await second.newPage();
       await signInStandInOwner(stack, other);
       await other.goto(taskUrl);
-      await expect(other.getByText('Accepted by the running worker')).toBeVisible({
-        timeout: 40_000,
-      });
-      await expect(other.locator('[data-steer-state="accepted"]')).toHaveAttribute(
-        'data-request-id',
-        requestId
-      );
+      await expectAcceptedNote(other);
       expect(new URL(other.url()).search).not.toMatch(/request|steer|scene/);
     } finally {
       await second.close();
@@ -162,7 +155,7 @@ test('shows Accepted from the real Worker steer after reload and in a second con
     await page.screenshot({ path: join(SHOTS, 'accepted-desktop.png') });
     await noHorizontalScroll(page);
     await page.setViewportSize({ width: 360, height: 740 });
-    await expect(page.getByText('Accepted by the running worker')).toBeVisible();
+    await expectAcceptedNote(page);
     await noHorizontalScroll(page);
   } finally {
     held.release();
@@ -179,6 +172,7 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
   const client = createCoreClient({ baseUrl: stack.coreUrl, headers: ownerCookie(stack) });
   const held = holdTurn();
   const steered: string[] = [];
+  const manualSteers: string[] = [];
   page.on('request', (request) => {
     if (request.url().includes('task.steer')) steered.push(request.url());
   });
@@ -209,9 +203,9 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
       }
     );
     expect(started.status(), await started.text()).toBe(202);
-    const taskUrl = `${stack.webUrl}/tasks/${workspaceId}/${thread.id}`;
+    const taskUrl = `${stack.webUrl}/w/${workspaceId}/t/${thread.id}`;
     const userId = allocateEntityId('usr');
-    const turnId = allocateEntityId('tu');
+    const turnId = await runningWorkerTurn(client, workspaceId, thread.id);
     const itemId = allocateEntityId('it');
     const value = ItemSchema.parse({
       id: itemId,
@@ -226,7 +220,8 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
       completedAt: '2026-11-08T12:00:00.000Z',
     });
     let delivery: 'not-delivered' | 'unknown' = 'not-delivered';
-    const requestFor = { 'not-delivered': 'req_kept', unknown: 'req_unknown' } as const;
+    const requestFor = { 'not-delivered': randomUUID(), unknown: randomUUID() } as const;
+    const requestIds = new Set<string>(Object.values(requestFor));
     const steeredItem = (state: typeof delivery): TimelineItem => ({
       id: itemId,
       turnId,
@@ -293,6 +288,17 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
         body: JSON.stringify(payload),
       });
     });
+    await page.route('**/api/app/operations/task.steer', async (route) => {
+      await route.fulfill({
+        json: {
+          workspaceId,
+          threadId: thread.id,
+          turnId,
+          inputItemId: itemId,
+          delivery: 'accepted',
+        },
+      });
+    });
     await signInStandInOwner(stack, page);
     for (const viewport of [
       { width: 1280, height: 800, suffix: 'desktop' },
@@ -301,27 +307,51 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
       await page.setViewportSize({ width: viewport.width, height: viewport.height });
       delivery = 'not-delivered';
       await page.goto(taskUrl);
-      await expect(page.getByText('Not delivered')).toBeVisible({ timeout: 40_000 });
-      await expect(page.getByRole('button', { name: 'Retry' })).toBeVisible();
-      await expect(page.locator('[data-steer-state="not-delivered"]')).toHaveAttribute(
-        'data-request-id',
-        requestFor['not-delivered']
-      );
+      const failed = page.getByRole('article').filter({ hasText: NOTE });
+      await expect(failed.getByText('Not delivered')).toBeVisible({ timeout: 40_000 });
+      const retry = failed.getByRole('button', { name: 'Retry', exact: true });
+      await expect(retry).toBeEnabled();
+      await expect(failed.getByRole('button', { name: 'Look again', exact: true })).toHaveCount(0);
       await page.screenshot({ path: join(SHOTS, `not-delivered-${viewport.suffix}.png`) });
       await noHorizontalScroll(page);
+      expect(steered).toEqual(manualSteers);
+      const retryResponse = page.waitForResponse(
+        (response) => new URL(response.url()).pathname === '/api/app/operations/task.steer'
+      );
+      await retry.click();
+      const retried = (await retryResponse).request();
+      manualSteers.push(retried.url());
+      const retryId = (await retried.headerValue('x-openkit-request-id')) ?? '';
+      expect(retryId).toBeTruthy();
+      expect(requestIds.has(retryId)).toBe(false);
+      requestIds.add(retryId);
+      expect(retried.postDataJSON()).toMatchObject({
+        workspaceId,
+        threadId: thread.id,
+        turnId,
+        input: NOTE,
+      });
+      expect(steered).toEqual(manualSteers);
       delivery = 'unknown';
       await page.goto(taskUrl);
-      await expect(page.getByText('Delivery unknown')).toBeVisible({ timeout: 40_000 });
-      await expect(page.getByRole('button', { name: 'Check' })).toBeVisible();
-      await expect(page.locator('[data-steer-state="unknown"]')).toHaveAttribute(
-        'data-request-id',
-        requestFor.unknown
-      );
+      const unknown = page.getByRole('article').filter({ hasText: NOTE });
+      await expect(unknown.getByText('Delivery unknown')).toBeVisible({ timeout: 40_000 });
+      const look = unknown.getByRole('button', { name: 'Look again', exact: true });
+      await expect(look).toBeEnabled();
+      await expect(unknown.getByRole('button', { name: 'Retry', exact: true })).toHaveCount(0);
+      // Observe the explicit read before the running Turn's five-second poll.
+      const [read] = await Promise.all([
+        page.waitForResponse('**/api/app/operations/thread.timeline', { timeout: 2500 }),
+        look.click(),
+      ]);
+      expect(read.ok()).toBe(true);
       await page.screenshot({ path: join(SHOTS, `unknown-${viewport.suffix}.png`) });
       await noHorizontalScroll(page);
+      expect(steered).toEqual(manualSteers);
     }
 
     await page.unroute('**/api/app/operations/thread.timeline');
+    await page.unroute('**/api/app/operations/task.steer');
     await page.setViewportSize({ width: 1280, height: 800 });
     // Fulfill from this read. route.fetch to the core port was refused while the page was still served.
     const dashboard = ThreadDashboardResponseSchema.parse(
@@ -397,13 +427,11 @@ test('shows the other steer outcomes from controlled reads and keeps an unqualif
     await expect(input).toBeVisible({ timeout: 20_000 });
     await input.fill(NOTE);
     await expect(page.getByText("This worker can't take notes while running.")).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Keep draft', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Stop run', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Steer', exact: true })).toHaveCount(0);
     await expect(page.getByText(RAW_REASON)).toHaveCount(0);
-    await page.getByRole('button', { name: 'Keep draft', exact: true }).click();
     await expect(input).toHaveValue(NOTE);
-    expect(steered).toEqual([]);
+    expect(steered).toEqual(manualSteers);
   } finally {
     held.release();
     await stack.stop();

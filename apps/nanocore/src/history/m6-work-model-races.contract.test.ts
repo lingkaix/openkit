@@ -105,6 +105,7 @@ it('A-WRK-20, A-PRT-103..105: gives every accepted handoff Task one immutable ch
   // Move the accepted child Task Turn to Running so replay tests an active running child.
   await recordTurn(as(CORE_CALLER), taskTurnId, { start: true });
   const running = await getTurn(as(MEMBER), taskTurnId);
+  // [C-T1]
   expect(running.status).toBe('running');
   expect((await getThread(as(MEMBER), taskThreadId)).parentThreadId).toBe(parent.id);
 
@@ -293,6 +294,7 @@ it('A-PRT-30, A-PRT-32, A-PRT-41, A-WRK-21: races cancel and final on a running 
     outcome: 'completed',
     items: [{ ...openCall, status: 'completed', result: 'ok', completedAt: TIME } as Item],
   });
+  // [C-T13]
   expect((await getTurn(as(MEMBER), firstTurn.id)).status).toBe('interrupted');
 
   // Retry starts a new Turn preserving the prior terminal Turn and raises a non-blocking person Gate.

@@ -543,6 +543,25 @@ export class SandboxIntegrationClient {
       )
         throw new Error('Action output refused.');
       const { isError } = body.result;
+      if (result.status === 'login-required') {
+        const { outcome, renewer } = result;
+        const { content } = body.result;
+        if (
+          response.status === 200 &&
+          isError === true &&
+          (params.name === 'action_read' || params.name === 'action_call') &&
+          Object.keys(result).length === 3 &&
+          (outcome === 'failed' || (outcome === 'unknown' && params.name === 'action_call')) &&
+          (renewer === null || (typeof renewer === 'string' && renewer.trim())) &&
+          Array.isArray(content) &&
+          content.length === 1 &&
+          isRecord(content[0]) &&
+          content[0].type === 'text' &&
+          content[0].text === output
+        )
+          return { status: 'login-required', outcome, renewer };
+        throw new Error('Action outcome unknown.');
+      }
       if (result.status === 'pending-approval') {
         const { requestId, nextStep } = result;
         if (

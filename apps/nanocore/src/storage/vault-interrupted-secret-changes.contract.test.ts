@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { formatSubscriptionInstanceId } from '@openkit/config-schema/provider-subscription';
 import { allocateEntityId } from '@openkit/protocol';
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import Database from 'better-sqlite3';
@@ -20,6 +21,8 @@ import {
   mergeBootConfig,
   ok,
   readStandingConfig,
+  reviewStandingRemoval,
+  type StandingConfigHead,
   seedTeam,
   snapshotDataRoot,
   startCore,
@@ -187,9 +190,7 @@ type ProviderKeyBinding =
   | { readonly secretRef: string; readonly state: 'absent' }
   | { readonly secretRef: string; readonly state: 'active'; readonly materialVersion: number };
 
-interface ProviderReadWithBinding {
-  readonly targetGeneration: string;
-  readonly currentRevisionId: string | null;
+interface ProviderReadWithBinding extends StandingConfigHead {
   readonly document: Record<string, unknown> | null;
   readonly providerKeyBinding?: ProviderKeyBinding;
 }
@@ -250,15 +251,17 @@ async function stoppedProviderWithKey() {
     state: 'active',
     materialVersion: 1,
   });
+  const expectedReadSet = await reviewStandingRemoval(first, session, key, prior);
   await first.stop();
 
   const referenceId = secretRef.slice('vault://'.length);
-  return { dataRoot, session, key, prior, referenceId };
+  return { dataRoot, session, key, prior, referenceId, expectedReadSet };
 }
 
 // A-VLT-2, A-VLT-7. A missing record with retained material is not an unused provider.
 it('keeps the provider and its encrypted value when the reference record is missing', async () => {
-  const { dataRoot, session, key, prior, referenceId } = await stoppedProviderWithKey();
+  const { dataRoot, session, key, prior, referenceId, expectedReadSet } =
+    await stoppedProviderWithKey();
   const material = 'SELECT * FROM vault_material WHERE reference_id = ?';
   const db = new Database(coreDbPath(dataRoot), { fileMustExist: true });
   let beforeMaterial: unknown;
@@ -278,8 +281,7 @@ it('keeps the provider and its encrypted value when the reference record is miss
     {
       requestId: removeRequestId,
       key,
-      targetGeneration: prior.targetGeneration,
-      expectedRevisionId: prior.currentRevisionId,
+      expectedReadSet,
       text: null,
       remove: true,
       expectedProviderKey: prior.providerKeyBinding,
@@ -310,7 +312,8 @@ it('keeps the provider and its encrypted value when the reference record is miss
 
 // A-VLT-7, A-VLT-10. An active status cannot override an earlier ending.
 it('keeps the prior ending, encrypted value and provider file when an active key records an ending', async () => {
-  const { dataRoot, session, key, prior, referenceId } = await stoppedProviderWithKey();
+  const { dataRoot, session, key, prior, referenceId, expectedReadSet } =
+    await stoppedProviderWithKey();
   const ending = {
     ended_at: '2026-01-01T00:00:00.000Z',
     ended_by_json: JSON.stringify({ kind: 'system', id: 'core', responsibleUserId: null }),
@@ -342,8 +345,7 @@ it('keeps the prior ending, encrypted value and provider file when an active key
     {
       requestId: removeRequestId,
       key,
-      targetGeneration: prior.targetGeneration,
-      expectedRevisionId: prior.currentRevisionId,
+      expectedReadSet,
       text: null,
       remove: true,
       expectedProviderKey: prior.providerKeyBinding,
@@ -421,8 +423,7 @@ it('records the administrator Token and its responsible person on provider remov
       {
         requestId: removeRequestId,
         key,
-        targetGeneration: beforeRemove.targetGeneration,
-        expectedRevisionId: beforeRemove.currentRevisionId,
+        expectedReadSet: await reviewStandingRemoval(started, caller, key, beforeRemove),
         text: null,
         remove: true,
         expectedProviderKey: beforeRemove.providerKeyBinding,
@@ -476,7 +477,19 @@ it('lists, removes and replaces unavailable subscription credentials independent
         expires: Date.now() + 3600000,
       },
     });
-  for (const id of ['bad', 'good', 'waiting']) await call('account-create', pair(id));
+  for (const id of ['bad', 'good', 'waiting']) {
+    const base = await readStandingConfig(
+      local,
+      {},
+      {
+        scopeKind: 'server',
+        ownerId: 'server',
+        kind: 'subscription',
+        instanceId: formatSubscriptionInstanceId(provider.subscriptionProviderId, id),
+      }
+    );
+    await call('account-create', { ...pair(id), expectedReadSet: base.readSet });
+  }
   for (const id of ['bad', 'good', 'waiting']) await signIn(id);
   await local.stop();
   const db = new Database(coreDbPath(dataRoot), { fileMustExist: true });
@@ -507,14 +520,15 @@ it('lists, removes and replaces unavailable subscription credentials independent
   };
   local = await startCore({ dataRoot });
   const accounts = async () => (await call('account-list', provider)).accounts;
-  expect(await accounts()).toMatchObject([
+  const reviewed = await accounts();
+  expect(reviewed).toMatchObject([
     { accountSlotId: 'bad', status: 'unavailable' },
     { accountSlotId: 'good', status: 'logged_in' },
     { accountSlotId: 'waiting', status: 'unavailable' },
   ]);
   expect((await call('account-status', pair('waiting'))).status).toBe('unavailable');
   expect(retained('bad')).toBeDefined();
-  await call('account-delete', pair('bad'));
+  await call('account-delete', { ...pair('bad'), expectedReadSet: reviewed[0].readSet });
   expect(retained('bad')).toBeUndefined();
   expect(retained('waiting')).toBeDefined();
   expect((await call('account-logout', pair('waiting'))).status).toBe('logged_out');

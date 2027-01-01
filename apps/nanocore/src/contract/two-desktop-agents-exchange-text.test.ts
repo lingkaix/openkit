@@ -1,4 +1,5 @@
 // openkit-test-platform: posix
+
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -17,6 +18,7 @@ import {
   startCore,
 } from '../test-support/core-process.js';
 import { closeAgents, connectAgent, issueToken } from '../test-support/outside-agent.js';
+import { reviewChannelAllow } from '../test-support/unresolved-channel-refusal.js';
 
 let team: Awaited<ReturnType<typeof seedTeam>>;
 beforeAll(async () => {
@@ -82,7 +84,11 @@ async function acceptedOffer(
       peer.session
     )
   ) as OperationOutput<'channel.pair-accept'>;
-  expect(accepted.offer.second).toEqual({ user: peer.userId, grant: grantPeerId });
+  expect(accepted.offer.second).toEqual({
+    user: peer.userId,
+    displayName: peer.email.split('@')[0],
+    grant: grantPeerId,
+  });
 
   return () =>
     core.call(
@@ -687,7 +693,17 @@ describe('two desktop agents exchange text over /mcp (A-COM-6, A-COM-8, A-COM-18
         })
       ).refused
     ).toBe(true);
-    ok(await core.call('workspace.update', { workspaceId, channels: 'on' }, owner.session));
+    ok(
+      await core.call(
+        'workspace.update',
+        {
+          workspaceId,
+          channels: 'on',
+          ...(await reviewChannelAllow(core, workspaceId, owner.session)),
+        },
+        owner.session
+      )
+    );
 
     const waitingMsg = await agentA2.use('channel_send', {
       channelId: pair2.id,
