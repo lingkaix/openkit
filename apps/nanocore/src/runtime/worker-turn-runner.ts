@@ -52,7 +52,12 @@ import {
 import type { TurnEnding } from '../history/history-turns.js';
 import type { WithheldWorkerOutcomes } from '../history/history-write-operations.js';
 import { workspaceUserCaller } from '../history/thread-access.js';
-import { getTurn, getTurnMetadata, workspaceHistory } from '../history/work-history.js';
+import {
+  getTurn,
+  getTurnMetadata,
+  watchTurnEvents,
+  workspaceHistory,
+} from '../history/work-history.js';
 import { endTurn, startWorkerTurn } from '../history/work-history-writes.js';
 import { settleHostFencesOffMain } from '../hosts/host-fence-storage.js';
 import {
@@ -471,6 +476,8 @@ type WorkerJob = {
 type QueuedWorkerJob = WorkerJob & {
   readonly queuedAt: string;
   readonly queueWait: QueueWaitTelemetryHandle;
+  watch: ReturnType<typeof watchTurnEvents> | null;
+  ended: boolean;
 };
 
 interface ActiveWorkerRun {
@@ -1043,9 +1050,59 @@ export function createWorkerTurnRunner(deps: {
       threadId: job.turn.threadId,
       workspaceId: job.turn.workspaceId,
     });
-    queue.push({ ...job, queuedAt, queueWait });
+    const queued = {
+      ...job,
+      queuedAt,
+      queueWait,
+      watch: watchTurnEvents(dataRoot, job.turn.turnId),
+      ended: false,
+    };
+    queue.push(queued);
     if (!workspaceRing.includes(job.turn.workspaceId)) {
       workspaceRing.push(job.turn.workspaceId);
+    }
+    void watchQueuedTurn(queued);
+  }
+
+  function endQueueWatch(job: QueuedWorkerJob): void {
+    job.watch?.end();
+    job.watch = null;
+  }
+
+  function takeQueuedJob(index: number): QueuedWorkerJob {
+    const job = queue.splice(index, 1)[0]!;
+    endQueueWatch(job);
+    return job;
+  }
+
+  // History can end a Turn while the pump waits for a Host. Only the stored end
+  // lets this job give up its claim. A late read cannot stop a later queue entry.
+  async function checkQueuedEnd(job: QueuedWorkerJob): Promise<void> {
+    const { turn } = job;
+    const history = workspaceHistory(dataRoot, turn.workspaceId, CORE_CALLER);
+    const current = await getTurnMetadata({ ...history, signal: shutdown }, turn.turnId);
+    if (shutdown.aborted || job.ended || !job.watch) return;
+    if (current.threadId !== turn.threadId || !isTurnTerminalStatus(current.status)) return;
+    job.ended = true;
+    await holdThread(turn, stopTurn(turn, job));
+  }
+
+  async function watchQueuedTurn(job: QueuedWorkerJob): Promise<void> {
+    while (!shutdown.aborted && !job.ended && job.watch) {
+      try {
+        await untilStored(
+          async () => {
+            if (job.watch) await checkQueuedEnd(job);
+          },
+          (error) => refusalOf(error) !== null,
+          { signal: shutdown }
+        );
+      } catch (error) {
+        if (!shutdown.aborted && job.watch)
+          logRedactedErrorCause('worker_queue_read_failed', error, { turnId: job.turn.turnId });
+      }
+      if (job.ended) return;
+      await job.watch?.added();
     }
   }
   function rebuildWorkspaceRing(): void {
@@ -1091,12 +1148,12 @@ export function createWorkerTurnRunner(deps: {
         i += 1;
         continue;
       }
-      const [picked] = queue.splice(pickedIndex, 1);
+      const picked = takeQueuedJob(pickedIndex);
       workspaceRing.splice(i, 1);
       if (queue.some((item) => item.turn.workspaceId === ws)) {
         workspaceRing.push(ws);
       }
-      return picked!;
+      return picked;
     }
     return null;
   }
@@ -1950,6 +2007,13 @@ export function createWorkerTurnRunner(deps: {
         logRedactedErrorCause('worker.vault_reopen_failed', error);
       });
       return;
+    }
+    // A previous drain may have committed without returning the stream notification.
+    for (const job of queue) {
+      if (job.turn.workspaceId === workspaceId && !job.ended)
+        void checkQueuedEnd(job).catch((error) =>
+          logRedactedErrorCause('worker_queue_read_failed', error, { turnId: job.turn.turnId })
+        );
     }
     for (const live of liveSandboxes.values()) {
       if (live.workspaceId !== workspaceId || live.staticManifest.dbGeneration !== generation)
@@ -3733,7 +3797,7 @@ export function createWorkerTurnRunner(deps: {
 
     /** Ends a job that holds nothing yet, when its Turn has ended or was stopped. */
     async function closeIfTurnAlreadyEnded(closed?: boolean): Promise<boolean> {
-      if (closed ?? (await isTurnClosed())) {
+      if (job.ended || (closed ?? (await isTurnClosed()))) {
         job.queueWait.finish('cancelled');
         interruptRequested.delete(turnId);
         await closeUnplacedAttempt(turn, {
@@ -7730,7 +7794,7 @@ export function createWorkerTurnRunner(deps: {
           continue;
         }
         pumpBlockedByCapacity = false;
-        const broken = queue.shift();
+        const broken = queue.length ? takeQueuedJob(0) : undefined;
         if (broken)
           startJob(broken, () =>
             endFailedStart(broken, projectionError, {
@@ -7953,7 +8017,7 @@ export function createWorkerTurnRunner(deps: {
       endRun(turn.turnId);
       if (outcome !== 'waiting') {
         const index = queue.indexOf(job);
-        if (index >= 0) queue.splice(index, 1);
+        if (index >= 0) takeQueuedJob(index);
         queueWait.finish('unknown');
         clearStartWait(turn.turnId);
         leavePlacementQueue(turn.turnId);
@@ -7965,7 +8029,7 @@ export function createWorkerTurnRunner(deps: {
     if (outcome === 'waiting') {
       offlineSetup.set(job, position);
       // A stop during setup aborted the check, rather than removing its queue entry twice.
-      if (interruptRequested.has(turn.turnId)) await stopTurn(turn);
+      if (interruptRequested.has(turn.turnId)) await holdThread(turn, stopTurn(turn, job));
     }
   }
 
@@ -8158,24 +8222,27 @@ export function createWorkerTurnRunner(deps: {
     stop: (turn) => holdThread(turn, stopTurn(turn)),
   };
 
-  async function stopTurn(turn: AdmittedTurn): Promise<void> {
+  async function stopTurn(turn: AdmittedTurn, queued?: QueuedWorkerJob): Promise<void> {
+    const queuedIndex = queued
+      ? queue.indexOf(queued)
+      : queue.findIndex((item) => item.turn.turnId === turn.turnId);
+    if (queued && queuedIndex < 0) return;
     interruptRequested.add(turn.turnId);
 
     // Case 1: Turn is still waiting in the in-memory queue (not launched yet).
-    const queuedIndex = queue.findIndex((item) => item.turn.turnId === turn.turnId);
     if (queuedIndex >= 0 && !sandboxOfJob.has(turn.turnId)) {
-      const [removed] = queue.splice(queuedIndex, 1);
+      const removed = takeQueuedJob(queuedIndex);
       clearStartWait(turn.turnId);
       leavePlacementQueue(turn.turnId);
       interruptRequested.delete(turn.turnId);
-      if (removed) {
-        removed.queueWait.finish('cancelled');
-        await closeUnplacedAttempt(turn, {
-          kind: 'close',
-          attemptId: removed.claim.attemptId,
-          terminalCause: 'interrupted_before_launch',
-          admissionStatus: 'cancelled',
-        });
+      removed.queueWait.finish('cancelled');
+      await closeUnplacedAttempt(turn, {
+        kind: 'close',
+        attemptId: removed.claim.attemptId,
+        terminalCause: removed.ended ? 'cancelled_before_launch' : 'interrupted_before_launch',
+        admissionStatus: 'cancelled',
+      });
+      if (!removed.ended) {
         await safeEndTurn(turn.workspaceId, turn.turnId, {
           outcome: 'interrupted',
           completedAt: new Date().toISOString(),
@@ -8853,6 +8920,7 @@ export function createWorkerTurnRunner(deps: {
     },
 
     async stop() {
+      for (const job of queue) endQueueWatch(job);
       clearReconcileRetry();
       unsubscribeDesiredCommits?.();
       unsubscribeDesiredCommits = null;

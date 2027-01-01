@@ -662,6 +662,31 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
     expect((await readTask(core, task, owner)).status).toBe('cancelled');
   }, 120_000);
 
+  it('archives a Workspace whose Task still waits for a Host, although no Host connects', async () => {
+    const { core, host } = await openBeforeTheHost(seed);
+    const { workspaceId, owner } = seed.team;
+    const queued = await startTask(core, workspaceId, owner);
+    // Core gives this reason only after it has prepared all that it can without a Host.
+    await expect
+      .poll(async () => (await readTask(core, queued, owner)).startWait?.reason, PATIENCE)
+      .toBe('no_host_connected');
+
+    // One confirmation is enough: no Host connects, Core does not restart, and nobody asks again.
+    await confirmArchiveStart(core, workspaceId, owner.session);
+    await expect
+      .poll(() => workspaceStatusOf(core, workspaceId, owner.session), ASKED)
+      .toBe('archived');
+    expect((await readTask(core, queued, owner)).status).toBe('cancelled');
+
+    // The cancelled Task is over: it does not hold its Thread, and it does not start on a later Host.
+    ok(await core.call('workspace.unarchive', { workspaceId }, owner.session, randomUUID()));
+    const later = await startTask(core, workspaceId, owner, queued.threadId);
+    await host.connect();
+    expect((await endOfTask(core, host, later, owner)).status).toBe('completed');
+    expect(commandsOf(host, 'turn.start').map(({ turnId }) => turnId)).toEqual([later.turnId]);
+    await released(core, seed);
+  }, 120_000);
+
   it('still ends the earlier Worker when the archive is taken back while the Host is away, and leaves a later Task alone', async () => {
     const { core, host } = await openWorkers(seed);
     const { workspaceId, owner } = seed.team;
