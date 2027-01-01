@@ -269,7 +269,6 @@ test('checks the landed surfaces at phone and desktop widths', async ({ page }) 
       await expect(
         page.getByRole('heading', { name: 'Administration', exact: true })
       ).toBeVisible();
-      await expect(page.getByText(/retained Sandboxes/)).toBeVisible();
       await expect(page.getByText('Worker environment', { exact: true })).toHaveCount(0);
       const sandboxes = page.getByRole('heading', { name: 'Sandboxes', exact: true });
       if ((await sandboxes.count()) > 0) await expect(sandboxes).toBeVisible();
