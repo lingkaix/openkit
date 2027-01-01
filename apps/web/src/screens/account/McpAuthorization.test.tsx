@@ -187,6 +187,34 @@ it('keeps an invalid request on OpenKit without offering a return link', async (
   expect(approve).not.toHaveBeenCalled();
 });
 
+const unavailable = 'Browser sign-in requires HTTPS outside loopback.';
+const unverified = 'Couldn’t verify this request. Start the connection again in your client.';
+
+it.each([
+  ['public reason', () => coreFailure(503, 'mcp_sign_in_unavailable', unavailable), unavailable],
+  [
+    'local error',
+    () => new ApiCallError(503, 'Local fallback', { code: 'mcp_sign_in_unavailable' }),
+    unverified,
+  ],
+  [
+    'private detail',
+    () => coreFailure(503, 'internal_error', 'Private preview detail'),
+    unverified,
+  ],
+] as const)(
+  'shows only safe guidance for a refused connection preview (%s)',
+  async (_kind, failure, expected) => {
+    const error = await failure();
+    const { preview, approve } = visit();
+    preview.mockRejectedValue(error);
+    expect((await screen.findByRole('alert')).textContent).toBe(expected);
+    expect(document.body).not.toHaveTextContent(/Local fallback|Private preview detail/);
+    expect(screen.queryByRole('link', { name: 'Continue to client' })).toBeNull();
+    expect(approve).not.toHaveBeenCalled();
+  }
+);
+
 it('retries the same preview after losing the connection without making a decision', async () => {
   const { query, preview, approve, user } = visit();
   preview.mockRejectedValueOnce(new TypeError('offline'));
@@ -296,16 +324,23 @@ it.each(['changed', 'signed out'])('ends the return when the account is %s', asy
 });
 
 it.each([
-  [409, 'connection_offer_ended', 'The offer ended. Start again in the client.'],
-  [409, 'connection_choice_refused', 'Reload this page and choose again.'],
-  [429, 'temporarily_unavailable', 'Try again in one minute.'],
+  ['Deny', 409, 'connection_offer_ended', 'The offer ended. Start again in the client.'],
+  ['Approve', 409, 'connection_choice_refused', 'Reload this page and choose again.'],
+  ['Approve', 429, 'temporarily_unavailable', 'Try again in one minute.'],
 ] as const)(
-  'shows the reason for %s %s after a connection decision',
-  async (status, code, reason) => {
+  'shows the reason when %s is refused with %s %s',
+  async (decision, status, code, reason) => {
     const { user, approve } = visit();
     approve.mockRejectedValue(await coreFailure(status, code, reason));
-    await user.click(await screen.findByRole('button', { name: 'Deny' }));
+    await user.click(await screen.findByRole('checkbox', { name: 'Notes (first)' }));
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Deny' })).toBeEnabled();
+    await user.click(screen.getByRole('button', { name: decision }));
     expect(await screen.findByRole('alert')).toHaveTextContent(reason);
+    expect(document.body).not.toHaveTextContent('Start the connection again in your client.');
+    expect(screen.getByRole('button', { name: 'Approve' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Deny' })).toBeDisabled();
+    expect(approve).toHaveBeenCalledOnce();
     expect(screen.queryByRole('link', { name: 'Continue to client' })).toBeNull();
   }
 );

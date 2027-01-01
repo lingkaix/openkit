@@ -6167,6 +6167,69 @@ it('retries the source observation after a successful save without repeating the
 
 describe('Round 2 Gateway dependency recovery', () => {
   it.each([
+    [
+      'Slot creation',
+      409,
+      'provider_subscription_account_exists',
+      'Provider subscription account already exists.',
+    ],
+    [
+      'Profile creation',
+      403,
+      'human_session_required',
+      'Only a signed-in person can do this. Sign in to OpenKit in the Web and do it there.',
+    ],
+    [
+      'Device login',
+      409,
+      'provider_subscription_login_active',
+      'A login interaction is already active for this account.',
+    ],
+    [
+      'Slot creation',
+      409,
+      'idempotency_key_conflict',
+      'slot creation failed. Inspect the owning configuration or account and retry explicitly.',
+    ],
+  ] as const)(
+    'shows the reason at the refused setup step %s (%s %s)',
+    async (step, status, code, expected) => {
+      const user = userEvent.setup({ delay: null });
+      const client = makeClient();
+      const steps = [
+        ['Slot creation', client.operations['provider-subscription.account-create']],
+        ['Profile creation', client.operations['config.apply']],
+        ['Device login', client.operations['provider-subscription.login-start']],
+      ] as const;
+      const failed = steps.findIndex(([name]) => name === step);
+      const message = code === 'idempotency_key_conflict' ? 'Private slot detail' : expected;
+      vi.mocked(steps[failed]![1]).mockRejectedValueOnce(await coreFailure(status, code, message));
+      renderScreen(client);
+      await user.type(await screen.findByLabelText('Setup Provider id'), 'codex-new');
+      await user.type(screen.getByLabelText('Setup account slot'), 'secondary');
+      await user.type(screen.getByLabelText('Setup models'), 'gpt-5');
+      await user.click(screen.getByRole('button', { name: 'Add subscription Provider' }));
+      const retry = await screen.findByRole('button', { name: `Retry ${step.toLowerCase()}` });
+      const guided = within(document.getElementById('guided-subscription-setup')!);
+      expect(guided.getByText(`${step}: ${expected}`)).toBeVisible();
+      expect(document.body).not.toHaveTextContent('Private slot detail');
+      expect(retry).toBeEnabled();
+      for (const [index, [name, call]] of steps.entries()) {
+        expect(call).toHaveBeenCalledTimes(index <= failed ? 1 : 0);
+        if (index !== failed)
+          expect(
+            guided.getByText(`${name}: ${index < failed ? 'completed' : 'not started'}`)
+          ).toBeVisible();
+      }
+      expect(guided.getByText('Login observation: not started')).toBeVisible();
+      const observations = vi.mocked(client.operations['provider-subscription.account-status']);
+      expect(observations.mock.calls.map(([input]) => input.accountSlotId)).not.toContain(
+        'secondary'
+      );
+    }
+  );
+
+  it.each([
     { dependency: 'diagnostics', status: 500 },
     { dependency: 'diagnostics', status: 403 },
     { dependency: 'accounts', status: 403 },
