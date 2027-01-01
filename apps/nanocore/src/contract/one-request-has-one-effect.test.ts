@@ -29,6 +29,8 @@ interface Change {
   /** Sends the change; `text` is the content that the caller asks for. */
   readonly send: (requestId: string, text: string) => Promise<Reply>;
   readonly count: (text: string) => Promise<number>;
+  /** The same text again with something else that the change depends on. */
+  readonly sendOther?: (requestId: string, text: string) => Promise<Reply>;
 }
 
 let core: Core;
@@ -46,12 +48,39 @@ let notebook: ReturnType<typeof openNotebook>;
 let cited: string;
 const bases = new Map<string, string>();
 
+/** Brings the edited page back to what it was in this revision. */
+const restoreFrom = async (requestId: string, text: string, fromRevision: string) =>
+  call(
+    'knowledge.notebook.restore',
+    { baseRevision: await baseOf(requestId), fromRevision, pageIds: [edited], summary: text },
+    requestId
+  );
 const call = (operation: string, input: object, requestId?: string) =>
   core.call(operation, { workspaceId: team.workspaceId, ...input }, team.owner.session, requestId);
 /** The same request names the same revision again, also when the notebook has another one by then. */
 const baseOf = async (requestId: string): Promise<string> => {
   if (!bases.has(requestId)) bases.set(requestId, await notebook.revision());
   return bases.get(requestId)!;
+};
+/** The page that the edits and restores of this file change, and the revision each restore goes back to. */
+const edited = 'page-edited-again';
+const earlier = new Map<string, Promise<string>>();
+const keepPage = async () => {
+  if (!(await notebook.ids()).includes(edited))
+    ok(await notebook.create(edited, notebook.text(edited, 'As written first')));
+};
+/** Changes the page once before a restore, so that the same restore always has the same way back. */
+const revisionBefore = (requestId: string): Promise<string> => {
+  const known = earlier.get(requestId);
+  if (known) return known;
+  const made = (async () => {
+    const before = await notebook.revision();
+    ok(await notebook.update(edited, notebook.text(edited, `Written before ${requestId}`)));
+    await baseOf(requestId);
+    return before;
+  })();
+  earlier.set(requestId, made);
+  return made;
 };
 /** The page that a text of a case belongs to. */
 const pageOf = (text: string) => `page-${contentDigest(text).slice(-12)}`;
@@ -163,6 +192,28 @@ const CHANGES: readonly Change[] = [
     count: async (text) => (await notebook.ids()).filter((id) => id === pageOf(text)).length,
   },
   {
+    name: 'an edit of a notebook page',
+    prepare: keepPage,
+    send: async (requestId, text) =>
+      call(
+        'knowledge.notebook.update',
+        {
+          baseRevision: await baseOf(requestId),
+          changes: [{ path: `${edited}.md`, content: notebook.text(edited, text) }],
+          summary: text,
+        },
+        requestId
+      ),
+    count: (text) => occurrences('knowledge.notebook.history', {}, text),
+  },
+  {
+    name: 'a restored notebook page',
+    prepare: keepPage,
+    send: async (requestId, text) => restoreFrom(requestId, text, await revisionBefore(requestId)),
+    sendOther: async (requestId, text) => restoreFrom(requestId, text, await baseOf(requestId)),
+    count: (text) => occurrences('knowledge.notebook.history', {}, text),
+  },
+  {
     name: 'a Proposal for the notebook',
     send: proposePage,
     count: (text) => occurrences('attention.list', {}, text),
@@ -261,14 +312,19 @@ describe('one request identity has one effect', () => {
 
   it.each(CHANGES)(
     'refuses a different content for $name under a used request identity',
-    async ({ name, prepare, send, count }) => {
+    async ({ name, prepare, send, sendOther, count }) => {
       // A-FLT-60: the identity stays bound to the content that was accepted first.
       await prepare?.();
       const requestId = randomUUID();
       const accepted = ok(await send(requestId, `Original ${name}`));
-      const reused = await send(requestId, `Changed ${name}`);
-      expect(reused.status, reused.raw).toBe(409);
+      const reused = [await send(requestId, `Changed ${name}`)];
+      if (sendOther) reused.push(await sendOther(requestId, `Original ${name}`));
+      for (const { status, body, raw } of reused) {
+        expect(status, raw).toBe(409);
+        expect(body.code, raw).toBe('idempotency_key_conflict');
+      }
       expect(await count(`Changed ${name}`)).toBe(0);
+      expect(await count(`Original ${name}`)).toBe(1);
       expect(ok(await send(requestId, `Original ${name}`))).toEqual(accepted);
     }
   );

@@ -1,10 +1,12 @@
 // openkit-test-platform: posix
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { afterAll, beforeAll, beforeEach, expect, it } from 'vitest';
 import {
   type Core,
   disposeCores,
   ok,
   type Person,
+  runningCore,
   seedTeam,
   startCore,
   WEB_ORIGIN,
@@ -16,6 +18,10 @@ let core: Core;
 beforeAll(async () => {
   team = await seedTeam();
   core = await startCore({ dataRoot: team.dataRoot, mode: 'server' });
+});
+
+beforeEach(async () => {
+  core = await runningCore(core);
 });
 
 afterAll(disposeCores);
@@ -50,6 +56,35 @@ it('shows the offer to a person with the link, who joins one time', async () => 
     expect.objectContaining({ userId: outsider.userId, status: 'active' })
   );
   expect((await preview(code, member)).status).toBe(403);
+});
+
+it('makes one link for a repeated request, and shows its code only the first time', async () => {
+  // A-FLT-57, A-FLT-60, A-IDN-20
+  const { workspaceId, owner, member } = team;
+  const requestId = randomUUID();
+  const input = { workspaceId, delivery: 'link' };
+  const create = (body: Readonly<Record<string, unknown>>) =>
+    core.call('workspace.invitation-create', body, owner.session, requestId);
+  const made = async () =>
+    ok(await core.call('workspace.invitation-list', { workspaceId }, owner.session)).items.map(
+      ({ invitationId }: { invitationId: string }) => invitationId
+    );
+  const before = await made();
+  const { invitation, inviteLink } = ok(await create(input));
+  const code = new URL(inviteLink, WEB_ORIGIN).searchParams.get('code')!;
+  expect(await made()).toHaveLength(before.length + 1);
+
+  expect(ok(await create(input))).toEqual({ invitation });
+  await core.kill();
+  core = await startCore({ dataRoot: core.dataRoot, mode: 'server' });
+  expect(ok(await create(input))).toEqual({ invitation });
+  const expiresAt = new Date(Date.now() + 3_600_000).toISOString();
+  const other = await create({ ...input, expiresAt });
+  expect(other.status, other.raw).toBe(409);
+  expect(other.body.code).toBe('idempotency_key_conflict');
+  // Nothing else was made, and the code that was shown still opens this invitation.
+  expect(await made()).toHaveLength(before.length + 1);
+  expect(ok(await preview(code, member))).toMatchObject({ workspaceName: expect.any(String) });
 });
 
 it('ends with the right of the person who made the link', async () => {
