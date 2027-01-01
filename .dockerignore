@@ -25,7 +25,10 @@ tests
 **/test-support
 apps/web/src/test
 apps/web/test
-apps/web/src/screens/chat/timeline/shortcut-test-fixture.tsx
+# Colocated Web test helpers use support and fixture suffixes.
+apps/web/src/**/*-support.*
+apps/web/src/**/*fixture.*
+apps/web/src/**/*.fixtures.*
 packages/worker-shim/src/adapters/deepseek-fault-probe.ts
 **/*.test.*
 **/*.spec.*
