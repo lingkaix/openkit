@@ -16,8 +16,8 @@ import {
   deadlineFromTimeoutMs,
   remainingTimeMs,
 } from '../storage/core-write-time.js';
-import { closeWorkerHoldersByLaterEpochOffMain } from '../vault/vault-claim.js';
-import { emitDelayedHoldersStoppedAuditOffMain } from '../vault/vault-stop-wishes.js';
+import { settleWorkerUsesOffMain } from '../vault/vault-stop-wishes.js';
+import { listOpenStopRequestedUsesOffMain } from '../vault/vault-storage.js';
 import {
   isNanoHostReadyObservation,
   type NanoHostRuntimeTargetRecord,
@@ -499,22 +499,22 @@ export function registerNanoHostTransportReadinessRoute(input: {
         physicalConnection,
       };
       await verifyDurableReadiness(accepted, readinessDeadline, c.req.raw.signal);
-      // A Host accepted on a newer Epoch with the same receiptStoreId proves all earlier-Epoch Workers ended (`A-VLT-10`).
-      const laterEpochClosed = await closeWorkerHoldersByLaterEpochOffMain(input.dataRoot, {
-        hostId: targetId,
-        receiptStoreId,
-        newPhysicalEpoch: physicalEpoch,
-      }).catch((error) => {
-        logRedactedErrorCause('vault.host_later_epoch_holder_close_failed', error, { targetId });
-        return null;
-      });
-      if (laterEpochClosed && laterEpochClosed.endedStopWishUses.length > 0) {
-        await emitDelayedHoldersStoppedAuditOffMain(input.dataRoot, {
-          endedStopWishUses: laterEpochClosed.endedStopWishUses,
-        }).catch((error) =>
-          logRedactedErrorCause('vault.delayed_holders_stopped_audit_failed', error, { targetId })
+      await listOpenStopRequestedUsesOffMain(input.dataRoot, true)
+        .then(({ uses }) =>
+          settleWorkerUsesOffMain(
+            input.dataRoot,
+            uses.filter(
+              ({ holderPlace: place }) =>
+                place?.kind === 'worker' &&
+                place.hostId === targetId &&
+                place.receiptStoreId === receiptStoreId &&
+                place.physicalEpoch !== physicalEpoch
+            )
+          )
+        )
+        .catch((error) =>
+          logRedactedErrorCause('vault.host_later_epoch_holder_close_failed', error, { targetId })
         );
-      }
       if (!input.sessionAuthority.mayCarryWork(physicalConnection)) {
         throw new ReadinessRouteError(
           409,

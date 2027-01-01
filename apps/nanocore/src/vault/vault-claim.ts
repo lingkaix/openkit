@@ -19,7 +19,6 @@ import {
 } from './vault-native-codecs.js';
 import {
   claimVaultMaterialOffMain,
-  type EndedStopWishUseSummary,
   listVaultHomesOffMain,
   type MarkVaultHolderEndedResult,
   markVaultHolderEndedOffMain,
@@ -322,55 +321,6 @@ export async function recordVaultUseDeliveredOffMain(
   return markVaultUseDeliveredOffMain(dataRoot, owner, input);
 }
 
-/** Closes open Worker holders across Core, Workspaces, and existing User DBs when a Host starts a later Epoch with the same receiptStoreId. */
-export async function closeWorkerHoldersByLaterEpochOffMain(
-  dataRoot: string,
-  input: {
-    readonly hostId: string;
-    readonly receiptStoreId: string;
-    readonly newPhysicalEpoch: string;
-    readonly endedAt?: string;
-  }
-): Promise<{
-  readonly endedCount: number;
-  readonly endedStopWishUses: readonly EndedStopWishUseSummary[];
-}> {
-  const endedAt = input.endedAt ?? new Date().toISOString();
-  let endedCount = 0;
-  const endedStopWishUses: EndedStopWishUseSummary[] = [];
-  const targets: VaultOwnerScopeTarget[] = [{ ownerScope: 'server' }];
-  try {
-    const homes = await listVaultHomesOffMain(dataRoot, true);
-    for (const ws of homes.workspaces) {
-      if (ws.lifecycleState === 'archived') continue;
-      targets.push({ ownerScope: 'workspace', workspaceId: ws.workspaceId });
-    }
-    for (const userId of homes.userIds) {
-      targets.push({ ownerScope: 'user', userId });
-    }
-  } catch (error) {
-    logRedactedErrorCause('vault.later_epoch_homes_list_failed', error);
-  }
-  for (const owner of targets) {
-    try {
-      const res = await markVaultHolderEndedOffMain(dataRoot, owner, {
-        mode: 'later-epoch',
-        hostId: input.hostId,
-        receiptStoreId: input.receiptStoreId,
-        newPhysicalEpoch: input.newPhysicalEpoch,
-        endedAt,
-      });
-      endedCount += res.endedCount;
-      endedStopWishUses.push(...res.endedStopWishUses);
-    } catch (error) {
-      logRedactedErrorCause('vault.later_epoch_close_failed', error, {
-        owner: ownerDbKey(owner),
-      });
-    }
-  }
-  return { endedCount, endedStopWishUses };
-}
-
 /** Closes open non-restored program holders whose recorded place differs from the current Core place (`holder_end_proof = 'place'`). */
 export async function closeProgramHoldersByPlaceOffMain(
   dataRoot: string,
@@ -378,11 +328,9 @@ export async function closeProgramHoldersByPlaceOffMain(
   endedAt?: string
 ): Promise<{
   readonly endedCount: number;
-  readonly endedStopWishUses: readonly EndedStopWishUseSummary[];
 }> {
   const now = endedAt ?? new Date().toISOString();
   let endedCount = 0;
-  const endedStopWishUses: EndedStopWishUseSummary[] = [];
   const targets: VaultOwnerScopeTarget[] = [{ ownerScope: 'server' }];
   try {
     const homes = await listVaultHomesOffMain(dataRoot, true);
@@ -404,34 +352,25 @@ export async function closeProgramHoldersByPlaceOffMain(
         endedAt: now,
       });
       endedCount += res.endedCount;
-      endedStopWishUses.push(...res.endedStopWishUses);
     } catch (error) {
       logRedactedErrorCause('vault.program_place_close_failed', error, {
         owner: ownerDbKey(owner),
       });
     }
   }
-  return { endedCount, endedStopWishUses };
+  return { endedCount };
 }
 
-/** Records proved or declared holder end for exact uses or launches in one owner database. */
+/** Records an explicit declaration against the uses whose place was checked. */
 export async function recordVaultHolderEndedOffMain(
   dataRoot: string,
   owner: VaultOwnerScopeTarget,
-  input:
-    | {
-        readonly mode: 'use-ids';
-        readonly useIds: readonly string[];
-        readonly endedAt?: string;
-        readonly proof: VaultHolderEndProof;
-      }
-    | {
-        readonly mode: 'launches';
-        readonly launchIds: readonly string[];
-        readonly sandboxIncarnationId?: string;
-        readonly endedAt?: string;
-        readonly proof: VaultHolderEndProof;
-      }
+  input: {
+    readonly mode: 'use-ids';
+    readonly useIds: readonly string[];
+    readonly endedAt?: string;
+    readonly proof: VaultHolderEndProof;
+  }
 ): Promise<MarkVaultHolderEndedResult> {
   return markVaultHolderEndedOffMain(dataRoot, owner, input);
 }

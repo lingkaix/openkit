@@ -210,6 +210,7 @@ import { ControlCoreSharingActorSchema } from '../storage/workspace-sharing-code
 import { coreTarget, workspaceTargetOperations } from '../storage/workspace-target.js';
 import { recordConfirmation, recordRestore } from '../vault/restore-history.js';
 import { workspaceVaultRestoreId } from '../vault/vault-restore-merge.js';
+import { hasBlockingWorkerEndInTx } from '../vault/vault-storage.js';
 import {
   channelsRequested,
   channelsSettled,
@@ -3442,8 +3443,19 @@ function archiveStep<const Op extends string>(
         }
         let liveWork: number;
         try {
+          if (
+            hasBlockingWorkerEndInTx(
+              ctx.ownerTx,
+              ctx.tx,
+              ctx.nanohostTx,
+              row.workspace_id,
+              row.active_db_generation
+            )
+          )
+            throw refusal('recovery_required', 'workspace-archive-worker-end', 'execute');
           liveWork = countUnfinishedWorkInTx(ctx.ownerTx, commit.workspaceId);
         } catch (error) {
+          if (error instanceof StorageOperationRefusalError) throw error;
           logRedactedErrorCause('workspace-archive-w5-work-read', error);
           throw new StorageOperationRefusalError(
             'recovery_required',
@@ -3751,6 +3763,7 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
     kind: 'write',
     op,
     whileFrozen: (input: DeleteInput) => input.del.workspaceId,
+    readsNanoHost: 'optional' as const,
     readsOwnerOf: (input: DeleteInput) => ({
       scope: 'workspace' as const,
       workspaceId: input.del.workspaceId,
@@ -3920,8 +3933,19 @@ function deleteStep<const Op extends string>(op: Op, chain: boolean) {
       }
       let holdIds: readonly string[];
       try {
+        if (
+          hasBlockingWorkerEndInTx(
+            ctx.ownerTx,
+            ctx.tx,
+            ctx.nanohostTx,
+            row.workspace_id,
+            row.active_db_generation
+          )
+        )
+          throw refusal('recovery_required', 'workspace-delete-worker-end', 'execute');
         holdIds = readWorkspaceLegalHoldIdsInTx(ctx.ownerTx, del.workspaceId);
       } catch (error) {
+        if (error instanceof StorageOperationRefusalError) throw error;
         logRedactedErrorCause('workspace-delete-hold-read', error);
         throw new StorageOperationRefusalError(
           'recovery_required',

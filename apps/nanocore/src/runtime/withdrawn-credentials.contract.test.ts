@@ -11,14 +11,20 @@ import { type ModelProvider, startModelProvider } from '../test-support/model-pr
 import {
   completeTurn,
   endOfTask,
+  holdAnswer,
+  readTask,
+  restart,
   seedWorkers,
   startTask,
   WORKER_AGENT,
   type WorkerSeed,
 } from '../test-support/outside-host.js';
 import {
+  archiveWithWork,
   countOpenSandboxes,
   openWorkersWithSecret,
+  readArchiveRecords,
+  readRecordsWhenArchived,
   type StoredSecret,
   storeSecret,
   type Withdrawal,
@@ -59,6 +65,9 @@ afterAll(async () => {
 const withdraw = (core: Core, operation: Withdrawal): Promise<Reply> =>
   withdrawSecret(core, seed, secret, operation);
 const openSandboxes = (core: Core) => countOpenSandboxes(core, seed);
+const records = (core: Core) => readArchiveRecords(core, seed);
+const recordsWhenArchived = (core: Core) => readRecordsWhenArchived(core, seed);
+const archive = (core: Core) => archiveWithWork(core, seed);
 const workerAtWork = () => workerWithSecretAtWork(seed, secret);
 
 /** Whether Core stores these bytes anywhere under its Data Root. */
@@ -284,4 +293,71 @@ it('succeeds at once when every Worker that had the credential has ended', async
   expect(ordinary.keptByTurns).toEqual({ turns: [], hiddenCount: 0, complete: true });
   const emergency = ok(await withdraw(core, 'vault.secret-emergency-revoke'));
   expect(emergency.stillMayHave).toEqual({ turns: [], hiddenCount: 0, complete: true });
+}, 120_000);
+
+it.each(['the same Core', 'a Core that started while the archive waited'] as const)(
+  'records the proved stop once before the Workspace is archived, and keeps the credential withdrawn afterwards (%s)',
+  async (which) => {
+    // A-VLT-13, A-VLT-10
+    let { core, host } = await workerAtWork();
+    const { workspaceId, administrator, owner } = seed.team;
+    await host.disconnect();
+    ok(await withdraw(core, 'vault.secret-emergency-revoke'));
+    await archive(core);
+    const unproved = { archived: false, end: null, stops: ['unknown'] };
+    expect(await records(core)).toEqual(unproved);
+    if (which !== 'the same Core') {
+      await core.stop();
+      core = await restart(core);
+      expect(await records(core)).toEqual(unproved);
+    }
+
+    await host.connect();
+    const proved = { end: 'release', stops: ['succeeded', 'unknown'] };
+    expect(await recordsWhenArchived(core)).toEqual({ archived: true, ...proved });
+    expect(await openSandboxes(core)).toBe(0);
+
+    ok(await core.call('workspace.unarchive', { workspaceId }, owner.session));
+    await core.stop();
+    core = await restart(core, { host });
+    expect(await records(core)).toEqual({ archived: false, ...proved });
+    const { referenceId, grantId } = secret;
+    const vault = async (operation: string, input = {}) =>
+      ok(await core.call(operation, { workspaceId, ...input }, administrator.session));
+    expect((await vault('vault.reference-list')).items).toEqual([
+      expect.objectContaining({ referenceId, status: 'revoked' }),
+    ]);
+    expect((await vault('vault.grant-list')).items).toEqual([
+      expect.objectContaining({ grantId, status: 'revoked' }),
+    ]);
+    expect((await vault('vault.withdrawal-preview', { referenceId })).workersWithValue).toEqual({
+      turns: [],
+      hiddenCount: 0,
+      complete: true,
+    });
+  },
+  180_000
+);
+
+it('records the end of the Worker before the Workspace is archived, also when nobody withdrew the credential', async () => {
+  // A-VLT-10
+  const { core, complete } = await workerAtWork();
+  await archive(core);
+  complete();
+  expect(await recordsWhenArchived(core)).toEqual({ archived: true, end: 'release', stops: [] });
+}, 120_000);
+
+it('archives a Workspace whose Worker got the credential and stopped before it had a session', async () => {
+  // A-VLT-10, A-VLT-22
+  const { core, host } = await openWorkersWithSecret(seed, secret);
+  const session = holdAnswer(host, 'session.open');
+  const task = await startTask(core, seed.team.workspaceId, seed.team.owner);
+  await session.asked;
+
+  // The Harness opened the session, and says so only after the archive asked the Worker to end.
+  await archive(core);
+  expect((await readTask(core, task, seed.team.owner)).status).toBe('cancelled');
+  session.letGo();
+  expect(await recordsWhenArchived(core)).toEqual({ archived: true, end: 'release', stops: [] });
+  expect(host.commands.map(({ operation }) => operation)).not.toContain('turn.start');
 }, 120_000);

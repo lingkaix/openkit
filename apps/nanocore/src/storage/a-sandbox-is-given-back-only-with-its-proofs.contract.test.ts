@@ -15,6 +15,7 @@ import {
   listOpenExecutionSandboxesOffMain,
   mutateExecutionSandboxLifecycleOffMain,
   type OpenExecutionSandboxSummary,
+  readWorkerHolderEndProofsOffMain,
   recordSandboxReleaseHandoffOffMain,
 } from '../runtime/execution-turn-storage-ops.js';
 import { readWorkerStorageBindingOffMain } from '../runtime/worker-storage-binding-storage-ops.js';
@@ -1152,6 +1153,16 @@ describe('the end of a Sandbox', () => {
       expect(host.turns[1]!.place.spec.storage.storageRef).toBe(firstStorageRef);
       expect(host.turns[1]!.place.spec.storage.workSlot).toBe(firstWorkSlot);
       expect(host.failure).toBeUndefined();
+
+      // The record names the first process that replaced its own, whichever one was there at the release.
+      await core.stop();
+      const { launchId } = firstTurn.lineage;
+      expect(JSON.parse(memberCoverage[0]!.recordJson)).toMatchObject({ launchId });
+      const ends = await readWorkerHolderEndProofsOffMain(core.dataRoot, [
+        { key: 'use', launchId },
+      ]);
+      expect(ends.get('use')).toEqual({ proof: 'later-epoch', endedAt: expect.any(String) });
+      await closeAfterCrash(core.dataRoot);
     },
     180_000
   );

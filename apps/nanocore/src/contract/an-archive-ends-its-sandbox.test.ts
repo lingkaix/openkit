@@ -1,9 +1,14 @@
 // openkit-test-platform: posix
 import { randomUUID } from 'node:crypto';
+import { cp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { HOST_SILENCE_MS } from '../hosts/nanohost-calls.js';
 import {
   type Core,
   disposeCores,
+  fixtureRoot,
+  MOVABLE_CLOCK,
   ok,
   type Person,
   stopCores,
@@ -33,6 +38,7 @@ import {
   PATIENCE,
   released,
 } from '../test-support/worker-files.js';
+import { openWorkersWithSecret, storeSecret } from '../test-support/worker-secret.js';
 
 /*
  * Archiving a Workspace asks each Worker that runs there to end, and no other Worker. It ends collection
@@ -797,4 +803,115 @@ describe('archiving a Workspace with a live Worker ends its Sandbox at once', ()
     ]);
     await released(core, seed);
   }, 120_000);
+});
+
+describe('archiving a Workspace whose Host an administrator gave up for good', () => {
+  const hostId = 'stand-in-host';
+  let withSecret: Awaited<ReturnType<typeof storeSecret>>;
+  /** The credential of the Host as each case finds it. The decision removes it. */
+  let credentials: string;
+
+  beforeAll(async () => {
+    withSecret = await storeSecret(seed, 'synthetic-value-of-a-lost-machine');
+    credentials = join(await fixtureRoot(), 'credentials');
+    await cp(seed.place.slots, credentials, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await rm(seed.place.slots, { recursive: true, force: true });
+    await cp(credentials, seed.place.slots, { recursive: true });
+  });
+
+  /** The administrator says that the machine cannot run again, and Core frees its Sandbox. */
+  async function giveUpHost(core: Core): Promise<void> {
+    const { workspaceId, owner } = seed.team;
+    const { session } = seed.team.administrator;
+    const read = async () => ok(await core.call('nanohost.fence-read', { hostId }, session));
+    await core.passTime(61_000);
+    await expect
+      .poll(async () => {
+        const { refusal } = await read();
+        // Core can see the end of a connection only after a first jump, and it counts as a sign of the Host.
+        if (refusal) await core.passTime(HOST_SILENCE_MS);
+        return refusal;
+      }, PATIENCE)
+      .toBeNull();
+    const { expectedRevision } = await read();
+    // A Host that is only away proves nothing, however long it is silent: an archive still waits.
+    expect(await workspaceStatusOf(core, workspaceId, owner.session)).toBe('active');
+    const decision = { hostId, expectedRevision, machineCannotRunAgain: true };
+    expect(ok(await core.call('nanohost.fence', decision, session))).toMatchObject({
+      ended: { sandboxes: 1 },
+    });
+    await expect
+      .poll(async () => {
+        const { length } = await heldSandboxes(core, seed);
+        if (length > 0) await core.passTime(61_000);
+        return length;
+      }, PATIENCE)
+      .toBe(0);
+  }
+
+  it.each(['before', 'after'] as const)(
+    'finishes, and deletes the Workspace, without a claim that the Worker stopped: the decision came %s the archive',
+    async (decided) => {
+      // A-VLT-22, W5, W8
+      const { workspaceId, owner, administrator } = seed.team;
+      const opened = await openWorkersWithSecret(seed, withSecret);
+      const { host } = opened;
+      await host.disconnect();
+      await opened.core.stop();
+      const core = await restart(opened.core, MOVABLE_CLOCK);
+      await host.connect();
+      host.worker = (turn) => turn.start();
+      await workerTurn(host, await startTask(core, workspaceId, owner));
+      await host.disconnect();
+
+      /** What people read about the end of the Worker that had the secret. */
+      const endOfWorker = async () => {
+        const uses = ok(
+          await core.call('vault.use-list', { workspaceId }, administrator.session)
+        ).vaultUseRecords;
+        return uses.map(({ holderEndedAt, holderEndProof }: Record<string, unknown>) => ({
+          holderEndedAt,
+          holderEndProof,
+        }));
+      };
+      const unknown = [{ holderEndedAt: null, holderEndProof: null }];
+      const status = () => workspaceStatusOf(core, workspaceId, owner.session);
+
+      if (decided === 'after') await confirmArchiveStart(core, workspaceId, owner.session);
+      await giveUpHost(core);
+      if (decided === 'before')
+        ok(await core.call('workspace.archive', { workspaceId }, owner.session));
+      await expect
+        .poll(async () => {
+          // An archive that has to wait goes on at its next attempt, and the pauses between them grow.
+          if ((await status()) !== 'archived') await core.passTime(61_000);
+          return status();
+        }, PATIENCE)
+        .toBe('archived');
+
+      expect(await endOfWorker()).toEqual(unknown);
+      const { auditEvents } = ok(
+        await core.call('audit.workspace-list', { workspaceId, limit: 100 }, administrator.session)
+      );
+      expect(auditEvents.map(({ action }: { action: string }) => action)).not.toContain(
+        'vault.holders-stopped'
+      );
+
+      const { items } = ok(await core.call('workspace.list', {}, owner.session));
+      const { registryRevision } = items.find(
+        ({ workspace }: { workspace: { id: string } }) => workspace.id === workspaceId
+      );
+      const deletion = {
+        workspaceId,
+        expectedRegistryRevision: registryRevision,
+        confirmation: `permanently-delete-workspace:${workspaceId}:${registryRevision}`,
+      };
+      ok(await core.call('workspace.delete', deletion, owner.session));
+      await expect.poll(status, PATIENCE).toBeUndefined();
+    },
+    180_000
+  );
 });

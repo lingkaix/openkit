@@ -81,9 +81,6 @@ describe('credential holder release fails closed on incomplete observation', () 
               ])
           )
       );
-    const clear = vi
-      .spyOn(vaultStorage, 'clearStopRequestedUsesOffMain')
-      .mockResolvedValue({ clearedCount: 0 });
 
     let hostOnline = true;
     const runner = holderRunner(shutdown, () => hostOnline);
@@ -106,7 +103,6 @@ describe('credential holder release fails closed on incomplete observation', () 
       await vi.advanceTimersByTimeAsync(500);
       const outcomes = await outcomePromise;
       expect(outcomes.get(launchId)).toBe(proved ? 'proved' : 'unproved');
-      expect(clear).not.toHaveBeenCalled();
     } finally {
       shutdown.abort();
       await vi.advanceTimersByTimeAsync(100);
@@ -149,80 +145,3 @@ function holderRunner(shutdown: AbortController, hostOnline: () => boolean) {
     shutdown: shutdown.signal,
   });
 }
-
-it.each([true, false])(
-  'checks the final observation before clearing a proved launch (unread=%s)',
-  async (unread) => {
-    vi.useFakeTimers();
-    const launchId = allocateEntityId('launch');
-    const shutdown = new AbortController();
-    const use = {
-      useId: 'use_final_observation',
-      ownerScope: 'workspace' as const,
-      workspaceId: allocateEntityId('ws'),
-      vaultReferenceId: allocateEntityId('vault'),
-      materialVersion: 1,
-      resolvingPath: 'grant' as const,
-      grantId: allocateEntityId('grant'),
-      launchId,
-      capabilityCallId: null,
-      outcome: 'succeeded' as const,
-      failureCode: null,
-      auditEventId: null,
-      usedAt: new Date().toISOString(),
-      stopRequestedAt: new Date().toISOString(),
-    };
-    let proved = false;
-    let observedAfterProof = false;
-    vi.spyOn(executionStorage, 'listOpenExecutionSandboxesOffMain').mockResolvedValue([]);
-    vi.spyOn(executionStorage, 'listOpenWorkerAttemptsOffMain').mockResolvedValue([]);
-    vi.spyOn(executionStorage, 'listUnfinishedWorkerTurnsOffMain').mockResolvedValue({
-      turns: [],
-      damaged: [],
-    });
-    vi.spyOn(executionStorage, 'readWorkerHolderEndProofsOffMain').mockImplementation(
-      async (_root, queries) => {
-        proved = true;
-        return new Map(
-          queries.map(({ key }) => [
-            key,
-            { proof: 'release' as const, endedAt: new Date().toISOString() },
-          ])
-        );
-      }
-    );
-    const listWishes = vi.spyOn(vaultStorage, 'listOpenStopRequestedUsesOffMain');
-    listWishes.mockImplementation(async () => {
-      if (proved) observedAfterProof = true;
-      return {
-        uses: [use],
-        unread:
-          proved && unread
-            ? [{ storeKey: 'server', workspaceId: null, error: new Error('unreadable') }]
-            : [],
-      };
-    });
-    const clear = vi
-      .spyOn(vaultStorage, 'clearStopRequestedUsesOffMain')
-      .mockResolvedValue({ clearedCount: 1 });
-    vi.spyOn(vaultStorage, 'findVaultReferenceOffMain').mockResolvedValue(null);
-    const runner = holderRunner(shutdown, () => false);
-    try {
-      const outcomes = await runner.stopWorkersOf([launchId]);
-      expect(observedAfterProof).toBe(true);
-      expect(outcomes.get(launchId)).toBe('proved');
-      expect(clear).toHaveBeenCalledTimes(unread ? 0 : 1);
-      if (unread) {
-        // The delayed watcher sees the known use while another store is still unread.
-        const readsBeforeWake = listWishes.mock.calls.length;
-        runner.releaseSandboxes();
-        await vi.advanceTimersByTimeAsync(1_000);
-        expect(listWishes.mock.calls.length).toBeGreaterThan(readsBeforeWake);
-        expect(clear).not.toHaveBeenCalled();
-      }
-    } finally {
-      shutdown.abort();
-      await vi.advanceTimersByTimeAsync(100);
-    }
-  }
-);

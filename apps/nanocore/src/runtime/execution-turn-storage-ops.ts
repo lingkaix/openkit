@@ -1377,6 +1377,10 @@ const ListUnfinishedWorkerTurnsInputSchema = z.strictObject({
 type ListUnfinishedWorkerTurnsInput = z.output<typeof ListUnfinishedWorkerTurnsInputSchema>;
 
 const WorkerHolderEndProofQuerySchema = z.strictObject({
+  workspaceId: z.string().min(1).nullable().optional(),
+  dbGeneration: z.number().int().positive().optional(),
+  attemptId: z.string().min(1).nullable().optional(),
+  packageSnapshotId: z.string().min(1).optional(),
   key: z.string().min(1),
   launchId: z.string().min(1).nullable().optional(),
   sandboxIncarnationId: z.string().min(1).nullable().optional(),
@@ -1395,6 +1399,182 @@ export type WorkerHolderEndProofQuery = z.output<typeof WorkerHolderEndProofQuer
 export interface ProvedWorkerHolderEnd {
   readonly proof: 'release' | 'later-epoch';
   readonly endedAt: string;
+}
+
+/** Match each use to the Worker that occupied the physical Sandbox. A place alone cannot identify a launch. */
+export function workerReleasesInTx(
+  tx: StorageReadTx,
+  queries: readonly WorkerHolderEndProofQuery[],
+  coreTx: StorageReadTx | undefined
+) {
+  const ends: Record<string, ProvedWorkerHolderEnd> = {};
+  const fenced: string[] = [];
+  if (!queries.length) return { ends, fenced };
+  const memberSchema = z.object({
+    launchId: z.string().min(1),
+    workspaceId: z.string().min(1),
+    attemptId: z.string().min(1),
+    dbGeneration: z.number().int().positive(),
+    packageSnapshotId: z.string().min(1),
+  });
+  type Member = z.infer<typeof memberSchema>;
+  type Coverage = {
+    physical: string;
+    ref: string;
+    key: string;
+    recordJson: string;
+    schemaVersion: number;
+  };
+  const byLaunch = new Map<string, (Coverage & Member)[]>();
+  const launches = new Set(queries.map((q) => q.launchId));
+  for (const row of tx.all<Coverage>(
+    `SELECT physical_key AS physical, retirement_ref AS ref, member_key AS key,
+            record_json AS recordJson, schema_version AS schemaVersion
+       FROM worker_retirement_coverage WHERE member_key LIKE 'member:%'`
+  )) {
+    const raw = JSON.parse(row.recordJson);
+    if (!launches.has(raw.launchId)) continue;
+    const member = readRetainedV1(row, () => memberSchema.parse(raw));
+    const members = byLaunch.get(member.launchId) ?? [];
+    members.push({ ...member, ...row });
+    byLaunch.set(member.launchId, members);
+  }
+  for (const query of queries) {
+    const { launchId } = query;
+    if (!launchId) continue;
+    const members = byLaunch.get(launchId) ?? [];
+    if (members.length > 1) continue;
+    const member = members[0];
+    const ids = new Set(members.map((m) => m.physical));
+    for (const row of tx.all<{ id: string }>(
+      `SELECT sandbox_incarnation AS id FROM sandbox_participants WHERE original_launch_ref = ?
+       UNION SELECT s.sandbox_runtime_id FROM worker_backend_sessions b
+       JOIN sandbox_runtime_records s ON s.sandbox_binding_ref = b.sandbox_binding_ref
+       WHERE b.launch_id = ?`,
+      launchId,
+      launchId
+    ))
+      ids.add(row.id);
+    if (ids.size !== 1) continue;
+    const [id] = ids;
+    if (!id || (query.sandboxIncarnationId != null && query.sandboxIncarnationId !== id)) continue;
+    const sandbox = readSandboxRow(tx, id);
+    if (
+      !sandbox ||
+      sandbox.lifecycleState !== 'stopped' ||
+      (query.hostId != null && query.hostId !== sandbox.runtimeTargetId) ||
+      (query.physicalEpoch != null && query.physicalEpoch !== sandbox.originPhysicalEpoch)
+    )
+      continue;
+    const participants = readAllParticipantsForSandbox(tx, id).filter(
+      (p) => p.originalLaunchRef === launchId
+    );
+    const backends = readBackendSessionsForSandbox(tx, sandbox.sandboxBindingRef).filter(
+      (b) => b.launchId === launchId
+    );
+    if (participants.length > 1 || backends.length > 1) continue;
+    const original = member ?? backends[0] ?? participants[0];
+    if (
+      !original ||
+      (query.attemptId != null && original.attemptId !== query.attemptId) ||
+      (query.workspaceId != null && original.workspaceId !== query.workspaceId) ||
+      [...participants, ...backends].some(
+        (p) => p.attemptId !== original.attemptId || p.workspaceId !== original.workspaceId
+      ) ||
+      (member && member.key !== `member:${member.attemptId}:${member.packageSnapshotId}`)
+    )
+      continue;
+    let generation = member?.dbGeneration ?? participants[0]?.dbGeneration;
+    if (generation == null && query.dbGeneration != null) {
+      // A creator stopped before JOIN has no participant or Files handoff. As in
+      // the release census, select the generation for the exact original backend.
+      const creator = backends[0];
+      if (
+        !creator ||
+        creator.backendSessionId !== id ||
+        creator.runtimeTargetId !== sandbox.runtimeTargetId ||
+        creator.originPhysicalEpoch !== sandbox.originPhysicalEpoch
+      )
+        continue;
+      generation = readWorkspaceDbGeneration(coreTx, creator.workspaceId);
+    }
+    const snapshot = member?.packageSnapshotId ?? backends[0]?.packageSnapshotId;
+    if (
+      (query.dbGeneration != null && generation !== query.dbGeneration) ||
+      (query.packageSnapshotId != null && query.packageSnapshotId !== snapshot) ||
+      (participants[0] && participants[0].dbGeneration !== generation) ||
+      (backends[0] && backends[0].packageSnapshotId !== snapshot)
+    )
+      continue;
+    const records = tx.all<Coverage>(
+      `SELECT retirement_ref AS ref, record_json AS recordJson, schema_version AS schemaVersion
+         FROM worker_retirement_coverage WHERE physical_key = ? AND member_key = 'original'`,
+      id
+    );
+    const row = records[0];
+    if (
+      records.length !== 1 ||
+      !row ||
+      row.ref !== `sbx-release:${id}` ||
+      (member && member.ref !== row.ref)
+    )
+      continue;
+    const coverage = readRetainedV1(
+      row,
+      () => JSON.parse(row.recordJson) as Record<string, unknown>
+    );
+    if (
+      coverage.sandboxRuntimeId !== id ||
+      coverage.sandboxBindingRef !== sandbox.sandboxBindingRef ||
+      coverage.originPhysicalEpoch !== sandbox.originPhysicalEpoch ||
+      typeof coverage.receiptStoreId !== 'string' ||
+      !coverage.receiptStoreId ||
+      (query.receiptStoreId != null && query.receiptStoreId !== coverage.receiptStoreId) ||
+      typeof coverage.committedAt !== 'string' ||
+      !Number.isFinite(Date.parse(coverage.committedAt))
+    )
+      continue;
+    if (
+      coverage.stopProofKind === 'exact-stop' &&
+      sandbox.stopRequestId &&
+      coverage.stopRequestId === sandbox.stopRequestId &&
+      coverage.observingPhysicalEpoch === sandbox.originPhysicalEpoch
+    ) {
+      ends[query.key] = { proof: 'release', endedAt: coverage.committedAt };
+    } else if (
+      coverage.stopProofKind === 'epoch-replacement' &&
+      typeof coverage.observingPhysicalEpoch === 'string' &&
+      coverage.observingPhysicalEpoch &&
+      coverage.observingPhysicalEpoch !== sandbox.originPhysicalEpoch &&
+      // The fence retains the first successor. A later process can prove the release.
+      tx.get(
+        `SELECT 1 FROM nanohost_physical_epochs
+         WHERE runtime_target_id = ? AND physical_epoch = ? AND closed_up_to_generation > 0
+           AND fenced_by_epoch <> physical_epoch AND length(fenced_by_epoch) > 0
+           AND length(fence_proof_ref) > 0`,
+        sandbox.runtimeTargetId,
+        sandbox.originPhysicalEpoch
+      )
+    ) {
+      ends[query.key] = { proof: 'later-epoch', endedAt: coverage.committedAt };
+    } else if (
+      coverage.stopProofKind === 'host-fenced' &&
+      coverage.observingPhysicalEpoch === sandbox.originPhysicalEpoch &&
+      query.dbGeneration != null &&
+      query.attemptId &&
+      query.workspaceId &&
+      query.sandboxIncarnationId &&
+      query.hostId &&
+      query.physicalEpoch &&
+      query.receiptStoreId &&
+      coreTx &&
+      isHostFenceRecorded(coreTx, sandbox.runtimeTargetId)
+    ) {
+      // The release permits the Workspace to close. It proves no holder end.
+      fenced.push(query.key);
+    }
+  }
+  return { ends, fenced };
 }
 
 type ReadWorkerHolderEndProofsInput = z.output<typeof ReadWorkerHolderEndProofsInputSchema>;
@@ -1644,6 +1824,9 @@ interface ParticipantRow {
 }
 
 interface BackendSessionMemberRow {
+  readonly backendSessionId: string;
+  readonly runtimeTargetId: string;
+  readonly originPhysicalEpoch: string;
   readonly attemptId: string;
   readonly workspaceId: string;
   readonly threadId: string;
@@ -1900,7 +2083,10 @@ function readBackendSessionsForSandbox(
   sandboxBindingRef: string
 ): readonly BackendSessionMemberRow[] {
   return tx.all<BackendSessionMemberRow>(
-    `SELECT attempt_id AS attemptId,
+    `SELECT backend_session_id AS backendSessionId,
+            runtime_target_id AS runtimeTargetId,
+            origin_physical_epoch AS originPhysicalEpoch,
+            attempt_id AS attemptId,
             workspace_id AS workspaceId,
             thread_id AS threadId,
             turn_id AS turnId,
@@ -6238,6 +6424,7 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
   readWorkerHolderEndProofs: {
     kind: 'read',
     op: 'execution.sandbox.worker-holder-end-proofs',
+    readsCore: true,
     families: ['nanohost'],
     validateInput: (payload: unknown): ReadWorkerHolderEndProofsInput =>
       parseInput(
@@ -6247,323 +6434,9 @@ export const executionTurnStorageOperations = defineOwnerStorageOperations('Exec
       ),
     bindSubject: () => 'nanohost',
     authorize: authorizeCoreOnly,
-    validateOutput: (value: unknown) => value as Readonly<Record<string, ProvedWorkerHolderEnd>>,
-    handler: ({ tx }, { queries }: ReadWorkerHolderEndProofsInput) => {
-      const result: Record<string, ProvedWorkerHolderEnd> = {};
-      if (queries.length === 0) return result;
-      const now = new Date().toISOString();
-
-      type CoverageProof = {
-        readonly proof: 'release' | 'later-epoch';
-        readonly endedAt: string;
-        readonly hostId: string | null;
-        readonly receiptStoreId: string | null;
-        readonly originPhysicalEpoch: string | null;
-      };
-      type SandboxLookup = {
-        readonly open: boolean;
-        readonly sandbox: {
-          readonly sandbox_runtime_id: string;
-          readonly runtime_target_id: string;
-          readonly origin_physical_epoch: string;
-          readonly lifecycle_state: string;
-          readonly updated_at: string;
-        } | null;
-        readonly coverage: CoverageProof | null;
-      };
-      const sandboxCache = new Map<string, SandboxLookup>();
-      const readSandboxProof = (sandboxRuntimeId: string): SandboxLookup => {
-        const cached = sandboxCache.get(sandboxRuntimeId);
-        if (cached) return cached;
-        const row =
-          tx.get<{
-            readonly sandbox_runtime_id: string;
-            readonly runtime_target_id: string;
-            readonly origin_physical_epoch: string;
-            readonly lifecycle_state: string;
-            readonly updated_at: string;
-          }>(
-            `SELECT sandbox_runtime_id, runtime_target_id, origin_physical_epoch, lifecycle_state, updated_at
-             FROM sandbox_runtime_records
-             WHERE sandbox_runtime_id = ?`,
-            sandboxRuntimeId
-          ) ?? null;
-        if (!row) {
-          const entry: SandboxLookup = { open: false, sandbox: null, coverage: null };
-          sandboxCache.set(sandboxRuntimeId, entry);
-          return entry;
-        }
-        if (row.lifecycle_state !== 'stopped') {
-          const entry: SandboxLookup = { open: true, sandbox: row, coverage: null };
-          sandboxCache.set(sandboxRuntimeId, entry);
-          return entry;
-        }
-        const coverage = tx.get<{ readonly record_json: string }>(
-          `SELECT record_json
-           FROM worker_retirement_coverage
-           WHERE physical_key = ? AND member_key = 'original'`,
-          sandboxRuntimeId
-        );
-        let parsedCoverage: CoverageProof | null = null;
-        if (coverage) {
-          try {
-            const parsed = JSON.parse(coverage.record_json) as {
-              readonly stopProofKind?: unknown;
-              readonly committedAt?: unknown;
-              readonly receiptStoreId?: unknown;
-              readonly originPhysicalEpoch?: unknown;
-            };
-            const endedAt =
-              typeof parsed.committedAt === 'string' && parsed.committedAt.length > 0
-                ? parsed.committedAt
-                : row.updated_at;
-            const coverageReceiptStoreId =
-              typeof parsed.receiptStoreId === 'string' && parsed.receiptStoreId.length > 0
-                ? parsed.receiptStoreId
-                : null;
-            const coverageOriginEpoch =
-              typeof parsed.originPhysicalEpoch === 'string' &&
-              parsed.originPhysicalEpoch.length > 0
-                ? parsed.originPhysicalEpoch
-                : row.origin_physical_epoch;
-            if (parsed.stopProofKind === 'exact-stop') {
-              parsedCoverage = {
-                proof: 'release',
-                endedAt,
-                hostId: row.runtime_target_id,
-                receiptStoreId: coverageReceiptStoreId,
-                originPhysicalEpoch: coverageOriginEpoch,
-              };
-            } else if (parsed.stopProofKind === 'epoch-replacement') {
-              parsedCoverage = {
-                proof: 'later-epoch',
-                endedAt,
-                hostId: row.runtime_target_id,
-                receiptStoreId: coverageReceiptStoreId,
-                originPhysicalEpoch: coverageOriginEpoch,
-              };
-            }
-          } catch {
-            parsedCoverage = null;
-          }
-        }
-        const entry: SandboxLookup = { open: false, sandbox: row, coverage: parsedCoverage };
-        sandboxCache.set(sandboxRuntimeId, entry);
-        return entry;
-      };
-
-      let coverageMembersByLaunch: Map<string, Set<string>> | null = null;
-      const getCoverageSandboxesForLaunch = (launchId: string): readonly string[] => {
-        if (!coverageMembersByLaunch) {
-          coverageMembersByLaunch = new Map();
-          const rows = tx.all<{ readonly physical_key: string; readonly record_json: string }>(
-            `SELECT physical_key, record_json
-             FROM worker_retirement_coverage
-             WHERE member_key LIKE 'member:%'`
-          );
-          for (const row of rows) {
-            try {
-              const parsed = JSON.parse(row.record_json) as { readonly launchId?: unknown };
-              if (typeof parsed.launchId === 'string' && parsed.launchId.length > 0) {
-                let set = coverageMembersByLaunch.get(parsed.launchId);
-                if (!set) {
-                  set = new Set();
-                  coverageMembersByLaunch.set(parsed.launchId, set);
-                }
-                set.add(row.physical_key);
-              }
-            } catch {
-              // Ignore unparseable member coverage row (fail closed).
-            }
-          }
-        }
-        return [...(coverageMembersByLaunch.get(launchId) ?? [])];
-      };
-
-      const findSandboxesByLaunch = (launchId: string): readonly string[] => {
-        const ids = new Set<string>(getCoverageSandboxesForLaunch(launchId));
-        for (const row of tx.all<{ readonly sandbox_incarnation: string }>(
-          `SELECT sandbox_incarnation FROM sandbox_participants WHERE original_launch_ref = ?`,
-          launchId
-        )) {
-          ids.add(row.sandbox_incarnation);
-        }
-        for (const row of tx.all<{ readonly sandbox_runtime_id: string }>(
-          `SELECT s.sandbox_runtime_id
-           FROM worker_backend_sessions b
-           JOIN sandbox_runtime_records s ON s.sandbox_binding_ref = b.sandbox_binding_ref
-           WHERE b.launch_id = ? AND b.sandbox_binding_ref IS NOT NULL`,
-          launchId
-        )) {
-          ids.add(row.sandbox_runtime_id);
-        }
-        return [...ids];
-      };
-
-      const targetCache = new Map<
-        string,
-        {
-          readonly lifecycle_state: string;
-          readonly physical_epoch: string | null;
-          readonly receipt_store_id: string | null;
-          readonly predecessor_fenced: number;
-          readonly last_fresh_ready_at: string | null;
-          readonly observed_at: string;
-        } | null
-      >();
-      const readTarget = (hostId: string) => {
-        if (targetCache.has(hostId)) return targetCache.get(hostId) ?? null;
-        const row =
-          tx.get<{
-            readonly lifecycle_state: string;
-            readonly physical_epoch: string | null;
-            readonly receipt_store_id: string | null;
-            readonly predecessor_fenced: number;
-            readonly last_fresh_ready_at: string | null;
-            readonly observed_at: string;
-          }>(
-            `SELECT lifecycle_state, physical_epoch, receipt_store_id, predecessor_fenced,
-                    last_fresh_ready_at, observed_at
-             FROM nanohost_runtime_targets
-             WHERE target_id = ?`,
-            hostId
-          ) ?? null;
-        targetCache.set(hostId, row);
-        return row;
-      };
-
-      const checkLaterEpoch = (
-        hostId: string,
-        receiptStoreId: string | null,
-        physicalEpoch: string
-      ): ProvedWorkerHolderEnd | null => {
-        const target = readTarget(hostId);
-        // Never close across different receipt stores (or when receiptStoreId cannot be verified).
-        if (receiptStoreId !== null && target?.receipt_store_id !== receiptStoreId) {
-          return null;
-        }
-        const fencedEpoch = tx.get<{ readonly fenced_by_epoch: string }>(
-          `SELECT fenced_by_epoch
-           FROM nanohost_physical_epochs
-           WHERE runtime_target_id = ?
-             AND physical_epoch = ?
-             AND fenced_by_epoch IS NOT NULL
-             AND fence_proof_ref IS NOT NULL
-           LIMIT 1`,
-          hostId,
-          physicalEpoch
-        );
-        if (fencedEpoch) {
-          return {
-            proof: 'later-epoch',
-            endedAt: target?.last_fresh_ready_at ?? target?.observed_at ?? now,
-          };
-        }
-        if (
-          receiptStoreId !== null &&
-          target !== null &&
-          target.lifecycle_state === 'Online' &&
-          target.receipt_store_id === receiptStoreId &&
-          target.physical_epoch !== null &&
-          target.physical_epoch !== physicalEpoch &&
-          target.predecessor_fenced === 1 &&
-          target.last_fresh_ready_at !== null
-        ) {
-          return {
-            proof: 'later-epoch',
-            endedAt: target.last_fresh_ready_at,
-          };
-        }
-        return null;
-      };
-
-      for (const query of queries) {
-        const sandboxIds = query.sandboxIncarnationId
-          ? [query.sandboxIncarnationId]
-          : query.launchId
-            ? findSandboxesByLaunch(query.launchId)
-            : [];
-        const lookups = sandboxIds.map(readSandboxProof);
-        const hasOpenSandbox = lookups.some((entry) => entry.open);
-        if (!hasOpenSandbox) {
-          const matchedCoverage =
-            lookups.find((entry) => {
-              const cov = entry.coverage;
-              if (!cov) return false;
-              if (query.hostId != null && cov.hostId !== query.hostId) return false;
-              if (cov.proof === 'later-epoch') {
-                if (query.receiptStoreId != null && cov.receiptStoreId !== query.receiptStoreId) {
-                  return false;
-                }
-                if (
-                  query.physicalEpoch != null &&
-                  cov.originPhysicalEpoch !== query.physicalEpoch
-                ) {
-                  return false;
-                }
-                return true;
-              }
-              if (
-                query.receiptStoreId != null &&
-                cov.receiptStoreId != null &&
-                cov.receiptStoreId !== query.receiptStoreId
-              ) {
-                return false;
-              }
-              if (
-                query.physicalEpoch != null &&
-                cov.originPhysicalEpoch != null &&
-                cov.originPhysicalEpoch !== query.physicalEpoch
-              ) {
-                return false;
-              }
-              return true;
-            })?.coverage ?? null;
-          if (matchedCoverage) {
-            result[query.key] = {
-              proof: matchedCoverage.proof,
-              endedAt: matchedCoverage.endedAt,
-            };
-            continue;
-          }
-        }
-
-        let hostId = query.hostId ?? null;
-        const receiptStoreId = query.receiptStoreId ?? null;
-        let physicalEpoch = query.physicalEpoch ?? null;
-        if (!hostId || !physicalEpoch) {
-          const sbx = lookups.find((entry) => entry.sandbox !== null)?.sandbox ?? null;
-          if (sbx) {
-            hostId ??= sbx.runtime_target_id;
-            physicalEpoch ??= sbx.origin_physical_epoch;
-          } else if (query.launchId) {
-            const backend = tx.get<{
-              readonly runtime_target_id: string | null;
-              readonly origin_physical_epoch: string;
-            }>(
-              `SELECT runtime_target_id, origin_physical_epoch
-               FROM worker_backend_sessions
-               WHERE launch_id = ?
-               ORDER BY created_at DESC
-               LIMIT 1`,
-              query.launchId
-            );
-            if (backend) {
-              hostId ??= backend.runtime_target_id;
-              physicalEpoch ??= backend.origin_physical_epoch;
-            }
-          }
-        }
-        if (hostId && physicalEpoch) {
-          const epochProof = checkLaterEpoch(hostId, receiptStoreId, physicalEpoch);
-          if (epochProof) {
-            result[query.key] = epochProof;
-          }
-        }
-      }
-
-      return result;
-    },
+    validateOutput: (value: unknown) => value as ReturnType<typeof workerReleasesInTx>,
+    handler: ({ tx, coreTx }, { queries }: ReadWorkerHolderEndProofsInput) =>
+      workerReleasesInTx(tx, queries, coreTx),
   },
 });
 
@@ -7069,8 +6942,17 @@ export async function readWorkerHolderEndProofsOffMain(
   queries: readonly WorkerHolderEndProofQuery[],
   signal?: AbortSignal
 ): Promise<ReadonlyMap<string, ProvedWorkerHolderEnd>> {
-  if (queries.length === 0) return new Map();
-  const record = await withNanoHostStore(() =>
+  const { ends } = await readWorkerReleasesOffMain(dataRoot, queries, signal);
+  return new Map(Object.entries(ends));
+}
+
+export async function readWorkerReleasesOffMain(
+  dataRoot: string,
+  queries: readonly WorkerHolderEndProofQuery[],
+  signal?: AbortSignal
+): Promise<ReturnType<typeof workerReleasesInTx>> {
+  if (queries.length === 0) return { ends: {}, fenced: [] };
+  return withNanoHostStore(() =>
     getCoreStorageClient(dataRoot).read(
       nanohostTarget(dataRoot),
       ops.readWorkerHolderEndProofs,
@@ -7078,5 +6960,4 @@ export async function readWorkerHolderEndProofsOffMain(
       { signal }
     )
   );
-  return new Map(Object.entries(record));
 }

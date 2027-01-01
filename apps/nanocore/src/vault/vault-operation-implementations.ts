@@ -58,8 +58,6 @@ import { readVaultReferenceId } from '../providers/vault-credential-resolver.js'
 import {
   listOpenExecutionSandboxesOffMain,
   openSandboxLaunchesOf,
-  type ProvedWorkerHolderEnd,
-  readWorkerHolderEndProofsOffMain,
   type WorkerHolderEndProofQuery,
 } from '../runtime/execution-turn-storage-ops.js';
 import { StorageOperationRefusalError } from '../storage/core-write-operation-table.js';
@@ -123,7 +121,7 @@ import {
   vaultReferenceWorkersMayHold,
 } from './vault-native-codecs.js';
 import { reserveProviderKeyWrite } from './vault-references.js';
-import { settleProvedStopWishesOffMain } from './vault-stop-wishes.js';
+import { measureWithdrawal, observeLoginBeforeChange } from './vault-stop-wishes.js';
 import {
   advanceVaultReferenceOffMain,
   createVaultGrantCommandOffMain,
@@ -147,6 +145,7 @@ import {
   narrowVaultGrantOffMain,
   readServerProviderKeyHeadOffMain,
   rebindWorkspaceVaultReferenceOffMain,
+  recordWithdrawalOffMain,
   revokeVaultGrantOffMain,
   revokeVaultReferenceOffMain,
   revokeVaultShareOffMain,
@@ -356,48 +355,12 @@ export function createVaultOperationImplementations(dependencies: {
         readonly resource: string;
         readonly grantId?: string;
       }
-    | { readonly kind: 'user'; readonly userId: string; readonly resource: string };
-
-  /** Records the second emergency-withdrawal Audit fact with counts only and no Thread names. */
-  async function recordHoldersStoppedAudit(
-    context: AdmittedOperationContext,
-    scope: HoldersAuditScope,
-    stoppedTurns: CredentialHolders,
-    stillMayHave: CredentialHolders
-  ): Promise<void> {
-    if (!coreDb) return;
-    const allGone =
-      stillMayHave.turns.length === 0 && stillMayHave.hiddenCount === 0 && stillMayHave.complete;
-    const stoppedCount = stoppedTurns.turns.length + stoppedTurns.hiddenCount;
-    const remainingCount = stillMayHave.turns.length + stillMayHave.hiddenCount;
-    const summary = allGone
-      ? `All credential holders stopped (${stoppedCount} stopped, 0 remaining).`
-      : `Credential holders may remain after emergency withdrawal (${stoppedCount} stopped, ${remainingCount} remaining${stillMayHave.complete ? '' : ', holder list incomplete'}).`;
-    const common = {
-      actor: context.actorRef,
-      ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
-      ...(context.authentication ? { authentication: context.authentication } : {}),
-      category: 'system' as const,
-      action: 'vault.holders-stopped',
-      outcome: allGone ? ('succeeded' as const) : ('unknown' as const),
-      severity: allGone ? ('info' as const) : ('warning' as const),
-      resource: scope.resource,
-      summary,
-    };
-    if (scope.kind === 'workspace') {
-      await recordVaultAuditEvent({
-        workspaceDb: { dataRoot: coreDb.dataRoot, workspaceId: scope.workspaceId },
-        workspaceId: scope.workspaceId,
-        ...(scope.grantId ? { vaultGrantId: scope.grantId } : {}),
-        ...common,
-      });
-    } else {
-      await recordVaultAuditEvent({
-        userDb: { scope: 'user', dataRoot: coreDb.dataRoot, userId: scope.userId },
-        ...common,
-      });
-    }
-  }
+    | {
+        readonly kind: 'user';
+        readonly userId: string;
+        readonly resource: string;
+        readonly quarantine?: { readonly decisionId: string; readonly fresh: boolean };
+      };
 
   /**
    * Ordinary withdrawal: stores the withdrawal, closes shared Gateway sessions, optionally erases
@@ -528,221 +491,253 @@ export function createVaultOperationImplementations(dependencies: {
     readonly stoppedTurns: CredentialHolders;
     readonly stillMayHave: CredentialHolders;
   }> {
-    const storing = store().then(
-      (value) => ({ value, unfinished: null as unknown }),
-      (error: unknown) => {
-        if (error instanceof VaultWithdrawalUnfinishedError)
-          return { value: error.stored as T, unfinished: error as unknown };
-        throw error;
-      }
-    );
-    const isOneUse = 'useId' in credential;
-    const stopAndMeasure = async (): Promise<{
-      readonly stoppedTurns: CredentialHolders;
-      readonly stillMayHave: CredentialHolders;
-      readonly gatewayError?: unknown;
-    }> => {
-      if (!dataRoot) {
-        return {
-          stoppedTurns: INCOMPLETE_HOLDERS,
-          stillMayHave: INCOMPLETE_HOLDERS,
-          gatewayError: new Error('Data root is unavailable for emergency revocation inspection.'),
+    const measurement = dataRoot ? measureWithdrawal(dataRoot, auditScope.resource) : undefined;
+    let refusedLogin: PreparedAuditEvent | undefined;
+    let answered: PreparedAuditEvent[] | undefined;
+    let observationComplete: boolean | undefined;
+    try {
+      const storing = store().then(
+        (value) => ({ value, unfinished: null as unknown }),
+        (error: unknown) => {
+          if (error instanceof VaultWithdrawalUnfinishedError)
+            return { value: error.stored as T, unfinished: error as unknown };
+          throw error;
+        }
+      );
+      const isOneUse = 'useId' in credential;
+      const stopAndMeasure = async (): Promise<{
+        readonly stoppedTurns: CredentialHolders;
+        readonly stillMayHave: CredentialHolders;
+        readonly gatewayError?: unknown;
+      }> => {
+        if (!dataRoot) {
+          return {
+            stoppedTurns: INCOMPLETE_HOLDERS,
+            stillMayHave: INCOMPLETE_HOLDERS,
+            gatewayError: new Error(
+              'Data root is unavailable for emergency revocation inspection.'
+            ),
+          };
+        }
+        const knownPlaces: WorkerHolderEndProofQuery[] = [];
+        const observeWorkerUse = ({ launchId, useId, holderPlace }: VaultUseRecord) => {
+          if (!launchId || holderPlace?.kind !== 'worker') return;
+          const { kind: _kind, ...place } = holderPlace;
+          knownPlaces.push({ key: useId, launchId, ...place });
         };
-      }
-      const knownPlaces: WorkerHolderEndProofQuery[] = [];
-      const observeWorkerUse = ({ launchId, useId, holderPlace }: VaultUseRecord) => {
-        if (!launchId || holderPlace?.kind !== 'worker') return;
-        const { kind: _kind, ...place } = holderPlace;
-        knownPlaces.push({ key: useId, launchId, ...place });
-      };
-      const before = await findCredentialHolders(dataRoot, credential, viewer, observeWorkerUse);
-      let gatewayError: unknown;
-      let stopUnavailable = false;
-      let stopOutcomes: ReadonlyMap<string, StopWorkerOutcome> = new Map();
-      const targetLaunchIds = new Set<string>(before.withValueLaunchIds);
-      if ('useId' in credential) targetLaunchIds.add(credential.launchId);
-      const { uses: openWishUses } = await listOpenStopRequestedUsesOffMain(dataRoot).catch(() => ({
-        uses: [] as const,
-        unread: [] as const,
-      }));
-      for (const use of openWishUses) {
-        if (!use.launchId) continue;
-        if ('useId' in credential) {
-          if (use.useId === credential.useId && use.launchId === credential.launchId)
-            targetLaunchIds.add(use.launchId);
-        } else if ('referenceId' in credential) {
-          if (use.vaultReferenceId === credential.referenceId) targetLaunchIds.add(use.launchId);
-        }
-      }
-      for (const use of openWishUses) {
-        if (use.launchId && targetLaunchIds.has(use.launchId)) observeWorkerUse(use);
-      }
-      const markOutcome = stopWishMarkOutcome?.();
-      const pendingMarks = markOutcome?.pendingMarks ?? [];
-      const [gatewayResult] = await Promise.allSettled([
-        (async () => {
-          if (isOneUse) return;
-          if ('referenceId' in credential && credential.loginQuarantine && !before.gatewayExposure)
-            return;
-          if (dependencies.closeMcpCredentialGrants) {
-            await dependencies.closeMcpCredentialGrants([...before.grantIds]);
-          } else if (before.gatewayExposure) {
-            throw new Error('Gateway credential revocation is unavailable.');
-          }
-        })(),
-        (async () => {
-          if (targetLaunchIds.size === 0 && pendingMarks.length === 0) return;
-          if (!dependencies.stopWorkersOf) {
-            if (targetLaunchIds.size > 0) stopUnavailable = true;
-            return;
-          }
-          try {
-            stopOutcomes =
-              pendingMarks.length || knownPlaces.length
-                ? await dependencies.stopWorkersOf([...targetLaunchIds], {
-                    ...(pendingMarks.length ? { pendingMarks } : {}),
-                    ...(knownPlaces.length ? { knownPlaces } : {}),
-                  })
-                : await dependencies.stopWorkersOf([...targetLaunchIds]);
-          } catch (error) {
-            stopUnavailable = true;
-            logRedactedErrorCause('vault.emergency_stop_wait_ended', error);
-          }
-        })(),
-      ]);
-      if (gatewayResult.status === 'rejected') gatewayError = gatewayResult.reason;
-      const after = await findCredentialHolders(dataRoot, credential, viewer);
-      const provedLaunchIds = [...targetLaunchIds].filter(
-        (id) => stopOutcomes.get(id) === 'proved' && !after.openWithValueLaunchIds.has(id)
-      );
-      if (provedLaunchIds.length > 0 && openWishUses.length > 0) {
-        const stillOpenLaunches = new Set<string>(after.openWithValueLaunchIds);
-        for (const [id, status] of stopOutcomes) {
-          if (status === 'unproved') stillOpenLaunches.add(id);
-        }
-        const relevantWishes = openWishUses.filter(
-          (use) => use.launchId !== null && provedLaunchIds.includes(use.launchId)
-        );
-        const provedEnds = await readWorkerHolderEndProofsOffMain(
-          dataRoot,
-          relevantWishes.map((use) => {
-            const place = use.holderPlace?.kind === 'worker' ? use.holderPlace : null;
-            return {
-              key: use.useId,
-              launchId: use.launchId ?? null,
-              sandboxIncarnationId: place?.sandboxIncarnationId ?? null,
-              hostId: place?.hostId ?? null,
-              receiptStoreId: place?.receiptStoreId ?? null,
-              physicalEpoch: place?.physicalEpoch ?? null,
-            };
+        const before = await findCredentialHolders(dataRoot, credential, viewer, observeWorkerUse);
+        let gatewayError: unknown;
+        let stopUnavailable = false;
+        let stopOutcomes: ReadonlyMap<string, StopWorkerOutcome> = new Map();
+        const targetLaunchIds = new Set<string>(before.withValueLaunchIds);
+        if ('useId' in credential) targetLaunchIds.add(credential.launchId);
+        const { uses: openWishUses } = await listOpenStopRequestedUsesOffMain(dataRoot).catch(
+          () => ({
+            uses: [] as const,
+            unread: [] as const,
           })
-        ).catch(() => new Map<string, ProvedWorkerHolderEnd>());
-        await settleProvedStopWishesOffMain(dataRoot, {
-          openUses: relevantWishes,
-          openSandboxLaunches: stillOpenLaunches,
-          activeStopWaits: new Set(),
-          provedEnds,
-          emitDelayedAudit: false,
-        }).catch((error) => logRedactedErrorCause('vault.stop_wish_sync_clear_failed', error));
-      }
-      const stopWishMarkIncomplete = Boolean(
-        markOutcome &&
-          (markOutcome.homesFailed ||
-            (markOutcome.failedWorkspaces.size > 0 &&
-              (!after.openSandboxesReadable ||
-                [...markOutcome.failedWorkspaces].some((wsId) =>
-                  after.openSandboxWorkspaceIds.has(wsId)
-                ))))
-      );
-      const { stoppedTurns, stillMayHave } = reconcileEmergencyHolders(
-        before,
-        after,
-        stopOutcomes,
-        {
-          stopUnavailable,
-          stopWishMarkIncomplete,
-          endingDispatchUnproved: endingDispatchUnproved?.() ?? false,
+        );
+        for (const use of openWishUses) {
+          if (!use.launchId) continue;
+          if ('useId' in credential) {
+            if (use.useId === credential.useId && use.launchId === credential.launchId)
+              targetLaunchIds.add(use.launchId);
+          } else if ('referenceId' in credential) {
+            if (use.vaultReferenceId === credential.referenceId) targetLaunchIds.add(use.launchId);
+          }
         }
-      );
-      return {
-        stoppedTurns,
-        stillMayHave,
-        ...(gatewayError !== undefined ? { gatewayError } : {}),
+        for (const use of openWishUses) {
+          if (use.launchId && targetLaunchIds.has(use.launchId)) observeWorkerUse(use);
+        }
+        const markOutcome = stopWishMarkOutcome?.();
+        const pendingMarks = markOutcome?.pendingMarks ?? [];
+        const [gatewayResult] = await Promise.allSettled([
+          (async () => {
+            if (isOneUse) return;
+            if (
+              'referenceId' in credential &&
+              credential.loginQuarantine &&
+              !before.gatewayExposure
+            )
+              return;
+            if (dependencies.closeMcpCredentialGrants) {
+              await dependencies.closeMcpCredentialGrants([...before.grantIds]);
+            } else if (before.gatewayExposure) {
+              throw new Error('Gateway credential revocation is unavailable.');
+            }
+          })(),
+          (async () => {
+            if (targetLaunchIds.size === 0 && pendingMarks.length === 0) return;
+            if (!dependencies.stopWorkersOf) {
+              if (targetLaunchIds.size > 0) stopUnavailable = true;
+              return;
+            }
+            try {
+              stopOutcomes =
+                pendingMarks.length || knownPlaces.length
+                  ? await dependencies.stopWorkersOf([...targetLaunchIds], {
+                      ...(pendingMarks.length ? { pendingMarks } : {}),
+                      ...(knownPlaces.length ? { knownPlaces } : {}),
+                    })
+                  : await dependencies.stopWorkersOf([...targetLaunchIds]);
+            } catch (error) {
+              stopUnavailable = true;
+              logRedactedErrorCause('vault.emergency_stop_wait_ended', error);
+            }
+          })(),
+        ]);
+        if (gatewayResult.status === 'rejected') gatewayError = gatewayResult.reason;
+        const after = await findCredentialHolders(dataRoot, credential, viewer);
+        const stopWishMarkIncomplete = Boolean(
+          markOutcome &&
+            (markOutcome.homesFailed ||
+              (markOutcome.failedWorkspaces.size > 0 &&
+                (!after.openSandboxesReadable ||
+                  [...markOutcome.failedWorkspaces].some((wsId) =>
+                    after.openSandboxWorkspaceIds.has(wsId)
+                  ))))
+        );
+        const dispatchUnproved = endingDispatchUnproved?.() ?? false;
+        // Later Worker proof can resolve a missing stop answer only.
+        observationComplete =
+          gatewayResult.status === 'fulfilled' &&
+          after.withValue.complete &&
+          !stopWishMarkIncomplete &&
+          !dispatchUnproved;
+        const { stoppedTurns, stillMayHave } = reconcileEmergencyHolders(
+          before,
+          after,
+          stopOutcomes,
+          {
+            stopUnavailable,
+            stopWishMarkIncomplete,
+            endingDispatchUnproved: dispatchUnproved,
+          }
+        );
+        return {
+          stoppedTurns,
+          stillMayHave,
+          ...(gatewayError !== undefined ? { gatewayError } : {}),
+        };
       };
-    };
 
-    const [changed, stored, contained, erased] = await Promise.allSettled([
-      record ? recordVaultChange(() => storing, record, { isUnrecorded: isVaultRefusal }) : storing,
-      storing,
-      storing
-        .then(
-          () => true,
-          (error: unknown) => isUnknownVaultEnd(error)
-        )
-        .then((isNeeded) => (isNeeded ? stopAndMeasure() : null)),
-      storing.then(() => (erase ? erase() : false)),
-    ]);
+      const [changed, stored, contained, erased] = await Promise.allSettled([
+        record
+          ? recordVaultChange(() => storing, record, { isUnrecorded: isVaultRefusal })
+          : storing,
+        storing,
+        storing
+          .then(
+            () => true,
+            (error: unknown) => isUnknownVaultEnd(error)
+          )
+          .then((isNeeded) => (isNeeded ? stopAndMeasure() : null)),
+        storing.then(() => (erase ? erase() : false)),
+      ]);
 
-    if (stored.status === 'rejected' && !isUnknownVaultEnd(stored.reason))
-      throw changed.status === 'rejected' ? changed.reason : stored.reason;
+      if (stored.status === 'rejected' && !isUnknownVaultEnd(stored.reason))
+        throw changed.status === 'rejected' ? changed.reason : stored.reason;
 
-    if (stored.status === 'rejected') {
+      if (stored.status === 'rejected') {
+        const unfinished = [
+          stored.reason,
+          ...[changed, contained].flatMap((step) =>
+            step.status === 'rejected' ? [step.reason] : []
+          ),
+        ];
+        const cause = new AggregateError(unfinished);
+        logRedactedErrorCause('vault.withdrawal_unfinished', cause);
+        throw new VaultChangeUnknownError(
+          { cause },
+          `OpenKit does not know whether the withdrawal is stored, so a Worker can still get the credential. ${askAgain} to make sure of it.`
+        );
+      }
+
+      const measured =
+        contained.status === 'fulfilled' && contained.value !== null
+          ? contained.value
+          : { stoppedTurns: INCOMPLETE_HOLDERS, stillMayHave: INCOMPLETE_HOLDERS };
+
+      if (contained.status === 'rejected') observationComplete = false;
+      if (coreDb) {
+        const { stoppedTurns, stillMayHave } = measured;
+        const complete = observationComplete === true && stillMayHave.complete;
+        const remaining = stillMayHave.turns.length + stillMayHave.hiddenCount;
+        const stopped = stoppedTurns.turns.length + stoppedTurns.hiddenCount;
+        const success = complete && !remaining && !stillMayHave.programs?.length;
+        const workspace = auditScope.kind === 'workspace';
+        const event = prepareAuditEvent({
+          actor: context.actorRef,
+          ...(context.delegatedBy === undefined ? {} : { delegatedBy: context.delegatedBy }),
+          ...(context.authentication ? { authentication: context.authentication } : {}),
+          ...(workspace
+            ? { workspaceId: auditScope.workspaceId, vaultGrantId: auditScope.grantId ?? null }
+            : { permissionDecisionId: auditScope.quarantine?.decisionId ?? null }),
+          category: 'system',
+          action: 'vault.holders-stopped',
+          outcome: success ? 'succeeded' : 'unknown',
+          severity: success ? 'info' : 'warning',
+          resource: auditScope.resource,
+          summary: success
+            ? `All credential holders stopped (${stopped} stopped, 0 remaining).`
+            : `Credential holders may remain after emergency withdrawal (${stopped} stopped, ${remaining} remaining${complete ? '' : ', holder list incomplete'}).`,
+        });
+        const pendingLogins = measurement?.pendingLogins;
+        const fresh = !workspace && auditScope.quarantine?.fresh === true;
+        try {
+          const confirmed = await recordWithdrawalOffMain(
+            coreDb.dataRoot,
+            workspace
+              ? { ownerScope: 'workspace', workspaceId: auditScope.workspaceId }
+              : { ownerScope: 'user', userId: auditScope.userId },
+            event,
+            fresh,
+            pendingLogins,
+            measurement?.inheritedAttempts
+          );
+          if (confirmed) {
+            answered = pendingLogins;
+            measurement?.confirmLogin();
+          }
+        } catch (error) {
+          if (fresh) refusedLogin = event;
+          if (success) measurement?.rememberAttempt(event.id);
+          logRedactedErrorCause('vault.holders_stopped_audit_failed', error);
+        }
+      }
       const unfinished = [
-        stored.reason,
-        ...[changed, contained].flatMap((step) =>
-          step.status === 'rejected' ? [step.reason] : []
-        ),
+        ...(stored.value.unfinished ? [stored.value.unfinished] : []),
+        ...(changed.status === 'rejected' ? [changed.reason] : []),
+        ...(contained.status === 'rejected' ? [contained.reason] : []),
+        ...('gatewayError' in measured && measured.gatewayError !== undefined
+          ? [measured.gatewayError]
+          : []),
       ];
-      const cause = new AggregateError(unfinished);
-      logRedactedErrorCause('vault.withdrawal_unfinished', cause);
-      throw new VaultChangeUnknownError(
-        { cause },
-        `OpenKit does not know whether the withdrawal is stored, so a Worker can still get the credential. ${askAgain} to make sure of it.`
-      );
+      if (unfinished.length > 0) {
+        const cause = new AggregateError(unfinished);
+        logRedactedErrorCause('vault.withdrawal_unfinished', cause);
+        const allStopped =
+          measured.stillMayHave.turns.length === 0 &&
+          measured.stillMayHave.hiddenCount === 0 &&
+          (measured.stillMayHave.programs?.length ?? 0) === 0 &&
+          measured.stillMayHave.complete;
+        throw new OperationError(
+          'recovery_required',
+          `${endedBy(credential, allStopped ? 'has' : 'gets')} A later step or the record of the withdrawal is missing. ${askAgain} to complete it.`,
+          409,
+          { cause }
+        );
+      }
+
+      return {
+        value: stored.value.value,
+        storedValueErased: erased.status === 'fulfilled' ? erased.value : false,
+        stoppedTurns: measured.stoppedTurns,
+        stillMayHave: measured.stillMayHave,
+      };
+    } finally {
+      await measurement?.finish(observationComplete, answered, refusedLogin);
     }
-
-    const measured =
-      contained.status === 'fulfilled' && contained.value !== null
-        ? contained.value
-        : { stoppedTurns: INCOMPLETE_HOLDERS, stillMayHave: INCOMPLETE_HOLDERS };
-
-    await recordHoldersStoppedAudit(
-      context,
-      auditScope,
-      measured.stoppedTurns,
-      measured.stillMayHave
-    ).catch((error) => logRedactedErrorCause('vault.holders_stopped_audit_failed', error));
-
-    const unfinished = [
-      ...(stored.value.unfinished ? [stored.value.unfinished] : []),
-      ...(changed.status === 'rejected' ? [changed.reason] : []),
-      ...(contained.status === 'rejected' ? [contained.reason] : []),
-      ...('gatewayError' in measured && measured.gatewayError !== undefined
-        ? [measured.gatewayError]
-        : []),
-    ];
-    if (unfinished.length > 0) {
-      const cause = new AggregateError(unfinished);
-      logRedactedErrorCause('vault.withdrawal_unfinished', cause);
-      const allStopped =
-        measured.stillMayHave.turns.length === 0 &&
-        measured.stillMayHave.hiddenCount === 0 &&
-        (measured.stillMayHave.programs?.length ?? 0) === 0 &&
-        measured.stillMayHave.complete;
-      throw new OperationError(
-        'recovery_required',
-        `${endedBy(credential, allStopped ? 'has' : 'gets')} A later step or the record of the withdrawal is missing. ${askAgain} to complete it.`,
-        409,
-        { cause }
-      );
-    }
-
-    return {
-      value: stored.value.value,
-      storedValueErased: erased.status === 'fulfilled' ? erased.value : false,
-      stoppedTurns: measured.stoppedTurns,
-      stillMayHave: measured.stillMayHave,
-    };
   }
 
   /** Submits public metadata mutations off Main through Vault's registered storage operations. */
@@ -1441,11 +1436,16 @@ export function createVaultOperationImplementations(dependencies: {
         return { kernel, items: null, reference };
       },
       (): Record<string, string> => (input.referenceId ? { referenceId: input.referenceId } : {}),
-      async (selected, _actor, beforeSubmit) => {
+      async (selected, _actor, beforeSubmit, decisionId) => {
         if (operation === 'vault.login-list') return { items: selected.items!.map(projectLogin) };
         await beforeSubmit();
         const { userId, referenceId } = selected.reference!;
         const quarantined = operation === 'vault.login-quarantine';
+        observeLoginBeforeChange(
+          coreDb!.dataRoot,
+          referenceId,
+          selected.reference!.login!.quarantined
+        );
         let homesFailed = false;
         const failedMarkWorkspaces = new Set<string>();
         const pendingMarks: PendingStopWishMark[] = [];
@@ -1547,6 +1547,7 @@ export function createVaultOperationImplementations(dependencies: {
                 kind: 'user',
                 userId: userId!,
                 resource: `vault-reference:${referenceId}`,
+                quarantine: { decisionId, fresh: !selected.reference!.login!.quarantined },
               },
               stopWishMarkOutcome: () => ({
                 homesFailed,

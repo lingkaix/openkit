@@ -27,6 +27,11 @@ import {
   workspaceStorageOperations,
 } from '../storage-operations/workspace.js';
 import { notifyVaultEnding } from '../vault/vault-endings.js';
+import {
+  settleWorkerUsesOffMain,
+  workerEndBarrier,
+  workspaceWorkerUses,
+} from '../vault/vault-stop-wishes.js';
 import { remainingBackupIds } from './backup-removal.js';
 import { settleInterruptedWorkspaceExports } from './export-service.js';
 import type { DeletedWorkspace } from './file-operations.js';
@@ -270,8 +275,14 @@ async function finishArchive(
   const operation = record.deleteAfter
     ? workspaceStorageOperations.ops.lifecycleArchiveForDeletion
     : workspaceStorageOperations.ops.lifecycleArchiveFinish;
-  const w5 = await client.withWorkspaceFreeze(workspaceId, () =>
-    client.write(coreTarget(dataRoot), operation, {
+  // A Worker may have ended before Vault could record it. Do the write before the freeze.
+  const checkExternal =
+    evidence.kind === 'drained' && !evidence.unfinishedHosting && !evidence.unfinishedWork
+      ? await requireWorkerEnds(dataRoot, record)
+      : undefined;
+  const w5 = await client.withWorkspaceFreeze(workspaceId, async () => {
+    await checkExternal?.();
+    return client.write(coreTarget(dataRoot), operation, {
       caller,
       commit: {
         workspaceId,
@@ -282,10 +293,56 @@ async function finishArchive(
         deleteAfter: record.deleteAfter,
         evidence,
       },
-    })
-  );
+    });
+  });
   invalidateWorkspaceMembershipSnapshot(dataRoot, workspaceId);
   return w5.value.deleteAfter ? continueArchiveDeletion(dataRoot, w5.value, options) : w5.value;
+}
+
+// The selected Workspace is checked again by storage. Its suppliers have separate read views.
+async function requireWorkerEnds(dataRoot: string, record: CoreWorkspaceRegistryRecord) {
+  const { workspaceId, lifecycleState, deleteAfter } = record;
+  const pending =
+    lifecycleState === 'archiving'
+      ? 'The archive is accepted and not finished yet. OpenKit goes on with it by itself. The same request tells how far it is.'
+      : 'OpenKit cannot confirm all Worker ends for this Workspace.';
+  const read = async () => {
+    try {
+      return await workspaceWorkerUses(dataRoot, workspaceId);
+    } catch (cause) {
+      throw new OperationError('recovery_required', pending, 409, { cause });
+    }
+  };
+  let selected = await read();
+  if (selected.uses.length && lifecycleState === 'archiving') {
+    try {
+      await settleWorkerUsesOffMain(dataRoot, selected.uses);
+    } catch (cause) {
+      throw new OperationError('recovery_required', pending, 409, { cause });
+    }
+    selected = await read();
+  }
+  const check = (uses: typeof selected.uses) =>
+    workerEndBarrier(dataRoot, uses, record.activeDbGeneration).catch((cause) => {
+      throw new OperationError('recovery_required', pending, 409, { cause });
+    });
+  const barrier = await check(selected.uses);
+  if (barrier !== 'clear') {
+    if (lifecycleState === 'archived' && !deleteAfter && barrier === 'unrecorded')
+      throw new OperationError(
+        'workspace_lifecycle_conflict',
+        'Unarchive this Workspace so OpenKit can finish recording stopped Workers. Archive it again before deletion.',
+        409
+      );
+    throw new OperationError('recovery_required', pending, 409);
+  }
+  return async () => {
+    const uses = await selected.external().catch((cause) => {
+      throw new OperationError('recovery_required', pending, 409, { cause });
+    });
+    if ((await check(uses)) !== 'clear')
+      throw new OperationError('recovery_required', pending, 409);
+  };
 }
 
 async function measureWorkspaceDrainEvidenceOffMain(
@@ -624,6 +681,7 @@ export async function unarchiveWorkspaceOffMain(
       const reg = await checkAttempt(dataRoot, input, 'workspace.unarchive');
       if (reg.replayed) {
         if (reg.record.lifecycleState === 'active') {
+          goOnLater(getCoreStorageClient(dataRoot), input.workspaceId);
           await publishActivatedWorkspace();
         }
         return { workspaceId: input.workspaceId, state: reg.record.lifecycleState };
@@ -661,10 +719,13 @@ export async function unarchiveWorkspaceOffMain(
           409
         );
       }
+      observeArchive(client, unarchived.value);
       invalidateWorkspaceMembershipSnapshot(dataRoot, input.workspaceId);
       await publishActivatedWorkspace();
       return { workspaceId: input.workspaceId, state: unarchived.value.lifecycleState };
     } catch (error) {
+      if (error instanceof ControlStoreWorkerError && error.commit === 'unknown')
+        goOnLater(getCoreStorageClient(dataRoot), input.workspaceId);
       throwWorkspaceError(error);
     }
   });
@@ -1015,6 +1076,7 @@ async function deleteUnderGate(
       );
     }
 
+    const checkExternal = await requireWorkerEnds(dataRoot, reg.record);
     // 2. One freeze covers the last copy, the closure, W8 and the first removal.
     const deleteInputHash = chain
       ? `sha256:${sha256CanonicalJson({ workspaceId: input.workspaceId, deleteAfter: true })}`
@@ -1049,6 +1111,7 @@ async function deleteUnderGate(
         if (currentReg.record.registryRevision !== input.expectedRegistryRevision) {
           throw new OperationError('revision_conflict', 'Workspace revision conflict.', 409);
         }
+        await checkExternal();
         const closedGeneration = currentReg.record.activeDbGeneration;
 
         // An earlier attempt can have ended after it sealed its copies. This one takes its own.
@@ -1111,6 +1174,7 @@ async function deleteUnderGate(
           input.signal
         );
 
+        await checkExternal();
         let committedBackupId: string = recoveryBackupId;
         let committedManifestDigest = finalManifestDigest;
         let committedClosureId = closureId;

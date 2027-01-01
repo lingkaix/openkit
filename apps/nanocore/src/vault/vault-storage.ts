@@ -3,8 +3,10 @@ import type { ConfigProviderKeyBinding } from '@openkit/app-api-schemas';
 import {
   type ActorRef,
   ActorRefSchema,
+  AuditEventIdSchema,
   allocateEntityId,
   CapabilityCallIdSchema,
+  deriveEntityId,
   isEntityId,
   KernelAuditEventSchema,
   UserIdSchema,
@@ -17,7 +19,13 @@ import {
 import { sha256CanonicalJson } from '@openkit/protocol/digest';
 import { logRedactedErrorCause } from '@openkit/protocol/operator-cause-log';
 import { z } from 'zod';
-import { appendAuditEvent, auditEventFromRow, type PreparedAuditEvent } from '../audit-events.js';
+import {
+  appendAuditEvent,
+  auditEventFromRow,
+  listWorkspaceAuditEvents,
+  type PreparedAuditEvent,
+  prepareAuditEvent,
+} from '../audit-events.js';
 import type { Actor } from '../auth/identity.js';
 import {
   isKeylessApiKeyProvider,
@@ -34,11 +42,17 @@ import { requireVaultReplacementAuthorityInTx } from '../policy/policy-revision-
 import { type StoragePolicyActor, StoragePolicyActorSchema } from '../policy/policy-storage.js';
 import { readAuditEventRowV1 } from '../policy/retained-records-v1.js';
 import {
+  type ProvedWorkerHolderEnd,
   readWorkerHolderEndProofsOffMain,
   type WorkerHolderEndProofQuery,
+  workerReleasesInTx,
 } from '../runtime/execution-turn-storage-ops.js';
 import { ControlStoreWorkerError } from '../storage/control-store-worker-error.js';
-import { getCoreStorageClient, type StorageDbTarget } from '../storage/core-write-entry.js';
+import {
+  type CoreStorageClient,
+  getCoreStorageClient,
+  type StorageDbTarget,
+} from '../storage/core-write-entry.js';
 import {
   ANSWERS_NO_RECORD,
   DEFAULT_IDEMPOTENCY_TTL_MS,
@@ -58,6 +72,7 @@ import {
   assertActorIsCaller,
   authorizeServerCaller,
   authorizeWorkspaceCaller,
+  CORE_CALLER,
   parseStorageCaller,
   type StorageCaller,
 } from '../storage/storage-caller.js';
@@ -473,7 +488,434 @@ const UseListInputSchema = z
   })
   .strict();
 
+/** Only a committed release after a Host fence lets a use stay open across W5 or W8. */
+export function hasBlockingWorkerEndInTx(
+  workspace: StorageReadTx,
+  core: StorageReadTx,
+  host: StorageReadTx | undefined,
+  workspaceId: string,
+  generation: number
+): boolean {
+  const open = workspace
+    .all<VaultUseRow>(`${vaultUseSelectSql()} WHERE outcome='succeeded' AND holder_kind='worker'`)
+    .map(mapVaultUseRow)
+    .filter(isOpenWorkerUse);
+  if (!open.length) return false;
+  if (!host || open.some((use) => use.workspaceId !== workspaceId)) return true;
+  const releases = workerReleasesInTx(
+    host,
+    open.map((use) => workerEndQuery(use, generation)),
+    core
+  );
+  return classifyWorkerEnds(open, releases) !== 'clear';
+}
+
+export function classifyWorkerEnds(
+  uses: readonly VaultUseRecord[],
+  { ends, fenced }: ReturnType<typeof workerReleasesInTx>
+) {
+  const released = new Set(fenced);
+  let needsWrite = false;
+  for (const use of uses) {
+    if (!use.holderId || (use.holderPlace && use.holderPlace.kind !== 'worker')) return 'unknown';
+    if (released.has(use.useId) && use.holderEndProof == null && use.holderEndedAt == null)
+      continue;
+    const end = ends[use.useId];
+    if (!end || (use.holderEndProof != null && use.holderEndProof !== end.proof)) return 'unknown';
+    needsWrite = true;
+  }
+  return needsWrite ? 'unrecorded' : 'clear';
+}
+
+export function isOpenWorkerUse(use: VaultUseRecord): boolean {
+  return use.outcome === 'succeeded' && use.holderKind === 'worker' && isHolderOpenHere(use);
+}
+
+/** Join a Worker use to the same Execution evidence on reads and at commit. */
+export function workerEndQuery(
+  use: VaultUseRecord,
+  generation?: number
+): WorkerHolderEndProofQuery {
+  const place = use.holderPlace?.kind === 'worker' ? use.holderPlace : null;
+  const snapshot = use.deliveryProof?.packageSnapshotId;
+  return {
+    key: use.useId,
+    launchId: use.launchId,
+    workspaceId: use.consumerWorkspaceId ?? use.workspaceId,
+    attemptId: use.holderId,
+    dbGeneration: generation,
+    packageSnapshotId: typeof snapshot === 'string' ? snapshot : undefined,
+    sandboxIncarnationId: place?.sandboxIncarnationId,
+    hostId: place?.hostId,
+    physicalEpoch: place?.physicalEpoch,
+    receiptStoreId: place?.receiptStoreId,
+  };
+}
+
+const withdrawalScope = z.strictObject({
+  identity: z.string(),
+  binding: z.enum(['requested', 'answered', 'none']),
+  whole: z.boolean(),
+});
+type WithdrawalScope = z.infer<typeof withdrawalScope>;
+
+const workerEndSelection = z.strictObject({
+  scope: withdrawalScope.nullable(),
+  useId: VaultUseIdSchema,
+  stopRequestedAt: z.string().nullable(),
+});
+const workspaceEndInput = z.strictObject({
+  ownerScope: z.literal('workspace'),
+  workspaceId: WorkspaceIdSchema,
+  uses: z.array(workerEndSelection).min(1),
+});
+const externalEndInput = z.strictObject({
+  action: z.literal('settle-workers'),
+  pendingLogins: z.array(PreparedAuditSchema).optional(),
+  ownerScope: z.enum(['user', 'server']),
+  userId: UserIdSchema.optional(),
+  uses: z
+    .array(
+      workerEndSelection.extend({
+        identity: z.string(),
+        proof: z.enum(['release', 'later-epoch']),
+        endedAt: z.string().min(1),
+      })
+    )
+    .min(1),
+});
+type WorkerEnds = z.output<typeof workspaceEndInput> | z.output<typeof externalEndInput>;
+
+// A User write cannot hold the Host view. Compare the exact row that the proof reader used.
+function useIdentity({ userId: _userId, ...row }: VaultUseRecord) {
+  return sha256CanonicalJson(row);
+}
+
+const resultAction = 'vault.holders-stopped';
+
+const measuredResult = VaultOwnerTargetSchema.extend({
+  action: z.literal('measure'),
+  inheritedAttempts: z.array(AuditEventIdSchema).optional(),
+  pendingLogins: z.array(PreparedAuditSchema).optional(),
+  event: PreparedAuditSchema,
+  proved: z.array(
+    z.strictObject({
+      useId: VaultUseIdSchema,
+      identity: z.string(),
+      proof: z.enum(['release', 'later-epoch']),
+      endedAt: z.string(),
+      scope: withdrawalScope.nullable(),
+    })
+  ),
+  newQuarantine: z.boolean(),
+  personalBinding: z.boolean(),
+}).strict();
+
+function hasResult(tx: StorageReadTx, resource: string, id?: string): boolean {
+  const rows = tx.all(
+    `SELECT * FROM audit_events WHERE action=? AND resource=? AND outcome='succeeded'`,
+    resultAction,
+    resource
+  );
+  return rows.some((row) => {
+    const event = auditEventFromRow(row);
+    // Older delayed binding events also named the whole reference. They cannot
+    // discharge a later withdrawal of that reference.
+    return !id || event.id === id || event.actor?.kind !== 'system';
+  });
+}
+
+/** One use, or all holders of one reference. Only the owner of the result appends it. */
+function recordWithdrawalInTx(
+  ctx: StorageWriteContext,
+  owner: VaultOwnerScopeTarget,
+  resource: string,
+  options: {
+    measured?: z.infer<typeof measuredResult>;
+    closedMark?: boolean;
+    pendingLogins?: PreparedAuditEvent[];
+    incomplete?: boolean;
+  } = {}
+) {
+  const { measured, closedMark, incomplete, pendingLogins = measured?.pendingLogins } = options;
+  const binding = resource.startsWith('vault-use:');
+  const key = resource.slice(resource.indexOf(':') + 1);
+  const workspaceId = owner.workspaceId ?? null;
+  if (
+    owner.ownerScope === 'server' ||
+    ctx.dbKey !== ownerDbKey(owner) ||
+    (!binding && !resource.startsWith('vault-reference:')) ||
+    (measured &&
+      (measured.event.action !== resultAction || measured.event.workspaceId !== workspaceId))
+  )
+    refuse('invalid_request', 'withdrawal-scope');
+
+  const rows = ctx.tx
+    .all<VaultUseRow>(
+      `${vaultUseSelectSql()} WHERE ${binding ? 'use_id' : 'vault_reference_id'}=?
+       AND outcome='succeeded' AND holder_kind IS NOT NULL`,
+      key
+    )
+    .map(mapVaultUseRow);
+  const reference = binding ? null : readVaultReferenceInTx(ctx.readTx, owner, key);
+  if (!binding && !reference) refuse('recovery_required', 'worker-end-reference');
+  if (
+    (pendingLogins || measured?.inheritedAttempts) &&
+    (!reference?.login || owner.ownerScope !== 'user')
+  )
+    refuse('recovery_required', 'withdrawal-login-result');
+  const open = rows.filter(isHolderOpenHere);
+  const complete = !open.length && (!binding || rows.length === 1 || measured?.personalBinding);
+  const history = reference?.login
+    ? ctx.tx
+        .all('SELECT * FROM audit_events WHERE action=? AND resource=?', resultAction, resource)
+        .map(auditEventFromRow)
+    : [];
+  // A quarantine can finish after release. Pair its result with the decision
+  // that asked for the stop, never with a release seen at settlement.
+  const ids = new Set<string>();
+  if (reference?.login) {
+    const successFor = (decision: string) =>
+      deriveEntityId('aud', [resultAction, resource, decision]);
+    const successes = new Set(
+      history.filter((event) => event.outcome === 'succeeded').map((event) => event.id)
+    );
+    for (const event of history) {
+      if (event.outcome !== 'unknown' || !event.permissionDecisionId) continue;
+      const id = successFor(event.permissionDecisionId);
+      if (!successes.has(id)) ids.add(id);
+    }
+    // Stored and refused observations name the same decision on a retry.
+    // When the last mark closes, keep each unknown that cannot yet be answered.
+    if (pendingLogins?.length) {
+      if (!measured && open.some((use) => use.stopRequestedAt)) return;
+      for (const event of pendingLogins) {
+        if (
+          event.resource !== resource ||
+          event.workspaceId !== null ||
+          event.action !== resultAction ||
+          !event.permissionDecisionId
+        )
+          refuse('recovery_required', 'withdrawal-login-result');
+        const id = successFor(event.permissionDecisionId);
+        if (successes.has(id) || ids.has(id)) continue;
+        if (incomplete || !complete || (measured && measured.event.outcome !== 'succeeded')) {
+          if (event.outcome === 'unknown') appendAuditEvent(ctx.tx, event);
+        }
+        ids.add(id);
+      }
+      if (incomplete || (!measured && !ids.size)) return;
+      if (
+        measured &&
+        !measured.newQuarantine &&
+        (measured.event.outcome !== 'succeeded' || !complete)
+      )
+        return;
+    }
+    if (measured?.newQuarantine && measured.event.permissionDecisionId) {
+      const id = successFor(measured.event.permissionDecisionId);
+      if (!successes.has(id)) ids.add(id);
+    }
+    // After restart even a complete command history in this User store cannot
+    // exclude another quarantine. Record only the present observation. A lost
+    // reply may already have committed it together with all identified results.
+    const confirmed = complete && measured?.event.outcome === 'succeeded';
+    if (measured?.inheritedAttempts && confirmed) {
+      if (!measured.inheritedAttempts.some((id) => successes.has(id))) {
+        appendAuditEvent(ctx.tx, {
+          ...measured.event,
+          permissionDecisionId: null,
+          summary:
+            'Core confirmed that all credential holders stopped. This observation is not attributed to an earlier decision.',
+        });
+      }
+      if (!ids.size) return true;
+    }
+    if (!ids.size) {
+      if (measured && !closedMark && successes.size && !open.length) return confirmed;
+      // A failed first Audit write can leave only the marked uses. The last
+      // one still commits with its result. A release does not change the set.
+      const marks = rows
+        .filter((use) => use.stopRequestedAt)
+        .map((use) => use.useId)
+        .sort();
+      const id = successFor(sha256CanonicalJson(marks));
+      if (successes.has(id)) return confirmed;
+      ids.add(id);
+    }
+  } else {
+    const id = deriveEntityId('aud', [resultAction, resource]);
+    if (hasResult(ctx.readTx, resource, id)) return;
+    ids.add(id);
+  }
+  if (measured && (measured.event.outcome !== 'succeeded' || !complete)) {
+    // An incomplete repeat observes the inherited quarantine. It does not
+    // create another withdrawal for a later success to answer.
+    const event =
+      measured.inheritedAttempts && !measured.newQuarantine
+        ? { ...measured.event, permissionDecisionId: null }
+        : measured.event;
+    if (
+      reference?.login &&
+      !measured.newQuarantine &&
+      history.some(
+        (row) =>
+          row.outcome === 'unknown' &&
+          row.permissionDecisionId &&
+          ids.has(deriveEntityId('aud', [resultAction, resource, row.permissionDecisionId]))
+      )
+    )
+      return;
+    appendAuditEvent(
+      ctx.tx,
+      event.outcome !== 'succeeded'
+        ? event
+        : {
+            ...event,
+            outcome: 'unknown',
+            severity: 'warning',
+            summary: 'Credential holders may remain after emergency withdrawal.',
+          }
+    );
+    return;
+  }
+  if (!complete) return;
+  const count = new Set(rows.filter((row) => row.stopRequestedAt).map((row) => row.launchId)).size;
+  for (const id of ids) {
+    appendAuditEvent(
+      ctx.tx,
+      measured
+        ? { ...measured.event, id }
+        : prepareAuditEvent({
+            auditEventId: id,
+            actor: { kind: 'system', id: 'vault.credential-withdrawal', responsibleUserId: null },
+            workspaceId,
+            vaultGrantId: binding && workspaceId ? (rows[0]?.grantId ?? null) : null,
+            category: 'system',
+            action: resultAction,
+            outcome: 'succeeded',
+            severity: 'info',
+            resource,
+            summary: `All credential holders stopped (${count} stopped, 0 remaining).`,
+          })
+    );
+  }
+  return true;
+}
+
+/** The last Worker mark remains recoverable until its due result commits. */
+function recordHolderEndInTx(
+  ctx: StorageWriteContext,
+  owner: VaultOwnerScopeTarget,
+  use: VaultUseRecord,
+  endedAt: string,
+  proof: string,
+  scope: WithdrawalScope | null,
+  measuring?: string
+) {
+  if (scope && useIdentity(use) !== scope.identity)
+    refuse('recovery_required', 'withdrawal-use-changed');
+  const result = ctx.tx.run(
+    `UPDATE vault_use_records SET holder_ended_at=?, holder_end_proof=? WHERE use_id=? AND ${OPEN_HOLDER_SQL}`,
+    endedAt,
+    proof,
+    use.useId
+  );
+  if (result.changes !== 1) refuse('recovery_required', 'worker-end-unrecorded');
+  if (
+    !scope ||
+    use.holderKind !== 'worker' ||
+    !use.stopRequestedAt ||
+    owner.ownerScope === 'server'
+  )
+    return;
+  const binding = `vault-use:${use.useId}`;
+  const whole = `vault-reference:${use.vaultReferenceId}`;
+  // An ordinary revocation changes the reference status, never the scope of an
+  // existing emergency request. A measured answer can outlive its command write.
+  const requestedHere = (resource: string, action: string) =>
+    !!ctx.tx.get(
+      `SELECT 1 FROM audit_events WHERE resource=? AND
+      ((action=? AND outcome='succeeded') OR (action=? AND outcome='unknown'))`,
+      resource,
+      action,
+      resultAction
+    );
+  if (
+    binding !== measuring &&
+    scope.binding !== 'answered' &&
+    (scope.binding === 'requested' ||
+      (owner.ownerScope === 'workspace' && requestedHere(binding, 'vault.binding-revoke')))
+  ) {
+    recordWithdrawalInTx(ctx, owner, binding);
+  }
+  if (
+    whole !== measuring &&
+    (scope.whole || requestedHere(whole, 'vault.secret-emergency-revoke'))
+  ) {
+    recordWithdrawalInTx(ctx, owner, whole);
+  }
+}
+
+/** Consume only a proved use. The last wish and its local Audit event commit together. */
+function settleWorkerEndsInTx(ctx: StorageWriteContext, input: WorkerEnds): boolean[] {
+  if (ctx.dbKey !== ownerDbKey(input)) refuse('invalid_request', 'worker-end-owner', 'authorize');
+  const selected = new Map<string, VaultUseRecord>();
+  const scopes = new Map<string, WithdrawalScope | null>();
+  const ends = new Map<string, ProvedWorkerHolderEnd>();
+  for (const item of input.uses) {
+    const use = readVaultUseInTx(ctx.readTx, item.useId);
+    if (
+      !use ||
+      use.ownerScope !== input.ownerScope ||
+      (input.ownerScope === 'workspace' && use.workspaceId !== input.workspaceId) ||
+      !isOpenWorkerUse(use) ||
+      !use.holderId ||
+      !use.launchId ||
+      (use.holderPlace && use.holderPlace.kind !== 'worker') ||
+      use.stopRequestedAt !== item.stopRequestedAt
+    )
+      continue;
+    scopes.set(item.useId, item.scope);
+    if ('identity' in item) {
+      if (item.identity !== useIdentity(use)) continue;
+      ends.set(item.useId, item);
+    }
+    selected.set(use.useId, use);
+  }
+  if (input.ownerScope === 'workspace') {
+    if (!ctx.nanohostTx) refuse('recovery_required', 'worker-end-host-view', 'execute');
+    const { ends: proved } = workerReleasesInTx(
+      ctx.nanohostTx,
+      [...selected.values()].map((use) => workerEndQuery(use, ctx.generation)),
+      ctx.coreTx
+    );
+    for (const [id, end] of Object.entries(proved)) ends.set(id, end);
+  }
+  const recorded = new Set<string>();
+  // Include proved ordinary siblings before deciding whether the last wish is complete.
+  for (const use of [...selected.values()].sort(
+    (a, b) => Number(!!a.stopRequestedAt) - Number(!!b.stopRequestedAt)
+  )) {
+    const end = ends.get(use.useId);
+    if (!end || (use.holderEndProof != null && use.holderEndProof !== end.proof)) continue;
+    const scope = scopes.get(use.useId) ?? null;
+    const pendingLogins = 'pendingLogins' in input ? input.pendingLogins : undefined;
+    const login =
+      pendingLogins?.length && use.stopRequestedAt
+        ? `vault-reference:${use.vaultReferenceId}`
+        : undefined;
+    recordHolderEndInTx(ctx, input, use, end.endedAt, end.proof, scope, login);
+    if (login && pendingLogins)
+      recordWithdrawalInTx(ctx, input, login, { pendingLogins, incomplete: !scope?.whole });
+    recorded.add(use.useId);
+  }
+  return input.uses.map((item) => recorded.has(item.useId));
+}
+
 const UseStopWishInputSchema = z.discriminatedUnion('action', [
+  externalEndInput,
+  measuredResult,
   z
     .object({
       action: z.literal('mark-use-ids'),
@@ -494,17 +936,6 @@ const UseStopWishInputSchema = z.discriminatedUnion('action', [
       requestedAt: z.string().min(1),
       openLaunchIds: z.array(z.string().min(1)).optional(),
       markUsedAtOrAfter: z.string().min(1).optional(),
-    })
-    .strict(),
-  z
-    .object({
-      action: z.literal('clear-use-ids'),
-      ownerScope: z.enum(['server', 'workspace', 'user']),
-      workspaceId: z.string().min(1).optional(),
-      userId: z.string().min(1).optional(),
-      useIds: z.array(z.string().min(1)).min(1),
-      endedAt: z.string().min(1).optional(),
-      proof: z.string().min(1),
     })
     .strict(),
 ]);
@@ -674,23 +1105,10 @@ const UseMarkDeliveredInputSchema = VaultOwnerTargetSchema.extend({
 const UseMarkHolderEndedInputSchema = z.discriminatedUnion('mode', [
   VaultOwnerTargetSchema.extend({
     mode: z.literal('use-ids'),
+    scopes: z.array(withdrawalScope.nullable()),
     useIds: z.array(z.string().min(1)).min(1),
     endedAt: z.string().min(1),
     proof: z.string().min(1),
-  }).strict(),
-  VaultOwnerTargetSchema.extend({
-    mode: z.literal('launches'),
-    launchIds: z.array(z.string().min(1)).min(1),
-    sandboxIncarnationId: z.string().min(1).optional(),
-    endedAt: z.string().min(1),
-    proof: z.string().min(1),
-  }).strict(),
-  VaultOwnerTargetSchema.extend({
-    mode: z.literal('later-epoch'),
-    hostId: z.string().min(1),
-    receiptStoreId: z.string().min(1),
-    newPhysicalEpoch: z.string().min(1),
-    endedAt: z.string().min(1),
   }).strict(),
   VaultOwnerTargetSchema.extend({
     mode: z.literal('program-place'),
@@ -749,6 +1167,21 @@ const ThreadLoginReadInputSchema = z
   .strict();
 
 const AuditLookupInputSchema = z.discriminatedUnion('kind', [
+  z.strictObject({
+    kind: z.literal('withdrawal-command'),
+    workspaceId: WorkspaceIdSchema.nullable(),
+    userId: UserIdSchema.nullable(),
+    useId: VaultUseIdSchema,
+    grantId: VaultGrantIdSchema.nullable(),
+    referenceId: z.string().min(1),
+  }),
+  z.strictObject({
+    kind: z.literal('binding-result'),
+    userId: UserIdSchema,
+    workspaceId: WorkspaceIdSchema,
+    useId: VaultUseIdSchema,
+    grantId: VaultGrantIdSchema,
+  }),
   z
     .object({
       kind: z.literal('binding-revocation'),
@@ -4581,12 +5014,7 @@ const vaultOperations = {
     families: ['core', 'workspace', 'user'],
     validateInput: (payload: unknown): z.infer<typeof UseMarkHolderEndedInputSchema> => {
       const parsed = UseMarkHolderEndedInputSchema.parse(payload);
-      if (
-        (parsed.mode === 'use-ids' ||
-          parsed.mode === 'launches' ||
-          parsed.mode === 'program-session') &&
-        parseHolderEndProof(parsed.proof) === null
-      ) {
+      if ('proof' in parsed && parseHolderEndProof(parsed.proof) === null) {
         refuse('invalid_request', 'holder-end-proof-unknown', 'validate');
       }
       return parsed;
@@ -4614,110 +5042,25 @@ const vaultOperations = {
     ): MarkVaultHolderEndedResult => {
       // Never clears `stop_requested_at`: the record preserves both the wish and the proved end.
       const ownerKey = ownerDbKey(payload);
-      const endedStopWishUses: EndedStopWishUseSummary[] = [];
-      const markRowEnded = (useId: string, proof: string): number => {
-        const openStopWish = ctx.tx.get<{
-          readonly use_id: string;
-          readonly vault_reference_id: string;
-          readonly owner_scope: 'server' | 'workspace' | 'user';
-          readonly workspace_id: string | null;
-          readonly launch_id: string | null;
-        }>(
-          `SELECT use_id, vault_reference_id, owner_scope, workspace_id, launch_id
-           FROM vault_use_records
-           WHERE use_id = ? AND ${OPEN_HOLDER_SQL} AND stop_requested_at IS NOT NULL`,
-          useId
-        );
-        const res = ctx.tx.run(
-          `UPDATE vault_use_records
-           SET holder_ended_at = COALESCE(holder_ended_at, ?),
-               holder_end_proof = COALESCE(holder_end_proof, ?)
-           WHERE use_id = ? AND ${OPEN_HOLDER_SQL}`,
-          payload.endedAt,
-          proof,
-          useId
-        );
-        if (res.changes > 0 && openStopWish) {
-          endedStopWishUses.push({
-            useId: openStopWish.use_id,
-            vaultReferenceId: openStopWish.vault_reference_id,
-            ownerScope: openStopWish.owner_scope,
-            workspaceId: openStopWish.workspace_id,
-            userId: payload.ownerScope === 'user' ? (payload.userId ?? null) : null,
-            launchId: openStopWish.launch_id,
-          });
-        }
-        return res.changes;
+      const markRowEnded = (useId: string, proof: string, scope: WithdrawalScope | null = null) => {
+        const use = readVaultUseInTx(ctx.readTx, useId);
+        if (!use || !isHolderOpenHere(use)) return 0;
+        if (
+          isOpenWorkerUse(use) &&
+          use.stopRequestedAt &&
+          payload.ownerScope !== 'server' &&
+          !scope
+        )
+          refuse('recovery_required', 'withdrawal-declaration-changed');
+        recordHolderEndInTx(ctx, payload, use, payload.endedAt, proof, scope);
+        return 1;
       };
       if (payload.mode === 'use-ids') {
         let endedCount = 0;
-        for (const useId of [...new Set(payload.useIds)]) {
-          endedCount += markRowEnded(useId, payload.proof);
+        for (const [i, useId] of payload.useIds.entries()) {
+          endedCount += markRowEnded(useId, payload.proof, payload.scopes[i]);
         }
-        return { ownerKey, endedCount, endedStopWishUses };
-      }
-      if (payload.mode === 'launches') {
-        let endedCount = 0;
-        for (const launchId of [...new Set(payload.launchIds)]) {
-          const rows = ctx.tx.all<{
-            readonly use_id: string;
-            readonly holder_place_json: string | null;
-          }>(
-            `SELECT use_id, holder_place_json FROM vault_use_records
-             WHERE launch_id = ? AND ${OPEN_HOLDER_SQL}`,
-            launchId
-          );
-          for (const row of rows) {
-            if (payload.sandboxIncarnationId && row.holder_place_json) {
-              try {
-                const place = VaultHolderPlaceSchema.parse(JSON.parse(row.holder_place_json));
-                if (
-                  place.kind === 'worker' &&
-                  place.sandboxIncarnationId !== payload.sandboxIncarnationId
-                ) {
-                  continue;
-                }
-              } catch {
-                // Unparseable place does not block release proof for the matching launch.
-              }
-            }
-            endedCount += markRowEnded(row.use_id, payload.proof);
-          }
-        }
-        return { ownerKey, endedCount, endedStopWishUses };
-      }
-      if (payload.mode === 'later-epoch') {
-        // Later Epoch proves end ONLY for open Worker holders on the SAME hostId AND receiptStoreId
-        // with a different physicalEpoch (`A-VLT-10`).
-        const rows = ctx.tx.all<{
-          readonly use_id: string;
-          readonly holder_place_json: string | null;
-        }>(
-          `SELECT use_id, holder_place_json FROM vault_use_records
-           WHERE outcome = 'succeeded'
-             AND holder_kind = 'worker'
-             AND ${OPEN_HOLDER_SQL}
-             AND holder_place_json IS NOT NULL`
-        );
-        let endedCount = 0;
-        for (const row of rows) {
-          if (!row.holder_place_json) continue;
-          let place: VaultHolderPlace;
-          try {
-            place = VaultHolderPlaceSchema.parse(JSON.parse(row.holder_place_json));
-          } catch {
-            continue;
-          }
-          if (
-            place.kind === 'worker' &&
-            place.hostId === payload.hostId &&
-            place.receiptStoreId === payload.receiptStoreId &&
-            place.physicalEpoch !== payload.newPhysicalEpoch
-          ) {
-            endedCount += markRowEnded(row.use_id, 'later-epoch');
-          }
-        }
-        return { ownerKey, endedCount, endedStopWishUses };
+        return { ownerKey, endedCount };
       }
       if (payload.mode === 'program-session') {
         const rows = ctx.tx.all<{ readonly use_id: string }>(
@@ -4733,7 +5076,7 @@ const vaultOperations = {
         for (const row of rows) {
           endedCount += markRowEnded(row.use_id, payload.proof);
         }
-        return { ownerKey, endedCount, endedStopWishUses };
+        return { ownerKey, endedCount };
       }
       // mode === 'program-place'
       const rows = ctx.tx.all<{
@@ -4759,7 +5102,7 @@ const vaultOperations = {
           endedCount += markRowEnded(row.use_id, 'place');
         }
       }
-      return { ownerKey, endedCount, endedStopWishUses };
+      return { ownerKey, endedCount };
     },
   },
 
@@ -5210,6 +5553,26 @@ const vaultOperations = {
     },
   },
 
+  settleWorkerEnds: {
+    kind: 'write',
+    op: 'vault.use.settle-worker-ends',
+    readsCore: true,
+    families: ['workspace'],
+    whileArchiving: true,
+    readsNanoHost: true,
+    validateInput: (payload: unknown) => workspaceEndInput.parse(payload),
+    bindSubject: (input: z.infer<typeof workspaceEndInput>) => ownerDbKey(input),
+    authorize: (ctx: StorageReadContext, input: z.infer<typeof workspaceEndInput>) => {
+      assertTargetMatchesOwner(ctx, input);
+      return { allowed: true as const, grant: null };
+    },
+    validateOutput: (value: unknown) => z.array(z.boolean()).parse(value),
+    answer: ANSWERS_NO_RECORD,
+    receipt: { mode: 'none' },
+    handler: (ctx: StorageWriteContext, input: z.infer<typeof workspaceEndInput>) =>
+      settleWorkerEndsInTx(ctx, input),
+  },
+
   useStopWish: {
     kind: 'write',
     op: 'vault.use.stop-wish',
@@ -5225,6 +5588,38 @@ const vaultOperations = {
     answer: ANSWERS_NO_RECORD,
     receipt: { mode: 'none' },
     handler: (ctx: StorageWriteContext, payload: z.infer<typeof UseStopWishInputSchema>) => {
+      if (payload.action === 'measure') {
+        const resource = payload.event.resource ?? '';
+        let closedMark = false;
+        // The local result cannot survive refusal of its last end. A personal
+        // binding instead has an ordered consumer result and separate User end.
+        if (payload.event.outcome === 'succeeded' && !payload.personalBinding) {
+          for (const entry of payload.proved) {
+            const use = readVaultUseInTx(ctx.readTx, entry.useId);
+            if (!use || !isOpenWorkerUse(use)) continue;
+            if (
+              useIdentity(use) !== entry.identity ||
+              (resource !== `vault-use:${use.useId}` &&
+                resource !== `vault-reference:${use.vaultReferenceId}`)
+            )
+              refuse('recovery_required', 'withdrawal-measurement-changed');
+            if (use.stopRequestedAt) closedMark = true;
+            recordHolderEndInTx(
+              ctx,
+              payload,
+              use,
+              entry.endedAt,
+              entry.proof,
+              entry.scope,
+              resource
+            );
+          }
+        }
+        return (
+          recordWithdrawalInTx(ctx, payload, resource, { measured: payload, closedMark }) === true
+        );
+      }
+      if (payload.action === 'settle-workers') return settleWorkerEndsInTx(ctx, payload);
       if (payload.action === 'mark-use-ids') {
         let markedCount = 0;
         for (const useId of [...new Set(payload.useIds)]) {
@@ -5248,25 +5643,6 @@ const vaultOperations = {
         });
         return { markedCount };
       }
-      // Preserves `stop_requested_at`: settling a proved stop requires an explicit positive proof.
-      const uniqueUseIds = [...new Set(payload.useIds)];
-      const endedAt = payload.endedAt ?? new Date().toISOString();
-      const proof = payload.proof;
-      if (parseHolderEndProof(proof) === null) {
-        refuse('invalid_request', 'holder-end-proof-unknown', 'validate');
-      }
-      const updated = ctx.tx.run(
-        `UPDATE vault_use_records
-         SET holder_ended_at = COALESCE(holder_ended_at, ?),
-             holder_end_proof = COALESCE(holder_end_proof, ?)
-         WHERE stop_requested_at IS NOT NULL
-           AND ${OPEN_HOLDER_SQL}
-           AND use_id IN (SELECT value FROM json_each(?))`,
-        endedAt,
-        proof,
-        JSON.stringify(uniqueUseIds)
-      );
-      return { clearedCount: updated.changes };
     },
   },
 
@@ -5420,17 +5796,59 @@ const vaultOperations = {
   auditLookup: {
     kind: 'read',
     op: 'vault.audit.lookup',
-    families: ['core', 'workspace'],
+    families: ['core', 'workspace', 'user'],
     validateInput: (payload: unknown): z.infer<typeof AuditLookupInputSchema> =>
       AuditLookupInputSchema.parse(payload),
     bindSubject: (payload: z.infer<typeof AuditLookupInputSchema>) =>
-      payload.kind === 'issued-grant-id' ? (payload.dbKey ?? 'core') : 'core',
+      payload.kind === 'binding-result'
+        ? ownerDbKey({ ownerScope: 'user', userId: payload.userId })
+        : payload.kind === 'issued-grant-id'
+          ? (payload.dbKey ?? 'core')
+          : 'core',
     authorize: () => ({ allowed: true as const, grant: null }),
     validateOutput: (value: unknown) => value as boolean | string | null,
     handler: (
       ctx: StorageReadContext,
       payload: z.infer<typeof AuditLookupInputSchema>
     ): boolean | string | null => {
+      if (payload.kind === 'binding-result') {
+        const use = readVaultUseInTx(ctx.tx, payload.useId);
+        if (
+          ctx.dbKey !== ownerDbKey({ ownerScope: 'user', userId: payload.userId }) ||
+          use?.ownerScope !== 'user' ||
+          use.grantId !== payload.grantId ||
+          use.consumerWorkspaceId !== payload.workspaceId
+        )
+          refuse('recovery_required', 'withdrawal-binding-owner');
+        return hasResult(ctx.tx, `vault-use:${payload.useId}`);
+      }
+      if (ctx.dbKey.startsWith('user:')) refuse('invalid_request', 'withdrawal-result-only');
+      if (payload.kind === 'withdrawal-command') {
+        if (ctx.dbKey !== 'core') refuse('invalid_request', 'withdrawal-command-owner');
+        const binding =
+          !!payload.workspaceId &&
+          !!payload.grantId &&
+          !!ctx.tx.get(
+            `SELECT 1 FROM audit_events WHERE workspace_id=? AND vault_grant_id=?
+           AND action='vault.binding-revoke' AND outcome='succeeded' AND resource=?`,
+            payload.workspaceId,
+            payload.grantId,
+            `vault-use:${payload.useId}`
+          );
+        const whole =
+          !!payload.userId &&
+          ctx.tx
+            .all(
+              `SELECT * FROM audit_events WHERE action='vault.user-secret-emergency-revoke'
+           AND outcome='succeeded' AND resource=?`,
+              `vault-reference:${payload.referenceId}`
+            )
+            .some((row) => {
+              const subject = auditEventFromRow(row).subject;
+              return subject?.kind === 'user' && subject.id === payload.userId;
+            });
+        return binding ? (whole ? 'both' : 'binding') : whole ? 'whole' : 'none';
+      }
       if (payload.kind === 'binding-revocation') {
         const rows = ctx.tx.all<Record<string, unknown>>(
           `SELECT * FROM audit_events
@@ -7467,19 +7885,88 @@ export async function markVaultUseDeliveredOffMain(
   return value;
 }
 
-export interface EndedStopWishUseSummary {
-  readonly useId: string;
-  readonly vaultReferenceId: string;
-  readonly ownerScope: 'server' | 'workspace' | 'user';
-  readonly workspaceId: string | null;
-  readonly userId: string | null;
-  readonly launchId: string | null;
-}
-
 export interface MarkVaultHolderEndedResult {
   readonly ownerKey: string;
   readonly endedCount: number;
-  readonly endedStopWishUses: readonly EndedStopWishUseSummary[];
+}
+
+// A personal binding can have its result in the consumer Workspace or the User
+// store. Order the other-store read and the write together for each affected use.
+// Reserve the full set before waiting. No Host wait is inside this order.
+const bindingWrites = new WeakMap<CoreStorageClient, Map<string, Promise<void>>>();
+
+async function withBindingResults<T>(
+  dataRoot: string,
+  useIds: readonly string[],
+  decide: () => Promise<T>
+): Promise<T> {
+  if (!useIds.length) return decide();
+  const client = getCoreStorageClient(dataRoot);
+  const writes = bindingWrites.get(client) ?? new Map<string, Promise<void>>();
+  bindingWrites.set(client, writes);
+  const preceding = useIds.map((id) => writes.get(id));
+  const { promise, resolve } = Promise.withResolvers<void>();
+  for (const id of useIds) writes.set(id, promise);
+  try {
+    await Promise.all(preceding);
+    return await decide();
+  } finally {
+    resolve();
+    for (const id of useIds) if (writes.get(id) === promise) writes.delete(id);
+  }
+}
+
+/** Resolve the original request before any path consumes its mark. A binding
+ * result can be in the consumer Workspace even after ordinary revocation. */
+async function withdrawalOf(
+  dataRoot: string,
+  owner: VaultOwnerScopeTarget,
+  use: VaultUseRecord
+): Promise<WithdrawalScope | null> {
+  if (owner.ownerScope === 'server' || !isOpenWorkerUse(use) || !use.stopRequestedAt) return null;
+  const identity = useIdentity(use);
+  if (use.injectionPath === 'runtime-token') return { identity, binding: 'none', whole: true };
+  const workspaceId = use.consumerWorkspaceId ?? use.workspaceId;
+  const command = await getCoreStorageClient(dataRoot).read(
+    coreTarget(dataRoot),
+    vaultOps.auditLookup,
+    {
+      kind: 'withdrawal-command',
+      workspaceId,
+      userId: owner.userId ?? null,
+      useId: use.useId,
+      grantId: use.grantId,
+      referenceId: use.vaultReferenceId,
+    }
+  );
+  if (command !== 'none' && command !== 'both' && command !== 'binding' && command !== 'whole')
+    refuse('recovery_required', 'withdrawal-command');
+  const whole = command === 'whole' || command === 'both';
+  let binding: WithdrawalScope['binding'] =
+    command === 'binding' || command === 'both' ? 'requested' : 'none';
+  if (
+    owner.ownerScope === 'user' &&
+    workspaceId &&
+    use.grantId &&
+    (binding === 'requested' || !whole) &&
+    (use.injectionPath === 'runtime-env' || use.injectionPath === 'runtime-file')
+  ) {
+    const events = await listWorkspaceAuditEvents(dataRoot, workspaceId, CORE_CALLER);
+    for (const event of events) {
+      if (
+        event.action !== resultAction ||
+        event.resource !== `vault-use:${use.useId}` ||
+        event.vaultGrantId !== use.grantId
+      )
+        continue;
+      if (event.outcome === 'succeeded') {
+        binding = 'answered';
+        break;
+      }
+      if (event.outcome === 'unknown') binding = 'requested';
+    }
+  }
+  return { identity, binding, whole };
 }
 
 /** Records a proved or declared holder end without clearing `stop_requested_at`. */
@@ -7494,69 +7981,42 @@ export async function markVaultHolderEndedOffMain(
         readonly proof: VaultHolderEndProof;
       }
     | {
-        readonly mode: 'launches';
-        readonly launchIds: readonly string[];
-        readonly sandboxIncarnationId?: string;
-        readonly endedAt?: string;
-        readonly proof: VaultHolderEndProof;
-      }
-    | {
-        readonly mode: 'later-epoch';
-        readonly hostId: string;
-        readonly receiptStoreId: string;
-        readonly newPhysicalEpoch: string;
-        readonly endedAt?: string;
-      }
-    | {
         readonly mode: 'program-place';
         readonly currentPlace: z.infer<typeof ProgramHolderPlaceSchema>;
         readonly endedAt?: string;
       }
 ): Promise<MarkVaultHolderEndedResult> {
-  const target = await resolveVaultTarget(dataRoot, owner, 'write');
-  const base = {
-    ownerScope: owner.ownerScope,
-    ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
-    ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
-    endedAt: input.endedAt ?? new Date().toISOString(),
-  };
-  const payload =
-    input.mode === 'use-ids'
-      ? {
-          ...base,
-          mode: 'use-ids' as const,
-          useIds: [...input.useIds],
-          proof: encodeHolderEndProof(input.proof),
-        }
-      : input.mode === 'launches'
+  const bindings = owner.ownerScope === 'user' && input.mode === 'use-ids' ? input.useIds : [];
+  return withBindingResults(dataRoot, bindings, async () => {
+    const target = await resolveVaultTarget(dataRoot, owner, 'write');
+    const base = {
+      ownerScope: owner.ownerScope,
+      ...(owner.workspaceId !== undefined ? { workspaceId: owner.workspaceId } : {}),
+      ...(owner.userId !== undefined ? { userId: owner.userId } : {}),
+      endedAt: input.endedAt ?? new Date().toISOString(),
+    };
+    const payload =
+      input.mode === 'use-ids'
         ? {
             ...base,
-            mode: 'launches' as const,
-            launchIds: [...input.launchIds],
-            ...(input.sandboxIncarnationId !== undefined
-              ? { sandboxIncarnationId: input.sandboxIncarnationId }
-              : {}),
+            mode: input.mode,
+            scopes: await Promise.all(
+              input.useIds.map(async (id) => {
+                const use = await getVaultUseRecordOffMain(dataRoot, owner, id);
+                return use ? withdrawalOf(dataRoot, owner, use) : null;
+              })
+            ),
+            useIds: [...input.useIds],
             proof: encodeHolderEndProof(input.proof),
           }
-        : input.mode === 'later-epoch'
-          ? {
-              ...base,
-              mode: 'later-epoch' as const,
-              hostId: input.hostId,
-              receiptStoreId: input.receiptStoreId,
-              newPhysicalEpoch: input.newPhysicalEpoch,
-            }
-          : {
-              ...base,
-              mode: 'program-place' as const,
-              currentPlace: input.currentPlace,
-            };
-  const { value } = await getCoreStorageClient(dataRoot).write(
-    target,
-    vaultOps.useMarkHolderEnded,
-    payload
-  );
-  return value;
+        : { ...base, mode: input.mode, currentPlace: input.currentPlace };
+    const { value } = await getCoreStorageClient(dataRoot).write(
+      target,
+      vaultOps.useMarkHolderEnded,
+      payload
+    );
+    return value;
+  });
 }
 
 export async function getVaultUseRecordOffMain(
@@ -7616,31 +8076,201 @@ export async function markReferenceStopRequestedOffMain(
   return value as { readonly markedCount: number };
 }
 
-/**
- * Records proved holder end on exact stop-requested `use_id` rows in one owner database without
- * clearing `stop_requested_at`. Requires an explicit positive end proof.
- */
-export async function clearStopRequestedUsesOffMain(
+/** Recheck the exact affected uses before the measured answer. A stop-wish scan
+ * finds launches to stop. It is never the inventory that decides this result. */
+export async function recordWithdrawalOffMain(
   dataRoot: string,
   owner: VaultOwnerScopeTarget,
-  useIds: readonly string[],
-  options: {
-    readonly endedAt?: string;
-    readonly proof: VaultHolderEndProof;
-  }
-): Promise<{ readonly clearedCount: number }> {
-  if (useIds.length === 0) return { clearedCount: 0 };
+  event: PreparedAuditEvent,
+  newQuarantine = false,
+  pendingLogins?: PreparedAuditEvent[],
+  inheritedAttempts?: string[]
+) {
+  const resource = event.resource!;
+  const client = getCoreStorageClient(dataRoot);
   const target = await resolveVaultTarget(dataRoot, owner, 'write');
-  const { value } = await getCoreStorageClient(dataRoot).write(target, vaultOps.useStopWish, {
-    action: 'clear-use-ids',
-    ownerScope: owner.ownerScope,
-    ...(owner.workspaceId ? { workspaceId: owner.workspaceId } : {}),
-    ...(owner.userId ? { userId: owner.userId } : {}),
-    useIds: [...new Set(useIds)],
-    ...(options.endedAt ? { endedAt: options.endedAt } : {}),
-    proof: encodeHolderEndProof(options.proof),
+  const proved: z.infer<typeof measuredResult>['proved'] = [];
+  let personalBinding = false;
+  let uses: VaultUseRecord[] = [];
+  let result = event;
+  const incomplete = (error: unknown) => {
+    logRedactedErrorCause('vault.withdrawal_inspection_incomplete', error);
+    result = {
+      ...event,
+      outcome: 'unknown',
+      severity: 'warning',
+      summary: 'Credential holders may remain after emergency withdrawal.',
+    };
+  };
+  if (event.outcome === 'succeeded' && !event.vaultGrantId) {
+    try {
+      uses = (await openWorkerUsesOffMain(dataRoot, owner)).filter(
+        (use) => resource === `vault-reference:${use.vaultReferenceId}`
+      );
+    } catch (error) {
+      incomplete(error);
+    }
+  }
+  const bindings = event.vaultGrantId
+    ? [resource.slice('vault-use:'.length)]
+    : owner.ownerScope === 'user'
+      ? uses.map((use) => use.useId)
+      : [];
+  return withBindingResults(dataRoot, bindings, async () => {
+    if (result.outcome === 'succeeded') {
+      try {
+        if (event.vaultGrantId && owner.workspaceId) {
+          const useId = resource.slice('vault-use:'.length);
+          const grant = await getVaultGrantOffMain(dataRoot, owner, event.vaultGrantId);
+          if (!grant) refuse('recovery_required', 'withdrawal-grant');
+          const supplier: VaultOwnerScopeTarget = grant.referenceUserId
+            ? { ownerScope: 'user', userId: grant.referenceUserId }
+            : owner;
+          const use = await getVaultUseRecordOffMain(dataRoot, supplier, useId);
+          if (
+            !use ||
+            use.grantId !== grant.grantId ||
+            use.vaultReferenceId !== grant.vaultReferenceId ||
+            (use.consumerWorkspaceId ?? use.workspaceId) !== owner.workspaceId
+          )
+            refuse('recovery_required', 'withdrawal-use');
+          if (grant.referenceUserId) {
+            const home = await resolveVaultTarget(dataRoot, supplier, 'read');
+            const covered = await client.read(home, vaultOps.auditLookup, {
+              kind: 'binding-result',
+              userId: grant.referenceUserId,
+              useId,
+              grantId: grant.grantId,
+              workspaceId: owner.workspaceId,
+            });
+            if (covered === true) return;
+            if (covered !== false) refuse('recovery_required', 'withdrawal-binding-result');
+            personalBinding = true;
+          }
+          uses = isOpenWorkerUse(use) ? [use] : [];
+        }
+        const ends = await readWorkerHolderEndProofsOffMain(
+          dataRoot,
+          uses.map((use) => workerEndQuery(use))
+        );
+        for (const use of uses) {
+          const end = ends.get(use.useId);
+          if (!end) refuse('recovery_required', 'withdrawal-unproved');
+          if (!personalBinding)
+            proved.push({
+              useId: use.useId,
+              identity: useIdentity(use),
+              scope: await withdrawalOf(dataRoot, owner, use),
+              ...end,
+            });
+        }
+      } catch (error) {
+        incomplete(error);
+      }
+    }
+    const { value } = await client.write(target, vaultOps.useStopWish, {
+      ...owner,
+      action: 'measure',
+      inheritedAttempts,
+      event: result,
+      pendingLogins,
+      newQuarantine,
+      proved,
+      personalBinding,
+    });
+    return value === true;
   });
-  return value as { readonly clearedCount: number };
+}
+
+/** Record only the selected uses. A lost reply must be checked against this owner before retry. */
+export async function commitWorkerEndsOffMain(
+  dataRoot: string,
+  owner: VaultOwnerScopeTarget,
+  uses: readonly VaultUseRecord[],
+  mayReport = false,
+  pendingLogins?: PreparedAuditEvent[]
+): Promise<string[]> {
+  if (!uses.length) return [];
+  const bindings = owner.ownerScope === 'user' ? uses.map((use) => use.useId) : [];
+  return withBindingResults(dataRoot, bindings, async () => {
+    const target = await resolveVaultTarget(dataRoot, owner, 'read');
+    const client = getCoreStorageClient(dataRoot);
+    const selection = await Promise.all(
+      uses.map(async (use) => ({
+        useId: use.useId,
+        stopRequestedAt: use.stopRequestedAt,
+        scope: mayReport ? await withdrawalOf(dataRoot, owner, use) : null,
+      }))
+    );
+    const write = async () => {
+      if (owner.ownerScope === 'workspace' && owner.workspaceId) {
+        const { value } = await client.write(target, vaultOps.settleWorkerEnds, {
+          ownerScope: 'workspace',
+          workspaceId: owner.workspaceId,
+          uses: selection,
+        });
+        return selection.filter((_, index) => value[index]).map((item) => item.useId);
+      }
+      if (owner.ownerScope === 'workspace') return [];
+      const proved = await readWorkerHolderEndProofsOffMain(
+        dataRoot,
+        uses.map((use) => workerEndQuery(use))
+      );
+      const entries: z.infer<typeof externalEndInput>['uses'] = [];
+      for (const [index, use] of uses.entries()) {
+        const end = proved.get(use.useId);
+        if (!end) continue;
+        entries.push({ ...selection[index]!, identity: useIdentity(use), ...end });
+      }
+      if (!entries.length) return [];
+      const { value } = await client.write(target, vaultOps.useStopWish, {
+        action: 'settle-workers',
+        pendingLogins,
+        ownerScope: owner.ownerScope,
+        userId: owner.userId ?? undefined,
+        uses: entries,
+      });
+      const decisions = z.array(z.boolean()).length(entries.length).parse(value);
+      return entries.filter((_, index) => decisions[index]).map((item) => item.useId);
+    };
+    return decidedWrite(write, async () => {
+      const ended: string[] = [];
+      for (const use of uses) {
+        const row = await client.read(target, vaultOps.useGet, {
+          dbKey: target.dbKey,
+          useId: use.useId,
+        });
+        if (
+          !row ||
+          row.launchId !== use.launchId ||
+          row.holderId !== use.holderId ||
+          !isDeepStrictEqual(row.holderPlace, use.holderPlace) ||
+          row.stopRequestedAt !== use.stopRequestedAt ||
+          row.vaultReferenceId !== use.vaultReferenceId ||
+          !row.holderEndedAt ||
+          (row.holderEndProof !== 'release' && row.holderEndProof !== 'later-epoch')
+        )
+          return null;
+        ended.push(row.useId);
+      }
+      return ended;
+    });
+  });
+}
+
+export async function openWorkerUsesOffMain(
+  dataRoot: string,
+  owner: VaultOwnerScopeTarget
+): Promise<VaultUseRecord[]> {
+  const target = await resolveVaultTarget(dataRoot, owner, 'read');
+  const rows = await getCoreStorageClient(dataRoot).read(target, vaultOps.useList, {
+    dbKey: target.dbKey,
+    holderKind: 'worker',
+    outcome: 'succeeded',
+  });
+  return rows
+    .filter(isOpenWorkerUse)
+    .map((row) => (owner.userId ? { ...row, userId: owner.userId } : row));
 }
 
 /** Store whose open emergency stop wishes could not be read during a scan. */
@@ -7651,20 +8281,21 @@ export interface UnreadStopWishStore {
 }
 
 /** Lists every open stop wish (`stop_requested_at IS NOT NULL AND holder_ended_at IS NULL`) across Core, Workspaces, and existing User DBs. */
-export async function listOpenStopRequestedUsesOffMain(dataRoot: string): Promise<{
+export async function listOpenStopRequestedUsesOffMain(
+  dataRoot: string,
+  includeOrdinary = false
+): Promise<{
   readonly uses: readonly VaultUseRecord[];
   readonly unread: readonly UnreadStopWishStore[];
 }> {
+  const read = (owner: VaultOwnerScopeTarget) =>
+    includeOrdinary
+      ? openWorkerUsesOffMain(dataRoot, owner)
+      : listVaultUseRecordsOffMain(dataRoot, owner, { openStopWishOnly: true });
   const uses: VaultUseRecord[] = [];
   const unread: UnreadStopWishStore[] = [];
   try {
-    uses.push(
-      ...(await listVaultUseRecordsOffMain(
-        dataRoot,
-        { ownerScope: 'server' },
-        { openStopWishOnly: true }
-      ))
-    );
+    uses.push(...(await read({ ownerScope: 'server' })));
   } catch (error) {
     unread.push({ storeKey: 'server', workspaceId: null, error });
   }
@@ -7674,26 +8305,14 @@ export async function listOpenStopRequestedUsesOffMain(dataRoot: string): Promis
       // Archived Workspaces cannot hold open Sandboxes and stay closed/clean at rest after boot migration.
       if (lifecycleState === 'archived') continue;
       try {
-        uses.push(
-          ...(await listVaultUseRecordsOffMain(
-            dataRoot,
-            { ownerScope: 'workspace', workspaceId },
-            { openStopWishOnly: true }
-          ))
-        );
+        uses.push(...(await read({ ownerScope: 'workspace', workspaceId })));
       } catch (error) {
         unread.push({ storeKey: `workspace:${workspaceId}`, workspaceId, error });
       }
     }
     for (const userId of homes.userIds) {
       try {
-        uses.push(
-          ...(await listVaultUseRecordsOffMain(
-            dataRoot,
-            { ownerScope: 'user', userId },
-            { openStopWishOnly: true }
-          ))
-        );
+        uses.push(...(await read({ ownerScope: 'user', userId })));
       } catch (error) {
         unread.push({ storeKey: `user:${userId}`, workspaceId: null, error });
       }
@@ -7735,12 +8354,6 @@ export async function hasOpenStopRequestForLaunchOffMain(
     { launchId: input.launchId, openStopWishOnly: true }
   );
   return coreUses.length > 0;
-}
-
-function isUnreconciledWorkerHolderUse(row: VaultUseRecord): boolean {
-  if (row.outcome !== 'succeeded') return false;
-  if (row.holderEndedAt != null || row.holderEndProof != null) return false;
-  return row.holderKind === 'worker';
 }
 
 /** Uses stay with the item, including after consent ends. A Workspace can see only its own deliveries. */
@@ -7804,80 +8417,20 @@ export async function listVaultUseRecordsOffMain(
       ? rawRows.map((row) => ({ ...row, userId: owner.userId }))
       : rawRows;
 
-  // Reconcile missed proved Worker holder ends on normal reads from retained NanoHost release
-  // or later-epoch proofs (e.g. interruption between complete-stop and Vault write). Stop-wish
-  // scans (`openStopWishOnly`) settle through `settleProvedStopWishesOffMain` with delayed audit.
+  // A normal read repairs ordinary releases without consuming an emergency stop request.
   if (!filter?.openStopWishOnly) {
-    const candidates = rows.filter(
-      (row) => row.stopRequestedAt == null && isUnreconciledWorkerHolderUse(row)
-    );
-    if (candidates.length > 0) {
-      const queries: WorkerHolderEndProofQuery[] = candidates.map((row) => {
-        const place = row.holderPlace?.kind === 'worker' ? row.holderPlace : null;
-        return {
-          key: row.useId,
-          launchId: row.launchId ?? null,
-          sandboxIncarnationId: place?.sandboxIncarnationId ?? null,
-          hostId: place?.hostId ?? null,
-          receiptStoreId: place?.receiptStoreId ?? null,
-          physicalEpoch: place?.physicalEpoch ?? null,
-        };
-      });
-      let proved: ReadonlyMap<
-        string,
-        { readonly proof: 'release' | 'later-epoch'; readonly endedAt: string }
-      > = new Map();
-      try {
-        proved = await readWorkerHolderEndProofsOffMain(dataRoot, queries);
-      } catch {
-        return rows;
-      }
-      if (proved.size > 0) {
-        const grouped = new Map<
-          string,
-          {
-            readonly proof: 'release' | 'later-epoch';
-            readonly endedAt: string;
-            readonly useIds: string[];
-          }
-        >();
-        for (const [useId, end] of proved) {
-          const groupKey = `${end.proof}\0${end.endedAt}`;
-          let entry = grouped.get(groupKey);
-          if (!entry) {
-            entry = { proof: end.proof, endedAt: end.endedAt, useIds: [] };
-            grouped.set(groupKey, entry);
-          }
-          entry.useIds.push(useId);
-        }
-        const persisted = new Map<
-          string,
-          { readonly proof: 'release' | 'later-epoch'; readonly endedAt: string }
-        >();
-        for (const { proof, endedAt, useIds } of grouped.values()) {
-          try {
-            await markVaultHolderEndedOffMain(dataRoot, owner, {
-              mode: 'use-ids',
-              useIds,
-              endedAt,
-              proof: { kind: proof },
-            });
-            for (const useId of useIds) persisted.set(useId, { proof, endedAt });
-          } catch {
-            // Read-only or temporarily unavailable owner DB: keep row unclosed rather than diverging from disk.
-          }
-        }
-        if (persisted.size > 0) {
-          const reconciled = rows.map((row) => {
-            const hit = persisted.get(row.useId);
-            return hit ? { ...row, holderEndedAt: hit.endedAt, holderEndProof: hit.proof } : row;
-          });
-          return filter?.openHolderOnly ? reconciled.filter(isHolderOpenHere) : reconciled;
-        }
+    const candidates = rows.filter((use) => use.stopRequestedAt === null && isOpenWorkerUse(use));
+    if (candidates.length) {
+      const ended = await commitWorkerEndsOffMain(dataRoot, owner, candidates).catch(() => []);
+      if (ended.length) {
+        const current = await getCoreStorageClient(dataRoot).read(target, vaultOps.useList, {
+          ...(filter ?? {}),
+          dbKey: target.dbKey,
+        });
+        return owner.userId ? current.map((row) => ({ ...row, userId: owner.userId })) : current;
       }
     }
   }
-
   return rows;
 }
 
