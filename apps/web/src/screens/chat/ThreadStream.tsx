@@ -183,10 +183,10 @@ function focusEntry(turnId: string): boolean {
 }
 
 /** Move keyboard focus to a timeline target and expose it as a temporary stop. */
-function focusTimelineElement(element: HTMLElement, block: ScrollLogicalPosition): boolean {
+function focusTimelineElement(element: HTMLElement, block?: ScrollLogicalPosition): boolean {
   element.tabIndex = -1;
-  element.scrollIntoView?.({ block });
-  element.focus();
+  if (block) element.scrollIntoView?.({ block });
+  element.focus({ preventScroll: !block });
   return document.activeElement === element || element.contains(document.activeElement);
 }
 
@@ -417,7 +417,7 @@ export function ThreadStream({
         ? { kind: 'latest' }
         : (localSettled ?? (uncontrolledCatchUp ? { kind: 'catch-up' } : anchor));
   const windowAnchor = anchorOverride ?? baseAnchor;
-  // The inline narrative shares the board's scroll container. Follow only after a deliberate jump.
+  // The inline narrative opens on the board. TimelineScroll handles entering the conversation.
   const openingBoard = mode === 'goal' && anchor.kind === 'latest' && !localJumped.current;
   const followLatest = !openingBoard && windowAnchor.kind === 'latest';
   const measureOpeningActive = parentOpening ? Boolean(measureOpening) : uncontrolledCatchUp;
@@ -549,7 +549,9 @@ export function ThreadStream({
       const target = entries.item(entries.length - 1);
       if (!target) return;
       pendingTimelineFocus.current = null;
-      focusTimelineElement(target, 'end');
+      // TimelineScroll already moved to the end. Aligning the entry above the board's
+      // bottom padding would scroll back up and immediately leave follow mode.
+      focusTimelineElement(target, mode === 'goal' && timelineOn ? undefined : 'end');
       return;
     }
     const divider = root.querySelector<HTMLElement>('[data-catch-up-divider]');
@@ -2363,6 +2365,7 @@ export function ThreadStream({
           ) : null}
           <TimelineFrame
             windowed={Boolean(windowRuns)}
+            inline={mode === 'goal'}
             topEntryId={shownRuns?.[0]?.id ?? null}
             initiallyFollowing={followLatest && restoredNavigation.current == null}
             pinDivider={

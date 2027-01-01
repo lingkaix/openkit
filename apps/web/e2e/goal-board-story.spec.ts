@@ -832,10 +832,11 @@ test('keeps the accepted result in view when the narrative loads after the decis
   await expect(acceptedHeading).toBeInViewport();
 });
 
-test('a cancelled Goal stays cancelled when the person asks for the same result again', async ({
-  page,
-}) => {
-  stack = await startIsolatedWebStack({ mode: 'server', useSimulator: true, withWorkers: true });
+async function prepareGoal(page: Page, answer?: ModelProvider['answer']) {
+  stack = answer
+    ? await startWorkerWebStack()
+    : await startIsolatedWebStack({ mode: 'server', useSimulator: true, withWorkers: true });
+  if (answer && stack.provider) stack.provider.answer = answer;
   if (!stack.demo) throw new Error('Expected Demo Workspace.');
   const { workspaceId } = stack.demo;
   const operation = ownerOperations(stack);
@@ -861,6 +862,126 @@ test('a cancelled Goal stays cancelled when the person asks for the same result 
       { timeout: 30_000 }
     )
     .toBe(true);
+  return {
+    url: `${stack.webUrl}/w/${workspaceId}/t/${goal.threadId}`,
+    read,
+    operation,
+    address,
+    goalId: goal.goalId,
+  };
+}
+
+async function scrollToGoalEnd(page: Page, gap = 0) {
+  return page.getByRole('main', { name: 'Workspace' }).evaluate(async (pane, gap) => {
+    // Let the page process the scroll to the end before moving back into the follow distance.
+    for (const remaining of [0, gap]) {
+      const top = pane.scrollHeight - pane.clientHeight - remaining;
+      if (pane.scrollTop === top) continue;
+      const settled = new Promise<void>((resolve) => {
+        pane.addEventListener('scrollend', () => resolve(), { once: true });
+      });
+      pane.scrollTo({ top, behavior: 'instant' });
+      await settled;
+      if (remaining === 0) {
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
+        );
+      }
+    }
+    return pane.scrollHeight - pane.clientHeight - pane.scrollTop;
+  }, gap);
+}
+
+for (const change of ['unread marker arrives', 'Mark read bar disappears']) {
+  test(`opens Cancel Goal when the ${change} during the press`, async ({ page }) => {
+    const { url } = await prepareGoal(page);
+    const readStarted = Promise.withResolvers<void>();
+    const read = Promise.withResolvers<void>();
+    const mark = Promise.withResolvers<void>();
+    let cancellations = 0;
+    page.on('request', (request) => {
+      if (request.url().endsWith('/api/app/operations/goal.cancel')) cancellations++;
+    });
+    await page.route(
+      '**/api/app/operations/thread.read-state',
+      async (route) => {
+        readStarted.resolve();
+        await read.promise;
+        await route.continue();
+      },
+      { times: 1 }
+    );
+    await page.route('**/api/app/operations/thread.mark-read', async (route) => {
+      await mark.promise;
+      await route.continue();
+    });
+    try {
+      await page.goto(url);
+      await readStarted.promise;
+      await page
+        .getByRole('textbox', { name: 'Goal cancellation reason' })
+        .fill('The guide has already shipped.');
+      await page.locator('[data-timeline-entry]').first().waitFor();
+      const bar = page.locator('[data-read-dock="bar"]');
+      await expect(bar).toBeVisible();
+      const marker = page.locator('[data-unread="true"]').first();
+      await expect(marker).not.toBeAttached();
+      const gap = await scrollToGoalEnd(page, 30);
+      expect(gap).toBeGreaterThan(0);
+      expect(gap).toBeLessThanOrEqual(48);
+      const button = page.getByRole('button', { name: 'Cancel Goal', exact: true });
+      const box = await button.boundingBox();
+      if (!box) throw new Error('Expected Cancel Goal on the board.');
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      read.resolve();
+      await expect(marker).toBeVisible();
+      if (change === 'Mark read bar disappears') {
+        mark.resolve();
+        await expect(bar).not.toBeAttached();
+      }
+      await page.mouse.up();
+      await expect(page.getByRole('dialog', { name: 'Cancel Goal' })).toBeVisible();
+      expect(cancellations).toBe(0);
+    } finally {
+      read.resolve();
+      mark.resolve();
+    }
+  });
+}
+
+test('follows a new reply at the end of a long Goal conversation', async ({ page }) => {
+  const paragraphs = Array.from(
+    { length: 32 },
+    (_, i) => `Section ${i + 1} of the release guide.`
+  ).join('\n\n');
+  const { url, operation, address, goalId } = await prepareGoal(page, () => ({
+    text: `${paragraphs}\n\nFirst draft complete.`,
+  }));
+  await page.goto(url);
+  const end = page.getByText('First draft complete.', { exact: true });
+  await expect(end).toBeVisible({ timeout: 30_000 });
+  const start = page.getByText('Section 1 of the release guide.', { exact: true });
+  await expect(start).toBeVisible();
+  await scrollToGoalEnd(page);
+  await expect(end).toBeInViewport();
+  await expect(start).not.toBeInViewport();
+  if (!stack?.provider) throw new Error('Expected the Goal model provider.');
+  stack.provider.answer = () => ({ text: `${paragraphs}\n\nRevised draft complete.` });
+  await operation('goal.entry.add', {
+    ...address,
+    goalId,
+    entry: { goalId, cardId: null, cardRevision: null, kind: 'note', body: 'Revise the guide.' },
+  });
+  await expect(page.getByText('Revised draft complete.', { exact: true })).toBeInViewport({
+    timeout: 30_000,
+  });
+});
+
+test('a cancelled Goal stays cancelled when the person asks for the same result again', async ({
+  page,
+}) => {
+  const { url, read } = await prepareGoal(page);
   const attempts: { id: string | undefined; body: string | null }[] = [];
   await page.route('**/api/app/operations/goal.cancel', async (route) => {
     const request = route.request();
@@ -871,7 +992,7 @@ test('a cancelled Goal stays cancelled when the person asks for the same result 
     expect(await response.json()).toHaveProperty('affected');
     await route.abort();
   });
-  await page.goto(`${stack.webUrl}/w/${workspaceId}/t/${goal.threadId}`);
+  await page.goto(url);
   await page
     .getByRole('textbox', { name: 'Goal cancellation reason' })
     .fill('The guide has already shipped.');

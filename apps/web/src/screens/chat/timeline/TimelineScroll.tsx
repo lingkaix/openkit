@@ -171,6 +171,7 @@ export function measureVisibleTextAnchor(
   scroller: HTMLElement,
   saved: VisibleTextAnchor
 ): number | null {
+  if (scroller.hasAttribute('data-reading-above')) return null;
   const entry = scroller.querySelector<HTMLElement>(
     `[data-timeline-entry="${CSS.escape(saved.entryId)}"]`
   );
@@ -195,6 +196,7 @@ function captureVisibleEntry(scroller: HTMLElement, view: ViewBox): VisibleTextA
 
 /** First visible text character, else an entry whose top edge is inside the viewport. */
 export function captureVisibleTextAnchor(scroller: HTMLElement): VisibleTextAnchor | null {
+  if (scroller.hasAttribute('data-reading-above')) return null;
   const view = viewBox(scroller);
   for (const entry of scroller.querySelectorAll<HTMLElement>('[data-timeline-entry]')) {
     if (!overlaps(toBox(entry.getBoundingClientRect()), view)) continue;
@@ -248,6 +250,7 @@ function trackVisibleAnchor(
  */
 export function TimelineScroll({
   topEntryId,
+  inline = false,
   initiallyFollowing,
   canEarlier,
   canLater,
@@ -269,6 +272,8 @@ export function TimelineScroll({
   children,
 }: {
   topEntryId: string | null;
+  /** The conversation shares its scroller with the work above it. */
+  inline?: boolean;
   initiallyFollowing: boolean;
   canEarlier: boolean;
   canLater: boolean;
@@ -304,6 +309,7 @@ export function TimelineScroll({
   const tracking = useRef(false);
   const [following, setFollowing] = useState(initiallyFollowing);
   const followingRef = useRef(initiallyFollowing);
+  const releasePage = useRef<() => void>(() => {});
   const pinnedDivider = useRef(false);
   const pinToken = useRef(pinKey);
   const pinRef = useRef(pinDivider);
@@ -336,7 +342,10 @@ export function TimelineScroll({
   }
 
   function setFollow(next: boolean) {
-    if (next) releaseRestoreLock();
+    if (next) {
+      releaseRestoreLock();
+      releasePage.current();
+    }
     followingRef.current = next;
     setFollowing(next);
     onFollowChange(next);
@@ -358,15 +367,48 @@ export function TimelineScroll({
   // biome-ignore lint/correctness/useExhaustiveDependencies: the scroll listener stays on the scroller and reads the latest follow callback through setFollow.
   useLayoutEffect(() => {
     const scroller = scrollParent(frame.current);
+    const content = frame.current;
+    const page = inline ? content?.closest('main') : null;
     if (!restoreLock.current) scroller.style.overflowAnchor = 'auto';
+    // A short conversation can end while the board is still in view. Keep just enough
+    // height for the current offset so removing a row cannot clamp the page under a press.
+    const previous = page?.style.minHeight;
+    releasePage.current = () => {
+      if (!page || !scroller.hasAttribute('data-reading-above')) return;
+      scroller.removeAttribute('data-reading-above');
+      page.style.minHeight = previous ?? '';
+      if (!restoreLock.current) scroller.style.overflowAnchor = 'auto';
+    };
+    const keepPage = () => {
+      if (!page || !content) return false;
+      if (content.getBoundingClientRect().top <= scroller.getBoundingClientRect().top) {
+        releasePage.current();
+        return false;
+      }
+      scroller.setAttribute('data-reading-above', '');
+      scroller.style.overflowAnchor = 'none';
+      page.style.minHeight = `${Math.ceil(scroller.scrollTop + scroller.clientHeight)}px`;
+      pending.current = null;
+      held.current = null;
+      if (followingRef.current) setFollow(false);
+      return true;
+    };
+    const onPageInteraction = (event: Event) => {
+      if (event.target instanceof Node && !content?.contains(event.target)) keepPage();
+    };
+    if (!followingRef.current) keepPage();
     const onScroll = () => {
       if (restoreLock.current) {
         if (!correcting.current) reapplyRestore.current();
+        keepPage();
         return;
       }
-      const next = isFollowing(distanceFromEnd(scroller));
-      if (next !== followingRef.current) setFollow(next);
       writeTimelineHistory(window.history, { scrollTop: scroller.scrollTop });
+      const distance = distanceFromEnd(scroller);
+      // The snap from Jump to latest may still leave part of a short board visible.
+      if ((!followingRef.current || distance > 1) && keepPage()) return;
+      const next = isFollowing(distance);
+      if (next !== followingRef.current) setFollow(next);
       if (correcting.current || tracking.current) return;
       if (followingRef.current) {
         held.current = null;
@@ -376,9 +418,12 @@ export function TimelineScroll({
       held.current = trackVisibleAnchor(scroller, held.current);
       tracking.current = false;
     };
+    if (page) {
+      scroller.addEventListener('pointerdown', onPageInteraction, true);
+      scroller.addEventListener('focusin', onPageInteraction, true);
+    }
     scroller.addEventListener('scroll', onScroll, { passive: true });
     // A late font or row can grow the tail after the follow snap. Stay at the end while following.
-    const content = frame.current;
     const observer =
       content && typeof ResizeObserver !== 'undefined'
         ? new ResizeObserver(() => {
@@ -390,10 +435,13 @@ export function TimelineScroll({
         : null;
     if (content && observer) observer.observe(content);
     return () => {
+      scroller.removeEventListener('pointerdown', onPageInteraction, true);
+      scroller.removeEventListener('focusin', onPageInteraction, true);
+      releasePage.current();
       scroller.removeEventListener('scroll', onScroll);
       observer?.disconnect();
     };
-  }, []);
+  }, [inline]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: paging callbacks stay current; rebinding the observer on each render would page twice.
   useEffect(() => {
@@ -444,6 +492,10 @@ export function TimelineScroll({
     );
     if (!entry) return;
     const scroller = scrollParent(frame.current);
+    if (scroller.hasAttribute('data-reading-above')) {
+      pending.current = null;
+      return;
+    }
     // A follow render can land before the prepend. Wait until the page changes height,
     // then clear even when overflow-anchor already left a zero residual.
     if (scroller.scrollHeight === fix.height) return;
@@ -577,7 +629,7 @@ export function TimelineScroll({
       restoreLock.current = false;
       restored.current = true;
       scroller.removeAttribute('data-restore-lock');
-      scroller.style.overflowAnchor = '';
+      if (!scroller.hasAttribute('data-reading-above')) scroller.style.overflowAnchor = '';
       setRestoreSettled(true);
       if (!isFollowing(distanceFromEnd(scroller))) {
         followingRef.current = false;
