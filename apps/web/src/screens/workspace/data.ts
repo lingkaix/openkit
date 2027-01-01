@@ -1,14 +1,8 @@
-import type { ConfigReadSet } from '@openkit/app-api-schemas';
 import {
   type SuppressionConfirmationDetails,
   SuppressionConfirmationDetailsSchema,
 } from '@openkit/app-api-schemas';
-import {
-  ApiCallError,
-  type CoreClient,
-  createRequestId,
-  type WorkspaceRecord,
-} from '@openkit/core-client';
+import { ApiCallError, type CoreClient, type WorkspaceRecord } from '@openkit/core-client';
 import { parseReferenceScope } from '@openkit/protocol';
 import { InfiniteQueryObserver, QueryObserver } from '@tanstack/query-core';
 import {
@@ -569,30 +563,6 @@ export function useAgent(workspaceId: string | null, agentId: string, enabled: b
   );
 }
 
-/** @returns Mutation that refreshes agent health for one selected Workspace. */
-export function useRefreshAgentHealth() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (workspaceId: string) => client.operations['agent.health-refresh']({ workspaceId }),
-    retry: false,
-    onSuccess: async (response, workspaceId) => {
-      await queryClient.invalidateQueries({
-        queryKey: workspaceKeys.agents(workspaceId),
-        exact: true,
-      });
-      await Promise.all(
-        response.items.map((item) =>
-          queryClient.invalidateQueries({
-            queryKey: [...workspaceKeys.agents(workspaceId), item.agentId],
-            exact: true,
-          })
-        )
-      );
-    },
-  });
-}
-
 /** One bounded notebook page. Omitted limit returns the whole remainder. */
 export const KNOWLEDGE_NOTEBOOK_PAGE_LIMIT = 50;
 
@@ -868,7 +838,7 @@ const proposalChange = {
         queryKey: workspaceKeys.knowledgeIndexes(source.workspaceId),
       });
     }
-    await readProjection(cache, workspaceKeys.attention(source.workspaceId));
+    return readProjection(cache, workspaceKeys.attention(source.workspaceId));
   },
 } satisfies FormDefinition<
   KnowledgeProposalDecisionInput,
@@ -942,17 +912,14 @@ const readNotebook: ReadSource = (cache, key) => {
     : [];
 };
 export function refreshNotebook(cache: QueryClient, workspaceId: string) {
-  return cache.invalidateQueries(
-    { queryKey: workspaceKeys.knowledge(workspaceId), exact: true, refetchType: 'all' },
-    { throwOnError: true }
-  );
+  return readProjection(cache, workspaceKeys.knowledge(workspaceId));
 }
 
 export async function refreshPublishedNotebook(cache: QueryClient, workspaceId: string) {
   void cache.invalidateQueries({ queryKey: workspaceKeys.knowledgeMasks(workspaceId) });
   void cache.invalidateQueries({ queryKey: workspaceKeys.knowledgeIndexes(workspaceId) });
   void cache.invalidateQueries({ queryKey: workspaceKeys.attention(workspaceId) });
-  await readProjection(cache, workspaceKeys.knowledge(workspaceId));
+  return readProjection(cache, workspaceKeys.knowledge(workspaceId));
 }
 
 export const blankPage = {
@@ -1142,7 +1109,7 @@ export const restoreNotebook = defineForm<RestoreTarget, RestoreSelection, strin
     ...(v.confirmRemoval ? { confirmRemoval: true as const } : {}),
   }),
   refresh: async (cache, { workspaceId }) => {
-    await refreshPublishedNotebook(cache, workspaceId);
+    return refreshPublishedNotebook(cache, workspaceId);
   },
 });
 
@@ -1264,309 +1231,6 @@ export function useWorkspaceCatalog(workspaceId: string | null) {
     queryFn: () => client.operations['catalog.read']({ workspaceId: workspaceId as string }),
     enabled: Boolean(workspaceId),
     retry: false,
-  });
-}
-
-/** Exact Skill import bound to one Workspace revision. */
-export type ImportSkillCommand = {
-  workspaceId: string;
-  input: Omit<Parameters<CoreClient['operations']['catalog.skill-import']>[0], 'workspaceId'>;
-};
-
-/** @returns Mutation that imports one Skill and refreshes the catalog. */
-export function useImportSkill() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (command: ImportSkillCommand) =>
-      client.operations['catalog.skill-import']({
-        workspaceId: command.workspaceId,
-        ...command.input,
-      }),
-    retry: false,
-    onSuccess: async (_response, command) => {
-      await queryClient.invalidateQueries({
-        queryKey: workspaceKeys.catalog(command.workspaceId),
-        exact: true,
-      });
-    },
-  });
-}
-
-/** Exact Skill pin change bound to one Workspace revision. */
-export type SetSkillPinCommand = {
-  digest: string | null;
-  expectedPinDigest: string | null;
-  expectedReadSet: ConfigReadSet;
-  skillId: string;
-  workspaceId: string;
-};
-
-/** @returns Mutation that pins or unpins one Skill. */
-export function useSetSkillPin() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (command: SetSkillPinCommand) =>
-      client.operations['catalog.skill-pin']({
-        workspaceId: command.workspaceId,
-        skillId: command.skillId,
-        digest: command.digest,
-        expectedPinDigest: command.expectedPinDigest,
-        expectedReadSet: command.expectedReadSet,
-        requestId: createRequestId(),
-      }),
-    retry: false,
-    onSuccess: async (_response, command) => {
-      await queryClient.invalidateQueries({
-        queryKey: workspaceKeys.catalog(command.workspaceId),
-        exact: true,
-      });
-    },
-  });
-}
-
-/** Exact Skill candidate submission bound to one Workspace revision. */
-export type SubmitSkillCandidateCommand = {
-  workspaceId: string;
-  skillId: string;
-  input: Omit<
-    Parameters<CoreClient['operations']['catalog.skill-candidate-submit']>[0],
-    'workspaceId' | 'skillId'
-  >;
-};
-
-/** @returns Mutation that submits one Skill candidate. */
-export function useSubmitSkillCandidate() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (command: SubmitSkillCandidateCommand) =>
-      client.operations['catalog.skill-candidate-submit']({
-        workspaceId: command.workspaceId,
-        skillId: command.skillId,
-        ...command.input,
-      }),
-    retry: false,
-    onSuccess: async (_response, command) => {
-      await queryClient.invalidateQueries({
-        queryKey: workspaceKeys.catalog(command.workspaceId),
-        exact: true,
-      });
-    },
-  });
-}
-
-/** Withdraws a proposed candidate through Core's current actor authority checks. */
-export function useWithdrawSkillCandidate() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: {
-      workspaceId: string;
-      candidateId: string;
-      expectedReadSet: ConfigReadSet;
-    }) =>
-      client.operations['catalog.skill-candidate-withdraw']({
-        ...input,
-        requestId: createRequestId(),
-      }),
-    retry: false,
-    onSuccess: (_result, input) =>
-      queryClient.invalidateQueries({
-        queryKey: workspaceKeys.catalog(input.workspaceId),
-        exact: true,
-      }),
-  });
-}
-
-/** Exact Skill candidate decision bound to one Workspace revision. */
-export type DecideSkillCandidateCommand = {
-  candidateId: string;
-  decision: 'promoted' | 'rejected' | 'withdrawn';
-  expectedCurrentDigest: string | null;
-  expectedReadSet: ConfigReadSet;
-  workspaceId: string;
-};
-
-/** @returns Mutation that decides one Skill candidate. */
-export function useDecideSkillCandidate() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (command: DecideSkillCandidateCommand) =>
-      client.operations['catalog.skill-candidate-decide']({
-        workspaceId: command.workspaceId,
-        candidateId: command.candidateId,
-        decision: command.decision,
-        expectedCurrentDigest: command.expectedCurrentDigest,
-        expectedReadSet: command.expectedReadSet,
-        requestId: createRequestId(),
-      }),
-    retry: false,
-    onSuccess: async (_response, command) => {
-      await queryClient.invalidateQueries({
-        queryKey: workspaceKeys.catalog(command.workspaceId),
-        exact: true,
-      });
-    },
-  });
-}
-
-/** Exact Skill default selection bound to one Workspace revision. */
-export type SelectSkillDefaultCommand = {
-  digest: string;
-  expectedCurrentDigest: string | null;
-  expectedReadSet: ConfigReadSet;
-  skillId: string;
-  workspaceId: string;
-};
-
-/** @returns Mutation that selects one Skill default digest. */
-export function useSelectSkillDefault() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (command: SelectSkillDefaultCommand) =>
-      client.operations['catalog.skill-select']({
-        workspaceId: command.workspaceId,
-        skillId: command.skillId,
-        digest: command.digest,
-        expectedCurrentDigest: command.expectedCurrentDigest,
-        expectedReadSet: command.expectedReadSet,
-        requestId: createRequestId(),
-      }),
-    retry: false,
-    onSuccess: async (_response, command) => {
-      await queryClient.invalidateQueries({
-        queryKey: workspaceKeys.catalog(command.workspaceId),
-        exact: true,
-      });
-    },
-  });
-}
-
-/** Exact MCP version selection bound to one Workspace revision. */
-export type SelectMcpVersionCommand = {
-  digest: string;
-  expectedCurrentDigest: string | null;
-  expectedReadSet: ConfigReadSet;
-  mcpId: string;
-  workspaceId: string;
-};
-
-/** @returns Mutation that selects one MCP configuration version. */
-export function useSelectMcpVersion() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (command: SelectMcpVersionCommand) =>
-      client.operations['catalog.mcp-select']({
-        workspaceId: command.workspaceId,
-        mcpId: command.mcpId,
-        digest: command.digest,
-        expectedCurrentDigest: command.expectedCurrentDigest,
-        expectedReadSet: command.expectedReadSet,
-        requestId: createRequestId(),
-      }),
-    retry: false,
-    onSuccess: async (_response, command) => {
-      await queryClient.invalidateQueries({
-        queryKey: workspaceKeys.catalog(command.workspaceId),
-        exact: true,
-      });
-    },
-  });
-}
-
-/** Exact MCP binding change bound to one Workspace revision. */
-export type UpdateMcpBindingCommand = {
-  allowedTools: string[];
-  bindingRevision: number;
-  enabled: boolean;
-  expectedReadSet: ConfigReadSet;
-  mcpId: string;
-  schemaPolicy: 'pinned' | 'tracking';
-  timeoutMs: number;
-  workspaceId: string;
-};
-
-/** @returns Mutation that updates one MCP binding. */
-export function useUpdateMcpBinding() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (command: UpdateMcpBindingCommand) =>
-      client.operations['catalog.mcp-binding']({
-        workspaceId: command.workspaceId,
-        mcpId: command.mcpId,
-        allowedTools: command.allowedTools,
-        bindingRevision: command.bindingRevision,
-        enabled: command.enabled,
-        expectedReadSet: command.expectedReadSet,
-        requestId: createRequestId(),
-        schemaPolicy: command.schemaPolicy,
-        timeoutMs: command.timeoutMs,
-      }),
-    retry: false,
-    onSuccess: async (_response, command) => {
-      await queryClient.invalidateQueries({
-        queryKey: workspaceKeys.catalog(command.workspaceId),
-        exact: true,
-      });
-    },
-  });
-}
-
-/** Exact MCP configuration create bound to one Workspace revision. */
-export type CreateMcpConfigCommand = {
-  workspaceId: string;
-  input: Omit<Parameters<CoreClient['operations']['catalog.mcp-create']>[0], 'workspaceId'>;
-};
-
-/** @returns Mutation that creates one inactive MCP configuration. */
-export function useCreateMcpConfig() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (command: CreateMcpConfigCommand) =>
-      client.operations['catalog.mcp-create']({
-        workspaceId: command.workspaceId,
-        ...command.input,
-      }),
-    retry: false,
-    onSuccess: async (_response, command) => {
-      await queryClient.invalidateQueries({
-        queryKey: workspaceKeys.catalog(command.workspaceId),
-        exact: true,
-      });
-    },
-  });
-}
-
-/** Exact plugin import bound to one Workspace revision. */
-export type ImportPluginCommand = {
-  workspaceId: string;
-  input: Omit<Parameters<CoreClient['operations']['catalog.plugin-import']>[0], 'workspaceId'>;
-};
-
-/** @returns Mutation that imports one Agent Plugin package. */
-export function useImportPlugin() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (command: ImportPluginCommand) =>
-      client.operations['catalog.plugin-import']({
-        workspaceId: command.workspaceId,
-        ...command.input,
-      }),
-    retry: false,
-    onSuccess: async (_response, command) => {
-      await queryClient.invalidateQueries({
-        queryKey: workspaceKeys.catalog(command.workspaceId),
-        exact: true,
-      });
-    },
   });
 }
 

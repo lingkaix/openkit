@@ -8,7 +8,7 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { useCallback } from 'react';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { useSentChanges } from '../../app/sent-change';
 import { useObservedQuery } from '../../primitives';
@@ -1590,7 +1590,7 @@ const renameWorkspace = defineForm<string, { name: string }, string>()({
   input: (workspaceId, { name }) => ({ workspaceId, name: name.trim() }),
   refresh: (cache, id) =>
     Promise.all([
-      cache.invalidateQueries({ queryKey: settingsKeys.workspace(id) }),
+      readProjection(cache, settingsKeys.workspace(id)),
       cache.invalidateQueries({ queryKey: chatKeys.workspaces }),
     ]),
   install: (cache, id, result) =>
@@ -1623,7 +1623,11 @@ const lifecycle = {
   reference: (w: WorkspaceAction) => w.id,
   things: (w: WorkspaceAction) => [['workspace', w.id, 'lifecycle']],
   refresh: (cache: QueryClient, w: WorkspaceAction) =>
-    invalidateWorkspaceLifecycleQueries(cache, w.id),
+    Promise.all([
+      readProjection(cache, settingsKeys.workspace(w.id)),
+      cache.invalidateQueries({ queryKey: accountAdmissionKey }),
+      cache.invalidateQueries({ queryKey: chatKeys.workspaces }),
+    ]),
 };
 const archiveWorkspace = defineForm<
   WorkspaceAction & { digest?: string | undefined | null },
@@ -1646,7 +1650,9 @@ const reopenWorkspace = defineForm<WorkspaceAction, Record<never, never>, null>(
   input: (w) => ({ workspaceId: w.id }),
   refresh: (cache, w) =>
     Promise.all([
-      lifecycle.refresh(cache, w),
+      readProjection(cache, settingsKeys.workspace(w.id)),
+      cache.invalidateQueries({ queryKey: accountAdmissionKey }),
+      cache.invalidateQueries({ queryKey: chatKeys.workspaces }),
       cache.invalidateQueries({ queryKey: chatKeys.threads(w.id) }),
       cache.invalidateQueries({ queryKey: chatKeys.navigation(w.id) }),
     ]),
@@ -1658,6 +1664,7 @@ const deleteWorkspace = defineForm<
 >()({
   ...lifecycle,
   id: 'workspace.delete',
+  answerIsRead: true,
   operation: 'workspace.delete',
   words: (w) => `${w.name} was deleted`,
   things: (w) => [...lifecycle.things(w), ['workspace', w.id, 'name']],
@@ -1668,7 +1675,7 @@ const deleteWorkspace = defineForm<
   }),
   install: (cache, w, result) => {
     void (result.deletion.status === 'active'
-      ? lifecycle.refresh(cache, w)
+      ? invalidateWorkspaceLifecycleQueries(cache, w.id)
       : settleWorkspaceDeletion(cache, w.id));
   },
   refresh: async (cache) =>

@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { held, useChangeResult, useSentChanges } from '../../app/sent-change';
 import {
@@ -350,7 +350,6 @@ export function OutsideSystemReview({
     if (answer.step === 'select') {
       restartReadTest();
       setReadWorkspaceId(choices.workspaceIds[0] ?? '');
-      void installed.refetch();
     }
   }
   useChangeResult(changes, change?.key, 'administration.connector-stage', (s, output) => {
@@ -360,6 +359,14 @@ export function OutsideSystemReview({
     if (output && activation?.pendingSelection)
       finishRepeated({ step: 'select', body: activation.pendingSelection, output }, s.requestId);
   });
+  const pendingRead = changes
+    .read()
+    .find(
+      (s) =>
+        s.home === 'connector-review' &&
+        s.reference === preview?.entryId &&
+        changes.forms.retryRead(s)
+    );
   const openStep = held(change) && context?.instance === instance ? context.step : undefined;
   const runningStep = change?.phase === 'sending' ? openStep : undefined;
   const unknownStep = runningStep ? undefined : openStep;
@@ -840,6 +847,7 @@ export function OutsideSystemReview({
       labels: {},
       context: () => target,
       things: () => [['connector', target.entryId]],
+      // Each intermediate reply supplies the complete input for the next reviewed step.
       refresh: async () => {},
     };
     const live = {
@@ -866,7 +874,6 @@ export function OutsideSystemReview({
       if (answer.step === 'select') {
         restartReadTest();
         setReadWorkspaceId(choices.workspaceIds[0] ?? '');
-        void installed.refetch();
       } else if (answer.step !== 'stage') void savedSecrets.refetch();
     }
     switch (request.step) {
@@ -880,6 +887,7 @@ export function OutsideSystemReview({
           input: (checked) => checked.body,
           id: 'administration.connector-stage',
           operation: 'administration.connector-stage',
+          answerIsRead: true,
           words: 'the definition was saved',
           validate: (output) => validateStage(state, { ...request, output }),
         });
@@ -915,6 +923,7 @@ export function OutsideSystemReview({
           input: (checked) => checked.body,
           id: 'vault.server-mcp-secret-create',
           operation: 'vault.server-mcp-secret-create',
+          answerIsRead: true,
           words: 'the secret was saved',
           things: () => [...common.things(), ['vault', 'server', 'create']],
         });
@@ -946,6 +955,7 @@ export function OutsideSystemReview({
           input: (checked) => checked.body,
           id: 'vault.server-mcp-grant-create',
           operation: 'vault.server-mcp-grant-create',
+          answerIsRead: true,
           words:
             request.step === 'grant'
               ? 'permission for people and their agents was saved'
@@ -982,6 +992,8 @@ export function OutsideSystemReview({
           input: (checked) => checked.body,
           id: 'administration.connector-select',
           operation: 'administration.connector-select',
+          refresh: (cache) =>
+            readProjection(cache, ['settings', 'outside-systems', 'connector-list']),
           words: 'the system was turned on',
         });
         const form = changes.forms.bind(
@@ -1408,6 +1420,7 @@ export function OutsideSystemReview({
               </p>
             </div>
           ) : null}
+          {pendingRead ? <ChangeStatus changes={changes} state={pendingRead} /> : null}
           {openStep ? (
             <ChangeStatus
               changes={changes}

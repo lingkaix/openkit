@@ -1,8 +1,8 @@
 import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render } from '@testing-library/react';
 import { vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { renderForm as render } from '../../test/form-check';
 import { VaultScreen } from './VaultScreen';
 
 export function setup({
@@ -107,7 +107,7 @@ export function setup({
     'vault.user-secret-rotate': vi.fn().mockResolvedValue(item),
   };
   const cache = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
+  const mounted = render(
     <QueryClientProvider client={cache}>
       <CoreClientProvider
         client={{ core: { meta: async () => ({}) }, operations } as unknown as CoreClient}
@@ -116,5 +116,12 @@ export function setup({
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  return { cache, operations, referenceId, workspaceId, item };
+  return {
+    remountInSameSession: mounted.remountInSameSession,
+    cache,
+    operations,
+    referenceId,
+    workspaceId,
+    item,
+  };
 }

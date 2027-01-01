@@ -9,7 +9,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { currentList, threadHome, useSentChanges } from '../../app/sent-change';
 import {
@@ -647,14 +647,12 @@ const grantScope = {
   home: (t: Scope) => JSON.stringify(['grant-request', t.workspaceId, t.threadId]),
   identity: (t: Scope) => [t.workspaceId, t.threadId],
   refresh: (cache: QueryClient, { workspaceId, threadId }: Scope) =>
-    Promise.all(
-      [
-        ['settings', 'vault-grant-requests', workspaceId, threadId],
-        workspaceKeys.attention(workspaceId),
-        ['settings', 'vault', workspaceId],
-        ['settings', 'vault-secrets', workspaceId],
-      ].map((queryKey) => cache.invalidateQueries({ queryKey }))
-    ),
+    Promise.all([
+      readProjection(cache, ['settings', 'vault-grant-requests', workspaceId, threadId]),
+      cache.invalidateQueries({ queryKey: workspaceKeys.attention(workspaceId) }),
+      cache.invalidateQueries({ queryKey: ['settings', 'vault', workspaceId] }),
+      cache.invalidateQueries({ queryKey: ['settings', 'vault-secrets', workspaceId] }),
+    ]),
 };
 const grantRequest = defineForm<
   Scope & { shares: { shareId: string; referenceId: string }[] },

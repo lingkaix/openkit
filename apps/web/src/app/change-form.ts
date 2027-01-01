@@ -1,5 +1,5 @@
 import type { CoreClient } from '@openkit/core-client';
-import type { QueryClient } from '@tanstack/react-query';
+import { type QueryClient, QueryObserver } from '@tanstack/react-query';
 import { isObservedAccessDenied } from '../primitives/ObservedState';
 import {
   type Baseline,
@@ -24,57 +24,73 @@ export type Observation = { thing: Path; revision: unknown; values?: object; tex
 export type ReadSource = (cache: QueryClient, key: readonly unknown[]) => readonly Observation[];
 
 export type { Baseline } from './form-transition';
-export type FormDefinition<T, V extends object, R, K extends Operation> = Rules<V> & {
-  id: string;
-  operation: K;
-  words: string | ((target: T, values: V, base: Baseline<V, R>) => string);
-  refusal?: string;
-  context?(target: T, values: V, base: Baseline<V, R>): unknown;
-  labels: Readonly<Record<keyof V, string>>;
-  identity(target: T): Path;
-  things(target: T, values: V, base: Baseline<V, R>): readonly Path[];
-  /** A stop can reserve a resource for ordinary actions without waiting for them. */
-  alsoBlocks?(target: T): readonly Path[];
-  verb?(target: T, values: V): string;
-  fixedId?: K extends 'administration.configuration-apply' | 'app-update.start'
-    ? (target: T, values: V) => Promise<string>
-    : never;
-  /** An effect can be observed by a different form, for example the Material editor. */
-  observes?(target: T): Path;
-  reads?: ReadSource;
-  readFrom?(target: T): Path;
-  home?(target: T): string;
-  reference?(target: T, values: V): string | undefined;
-  input(
-    target: T,
-    values: V,
-    base: Baseline<V, R>,
-    requestId: string,
-    preview: Preview,
-    validate: ConfigValidate
-  ): Input<K> | Promise<Input<K>>;
-  refresh(cache: QueryClient, target: T): Promise<unknown>;
-  /** A consumed creation draft can start another, independent object immediately. */
-  creates?: true;
-  /** The reply contains the full updated state. */
-  answerIsRead?: true;
-  resultRevision?(result: Output<K>, target: T): R | undefined;
-  followUp?(
-    result: Output<K>,
-    target: T,
-    values: V,
-    requestId: string,
-    cache: QueryClient,
-    forms: ChangeForms
-  ): ReturnType<NonNullable<Press<K>['followUp']>>;
-  install?(cache: QueryClient, target: T, result: Output<K>): void;
-  validate?(result: Output<K>, id: string, target: T, values: V, base: Baseline<V, R>): void;
-  duringSave?: K extends 'material.revision-save'
-    ? 'editable'
-    : K extends 'knowledge.notebook.update' | 'knowledge.notebook.create'
-      ? 'separate'
+
+const readMarker = Symbol('confirmed projection');
+const completedRead = { [readMarker]: true } as const;
+type Projection = typeof completedRead;
+
+type Completion<T, K extends Operation> =
+  | { creates: true; answerIsRead?: never }
+  | { answerIsRead: true }
+  | {
+      answerIsRead?(result: Output<K>): boolean;
+      refresh(
+        cache: QueryClient,
+        target: T
+      ): Promise<Projection | readonly [Projection, ...unknown[]]>;
+    };
+
+export type FormDefinition<T, V extends object, R, K extends Operation> = Rules<V> &
+  Completion<T, K> & {
+    id: string;
+    operation: K;
+    words: string | ((target: T, values: V, base: Baseline<V, R>) => string);
+    refusal?: string;
+    context?(target: T, values: V, base: Baseline<V, R>): unknown;
+    labels: Readonly<Record<keyof V, string>>;
+    identity(target: T): Path;
+    things(target: T, values: V, base: Baseline<V, R>): readonly Path[];
+    /** A stop can reserve a resource for ordinary actions without waiting for them. */
+    alsoBlocks?(target: T): readonly Path[];
+    verb?(target: T, values: V): string;
+    fixedId?: K extends 'administration.configuration-apply' | 'app-update.start'
+      ? (target: T, values: V) => Promise<string>
       : never;
-};
+    /** An effect can be observed by a different form, for example the Material editor. */
+    observes?(target: T): Path;
+    reads?: ReadSource;
+    readFrom?(target: T): Path;
+    home?(target: T): string;
+    reference?(target: T, values: V): string | undefined;
+    input(
+      target: T,
+      values: V,
+      base: Baseline<V, R>,
+      requestId: string,
+      preview: Preview,
+      validate: ConfigValidate
+    ): Input<K> | Promise<Input<K>>;
+    refresh(cache: QueryClient, target: T): Promise<unknown>;
+    /** A consumed creation draft can start another, independent object immediately. */
+    creates?: true;
+
+    resultRevision?(result: Output<K>, target: T): R | undefined;
+    followUp?(
+      result: Output<K>,
+      target: T,
+      values: V,
+      requestId: string,
+      cache: QueryClient,
+      forms: ChangeForms
+    ): ReturnType<NonNullable<Press<K>['followUp']>>;
+    install?(cache: QueryClient, target: T, result: Output<K>): void;
+    validate?(result: Output<K>, id: string, target: T, values: V, base: Baseline<V, R>): void;
+    duringSave?: K extends 'material.revision-save'
+      ? 'editable'
+      : K extends 'knowledge.notebook.update' | 'knowledge.notebook.create'
+        ? 'separate'
+        : never;
+  };
 
 export function defineForm<T, V extends object, R>() {
   type Static<K extends Operation> = FormDefinition<T, V, R, K> & {
@@ -95,15 +111,53 @@ export function defineForm<T, V extends object, R>() {
  * disabled or paused query is not a read. Cancel any fetch that predates
  * confirmation before asking for a fresh result, including inactive queries.
  */
-export async function readProjection(cache: QueryClient, queryKey: readonly unknown[]) {
+export async function readProjection(
+  cache: QueryClient,
+  queryKey: readonly unknown[],
+  mode?: 'manual'
+) {
   const filter = { queryKey, exact: true };
-  const before = cache.getQueryState(queryKey);
-  if (!before) throw new Error('The view is not loaded.');
-  if (before.fetchStatus !== 'idle') await cache.cancelQueries(filter);
-  await cache.refetchQueries({ ...filter, type: 'all' }, { throwOnError: true });
-  const after = cache.getQueryState(queryKey);
-  if (after?.status !== 'success' || after.dataUpdateCount <= before.dataUpdateCount)
-    throw new Error('The view has not been refreshed.');
+  const query = cache.getQueryCache().find(filter);
+  if (!query) throw new Error('The view is not loaded.');
+  const before = query.state.dataUpdateCount;
+  // Recovery and guided login read only on demand. Keep that read observed even
+  // if the person leaves while the result is being checked.
+  const observer =
+    mode === 'manual'
+      ? new QueryObserver(cache, { ...query.options, queryKey: query.queryKey, enabled: false })
+      : undefined;
+  const release = observer?.subscribe(() => {});
+  try {
+    if (query.state.fetchStatus !== 'idle') await cache.cancelQueries(filter);
+    if (cache.getQueryCache().find(filter) !== query) throw new Error('The view changed.');
+    if (observer) {
+      query.invalidate();
+      await observer.refetch({ throwOnError: true });
+    } else {
+      await cache.invalidateQueries({ ...filter, refetchType: 'all' }, { throwOnError: true });
+    }
+    if (
+      cache.getQueryCache().find(filter) !== query ||
+      query.state.status !== 'success' ||
+      query.state.fetchStatus !== 'idle' ||
+      query.state.dataUpdateCount <= before
+    )
+      throw new Error('The view has not been refreshed.');
+    return completedRead;
+  } finally {
+    release?.();
+  }
+}
+
+// Documents can leave the cache on navigation. Notebook ranges also vary with the loaded page count.
+export async function fetchProjection(
+  cache: QueryClient,
+  queryKey: readonly unknown[],
+  queryFn: () => Promise<object>
+) {
+  await cache.cancelQueries({ queryKey, exact: true });
+  await cache.fetchQuery({ queryKey, staleTime: 0, retry: false, queryFn });
+  return completedRead;
 }
 
 export function overlap(left: readonly Path[], right: readonly Path[]) {
@@ -297,22 +351,29 @@ export class ChangeForms {
       return next;
     };
     const refresh = () => def.refresh(cache, target);
+    let latestRead = 0;
     const inspect = async (): Promise<void> => {
       const awaiting = live()?.awaiting;
       if (awaiting && awaiting.retry !== inspect) return awaiting.retry();
-      if (awaiting && live()?.reading === 'loading') return;
+      // A person may explicitly reload during a pending read. Only the replacement can settle it.
+      const read = ++latestRead;
       const started = update({ kind: 'retry-read' });
       // A previous attempt reading its result must not dismiss a newer refusal.
       if (awaiting && started) this.port.changed();
       try {
         const result = await refresh();
+        if (read !== latestRead) return;
         if (result && typeof result === 'object' && 'isError' in result && result.isError)
           throw 'error' in result ? result.error : new Error();
         if (awaiting) update({ kind: 'refreshed', awaiting });
         else if (live()?.reading === started?.reading && !live()?.awaiting)
           update({ kind: 'read-ended' });
       } catch (error) {
-        if (live()?.reading === started?.reading && live()?.awaiting === awaiting)
+        if (
+          read === latestRead &&
+          live()?.reading === started?.reading &&
+          live()?.awaiting === awaiting
+        )
           update({ kind: 'read-failed', denied: isObservedAccessDenied(error) });
       }
       if (!this.port.ended()) this.port.changed();
@@ -341,6 +402,9 @@ export class ChangeForms {
           const conflict =
             answer.code === 'revision_conflict' ||
             answer.code === 'config_revision_conflict' ||
+            answer.code === 'automation_conflict' ||
+            answer.code === 'workspace_repository_unavailable' ||
+            answer.code === 'schema_stale' ||
             answer.code === 'conflict';
           if (update({ kind: 'refused', attempt, conflict }) && def.overwrites && conflict)
             void inspect();
@@ -360,8 +424,13 @@ export class ChangeForms {
                   checkFailed: false,
                 }
               : this.port.state(key);
+          const complete = typeof def.answerIsRead === 'function' && def.answerIsRead(result);
           const awaiting =
-            snapshot && revision === undefined && !def.creates && !def.answerIsRead
+            snapshot &&
+            revision === undefined &&
+            !def.creates &&
+            def.answerIsRead !== true &&
+            !complete
               ? { attempt, snapshot, retry: inspect }
               : undefined;
           update({
@@ -396,7 +465,7 @@ export class ChangeForms {
             }
           }
           if (awaiting) void inspect();
-          else void def.refresh(cache, t).catch(() => {});
+          else if (!complete) void def.refresh(cache, t).catch(() => {});
           if (late) this.port.changed();
         },
       };

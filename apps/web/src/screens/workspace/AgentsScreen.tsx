@@ -1,6 +1,10 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useConnection } from '../../app/core-client';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm, readProjection } from '../../app/change-form';
+import { useConnection, useCoreClient } from '../../app/core-client';
+import { currentList, useSentChanges } from '../../app/sent-change';
 import {
   Avatar,
   Button,
@@ -25,14 +29,32 @@ import {
   useAgent,
   useAgents,
   useCurrentWorkspaceId,
-  useRefreshAgentHealth,
   useWorkspaces,
   useWorkspaceWorkers,
   type WorkspaceWorkerRow,
+  workspaceKeys,
 } from './data';
 
 const WORKER_OBSERVATION_STALE_AFTER_MS = 60_000;
 const AGENT_OBSERVATION_STALE_AFTER_MS = 5 * 60_000;
+
+const health = defineForm<string, Record<string, never>, null>()({
+  id: 'agent.health-refresh',
+  operation: 'agent.health-refresh',
+  labels: {},
+  identity: (w) => [w],
+  things: (w) => [['health', w]],
+  words: 'Worker health was refreshed',
+  input: (workspaceId) => ({ workspaceId }),
+  refresh: (cache, w) => {
+    const key = workspaceKeys.agents(w);
+    void cache.invalidateQueries({
+      queryKey: key,
+      predicate: (q) => q.queryKey.length > key.length,
+    });
+    return readProjection(cache, key);
+  },
+});
 
 /**
  * Agents surface (WP-6, board 08).
@@ -42,15 +64,23 @@ const AGENT_OBSERVATION_STALE_AFTER_MS = 5 * 60_000;
 export function AgentsScreen() {
   const workspaceId = useCurrentWorkspaceId();
   const workspaces = useWorkspaces();
-  const refresh = useRefreshAgentHealth();
-  const failedRefreshWorkspaceId = refresh.isError ? refresh.variables : undefined;
+  const changes = useSentChanges(useCoreClient());
+  const cache = useQueryClient();
+  const refresh = workspaceId
+    ? changes.forms.bind(health, workspaceId, { revision: null, values: {} }, cache)
+    : undefined;
+  const state = refresh?.state;
   const refreshError =
-    refresh.isError && failedRefreshWorkspaceId === workspaceId ? refresh.error : null;
+    state &&
+    ((state.phase === 'unknown' && !state.looked) ||
+      (state.phase === 'refused' && state.status !== 403 && state.status !== 401))
+      ? new Error("Couldn't refresh agent health.")
+      : null;
   const agents = useAgents(workspaceId, refreshError);
   const workers = useWorkspaceWorkers(workspaceId);
   const { checking, failed: disconnected } = useConnection();
   const healthRefreshBlocked =
-    checking || disconnected || !workspaceId || refresh.isPending || agents.isFetching;
+    checking || disconnected || !workspaceId || !refresh?.send || agents.isFetching;
   const workersRefreshBlocked = checking || disconnected || !workspaceId || workers.isFetching;
   const workerItems = workers.kind === 'observed' ? workers.data.items : undefined;
   const { current: credentials } = useAccountCredentials(workerItems?.length === 0);
@@ -65,18 +95,9 @@ export function AgentsScreen() {
     void workers.refetch();
   }
 
-  /** Refreshes one Workspace health identity; retry keeps that originating Workspace. */
-  async function refreshHealth(commandWorkspaceId = workspaceId) {
-    if (!commandWorkspaceId || checking || disconnected || refresh.isPending || agents.isFetching) {
-      return;
-    }
-    try {
-      await refresh.mutateAsync(commandWorkspaceId);
-    } catch {
-      // TanStack Query retains the typed error for an explicit retry.
-    }
+  function refreshHealth() {
+    if (!healthRefreshBlocked) void refresh?.send?.();
   }
-
   return (
     <Page>
       <PageHeader
@@ -102,15 +123,17 @@ export function AgentsScreen() {
         }
       />
 
-      {failedRefreshWorkspaceId && failedRefreshWorkspaceId === workspaceId ? (
-        <fieldset disabled={healthRefreshBlocked} className="contents">
-          <InlineAlert
-            message="Couldn't refresh agent health."
-            onRetry={() => void refreshHealth(failedRefreshWorkspaceId)}
-          />
-        </fieldset>
-      ) : null}
-
+      <ChangeStatus
+        changes={changes}
+        state={state}
+        refresh={agents.refetch}
+        current={state?.looked && currentList}
+        refused={
+          <fieldset disabled={healthRefreshBlocked} className="contents">
+            <InlineAlert message="Couldn't refresh agent health." onRetry={refreshHealth} />
+          </fieldset>
+        }
+      />
       {workspaces.isLoading ? (
         <Skeleton lines={5} />
       ) : (

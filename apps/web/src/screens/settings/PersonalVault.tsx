@@ -4,7 +4,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
 import { currentList, useSentChanges } from '../../app/sent-change';
@@ -129,7 +129,7 @@ function ShowDialog({
 
 /** Personal inventory stays available without a selected Workspace. */
 export function PersonalVault({ workspaceId }: { workspaceId: string | null }) {
-  const { operations } = useCoreClient();
+  const client = useCoreClient();
   const { failed } = useConnection();
   const changes = useSentChanges(useCoreClient());
   const [action, setAction] = useState<Action | null>(null);
@@ -138,9 +138,9 @@ export function PersonalVault({ workspaceId }: { workspaceId: string | null }) {
     queryKey: ['settings', 'personal-vault'],
     queryFn: async () => {
       const [items, shares, history] = await Promise.all([
-        operations['vault.user-reference-list']({}),
-        operations['vault.share-list']({}),
-        operations['vault.user-use-list']({}),
+        client.operations['vault.user-reference-list']({}),
+        client.operations['vault.share-list']({}),
+        client.operations['vault.user-use-list']({}),
       ]);
       return { items: items.items, shares: shares.items, history: history.vaultUseRecords };
     },
@@ -301,7 +301,7 @@ function PersonalDialog({
   close: () => void;
   done: (message: string) => void;
 }) {
-  const { operations } = useCoreClient();
+  const client = useCoreClient();
   const options =
     useWorkspaceSummaries()
       .data?.filter(workspaceBelongsToCaller)
@@ -317,7 +317,7 @@ function PersonalDialog({
   const preview = useQuery({
     queryKey: ['settings', 'personal-vault', 'holders', referenceId],
     enabled: kind === 'holders',
-    queryFn: () => operations['vault.user-withdrawal-preview']({ referenceId }),
+    queryFn: () => client.operations['vault.user-withdrawal-preview']({ referenceId }),
   });
   const fields = item?.fields ?? [{ id: 'value', type: 'concealed' as const }];
   const cache = useQueryClient();
@@ -600,15 +600,15 @@ function PersonalDialog({
 }
 
 const refreshPersonal = (cache: QueryClient) =>
-  Promise.all(
-    ['personal-vault', 'vault-workspace-shares'].map((name) =>
-      cache.invalidateQueries({ queryKey: ['settings', name] })
-    )
-  );
+  Promise.all([
+    readProjection(cache, ['settings', 'personal-vault']),
+    cache.invalidateQueries({ queryKey: ['settings', 'vault-workspace-shares'] }),
+  ]);
 type RevealTarget = { workspaceId?: string | undefined; referenceId: string };
 const reveal = defineForm<RevealTarget, Record<never, never>, null>();
 const revealFields = {
   id: 'vault-reveal',
+  answerIsRead: true as const,
   identity: ({ workspaceId, referenceId }: RevealTarget) => [workspaceId ?? '', referenceId],
   things: ({ workspaceId, referenceId }: RevealTarget) => [
     workspaceId

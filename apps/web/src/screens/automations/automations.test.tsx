@@ -5,12 +5,22 @@ import type {
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient, type WorkspaceRecord } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, cleanup, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
-import { leaveChange, lookAgain, repeatLabel, unknownOutcome } from '../../test/sent-change';
+import { deferred } from '../../test/deferred';
+import { checkForms, type FormCheck, renderForm, textField } from '../../test/form-check';
+import { coreFailure } from '../../test/operation-failure';
+import {
+  failedResultRead,
+  leaveChange,
+  lookAgain,
+  repeatLabel,
+  retryResultRead,
+  unknownOutcome,
+} from '../../test/sent-change';
 import { useWorkspaceStore } from '../workspace-store';
 import { AutomationsScreen } from './AutomationsScreen';
 
@@ -165,7 +175,7 @@ function fixture(
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
-  render(
+  const mounted = renderForm(
     <MemoryRouter>
       <QueryClientProvider client={queryClient}>
         <CoreClientProvider client={client}>
@@ -174,7 +184,7 @@ function fixture(
       </QueryClientProvider>
     </MemoryRouter>
   );
-  return { operations, queryClient };
+  return { operations, queryClient, mounted };
 }
 
 beforeEach(() => {
@@ -182,6 +192,61 @@ beforeEach(() => {
   useWorkspaceStore.setState({ currentWorkspaceId: 'ws1', selectionUserKey: null });
 });
 afterEach(cleanup);
+
+it.each(['Pause', 'Delete'] as const)(
+  'sends %s once while its answer is missing',
+  async (action) => {
+    const user = userEvent.setup();
+    const active = { ...original, status: 'active' as const, nextScheduledAt: resumeAt };
+    const peer = {
+      ...active,
+      id: 'auto_two',
+      name: 'Another schedule',
+      actor: { ...active.actor, id: 'auto_two' },
+    };
+    const list = vi.fn().mockResolvedValue({ items: [active, peer] });
+    const send = vi.fn().mockRejectedValue(new TypeError('Answer lost'));
+    const pause = action === 'Pause';
+    fixture({ 'automation.list': list, [pause ? 'automation.update' : 'automation.delete']: send });
+    const button = (name: string) => screen.getByRole('button', { name: action + ' ' + name });
+    async function submit(n: number, revision: number) {
+      await waitFor(() => expect(button(active.name)).toBeEnabled());
+      await user.click(button(active.name));
+      if (!pause) {
+        expect(send).toHaveBeenCalledTimes(n - 1);
+        await user.click(
+          within(await screen.findByRole('dialog')).getByRole('button', {
+            name: 'Delete automation',
+          })
+        );
+      }
+      await waitFor(() => expect(send).toHaveBeenCalledTimes(n));
+      expect(send.mock.calls[n - 1]).toEqual([
+        pause
+          ? { automationId: active.id, expectedRevision: revision, status: 'paused' }
+          : { automationId: active.id },
+        { requestId: expect.any(String) },
+      ]);
+    }
+    await submit(1, 1);
+    const notice = pause
+      ? "We don't know if automation auto_one was paused."
+      : "We don't know if automation auto_one was deleted.";
+    await screen.findByText(notice);
+    expect(button(active.name)).toBeDisabled();
+    expect(button(peer.name)).toBeEnabled();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    const before = list.mock.calls.length;
+    list.mockResolvedValue({ items: [{ ...active, revision: 2 }, peer] });
+    await lookAgain(user);
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(button(active.name)).toBeDisabled();
+    await leaveChange(user);
+    await submit(2, 2);
+    expect(send.mock.calls[1]![1].requestId).not.toEqual(send.mock.calls[0]![1].requestId);
+  }
+);
 
 it('closes event history when a refresh hides the same schedule', async () => {
   const user = userEvent.setup();
@@ -251,13 +316,16 @@ it('creates a paused fixed-interval schedule in the selected Workspace and exist
   await user.click(screen.getByRole('option', { name: 'Target thread' }));
   await user.dblClick(screen.getByRole('button', { name: 'Create paused automation' }));
   await waitFor(() =>
-    expect(operations['automation.create']).toHaveBeenCalledWith({
-      workspaceId: 'ws1',
-      threadId: 'th1',
-      name: 'Daily check',
-      prompt: 'Inspect status',
-      intervalSeconds: 60,
-    })
+    expect(operations['automation.create']).toHaveBeenCalledWith(
+      {
+        workspaceId: 'ws1',
+        threadId: 'th1',
+        name: 'Daily check',
+        prompt: 'Inspect status',
+        intervalSeconds: 60,
+      },
+      { requestId: expect.any(String) }
+    )
   );
   expect(operations['automation.create']).toHaveBeenCalledTimes(1);
   expect(await screen.findByText('Daily check')).toBeInTheDocument();
@@ -294,35 +362,50 @@ it('edits paused bytes, resumes at an explicit UTC instant, pauses, then confirm
         automationId: original.id,
         expectedRevision: 1,
         name: 'Edited schedule',
-      })
+      }),
+      { requestId: expect.any(String) }
     )
   );
   await user.click(await screen.findByRole('button', { name: 'Resume Edited schedule' }));
   await user.type(screen.getByLabelText('Next nominal instant (UTC)'), resumeAt);
   await user.click(screen.getByRole('button', { name: 'Confirm resume' }));
   await waitFor(() =>
-    expect(operations['automation.update']).toHaveBeenLastCalledWith({
-      automationId: original.id,
-      expectedRevision: 2,
-      status: 'active',
-      scheduledAt: resumeAt,
-    })
+    expect(operations['automation.update']).toHaveBeenLastCalledWith(
+      {
+        automationId: original.id,
+        expectedRevision: 2,
+        status: 'active',
+        scheduledAt: resumeAt,
+      },
+      { requestId: expect.any(String) }
+    )
   );
   await user.click(await screen.findByRole('button', { name: 'Pause Edited schedule' }));
   await waitFor(() =>
-    expect(operations['automation.update']).toHaveBeenLastCalledWith({
-      automationId: original.id,
-      expectedRevision: 3,
-      status: 'paused',
-    })
+    expect(operations['automation.update']).toHaveBeenLastCalledWith(
+      {
+        automationId: original.id,
+        expectedRevision: 3,
+        status: 'paused',
+      },
+      { requestId: expect.any(String) }
+    )
   );
   await user.click(await screen.findByRole('button', { name: 'Delete Edited schedule' }));
   const dialog = screen.getByRole('dialog', { name: 'Delete automation' });
   expect(within(dialog).getByText(/Accepted work continues/)).toBeInTheDocument();
   await user.click(within(dialog).getByRole('button', { name: 'Delete automation' }));
   await waitFor(() =>
-    expect(operations['automation.delete']).toHaveBeenCalledWith({ automationId: original.id })
+    expect(operations['automation.delete']).toHaveBeenCalledWith(
+      { automationId: original.id },
+      { requestId: expect.any(String) }
+    )
   );
+  const ids = [
+    ...vi.mocked(operations['automation.update']).mock.calls,
+    ...vi.mocked(operations['automation.delete']).mock.calls,
+  ].map((call) => call[1]!.requestId);
+  expect(new Set(ids).size).toBe(4);
   expect(await screen.findByText('deleted')).toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Resume Edited schedule' })).not.toBeInTheDocument();
   expect(screen.queryByRole('button', { name: 'Edit Edited schedule' })).not.toBeInTheDocument();
@@ -459,8 +542,12 @@ it.each([
     await user.click(screen.getByRole('button', { name: /Target Thread/ }));
     await user.click(screen.getByRole('option', { name: 'Target thread' }));
     await user.click(screen.getByRole('button', { name: 'Create paused automation' }));
-    expect(await screen.findByText(/Outcome unknown/)).toBeInTheDocument();
+    expect(await screen.findByText(unknownOutcome.automationCreated)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Create paused automation' })).toBeDisabled();
+    await lookAgain(user);
+    await waitFor(() => expect(listed.mock.calls.length).toBeGreaterThan(2));
+    expect(screen.getByRole('button', { name: 'Create paused automation' })).toBeDisabled();
+    expect(create).toHaveBeenCalledTimes(1);
     expect(
       screen.queryByText(/private transport detail|private dependency diagnostics/)
     ).not.toBeInTheDocument();
@@ -491,7 +578,13 @@ it('isolates a late collection response after the selected Workspace changes', a
 
 it('retains a conflicted draft and requires a read before a new revision-bound request', async () => {
   const user = userEvent.setup();
-  const changed = { ...original, name: 'Changed elsewhere', revision: 5 };
+  const changed = {
+    ...original,
+    name: 'Changed elsewhere',
+    prompt: 'Review current logs',
+    intervalSeconds: 120,
+    revision: 5,
+  };
   let conflicted = false;
   const listed = vi
     .fn<CoreClient['operations']['automation.list']>()
@@ -500,7 +593,7 @@ it('retains a conflicted draft and requires a read before a new revision-bound r
     .fn<CoreClient['operations']['automation.update']>()
     .mockImplementation(async () => {
       conflicted = true;
-      throw new ApiCallError(409, 'private conflict details');
+      throw await coreFailure(409, 'automation_conflict', 'private conflict details');
     });
   fixture({ 'automation.list': listed, 'automation.update': update });
   await user.click(await screen.findByRole('button', { name: 'Edit Poll status' }));
@@ -511,28 +604,34 @@ it('retains a conflicted draft and requires a read before a new revision-bound r
   expect(screen.getByLabelText('Edit name')).toHaveValue('Keep my draft');
   expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
   expect(screen.queryByText('private conflict details')).not.toBeInTheDocument();
-  await user.click(
-    screen.getByRole('button', { name: 'Refresh definition before another action' })
-  );
-  await user.click(await screen.findByRole('button', { name: 'Edit Changed elsewhere' }));
-  expect(screen.getByLabelText('Edit name')).toHaveValue('Changed elsewhere');
+  await user.click(screen.getByRole('button', { name: 'Refresh automations' }));
+  await user.click(await screen.findByRole('button', { name: 'Keep my draft on newer version' }));
+  expect(screen.getByLabelText('Edit name')).toHaveValue('Keep my draft');
+  expect(screen.getByLabelText('Edit worker input')).toHaveValue(changed.prompt);
   expect(update).toHaveBeenCalledTimes(1);
   await user.click(screen.getByRole('button', { name: 'Save changes' }));
   await waitFor(() =>
     expect(update).toHaveBeenLastCalledWith(
-      expect.objectContaining({ automationId: original.id, expectedRevision: 5 })
+      expect.objectContaining({
+        automationId: original.id,
+        expectedRevision: 5,
+        name: 'Keep my draft',
+        prompt: changed.prompt,
+        intervalSeconds: 120,
+      }),
+      { requestId: expect.any(String) }
     )
   );
 });
 
 it.each(['edit', 'resume'] as const)(
-  'keeps the opened %s revision after a newer definition is read',
+  'uses the displayed revision for %s after a newer definition is read',
   async (mode) => {
     const user = userEvent.setup();
     let listed = original;
     const update = vi
       .fn<CoreClient['operations']['automation.update']>()
-      .mockRejectedValue(new ApiCallError(409, 'Changed definition'));
+      .mockRejectedValue(await coreFailure(409, 'automation_conflict', 'Changed definition'));
     fixture({
       'automation.list': vi
         .fn<CoreClient['operations']['automation.list']>()
@@ -549,14 +648,38 @@ it.each(['edit', 'resume'] as const)(
       await user.type(screen.getByLabelText('Edit name'), 'My existing draft');
     } else await user.type(screen.getByLabelText('Next nominal instant (UTC)'), resumeAt);
     listed = { ...original, revision: 2, intervalSeconds: 90 };
+    if (mode === 'resume') {
+      const { intervalSeconds: _, ...previous } = original;
+      listed = {
+        ...previous,
+        revision: 2,
+        monthlyUtc: { zone: 'UTC', dayOfMonth: 28, hour: 9, minute: 30, second: 0 },
+      };
+    }
     await user.click(screen.getByRole('button', { name: 'Refresh automations' }));
-    await screen.findByText('Every 90 seconds · revision 2');
-    await user.click(
-      screen.getByRole('button', { name: mode === 'edit' ? 'Save changes' : 'Confirm resume' })
-    );
-    await waitFor(() =>
-      expect(update).toHaveBeenCalledWith(expect.objectContaining({ expectedRevision: 1 }))
-    );
+    await screen.findByText(/revision 2/);
+    expect(update).not.toHaveBeenCalled();
+    if (mode === 'edit') {
+      await user.click(
+        await screen.findByRole('button', { name: 'Keep my draft on newer version' })
+      );
+      expect(update).not.toHaveBeenCalled();
+      await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    } else {
+      const confirm = screen.getByRole('button', { name: 'Confirm resume' });
+      expect(confirm).toBeDisabled();
+      const instant = screen.getByLabelText('Next nominal instant (UTC)');
+      await user.clear(instant);
+      await user.type(instant, '2999-01-28T09:30:00.000Z');
+      await user.click(confirm);
+    }
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect(update.mock.calls[0]?.[0]).toMatchObject({
+      expectedRevision: 2,
+      ...(mode === 'edit'
+        ? { name: 'My existing draft', intervalSeconds: 90 }
+        : { scheduledAt: '2999-01-28T09:30:00.000Z' }),
+    });
     expect(await screen.findByText(/The automation changed/)).toBeInTheDocument();
     if (mode === 'edit')
       expect(screen.getByLabelText('Edit name')).toHaveValue('My existing draft');
@@ -702,13 +825,16 @@ it('creates only the admitted monthly UTC rule and rejects day 29 before submiss
   await user.type(screen.getByLabelText('Time (UTC)'), '09:30:00');
   await user.click(screen.getByRole('button', { name: 'Create paused automation' }));
   await waitFor(() =>
-    expect(operations['automation.create']).toHaveBeenCalledWith({
-      workspaceId: 'ws1',
-      threadId: 'th1',
-      name: 'Monthly review',
-      prompt: 'Inspect monthly status',
-      monthlyUtc: { zone: 'UTC', dayOfMonth: 28, hour: 9, minute: 30, second: 0 },
-    })
+    expect(operations['automation.create']).toHaveBeenCalledWith(
+      {
+        workspaceId: 'ws1',
+        threadId: 'th1',
+        name: 'Monthly review',
+        prompt: 'Inspect monthly status',
+        monthlyUtc: { zone: 'UTC', dayOfMonth: 28, hour: 9, minute: 30, second: 0 },
+      },
+      { requestId: expect.any(String) }
+    )
   );
   expect(operations['automation.create']).toHaveBeenCalledTimes(1);
   expect(
@@ -732,17 +858,20 @@ it('keeps monthly edit values and rejects a resume instant outside the recorded 
   expect(screen.getByLabelText('Edit time (UTC)')).toHaveValue('09:30:00');
   await user.click(screen.getByRole('button', { name: 'Save changes' }));
   await waitFor(() =>
-    expect(operations['automation.update']).toHaveBeenCalledWith({
-      automationId: original.id,
-      expectedRevision: 1,
-      name: original.name,
-      prompt: original.prompt,
-      threadId: original.threadId,
-      monthlyUtc: monthly.monthlyUtc,
-      agentId: null,
-      profileId: null,
-      modelId: null,
-    })
+    expect(operations['automation.update']).toHaveBeenCalledWith(
+      {
+        automationId: original.id,
+        expectedRevision: 1,
+        name: original.name,
+        prompt: original.prompt,
+        threadId: original.threadId,
+        monthlyUtc: monthly.monthlyUtc,
+        agentId: null,
+        profileId: null,
+        modelId: null,
+      },
+      { requestId: expect.any(String) }
+    )
   );
   await user.click(screen.getByRole('button', { name: 'Close edit' }));
   await user.click(screen.getByRole('button', { name: 'Resume Poll status' }));
@@ -756,13 +885,18 @@ it('keeps monthly edit values and rejects a resume instant outside the recorded 
   await user.type(instant, '2999-02-28T09:30:00.000Z');
   await user.click(screen.getByRole('button', { name: 'Confirm resume' }));
   await waitFor(() =>
-    expect(operations['automation.update']).toHaveBeenLastCalledWith({
-      automationId: original.id,
-      expectedRevision: 2,
-      status: 'active',
-      scheduledAt: '2999-02-28T09:30:00.000Z',
-    })
+    expect(operations['automation.update']).toHaveBeenLastCalledWith(
+      {
+        automationId: original.id,
+        expectedRevision: 2,
+        status: 'active',
+        scheduledAt: '2999-02-28T09:30:00.000Z',
+      },
+      { requestId: expect.any(String) }
+    )
   );
+  const updates = vi.mocked(operations['automation.update']).mock.calls;
+  expect(updates[1]![1]!.requestId).not.toBe(updates[0]![1]!.requestId);
 });
 
 it('shows runsForUserId beside responsibleUserId, warns before resume, and supports hidden-Thread schedules', async () => {
@@ -807,11 +941,14 @@ it('shows runsForUserId beside responsibleUserId, warns before resume, and suppo
   await user.type(interval, '300');
   await user.click(screen.getByRole('button', { name: 'Save changes' }));
   await waitFor(() =>
-    expect(operations['automation.update']).toHaveBeenCalledWith({
-      automationId: 'auto_hidden',
-      expectedRevision: 3,
-      intervalSeconds: 300,
-    })
+    expect(operations['automation.update']).toHaveBeenCalledWith(
+      {
+        automationId: 'auto_hidden',
+        expectedRevision: 3,
+        intervalSeconds: 300,
+      },
+      { requestId: expect.any(String) }
+    )
   );
 
   await user.click(screen.getByRole('button', { name: 'Resume Poll status' }));
@@ -854,4 +991,270 @@ it('withholds automation creation and schedule write actions on an archived Work
   expect(screen.queryByRole('button', { name: /Delete Poll status/i })).toBeNull();
   expect(screen.getByRole('button', { name: 'Refresh automations' })).toBeEnabled();
   expect(screen.getAllByRole('button', { name: 'History Poll status' }).length).toBeGreaterThan(0);
+});
+
+const automationForms: FormCheck[] = (['create', 'edit', 'resume'] as const).map((kind) => ({
+  id: 'automation ' + kind,
+  operation: kind === 'create' ? 'automation.create' : 'automation.update',
+  compare: kind === 'edit',
+  async open(user) {
+    const create = kind === 'create',
+      resume = kind === 'resume';
+    let current = original;
+    const write = vi.fn();
+    const { mounted } = fixture({
+      'automation.list': async () => ({ items: [current] }),
+      [create ? 'automation.create' : 'automation.update']: write,
+    });
+    const action = async (name: string) => user.click(await screen.findByRole('button', { name }));
+    const name = textField(user, create ? 'Name' : 'Edit name');
+    const prompt = textField(user, create ? 'Worker input' : 'Edit worker input');
+    const interval = textField(user, create ? 'Interval (seconds)' : 'Edit interval (seconds)');
+    const instant = textField(user, 'Next nominal instant (UTC)');
+    const reopen = async () => {
+      await screen.findByText('Poll status');
+      if (!create && !screen.queryByLabelText(resume ? 'Next nominal instant (UTC)' : 'Edit name'))
+        await action(resume ? 'Resume Poll status' : 'Edit Poll status');
+    };
+    await reopen();
+    return {
+      visit: {
+        mounted,
+        reopen,
+        fields: () =>
+          resume ? [instant.field()] : [name.field(), prompt.field(), interval.field()],
+      },
+      calls: write.mock.calls,
+      reject(error) {
+        write.mockRejectedValue(error);
+      },
+      async fill(pass) {
+        if (resume) return instant.fill(pass === 1 ? resumeAt : '2999-01-02T00:00:00.000Z');
+        await name.fill(pass === 1 ? 'Watch changes' : 'Check releases');
+        if (create) {
+          await prompt.fill(pass === 1 ? 'Read updates' : 'Read releases');
+          if (pass === 1) {
+            await user.click(screen.getByRole('button', { name: /Target Thread/ }));
+            await user.click(await screen.findByRole('option', { name: 'Target thread' }));
+          }
+        }
+      },
+      read() {
+        const target = { automationId: original.id, expectedRevision: current.revision };
+        if (resume) return { ...target, status: 'active', scheduledAt: instant.read() };
+        expect(
+          screen.getByRole('button', { name: create ? /Target Thread$/ : /Edit target Thread$/ })
+        ).toHaveTextContent('Target thread');
+        return {
+          threadId: 'th1',
+          name: name.read(),
+          prompt: prompt.read(),
+          intervalSeconds: Number(interval.read()),
+          ...(create
+            ? { workspaceId: 'ws1' }
+            : { ...target, agentId: null, profileId: null, modelId: null }),
+        };
+      },
+      press: () =>
+        action(create ? 'Create paused automation' : resume ? 'Confirm resume' : 'Save changes'),
+      newer: {
+        async refresh() {
+          current = { ...original, prompt: 'New instruction', revision: 7 };
+          await action('Refresh automations');
+        },
+        check() {
+          expect(prompt.read()).toBe('New instruction');
+          expect(name.read()).toBe('Watch changes');
+        },
+      },
+    };
+  },
+}));
+checkForms(automationForms, { revisit: true });
+
+it.each(['Pause', 'Delete'])(
+  'reads the schedule after %s before offering it again',
+  async (action) => {
+    const user = userEvent.setup();
+    const schedule = { ...original, status: 'active', nextScheduledAt: resumeAt };
+    const peer = {
+      ...schedule,
+      id: 'auto_two',
+      name: 'Other',
+      actor: { ...schedule.actor, id: 'auto_two' },
+    };
+    const old = { items: [schedule, peer] };
+    const list = vi.fn().mockResolvedValue(old);
+    const answer = deferred<unknown>();
+    const send = vi.fn().mockReturnValue(answer.promise);
+    const { queryClient } = fixture({
+      'automation.list': list,
+      [action === 'Pause' ? 'automation.update' : 'automation.delete']: send,
+    });
+    const name = `${action} Poll status`;
+    const control = await screen.findByRole('button', { name });
+    await user.click(control);
+    if (action === 'Delete')
+      await user.click(
+        within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete automation' })
+      );
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    if (action === 'Pause') {
+      // A resume is already visible when the pause receipt arrives. Its older revision cannot replace this active row.
+      list.mockResolvedValue({ items: [{ ...schedule, revision: 3 }, peer] });
+      await act(() =>
+        queryClient.refetchQueries({ queryKey: ['automations', workspace.id], exact: true })
+      );
+    }
+    const before = list.mock.calls.length;
+    const pending = deferred<never>();
+    list.mockReturnValueOnce(pending.promise);
+    await act(async () =>
+      answer.resolve({
+        ...original,
+        revision: 2,
+        status: action === 'Pause' ? 'paused' : 'deleted',
+      })
+    );
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+    const held = () => {
+      expect(screen.getByRole('button', { name })).toBeDisabled();
+      expect(screen.getByRole('button', { name: `${action} Other` })).toBeEnabled();
+      expect(send).toHaveBeenCalledTimes(1);
+    };
+    held();
+    await act(async () => pending.reject(new TypeError('Read failed')));
+    await screen.findByText(failedResultRead);
+    held();
+    const failed = list.mock.calls.length;
+    await retryResultRead(user);
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(failed));
+    await waitFor(() => expect(screen.getByRole('button', { name })).toBeEnabled());
+    expect(send).toHaveBeenCalledTimes(1);
+  }
+);
+
+it('asks again before deleting a schedule that changed during the question', async () => {
+  const user = userEvent.setup();
+  const list = vi.fn().mockResolvedValue({ items: [original] });
+  const remove = vi.fn().mockResolvedValue({ ...original, status: 'deleted', revision: 3 });
+  const { queryClient } = fixture({ 'automation.list': list, 'automation.delete': remove });
+  const reread = () =>
+    act(() => queryClient.refetchQueries({ queryKey: ['automations', workspace.id], exact: true }));
+  const open = async () =>
+    user.click(await screen.findByRole('button', { name: 'Delete Poll status' }));
+  const dialog = () => within(screen.getByRole('dialog', { name: 'Delete automation' }));
+  const confirm = () => dialog().getByRole('button', { name: 'Delete automation' });
+  await open();
+  expect(confirm()).toBeEnabled();
+  await reread();
+  expect(confirm()).toBeEnabled();
+  list.mockResolvedValue({ items: [{ ...original, revision: 2, prompt: 'Check the deployment' }] });
+  await reread();
+  await dialog().findByText(/automation changed/i);
+  expect(confirm()).toBeDisabled();
+  expect(remove).not.toHaveBeenCalled();
+  await user.click(dialog().getByRole('button', { name: 'Cancel' }));
+  await open();
+  await user.click(confirm());
+  await waitFor(() =>
+    expect(remove).toHaveBeenCalledExactlyOnceWith(
+      { automationId: original.id },
+      { requestId: expect.any(String) }
+    )
+  );
+});
+
+it('can pause and delete a schedule independently while its edit has no answer', async () => {
+  const user = userEvent.setup();
+  const update = vi.fn().mockRejectedValue(new TypeError('Lost'));
+  const remove = vi.fn().mockRejectedValue(new TypeError('Lost'));
+  const list = vi.fn().mockResolvedValue({ items: [original] });
+  fixture({ 'automation.list': list, 'automation.update': update, 'automation.delete': remove });
+  await user.click(await screen.findByRole('button', { name: 'Edit Poll status' }));
+  await user.type(screen.getByLabelText('Edit name'), ' today');
+  await user.click(screen.getByRole('button', { name: 'Save changes' }));
+  await screen.findByText(unknownOutcome.automationUpdated(original.id));
+  list.mockResolvedValue({
+    items: [{ ...original, revision: 2, status: 'active', nextScheduledAt: resumeAt }],
+  });
+  await lookAgain(user);
+  await user.click(await screen.findByRole('button', { name: 'Pause Poll status' }));
+  await screen.findByText(unknownOutcome.automationPaused(original.id));
+  await user.click(screen.getByRole('button', { name: 'Delete Poll status' }));
+  await user.click(
+    within(await screen.findByRole('dialog')).getByRole('button', { name: 'Delete automation' })
+  );
+  await screen.findByText(unknownOutcome.automationDeleted(original.id));
+  expect(screen.getByText(unknownOutcome.automationUpdated(original.id))).toBeVisible();
+  expect(screen.getByText(unknownOutcome.automationPaused(original.id))).toBeVisible();
+  expect(screen.queryByRole('button', { name: 'Save changes' })?.matches(':enabled') ?? false).toBe(
+    false
+  );
+  expect(update.mock.calls.map(([input]) => input)).toEqual([
+    expect.objectContaining({ name: 'Poll status today', automationId: original.id }),
+    expect.objectContaining({ status: 'paused', automationId: original.id }),
+  ]);
+  expect(remove).toHaveBeenCalledTimes(1);
+  expect(remove.mock.calls[0]?.[0]).toEqual({ automationId: original.id });
+});
+
+it('keeps a notice for an unanswered pause after the schedule leaves the filtered list', async () => {
+  const user = userEvent.setup();
+  const update = vi.fn().mockRejectedValue(new TypeError('Lost'));
+  const list = vi
+    .fn()
+    .mockResolvedValueOnce({
+      items: [{ ...original, status: 'active', nextScheduledAt: resumeAt }],
+    })
+    .mockResolvedValue({ items: [] });
+  fixture({ 'automation.list': list, 'automation.update': update });
+  await user.click(await screen.findByRole('button', { name: 'Pause Poll status' }));
+  await screen.findByText(unknownOutcome.automationPaused(original.id));
+  await lookAgain(user);
+  await screen.findByText('No automations');
+  expect(screen.getByText(unknownOutcome.automationPaused(original.id))).toBeVisible();
+  await leaveChange(user);
+  expect(update).toHaveBeenCalledTimes(1);
+});
+
+it('keeps a written name when the next read hides the schedule details', async () => {
+  const user = userEvent.setup();
+  const { name, threadId, actor, prompt, ...rest } = original;
+  const list = vi
+    .fn()
+    .mockResolvedValueOnce({ items: [original] })
+    .mockResolvedValue({ items: [{ ...rest, revision: 2, detailsHidden: true }] });
+  const { operations } = fixture({ 'automation.list': list });
+  await user.click(await screen.findByRole('button', { name: 'Edit Poll status' }));
+  await user.type(screen.getByLabelText('Edit name'), ' today');
+  await user.click(screen.getByRole('button', { name: 'Refresh automations' }));
+  await screen.findByText(`Schedule ${original.id}`);
+  expect(screen.getByDisplayValue('Poll status today')).toBeVisible();
+  expect(screen.getByText(/details are hidden/i)).toBeVisible();
+  expect(screen.getByRole('button', { name: 'Save changes' })).toBeDisabled();
+  expect(operations['automation.update']).not.toHaveBeenCalled();
+});
+
+it('reads again without creating twice when the list fails after a confirmed creation', async () => {
+  const user = userEvent.setup();
+  const list = vi
+    .fn()
+    .mockResolvedValueOnce({ items: [] })
+    .mockRejectedValueOnce(new TypeError('Lost'))
+    .mockResolvedValue({ items: [original] });
+  const { operations } = fixture({
+    'automation.list': list,
+    'automation.create': vi.fn().mockResolvedValue(original),
+  });
+  await user.type(await screen.findByLabelText('Name'), original.name);
+  await user.type(screen.getByLabelText('Worker input'), original.prompt);
+  await user.click(screen.getByRole('button', { name: /Target Thread/ }));
+  await user.click(screen.getByRole('option', { name: 'Target thread' }));
+  await user.click(screen.getByRole('button', { name: 'Create paused automation' }));
+  await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+  await user.click(screen.getByRole('button', { name: 'Refresh automations' }));
+  await screen.findByText(original.name);
+  expect(list).toHaveBeenCalledTimes(3);
+  expect(operations['automation.create']).toHaveBeenCalledTimes(1);
 });

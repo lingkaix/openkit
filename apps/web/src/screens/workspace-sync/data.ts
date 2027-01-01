@@ -1,6 +1,6 @@
 import type { CoreClient } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { changeKey, threadHome, useSentChanges } from '../../app/sent-change';
 import { useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
@@ -222,6 +222,5 @@ export const recoveryDecision = defineForm<RecoveryTarget, {}, null>()({
   words: 'your recovery decision was recorded',
   refusal: "Couldn't submit that recovery decision.",
   input: (t) => t,
-  refresh: (cache, t) =>
-    cache.invalidateQueries({ queryKey: workspaceSyncKeys.projection(t.workspaceId) }),
+  refresh: (cache, t) => readProjection(cache, workspaceSyncKeys.projection(t.workspaceId)),
 });

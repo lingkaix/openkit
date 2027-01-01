@@ -27,6 +27,7 @@ it.each(['unchanged', 'edited', 'retyped', 'refused', 'pending'])(
     const blank = { title: '', file: null as File | null };
     const definition = {
       id: 'test.import',
+      creates: true,
       operation: 'artifact.import',
       words: 'the Artifact was imported',
       labels: { title: 'Title', file: 'File' },
@@ -84,7 +85,39 @@ it.each(['unchanged', 'edited', 'retyped', 'refused', 'pending'])(
 import { rangeCorrection } from '../screens/artifacts/judgement-data';
 import { goalForms, settingsValues } from '../screens/goal/data';
 import { materialKeys, materialSave } from '../screens/material/data';
-import { overlap } from './change-form';
+import { defineForm, overlap, readProjection } from './change-form';
+
+it('accepts a definition by default only when its refresh returns the read', () => {
+  const define = defineForm<string, Record<string, never>, null>();
+  const operation: 'channel.confirm' = 'channel.confirm';
+  const fields = {
+    id: 'confirm',
+    operation,
+    words: 'the channel was confirmed',
+    labels: {},
+    identity: (id: string) => [id],
+    things: (id: string) => [[id]],
+    input: (id: string) => ({ id }),
+  };
+  function read(cache: QueryClient) {
+    return readProjection(cache, ['channels']);
+  }
+  async function startOnly(cache: QueryClient) {
+    void readProjection(cache, ['channels']);
+  }
+  // @ts-expect-error A confirmation needs the result of the read.
+  define({ ...fields, refresh: async () => {} });
+  const missing = { refresh: startOnly };
+  // @ts-expect-error Starting the read without returning it loses a failure.
+  define({ ...fields, ...missing });
+  const answerIsRead = (channel: { state: string }) => channel.state === 'open';
+  // @ts-expect-error When the answer is incomplete, the form still needs a read.
+  define({ ...fields, answerIsRead, refresh: async () => {} });
+
+  define({ ...fields, refresh: read });
+  define({ ...fields, creates: true, refresh: async () => {} });
+  define({ ...fields, answerIsRead: true, refresh: async () => {} });
+});
 
 const card = { workspaceId: 'ws', threadId: 'thread', goalId: 'goal', cardId: 'first' };
 const next = { ...card, cardId: 'other' };
@@ -150,6 +183,7 @@ it('keeps a form editable while its typed name is held by another change', async
   };
   const definition = {
     id: 'test.create-slot',
+    creates: true,
     operation: 'provider-subscription.account-create',
     words: 'the account slot was created',
     labels: { name: 'Account slot' },

@@ -3,7 +3,7 @@ import type { CoreClient, GetArtifactResponse } from '@openkit/core-client';
 import type { QueryClient } from '@tanstack/react-query';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from 'react-router-dom';
-import { type Baseline, defineForm, type ReadSource } from '../../app/change-form';
+import { type Baseline, defineForm, type ReadSource, readProjection } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import {
   changeKey,
@@ -682,8 +682,7 @@ const reviewChoice = defineForm<
   things: (t) => [[...reviewPath(t), 'select']],
   labels: { reason: 'Selection reason' },
   input: (t, { reason }) => ({ ...t, ...(reason.trim() ? { reason: reason.trim() } : {}) }),
-  refresh: (cache, t) =>
-    cache.invalidateQueries({ queryKey: goalKeys.reviews(t.workspaceId, t.artifactId) }),
+  refresh: (cache, t) => readProjection(cache, goalKeys.reviews(t.workspaceId, t.artifactId)),
 });
 type Feedback = {
   feedback: string;
@@ -707,11 +706,10 @@ const reviewDecision = defineForm<
     ...(rangeFeedback ? { rangeFeedback } : {}),
   }),
   refresh: (cache, t) =>
-    Promise.all(
-      [goalKeys.reviews(t.workspaceId, t.artifactId), workspaceKeys.attention(t.workspaceId)].map(
-        (queryKey) => cache.invalidateQueries({ queryKey })
-      )
-    ),
+    Promise.all([
+      readProjection(cache, goalKeys.reviews(t.workspaceId, t.artifactId)),
+      cache.invalidateQueries({ queryKey: workspaceKeys.attention(t.workspaceId) }),
+    ]),
 });
 export function useArtifactReviewChanges(
   workspaceId: string,

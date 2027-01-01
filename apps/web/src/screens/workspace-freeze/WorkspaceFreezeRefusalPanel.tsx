@@ -7,7 +7,11 @@ import { held, threadHome, useSentChanges } from '../../app/sent-change';
 import { Button, Card, Eyebrow, InlineAlert } from '../../primitives';
 import { decisionKey, useInterruptTurn } from '../chat/data';
 import { useGoalBlocker } from '../goal/data';
-import { cancelScheduledWork } from '../operations/data';
+import {
+  cancelledWithoutListAccess,
+  cancelScheduledWork,
+  useSchedulerAdmissions,
+} from '../operations/data';
 import { recoveryDecision } from '../workspace-sync/data';
 import {
   workspaceBlockerKindLabel,
@@ -91,10 +95,46 @@ export function WorkspaceFreezeRefusalPanel({
 }
 
 function QuickActionButton({ action }: { action: WorkspaceQuickAction }) {
+  if (action.operationId === 'scheduler.cancel') return <CancelAdmission action={action} />;
   if (action.operationId !== 'goal.cancel' && action.operationId !== 'goal.card.cancel')
     return <OtherAction action={action} />;
   return <CancelGoal action={action} />;
 }
+function CancelAdmission({
+  action,
+}: {
+  action: Extract<WorkspaceQuickAction, { operationId: 'scheduler.cancel' }>;
+}) {
+  const cache = useQueryClient();
+  const changes = useSentChanges(useCoreClient());
+  // This panel may be the first visit to the queue. Register Recovery's read
+  // without fetching the list before a result needs verification.
+  const admissions = useSchedulerAdmissions(action.input.workspaceId, { enabled: false });
+  const form = changes.forms.bind(
+    cancelScheduledWork,
+    action.input,
+    { revision: null, values: {} },
+    cache
+  );
+  return (
+    <div className="flex flex-col gap-1">
+      <Button
+        size="sm"
+        variant="secondary"
+        isDisabled={!form.send}
+        onPress={() => void form.send?.()}
+      >
+        {workspaceQuickActionLabel(action)}
+      </Button>
+      <ChangeStatus
+        changes={changes}
+        state={form.state}
+        readError={admissions.kind === 'denied' ? cancelledWithoutListAccess : undefined}
+      />
+    </div>
+  );
+}
+
 function CancelGoal({
   action,
 }: {
@@ -125,7 +165,10 @@ function CancelGoal({
 function OtherAction({
   action,
 }: {
-  action: Exclude<WorkspaceQuickAction, { operationId: 'goal.cancel' | 'goal.card.cancel' }>;
+  action: Exclude<
+    WorkspaceQuickAction,
+    { operationId: 'goal.cancel' | 'goal.card.cancel' | 'scheduler.cancel' }
+  >;
 }) {
   const cache = useQueryClient();
   const changes = useSentChanges(useCoreClient());
@@ -149,15 +192,6 @@ function OtherAction({
           state: stop.state(workspaceId, threadId, turnId),
           run: () => stop.mutate({ workspaceId, threadId, turnId }),
         };
-      }
-      case 'scheduler.cancel': {
-        const form = changes.forms.bind(
-          cancelScheduledWork,
-          action.input,
-          { revision: null, values: {} },
-          cache
-        );
-        return { state: form.state, run: () => void form.send?.() };
       }
       case 'pending-request.withdraw': {
         const { workspaceId, threadId, pendingRequestId } = action.input;

@@ -1,9 +1,9 @@
 import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render } from '@testing-library/react';
 import { vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
+import { renderForm as render } from '../../test/form-check';
 
 export const POISON = 'okt_FAKE_4';
 export const RECOVERY = {

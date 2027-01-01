@@ -8,7 +8,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
 import { CopyText } from '../../app/CopyText';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { type ChangeSnapshot, currentList, held, useSentChanges } from '../../app/sent-change';
 import {
@@ -79,7 +79,7 @@ const accessKey = 'credentials';
 const recordKey = 'credentials.record';
 const refreshCredentials = (cache: ReturnType<typeof useQueryClient>) =>
   Promise.all([
-    cache.invalidateQueries({ queryKey: QUERY_KEY, exact: true }),
+    readProjection(cache, QUERY_KEY),
     cache.invalidateQueries({ queryKey: ['settings', 'my-admin-tokens'] }),
   ]);
 const access = {
@@ -404,7 +404,7 @@ function Credentials({
   function settled(result?: ChangeSnapshot) {
     if (result?.status === 401)
       void cache.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
-    if (result && result.phase !== 'confirmed') void refreshCredentials(cache);
+    if (result && result.phase !== 'confirmed') void refreshCredentials(cache).catch(() => {});
   }
   function write(action: Selection) {
     setNotice('');

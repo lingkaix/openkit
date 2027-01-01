@@ -1,7 +1,7 @@
 import { ApiCallError } from '@openkit/core-client';
 import { useQueryClient } from '@tanstack/react-query';
 import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { held, useSentChanges } from '../../app/sent-change';
 import {
@@ -38,7 +38,7 @@ function vaultAccess(operation: 'vault.lock' | 'vault.unlock') {
     things: () => [['vault-access']],
     home: () => 'vault-access',
     input: () => ({}),
-    refresh: (cache) => cache.invalidateQueries({ queryKey: ['settings', 'vault-admin'] }),
+    refresh: (cache) => readProjection(cache, ['settings', 'vault-admin']),
   });
 }
 const lockVault = vaultAccess('vault.lock');
@@ -50,6 +50,7 @@ export function VaultAdminScreen() {
   const changes = useSentChanges(client);
   const cache = useQueryClient();
   const operation = changes.read().findLast((s) => s.home === 'vault-access');
+  const retryResult = operation && changes.forms.retryRead(operation);
   const pending = operation?.phase === 'sending';
   const base = { values: {}, revision: null };
   const lock = changes.forms.bind(lockVault, null, base, cache);
@@ -75,7 +76,7 @@ export function VaultAdminScreen() {
   );
   const denied = status.kind === 'denied';
   const statusRetained = status.kind === 'observed' && status.retained;
-  const busy = status.isFetching || held(operation);
+  const busy = status.isFetching || held(operation) || lock.locked || unlock.locked;
   const vault = status.kind === 'observed' ? status.data : undefined;
   const canUnlock = !busy && !statusRetained && vault?.state === 'locked';
   const canLock = !busy && !statusRetained && vault?.state === 'available';
@@ -95,6 +96,13 @@ export function VaultAdminScreen() {
       <ChangeStatus
         changes={changes}
         state={operation}
+        readError={
+          operation && changes.forms.readDenied(operation)
+            ? (operation.operation === 'vault.lock'
+                ? 'The Vault was locked.'
+                : 'The Vault was unlocked.') + " Couldn't read the latest state. Check your access."
+            : undefined
+        }
         refused={
           operation?.operation === 'vault.unlock' && operation.code === 'vault_unlock_failed' ? (
             <InlineAlert message="The Vault is still locked. Check the Vault key file on the server and try again." />
@@ -111,7 +119,7 @@ export function VaultAdminScreen() {
       <EarlierChanges changes={changes} home={serverVaultHome} />
       {status.kind === 'loading' || (status.isFetching && !pending && !vault) ? (
         <Skeleton lines={6} />
-      ) : denied ? (
+      ) : retryResult && !vault ? null : denied ? (
         <EmptyState
           icon="key"
           title="Access denied"
@@ -126,7 +134,7 @@ export function VaultAdminScreen() {
         <InlineAlert message="Couldn't load Vault status." onRetry={retry} />
       ) : (
         <>
-          {statusRetained ? (
+          {statusRetained && !retryResult ? (
             <InlineAlert
               message="Couldn't refresh Vault status. Retained values stay visible below."
               onRetry={retry}

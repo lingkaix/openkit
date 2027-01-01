@@ -1,6 +1,6 @@
 import { hashKey, type QueryClient, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import type { ChangeSnapshot, Input } from '../../app/sent-change';
 import { changeKey, held as isHeld, useSentChanges } from '../../app/sent-change';
@@ -262,10 +262,7 @@ function createSession({
         kind === 'code'
           ? "This code wasn't accepted. Check the latest code you received and enter it again."
           : 'The server refused this change.',
-      refresh: async (cache) => {
-        void cache.cancelQueries({ queryKey: listKey, exact: true });
-        await cache.invalidateQueries({ queryKey: listKey, exact: true });
-      },
+      refresh: (cache) => readProjection(cache, listKey),
     });
     const form = changes.forms.bind(definition, thing, current, queryClient);
     return {
@@ -378,7 +375,7 @@ function createSession({
         if (state.phase === 'unknown' && fromDialog) update(() => ({ dialog: null }));
         // An older list cannot unlock a second press, even after navigating back.
         void queryClient.cancelQueries({ queryKey: listKey, exact: true });
-        void form.refresh();
+        void form.refresh().catch(() => {});
       });
   }
   return {
@@ -530,6 +527,15 @@ export function useMyChannelsSession(
     session,
     held,
     changes,
+    failedReads: changes
+      .read()
+      .filter(
+        (s) =>
+          (s.home === channelHome(user, 'change') ||
+            s.home === channelHome(user, 'close') ||
+            s.home === pairHome(user)) &&
+          changes.forms.retryRead(s)
+      ),
     change: changes.read().findLast((s) => s.home === channelHome(user, 'change') && isHeld(s)),
     pairChanges: changes.read().filter((state) => state.home === pairHome(user) && isHeld(state)),
     closingChanges: changes

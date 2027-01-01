@@ -5,12 +5,20 @@ import {
 } from '@openkit/app-api-schemas';
 import { type CoreClient, createCoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
 import { coreFailure } from '../../test/operation-failure';
-import { leaveChange, repeatChange, repeatLabel, unknownOutcome } from '../../test/sent-change';
+import {
+  failedResultRead,
+  leaveChange,
+  repeatChange,
+  repeatLabel,
+  retryResultRead,
+  unknownOutcome,
+} from '../../test/sent-change';
 import { hasUrlCredentials, redactSecretShapedText } from './secret-safe';
 import { VaultScreen } from './VaultScreen';
 import { VaultSecretsPanel } from './VaultSecretsPanel';
@@ -360,6 +368,49 @@ describe('Vault secret administration', () => {
     expect(document.body.textContent).not.toContain(SECRET);
     expect(cacheBytes(cache)).not.toContain(SECRET);
   });
+  it('keeps grant creation held until the visible Workspace secrets list is read again', async () => {
+    const user = userEvent.setup();
+    const { operations } = setup();
+    const create = operations['vault.grant-create'];
+    const list = operations['vault.grant-list'];
+    const pending = deferred<unknown>();
+    const button = () => screen.getByRole('button', { name: 'Create grant' });
+    await waitFor(() => expect(button()).toBeEnabled());
+    const destination = 'https://tools.example.test';
+    await user.type(screen.getByLabelText('Grant destination (scheme://host[:port])'), destination);
+    await user.click(button());
+    const confirm = await screen.findByRole('button', { name: 'Confirm' });
+    const before = list.mock.calls.length;
+    list.mockReturnValueOnce(pending.promise);
+    await user.click(confirm);
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+    expect(create).toHaveBeenCalledOnce();
+    expect(button()).toBeDisabled();
+    await act(async () => pending.reject(new TypeError('Private grant detail')));
+    await screen.findByText(failedResultRead);
+    expect(screen.getByRole('alert')).toHaveTextContent(failedResultRead);
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled();
+    expect(document.body.textContent).not.toContain('Private grant detail');
+    for (const action of screen.queryAllByRole('button', { name: 'Create grant' }))
+      expect(action).toBeDisabled();
+
+    const attempts = list.mock.calls.length;
+    const added = {
+      ...grant,
+      grantId: 'grant_00000000-0000-7384-bb27-4e38ade00776',
+      targetAgentId: null,
+      destination,
+      expiresAt: null,
+    };
+    list.mockResolvedValue({ items: [grant, added] });
+    await retryResultRead(user);
+    await screen.findByText(/Any agent.*https:\/\/tools\.example\.test/);
+    expect(list.mock.calls.length).toBeGreaterThan(attempts);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(button()).toBeEnabled();
+    expect(create).toHaveBeenCalledOnce();
+  });
+
   it('rotates and revokes explicitly, and creates a gateway grant', async () => {
     const { operations, cache } = setup();
     await userEvent.click(

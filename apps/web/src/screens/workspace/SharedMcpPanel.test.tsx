@@ -5,6 +5,7 @@ import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { leaveChange, lookAgain } from '../../test/sent-change';
 import { SharedMcpPanel } from './SharedMcpPanel';
 
 const SHARED_MCP_READ_SET: ConfigReadSet = {
@@ -75,7 +76,7 @@ describe('Workspace shared MCP supply', () => {
     await userEvent.click(
       await screen.findByRole('button', { name: 'Disable Shared example here' })
     );
-    await screen.findByText(/Its outcome may be unknown/);
+    await screen.findByText("We don't know if Shared example was disabled here.");
     expect(screen.getByRole('button', { name: 'Disable Shared example here' })).toBeDisabled();
     expect(document.body.textContent).not.toContain('okt_fake_canary');
     expect(
@@ -86,7 +87,15 @@ describe('Workspace shared MCP supply', () => {
           .map((m) => m.state)
       )
     ).not.toContain('okt_fake_canary');
-    await userEvent.click(screen.getByRole('button', { name: 'Refresh shared supply' }));
+    const reads = operations['catalog.shared-mcp-list'].mock.calls.length;
+    const user = userEvent.setup();
+    await lookAgain(user);
+    await waitFor(() =>
+      expect(operations['catalog.shared-mcp-list'].mock.calls.length).toBeGreaterThan(reads)
+    );
+    expect(screen.getByRole('button', { name: 'Disable Shared example here' })).toBeDisabled();
+    expect(document.body.textContent).not.toContain('okt_fake_canary');
+    await leaveChange(user);
     await waitFor(() =>
       expect(screen.getByRole('button', { name: 'Disable Shared example here' })).toBeEnabled()
     );

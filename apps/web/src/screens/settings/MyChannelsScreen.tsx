@@ -167,7 +167,7 @@ function MyChannels({
   readonly workspaces: readonly Workspace[];
   readonly hidden: boolean;
 }) {
-  const { operations } = useCoreClient();
+  const client = useCoreClient();
   const queryClient = useQueryClient();
   const offline = useConnection().posture === 'offline' || isOffline();
   // Sign-in and sign-out clear the queries of the settings.
@@ -180,12 +180,8 @@ function MyChannels({
     [generation, user]
   );
 
-  const { session, held, changes, change, closingChanges, pairChanges } = useMyChannelsSession(
-    generation,
-    user,
-    listKey,
-    credentialsKey
-  );
+  const { session, held, changes, change, closingChanges, pairChanges, failedReads } =
+    useMyChannelsSession(generation, user, listKey, credentialsKey);
   const { dialog, secrets, notice } = held;
   const page = useRef<HTMLDivElement>(null);
 
@@ -196,8 +192,8 @@ function MyChannels({
       retry: false,
       queryFn: async ({ signal }) => {
         const [channelList, pairList] = await Promise.all([
-          operations['channel.list']({}, { signal }),
-          operations['channel.pair-list']({}, { signal }),
+          client.operations['channel.list']({}, { signal }),
+          client.operations['channel.pair-list']({}, { signal }),
         ]);
         signal.throwIfAborted();
         if (generation !== accountGeneration()) throw new Error('The account changed.');
@@ -223,7 +219,7 @@ function MyChannels({
     enabled: !hidden,
     retry: false,
     queryFn: async ({ signal }) => {
-      const answer = await operations['credential.list']({}, { signal });
+      const answer = await client.operations['credential.list']({}, { signal });
       signal.throwIfAborted();
       if (generation !== accountGeneration()) throw new Error('The account changed.');
       return answer;
@@ -266,6 +262,19 @@ function MyChannels({
   }, [isOpen]);
 
   if (hidden) return null;
+  const unseen = secrets.some(({ shown }) => !shown)
+    ? ' Your new key or code is shown after that.'
+    : '';
+  const failure = `Couldn't load the current list. Until it loads, you can only close channels.${unseen}`;
+  const readFailures = failedReads.map((state) => (
+    <ChangeStatus
+      key={state.requestId}
+      changes={changes}
+      state={state}
+      readError={changes.forms.readDenied(state) ? undefined : `Saved. ${failure}`}
+    />
+  ));
+  if (failedReads.length && list.kind !== 'observed') return <Frame>{readFailures}</Frame>;
   if (list.kind === 'denied') return <Refused error={list.error} />;
   if (!session || !view || list.kind !== 'observed') {
     return (
@@ -291,23 +300,17 @@ function MyChannels({
   }
   const closingDraft = draft?.target.kind === 'close' && closing(draft.target.channel);
   const locked = offline || changing || closingChanges.length > 0 || invalid || list.retained;
-  const unseen = secrets.some(({ shown }) => !shown)
-    ? ' Your new key or code is shown after that.'
-    : '';
   const reload = () => {
-    void list.refetch();
+    if (failedReads.length) void changes.forms.retryRead(failedReads[0]!)?.();
+    else void list.refetch();
     void credentialsQuery.refetch();
   };
   const blocked = offline ? (
     <InlineAlert variant="notice" message={OFFLINE} />
   ) : change?.phase === 'sending' || closingChanges.some((s) => s.phase === 'sending') ? (
     <InlineAlert variant="informative" message="Sending your change. Waiting for the answer." />
-  ) : list.retained && !list.isFetching ? (
-    <InlineAlert
-      variant="notice"
-      message={`Couldn't load the current list. Until it loads, you can only close channels.${unseen}`}
-      onRetry={reload}
-    />
+  ) : failedReads.length && !list.isFetching ? null : list.retained && !list.isFetching ? (
+    <InlineAlert variant="notice" message={failure} onRetry={reload} />
   ) : invalid || list.retained ? (
     <InlineAlert variant="informative" message={`Checking the current list…${unseen}`} />
   ) : null;
@@ -412,6 +415,7 @@ function MyChannels({
             retained={list.retained}
           />
           {blocked}
+          {!list.isFetching && readFailures}
           {status(change)}
           {closingChanges.map(status)}
           {pairChanges.filter((state) => !pairKeys.has(state.context as string)).map(status)}

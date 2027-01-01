@@ -1,8 +1,8 @@
 import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render } from '@testing-library/react';
 import { vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { renderForm as render } from '../../test/form-check';
 import { VaultSecretsPanel } from './VaultSecretsPanel';
 
 export const SECRET = 'ghp_fake_test_only_canary';

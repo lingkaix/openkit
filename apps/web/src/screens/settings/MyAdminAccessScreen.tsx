@@ -1,9 +1,9 @@
 import { ApiCallError } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { currentList, held, useSentChanges } from '../../app/sent-change';
+import { currentList, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -33,7 +33,7 @@ const chooseDefault = defineForm<string, Record<never, never>, null>()({
   input: (tokenId) => ({ tokenId }),
   refresh: (cache) =>
     Promise.all([
-      cache.invalidateQueries({ queryKey: QUERY_KEY, exact: true }),
+      readProjection(cache, QUERY_KEY),
       cache.invalidateQueries({ queryKey: credentialsKey, exact: true }),
     ]),
 });
@@ -57,7 +57,7 @@ export function MyAdminAccessScreen() {
       .send?.()
       .then((result) => {
         if (result?.phase === 'refused' || result?.phase === 'unknown')
-          void chooseDefault.refresh(queryClient, tokenId);
+          void chooseDefault.refresh(queryClient, tokenId).catch(() => {});
         if (result?.status === 401)
           void queryClient.invalidateQueries({ queryKey: accountAdmissionKey, exact: true });
       });
@@ -141,7 +141,9 @@ export function MyAdminAccessScreen() {
                 {!current && distinct && usable ? (
                   <Button
                     variant="secondary"
-                    isDisabled={held(state) || connection.failed || listed.isFetching}
+                    isDisabled={
+                      !chooseForm(item.tokenId).send || connection.failed || listed.isFetching
+                    }
                     onPress={() => choose(item.tokenId)}
                   >
                     Use as default

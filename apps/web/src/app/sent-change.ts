@@ -37,6 +37,7 @@ export type Input<K extends Operation> = K extends Operation
       | (K extends 'user.registration-invite' ? 'email' : never)
       | (K extends 'mcp.oauth-approve' ? 'consentToken' : never)
       | (K extends 'channel.confirm' ? 'answer' : never)
+      | (K extends 'vault.reference-rebind' ? 'materialBase64' : never)
       | (K extends MaterialOperation ? 'material' | 'fields' : never)
     > &
       (K extends 'conversation.submit'
@@ -134,6 +135,7 @@ export type Secret<K extends Operation> = K extends 'vault.user-secret-rotate'
         | 'channel.confirm'
         | 'config.apply'
         | 'vault.provider-api-key-set'
+        | 'vault.reference-rebind'
         | MaterialOperation
     ? string
     : never;
@@ -581,6 +583,8 @@ class SentChanges {
         return invoke({ ...input, consentToken: secret }, { requestId });
       if (operation === 'channel.confirm' && secret !== undefined)
         return invoke({ ...input, answer: secret }, { requestId });
+      if (operation === 'vault.reference-rebind')
+        return invoke({ ...input, materialBase64: secret }, { requestId });
       if (operation === 'vault.provider-api-key-set')
         return invoke({ ...input, apiKey: secret }, { requestId });
       if (operation === 'config.apply' && secret !== undefined)

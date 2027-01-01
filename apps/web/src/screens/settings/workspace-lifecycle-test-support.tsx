@@ -1,10 +1,10 @@
 import type { CoreClient, WorkspaceRecord } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { renderForm as render } from '../../test/form-check';
 import { accountAdmissionKey } from '../account/session';
 import { GeneralSettingsScreen } from './GeneralSettingsScreen';
 
@@ -101,5 +101,9 @@ export function renderSettings(
     </QueryClientProvider>
   );
   const view = render(<GeneralSettingsScreen />, { wrapper });
-  return { queryClient, container: view.container };
+  return {
+    queryClient,
+    container: view.container,
+    remountInSameSession: view.remountInSameSession,
+  };
 }

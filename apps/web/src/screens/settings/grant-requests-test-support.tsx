@@ -2,9 +2,9 @@ import type { VaultGrantRequestTerms, VaultGrantRequestView } from '@openkit/app
 import type { CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render } from '@testing-library/react';
 import { vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { renderForm as render } from '../../test/form-check';
 import { approval, dashboard, ITEM } from '../chat/timeline/__fixtures__/tw57fix';
 import { VaultGrantRequestsPanel } from './VaultGrantRequestsPanel';
 

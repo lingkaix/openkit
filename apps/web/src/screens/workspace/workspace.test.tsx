@@ -27,10 +27,13 @@ import {
 } from '../../test/knowledge-fixtures';
 import { coreFailure } from '../../test/operation-failure';
 import {
+  failedResultRead,
   leaveChange,
   lookAgain,
+  pressPastDeadline,
   repeatChange,
   repeatLabel,
+  retryResultRead,
   unknownOutcome,
 } from '../../test/sent-change';
 import { credentialsKey } from '../account/session';
@@ -4317,19 +4320,25 @@ describe('Catalog', () => {
       timeoutMs: 60_000,
       requestId: expect.any(String),
     });
-    updateMcpBinding.mockRejectedValueOnce(new ApiCallError(409, 'Binding changed'));
-    await user.click(screen.getByRole('button', { name: 'Save Echo configured tools' }));
-    expect(
-      await screen.findByText(/Configured tools save could not be confirmed/)
-    ).toBeInTheDocument();
-    expect(allowed).toHaveValue('read, send');
-    expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeDisabled();
+    await waitFor(() => expect(allowed).toBeEnabled());
+    await user.clear(allowed);
+    await user.type(allowed, 'read, send');
+    updateMcpBinding.mockRejectedValueOnce(new TypeError('Response lost'));
+    const save = () => screen.getByRole('button', { name: 'Save Echo configured tools' });
+    await user.click(save());
+    const unknown = "We don't know if the rules for echo were saved.";
+    await screen.findByText(unknown);
+    function held() {
+      expect(allowed).toHaveValue('read, send');
+      expect(save()).toBeDisabled();
+      expect(screen.getByText(unknown)).toBeVisible();
+      expect(updateMcpBinding).toHaveBeenCalledTimes(3);
+    }
+    held();
     get.mockRejectedValueOnce(new Error('Current binding unavailable'));
-    await user.click(screen.getByRole('button', { name: 'Refresh Echo tools' }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Refresh Echo tools' })).toBeEnabled()
-    );
-    expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeDisabled();
+    await lookAgain(user);
+    await screen.findByText(/Couldn't check just now/);
+    held();
     get.mockResolvedValue({
       ...catalog,
       revision: 4,
@@ -4341,29 +4350,51 @@ describe('Catalog', () => {
         enabled: true,
       })),
     });
-    await user.click(screen.getByRole('button', { name: 'Refresh Echo tools' }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeEnabled()
+    await lookAgain(user);
+    await screen.findByText('Current configured tools: fresh-read');
+    held();
+    await leaveChange(user);
+    const review = await screen.findByRole('region', { name: 'Review configured tools' });
+    expect(review).toHaveTextContent('fresh-read');
+    expect(review).toHaveTextContent('read, send');
+    await user.click(
+      within(review).getByRole('button', { name: 'Keep my draft on newer version' })
     );
-    expect(screen.getByRole('textbox', { name: 'Echo configured tools' })).toHaveValue(
-      'read, send'
+    expect(allowed).toHaveValue('read, send');
+    get.mockResolvedValue({
+      ...catalog,
+      revision: 5,
+      readSet: refreshed,
+      mcp: catalog.mcp.map((server) => ({
+        ...server,
+        bindingRevision: 4,
+        allowedTools: ['read', 'send'],
+        enabled: true,
+      })),
+    });
+    await user.click(save());
+    await waitFor(() => expect(updateMcpBinding).toHaveBeenCalledTimes(4));
+    expect(updateMcpBinding.mock.calls[3][0]).toEqual({
+      workspaceId: WORKSPACE_A.id,
+      mcpId: 'echo',
+      allowedTools: ['read', 'send'],
+      enabled: true,
+      bindingRevision: 3,
+      expectedReadSet: refreshed,
+      schemaPolicy: 'tracking',
+      timeoutMs: 60_000,
+      requestId: expect.any(String),
+    });
+    expect(updateMcpBinding.mock.calls[3][0].requestId).not.toBe(
+      updateMcpBinding.mock.calls[2][0].requestId
     );
-    expect(screen.getByText('Current configured tools: fresh-read')).toBeInTheDocument();
-    expect(updateMcpBinding).toHaveBeenCalledTimes(3);
     updateMcpBinding.mockRejectedValueOnce(
-      new ApiCallError(403, 'Deployment administrator required')
+      await coreFailure(403, 'forbidden', 'Deployment administrator required')
     );
     await user.click(screen.getByRole('button', { name: 'Disable' }));
-    expect(await screen.findByRole('button', { name: 'Refresh MCP bindings' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeDisabled();
-    await user.click(screen.getByRole('button', { name: 'Refresh MCP bindings' }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Save Echo configured tools' })).toBeEnabled()
-    );
-    expect(screen.getByRole('textbox', { name: 'Echo configured tools' })).toHaveValue(
-      'read, send'
-    );
-    expect(updateMcpBinding).toHaveBeenCalledTimes(4);
+    expect(await screen.findByText("Couldn't update that MCP server.")).toBeVisible();
+    expect(allowed).toHaveValue('read, send');
+    expect(updateMcpBinding).toHaveBeenCalledTimes(5);
   });
 });
 
@@ -4512,7 +4543,9 @@ describe('Agents roster continued', () => {
     expect(await screen.findByText('Ledger')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /refresh health/i }));
 
-    expect(await screen.findByText("Couldn't refresh agent health.")).toBeInTheDocument();
+    expect(
+      await screen.findByText("We don't know if Worker health was refreshed.")
+    ).toBeInTheDocument();
     const agentsRegion = screen.getByRole('region', { name: 'Configured agents' });
     expect(within(agentsRegion).getByText('Ledger')).toBeInTheDocument();
     expect(
@@ -4576,6 +4609,66 @@ describe('Agents roster continued', () => {
     }
   );
 
+  it.each(['on time', 'after Look again', 'during Look again'])(
+    'reads Worker health again when the answer comes %s',
+    async (when) => {
+      const user = userEvent.setup();
+      const old = { items: [AGENT_READY] };
+      const list = vi.fn().mockResolvedValue(old);
+      const answer = deferred<unknown>();
+      const refresh = vi.fn().mockReturnValue(answer.promise);
+      renderApp(
+        '/agents',
+        makeClient({ operations: { 'agent.list': list, 'agent.health-refresh': refresh } })
+      );
+      await screen.findByText('Ledger');
+      const control = () => screen.getByRole('button', { name: /refresh health/i });
+      const notice = "We don't know if Worker health was refreshed.";
+      const look = deferred<typeof old>();
+      if (when === 'on time') await user.click(control());
+      else {
+        await pressPastDeadline(control());
+        await screen.findByText(notice);
+        const before = list.mock.calls.length;
+        list.mockReturnValueOnce(look.promise);
+        await lookAgain(user);
+        await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+        if (when === 'after Look again') {
+          await act(async () => look.resolve(old));
+          await screen.findByText(
+            'The list is up to date now. Check whether your change is there.'
+          );
+        }
+      }
+      const beforeAnswer = list.mock.calls.length;
+      const pending = deferred<never>();
+      list.mockReturnValue(pending.promise);
+      await act(async () => answer.resolve({ items: [] }));
+      if (when === 'during Look again') await act(async () => look.resolve(old));
+      await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(beforeAnswer));
+      const held = () => {
+        expect(screen.queryByText(notice)).toBeNull();
+        expect(screen.getByText('Ledger')).toBeVisible();
+        expect(control()).toBeDisabled();
+        expect(refresh).toHaveBeenCalledTimes(1);
+      };
+      held();
+      await act(async () => pending.reject(new TypeError('Read failed')));
+      await screen.findByText(failedResultRead);
+      held();
+      const failed = list.mock.calls.length;
+      list.mockResolvedValue({
+        items: [{ ...AGENT_READY, health: { ...AGENT_READY.health, message: 'Rechecked' } }],
+      });
+      await retryResultRead(user);
+      await screen.findByText('Rechecked');
+      expect(list.mock.calls.length).toBeGreaterThan(failed);
+      expect(screen.queryByText('Healthy')).toBeNull();
+      expect(control()).toBeEnabled();
+      expect(refresh).toHaveBeenCalledTimes(1);
+    }
+  );
+
   it('refreshes health for the selected Workspace then refetches authoritative agents', async () => {
     const user = userEvent.setup();
     const list = vi
@@ -4595,9 +4688,10 @@ describe('Agents roster continued', () => {
     await user.click(screen.getByRole('button', { name: /refresh health/i }));
 
     await waitFor(() =>
-      expect(refreshHealth).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
-      })
+      expect(refreshHealth).toHaveBeenCalledWith(
+        { workspaceId: WORKSPACE_A.id },
+        { requestId: expect.any(String) }
+      )
     );
     await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
     expect(await screen.findByText('Rechecked')).toBeInTheDocument();
@@ -4698,9 +4792,10 @@ describe('Agents roster continued', () => {
 
     await user.click(screen.getByRole('button', { name: /refresh health/i }));
     await waitFor(() =>
-      expect(refreshHealth).toHaveBeenCalledWith({
-        workspaceId: 'ws_00000000-0000-73c3-900f-8d310e4ba201',
-      })
+      expect(refreshHealth).toHaveBeenCalledWith(
+        { workspaceId: WORKSPACE_A.id },
+        { requestId: expect.any(String) }
+      )
     );
     expect(refreshHealth).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(get).toHaveBeenCalledTimes(2));
@@ -4713,7 +4808,7 @@ describe('Agents roster continued', () => {
     const user = userEvent.setup();
     const refreshHealth = vi
       .fn()
-      .mockRejectedValue(new ApiCallError(500, 'Health refresh rejected.', { code: 'failed' }));
+      .mockRejectedValue(await coreFailure(409, 'conflict', 'Health refresh rejected.'));
     renderApp(
       '/agents',
       makeClient({
@@ -4739,7 +4834,10 @@ describe('Agents roster continued', () => {
     expect(await screen.findByText('Ledger')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /refresh health/i }));
     await waitFor(() =>
-      expect(refreshHealth).toHaveBeenCalledWith({ workspaceId: WORKSPACE_A.id })
+      expect(refreshHealth).toHaveBeenCalledWith(
+        { workspaceId: WORKSPACE_A.id },
+        { requestId: expect.any(String) }
+      )
     );
     expect(refreshHealth).toHaveBeenCalledTimes(1);
     const alert = await screen.findByRole('alert');
@@ -4753,7 +4851,10 @@ describe('Agents roster continued', () => {
       ).toBe(true)
     );
     await proveWriteDoesNotRetarget(user, refreshHealth, WORKSPACE_A.id);
-    expect(refreshHealth).not.toHaveBeenCalledWith({ workspaceId: WORKSPACE_B.id });
+    expect(refreshHealth).not.toHaveBeenCalledWith(
+      { workspaceId: WORKSPACE_B.id },
+      expect.anything()
+    );
   });
 
   it('keeps a failed health refresh retry connection-guarded', async () => {
@@ -4761,7 +4862,7 @@ describe('Agents roster continued', () => {
     const meta = vi.fn().mockResolvedValue({});
     const refreshHealth = vi
       .fn()
-      .mockRejectedValue(new ApiCallError(500, 'Health refresh rejected.', { code: 'failed' }));
+      .mockRejectedValue(await coreFailure(409, 'conflict', 'Health refresh rejected.'));
     const queryClient = renderApp(
       '/agents',
       makeClient({
@@ -4776,7 +4877,10 @@ describe('Agents roster continued', () => {
     expect(await screen.findByText('Ledger')).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /refresh health/i }));
     await waitFor(() =>
-      expect(refreshHealth).toHaveBeenCalledWith({ workspaceId: WORKSPACE_A.id })
+      expect(refreshHealth).toHaveBeenCalledWith(
+        { workspaceId: WORKSPACE_A.id },
+        { requestId: expect.any(String) }
+      )
     );
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(/couldn't refresh/i);
@@ -4794,7 +4898,9 @@ describe('Agents roster continued', () => {
     expect(retry).toBeDisabled();
     await user.click(retry);
     expect(refreshHealth).toHaveBeenCalledTimes(1);
-    expect(refreshHealth.mock.calls).toEqual([[{ workspaceId: WORKSPACE_A.id }]]);
+    expect(refreshHealth.mock.calls).toEqual([
+      [{ workspaceId: WORKSPACE_A.id }, { requestId: expect.any(String) }],
+    ]);
   });
 });
 

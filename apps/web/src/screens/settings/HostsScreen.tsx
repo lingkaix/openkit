@@ -4,7 +4,7 @@ import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-quer
 import { type ReactNode, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy } from '../../app/DraftConflictNotice';
 import { currentList, held, useChangeResult, useSentChanges } from '../../app/sent-change';
@@ -63,7 +63,7 @@ const hostScope = {
   labels: {},
   refresh: (cache: QueryClient, t: { hostId: string }) =>
     Promise.all([
-      cache.invalidateQueries({ queryKey: credentialsKey, exact: true }, { throwOnError: true }),
+      readProjection(cache, credentialsKey),
       cache.invalidateQueries(
         { queryKey: [...HOSTS_KEY, t.hostId], exact: true },
         { throwOnError: true }

@@ -9,7 +9,7 @@ import { type QueryKey, useQuery, useQueryClient } from '@tanstack/react-query';
 import { type ParseError, parse as parseJsonc } from 'jsonc-parser';
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, fetchProjection } from '../../app/change-form';
 import { sha256DigestOfUtf8 } from '../../app/content-digest';
 import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
 import {
@@ -492,6 +492,8 @@ function ConfigurationNotice({
       () => setSummary([...saved, 'Could not read the current setting.'])
     );
   }, [state, client, onChanged]);
+  if (state.phase === 'confirmed' && changes.forms.retryRead(state))
+    return <ChangeStatus changes={changes} state={state} />;
   if (state.phase === 'confirmed')
     return summary.length ? (
       <InlineAlert
@@ -755,6 +757,7 @@ export function useConfigFields<T extends object>(
         }
       );
     },
+    answerIsRead: (applied) => Boolean(committedReadSet(applied)),
     install: (cache, { queryKey }, applied) => {
       if (!document) return;
       const { base, text } = document;
@@ -771,10 +774,10 @@ export function useConfigFields<T extends object>(
           readSet: next.readSet,
         };
       });
-
-      if (!next.readSet) void cache.invalidateQueries({ queryKey, exact: true });
     },
-    refresh: async () => {},
+    // Switching documents drops the old query. A late save must still read the original key.
+    refresh: (cache, t) =>
+      fetchProjection(cache, t.queryKey, () => client.operations['config.read']({ key: t.key })),
   });
   const form = key
     ? changes.forms.bind(
@@ -949,10 +952,19 @@ export function useConfigFields<T extends object>(
     blocked,
     issue: effectiveIssue,
     changeState,
+    resultReadFailed: !!own && !!changes.forms.retryRead(own),
     notice,
     discard,
     invalid: read.error instanceof InvalidConfigSource,
   };
+}
+
+function committedReadSet(applied: ConfigApplyResult) {
+  return !applied.replayed &&
+    applied.readSet &&
+    applied.readSet.expectedRevision === applied.revisionId
+    ? applied.readSet
+    : undefined;
 }
 
 export function nextCommittedConfigSource(
@@ -962,14 +974,11 @@ export function nextCommittedConfigSource(
   defaultReason: string
 ): ConfigSource {
   const { readSet: _staleReadSet, ...baseWithoutReadSet } = base;
-  const committedReadSet =
-    !applied.replayed && applied.readSet && applied.readSet.expectedRevision === applied.revisionId
-      ? applied.readSet
-      : undefined;
+  const readSet = committedReadSet(applied);
   return {
     ...baseWithoutReadSet,
     currentRevisionId: applied.revisionId,
-    ...(committedReadSet ? { readSet: committedReadSet } : {}),
+    ...(readSet ? { readSet } : {}),
     selectedRevision: {
       key: applied.key,
       revisionId: applied.revisionId,

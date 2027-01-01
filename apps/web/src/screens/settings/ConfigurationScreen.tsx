@@ -488,7 +488,7 @@ export function ConfigurationScreen() {
                 <>
                   {setting.isLoading && !current ? (
                     <Skeleton lines={8} />
-                  ) : setting.isError ? (
+                  ) : setting.isError && !editor.resultReadFailed ? (
                     <InlineAlert
                       message="Couldn't load this configuration setting."
                       onRetry={editor.check}

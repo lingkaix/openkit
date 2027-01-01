@@ -7,7 +7,7 @@ import { ApiCallError } from '@openkit/core-client';
 import { type QueryClient, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import {
   type ChangeSnapshot,
@@ -223,6 +223,7 @@ export function VaultWithdrawalDialog({
   onRotate,
   onOrdinaryComplete,
   onWatchedHoldersChange,
+  inventoryName = 'vault',
   onInventoryChanged,
 }: {
   readonly workspaceId: string;
@@ -235,6 +236,7 @@ export function VaultWithdrawalDialog({
   readonly onRotate?: (referenceId: string) => void;
   readonly onOrdinaryComplete: (message: string) => void;
   readonly onWatchedHoldersChange: (watched: WatchedVaultHolders | null) => void;
+  readonly inventoryName?: 'vault' | 'vault-secrets';
   readonly onInventoryChanged: () => Promise<void> | void;
 }) {
   const client = useCoreClient();
@@ -280,7 +282,12 @@ export function VaultWithdrawalDialog({
   const changes = useSentChanges(client);
   const home = changeKey('withdrawal', workspaceId);
   // A preview has no server digest. Use the identity of the successful query read, never its contents.
-  const selection = target && { workspaceId, item: target, preview: String(preview.dataUpdatedAt) };
+  const selection = target && {
+    workspaceId,
+    inventoryName,
+    item: target,
+    preview: String(preview.dataUpdatedAt),
+  };
   const current = { values: {}, revision: target?.status };
   const ordinary =
     selection &&
@@ -543,8 +550,10 @@ export function VaultWithdrawalDialog({
     <>
       {changes
         .read()
-        .filter((s) => s.home === home && s.key !== key && held(s))
+        .filter((s) => s.home === home && s.key !== key && (held(s) || changes.forms.retryRead(s)))
         .map((s) => {
+          if (s.phase === 'confirmed')
+            return <ChangeStatus key={s.requestId} changes={changes} state={s} />;
           const item = s.context as VaultWithdrawalTarget;
           const listed =
             item.kind === 'grant'
@@ -631,7 +640,12 @@ function withdrawalState(
     return s.home === home && item?.kind === kind && item.id === id;
   });
 }
-type Withdrawal = { workspaceId: string; item: VaultWithdrawalTarget; preview: string };
+type Withdrawal = {
+  workspaceId: string;
+  inventoryName: 'vault' | 'vault-secrets';
+  item: VaultWithdrawalTarget;
+  preview: string;
+};
 const withdrawal = {
   identity: ({ workspaceId, item, preview }: Withdrawal) => [
     changeKey('withdrawal', workspaceId),
@@ -643,12 +657,13 @@ const withdrawal = {
   things: ({ workspaceId, item }: Withdrawal) => [['withdrawal', workspaceId, item.kind, item.id]],
   context: ({ item }: Withdrawal) => item,
   labels: {},
-  refresh: (cache: QueryClient, { workspaceId }: Withdrawal) =>
-    Promise.all(
-      ['vault', 'vault-secrets'].map((name) =>
-        cache.invalidateQueries({ queryKey: ['settings', name, workspaceId] })
-      )
-    ),
+  refresh: (cache: QueryClient, { workspaceId, inventoryName }: Withdrawal) =>
+    Promise.all([
+      readProjection(cache, ['settings', inventoryName, workspaceId]),
+      cache.invalidateQueries({
+        queryKey: ['settings', inventoryName === 'vault' ? 'vault-secrets' : 'vault', workspaceId],
+      }),
+    ]),
 };
 const defineWithdrawal = defineForm<Withdrawal, Record<never, never>, string | undefined>();
 const withdrawSecret = defineWithdrawal({

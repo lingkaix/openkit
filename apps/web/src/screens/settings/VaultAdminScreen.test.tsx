@@ -6,9 +6,16 @@ import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { SURFACE_ELEMENTS } from '../../app/routes';
 import { readSentChanges } from '../../app/sent-change';
+import { deferred } from '../../test/deferred';
 import { deniedCommands } from '../../test/observed-commands';
 import { coreFailure } from '../../test/operation-failure';
-import { leaveChange, lookAgain, repeatLabel, unknownOutcome } from '../../test/sent-change';
+import {
+  failedResultRead,
+  leaveChange,
+  lookAgain,
+  repeatLabel,
+  unknownOutcome,
+} from '../../test/sent-change';
 
 const KEY = 'dGVzdC1vbmx5LW1hc3Rlci1rZXktbXVzdC1ub3QtbGVhaw==';
 const POISON = 'okt_FAKE_ce9b';
@@ -245,6 +252,57 @@ describe('Vault administration', () => {
       await act(async () => finish());
       await waitFor(() => expect(screen.queryByRole('status')).not.toBeInTheDocument());
       expect(client.operations[method]).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each(['unavailable', 'denied'])(
+    'retries only the status read after a confirmed Vault lock when status is %s',
+    async (failure) => {
+      const user = userEvent.setup();
+      const client = makeClient();
+      const status = vi.mocked(client.operations['vault.status']);
+      const pending = deferred<Awaited<ReturnType<typeof status>>>();
+      const error =
+        failure === 'denied' ? await coreFailure(403, 'forbidden', POISON) : new TypeError(POISON);
+      status.mockResolvedValueOnce({
+        ...STATUS,
+        state: 'available',
+        diagnostic: 'Vault is available.',
+      });
+      renderScreen(client);
+      await screen.findByText('Vault is available.');
+      const before = status.mock.calls.length;
+      status.mockReturnValueOnce(pending.promise);
+      const lock = () => screen.getByRole('button', { name: 'Lock' });
+      await user.click(lock());
+      await waitFor(() => expect(status.mock.calls.length).toBeGreaterThan(before));
+      expect(client.operations['vault.lock']).toHaveBeenCalledOnce();
+      expect(lock()).toBeDisabled();
+
+      await act(async () => pending.reject(error));
+      const alert = await screen.findByRole('alert');
+      if (failure === 'denied') {
+        expect(alert).toHaveTextContent(/was locked/i);
+        expect(alert).toHaveTextContent(/access/i);
+        expect(screen.queryByText('Vault is available.')).toBeNull();
+        expect(screen.queryByText('available')).toBeNull();
+      } else {
+        expect(alert).toHaveTextContent(failedResultRead);
+      }
+      expect(document.body.textContent).not.toContain(POISON);
+      for (const action of screen.queryAllByRole('button', { name: 'Lock' }))
+        expect(action).toBeDisabled();
+      const retry = screen.getByRole('button', { name: /^(Try again|Retry)$/ });
+      expect(within(alert).getByRole('button', { name: 'Try again' })).toBe(retry);
+      const attempts = status.mock.calls.length;
+      await user.click(retry);
+      await screen.findByText('Vault is locked.');
+      expect(status.mock.calls.length).toBeGreaterThan(attempts);
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(lock()).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Unlock' })).toBeEnabled();
+      expect(client.operations['vault.lock']).toHaveBeenCalledOnce();
+      expect(client.operations['vault.unlock']).not.toHaveBeenCalled();
     }
   );
 

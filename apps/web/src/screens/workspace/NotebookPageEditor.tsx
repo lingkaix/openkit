@@ -3,6 +3,7 @@ import { editedKnowledgeText, type KnowledgeRead } from '@openkit/knowledge-ui';
 import { type QueryClient, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
+import type { fetchProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
 import {
@@ -287,7 +288,7 @@ export function BrowserPageEditor({
   revision: string;
   opened: KnowledgeRead;
   saved: (read: KnowledgeRead) => void;
-  refresh: () => Promise<void>;
+  refresh: () => ReturnType<typeof fetchProjection>;
   disabled: boolean;
 }) {
   const changes = useSentChanges(core);

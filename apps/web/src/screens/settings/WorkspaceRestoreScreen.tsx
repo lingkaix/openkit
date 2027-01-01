@@ -4,7 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Disclosure, DisclosurePanel } from 'react-aria-components';
 import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import type { Input } from '../../app/sent-change';
 import { held, useSentChanges } from '../../app/sent-change';
@@ -62,7 +62,7 @@ const restoreWorkspace = defineForm<RestoreTarget, Record<never, never>, null>()
   }),
   refresh: (cache) =>
     Promise.all([
-      cache.invalidateQueries({ queryKey: accountAdmissionKey, exact: true }),
+      readProjection(cache, accountAdmissionKey),
       cache.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true }),
     ]),
 });

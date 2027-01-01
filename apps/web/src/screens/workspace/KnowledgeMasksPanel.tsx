@@ -341,7 +341,7 @@ function LiftedStatus({
   blocked,
 }: {
   state: ChangeSnapshot;
-  refresh: () => Promise<void>;
+  refresh: () => ReturnType<typeof refreshPublishedNotebook>;
   blocked: boolean;
   advance: (batch: Batch, revision: string, count: number) => void;
 }) {

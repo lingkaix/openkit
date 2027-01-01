@@ -12,12 +12,14 @@ import { deferred } from '../../test/deferred';
 import { deniedCommands } from '../../test/observed-commands';
 import { coreFailure } from '../../test/operation-failure';
 import {
+  failedResultRead,
   leaveChange,
   leaveLabel,
   lookAgain,
   lookLabel,
   repeatChange,
   repeatLabel,
+  retryResultRead,
   unknownOutcome,
 } from '../../test/sent-change';
 import {
@@ -881,6 +883,77 @@ describe('Gateway deployment-admin workflow', () => {
         { requestId: expect.any(String) }
       )
     );
+  });
+
+  it('holds login after a confirmed cancellation until a newer status read succeeds', async () => {
+    const user = userEvent.setup();
+    const poll = deferred<typeof PENDING_ACCOUNT>();
+    const fresh = deferred<typeof CODEX_ACCOUNT>();
+    const other = {
+      ...CODEX_ACCOUNT,
+      subscriptionProviderId: 'xai',
+      displayName: 'xAI primary',
+      boundProviderIds: [],
+    };
+    const cancelled = deferred<typeof CODEX_ACCOUNT>();
+    const cancel = vi.fn().mockReturnValue(cancelled.promise);
+    const status = vi
+      .fn()
+      .mockResolvedValueOnce(PENDING_ACCOUNT)
+      .mockReturnValueOnce(poll.promise)
+      .mockReturnValue(fresh.promise);
+    const client = makeClient({
+      operations: {
+        'provider-subscription.login-cancel': cancel,
+        'provider-subscription.account-list': vi
+          .fn()
+          .mockImplementation(
+            async ({ subscriptionProviderId }: { subscriptionProviderId: string }) => ({
+              accounts: subscriptionProviderId === 'openai-codex' ? [PENDING_ACCOUNT] : [other],
+            })
+          ),
+        'provider-subscription.account-status': vi
+          .fn()
+          .mockImplementation(({ subscriptionProviderId }: { subscriptionProviderId: string }) =>
+            subscriptionProviderId === 'openai-codex' ? status() : Promise.resolve(other)
+          ),
+      },
+    });
+    renderScreen(client);
+    const codex = within(await screen.findByRole('region', { name: 'OpenAI Codex' }));
+    const sibling = within(await screen.findByRole('region', { name: 'xAI' }));
+    function expectHeld() {
+      for (const action of codex.queryAllByRole('button', { name: /^(Start|Cancel) login$/ })) {
+        expect(action).toBeDisabled();
+      }
+      expect(sibling.getByRole('button', { name: 'Start login' })).toBeEnabled();
+    }
+    await codex.findByText('ABCD-EFGH');
+    await waitFor(() => expect(status.mock.calls.length).toBeGreaterThan(1), { timeout: 4000 });
+    await user.click(codex.getByRole('button', { name: 'Cancel login' }));
+    await waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+    const before = status.mock.calls.length;
+    await act(async () => cancelled.resolve(CODEX_ACCOUNT));
+    await waitFor(() => expect(status.mock.calls.length).toBeGreaterThan(before));
+    await act(async () => poll.resolve(PENDING_ACCOUNT));
+    expectHeld();
+    await act(async () => fresh.reject(new TypeError('Private login detail')));
+    await codex.findByText(failedResultRead);
+    expect(codex.getByRole('alert')).toHaveTextContent(failedResultRead);
+    expect(codex.getByRole('button', { name: 'Try again' })).toBeEnabled();
+    expect(screen.queryByText("Couldn't refresh login status.")).toBeNull();
+    expect(document.body.textContent).not.toContain('Private login detail');
+    expectHeld();
+
+    const attempts = status.mock.calls.length;
+    status.mockResolvedValue(CODEX_ACCOUNT);
+    await retryResultRead(user);
+    await waitFor(() => expect(codex.getByRole('button', { name: 'Start login' })).toBeEnabled());
+    expect(status.mock.calls.length).toBeGreaterThan(attempts);
+    expect(codex.queryByRole('alert')).toBeNull();
+    expect(codex.queryByText('ABCD-EFGH')).toBeNull();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(client.operations['provider-subscription.login-start']).not.toHaveBeenCalled();
   });
 
   it('shows a failed device-code status poll and retries it explicitly', async () => {
@@ -1767,6 +1840,117 @@ describe('Gateway deployment-admin workflow', () => {
       expect(screen.queryByText(unknownOutcome.localBundle)).toBeNull();
     }
   );
+  function gatewayWithCorePreset(key: ConfigEntityKey, revision: string) {
+    return configRead(key, revision, {
+      schemaVersion: 1,
+      requiredFeatures: ['gateway.routing.v1'],
+      enabled: true,
+      logicalModels: [
+        {
+          id: 'core',
+          displayName: 'Core',
+          contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
+          routes: 'preset',
+        },
+      ],
+    });
+  }
+
+  async function startCoreReplacement(
+    user: ReturnType<typeof userEvent.setup>,
+    fill: (field: HTMLElement, text: string) => Promise<void>
+  ) {
+    await fill(await screen.findByLabelText('Provider id'), 'stale-preset-local');
+    await fill(screen.getByLabelText('Provider display name'), 'Stale Preset Local');
+    await user.click(screen.getByRole('button', { name: /Provider kind/ }));
+    await user.click(
+      within(await screen.findByRole('listbox')).getByRole('option', { name: 'local' })
+    );
+    await fill(screen.getByLabelText('Provider models'), 'llama-3');
+    await fill(screen.getByLabelText('Default model'), 'llama-3');
+    await fill(screen.getByLabelText('Add to model setup id (optional)'), 'core');
+    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
+
+    return screen.findByRole('switch', {
+      name: 'Replace preset routes for core with this single provider',
+    });
+  }
+
+  it('shows the whole preset replacement after leaving the page without an answer', async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    let gatewayRevision = REV_GATEWAY;
+    const provider = 'stale-preset-local';
+    const previews = vi
+      .fn<CoreClient['operations']['config.bundle-apply']>()
+      .mockResolvedValueOnce(bundlePreview(provider, 'core', REV_GATEWAY))
+      .mockResolvedValueOnce(bundlePreview(provider, 'core', REV_2));
+    const publish = vi
+      .fn<CoreClient['operations']['config.bundle-apply']>()
+      .mockRejectedValue(new TypeError('Failed to fetch'));
+    vi.mocked(client.operations['config.bundle-apply']).mockImplementation((input) =>
+      input.dryRun ? previews(input) : publish(input)
+    );
+    vi.mocked(client.operations['config.read']).mockImplementation(async ({ key }) =>
+      key.kind === 'gateway'
+        ? gatewayWithCorePreset(key, gatewayRevision)
+        : defaultProviderRead(key)
+    );
+    const view = renderScreen(client);
+    const create = () => screen.getByRole('button', { name: 'Create provider profile' });
+    const replacement = () =>
+      screen.findByRole('switch', {
+        name: 'Replace preset routes for core with this single provider',
+      });
+    const initial = await startCoreReplacement(user, async (field, text) => {
+      await user.type(field, text);
+    });
+    expect(initial).not.toBeChecked();
+    await user.click(initial);
+    await user.click(create());
+    await screen.findByRole('button', { name: leaveLabel });
+    expect(publish).toHaveBeenCalledOnce();
+    const first = publish.mock.calls[0]![0];
+    expect(first.expectedReadSets?.['gateway/default']?.expectedRevision).toBe(REV_GATEWAY);
+    gatewayRevision = REV_2;
+    view.remountInSameSession();
+    const held = await replacement();
+    expect(held).toBeChecked();
+    expect(held).toBeDisabled();
+    expect(screen.getByText(unknownOutcome.staleBundle)).toBeVisible();
+    const explanation = (revision: string) =>
+      screen.getByText('Model setup "core" uses a preset (Gateway revision ' + revision + ')', {
+        exact: false,
+      });
+    expect(explanation(REV_GATEWAY)).toBeVisible();
+    await lookAgain(user);
+    await screen.findByText(new RegExp('Gateway: revision ' + REV_2));
+    expect(explanation(REV_GATEWAY)).toBeVisible();
+    expect(await replacement()).toBeChecked();
+    expect(await replacement()).toBeDisabled();
+    expect(create()).toBeDisabled();
+    expect(previews).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledOnce();
+    await leaveChange(user);
+    view.remountInSameSession();
+    await waitFor(() => expect(create()).toBeEnabled());
+    await user.click(create());
+    const fresh = await replacement();
+    expect(fresh).not.toBeChecked();
+    expect(fresh).toBeEnabled();
+    expect(explanation(REV_2)).toBeVisible();
+    expect(create()).toBeDisabled();
+    expect(publish).toHaveBeenCalledOnce();
+    await user.click(fresh);
+    await user.click(create());
+    await waitFor(() => expect(publish).toHaveBeenCalledTimes(2));
+    expect(previews).toHaveBeenCalledTimes(2);
+    for (const call of [previews.mock.calls[1]![0], publish.mock.calls[1]![0]]) {
+      expect(call.expectedReadSets?.['gateway/default']?.expectedRevision).toBe(REV_2);
+    }
+    expect(publish.mock.calls[1]![0].requestId).not.toBe(first.requestId);
+  });
+
   it('bundles a new provider profile and model route atomically, protects routes: "preset" unless explicitly replaced, and emits gateway.routing.v1 on absent or removed Gateway heads', async () => {
     const user = userEvent.setup();
     const client = makeClient();
@@ -1867,19 +2051,7 @@ describe('Gateway deployment-admin workflow', () => {
             document: null,
           };
         }
-        return configRead(key, REV_GATEWAY, {
-          schemaVersion: 1,
-          requiredFeatures: ['gateway.routing.v1'],
-          enabled: true,
-          logicalModels: [
-            {
-              id: 'core',
-              displayName: 'Core',
-              contextManagement: [{ type: 'compaction', compactThreshold: 8_000 }],
-              routes: 'preset',
-            },
-          ],
-        });
+        return gatewayWithCorePreset(key, REV_GATEWAY);
       }
       return defaultProviderRead(key);
     });
@@ -1980,20 +2152,7 @@ describe('Gateway deployment-admin workflow', () => {
       .mockRejectedValueOnce(
         await coreFailure(409, 'config_revision_conflict', 'Gateway revision changed.')
       );
-    await fill(screen.getByLabelText('Provider id'), 'stale-preset-local');
-    await fill(screen.getByLabelText('Provider display name'), 'Stale Preset Local');
-    await user.click(screen.getByRole('button', { name: /Provider kind/ }));
-    await user.click(
-      within(await screen.findByRole('listbox')).getByRole('option', { name: 'local' })
-    );
-    await fill(screen.getByLabelText('Provider models'), 'llama-3');
-    await fill(screen.getByLabelText('Default model'), 'llama-3');
-    await fill(screen.getByLabelText('Add to model setup id (optional)'), 'core');
-    await user.click(screen.getByRole('button', { name: 'Create provider profile' }));
-
-    const staleSwitch = await screen.findByRole('switch', {
-      name: 'Replace preset routes for core with this single provider',
-    });
+    const staleSwitch = await startCoreReplacement(user, fill);
     // Reverse ordering: guided setup on the same page starts an overlapping save for the same
     // provider whose reply drops while the preset replacement confirmation is still open.
     // The held setup prevents a competing write but keeps the reviewed confirmation.

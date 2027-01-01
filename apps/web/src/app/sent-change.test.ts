@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { advanceAccountGeneration } from '../screens/account/generation';
 import { deferred } from '../test/deferred';
 import { coreFailure } from '../test/operation-failure';
-import { defineForm } from './change-form';
+import { defineForm, readProjection } from './change-form';
 import { readSentChanges, sentChanges, threadActionKey } from './sent-change';
 
 afterEach(() => {
@@ -460,6 +460,7 @@ it.each(['open', 'closed', 'closed and refused', 'late after leaving'])(
     const definition = defineForm<string, { expiresAt: string }, null>()({
       id: 'issue',
       operation: 'token.create',
+      creates: true,
       words: 'the token was created',
       labels: { expiresAt: 'Expires' },
       identity: (workspace) => [workspace],
@@ -537,6 +538,8 @@ it.each(['confirmed', 'refused', 'lost'])(
     const client = { operations: { 'channel.confirm': confirm } } as unknown as CoreClient;
     const changes = sentChanges(client);
     const cache = new QueryClient();
+    const channels = ['channels'];
+    await cache.fetchQuery({ queryKey: channels, queryFn: async () => [{ id: 'channel' }] });
     const definition = defineForm<string, Record<string, never>, null>()({
       id: 'confirm',
       operation: 'channel.confirm',
@@ -545,7 +548,7 @@ it.each(['confirmed', 'refused', 'lost'])(
       identity: (id) => [id],
       things: (id) => [[id]],
       input: (id) => ({ id }),
-      refresh: async () => {},
+      refresh: (cache) => readProjection(cache, channels),
     });
     const form = () =>
       changes.forms.bind(definition, 'channel', { revision: null, values: {} }, cache);

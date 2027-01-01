@@ -25,7 +25,13 @@ import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
 import { deferred } from '../../test/deferred';
 import { coreFailure } from '../../test/operation-failure';
-import { leaveChange, lookAgain, repeatLabel, unknownOutcome } from '../../test/sent-change';
+import {
+  leaveChange,
+  lookAgain,
+  pressPastDeadline,
+  repeatLabel,
+  unknownOutcome,
+} from '../../test/sent-change';
 import { useWorkspaceStore } from '../workspace-store';
 import { operationsKeys, pathForSearchHit } from './data';
 
@@ -818,7 +824,7 @@ describe('Recovery and search', () => {
     expect(client.operations['scheduler.cancel']).not.toHaveBeenCalled();
   });
 
-  it('preserves an unknown worker command identity through denied-read inspection and authorized retry', async () => {
+  it('preserves an unknown worker command identity through denied-read inspection and a later authorized read', async () => {
     const user = userEvent.setup();
     const deniedRead = deferred<{ items: unknown[] }>();
     const workersRead = vi
@@ -842,7 +848,7 @@ describe('Recovery and search', () => {
     await waitFor(() => expect(workerActionButton(workers)).toBeEnabled());
     await user.click(workerActionButton(workers));
     expect(await within(workers).findByRole('alert')).toHaveTextContent(
-      /couldn't release the checkpoint/i
+      unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId)
     );
     const originalCommand = release.mock.calls[0]?.[0];
     expect(originalCommand).toEqual({
@@ -867,16 +873,20 @@ describe('Recovery and search', () => {
       deniedRead.reject(new ApiCallError(403, 'private denied read'));
       await refresh;
     });
-    const deniedAlert = await within(workers).findByRole('alert');
-    expect(deniedAlert).toHaveTextContent(/couldn't load interrupted workers/i);
+    const denied = await within(workers).findByText("Couldn't load interrupted workers.");
+    const deniedAlert = within(workers).getByRole('alert');
+    expect(deniedAlert).toContainElement(denied);
+    expect(deniedAlert).toBeVisible();
     await user.click(within(deniedAlert).getByRole('button', { name: 'Try again' }));
     await waitFor(() => expect(workersRead).toHaveBeenCalledTimes(3));
     const unknownAlert = await within(workers).findByRole('alert');
-    expect(unknownAlert).toHaveTextContent(/couldn't release the checkpoint/i);
+    expect(unknownAlert).toHaveTextContent(
+      unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId)
+    );
     expectWorkerActionUnavailable(workers);
     expect(release).toHaveBeenCalledTimes(1);
-    await user.click(within(unknownAlert).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(release.mock.calls).toEqual([[originalCommand], [originalCommand]]));
+    expect(within(unknownAlert).queryByRole('button', { name: repeatLabel })).toBeNull();
+    expect(release.mock.calls).toEqual([[originalCommand]]);
   });
 
   it('keeps generic stale recovery observations unavailable after denial and remount', async () => {
@@ -959,9 +969,7 @@ describe('Recovery and search', () => {
       .mockReturnValue(currentRead.promise);
     const release = vi
       .fn()
-      .mockRejectedValue(
-        new ApiCallError(409, 'private recovery failure', { code: 'recovery_required' })
-      );
+      .mockRejectedValue(await coreFailure(409, 'recovery_required', 'private recovery failure'));
     const client = makeClient({
       'recovery.worker-list': workersRead,
       'recovery.checkpoint-retry': release,
@@ -992,7 +1000,7 @@ describe('Recovery and search', () => {
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE.id }));
     await screen.findByText(INTERRUPTED_WORKER.diagnosticsSummary);
     const recovery = await within(workers).findByRole('alert');
-    expect(recovery).toHaveTextContent('Recovery required');
+    expect(recovery).toHaveTextContent(unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId));
     expectWorkerActionUnavailable(workers);
     await act(async () => {
       departedRead.resolve({ items: ALL_WORKERS });
@@ -1000,7 +1008,7 @@ describe('Recovery and search', () => {
     });
     expectWorkerActionUnavailable(workers);
     expect(release.mock.calls).toEqual([[originalCommand]]);
-    await user.click(within(recovery).getByRole('button', { name: 'Try again' }));
+    await lookAgain(user, within(workers));
     await waitFor(() => expect(workersRead).toHaveBeenCalledTimes(5));
     expectWorkerActionUnavailable(workers);
     expect(release.mock.calls).toEqual([[originalCommand]]);
@@ -1008,6 +1016,8 @@ describe('Recovery and search', () => {
       currentRead.resolve({ items: ALL_WORKERS });
       await currentRead.promise;
     });
+    expectWorkerActionUnavailable(workers);
+    await leaveChange(user, within(workers));
     await waitFor(() => expect(workerActionButton(workers)).toBeEnabled());
     expect(within(workers).queryByRole('alert')).toBeNull();
     expect(release.mock.calls).toEqual([[originalCommand]]);
@@ -1087,6 +1097,58 @@ describe('Recovery and search', () => {
       act(() => onlineManager.setOnline(true));
     }
   });
+
+  it.each(['checkpoint release', 'scheduler cancel'])(
+    'says that the change succeeded when access to the list was lost (%s)',
+    async (action) => {
+      const user = userEvent.setup();
+      const worker = action === 'checkpoint release';
+      const nextAdmission = { ...QUEUED_ADMISSION, requestedAgentId: 'agent_next' };
+      const old = worker
+        ? INTERRUPTED_WORKER.diagnosticsSummary
+        : DENIED_ADMISSION.requestedAgentId;
+      const next = worker
+        ? ELIGIBLE_PEER_WORKER.diagnosticsSummary
+        : nextAdmission.requestedAgentId;
+      const message = worker
+        ? 'The checkpoint was released. Check your access to interrupted workers.'
+        : 'The scheduled work was cancelled. Check your access to the scheduler list.';
+      const read = vi
+        .fn()
+        .mockResolvedValueOnce({ items: [worker ? INTERRUPTED_WORKER : DENIED_ADMISSION] })
+        .mockRejectedValueOnce(
+          await coreFailure(403, 'workspace_access_denied', 'Private denial detail')
+        )
+        .mockResolvedValue({ items: [worker ? ELIGIBLE_PEER_WORKER : nextAdmission] });
+      const write = vi
+        .fn()
+        .mockResolvedValue(worker ? WORKER_RETRY_SUCCESS : SCHEDULER_CANCEL_MUTATION);
+      const client = makeClient(
+        worker
+          ? { 'recovery.worker-list': read, 'recovery.checkpoint-retry': write }
+          : { 'scheduler.list': read, 'scheduler.cancel': write }
+      );
+      renderApp('/recovery', client);
+      const section = await screen.findByRole('region', {
+        name: worker ? 'Interrupted workers' : 'Scheduler admissions',
+      });
+      const list = within(section);
+      await list.findByText(old);
+      await user.click(worker ? workerActionButton(section) : firstSchedulerCancel(section));
+      const alert = await list.findByRole('alert');
+      expect(within(alert).getByText(message)).toBeVisible();
+      expect(list.queryByText(old)).toBeNull();
+      expect(screen.queryByText(/Private denial detail/)).toBeNull();
+      expect(write).toHaveBeenCalledTimes(1);
+      const failed = read.mock.calls.length;
+      await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+      await list.findByText(next);
+      expect(read.mock.calls.length).toBeGreaterThan(failed);
+      expect(list.queryByText(message)).toBeNull();
+      expect(list.queryByText(old)).toBeNull();
+      expect(write).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it.each(['worker', 'scheduler'] as const)(
     'does not settle a pending %s command from a read retry started before its result',
@@ -1633,9 +1695,7 @@ describe('Recovery and search', () => {
         .mockReturnValue(recoveryRead.promise);
       const retryInterruptedWorkerCheckpoint = vi
         .fn()
-        .mockRejectedValue(
-          new ApiCallError(409, 'recovery-private failure', { code: 'recovery_required' })
-        );
+        .mockRejectedValue(await coreFailure(409, 'recovery_required', 'recovery-private failure'));
       const client = makeClient({
         'recovery.worker-list': listInterruptedWorkers,
         'recovery.checkpoint-retry': retryInterruptedWorkerCheckpoint,
@@ -1650,7 +1710,11 @@ describe('Recovery and search', () => {
       expect(workerRetryRequestId(retryInterruptedWorkerCheckpoint)).toEqual(expect.any(String));
 
       const alert = await within(workers).findByRole('alert');
-      expect(within(alert).getByText('Recovery required', { exact: true })).toBeInTheDocument();
+      expect(
+        within(alert).getByText(unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId), {
+          exact: true,
+        })
+      ).toBeInTheDocument();
       expect(alert).not.toHaveTextContent('recovery-private failure');
       expect(within(workers).getByText(INTERRUPTED_WORKER.diagnosticsSummary)).toBeInTheDocument();
       expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
@@ -1658,7 +1722,7 @@ describe('Recovery and search', () => {
       expect(firstSchedulerCancel(scheduler)).toBeEnabled();
 
       if (listInterruptedWorkers.mock.calls.length === 1) {
-        await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+        await lookAgain(user, within(workers));
       }
       await waitFor(() => expect(listInterruptedWorkers.mock.calls.length).toBeGreaterThan(1));
       expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
@@ -1667,7 +1731,15 @@ describe('Recovery and search', () => {
         [{ workspaceId: WORKSPACE.id }],
       ]);
 
-      recoveryRead.resolve({ items: scenario.items });
+      await act(async () => {
+        recoveryRead.resolve({ items: scenario.items });
+        await recoveryRead.promise;
+      });
+      expect(
+        within(workers).getByText(unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId))
+      ).toBeVisible();
+      expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
+      await leaveChange(user, within(workers));
       if (scenario.retryAfterRead) {
         await waitFor(() =>
           expect(
@@ -2117,9 +2189,7 @@ describe('Recovery and search', () => {
       .mockRejectedValue(new Error('workers-private refetch failure'));
     const retryInterruptedWorkerCheckpoint = vi
       .fn()
-      .mockRejectedValue(
-        new ApiCallError(409, 'recovery-private failure', { code: 'recovery_required' })
-      );
+      .mockRejectedValue(await coreFailure(409, 'recovery_required', 'recovery-private failure'));
     const client = makeClient({
       'recovery.worker-list': listInterruptedWorkers,
       'recovery.checkpoint-retry': retryInterruptedWorkerCheckpoint,
@@ -2130,12 +2200,16 @@ describe('Recovery and search', () => {
     const scheduler = screen.getByRole('region', { name: 'Scheduler admissions' });
     await user.click(workerActionButton(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary)));
     await waitFor(() => expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(1));
-    await waitFor(() => expect(listInterruptedWorkers).toHaveBeenCalledTimes(2));
-
-    const alert = await within(workers).findByRole('alert');
-    expect(alert).toHaveTextContent(/couldn't load interrupted workers|recovery required/i);
-    expect(alert).not.toHaveTextContent('recovery-private failure');
-    expect(alert).not.toHaveTextContent('workers-private refetch failure');
+    const message = unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId);
+    await within(workers).findByText(message);
+    const reads = listInterruptedWorkers.mock.calls.length;
+    await lookAgain(user, within(workers));
+    await waitFor(() => expect(listInterruptedWorkers).toHaveBeenCalledTimes(reads + 1));
+    expect(
+      await within(workers).findByText(/couldn't load interrupted workers|couldn't check just now/i)
+    ).toBeVisible();
+    expect(workers).not.toHaveTextContent('recovery-private failure');
+    expect(workers).not.toHaveTextContent('workers-private refetch failure');
     expect(within(workers).getByText(INTERRUPTED_WORKER.diagnosticsSummary)).toBeInTheDocument();
     expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
     expect(
@@ -2146,14 +2220,14 @@ describe('Recovery and search', () => {
     expect(within(scheduler).queryByRole('alert')).toBeNull();
     expect(firstSchedulerCancel(scheduler)).toBeEnabled();
 
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
-    await waitFor(() => expect(listInterruptedWorkers).toHaveBeenCalledTimes(3));
+    expect(within(workers).getByText(message)).toBeVisible();
+    await leaveChange(user, within(workers));
     expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(1);
     expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
     poisonDom();
   });
 
-  it('scopes an uncertain worker failure and retries the exact same requestId', async () => {
+  it('checks an uncertain release without repeating it and starts a new one only after Leave it', async () => {
     const user = userEvent.setup();
     const retryInterruptedWorkerCheckpoint = vi
       .fn()
@@ -2169,20 +2243,28 @@ describe('Recovery and search', () => {
     const workersReads = vi.mocked(client.operations['recovery.worker-list']).mock.calls.length;
 
     const alert = await within(workers).findByRole('alert');
-    expect(alert).toHaveTextContent(/couldn't (release|retry)/i);
+    expect(alert).toHaveTextContent(unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId));
     expect(alert).not.toHaveTextContent('worker-private failure');
     expect(within(scheduler).queryByRole('alert')).toBeNull();
     expect(firstSchedulerCancel(scheduler)).toBeEnabled();
 
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    expect(within(alert).queryByRole('button', { name: repeatLabel })).toBeNull();
+    await lookAgain(user, within(workers));
+    await waitFor(() =>
+      expect(client.operations['recovery.worker-list']).toHaveBeenCalledTimes(workersReads + 1)
+    );
+    expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
+    expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(1);
+    await leaveChange(user, within(workers));
+    await user.click(workerActionButton(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary)));
     await waitFor(() => expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(2));
-    expect(retryInterruptedWorkerCheckpoint.mock.calls[1]).toEqual(
-      retryInterruptedWorkerCheckpoint.mock.calls[0]
-    );
-    expect(retryInterruptedWorkerCheckpoint.mock.calls[1]?.[0].requestId).toEqual(requestId);
-    expect(vi.mocked(client.operations['recovery.worker-list'])).toHaveBeenCalledTimes(
-      workersReads
-    );
+    const next = retryInterruptedWorkerCheckpoint.mock.calls[1]?.[0];
+    expect(next).toEqual({
+      ...retryInterruptedWorkerCheckpoint.mock.calls[0]?.[0],
+      requestId: expect.any(String),
+    });
+    expect(next.requestId).not.toBe(requestId);
+    expect(firstSchedulerCancel(scheduler)).toBeEnabled();
     poisonDom();
   });
 
@@ -2644,7 +2726,7 @@ describe('Recovery and search', () => {
       resolvedText: 'Queued',
     },
   ])(
-    'keeps $name stale through a rejected authoritative refetch then settles from advertised Try again',
+    'keeps $name stale through a rejected authoritative refetch until the list is read again',
     async (scenario) => {
       const user = userEvent.setup();
       const settled = deferred<{ items: unknown[] }>();
@@ -2653,7 +2735,7 @@ describe('Recovery and search', () => {
           ? vi
               .fn()
               .mockRejectedValue(
-                new ApiCallError(409, 'recovery-private failure', { code: 'recovery_required' })
+                await coreFailure(409, 'recovery_required', 'recovery-private failure')
               )
           : vi.fn().mockResolvedValue(WORKER_RETRY_MUTATION);
       const initialWorkers =
@@ -2733,8 +2815,10 @@ describe('Recovery and search', () => {
       await user.click(workerActionButton(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary)));
       await waitFor(() => expect(workerMutation).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(listInterruptedWorkers).toHaveBeenCalledTimes(2));
-      const alert = await within(workers).findByRole('alert');
-      expect(alert).toHaveTextContent(/couldn't load interrupted workers|recovery required/i);
+      await within(workers).findByText("Couldn't load interrupted workers.");
+      const alert = within(workers).getByRole('alert');
+      if (scenario.mutation === 'recovery_required')
+        expect(alert).toHaveTextContent(unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId));
       expect(alert).not.toHaveTextContent('workers-private refetch failure');
       expect(alert).not.toHaveTextContent('recovery-private failure');
       expect(alert).not.toHaveTextContent('worker-private failure');
@@ -2748,7 +2832,8 @@ describe('Recovery and search', () => {
       expect(screen.queryByText(WORKER_RETRY_MUTATION.turnId)).not.toBeInTheDocument();
       expect(workerMutation).toHaveBeenCalledTimes(1);
 
-      await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+      if (scenario.mutation === 'recovery_required') await lookAgain(user, within(workers));
+      else await user.click(within(alert).getByRole('button', { name: 'Try again' }));
       await waitFor(() => expect(listInterruptedWorkers).toHaveBeenCalledTimes(3));
       expect(workerMutation).toHaveBeenCalledTimes(1);
       expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
@@ -2775,6 +2860,12 @@ describe('Recovery and search', () => {
         await waitFor(() =>
           expect(within(workers).getByText(scenario.resolvedText)).toBeInTheDocument()
         );
+        expect(
+          within(workers).getByText(unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId))
+        ).toBeVisible();
+        expectWorkerActionUnavailable(rowFor(workers, scenario.resolvedText));
+        expect(workerMutation).toHaveBeenCalledTimes(1);
+        await leaveChange(user, within(workers));
         await waitFor(() => {
           expect(within(workers).queryByRole('alert')).toBeNull();
           expect(within(workers).queryByText('Recovery required', { exact: true })).toBeNull();
@@ -3018,17 +3109,73 @@ describe('Recovery and search', () => {
     poisonDom();
   });
 
+  it.each(['after Look again', 'during Look again'])(
+    'reads interrupted workers again when a checkpoint release succeeds %s',
+    async (when) => {
+      const user = userEvent.setup();
+      const old = { items: SAME_WORKSPACE_RETRYABLE_WORKERS };
+      const list = vi.fn().mockResolvedValue(old);
+      const answer = deferred<typeof WORKER_RETRY_MUTATION>();
+      const release = vi.fn().mockReturnValue(answer.promise);
+      renderApp(
+        '/recovery',
+        makeClient({ 'recovery.worker-list': list, 'recovery.checkpoint-retry': release })
+      );
+      const workers = await screen.findByRole('region', { name: 'Interrupted workers' });
+      const origin = () => rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary);
+      const notice = unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId);
+      await pressPastDeadline(workerActionButton(origin()));
+      await screen.findByText(notice);
+      const before = list.mock.calls.length;
+      const look = deferred<typeof old>();
+      list.mockReturnValueOnce(look.promise);
+      await lookAgain(user);
+      await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+      if (when === 'after Look again') {
+        await act(async () => look.resolve(old));
+        await screen.findByText('The checkpoint is still listed.');
+      }
+      const beforeAnswer = list.mock.calls.length;
+      const pending = deferred<never>();
+      list.mockReturnValue(pending.promise);
+      await act(async () => answer.resolve(WORKER_RETRY_MUTATION));
+      if (when === 'during Look again') await act(async () => look.resolve(old));
+      await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(beforeAnswer));
+      const held = () => {
+        expect(screen.queryByText(notice)).toBeNull();
+        expectWorkerActionUnavailable(origin());
+        expect(release).toHaveBeenCalledTimes(1);
+      };
+      held();
+      await act(async () => pending.reject(new TypeError('Read failed')));
+      const failure = await within(workers).findByRole('alert');
+      expect(failure).toHaveTextContent("Couldn't load interrupted workers.");
+      held();
+      const failed = list.mock.calls.length;
+      list.mockResolvedValue({ items: [ELIGIBLE_PEER_WORKER] });
+      await user.click(within(failure).getByRole('button', { name: 'Try again' }));
+      await waitFor(() =>
+        expect(within(workers).queryByText(INTERRUPTED_WORKER.diagnosticsSummary)).toBeNull()
+      );
+      expect(list.mock.calls.length).toBeGreaterThan(failed);
+      expect(
+        workerActionButton(rowFor(workers, ELIGIBLE_PEER_WORKER.diagnosticsSummary))
+      ).toBeEnabled();
+      expect(release).toHaveBeenCalledTimes(1);
+    }
+  );
+
   it.each([
     {
       name: 'successful release plus failed authoritative refetch',
       kind: 'success' as const,
     },
     {
-      name: 'generic failure frozen for exact request-id replay',
+      name: 'lost release answer',
       kind: 'generic' as const,
     },
   ])(
-    'keeps peer B disabled after $name and preserves frozen worker A command, origin, and settlement',
+    'limits the hold after $name to workers without a reliable current state',
     async (scenario) => {
       const user = userEvent.setup();
       const listInterruptedWorkers =
@@ -3071,11 +3218,12 @@ describe('Recovery and search', () => {
         );
       } else {
         const alert = await within(workers).findByRole('alert');
-        expect(alert).toHaveTextContent(/couldn't (release|retry)/i);
+        expect(alert).toHaveTextContent(unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId));
         expect(alert).not.toHaveTextContent('worker-private failure');
       }
       expectWorkerActionUnavailable(originRow);
-      expectWorkerActionUnavailable(peerRow);
+      if (scenario.kind === 'success') expectWorkerActionUnavailable(peerRow);
+      else expect(workerActionButton(peerRow)).toBeEnabled();
       expect(
         workerRetryCallsFor(retryInterruptedWorkerCheckpoint, ELIGIBLE_PEER_WORKER)
       ).toHaveLength(0);
@@ -3091,17 +3239,10 @@ describe('Recovery and search', () => {
         },
       ];
       if (scenario.kind === 'generic') {
-        await user.click(within(retainedOriginAlert).getByRole('button', { name: 'Try again' }));
-        await waitFor(() =>
-          expect(
-            workerRetryCallsFor(retryInterruptedWorkerCheckpoint, INTERRUPTED_WORKER).length
-          ).toBeGreaterThan(1)
-        );
-        expect(workerRetryCallsFor(retryInterruptedWorkerCheckpoint, INTERRUPTED_WORKER)).toEqual(
-          workerRetryCallsFor(retryInterruptedWorkerCheckpoint, INTERRUPTED_WORKER).map(
-            () => frozenACall
-          )
-        );
+        expect(within(retainedOriginAlert).queryByRole('button', { name: repeatLabel })).toBeNull();
+        expect(workerRetryCallsFor(retryInterruptedWorkerCheckpoint, INTERRUPTED_WORKER)).toEqual([
+          frozenACall,
+        ]);
       } else {
         expect(workerRetryCallsFor(retryInterruptedWorkerCheckpoint, INTERRUPTED_WORKER)).toEqual([
           frozenACall,
@@ -3119,7 +3260,8 @@ describe('Recovery and search', () => {
           frozenACall,
         ]);
       }
-      expectWorkerActionUnavailable(peerRow);
+      if (scenario.kind === 'success') expectWorkerActionUnavailable(peerRow);
+      else expect(workerActionButton(peerRow)).toBeEnabled();
       expect(
         workerRetryCallsFor(retryInterruptedWorkerCheckpoint, ELIGIBLE_PEER_WORKER)
       ).toHaveLength(0);
@@ -3127,7 +3269,7 @@ describe('Recovery and search', () => {
     }
   );
 
-  it('keeps returning worker A locked until the first authoritative settlement restores eligibility', async () => {
+  it('keeps returning worker A locked until the person leaves the unanswered release', async () => {
     const user = userEvent.setup();
     const firstARefetch = deferred<{ items: unknown[] }>();
     const secondAMutation = deferred<unknown>();
@@ -3139,7 +3281,7 @@ describe('Recovery and search', () => {
     const retryInterruptedWorkerCheckpoint = vi
       .fn()
       .mockRejectedValueOnce(
-        new ApiCallError(409, 'recovery-private failure', { code: 'recovery_required' })
+        await coreFailure(409, 'recovery_required', 'recovery-private failure')
       )
       .mockReturnValueOnce(secondAMutation.promise);
     const client = makeClient({
@@ -3188,6 +3330,12 @@ describe('Recovery and search', () => {
       await firstARefetch.promise;
     });
 
+    expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
+    expect(
+      within(workers).getByText(unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId))
+    ).toBeVisible();
+    expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(1);
+    await leaveChange(user, within(workers));
     await waitFor(() =>
       expect(
         workerActionButton(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary))
@@ -3283,7 +3431,7 @@ describe('Recovery and search', () => {
     poisonDom();
   });
 
-  it('retains Workspace A frozen worker failure and replays the identical requestId after A→B→A', async () => {
+  it('keeps an unanswered release held after A→B→A until Leave it', async () => {
     const user = userEvent.setup();
     const retryInterruptedWorkerCheckpoint = vi
       .fn()
@@ -3304,9 +3452,11 @@ describe('Recovery and search', () => {
       },
     ];
     const originAlert = await within(workers).findByRole('alert');
-    expect(originAlert).toHaveTextContent(/couldn't (release|retry)/i);
+    expect(originAlert).toHaveTextContent(
+      unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId)
+    );
     expect(originAlert).not.toHaveTextContent('worker-private failure');
-    expect(within(originAlert).getByRole('button', { name: 'Try again' })).toBeEnabled();
+    expect(within(originAlert).getByRole('button', { name: 'Look again' })).toBeEnabled();
     expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
 
     act(() => useWorkspaceStore.setState({ currentWorkspaceId: WORKSPACE_B.id }));
@@ -3324,17 +3474,21 @@ describe('Recovery and search', () => {
       expect(within(workers).getByText(INTERRUPTED_WORKER.diagnosticsSummary)).toBeInTheDocument()
     );
     const returnedAlert = within(workers).getByRole('alert');
-    expect(returnedAlert).toHaveTextContent(/couldn't (release|retry)/i);
+    expect(returnedAlert).toHaveTextContent(
+      unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId)
+    );
     expect(returnedAlert).not.toHaveTextContent('worker-private failure');
-    const tryAgain = await within(returnedAlert).findByRole('button', { name: 'Try again' });
-    expect(tryAgain).toBeEnabled();
+    expect(within(returnedAlert).queryByRole('button', { name: repeatLabel })).toBeNull();
     expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
     expect(retryInterruptedWorkerCheckpoint.mock.calls).toEqual([frozenACall]);
 
-    await user.click(tryAgain);
-    await waitFor(() => expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(2));
-    expect(retryInterruptedWorkerCheckpoint.mock.calls).toEqual([frozenACall, frozenACall]);
-    expect(retryInterruptedWorkerCheckpoint.mock.calls[1]?.[0].requestId).toEqual(requestId);
+    await leaveChange(user, within(workers));
+    await waitFor(() =>
+      expect(
+        workerActionButton(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary))
+      ).toBeEnabled()
+    );
+    expect(retryInterruptedWorkerCheckpoint.mock.calls).toEqual([frozenACall]);
     poisonDom();
   });
 
@@ -3638,7 +3792,7 @@ describe('Recovery and search', () => {
       mode: 'recovery' as const,
     },
   ])(
-    'closes a pending Workspace A worker $name after Workspace B starts and completes an independent release',
+    'reports a pending Workspace A worker $name after Workspace B starts and completes an independent release',
     async (scenario) => {
       const user = userEvent.setup();
       const pendingA = deferred<unknown>();
@@ -3720,12 +3874,15 @@ describe('Recovery and search', () => {
         pendingB.resolve(WORKSPACE_B_WORKER_RETRY);
         await pendingB.promise;
       });
-      await waitFor(() => expect(listInterruptedWorkers).toHaveBeenCalledTimes(3));
+      if (scenario.mode === 'success')
+        await waitFor(() => expect(listInterruptedWorkers).toHaveBeenCalledTimes(3));
+      await waitFor(() =>
+        expect(
+          workerActionButton(rowFor(workers, WORKSPACE_B_WORKER.diagnosticsSummary))
+        ).toBeEnabled()
+      );
       expect(within(workers).getByText(WORKSPACE_B_WORKER.diagnosticsSummary)).toBeInTheDocument();
       expect(within(workers).queryByRole('alert')).toBeNull();
-      expect(
-        workerActionButton(rowFor(workers, WORKSPACE_B_WORKER.diagnosticsSummary))
-      ).toBeEnabled();
       expect(screen.queryByText(WORKER_RETRY_MUTATION.turnId)).not.toBeInTheDocument();
       expect(screen.queryByText(WORKSPACE_B_WORKER_RETRY.turnId)).not.toBeInTheDocument();
 
@@ -3782,21 +3939,13 @@ describe('Recovery and search', () => {
 
       await act(async () => {
         if (scenario.mode === 'recovery') {
-          pendingA.reject(
-            new ApiCallError(409, 'recovery-private failure', { code: 'recovery_required' })
-          );
+          pendingA.reject(await coreFailure(409, 'recovery_required', 'recovery-private failure'));
         } else {
           pendingA.reject(new Error('worker-private failure'));
         }
         await pendingA.promise.catch(() => undefined);
       });
 
-      if (scenario.mode === 'recovery') {
-        await waitFor(() => expect(listInterruptedWorkers).toHaveBeenCalledTimes(4));
-        expect(listInterruptedWorkers.mock.calls).toEqual([[{}], [{}], [{}], [{}]]);
-      } else {
-        expect(listInterruptedWorkers).toHaveBeenCalledTimes(3);
-      }
       expect(within(workers).getByText(WORKSPACE_B_WORKER.diagnosticsSummary)).toBeInTheDocument();
       expect(within(workers).queryByRole('alert')).toBeNull();
       expect(within(workers).queryByText('Recovery required', { exact: true })).toBeNull();
@@ -3831,30 +3980,12 @@ describe('Recovery and search', () => {
         frozenBCall,
       ]);
 
-      if (scenario.mode === 'recovery') {
-        expect(returnedAlert).toHaveTextContent('Recovery required');
-        expect(workerRetryCallsFor(retryInterruptedWorkerCheckpoint, INTERRUPTED_WORKER)).toEqual([
-          frozenACall,
-        ]);
-        expect(workerRetryCallsFor(retryInterruptedWorkerCheckpoint, WORKSPACE_B_WORKER)).toEqual([
-          frozenBCall,
-        ]);
-        expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
-        poisonDom();
-        return;
-      }
-
-      expect(returnedAlert).toHaveTextContent(/couldn't (release|retry)/i);
-      await user.click(await within(returnedAlert).findByRole('button', { name: 'Try again' }));
-      await waitFor(() => expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(3));
-      expect(workerRetryCallsFor(retryInterruptedWorkerCheckpoint, INTERRUPTED_WORKER)).toEqual([
-        frozenACall,
-        frozenACall,
-      ]);
-      expect(workerRetryCallsFor(retryInterruptedWorkerCheckpoint, WORKSPACE_B_WORKER)).toEqual([
-        frozenBCall,
-      ]);
-      expect(retryInterruptedWorkerCheckpoint.mock.calls[2]?.[0].requestId).toEqual(aRequestId);
+      expect(returnedAlert).toHaveTextContent(
+        unknownOutcome.checkpoint(INTERRUPTED_WORKER.checkpointId)
+      );
+      expect(within(workers).queryByRole('button', { name: repeatLabel })).toBeNull();
+      expect(within(returnedAlert).queryByRole('button', { name: 'Try again' })).toBeNull();
+      expect(retryInterruptedWorkerCheckpoint).toHaveBeenCalledTimes(2);
       expectWorkerActionUnavailable(rowFor(workers, INTERRUPTED_WORKER.diagnosticsSummary));
       poisonDom();
     }

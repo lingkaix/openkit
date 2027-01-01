@@ -1,11 +1,8 @@
-import { ApiCallError } from '@openkit/core-client';
 import type { WorkspaceKindSchema } from '@openkit/protocol';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { useRef } from 'react';
-import { useCoreClient } from '../../app/core-client';
+import { defineForm, readProjection } from '../../app/change-form';
+import { type ChangeSnapshot, changeKey } from '../../app/sent-change';
 import { useCurrentWorkspaceId, useWorkspaces } from '../chat/data';
 import { settingsKeys } from '../settings/data';
-import { parseWorkspaceFreezeRefusal } from '../workspace-freeze';
 
 /** Selected-Workspace identity used to scope one vault rebind. */
 export type PortabilityRebindTarget = {
@@ -80,130 +77,65 @@ export function workspaceExportArchiveHref(workspaceId: string, exportId: string
   return `/api/app/workspaces/${encodeURIComponent(workspaceId)}/exports/${encodeURIComponent(exportId)}/archive`;
 }
 
-/**
- * Maps a typed or uncertain export failure to product-safe copy without private text.
- *
- * @param error Mutation failure retained by TanStack Query.
- * @returns Safe banner copy, or null when a structured freeze refusal owns the UI.
- */
-export function exportWorkspaceError(error: unknown): string | null {
-  if (parseWorkspaceFreezeRefusal(error)) return null;
-  const code = apiCode(error);
-  if (code === 'conflict') {
+export const exportWorkspace = defineForm<string, Record<string, never>, null>()({
+  id: 'workspace.export',
+  answerIsRead: true,
+  operation: 'workspace.export',
+  labels: {},
+  identity: (id) => [id],
+  things: (id) => [['workspace.export', id]],
+  words: 'the Workspace was exported',
+  input: (workspaceId) => ({ workspaceId }),
+  // Export has no status read. Only the returned archive handle can start a download.
+  refresh: async () => {},
+});
+
+export const rebindHome = (workspaceId: string) => changeKey('rebind', workspaceId);
+const reference = ({ workspaceId, referenceId }: PortabilityRebindTarget) => [
+  'vault.reference',
+  workspaceId,
+  referenceId,
+];
+export const rebindReference = defineForm<PortabilityRebindTarget, Record<string, never>, null>()({
+  id: 'vault.reference-rebind',
+  operation: 'vault.reference-rebind',
+  labels: {},
+  identity: reference,
+  things: (t) => [reference(t)],
+  words: (t) => 'a new Vault item was created from ' + t.referenceId,
+  home: (t) => rebindHome(t.workspaceId),
+  reference: (t) => t.referenceId,
+  input: (t) => t,
+  refresh: async (cache, t) => {
+    const queryKey = settingsKeys.vault(t.workspaceId);
+    // A late reply cannot start an inventory read in a Workspace we have left.
+    if (!cache.getQueryCache().find({ queryKey, exact: true, type: 'active' }))
+      throw new Error('Return to this Workspace to read the Vault.');
+    return readProjection(cache, queryKey);
+  },
+});
+
+export function exportWorkspaceError({ code, status }: ChangeSnapshot) {
+  if (code === 'conflict')
     return 'Export is blocked by a conflict, pending input, or unresolved work.';
-  }
-  if (error instanceof ApiCallError && (error.status === 401 || error.status === 403)) {
-    return 'Workspace export requires administrator authority.';
-  }
-  if (code === 'workspace_access_denied') {
-    return 'Access denied for this workspace.';
-  }
-  if (error instanceof ApiCallError) {
-    return "Couldn't export this workspace.";
-  }
-  return 'The export result is unknown. It is not known whether the export completed.';
+  if (status === 401 || status === 403) return 'Workspace export requires administrator authority.';
+  if (code === 'workspace_access_denied') return 'Access denied for this workspace.';
+  return "Couldn't export this workspace.";
 }
 
-/**
- * Maps a typed vault-rebind failure to product-safe copy without private text.
- *
- * @param error Mutation failure retained by TanStack Query.
- * @returns Safe banner copy.
- */
-export function rebindWorkspaceVaultError(error: unknown): string {
-  const code = apiCode(error);
-  if (code === 'vault_reference_not_unbound') {
-    return 'This vault reference is not unbound.';
+export function rebindWorkspaceVaultError(code?: string) {
+  switch (code) {
+    case 'vault_reference_not_unbound':
+      return 'This vault reference is not unbound.';
+    case 'vault_reference_not_found':
+      return 'This vault reference was not found.';
+    case 'workspace_access_denied':
+      return 'Access denied for this workspace.';
+    case 'vault_backend_not_available':
+      return 'The vault backend is not available.';
+    case 'vault_storage_unavailable':
+      return 'Vault storage is not configured.';
+    default:
+      return "Couldn't rebind this vault reference.";
   }
-  if (code === 'vault_reference_not_found') {
-    return 'This vault reference was not found.';
-  }
-  if (code === 'workspace_access_denied') {
-    return 'Access denied for this workspace.';
-  }
-  if (code === 'vault_backend_not_available') {
-    return 'The vault backend is not available.';
-  }
-  if (code === 'vault_storage_unavailable') {
-    return 'Vault storage is not configured.';
-  }
-  return "Couldn't rebind this vault reference.";
-}
-
-/**
- * Exports the selected Workspace through `workspace.export`.
- *
- * @returns Mutation that retains the schema-owned export response.
- */
-export function useExportWorkspace() {
-  const client = useCoreClient();
-  return useMutation({
-    mutationFn: (workspaceId: string) => client.operations['workspace.export']({ workspaceId }),
-    retry: false,
-  });
-}
-
-/**
- * Creates an item from an unbound reference. The refreshed list retains the original.
- *
- * Vault material is held in an ephemeral ref scoped to one workspace and reference and is never copied into TanStack mutation variables or cache.
- *
- * @returns Mutation over `client.operations['vault.reference-rebind']` plus a submit helper.
- */
-export function useRebindWorkspaceVaultReference() {
-  const client = useCoreClient();
-  const queryClient = useQueryClient();
-  const materialHold = useRef<(PortabilityRebindTarget & { materialBase64: string }) | null>(null);
-  const mutation = useMutation({
-    mutationFn: async (target: PortabilityRebindTarget) => {
-      const prepared = materialHold.current;
-      materialHold.current = null;
-      if (
-        !prepared ||
-        prepared.workspaceId !== target.workspaceId ||
-        prepared.referenceId !== target.referenceId
-      ) {
-        throw new Error('Vault material is no longer available.');
-      }
-      return client.operations['vault.reference-rebind']({
-        workspaceId: target.workspaceId,
-        referenceId: target.referenceId,
-        materialBase64: prepared.materialBase64,
-      });
-    },
-    retry: false,
-    onSettled: (_data, _error, target) => {
-      materialHold.current = null;
-      void queryClient.invalidateQueries({ queryKey: settingsKeys.vault(target.workspaceId) });
-    },
-  });
-
-  return {
-    ...mutation,
-    /**
-     * Encodes material into the scoped hold, then submits the source reference.
-     *
-     * @param workspaceId Selected Workspace that owns the reference.
-     * @param referenceId Public reference identity.
-     * @param material Password-field text; cleared from UI before the request.
-     */
-    submit(workspaceId: string, referenceId: string, material: string) {
-      materialHold.current = {
-        workspaceId,
-        referenceId,
-        materialBase64: encodeVaultMaterial(material),
-      };
-      mutation.mutate({ workspaceId, referenceId });
-    },
-  };
-}
-
-/**
- * Reads a typed API error code without exposing private failure text.
- *
- * @param error Unknown mutation or query failure.
- * @returns Server code, or null when the failure is not a typed API error.
- */
-function apiCode(error: unknown): string | null {
-  return error instanceof ApiCallError ? error.code : null;
 }

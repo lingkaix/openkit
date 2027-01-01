@@ -1,6 +1,9 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-aria-components';
-import { useConnection } from '../../app/core-client';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { useConnection, useCoreClient } from '../../app/core-client';
+import { currentList, type Output, useSentChanges } from '../../app/sent-change';
 import {
   Button,
   Card,
@@ -17,16 +20,19 @@ import {
   StatusLight,
   TextField,
 } from '../../primitives';
-import { useVault } from '../settings/data';
+import { useVault, type VaultReferenceRow } from '../settings/data';
+import { useRecipient } from '../settings/setting-forms';
 import { parseWorkspaceFreezeRefusal, WorkspaceFreezeRefusalPanel } from '../workspace-freeze';
 import {
+  encodeVaultMaterial,
+  exportWorkspace,
   exportWorkspaceError,
   isPortabilityProjectKind,
   portabilityVaultStatusLabel,
+  rebindHome,
+  rebindReference,
   rebindWorkspaceVaultError,
   useCurrentWorkspaceId,
-  useExportWorkspace,
-  useRebindWorkspaceVaultReference,
   useWorkspaces,
   workspaceExportArchiveHref,
 } from './data';
@@ -86,29 +92,43 @@ function AdministratorExport({
   workspaceId: string;
   disconnected: boolean;
 }) {
-  const exportWorkspace = useExportWorkspace();
-  const exportBound = exportWorkspace.variables === workspaceId;
-  const exportSummary = exportBound && exportWorkspace.isSuccess ? exportWorkspace.data : null;
-  const refusal =
-    exportBound && exportWorkspace.isError
-      ? parseWorkspaceFreezeRefusal(exportWorkspace.error)
-      : null;
-  const exportError =
-    exportBound && exportWorkspace.isError ? exportWorkspaceError(exportWorkspace.error) : null;
-  const writeBlocked = disconnected || exportWorkspace.isPending;
-
+  const changes = useSentChanges(useCoreClient());
+  const form = changes.forms.bind(
+    exportWorkspace,
+    workspaceId,
+    { revision: null, values: {} },
+    useQueryClient()
+  );
+  const recipient = useRecipient(workspaceId);
+  const [exportSummary, setExportSummary] = useState<Output<'workspace.export'>>();
+  const [refusal, setRefusal] = useState<ReturnType<typeof parseWorkspaceFreezeRefusal>>(null);
+  const writeBlocked = disconnected || !form.send;
+  function start() {
+    if (writeBlocked) return;
+    setExportSummary(undefined);
+    setRefusal(null);
+    void form.send?.(undefined, {
+      signal: recipient(),
+      confirmed: (result) => setExportSummary(result),
+      refused: (error) => setRefusal(parseWorkspaceFreezeRefusal(error)),
+    });
+  }
   return (
     <section className="flex flex-col gap-3" aria-label="Export">
       <Eyebrow>Administrator export</Eyebrow>
-      {exportError ? <InlineAlert message={exportError} /> : null}
-      {refusal ? (
-        <WorkspaceFreezeRefusalPanel
-          refusal={refusal}
-          onRetry={() => exportWorkspace.mutate(workspaceId)}
-        />
-      ) : null}
+      <ChangeStatus
+        changes={changes}
+        state={form.state}
+        refused={
+          refusal ? (
+            <WorkspaceFreezeRefusalPanel refusal={refusal} onRetry={start} />
+          ) : (
+            form.state && <InlineAlert message={exportWorkspaceError(form.state)} />
+          )
+        }
+      />
       <div>
-        <Button isDisabled={writeBlocked} onPress={() => exportWorkspace.mutate(workspaceId)}>
+        <Button isDisabled={writeBlocked} onPress={start}>
           Export workspace
         </Button>
       </div>
@@ -145,11 +165,26 @@ function ProjectVault({
   disconnected: boolean;
 }) {
   const vault = useVault(workspaceId);
-  const vaultRebind = useRebindWorkspaceVaultReference();
+  const cache = useQueryClient();
+  const changes = useSentChanges(useCoreClient());
+  const recipient = useRecipient(workspaceId);
+  const [created, setCreated] = useState<string>();
+  function bind(referenceId: string) {
+    return changes.forms.bind(
+      rebindReference,
+      { workspaceId, referenceId },
+      { revision: null, values: {} },
+      cache
+    );
+  }
   const [vaultMaterial, setVaultMaterial] = useState('');
+  const [review, setReview] = useState<VaultReferenceRow | 'changed' | null>(null);
 
   useEffect(() => {
-    if (vault.isError) setVaultMaterial('');
+    if (vault.isError) {
+      setReview(null);
+      setVaultMaterial('');
+    }
   }, [vault.isError]);
 
   if (!vault.isFetchedAfterMount && !vault.isError) {
@@ -159,33 +194,66 @@ function ProjectVault({
   const references = vault.isSuccess ? (vault.data?.references ?? []) : [];
   const unbound = references.filter((item) => item.status === 'unbound');
   const writeBlocked = disconnected || !vault.isSuccess || vault.fetchStatus !== 'idle';
-  const rebindError = vaultRebind.isError ? rebindWorkspaceVaultError(vaultRebind.error) : null;
-
+  const target = review && review !== 'changed' ? review : null;
+  if (
+    target &&
+    !unbound.some(
+      (r) =>
+        r.referenceId === target.referenceId &&
+        r.currentVersion === target.currentVersion &&
+        r.secretKind === target.secretKind
+    )
+  ) {
+    setReview(vault.isSuccess ? 'changed' : null);
+    setVaultMaterial('');
+  }
   function submitRebind(referenceId: string) {
+    const form = bind(referenceId);
     if (
       writeBlocked ||
-      vaultRebind.isPending ||
+      !form.send ||
       !vaultMaterial ||
-      !unbound.some((reference) => reference.referenceId === referenceId)
+      !unbound.some((r) => r.referenceId === referenceId)
     )
       return;
-    const material = vaultMaterial;
+    setCreated(undefined);
     setVaultMaterial('');
-    vaultRebind.submit(workspaceId, referenceId, material);
+    void form
+      .send(encodeVaultMaterial(vaultMaterial), {
+        signal: recipient(),
+        confirmed: (r) => setCreated(r.referenceId),
+      })
+      .then((answer) => {
+        if (answer && answer.phase !== 'confirmed')
+          void rebindReference.refresh(cache, { workspaceId, referenceId }).catch(() => {});
+      });
   }
-
+  const outcomes = changes.read().filter((s) => s.home === rebindHome(workspaceId));
   const unboundHint = 'Unbound references that you can use to create a new item will appear here.';
 
   return (
     <section className="flex flex-col gap-3" aria-label="Vault references">
       <Eyebrow>Vault references</Eyebrow>
-      {vault.isError ? (
+      {vault.isError && !outcomes.some((s) => changes.forms.retryRead(s)) ? (
         <InlineAlert
           message="Couldn't load vault references."
           onRetry={() => void vault.refetch()}
         />
       ) : null}
-      {rebindError ? <InlineAlert message={rebindError} /> : null}
+      {outcomes.map((state) => (
+        <ChangeStatus
+          key={state.requestId}
+          changes={changes}
+          state={state}
+          refresh={vault.refetch}
+          current={
+            state.code === 'vault_storage_unavailable'
+              ? 'Vault storage is unavailable.'
+              : state.looked && vault.isSuccess && currentList
+          }
+          refused={<InlineAlert message={rebindWorkspaceVaultError(state.code)} />}
+        />
+      ))}
       {vault.isSuccess && vault.fetchStatus === 'idle' && references.length === 0 ? (
         <EmptyState icon="key" title="No vault references" hint={unboundHint} />
       ) : null}
@@ -195,7 +263,7 @@ function ProjectVault({
             <div className="min-w-0 flex-1">
               <p className="text-sm text-fg">{reference.secretKind}</p>
               <p className="text-xs text-fg-muted">{reference.referenceId}</p>
-              {vaultRebind.data?.referenceId === reference.referenceId ? (
+              {created === reference.referenceId ? (
                 <p role="status" className="text-xs text-fg-muted">
                   New item created
                 </p>
@@ -205,47 +273,61 @@ function ProjectVault({
               {portabilityVaultStatusLabel(reference.status)}
             </StatusLight>
             {reference.status === 'unbound' ? (
-              <Modal
-                trigger={
-                  <Button
-                    size="sm"
-                    aria-label={`Rebind ${reference.secretKind} ${reference.referenceId}`}
-                    isDisabled={writeBlocked || vaultRebind.isPending}
-                  >
-                    Rebind
-                  </Button>
-                }
+              <Button
+                size="sm"
+                isDisabled={writeBlocked || !bind(reference.referenceId).send}
+                aria-label={`Rebind ${reference.secretKind} ${reference.referenceId}`}
+                onPress={() => setReview(reference)}
               >
-                <Dialog title={`Confirm rebind ${reference.secretKind}`}>
-                  <p>
-                    Create a new item from {reference.referenceId}. The original stays unbound. The
-                    new item inherits no grants.
-                  </p>
-                  <DialogFooter>
-                    <Button slot="close" variant="secondary" onPress={() => setVaultMaterial('')}>
-                      Cancel
-                    </Button>
-                    <Button
-                      slot="close"
-                      isDisabled={writeBlocked || vaultRebind.isPending || !vaultMaterial}
-                      onPress={() => submitRebind(reference.referenceId)}
-                    >
-                      Confirm
-                    </Button>
-                  </DialogFooter>
-                </Dialog>
-              </Modal>
+                Rebind
+              </Button>
             ) : null}
           </ListRow>
         </Card>
       ))}
+      <Modal
+        isOpen={review !== null}
+        onOpenChange={(open) => {
+          if (!open) {
+            setReview(null);
+            setVaultMaterial('');
+          }
+        }}
+      >
+        <Dialog title={target ? `Confirm rebind ${target.secretKind}` : 'Rebind Vault reference'}>
+          {target ? (
+            <p>
+              Create a new item from {target.referenceId}. The original stays unbound. The new item
+              inherits no grants.
+            </p>
+          ) : (
+            <p role="alert">
+              The Vault reference changed or is unavailable. Review it again before rebinding.
+            </p>
+          )}
+          <DialogFooter>
+            <Button slot="close" variant="secondary">
+              Cancel
+            </Button>
+            {target && (
+              <Button
+                slot="close"
+                isDisabled={writeBlocked || !vaultMaterial || !bind(target.referenceId).send}
+                onPress={() => submitRebind(target.referenceId)}
+              >
+                Confirm
+              </Button>
+            )}
+          </DialogFooter>
+        </Dialog>
+      </Modal>
       {unbound.length > 0 ? (
         <TextField
           label="Vault material"
           type="password"
           value={vaultMaterial}
           onChange={setVaultMaterial}
-          isDisabled={writeBlocked || vaultRebind.isPending}
+          isDisabled={writeBlocked}
         />
       ) : null}
     </section>

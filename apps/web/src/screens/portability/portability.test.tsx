@@ -7,14 +7,25 @@ import {
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { allocateEntityId, type WorkspaceKindSchema } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { beforeEach, describe, expect, expectTypeOf, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { readSentChanges } from '../../app/sent-change';
 import { deferred } from '../../test/deferred';
+import { checkForms, renderForm } from '../../test/form-check';
+import { coreFailure } from '../../test/operation-failure';
+import {
+  failedResultRead,
+  leaveChange,
+  lookLabel,
+  repeatLabel,
+  retryResultRead,
+  unknownOutcome,
+} from '../../test/sent-change';
 import { chatKeys } from '../chat/data';
 import { settingsKeys } from '../settings/data';
 import { useWorkspaceStore } from '../workspace-store';
@@ -67,13 +78,6 @@ const CONTENT_INVENTORY = [
   },
 ];
 const CONTENT_DIGEST = 'sha256:0cd2fa898af279bb1179b690909444b73031fa36d246fa4037346c598ca2c9f5';
-const REBIND_REQUEST = VaultAdminRebindWorkspaceReferenceRequestSchema.parse({
-  materialBase64: VAULT_MATERIAL_BASE64,
-});
-const ASCII_REBIND_REQUEST = VaultAdminRebindWorkspaceReferenceRequestSchema.parse({
-  materialBase64: ASCII_VAULT_MATERIAL_BASE64,
-});
-
 const MANIFEST = {
   schemaVersion: 1,
   recordType: 'workspace-export' as const,
@@ -111,6 +115,15 @@ const UNBOUND_REFERENCE = {
   status: 'unbound' as const,
   workspaceId: WORKSPACE.id,
 };
+
+function rebindCall(materialBase64: string) {
+  const input: Parameters<CoreClient['operations']['vault.reference-rebind']>[0] = {
+    workspaceId: WORKSPACE.id,
+    referenceId: UNBOUND_REFERENCE.referenceId,
+    ...VaultAdminRebindWorkspaceReferenceRequestSchema.parse({ materialBase64 }),
+  };
+  return [input, { requestId: expect.any(String) }];
+}
 
 const UNBOUND_SAME_KIND = {
   ...UNBOUND_REFERENCE,
@@ -247,8 +260,8 @@ function renderApp(
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  render(wrapper(<AppRoutes />));
-  return { client, queryClient };
+  const mounted = renderForm(wrapper(<AppRoutes />));
+  return { client, queryClient, mounted };
 }
 
 /** Confirms the explicit Vault rebind dialog; Rebind itself must not submit. */
@@ -381,9 +394,7 @@ describe('Portability', () => {
     };
     const exportWorkspace = vi
       .fn()
-      .mockRejectedValue(
-        new ApiCallError(409, 'blocked', { code: 'workspace_blocked', details: refusal })
-      );
+      .mockRejectedValue(await coreFailure(409, 'workspace_blocked', 'blocked', refusal));
     const client = makeClient({ operations: { 'workspace.export': exportWorkspace } });
     renderApp('/settings/portability', client);
     await user.click(await screen.findByRole('button', { name: 'Export workspace' }));
@@ -393,7 +404,9 @@ describe('Portability', () => {
 
   it('shows administrator authority when export is refused with 403', async () => {
     const user = userEvent.setup();
-    const exportWorkspace = vi.fn().mockRejectedValue(new ApiCallError(403, 'denied'));
+    const exportWorkspace = vi
+      .fn()
+      .mockRejectedValue(await coreFailure(403, 'forbidden', 'denied'));
     const client = makeClient({ operations: { 'workspace.export': exportWorkspace } });
     renderApp('/settings/portability', client);
     await user.click(await screen.findByRole('button', { name: 'Export workspace' }));
@@ -582,7 +595,7 @@ describe('Portability', () => {
 
     await waitFor(() =>
       expect(vi.mocked(client.operations['workspace.export']).mock.calls).toEqual([
-        [{ workspaceId: WORKSPACE.id }],
+        [{ workspaceId: WORKSPACE.id }, { requestId: expect.any(String) }],
       ])
     );
     expect(await screen.findByText(EXPORT_ID)).toBeInTheDocument();
@@ -599,14 +612,8 @@ describe('Portability', () => {
     await waitFor(() =>
       expect(client.operations['vault.reference-rebind']).toHaveBeenCalledTimes(1)
     );
-    expect(vi.mocked(client.operations['vault.reference-rebind']).mock.calls).toEqual([
-      [
-        {
-          workspaceId: WORKSPACE.id,
-          referenceId: UNBOUND_REFERENCE.referenceId,
-          ...REBIND_REQUEST,
-        },
-      ],
+    expect(vi.mocked(client.operations['vault.reference-rebind']).mock.calls).toStrictEqual([
+      rebindCall(VAULT_MATERIAL_BASE64),
     ]);
     await waitFor(() => expect(listWorkspaceVaultReferences).toHaveBeenCalledTimes(2));
     expect(vaultQueryKeys(queryClient)).toEqual([settingsKeys.vault(WORKSPACE.id)]);
@@ -669,23 +676,27 @@ describe('Portability', () => {
     await user.click(screen.getByRole('button', { name: 'Export workspace' }));
 
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(
-      /(?:result is unknown|unknown result|not known whether[\s\S]{0,60}(?:completed|succeeded|finished))/i
-    );
+    expect(alert).toHaveTextContent(unknownOutcome.exportWorkspace);
+    expect(screen.queryByRole('button', { name: lookLabel })).toBeNull();
+    expect(screen.queryByRole('button', { name: repeatLabel })).toBeNull();
+    expect(screen.queryByRole('link', { name: /download/i })).toBeNull();
+    expect(client.app.downloadWorkspaceExportArchive).not.toHaveBeenCalled();
     expect(alert).not.toHaveTextContent(/inspect/i);
     expect(alert).not.toHaveTextContent('export-private failure');
     expect(within(alert).queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /inspect/i })).not.toBeInTheDocument();
-    expect(exportWorkspace.mock.calls).toEqual([[{ workspaceId: WORKSPACE.id }]]);
+    const button = screen.getByRole('button', { name: 'Export workspace' });
+    expect(button).toBeDisabled();
     expect(exportWorkspace).toHaveBeenCalledTimes(1);
     expect(listWorkspaces).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('button', { name: 'Export workspace' })).toBeEnabled();
-    await user.click(screen.getByRole('button', { name: 'Export workspace' }));
-    await waitFor(() =>
-      expect(exportWorkspace.mock.calls).toEqual([
-        [{ workspaceId: WORKSPACE.id }],
-        [{ workspaceId: WORKSPACE.id }],
-      ])
+    await leaveChange(user);
+    expect(button).toBeEnabled();
+    await user.click(button);
+    await waitFor(() => expect(exportWorkspace).toHaveBeenCalledTimes(2));
+    for (const call of exportWorkspace.mock.calls)
+      expect(call).toEqual([{ workspaceId: WORKSPACE.id }, { requestId: expect.any(String) }]);
+    expect(exportWorkspace.mock.calls[1]?.[1].requestId).not.toBe(
+      exportWorkspace.mock.calls[0]?.[1].requestId
     );
     expect(
       within(screen.getByRole('alert')).queryByRole('button', { name: 'Try again' })
@@ -700,7 +711,9 @@ describe('Portability', () => {
     const listWorkspaceVaultReferences = vi.fn().mockResolvedValue(VAULT_LIST);
     const rebindWorkspaceVaultReference = vi
       .fn()
-      .mockRejectedValue(privateFailure(400, 'vault_reference_rebind_failed'));
+      .mockRejectedValue(
+        await coreFailure(400, 'vault_reference_rebind_failed', 'portability-private failure')
+      );
     const client = makeClient({
       app: {},
       operations: {
@@ -723,14 +736,8 @@ describe('Portability', () => {
     expect(alert).not.toHaveTextContent('portability-private failure');
     expect(alert).not.toHaveTextContent('vault_reference_rebind_failed');
     expect(vaultMaterialInput()).toHaveValue('');
-    expect(rebindWorkspaceVaultReference.mock.calls).toEqual([
-      [
-        {
-          workspaceId: WORKSPACE.id,
-          referenceId: UNBOUND_REFERENCE.referenceId,
-          ...ASCII_REBIND_REQUEST,
-        },
-      ],
+    expect(rebindWorkspaceVaultReference.mock.calls).toStrictEqual([
+      rebindCall(ASCII_VAULT_MATERIAL_BASE64),
     ]);
     expect(within(alert).queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
     await waitFor(() => expect(listWorkspaceVaultReferences).toHaveBeenCalledTimes(2));
@@ -744,23 +751,13 @@ describe('Portability', () => {
     await user.click(rebindControl());
     await confirmRebind(user);
     await waitFor(() =>
-      expect(rebindWorkspaceVaultReference.mock.calls).toEqual([
-        [
-          {
-            workspaceId: WORKSPACE.id,
-            referenceId: UNBOUND_REFERENCE.referenceId,
-            ...ASCII_REBIND_REQUEST,
-          },
-        ],
-        [
-          {
-            workspaceId: WORKSPACE.id,
-            referenceId: UNBOUND_REFERENCE.referenceId,
-            ...ASCII_REBIND_REQUEST,
-          },
-        ],
+      expect(rebindWorkspaceVaultReference.mock.calls).toStrictEqual([
+        rebindCall(ASCII_VAULT_MATERIAL_BASE64),
+        rebindCall(ASCII_VAULT_MATERIAL_BASE64),
       ])
     );
+    const attempts = rebindWorkspaceVaultReference.mock.calls;
+    expect(attempts[1]![1].requestId).not.toBe(attempts[0]![1].requestId);
     expect(vaultMaterialInput()).toHaveValue('');
     expect(client.operations['workspace.export']).not.toHaveBeenCalled();
     assertNoLeakedInternals(queryClient);
@@ -774,7 +771,9 @@ describe('Portability', () => {
       .mockResolvedValue(ALREADY_ACTIVE_LIST);
     const rebindWorkspaceVaultReference = vi
       .fn()
-      .mockRejectedValue(privateFailure(409, 'vault_reference_not_unbound'));
+      .mockRejectedValue(
+        await coreFailure(409, 'vault_reference_not_unbound', 'portability-private failure')
+      );
     const client = makeClient({
       app: {},
       operations: {
@@ -798,14 +797,8 @@ describe('Portability', () => {
     expect(alert).not.toHaveTextContent('portability-private failure');
     expect(alert).not.toHaveTextContent('vault_reference_not_unbound');
     expect(within(alert).queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
-    expect(rebindWorkspaceVaultReference.mock.calls).toEqual([
-      [
-        {
-          workspaceId: WORKSPACE.id,
-          referenceId: UNBOUND_REFERENCE.referenceId,
-          ...ASCII_REBIND_REQUEST,
-        },
-      ],
+    expect(rebindWorkspaceVaultReference.mock.calls).toStrictEqual([
+      rebindCall(ASCII_VAULT_MATERIAL_BASE64),
     ]);
     await waitFor(() => expect(listWorkspaceVaultReferences).toHaveBeenCalledTimes(2));
     expect(listWorkspaceVaultReferences.mock.calls).toEqual([
@@ -830,7 +823,9 @@ describe('Portability', () => {
       .mockResolvedValue(EMPTY_VAULT);
     const rebindWorkspaceVaultReference = vi
       .fn()
-      .mockRejectedValue(privateFailure(404, 'vault_reference_not_found'));
+      .mockRejectedValue(
+        await coreFailure(404, 'vault_reference_not_found', 'portability-private failure')
+      );
     const client = makeClient({
       app: {},
       operations: {
@@ -854,14 +849,8 @@ describe('Portability', () => {
     expect(alert).not.toHaveTextContent('portability-private failure');
     expect(alert).not.toHaveTextContent('vault_reference_not_found');
     expect(within(alert).queryByRole('button', { name: 'Try again' })).not.toBeInTheDocument();
-    expect(rebindWorkspaceVaultReference.mock.calls).toEqual([
-      [
-        {
-          workspaceId: WORKSPACE.id,
-          referenceId: UNBOUND_REFERENCE.referenceId,
-          ...ASCII_REBIND_REQUEST,
-        },
-      ],
+    expect(rebindWorkspaceVaultReference.mock.calls).toStrictEqual([
+      rebindCall(ASCII_VAULT_MATERIAL_BASE64),
     ]);
     await waitFor(() => expect(listWorkspaceVaultReferences).toHaveBeenCalledTimes(2));
     expect(listWorkspaceVaultReferences.mock.calls).toEqual([
@@ -923,14 +912,8 @@ describe('Portability', () => {
     await user.click(rebindControl());
     await confirmRebind(user);
     await waitFor(() =>
-      expect(rebindWorkspaceVaultReference.mock.calls).toEqual([
-        [
-          {
-            workspaceId: WORKSPACE.id,
-            referenceId: UNBOUND_REFERENCE.referenceId,
-            ...ASCII_REBIND_REQUEST,
-          },
-        ],
+      expect(rebindWorkspaceVaultReference.mock.calls).toStrictEqual([
+        rebindCall(ASCII_VAULT_MATERIAL_BASE64),
       ])
     );
 
@@ -1079,7 +1062,7 @@ describe('Portability', () => {
     await user.click(screen.getByRole('button', { name: 'Export workspace' }));
     await waitFor(() =>
       expect(vi.mocked(client.operations['workspace.export']).mock.calls).toEqual([
-        [{ workspaceId: PERSONAL_WORKSPACE.id }],
+        [{ workspaceId: PERSONAL_WORKSPACE.id }, { requestId: expect.any(String) }],
       ])
     );
     expectDownloadArchiveLink(PERSONAL_WORKSPACE.id, EXPORT_ID);
@@ -1319,6 +1302,39 @@ describe('Portability', () => {
     assertNoLeakedInternals(queryClient);
   });
 
+  it('keeps a rebind unanswered when Vault storage is unavailable and checks the list without another write', async () => {
+    const user = userEvent.setup();
+    const write = vi
+      .fn()
+      .mockRejectedValue(
+        await coreFailure(503, 'vault_storage_unavailable', 'portability-private failure')
+      );
+    const list = vi.fn().mockResolvedValue(TWO_UNBOUND_VAULT);
+    const client = makeClient({
+      operations: { 'vault.reference-list': list, 'vault.reference-rebind': write },
+    });
+    const { queryClient } = renderApp('/settings/portability', client);
+    await screen.findByLabelText('Vault material');
+    await user.type(vaultMaterialInput(), ASCII_VAULT_MATERIAL);
+    await user.click(rebindControl());
+    await confirmRebind(user);
+    const notice = unknownOutcome.rebind(UNBOUND_REFERENCE.referenceId);
+    await screen.findByText(notice);
+    expect(vaultMaterialInput()).toHaveValue('');
+    const alert = screen.getByRole('alert');
+    expect(alert).not.toHaveTextContent(
+      /conflict|recovery required|portability-private failure|vault_storage_unavailable/i
+    );
+    expect(within(alert).queryByRole('button', { name: 'Try again' })).toBeNull();
+    const before = list.mock.calls.length;
+    await user.click(within(alert).getByRole('button', { name: lookLabel }));
+    await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(before));
+    expect(screen.getByText(notice)).toBeVisible();
+    expect(vaultMaterialInput()).toHaveValue('');
+    expect(write).toHaveBeenCalledTimes(1);
+    assertNoLeakedInternals(queryClient);
+  });
+
   it.each([
     {
       command: 'export' as const,
@@ -1350,13 +1366,6 @@ describe('Portability', () => {
     },
     {
       command: 'rebind' as const,
-      status: 503,
-      code: 'vault_storage_unavailable',
-      copy: /storage is not configured|storage unavailable|not configured/i,
-      forbidden: /conflict|recovery required/i,
-    },
-    {
-      command: 'rebind' as const,
       status: 400,
       code: 'vault_reference_rebind_failed',
       copy: /couldn't rebind|rebind failed/i,
@@ -1364,7 +1373,7 @@ describe('Portability', () => {
     },
   ])('projects typed $command $code copy without leaking the private failure', async (scenario) => {
     const user = userEvent.setup();
-    const error = privateFailure(scenario.status, scenario.code);
+    const error = await coreFailure(scenario.status, scenario.code, 'portability-private failure');
     const exportWorkspace = vi
       .fn()
       .mockRejectedValue(scenario.command === 'export' ? error : undefined)
@@ -1521,14 +1530,8 @@ describe('Portability', () => {
     await waitFor(() =>
       expect(client.operations['vault.reference-rebind']).toHaveBeenCalledTimes(1)
     );
-    expect(vi.mocked(client.operations['vault.reference-rebind']).mock.calls).toEqual([
-      [
-        {
-          workspaceId: WORKSPACE.id,
-          referenceId: UNBOUND_REFERENCE.referenceId,
-          ...ASCII_REBIND_REQUEST,
-        },
-      ],
+    expect(vi.mocked(client.operations['vault.reference-rebind']).mock.calls).toStrictEqual([
+      rebindCall(ASCII_VAULT_MATERIAL_BASE64),
     ]);
     expect(client.operations['workspace.export']).not.toHaveBeenCalled();
     assertNoLeakedInternals(queryClient);
@@ -1631,7 +1634,126 @@ describe('Portability', () => {
     ).not.toBeInTheDocument();
     expect(client.app.downloadWorkspaceExportArchive).not.toHaveBeenCalled();
     expect(vi.mocked(client.operations['workspace.export']).mock.calls).toEqual([
-      [{ workspaceId: WORKSPACE.id }],
+      [{ workspaceId: WORKSPACE.id }, { requestId: expect.any(String) }],
     ]);
   });
+});
+
+checkForms([
+  {
+    id: 'rebind unbound reference',
+    operation: 'vault.reference-rebind',
+    secretOnly: true,
+    async open(user) {
+      const write = vi.fn();
+      const client = makeClient({
+        operations: {
+          'vault.reference-rebind': write,
+          'vault.reference-list': vi.fn().mockResolvedValue(VAULT_LIST),
+        },
+      });
+      const { queryClient } = renderApp('/settings/portability', client);
+      await screen.findByText('Unbound');
+      return {
+        calls: write.mock.calls,
+        reject(error) {
+          write.mockRejectedValue(error);
+        },
+        async fill(pass) {
+          await waitFor(() => expect(vaultMaterialInput()).toBeEnabled());
+          expect(vaultMaterialInput()).toHaveValue('');
+          await user.type(vaultMaterialInput(), pass === 1 ? ASCII_VAULT_MATERIAL : VAULT_MATERIAL);
+        },
+        read() {
+          return {
+            workspaceId: WORKSPACE.id,
+            referenceId: UNBOUND_REFERENCE.referenceId,
+            materialBase64: Buffer.from((vaultMaterialInput() as HTMLInputElement).value).toString(
+              'base64'
+            ),
+          };
+        },
+        async press() {
+          await user.click(rebindControl());
+          await confirmRebind(user);
+        },
+        async after() {
+          expect(vaultMaterialInput()).toHaveValue('');
+          assertNoLeakedInternals(queryClient);
+        },
+      };
+    },
+  },
+]);
+
+it('holds only the unanswered rebind, clears its material and honors a later access denial', async () => {
+  const user = userEvent.setup();
+  const write = vi.fn().mockRejectedValue(new TypeError('Response lost'));
+  const list = vi.fn().mockResolvedValue(TWO_UNBOUND_VAULT);
+  const client = makeClient({
+    operations: { 'vault.reference-list': list, 'vault.reference-rebind': write },
+  });
+  const { queryClient, mounted } = renderApp('/settings/portability', client);
+  await screen.findByLabelText('Vault material');
+  await user.type(vaultMaterialInput(), ASCII_VAULT_MATERIAL);
+  await user.click(rebindControl());
+  await confirmRebind(user);
+  const notice = unknownOutcome.rebind(UNBOUND_REFERENCE.referenceId);
+  await screen.findByText(notice);
+  mounted.remountInSameSession();
+  await screen.findByText(notice);
+  expect(await screen.findByLabelText('Vault material')).toHaveValue('');
+  assertNoLeakedInternals(queryClient);
+  const record = JSON.stringify(readSentChanges(client));
+  expect(record).not.toContain(ASCII_VAULT_MATERIAL);
+  expect(record).not.toContain(ASCII_VAULT_MATERIAL_BASE64);
+  await user.type(vaultMaterialInput(), VAULT_MATERIAL);
+  expect(rebindControl()).toBeDisabled();
+  expect(rebindControl(UNBOUND_SAME_KIND.secretKind, UNBOUND_SAME_KIND.referenceId)).toBeEnabled();
+  list.mockRejectedValue(await coreFailure(403, 'workspace_access_denied', 'Denied'));
+  await act(async () => {
+    await queryClient.refetchQueries({ queryKey: settingsKeys.vault(WORKSPACE.id), exact: true });
+  });
+  await screen.findByText(/couldn't load vault references/i);
+  expect(screen.queryByRole('button', { name: /^Rebind / })).toBeNull();
+  expect(screen.queryByLabelText('Vault material')).toBeNull();
+  expect(write).toHaveBeenCalledTimes(1);
+  assertNoLeakedInternals(queryClient);
+});
+
+it('reads the Vault list after rebind without retaining material or sending again', async () => {
+  const user = userEvent.setup();
+  const pending = deferred<never>();
+  const list = vi
+    .fn()
+    .mockResolvedValueOnce(VAULT_LIST)
+    .mockReturnValueOnce(pending.promise)
+    .mockResolvedValue(REBOUND_LIST);
+  const write = vi.fn().mockResolvedValue(REBIND_MUTATION);
+  const client = makeClient({
+    operations: { 'vault.reference-rebind': write, 'vault.reference-list': list },
+  });
+  renderApp('/settings/portability', client);
+  await screen.findByLabelText('Vault material');
+  await user.type(vaultMaterialInput(), ASCII_VAULT_MATERIAL);
+  await user.click(rebindControl());
+  await confirmRebind(user);
+  await waitFor(() => expect(list.mock.calls.length).toBeGreaterThan(1));
+  expect(vaultMaterialInput()).toHaveValue('');
+  expect(rebindControl()).toBeDisabled();
+  expect(write).toHaveBeenCalledTimes(1);
+  await act(async () => pending.reject(new TypeError('Read failed')));
+  await screen.findByText(failedResultRead);
+  const field = screen.queryByLabelText('Vault material');
+  if (field) expect(field).toHaveValue('');
+  const control = screen.queryByRole('button', { name: /^Rebind / });
+  if (control) expect(control).toBeDisabled();
+  expect(write).toHaveBeenCalledTimes(1);
+  const failed = list.mock.calls.length;
+  await retryResultRead(user);
+  await screen.findByText(REBIND_MUTATION.referenceId, { exact: true });
+  expect(list.mock.calls.length).toBeGreaterThan(failed);
+  expect(vaultMaterialInput()).toHaveValue('');
+  expect(rebindControl()).toBeEnabled();
+  expect(write).toHaveBeenCalledTimes(1);
 });

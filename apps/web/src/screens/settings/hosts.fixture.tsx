@@ -5,11 +5,12 @@ import {
 } from '@openkit/app-api-schemas';
 import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import { expect, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { renderForm as render } from '../../test/form-check';
 import { HostsScreen } from './HostsScreen';
 
 export type Facts = OperationOutput<'nanohost.fence-read'>;
@@ -58,7 +59,11 @@ export const facts = (change: Partial<Facts> = {}): Facts =>
     ...change,
   });
 
-export function show({
+export function show(options: Parameters<typeof visit>[0]) {
+  return visit(options).operations;
+}
+
+export function visit({
   tokens = [token(1)],
   canManage = true,
   ...operations
@@ -79,7 +84,7 @@ export function show({
       ...operations,
     },
   } as unknown as CoreClient;
-  render(
+  const mounted = render(
     <MemoryRouter>
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
@@ -90,7 +95,10 @@ export function show({
       </QueryClientProvider>
     </MemoryRouter>
   );
-  return client.operations as unknown as Record<string, ReturnType<typeof vi.fn>>;
+  return {
+    ...mounted,
+    operations: client.operations as unknown as Record<string, ReturnType<typeof vi.fn>>,
+  };
 }
 
 export const host = (hostId = 'host-1') => screen.findByRole('region', { name: `Host ${hostId}` });

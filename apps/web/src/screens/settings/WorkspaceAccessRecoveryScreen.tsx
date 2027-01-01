@@ -3,7 +3,7 @@ import type { RecoverWorkspaceAccessRequest } from '@openkit/protocol/retained';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { held, useSentChanges } from '../../app/sent-change';
 import {
@@ -47,7 +47,7 @@ const recoverAccess = defineForm<RecoveryTarget, Record<never, never>, null>()({
   }),
   refresh: (cache) =>
     Promise.all([
-      cache.invalidateQueries({ queryKey: accountAdmissionKey, exact: true }),
+      readProjection(cache, accountAdmissionKey),
       cache.invalidateQueries({ queryKey: chatKeys.workspaces, exact: true }),
     ]),
 });

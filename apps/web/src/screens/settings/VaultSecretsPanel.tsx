@@ -8,7 +8,7 @@ import type { QueryClient } from '@tanstack/react-query';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy } from '../../app/DraftConflictNotice';
 import { currentList, held, useSentChanges } from '../../app/sent-change';
@@ -291,7 +291,7 @@ export function VaultSecretsPanel({
           the Vault to add, replace, or grant secrets.
         </p>
       ) : null}
-      {inventory.isError ? (
+      {inventory.isError && !(state && changes.forms.retryRead(state)) ? (
         <InlineAlert message="Vault request failed. Refresh inventory before a new request." />
       ) : null}
       {grantRefusal ? <InlineAlert message={grantRefusal} /> : null}
@@ -468,6 +468,7 @@ export function VaultSecretsPanel({
       ) : null}
 
       <VaultWithdrawalDialog
+        inventoryName="vault-secrets"
         workspaceId={workspaceId}
         inventory={inventory.isError ? undefined : inventory.data}
         target={withdrawTarget}
@@ -514,11 +515,10 @@ const common = {
     grantExpiry: 'Expiry',
   },
   refresh: (cache: QueryClient, t: Selection) =>
-    Promise.all(
-      ['vault', 'vault-secrets'].map((k) =>
-        cache.invalidateQueries({ queryKey: ['settings', k, t.workspaceId] })
-      )
-    ),
+    Promise.all([
+      readProjection(cache, ['settings', 'vault-secrets', t.workspaceId]),
+      cache.invalidateQueries({ queryKey: ['settings', 'vault', t.workspaceId] }),
+    ]),
 };
 const root = (t: Selection) => ['vault', 'workspace', t.workspaceId];
 const secretThings = (t: Selection) => [[...root(t), t.referenceId]];

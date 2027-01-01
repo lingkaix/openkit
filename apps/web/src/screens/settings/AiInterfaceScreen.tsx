@@ -5,11 +5,11 @@ import {
 } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useMutation, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy, DraftConflictNotice } from '../../app/DraftConflictNotice';
 import { operationFailure } from '../../app/operation-failure';
@@ -775,7 +775,18 @@ const accountScope = {
   reference: accountId,
   things: (t: AccountTarget) => [[accountId(t)]],
   labels: {},
-  refresh: async () => {},
+  refresh: (cache: QueryClient, t: AccountTarget) => {
+    void cache.invalidateQueries({
+      queryKey: [...settingsKeys.aiInterface, 'accounts', t.subscriptionProviderId],
+    });
+    void cache.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'diagnostics'] });
+    return readProjection(cache, [
+      ...settingsKeys.aiInterface,
+      'status',
+      t.subscriptionProviderId,
+      t.accountSlotId,
+    ]);
+  },
 };
 const createAccount = defineForm<
   SubscriptionProviderId,
@@ -820,10 +831,6 @@ const renameAccount = defineForm<
     displayName: v.displayName.trim(),
     expectedReadSet: b.revision,
   }),
-  refresh: (cache, t) =>
-    cache.invalidateQueries({
-      queryKey: [...settingsKeys.aiInterface, 'status', t.subscriptionProviderId, t.accountSlotId],
-    }),
 });
 const loginStart = defineForm<AccountTarget, Record<never, never>, null>()({
   ...accountScope,
@@ -857,6 +864,14 @@ const deleteAccount = defineForm<AccountTarget, Record<never, never>, ConnectedA
   {
     ...accountScope,
     id: 'provider-subscription.account-delete',
+    refresh: (cache, t) => {
+      void cache.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'diagnostics'] });
+      return readProjection(cache, [
+        ...settingsKeys.aiInterface,
+        'accounts',
+        t.subscriptionProviderId,
+      ]);
+    },
     operation: 'provider-subscription.account-delete',
     words: (t) => `${t.name} was removed`,
     refusal: "Couldn't remove this account.",
@@ -870,6 +885,15 @@ const codexChange = defineForm<
 >()({
   ...accountScope,
   id: 'provider-subscription.codex-settings',
+  // The reply includes the complete updated account, including the next reviewed read set.
+  answerIsRead: true,
+  refresh: (cache, t) =>
+    Promise.all([
+      cache.invalidateQueries({
+        queryKey: [...settingsKeys.aiInterface, 'accounts', t.subscriptionProviderId],
+      }),
+      cache.invalidateQueries({ queryKey: [...settingsKeys.aiInterface, 'diagnostics'] }),
+    ]),
   operation: 'provider-subscription.codex-settings',
   words: 'the Codex settings were saved',
   refusal: "Couldn't update Codex settings.",
@@ -1127,7 +1151,7 @@ function AccountControls({
     { values: { displayName: live.displayName }, revision: live.readSet },
     queryClient
   );
-  const busy = disconnected || held(state) || !!rename.by;
+  const busy = disconnected || held(state) || rename.locked;
   const { displayName } = rename.values;
   const empty = { values: {}, revision: null };
   // A replacement cache can have the same slot key after leaving this page.
@@ -1279,9 +1303,7 @@ function AccountControls({
                 disconnected={disconnected}
                 providerId={providerId}
                 onAccountSnapshot={publishAccount}
-                onAccountsChanged={onAccountsChanged}
                 onQuotaRefresh={() => quota.mutate()}
-                onStatusRefresh={() => void status.refetch()}
               />
             ) : null}
             {live.inferenceObservation?.accessRejected ? (
@@ -1343,7 +1365,8 @@ function AccountControls({
                 onRetry={refresh}
               />
             ) : null}
-            {status.kind === 'failed' || (status.kind === 'observed' && status.retained) ? (
+            {!(state && changes.forms.retryRead(state)) &&
+            (status.kind === 'failed' || (status.kind === 'observed' && status.retained)) ? (
               <InlineAlert
                 message={dependencyMessage(
                   status.kind === 'failed'
@@ -1374,7 +1397,7 @@ function AccountControls({
                         empty,
                         queryClient
                       )
-                      .send?.(undefined, { signal: recipient(), confirmed: onAccountsChanged })
+                      .send?.()
                   }
                 >
                   Cancel login
@@ -1394,7 +1417,6 @@ function AccountControls({
                         confirmed: (account) => {
                           if (queryClient.getQueryState(statusKey)?.dataUpdateCount === version)
                             setStarted({ account, version });
-                          onAccountsChanged();
                         },
                       })
                   }
@@ -1504,7 +1526,6 @@ function AccountControls({
                         signal: recipient(),
                         confirmed: (next) => {
                           publishAccount(next);
-                          onAccountsChanged();
                         },
                       })
                     }
@@ -1532,7 +1553,6 @@ function AccountControls({
                             });
                             queryClient.removeQueries({ queryKey: quotaKey, exact: true });
                             publishAccount(next);
-                            onAccountsChanged();
                           },
                         })
                     }
@@ -1553,7 +1573,7 @@ function AccountControls({
                           { values: {}, revision: live.readSet },
                           queryClient
                         )
-                        .send?.(undefined, { signal: recipient(), confirmed: onAccountsChanged });
+                        .send?.();
                     }}
                   >
                     Remove account
@@ -1767,18 +1787,14 @@ function CodexSubscriptionControls({
   disconnected,
   providerId,
   onAccountSnapshot,
-  onAccountsChanged,
   onQuotaRefresh,
-  onStatusRefresh,
 }: {
   account: ConnectedAppRow;
   client: CoreClient;
   disconnected: boolean;
   providerId: 'openai-codex';
   onAccountSnapshot: (next: ProviderSubscriptionAccount) => void;
-  onAccountsChanged: () => void;
   onQuotaRefresh: () => void;
-  onStatusRefresh: () => void;
 }) {
   const queryClient = useQueryClient();
   const [resetOutcome, setResetOutcome] = useState<ProviderSubscriptionResetResponse | null>(null);
@@ -1794,9 +1810,7 @@ function CodexSubscriptionControls({
   const reset = changes.forms.bind(resetAccount, slot, { values: {}, revision: null }, queryClient);
   useChangeResult(changes, reset.key, 'provider-subscription.account-use-reset', (_, result) => {
     if (result) setResetOutcome(result);
-    onAccountsChanged();
     onQuotaRefresh();
-    onStatusRefresh();
   });
   const busy = disconnected || reset.locked;
   function toggle(field: keyof CodexSubscriptionSettings, label: string) {
@@ -1810,12 +1824,6 @@ function CodexSubscriptionControls({
         signal: recipient(),
         confirmed: (next) => {
           onAccountSnapshot(next);
-          void queryClient.invalidateQueries({
-            queryKey: [...settingsKeys.aiInterface, 'accounts'],
-          });
-          void queryClient.invalidateQueries({
-            queryKey: [...settingsKeys.aiInterface, 'diagnostics'],
-          });
         },
       });
     }
@@ -2217,12 +2225,13 @@ function ProviderProfileForm({
   };
   const hasInitialKey = (kind: typeof initial.kind) =>
     kind === 'direct' || kind === 'llm-gateway' || kind === 'custom';
-  type Target = { write?: ConfigWrite };
+  type Preset = { modelId: string; gatewayRevisionId: string | null };
+  type Target = { write?: ConfigWrite; preset?: Preset };
   const [review, setReview] = useState<
     | 'required'
     | {
         sources: readonly ConfigSource[];
-        preset?: { modelId: string; gatewayRevisionId: string | null };
+        preset?: Preset;
       }
   >();
   const scope = {
@@ -2254,8 +2263,10 @@ function ProviderProfileForm({
       routeDisplayName: 'Route name',
       replacePresetConfirmed: 'Replace preset',
     },
-    words: (_: Target, v: typeof initial) => `the provider ${v.displayName.trim()} was created`,
-    context: (t: Target) => ({ keys: t.write?.entries.map((e) => e.key) }),
+    words: (t: Target, v: typeof initial) =>
+      `the provider ${v.displayName.trim()} was created` +
+      (t.preset ? ` and the preset routes for ${t.preset.modelId} were replaced` : ''),
+    context: (t: Target) => ({ keys: t.write?.entries.map((e) => e.key), preset: t.preset }),
     things: (_: Target, v: typeof initial) => [
       [configKeyId(serverConfigKey('provider', v.creating.trim()))],
       ...(v.routeModelId.trim() && !hasInitialKey(v.kind)
@@ -2299,6 +2310,10 @@ function ProviderProfileForm({
   const headReviewPending = conflict || review === 'required';
   const reviewed = review && review !== 'required' ? review.sources : undefined;
   const presetPrompt = review && review !== 'required' ? review.preset : undefined;
+  // The sent choice explains a held save. Only a live review can authorize a new one.
+  const shownPreset = held(changeState)
+    ? (changeState?.context as Pick<Target, 'preset'> | undefined)?.preset
+    : presetPrompt;
   function edit(patch: Partial<typeof initial>) {
     setLocalError(null);
     setActivation(undefined);
@@ -2439,6 +2454,7 @@ function ProviderProfileForm({
         entries: [profile],
         reason: `Create provider profile ${providerId}`,
       };
+      let preset: Preset | undefined;
       if (bundledModelId) {
         const gateway = sources[1]!;
         if (gateway.targetGeneration !== provider.targetGeneration) throw new Error();
@@ -2463,21 +2479,18 @@ function ProviderProfileForm({
           ],
           reason: `Create provider ${providerId} with model route ${bundledModelId}`,
         };
-        if (
-          plan.kind === 'preset-confirmation-needed' &&
-          !(presetPrompt && replacePresetConfirmed)
-        ) {
-          setReview({
-            sources,
-            preset: { modelId: bundledModelId, gatewayRevisionId: gateway.currentRevisionId },
-          });
-          draft.edit({ replacePresetConfirmed: false });
-          return;
+        if (plan.kind === 'preset-confirmation-needed') {
+          preset = { modelId: bundledModelId, gatewayRevisionId: gateway.currentRevisionId };
+          if (!presetPrompt || !replacePresetConfirmed) {
+            setReview({ sources, preset });
+            draft.edit({ replacePresetConfirmed: false });
+            return;
+          }
         }
       }
       if (!draft.send) return;
-      setReview({ sources, preset: presetPrompt });
-      const press = { write };
+      setReview({ sources, preset });
+      const press = { write, preset };
       const signal = recipient();
       if (write.entries.length === 1) {
         await changes.forms
@@ -2626,14 +2639,14 @@ function ProviderProfileForm({
               isDisabled={formBusy}
             />
           ) : null}
-          {presetPrompt && !headReviewPending ? (
+          {shownPreset && !headReviewPending ? (
             <>
               <InlineAlert
                 variant="notice"
                 message={
                   new PresetReplacementRequiredError(
-                    presetPrompt.modelId,
-                    presetPrompt.gatewayRevisionId
+                    shownPreset.modelId,
+                    shownPreset.gatewayRevisionId
                   ).message
                 }
               />
@@ -2642,7 +2655,7 @@ function ProviderProfileForm({
                 onChange={(value) => draft.edit({ replacePresetConfirmed: value })}
                 isDisabled={formBusy}
               >
-                Replace preset routes for {presetPrompt.modelId} with this single provider
+                Replace preset routes for {shownPreset.modelId} with this single provider
               </Switch>
             </>
           ) : null}

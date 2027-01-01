@@ -10,6 +10,7 @@ import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { coreFailure } from '../../test/operation-failure';
 import { LightAppDefinitions } from './LightAppDefinitions';
 
 vi.mock('../../app/core-client', async (original) => ({
@@ -342,7 +343,7 @@ describe('Light App definitions in the Workspace Catalog', () => {
   it('keeps the import file and name after refusal and refresh, and blocks writes during a failed read', async () => {
     const user = userEvent.setup();
     const { imported, client, queryClient } = fixture();
-    imported.mockRejectedValue(new Error('secret server detail'));
+    imported.mockRejectedValue(await coreFailure(403, 'forbidden', 'secret server detail'));
     const id = await screen.findByRole('textbox', { name: 'Light App catalog ID' });
     await waitFor(() => expect(id).toBeEnabled());
     await user.type(id, 'my-notes');

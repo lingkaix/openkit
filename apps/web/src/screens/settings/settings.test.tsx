@@ -1,12 +1,13 @@
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ReactNode } from 'react';
 import { createPath, MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
 import { AppRoutes } from '../../app/routes';
+import { checkForms, renderForm, textField } from '../../test/form-check';
 import { coreFailure } from '../../test/operation-failure';
 import { useWorkspaceStore } from '../workspace-store';
 import { overlayConnectedAppQuota, projectConnectedApps } from './data';
@@ -888,8 +889,8 @@ function renderApp(path: string, client: CoreClient, content: ReactNode = <AppRo
       </CoreClientProvider>
     </QueryClientProvider>
   );
-  render(wrapper(content));
-  return client;
+  const mounted = renderForm(wrapper(content));
+  return { mounted, queryClient, client };
 }
 
 function NavigationRoutes() {
@@ -2141,24 +2142,39 @@ describe('General settings (board 10)', () => {
     await user.type(branchField, 'main');
     await user.click(screen.getByRole('button', { name: 'Attach repository' }));
     await waitFor(() =>
-      expect(supply).toHaveBeenCalledWith({
-        workspaceId: WORKSPACE.id,
-        url,
-        branch: 'main',
-        expectedReadSet: seedSet,
-      })
+      expect(supply).toHaveBeenCalledExactlyOnceWith(
+        {
+          workspaceId: WORKSPACE.id,
+          url,
+          branch: 'main',
+          expectedReadSet: seedSet,
+        },
+        { requestId: expect.any(String) }
+      )
     );
     expect(await screen.findByText('Repository attached.')).toBeInTheDocument();
     expect(document.body.textContent).not.toContain(configured.revision);
-    await user.click(screen.getByRole('button', { name: 'Refresh repository' }));
-    await waitFor(() =>
-      expect(supply).toHaveBeenLastCalledWith({
-        workspaceId: WORKSPACE.id,
-        url,
-        branch: 'main',
-        expectedReadSet: configuredSet,
-      })
+    const refresh = screen.getByRole('button', { name: 'Refresh repository' });
+    await waitFor(() => expect(refresh).toBeEnabled());
+    expect(screen.getByLabelText('Branch')).toHaveValue('');
+    expect(screen.getByLabelText('Branch')).toHaveAccessibleDescription(
+      /Blank means the default branch/
     );
+    await user.click(refresh);
+    await waitFor(() => expect(supply).toHaveBeenCalledTimes(2));
+    expect(supply.mock.calls[1]).toStrictEqual([
+      { workspaceId: WORKSPACE.id, url, expectedReadSet: configuredSet },
+      { requestId: expect.any(String) },
+    ]);
+    await waitFor(() => expect(refresh).toBeEnabled());
+    await user.type(screen.getByLabelText('Branch'), 'main');
+    await user.click(refresh);
+    await waitFor(() => expect(supply).toHaveBeenCalledTimes(3));
+    expect(supply.mock.calls[2]).toStrictEqual([
+      { workspaceId: WORKSPACE.id, url, branch: 'main', expectedReadSet: configuredSet },
+      { requestId: expect.any(String) },
+    ]);
+    expect(new Set(supply.mock.calls.map(([, options]) => options.requestId)).size).toBe(3);
     expect(client.operations['config.list']).not.toHaveBeenCalled();
   });
 
@@ -2604,3 +2620,132 @@ describe('Gateway (board 20)', () => {
     expect(screen.getByRole('main')).toBeInTheDocument();
   });
 });
+
+async function openRepository(saved?: string) {
+  const first = {
+    expectedRevision: 'sha256:' + '3'.repeat(64),
+    targetGeneration: 'sha256:' + 'f'.repeat(64),
+    dependencies: [],
+  };
+  const next = { ...first, expectedRevision: 'sha256:' + '4'.repeat(64) };
+  function workspace(readSet: typeof first, url?: string) {
+    return {
+      ...WORKSPACE,
+      repositorySupply: {
+        revision: readSet.expectedRevision,
+        readSet,
+        ...(url ? { state: 'configured', url, active: true } : { state: 'empty' }),
+      },
+    };
+  }
+  const read = vi.fn().mockResolvedValue(workspace(first, saved));
+  const write = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+  const client = makeClient({
+    operations: { 'workspace.read': read, 'workspace.repository-supply': write },
+  });
+  const { mounted, queryClient } = renderApp('/workspace', client);
+  await screen.findByLabelText('Repository URL');
+  return {
+    first,
+    next,
+    mounted,
+    write,
+    async refresh(url?: string) {
+      read.mockResolvedValue(workspace(next, url));
+      await act(async () => {
+        await queryClient.refetchQueries({ type: 'active' });
+      });
+    },
+  };
+}
+
+it.each(['branch', 'URL', 'URL with another repository attached'])(
+  'reviews a newer repository revision with only the %s written',
+  async (edit) => {
+    const user = userEvent.setup();
+    const url = 'https://github.com/example/project.git';
+    const branch = edit === 'branch';
+    const saved = branch ? url : undefined;
+    const other = edit === 'URL with another repository attached';
+    const remote = 'https://github.com/example/updated.git';
+    const { next, refresh, write } = await openRepository(saved);
+    const draft = textField(user, branch ? 'Branch' : 'Repository URL');
+    const typed = branch ? 'feature' : url;
+    await draft.fill(typed);
+    await refresh(other ? remote : saved);
+    const keep = await screen.findByRole('button', { name: 'Keep my draft on newer version' });
+    expect(draft.read()).toBe(typed);
+    expect(write).not.toHaveBeenCalled();
+    await user.click(keep);
+    expect(draft.read()).toBe(typed);
+    const save = screen.getByRole('button', {
+      name: branch || other ? 'Refresh repository' : 'Attach repository',
+    });
+    expect(write).not.toHaveBeenCalled();
+    if (other) {
+      expect(screen.getByText(/Workspace now has a different repository/)).toBeVisible();
+      expect(save).toBeDisabled();
+      await user.click(screen.getByRole('button', { name: 'Discard draft' }));
+      expect(draft.read()).toBe(remote);
+      expect(write).not.toHaveBeenCalled();
+      return;
+    }
+    await user.click(save);
+    await waitFor(() =>
+      expect(write).toHaveBeenCalledExactlyOnceWith(
+        {
+          workspaceId: WORKSPACE.id,
+          url,
+          ...(branch ? { branch: 'feature' } : {}),
+          expectedReadSet: next,
+        },
+        { requestId: expect.any(String) }
+      )
+    );
+  }
+);
+
+checkForms(
+  [
+    {
+      id: 'attach public repository',
+      operation: 'workspace.repository-supply',
+      async open(user) {
+        const url = textField(user, 'Repository URL');
+        const branch = textField(user, 'Branch');
+        const { mounted, write, first } = await openRepository();
+        return {
+          visit: { mounted, fields: () => [url.field(), branch.field()] },
+          calls: write.mock.calls,
+          reject(error) {
+            write.mockRejectedValue(error);
+          },
+          async fill(pass) {
+            await url.fill(
+              pass === 1
+                ? 'https://github.com/example/project.git'
+                : 'https://github.com/example/revised.git'
+            );
+            await branch.fill(pass === 1 ? 'feature' : 'review');
+          },
+          read() {
+            return {
+              workspaceId: WORKSPACE.id,
+              url: url.read(),
+              branch: branch.read(),
+              expectedReadSet: first,
+            };
+          },
+          async press() {
+            await user.click(
+              screen.getByRole('button', {
+                name: 'Attach repository',
+              })
+            );
+          },
+        };
+      },
+    },
+  ],
+  { revisit: true }
+);

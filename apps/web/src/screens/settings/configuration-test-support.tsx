@@ -1,9 +1,9 @@
 import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { renderForm as render } from '../../test/form-check';
 import { ConfigurationScreen } from './ConfigurationScreen';
 import { type ConfigEntityKey, serverConfigKey } from './config-draft';
 

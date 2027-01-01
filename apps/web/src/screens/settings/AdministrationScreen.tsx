@@ -24,7 +24,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ChangeStatus, EarlierChanges } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { changeKey, held, useChangeResult, useSentChanges } from '../../app/sent-change';
 import {
@@ -127,7 +127,7 @@ const purgeEnvironment = defineForm<
       expectedRevision: t.expectedRevision,
     }),
   }),
-  refresh: async (cache, t) => resetWorkerEnvironments(cache, t.workspaceId),
+  refresh: (cache, t) => readProjection(cache, chatKeys.workerEnvironments(t.workspaceId)),
 });
 const administrationKeys = {
   access: ['settings', 'administration', 'access'] as const,
@@ -162,11 +162,8 @@ const preparationHome = (t: PrepTarget) => changeKey('environment-preparation', 
 const preparationScope = {
   identity: (t: PrepTarget) => [t.workspaceId, t.thread, t.workspace],
   home: preparationHome,
-  refresh: async (cache: import('@tanstack/react-query').QueryClient, t: PrepTarget) =>
-    cache.invalidateQueries(
-      { queryKey: chatKeys.items(t.workspaceId, t.thread) },
-      { throwOnError: true }
-    ),
+  refresh: (cache: import('@tanstack/react-query').QueryClient, t: PrepTarget) =>
+    readProjection(cache, chatKeys.items(t.workspaceId, t.thread)),
 };
 const prepareEnvironment = defineForm<
   PrepTarget & { request: PrepareInput | null },
@@ -235,11 +232,10 @@ const activateEnvironment = defineForm<PreparedCandidate, Record<never, never>, 
     if (result.replaceNow) resetWorkerEnvironments(cache, result.replaceNow.workspaceId);
   },
   refresh: (cache) =>
-    Promise.all(
-      ['agent-configs', 'agent-config'].map((kind) =>
-        cache.invalidateQueries({ queryKey: ['settings', 'administration', kind] })
-      )
-    ),
+    Promise.all([
+      readProjection(cache, ['settings', 'administration', 'agent-configs']),
+      cache.invalidateQueries({ queryKey: ['settings', 'administration', 'agent-config'] }),
+    ]),
 });
 type ActivationResult = Awaited<
   ReturnType<CoreClient['operations']['worker-environment.activate']>

@@ -2,12 +2,16 @@ import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import type userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
 import { checkForms, type FormCheck, textField } from '../../test/form-check';
+import { unknownOutcome } from '../../test/sent-change';
 import { useWorkspaceStore } from '../workspace-store';
 import {
   baseSet,
+  CODEX_ACCOUNT,
+  LOGGED_IN_ACCOUNT,
   makeClient,
   makeConnectedClient,
   REV_1,
+  REV_2,
 } from './__fixtures__/provider-test-support';
 import * as tokens from './access-tokens-test-support';
 import * as recovery from './admin-recovery-test-support';
@@ -31,6 +35,7 @@ async function choose(user: User, label: RegExp, value: string) {
   expect(screen.getByRole('button', { name: label })).toHaveAccessibleName(new RegExp(value));
 }
 
+const picker = (name: RegExp) => screen.getByRole('button', { name });
 const channelRows: FormCheck[] = [
   {
     id: 'channel.open',
@@ -38,7 +43,7 @@ const channelRows: FormCheck[] = [
     async open(user) {
       const { setup, listOf, mailer, press, send } = channels;
       const page = setup(listOf({ connections: [mailer] }));
-      page.show();
+      const mounted = page.show();
       const start = async () => {
         await waitFor(() => expect(channels.button('Open channel')).toBeEnabled());
         await press(page, 'Open channel');
@@ -46,6 +51,12 @@ const channelRows: FormCheck[] = [
       await start();
       const place = textField(user, 'Destination address');
       return {
+        visit: {
+          closedWhileHeld: { notice: unknownOutcome.open, entry: 'Open channel' },
+          mounted,
+          reopen: start,
+          fields: () => [place.field()],
+        },
         calls: page.core.open.mock.calls,
         reject: (e) => page.core.open.mockRejectedValueOnce(e),
         fill: (pass) => place.fill(pass === 1 ? 'north' : 'south'),
@@ -67,7 +78,7 @@ const channelRows: FormCheck[] = [
     async open(user) {
       const { setup, listOf, press, send, ME } = channels;
       const page = setup(listOf({ programs: listOf().programs.slice(0, 1) }));
-      page.show();
+      const mounted = page.show();
       const start = async () => {
         await waitFor(() => expect(channels.button('Add connection')).toBeEnabled());
         await press(page, 'Add connection');
@@ -75,6 +86,12 @@ const channelRows: FormCheck[] = [
       await start();
       const name = textField(user, 'Name');
       return {
+        visit: {
+          closedWhileHeld: { notice: unknownOutcome.add, entry: 'Add connection' },
+          mounted,
+          reopen: start,
+          fields: () => [name.field()],
+        },
         calls: page.core.add.mock.calls,
         reject: (e) => page.core.add.mockRejectedValueOnce(e),
         fill: (pass) => name.fill(pass === 1 ? 'North' : 'South'),
@@ -93,17 +110,37 @@ const channelRows: FormCheck[] = [
   },
   {
     id: 'channel.update move',
+    compare: true,
     operation: 'channel.update',
     async open(user) {
       const { mailer, open, setup, listOf, choose, send } = channels;
       const page = setup(
         listOf({ connections: [mailer], channels: [{ ...open, connection: mailer.id }] })
       );
-      page.show();
+      const mounted = page.show();
       const start = () => choose(page, 'channel on connection named Mailer', 'Move or start again');
       await start();
       const address = textField(user, 'Destination address');
       return {
+        newer: {
+          refresh: () =>
+            page.become({
+              channels: [
+                { ...open, connection: mailer.id, outside: { place: 'hall', sender: 'alex' } },
+              ],
+            }),
+          check: () => expect(address.read()).toBe('room-1'),
+        },
+        visit: {
+          closedWhileHeld: {
+            notice: unknownOutcome.move,
+            menu: 'Actions for channel on connection named Mailer',
+            entry: 'Move or start again',
+          },
+          mounted,
+          reopen: start,
+          fields: () => [address.field()],
+        },
         calls: page.core.update.mock.calls,
         reject: (e) => page.core.update.mockRejectedValueOnce(e),
         fill: (pass) => address.fill(pass === 1 ? 'room-1' : 'room-2'),
@@ -120,6 +157,7 @@ const channelRows: FormCheck[] = [
   },
   {
     id: 'channel.update inside',
+    compare: true,
     operation: 'channel.update',
     async open(user) {
       const { ALPHA, BETA, open, setup, listOf, choose, send, ON_BRIDGE } = channels;
@@ -130,7 +168,7 @@ const channelRows: FormCheck[] = [
           [BETA!, 'Beta'],
         ]
       );
-      page.show();
+      const mounted = page.show();
       const start = () => choose(page, ON_BRIDGE, 'Choose Workspaces');
       await start();
       const choices = [
@@ -140,6 +178,23 @@ const channelRows: FormCheck[] = [
       const toggle = ([id, name]: (typeof choices)[number]) =>
         screen.getByRole('switch', { name: name + ' (' + id + ')' }) as HTMLInputElement;
       return {
+        newer: {
+          refresh: () =>
+            page.become({ channels: [{ ...open, inside: { kind: 'inbox', workspaces: null } }] }),
+          check() {
+            for (const c of choices) expect(toggle(c)).toBeChecked();
+          },
+        },
+        visit: {
+          closedWhileHeld: {
+            notice: "We don't know if the channel was updated.",
+            menu: 'Actions for ' + ON_BRIDGE,
+            entry: 'Choose Workspaces',
+          },
+          mounted,
+          reopen: start,
+          fields: () => [...choices.map(toggle)],
+        },
         calls: page.core.update.mock.calls,
         reject: (e) => page.core.update.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -168,17 +223,36 @@ const channelRows: FormCheck[] = [
   },
   {
     id: 'channel.connection-update edit',
+    compare: true,
     operation: 'channel.connection-update',
     oneField: true,
     async open(user, oneField) {
       const { setup, listOf, choose, send, bridge, BRIDGE } = channels;
       const page = setup(listOf());
-      page.show();
+      const mounted = page.show();
       const start = () => choose(page, BRIDGE, 'Edit settings');
       await start();
       const name = textField(user, 'Name');
       const enabled = () => screen.getByRole('switch', { name: 'Enabled' }) as HTMLInputElement;
       return {
+        newer: {
+          refresh: () =>
+            page.become({ connections: [{ ...bridge, name: 'Elsewhere', enabled: false }] }),
+          check() {
+            expect(name.read()).toBe('Line one');
+            expect(enabled()).not.toBeChecked();
+          },
+        },
+        visit: {
+          closedWhileHeld: {
+            notice: "We don't know if the connection was updated.",
+            menu: 'Actions for ' + BRIDGE,
+            entry: 'Edit settings',
+          },
+          mounted,
+          reopen: start,
+          fields: () => [name.field(), enabled()],
+        },
         calls: page.core.change.mock.calls,
         reject: (e) => page.core.change.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -196,18 +270,14 @@ const channelRows: FormCheck[] = [
         }),
         press: () => send(page, 'Save changes'),
         async after(lost) {
-          if (oneField) await page.become({ connections: [{ ...bridge, enabled: false }] });
           if (lost) await start();
-          if (oneField)
-            await user.click(
-              await screen.findByRole('button', { name: 'Keep my draft on newer version' })
-            );
         },
       };
     },
   },
   {
     id: 'channel.pair-propose pair-renew',
+    compare: true,
     operation: 'channel.pair-propose',
     async open(user) {
       const { setup, listOf, openPair, accessTokenItem, ME, MY_GRANT, SOMEBODY, ALPHA, send } =
@@ -216,12 +286,31 @@ const channelRows: FormCheck[] = [
         pairs: { pairs: [{ ...openPair, used: 2, remaining: 0 }], offers: [] },
         credentials: { items: [accessTokenItem(MY_GRANT, ME)], canManageServerCredentials: false },
       });
-      page.show();
+      const mounted = page.show();
       const start = async () =>
         user.click(await screen.findByRole('button', { name: /^Renew limit:/ }));
       await start();
       const limit = textField(user, 'Total sends before renewal');
+      let binding = openPair.binding;
       return {
+        newer: {
+          async refresh() {
+            binding = 'bind-2';
+            await page.become({
+              pairs: [{ ...openPair, binding, sendLimit: 3, used: 3, remaining: 0 }],
+            });
+          },
+          check: () => expect(limit.read()).toBe('5'),
+        },
+        visit: {
+          closedWhileHeld: {
+            notice: "We don't know if renewal was proposed.",
+            entry: /^Renew limit:/,
+          },
+          mounted,
+          reopen: start,
+          fields: () => [limit.field()],
+        },
         calls: page.core.pairPropose.mock.calls,
         reject: (e) => page.core.pairPropose.mockRejectedValueOnce(e),
         fill: (pass) => limit.fill(pass === 1 ? '5' : '8'),
@@ -231,7 +320,7 @@ const channelRows: FormCheck[] = [
           peerUserId: SOMEBODY,
           sendLimit: Number(limit.read()),
           replacesId: openPair.id,
-          replacesBinding: openPair.binding,
+          replacesBinding: binding,
         }),
         press: () => send(page, 'Propose new limit'),
         async after(lost) {
@@ -260,6 +349,15 @@ function grantRow(shared: boolean, narrow: boolean): FormCheck {
       const capability = shared ? /Shared grant capability/ : /Grant capability/;
       const agent = shared ? /Shared grant Agent/ : /Grant target Agent/;
       return {
+        visit: {
+          mounted,
+          fields: () => [
+            expiry.field(),
+            picker(agent),
+            picker(capability),
+            ...(destination ? [destination.field()] : []),
+          ],
+        },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -336,7 +434,7 @@ function grantRow(shared: boolean, narrow: boolean): FormCheck {
   };
 }
 const grants = [false, true].flatMap((shared) => [grantRow(shared, false), grantRow(shared, true)]);
-checkForms([...channelRows, ...grants]);
+checkForms([...channelRows, ...grants], { revisit: true });
 
 const provider: FormCheck = {
   id: 'provider.create',
@@ -345,7 +443,7 @@ const provider: FormCheck = {
   async open(user, oneField) {
     const client = makeClient();
     const apply = vi.mocked(client.operations['config.apply']);
-    renderScreen(client);
+    const mounted = renderScreen(client);
     await screen.findByLabelText('Provider id');
     const id = textField(user, 'Provider id');
     const display = textField(user, 'Provider display name');
@@ -355,6 +453,19 @@ const provider: FormCheck = {
     const vendor = textField(user, 'Vendor');
     const key = () => screen.getByLabelText('Initial API key');
     return {
+      visit: {
+        mounted,
+        empty: () => [key()],
+        fields: () => [
+          id.field(),
+          display.field(),
+          vendor.field(),
+          url.field(),
+          models.field(),
+          primary.field(),
+          picker(/Provider kind/),
+        ],
+      },
       calls: apply.mock.calls,
       reject: (e) => apply.mockRejectedValueOnce(e),
       async fill(pass) {
@@ -424,17 +535,44 @@ function subscriptionSlot(create: boolean): FormCheck {
     : 'provider-subscription.account-update';
   return {
     id: operation,
+    compare: !create,
     operation,
     oneField: create,
     async open(user, oneField) {
       const client = makeClient();
       const write = vi.mocked(client.operations[operation]);
-      renderScreen(client);
-      const codex = within(await screen.findByRole('region', { name: 'OpenAI Codex' }));
-      await user.click(codex.getByText(create ? 'Add account slot' : 'Account settings'));
+      const mounted = renderScreen(client);
+      const start = async () => {
+        const codex = within(await screen.findByRole('region', { name: 'OpenAI Codex' }));
+        await user.click(codex.getByText(create ? 'Add account slot' : 'Account settings'));
+      };
+      await start();
       const name = textField(user, create ? 'Display name' : 'Account display name');
       const slot = create ? textField(user, 'Account slot id') : null;
+      let revision = REV_1;
       return {
+        newer: {
+          async refresh() {
+            revision = REV_2;
+            const next = {
+              ...CODEX_ACCOUNT,
+              displayName: 'New name',
+              readSet: { ...baseSet(revision), expectedRevision: revision },
+            };
+            vi.mocked(client.operations['provider-subscription.account-status']).mockResolvedValue(
+              next
+            );
+            await act(async () => {
+              await mounted.queryClient.invalidateQueries();
+            });
+          },
+          check: () => expect(name.read()).toBe('Office'),
+        },
+        visit: {
+          mounted,
+          reopen: start,
+          fields: () => [name.field(), ...(slot ? [slot.field()] : [])],
+        },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -446,12 +584,15 @@ function subscriptionSlot(create: boolean): FormCheck {
           subscriptionProviderId: 'openai-codex',
           accountSlotId: slot?.read() ?? 'primary',
           displayName: name.read(),
-          expectedReadSet: baseSet(create ? null : REV_1),
+          expectedReadSet: baseSet(create ? null : revision),
         }),
         async press() {
-          const button = codex.getByRole('button', {
-            name: create ? 'Create account slot' : 'Rename account',
-          });
+          const button = within(screen.getByRole('region', { name: 'OpenAI Codex' })).getByRole(
+            'button',
+            {
+              name: create ? 'Create account slot' : 'Rename account',
+            }
+          );
           await waitFor(() => expect(button).toBeEnabled());
           await user.click(button);
         },
@@ -460,19 +601,42 @@ function subscriptionSlot(create: boolean): FormCheck {
   };
 }
 const subscriptions = [subscriptionSlot(true), subscriptionSlot(false)];
-checkForms([provider, ...subscriptions]);
+checkForms([provider, ...subscriptions], { revisit: true });
 
 const compared: FormCheck[] = [
   {
     id: 'provider-subscription.codex-settings',
+    compare: true,
     operation: 'provider-subscription.codex-settings',
     async open(user) {
       const client = makeConnectedClient();
       const write = vi.mocked(client.operations['provider-subscription.codex-settings']);
-      renderScreen(client);
-      const card = within(await screen.findByRole('region', { name: 'OpenAI Codex' }));
-      const input = () => card.getByRole('switch', { name: 'Use credits' }) as HTMLInputElement;
+      const mounted = renderScreen(client);
+      const card = () => within(screen.getByRole('region', { name: 'OpenAI Codex' }));
+      const input = () => card().getByRole('switch', { name: 'Use credits' }) as HTMLInputElement;
+      let revision = REV_1;
       return {
+        newer: {
+          async refresh() {
+            revision = REV_2;
+            const next = {
+              ...LOGGED_IN_ACCOUNT,
+              codexAutoUseWeeklyReset: false,
+              readSet: { ...baseSet(revision), expectedRevision: revision },
+            };
+            vi.mocked(client.operations['provider-subscription.account-status']).mockResolvedValue(
+              next
+            );
+            await act(async () => {
+              await mounted.queryClient.invalidateQueries();
+            });
+          },
+          check() {
+            expect(input()).toBeChecked();
+            expect(card().getByRole('switch', { name: 'Auto-use weekly reset' })).not.toBeChecked();
+          },
+        },
+        visit: { mounted, fields: () => [input()] },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -485,7 +649,7 @@ const compared: FormCheck[] = [
           subscriptionProviderId: 'openai-codex',
           accountSlotId: 'primary',
           settings: { codexUseCredits: input().checked },
-          expectedReadSet: baseSet(REV_1),
+          expectedReadSet: baseSet(revision),
         }),
         // The switch sends on the press itself.
         async press() {},
@@ -494,15 +658,35 @@ const compared: FormCheck[] = [
   },
   {
     id: 'workspace.update',
+    compare: true,
     operation: 'workspace.update',
     async open(user) {
       const client = lifecycle.makeClient();
       const write = vi.mocked(client.operations['workspace.update']);
       useWorkspaceStore.getState().setCurrentWorkspaceId(lifecycle.WORKSPACE_ID);
-      lifecycle.renderSettings(client);
+      const mounted = lifecycle.renderSettings(client);
       await screen.findByLabelText('Display name');
       const name = textField(user, 'Display name');
       return {
+        newer: {
+          async refresh() {
+            const workspace = { ...lifecycle.WORKSPACE, name: 'Different' };
+            const summary = lifecycle.workspaceSummary(workspace, 4);
+            const { membershipStatus, accessCause, ownerUserId } = summary;
+            vi.mocked(client.operations['workspace.read']).mockResolvedValue({
+              ...workspace,
+              membershipStatus,
+              accessCause,
+              ownerUserId,
+            });
+            vi.mocked(client.operations['workspace.list']).mockResolvedValue({ items: [summary] });
+            await act(async () => {
+              await mounted.queryClient.invalidateQueries();
+            });
+          },
+          check: () => expect(name.read()).toBe('Survey'),
+        },
+        visit: { mounted, fields: () => [name.field()] },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         fill: (pass) => name.fill(pass === 1 ? 'Survey' : 'Research'),
@@ -513,30 +697,49 @@ const compared: FormCheck[] = [
   },
   {
     id: 'config.editor',
+    compare: true,
     operation: 'config.apply',
     async open(user) {
       const client = config.makeClient();
       const write = vi.mocked(client.operations['config.apply']);
-      config.renderScreen(client);
-      const field = (await screen.findByRole('textbox', {
-        name: 'Server runtime source',
-      })) as HTMLTextAreaElement;
+      const mounted = config.renderScreen(client);
+      const field = () =>
+        screen.getByRole('textbox', {
+          name: 'Server runtime source',
+        }) as HTMLTextAreaElement;
+      let revision = config.REV_1;
       return {
+        newer: {
+          async refresh() {
+            revision = config.REV_2;
+            vi.mocked(client.operations['config.read']).mockResolvedValue(
+              config.readResponse(config.SERVER_KEY, revision, {
+                schemaVersion: 1,
+                defaults: { defaultAgentId: 'codex' },
+              })
+            );
+            await act(async () => {
+              await mounted.queryClient.invalidateQueries();
+            });
+          },
+          check: () => expect(field()).toHaveValue('// North\n{"schemaVersion":1}'),
+        },
+        visit: { mounted, fields: () => [field()] },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
           const value = (pass === 1 ? '// North' : '// South') + '\n{"schemaVersion":1}';
-          await waitFor(() => expect(field.readOnly).toBe(false));
-          fireEvent.change(field, { target: { value } });
-          expect(field).toHaveValue(value);
+          await waitFor(() => expect(field().readOnly).toBe(false));
+          fireEvent.change(field(), { target: { value } });
+          expect(field()).toHaveValue(value);
         },
         read: () => ({
           key: config.SERVER_KEY,
           reason: 'Update standing configuration in Configuration screen',
           remove: false,
-          text: field.value,
+          text: field().value,
           expectedReadSet: {
-            expectedRevision: config.REV_1,
+            expectedRevision: revision,
             targetGeneration: config.TARGET_GEN,
             dependencies: [],
           },
@@ -561,12 +764,14 @@ function personalRow(kind: 'edit' | 'replace' | 'add' | 'share'): FormCheck {
   const entering = kind === 'add' || kind === 'replace';
   return {
     id: kind + '-personal',
+    compare: kind === 'edit' || kind === 'replace',
     operation,
     oneField: true,
     async open(user, oneField) {
-      const { operations, referenceId, workspaceId, cache, item } = personal.setup({
+      const mounted = personal.setup({
         workersMayHold: true,
       });
+      const { operations, referenceId, workspaceId, cache, item } = mounted;
       const write = operations[operation];
       const start = async () => user.click(await screen.findByRole('button', { name: opening }));
       await start();
@@ -582,6 +787,32 @@ function personalRow(kind: 'edit' | 'replace' | 'add' | 'share'): FormCheck {
         expect(toggle(label).checked).toBe(on);
       };
       return {
+        newer: {
+          async refresh() {
+            const list = operations['vault.user-reference-list'];
+            list.mockResolvedValue({ items: [{ ...item, workersMayHold: false }] });
+            await act(async () => {
+              await cache.invalidateQueries();
+            });
+            await waitFor(() => expect(toggle(hold)).not.toBeChecked());
+          },
+          check() {
+            expect(toggle(hold)).not.toBeChecked();
+            if (kind === 'edit') expect(name.read()).toBe('Map');
+            else expect(toggle(visibility)).not.toBeChecked();
+          },
+        },
+        visit: {
+          mounted,
+          reopen: start,
+          empty: () =>
+            entering ? [screen.getByLabelText(kind === 'add' ? 'Secret value' : 'value')] : [],
+          fields: () => [
+            ...(share ? [expiry.field()] : kind === 'replace' ? [] : [name.field()]),
+            toggle(share ? audience : visibility),
+            toggle(hold),
+          ],
+        },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -635,16 +866,6 @@ function personalRow(kind: 'edit' | 'replace' | 'add' | 'share'): FormCheck {
         },
         async after() {
           if (!screen.queryByRole('dialog')) await start();
-          if (!oneField || (kind !== 'edit' && kind !== 'replace')) return;
-          const list = operations['vault.user-reference-list'];
-          list.mockResolvedValue({ items: [{ ...item, workersMayHold: false }] });
-          await act(async () => {
-            await cache.invalidateQueries();
-          });
-          await waitFor(() => expect(toggle(hold)).not.toBeChecked());
-          await user.click(
-            await screen.findByRole('button', { name: 'Keep my draft on newer version' })
-          );
         },
         press: () =>
           user.click(screen.getByRole('button', { name: share ? 'Confirm share' : 'Save secret' })),
@@ -653,7 +874,7 @@ function personalRow(kind: 'edit' | 'replace' | 'add' | 'share'): FormCheck {
   };
 }
 const personalRows = (['edit', 'replace', 'add', 'share'] as const).map(personalRow);
-checkForms([...compared, ...personalRows]);
+checkForms([...compared, ...personalRows], { revisit: true });
 
 function hostRow(enroll: boolean): FormCheck {
   const operation = enroll ? 'nanohost.enroll' : 'nanohost.token-issue';
@@ -663,7 +884,7 @@ function hostRow(enroll: boolean): FormCheck {
     oneField: true,
     async open(user, oneField) {
       const write = vi.fn().mockRejectedValue(new TypeError('Lost reply'));
-      hosts.show({ ...(enroll ? { tokens: [] } : {}), [operation]: write });
+      const mounted = hosts.visit({ ...(enroll ? { tokens: [] } : {}), [operation]: write });
       const start = () => hosts.press(enroll ? 'Enroll a Host' : 'Issue a new Token');
       await start();
       const name = textField(user, 'Name of the Host');
@@ -671,6 +892,22 @@ function hostRow(enroll: boolean): FormCheck {
         screen.getByRole('radio', { name: 'Slot ' + id }) as HTMLInputElement;
       let startTime = 0;
       return {
+        visit: {
+          closedWhileHeld: {
+            notice: enroll
+              ? "We don't know if Host host-2 was enrolled."
+              : "We don't know if a Token was issued for host-1.",
+            entry: enroll ? 'Enroll a Host' : 'Issue a new Token',
+          },
+          mounted,
+          reopen: start,
+          fields: () => [
+            ...(enroll ? [name.field()] : []),
+            slot('A'),
+            slot('B'),
+            picker(/Valid for/),
+          ],
+        },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -730,12 +967,18 @@ const extraRows: FormCheck[] = [
     async open(user) {
       const client = tokens.makeClient();
       const write = vi.mocked(client.operations['token.rotate']);
-      tokens.renderScreen(client);
+      const mounted = tokens.renderScreen(client);
       const start = async () => user.click(await screen.findByRole('button', { name: 'Rotate' }));
       await start();
       const grace = () =>
         screen.getByRole('switch', { name: 'Allow up to 24 hours of overlap' }) as HTMLInputElement;
       return {
+        visit: {
+          closedWhileHeld: { notice: "We don't know if the token was replaced.", entry: 'Rotate' },
+          mounted,
+          reopen: start,
+          fields: () => [grace()],
+        },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -756,10 +999,13 @@ const extraRows: FormCheck[] = [
     async open(user) {
       const write = vi.fn().mockRejectedValue(new TypeError('Lost reply'));
       useWorkspaceStore.setState({ currentWorkspaceId: admin.PROJECT.id, selectionUserKey: null });
-      admin.renderScreen(admin.makeClient({ 'administration.conversation-submit': write }));
+      const mounted = admin.renderScreen(
+        admin.makeClient({ 'administration.conversation-submit': write })
+      );
       await screen.findByText('Target Workspace: Project Atlas');
       const input = textField(user, 'Administration message');
       return {
+        visit: { mounted, fields: () => [input.field()] },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         fill: (pass) => input.fill(pass === 1 ? 'Review schedule' : 'Review connections'),
@@ -774,12 +1020,17 @@ const extraRows: FormCheck[] = [
     async open(user) {
       const client = recovery.makeClient();
       const write = vi.mocked(client.operations['user.disable']);
-      recovery.renderScreen(client, 'disable-user');
+      const mounted = recovery.renderScreen(client, 'disable-user');
       const lookup = vi.mocked(client.operations['user.lookup']);
       const ids = [recovery.DISABLED.user.userId, 'usr_00000000-0000-7696-8ea8-dab52c9a8218'];
       const name = textField(user, 'Exact display name');
       const confirmed = textField(user, 'Confirm display name');
       return {
+        visit: {
+          mounted,
+          empty: () => [confirmed.field()],
+          fields: () => [name.field(), confirmed.field()],
+        },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -794,7 +1045,10 @@ const extraRows: FormCheck[] = [
           await screen.findByText('Verified account · ' + text);
           await confirmed.fill(text);
         },
-        read: () => ({ targetUserId: ids[confirmed.read() === 'Robin' ? 0 : 1] }),
+        read: () => ({
+          targetUserId:
+            ids[screen.getByText(/^Verified account · /).textContent?.endsWith('Robin') ? 0 : 1],
+        }),
         async after(lost) {
           if (!lost) await user.click(await screen.findByRole('button', { name: 'Retry' }));
         },
@@ -826,11 +1080,12 @@ const extraRows: FormCheck[] = [
           }),
         },
       });
-      renderScreen(client);
+      const mounted = renderScreen(client);
       await screen.findByRole('button', { name: 'Enable local LLM' });
       const accepted = () =>
         screen.getByRole('switch', { name: 'I accept the model license' }) as HTMLInputElement;
       return {
+        visit: { mounted, fields: () => [accepted(), picker(/Local LLM model/)] },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -856,7 +1111,8 @@ const extraRows: FormCheck[] = [
     operation: 'vault.grant-request',
     oneField: true,
     async open(user, oneField) {
-      const { operations } = requests.setup();
+      const mounted = requests.setup();
+      const { operations } = mounted;
       const write = operations['vault.grant-request'];
       await screen.findByRole('button', { name: 'Review exact effect' });
       await user.click(screen.getByRole('button', { name: /Requested credential/ }));
@@ -865,6 +1121,16 @@ const extraRows: FormCheck[] = [
       const expiry = textField(user, 'Requested expiry (UTC)');
       const selected = (name: RegExp) => screen.getByRole('button', { name }).textContent!;
       return {
+        visit: {
+          mounted,
+          fields: () => [
+            destination.field(),
+            expiry.field(),
+            picker(/Requested Agent/),
+            picker(/Requested capability/),
+            picker(/Requested credential/),
+          ],
+        },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -910,11 +1176,13 @@ const extraRows: FormCheck[] = [
     },
   },
 ];
-checkForms(extraRows);
+checkForms(extraRows, { revisit: true });
 
 function rotationRow(shared: boolean): FormCheck {
   const operation = shared ? 'vault.server-mcp-secret-rotate' : 'vault.secret-rotate';
   return {
+    // S15: rotation has only a transient secret.
+    secretOnly: true,
     id: shared ? 'server-mcp-secret-rotate' : 'secret-rotate',
     operation,
     async open(user) {
@@ -1000,10 +1268,21 @@ const updates: FormCheck[] = [
           canManageServerCredentials: false,
         },
       });
-      page.show();
+      const mounted = page.show();
       const write = page.core.pairAccept;
       const choice = (id: string) => dialog().getByRole('radio', { name: new RegExp(id) });
       return {
+        visit: {
+          closedWhileHeld: {
+            notice: "We don't know if the pair in Alpha was accepted.",
+            entry: /^Accept pair:/,
+          },
+          mounted,
+          reopen: async () => {
+            await page.user.click(await screen.findByRole('button', { name: /^Accept pair:/ }));
+          },
+          fields: () => [choice(MY_GRANT), choice(MY_OTHER_GRANT)],
+        },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -1031,11 +1310,17 @@ const updates: FormCheck[] = [
     id: 'vault-secrets',
     operation: 'vault.secret-create',
     async open(user) {
-      const { operations } = workspace.setup();
+      const mounted = workspace.setup();
+      const { operations } = mounted;
       const write = operations['vault.secret-create'];
       const kind = textField(user, 'Secret kind');
       await screen.findByLabelText('Secret value');
       return {
+        visit: {
+          mounted,
+          empty: () => [screen.getByLabelText('Secret value')],
+          fields: () => [kind.field()],
+        },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -1066,16 +1351,21 @@ const updates: FormCheck[] = [
     oneField: true,
     async open(user, oneField) {
       useWorkspaceStore.setState({ currentWorkspaceId: admin.PROJECT.id, selectionUserKey: null });
-      const { prepare } = await admin.mount(
+      const mounted = await admin.mount(
         vi.fn(),
         false,
         undefined,
         undefined,
         admin.projectThreads()
       );
+      const { prepare } = mounted;
       prepare.mockReset().mockRejectedValue(new TypeError('Lost reply'));
       const prompt = textField(user, 'Successor Turn prompt');
       return {
+        visit: {
+          mounted,
+          fields: () => [prompt.field(), screen.getByLabelText('Activation impact')],
+        },
         calls: prepare.mock.calls,
         reject: (e) => prepare.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -1127,13 +1417,17 @@ const updates: FormCheck[] = [
     async open(user, oneField) {
       const client = update.makeClient();
       const write = vi.mocked(client.operations['app-update.prepare']);
-      update.renderScreen(client);
+      const mounted = update.renderScreen(client);
       await screen.findByRole('button', { name: 'Prepare' });
       const tag = textField(user, 'Release tag');
       const digest = textField(user, 'Published App digest');
       const commit = textField(user, 'Release source commit');
       const current = textField(user, 'Expected current image');
       return {
+        visit: {
+          mounted,
+          fields: () => [tag.field(), digest.field(), commit.field(), current.field()],
+        },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -1163,7 +1457,7 @@ const updates: FormCheck[] = [
     async open(user, oneField) {
       const client = makeClient();
       const write = vi.mocked(client.operations['provider-subscription.account-create']);
-      renderScreen(client);
+      const mounted = renderScreen(client);
       await screen.findByLabelText('Setup Provider id');
       const slot = textField(user, 'Setup account slot');
       const profile = textField(user, 'Setup Provider id');
@@ -1172,6 +1466,14 @@ const updates: FormCheck[] = [
       return {
         async after() {
           await user.click(await screen.findByRole('button', { name: 'Start another setup' }));
+        },
+        visit: {
+          mounted,
+          check() {
+            expect(profile.read()).toBe('first-profile');
+            expect(models.read()).toBe('first-model');
+          },
+          fields: () => [slot.field(), profile.field(), models.field(), picker(subscription)],
         },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
@@ -1205,7 +1507,7 @@ const updates: FormCheck[] = [
     async open(user, oneField) {
       const write = vi.fn().mockRejectedValue(new TypeError('Lost reply'));
       const client = tokens.makeClient({ 'token.create': write });
-      tokens.renderScreen(client);
+      const mounted = tokens.renderScreen(client);
       const open = async () => {
         const create = await screen.findByRole('button', { name: 'Create token' });
         await user.click(create);
@@ -1216,6 +1518,10 @@ const updates: FormCheck[] = [
       const follow = 'Follow my Workspace access';
       const mcp = 'Model Context Protocol (MCP) client';
       return {
+        visit: {
+          mounted,
+          fields: () => [checked(admin), checked(follow), checked(mcp), picker(/Expires in/)],
+        },
         calls: write.mock.calls,
         reject: (e) => write.mockRejectedValueOnce(e),
         async fill(pass) {
@@ -1254,7 +1560,7 @@ const updates: FormCheck[] = [
     },
   },
 ];
-checkForms(updates);
+checkForms(updates, { revisit: true });
 
 // Inventory the definitions, including labels inherited from an object spread.
 // Page assertions above use only rendered fields and client calls.

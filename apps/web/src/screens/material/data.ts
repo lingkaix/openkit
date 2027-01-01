@@ -367,12 +367,10 @@ export const materialSave = defineForm<EditorTarget, Content, Head>()({
       throw new Error('The saved revision could not be identified.');
   },
   async refresh(cache, { workspaceId, materialId, threadId }) {
-    await Promise.all([
+    return Promise.all([
+      readProjection(cache, materialKeys.material(workspaceId, materialId)),
       cache.invalidateQueries({ queryKey: materialKeys.list(workspaceId) }),
-      cache.invalidateQueries(
-        { queryKey: materialKeys.material(workspaceId, materialId) },
-        { throwOnError: true }
-      ),
+
       cache.invalidateQueries({ queryKey: materialKeys.revisions(workspaceId, materialId) }),
       cache.refetchQueries({ queryKey: materialKeys.thread(workspaceId, threadId), exact: true }),
     ]);

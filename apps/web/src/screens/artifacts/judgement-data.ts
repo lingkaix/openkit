@@ -1,7 +1,7 @@
 import type { OperationOutput } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import type { ChangeSnapshot } from '../../app/sent-change';
 import { useSentChanges } from '../../app/sent-change';
@@ -155,15 +155,13 @@ export const rangeCorrection = defineForm<CorrectionTarget, CorrectionFields, st
       ? judgement.choice.resultingRevision.revisionId
       : undefined,
   async refresh(cache, { workspaceId, materialId, revisionId }) {
-    await Promise.all([
+    return Promise.all([
+      readProjection(cache, materialKeys.material(workspaceId, materialId)),
       cache.invalidateQueries({
         queryKey: materialKeys.revision(workspaceId, materialId, revisionId),
       }),
       cache.invalidateQueries({ queryKey: materialKeys.revisions(workspaceId, materialId) }),
-      cache.invalidateQueries(
-        { queryKey: materialKeys.material(workspaceId, materialId) },
-        { throwOnError: true }
-      ),
+
       cache.invalidateQueries({ queryKey: materialKeys.list(workspaceId) }),
       cache.invalidateQueries({ queryKey: ['thread-material', workspaceId] }),
     ]);
@@ -239,6 +237,7 @@ function assessmentInput(
 const judgement = defineForm<Assessment, RatingFields, null>()({
   id: 'assess',
   operation: 'evaluation.judgement-add',
+  answerIsRead: true,
   words: 'your assessment was recorded',
   identity: assessmentPath,
   things: (t) => [assessmentPath(t)],

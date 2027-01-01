@@ -578,7 +578,7 @@ export function DesktopPairFields({
   readonly onEnter: (change: Entered) => void;
   readonly onValidityChange: (ready: boolean) => void;
 }) {
-  const { operations } = useCoreClient();
+  const client = useCoreClient();
   const values = valuesOf(target, entered, view);
   const { kind } = target;
   const offer =
@@ -591,7 +591,7 @@ export function DesktopPairFields({
     enabled: needsMembers,
     retry: false,
     queryFn: async ({ signal }) => {
-      const response = await operations['workspace.member-list'](
+      const response = await client.operations['workspace.member-list'](
         { workspaceId: values.workspaceId },
         { signal }
       );

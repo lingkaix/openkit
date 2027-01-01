@@ -1,10 +1,30 @@
-import { screen } from '@testing-library/react';
+import { act, fireEvent, screen, within } from '@testing-library/react';
 import type userEvent from '@testing-library/user-event';
+import { vi } from 'vitest';
+
+export async function pressPastDeadline(button: HTMLElement) {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  try {
+    fireEvent.click(button);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_001);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+}
 
 type User = Pick<ReturnType<typeof userEvent.setup>, 'click'>;
 type Scope = Pick<typeof screen, 'findByRole'>;
 
 export const unknownOutcome = {
+  checkpoint: (id: string) => `We don't know if checkpoint ${id} was released.`,
+  automationCreated: "We don't know if the automation was created.",
+  automationUpdated: (id: string) => `We don't know if automation ${id} was updated.`,
+  automationPaused: (id: string) => `We don't know if automation ${id} was paused.`,
+  automationDeleted: (id: string) => `We don't know if automation ${id} was deleted.`,
+  exportWorkspace: "We don't know if the Workspace was exported.",
+  rebind: (id: string) => `We don't know if a new Vault item was created from ${id}.`,
   accountResult: "Couldn't confirm the result. Check your connection and try again.",
   invitationAccepted: "We don't know if the invitation was accepted.",
   proposal: "We don't know if your proposal decision was recorded.",
@@ -60,7 +80,8 @@ export const unknownOutcome = {
   restoreAccess: "We don't know if your Workspace access was restored.",
   provider: "We don't know if the provider OpenRouter was created.",
   localBundle: "We don't know if the provider Absent GW Local was created.",
-  staleBundle: "We don't know if the provider Stale Preset Local was created.",
+  staleBundle:
+    "We don't know if the provider Stale Preset Local was created and the preset routes for core were replaced.",
   stalePreset: "We don't know if the provider stale-preset-local was created.",
   pendingProvider: "We don't know if the provider codex-pending was created.",
   removeProvider: "We don't know if the provider Demo provider was removed.",
@@ -102,4 +123,12 @@ export async function leaveChange(user: User, scope: Scope = screen) {
 
 export async function backToDraft(user: User, scope: Scope = screen) {
   await user.click(await scope.findByRole('button', { name: 'Back to draft' }));
+}
+
+export const failedResultRead = "Saved. Couldn't read the latest state.";
+
+export async function retryResultRead(user: User) {
+  const notice = (await screen.findByText(failedResultRead)).closest('[role="alert"]');
+  if (!(notice instanceof HTMLElement)) throw new Error('Missing result read alert');
+  await user.click(within(notice).getByRole('button', { name: 'Try again' }));
 }

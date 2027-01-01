@@ -33,6 +33,7 @@ const deployment = {
   identity: () => [],
   things: () => [['app-update']],
   home: () => 'app-update',
+  answerIsRead: true as const,
   refresh: async () => {},
 };
 const emptySource = { tag: '', sourceCommit: '', appDigest: '', expectedCurrentImageId: '' };

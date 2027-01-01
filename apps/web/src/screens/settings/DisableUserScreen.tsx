@@ -29,6 +29,7 @@ const disablePerson = defineForm<null, { target: NamedAccount | null }, null>()(
     if (!v.target) throw new Error('Choose an account.');
     return { targetUserId: v.target.userId };
   },
+  answerIsRead: true as const,
   refresh: async () => {},
 });
 

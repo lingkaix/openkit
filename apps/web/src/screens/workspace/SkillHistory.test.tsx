@@ -1,10 +1,11 @@
-import { ApiCallError, type CoreClient } from '@openkit/core-client';
+import type { CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { coreFailure } from '../../test/operation-failure';
 import { SkillHistory } from './SkillHistory';
 
 const workspaceId = allocateEntityId('ws');
@@ -164,9 +165,7 @@ describe('Skill retained history', () => {
     { action: 'purge', error: new TypeError('response lost') },
     {
       action: 'purge',
-      error: new ApiCallError(409, 'Completion evidence unavailable.', {
-        code: 'recovery_required',
-      }),
+      error: 'recovery_required',
     },
   ] as const)(
     'names an uncertain $action result as unknown and offers read-only inspection',
@@ -179,18 +178,29 @@ describe('Skill retained history', () => {
         action === 'remove'
           ? operations['catalog.skill-remove']
           : operations['catalog.skill-purge'];
-      mutation.mockRejectedValue(error);
+      mutation.mockRejectedValue(
+        error === 'recovery_required'
+          ? await coreFailure(409, error, 'Completion evidence unavailable.')
+          : error
+      );
       const name =
         action === 'remove' ? 'Remove Skill from future selection' : 'Confirm permanent deletion';
       if (action === 'purge')
         await user.click(screen.getByRole('button', { name: 'Delete retained version bytes' }));
       await user.click(screen.getByRole('button', { name }));
-      expect(await screen.findByRole('alert')).toHaveTextContent(/result is unknown/i);
+      expect(
+        await screen.findByText(
+          action === 'remove'
+            ? "We don't know if research was removed from future selection."
+            : "We don't know if the selected version of research was purged."
+        )
+      ).toBeVisible();
       expect(screen.getByRole('button', { name })).toBeDisabled();
-      await user.click(screen.getByRole('button', { name: 'Inspect current Skill state' }));
+      await user.click(screen.getByRole('button', { name: 'Look again' }));
       await waitFor(() =>
         expect(operations['catalog.skill-version-list']).toHaveBeenCalledTimes(2)
       );
+      expect(screen.getByRole('button', { name })).toBeDisabled();
       expect(mutation).toHaveBeenCalledTimes(1);
     }
   );

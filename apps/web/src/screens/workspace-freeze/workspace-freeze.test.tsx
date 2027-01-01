@@ -2,13 +2,15 @@ import type { WorkspaceFreezeRefusal } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { describe, expect, it, vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { deferred } from '../../test/deferred';
 import { boardDefaults } from '../../test/goal-fixtures';
-import { lookLabel, unknownOutcome } from '../../test/sent-change';
+import { coreFailure } from '../../test/operation-failure';
+import { failedResultRead, lookLabel, unknownOutcome } from '../../test/sent-change';
 import { GoalScreen } from '../goal/GoalScreen';
 import { RecoveryScreen } from '../operations/RecoveryScreen';
 import { workspaceBlockerReferenceLabel } from './labels';
@@ -187,6 +189,78 @@ describe('WorkspaceFreezeRefusalPanel', () => {
       queryClient.clear();
     }
   });
+
+  it.each(['unavailable', 'denied'])(
+    'checks a cancellation before Recovery opens and retries only the scheduler list when it is %s',
+    async (failure) => {
+      const user = userEvent.setup();
+      const queueEntryId = 'q_queued';
+      const answer = deferred<{ cancelled: true }>();
+      const cancel = vi.fn().mockReturnValue(answer.promise);
+      const firstRead = deferred<never>();
+      const list = vi.fn().mockReturnValueOnce(firstRead.promise).mockResolvedValue({ items: [] });
+      const original = vi.fn();
+      const denied = failure === 'denied';
+      const error = denied
+        ? await coreFailure(403, 'workspace_access_denied', 'Private scheduler detail')
+        : new TypeError('Private scheduler detail');
+      const client = {
+        operations: { 'scheduler.cancel': cancel, 'scheduler.list': list },
+      } as unknown as CoreClient;
+      renderPanel(
+        {
+          ...blockedRefusal,
+          blockers: [
+            {
+              kind: 'scheduler-admission',
+              reason: 'active-work',
+              reference: { queueEntryId },
+              actions: [{ operationId: 'scheduler.cancel', input: { workspaceId, queueEntryId } }],
+            },
+            blockedRefusal.blockers[0]!,
+          ],
+        },
+        client,
+        original
+      );
+      const cancellation = () => screen.getByRole('button', { name: 'Cancel scheduler admission' });
+      const retryOriginal = () => screen.getByRole('button', { name: 'Retry original action' });
+      await user.click(cancellation());
+      await waitFor(() =>
+        expect(cancel).toHaveBeenCalledExactlyOnceWith(
+          { workspaceId, queueEntryId },
+          { requestId: expect.any(String) }
+        )
+      );
+      expect(list).not.toHaveBeenCalled();
+      await act(async () => answer.resolve({ cancelled: true }));
+      await waitFor(() => expect(list).toHaveBeenCalledExactlyOnceWith({ workspaceId }));
+      expect(cancellation()).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Interrupt turn' })).toBeEnabled();
+      expect(retryOriginal()).toBeEnabled();
+      await act(async () => firstRead.reject(error));
+      const alert = await screen.findByRole('alert');
+      expect(
+        within(alert).getByText(
+          denied
+            ? 'The scheduled work was cancelled. Check your access to the scheduler list.'
+            : failedResultRead
+        )
+      ).toBeVisible();
+      expect(screen.queryByText(/Private scheduler detail/)).toBeNull();
+      expect(cancellation()).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Interrupt turn' })).toBeEnabled();
+      expect(retryOriginal()).toBeEnabled();
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(original).not.toHaveBeenCalled();
+      await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+      await waitFor(() => expect(list.mock.calls).toEqual([[{ workspaceId }], [{ workspaceId }]]));
+      await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+      expect(retryOriginal()).toBeEnabled();
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(original).not.toHaveBeenCalled();
+    }
+  );
 
   it.each(['goal.cancel', 'scheduler.cancel'] as const)(
     'holds an unanswered %s on its own page after leaving the blockers',

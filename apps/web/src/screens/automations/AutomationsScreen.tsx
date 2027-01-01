@@ -1,9 +1,12 @@
+import type { QueryClient } from '@tanstack/react-query';
 import { useQueryClient } from '@tanstack/react-query';
 import { type Ref, useLayoutEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
-import { held, missingItem, useSentChanges } from '../../app/sent-change';
+import { DraftConflictNotice } from '../../app/DraftConflictNotice';
+import { changeKey, currentList, held, missingItem, useSentChanges } from '../../app/sent-change';
 import {
   ActionButton,
   Button,
@@ -30,12 +33,12 @@ import {
   useWorkspaces,
 } from '../chat/data';
 import { cancelScheduledWork, scheduledState } from '../operations/data';
+import { compareFields, useRecipient } from '../settings/setting-forms';
 import {
   type Automation,
   automationError,
-  automationOutcomeUnknown,
+  automationKeys,
   type HistoryItem,
-  useAutomationCommand,
   useAutomationHistory,
   useAutomations,
 } from './data';
@@ -65,6 +68,133 @@ const emptyFields: Fields = {
   modelId: '',
 };
 
+type Schedule = Pick<Automation, 'workspaceId' | 'id'>;
+const labels = {
+  name: 'Name',
+  prompt: 'Worker input',
+  threadId: 'Target Thread',
+  interval: 'Interval',
+  cadence: 'Cadence',
+  monthlyDay: 'Day',
+  monthlyTime: 'UTC time',
+  agentId: 'Agent',
+  profileId: 'Profile',
+  modelId: 'Model',
+};
+const dependsOn = {
+  monthlyDay: ['cadence'],
+  monthlyTime: ['cadence'],
+  interval: ['cadence'],
+} as const;
+const home = (w: string) => changeKey('automations', w);
+const list = (cache: QueryClient, workspaceId: string) =>
+  readProjection(cache, automationKeys.list(workspaceId));
+const newSchedule = (w: string) => ['new-automation', w];
+const createAutomation = defineForm<string, Fields, null>()({
+  id: 'automation.create',
+  creates: true,
+  operation: 'automation.create',
+  labels,
+  dependsOn,
+  words: 'the automation was created',
+  identity: newSchedule,
+  things: (w) => [newSchedule(w)],
+  home,
+  input: (workspaceId, v) => ({ workspaceId, ...authoredFields(v) }),
+  refresh: list,
+});
+const schedule = (s: Schedule) => ['automation', s.workspaceId, s.id];
+const scheduleAction = {
+  identity: schedule,
+  home: (s: Schedule) => home(s.workspaceId),
+  reference: (s: Schedule) => s.id,
+  things: (s: Schedule) => [schedule(s)],
+  refresh: (cache: QueryClient, s: Schedule) => {
+    void cache.invalidateQueries({ queryKey: automationKeys.history(s.workspaceId, s.id) });
+    return list(cache, s.workspaceId);
+  },
+};
+// A reply can precede the next list read. Apply it only to a still visible row,
+// without reversing a newer revision, a removal or a loss of access.
+const updateSchedule = {
+  ...scheduleAction,
+  observes: schedule,
+  install(cache: QueryClient, target: Schedule, result: Automation) {
+    if (result.id !== target.id || result.workspaceId !== target.workspaceId) return;
+    const queryKey = automationKeys.list(target.workspaceId);
+    const list = cache.getQueryState<Automation[]>(queryKey);
+    if (list?.status !== 'success') return;
+    const row = list.data?.find((item) => item.id === result.id);
+    if (
+      !row ||
+      row.status === 'deleted' ||
+      row.revision >= result.revision ||
+      (row.detailsHidden && !result.detailsHidden)
+    )
+      return;
+    void cache.cancelQueries({ queryKey, exact: true }, { revert: false });
+    cache.setQueryData<Automation[]>(queryKey, (rows) =>
+      rows?.map((item) => (item.id === result.id ? result : item))
+    );
+  },
+};
+const editAutomation = defineForm<Schedule & { hidden: boolean }, Fields, number>()({
+  ...updateSchedule,
+  id: 'automation.edit',
+  operation: 'automation.update',
+  labels,
+  dependsOn,
+  overwrites: true,
+  words: (s) => `automation ${s.id} was updated`,
+  input: ({ id, hidden }, v, base) => ({
+    automationId: id,
+    expectedRevision: base.revision,
+    ...(hidden
+      ? cadenceInput(v)
+      : {
+          ...authoredFields(v),
+          agentId: v.agentId.trim() || null,
+          profileId: v.profileId.trim() || null,
+          modelId: v.modelId.trim() || null,
+        }),
+  }),
+});
+const resumeAutomation = defineForm<Schedule, { scheduledAt: string }, number>()({
+  ...updateSchedule,
+  id: 'automation.resume',
+  operation: 'automation.update',
+  labels: { scheduledAt: 'Next nominal instant' },
+  words: (s) => `automation ${s.id} was resumed`,
+  input: ({ id }, { scheduledAt }, base) => ({
+    automationId: id,
+    expectedRevision: base.revision,
+    status: 'active',
+    scheduledAt,
+  }),
+});
+const stopAction = { ...scheduleAction, labels: {}, alsoBlocks: scheduleAction.things };
+const pauseAutomation = defineForm<Schedule, Record<string, never>, number>()({
+  ...stopAction,
+  ...updateSchedule,
+  id: 'automation.pause',
+  operation: 'automation.update',
+  things: (s) => [['pause', ...schedule(s)]],
+  words: (s) => `automation ${s.id} was paused`,
+  input: ({ id }, _, base) => ({
+    automationId: id,
+    expectedRevision: base.revision,
+    status: 'paused',
+  }),
+});
+const deleteAutomation = defineForm<Schedule, Record<string, never>, null>()({
+  ...stopAction,
+  id: 'automation.delete',
+  operation: 'automation.delete',
+  things: (s) => [['delete', ...schedule(s)]],
+  words: (s) => `automation ${s.id} was deleted`,
+  input: ({ id }) => ({ automationId: id }),
+});
+
 /** Live admitted recurrence controls, isolated by the current Workspace. */
 export function AutomationsScreen() {
   const workspaces = useWorkspaces();
@@ -88,36 +218,50 @@ export function AutomationsScreen() {
   );
 }
 
-/** A Workspace switch unmounts drafts, action outcomes, and history observers together. */
+/** A Workspace switch replaces the view, including the history observers. */
 function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
   const acceptsChanges = useWorkspaceAcceptsChanges(workspaceId);
   const listed = useAutomations(workspaceId);
+  const rows = listed.kind === 'observed' ? listed.data : undefined;
+  const listError =
+    listed.kind === 'observed'
+      ? listed.refreshError
+      : listed.kind === 'loading'
+        ? null
+        : listed.error;
+  const current = listed.kind === 'observed' && !listed.retained;
   const threads = useThreads(workspaceId);
   const connection = useConnection();
-  const create = useAutomationCommand(workspaceId);
-  const [fields, setFields] = useState(emptyFields);
   const [message, setMessage] = useState('');
   const targets = (threads.data ?? []).filter(
     (thread) => thread.status === 'active' && thread.entryPath === 'conversation'
   );
-  const createdId = create.data && 'id' in create.data ? create.data.id : null;
+  const cache = useQueryClient();
+  const changes = useSentChanges(useCoreClient());
+  const create = changes.forms.bind(
+    createAutomation,
+    workspaceId,
+    { revision: null, values: emptyFields },
+    cache
+  );
+  const { values: fields, edit: setFields } = create;
+  const recipient = useRecipient(workspaceId);
+  const [createdId, setCreatedId] = useState<string | null>(null);
+  const creating = create.state?.phase === 'sending';
   const createdHeading = useRef<HTMLHeadingElement>(null);
+  const createdVisible = createdId && rows?.some((r) => r.id === createdId);
   useLayoutEffect(() => {
-    if (createdId) createdHeading.current?.focus();
-  }, [createdId]);
-  const unknown = create.isError && automationOutcomeUnknown(create.error);
+    if (createdVisible) {
+      createdHeading.current?.focus();
+      setCreatedId(null);
+    }
+  }, [createdVisible]);
   const blocked =
-    !acceptsChanges ||
-    create.isPending ||
-    unknown ||
-    connection.failed ||
-    listed.isError ||
-    !listed.isSuccess;
+    !acceptsChanges || create.locked || connection.failed || connection.checking || !current;
   const refresh = async () => {
     const result = await listed.refetch();
     await threads.refetch();
     if (!result.error) {
-      create.reset();
       setMessage('Definitions refreshed. Inspect history before another action.');
     }
   };
@@ -131,12 +275,12 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
         <div className="flex flex-wrap items-center gap-3">
           <Button
             variant="secondary"
-            isDisabled={listed.isFetching || create.isPending}
+            isDisabled={listed.isFetching || creating}
             onPress={() => void refresh()}
           >
             Refresh automations
           </Button>
-          {listed.isFetching && !listed.isPending ? (
+          {listed.isFetching && listed.kind !== 'loading' ? (
             <p role="status" className="text-sm text-fg-muted">
               Refreshing definitions…
             </p>
@@ -145,11 +289,10 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
         {connection.failed ? (
           <InlineAlert message="Couldn't reach NanoCore. Changes are disabled until the connection returns." />
         ) : null}
-        {listed.isPending ? (
+        {listError ? <InlineAlert message={automationError(listError)} /> : null}
+        {listed.kind === 'loading' ? (
           <Skeleton lines={4} />
-        ) : listed.isError ? (
-          <InlineAlert message={automationError(listed.error)} />
-        ) : listed.data.length === 0 ? (
+        ) : !rows ? null : rows.length === 0 ? (
           <EmptyState
             icon="automations"
             title="No automations"
@@ -160,14 +303,13 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
             }
           />
         ) : (
-          listed.data.map((record) => (
+          rows.map((record) => (
             <AutomationRow
-              key={`${record.id}:${record.detailsHidden === true}`}
+              key={record.id}
               record={record}
               headingRef={record.id === createdId ? createdHeading : null}
-              disconnected={connection.failed}
+              disconnected={connection.failed || connection.checking}
               readOnly={!acceptsChanges}
-              onRefresh={async () => !(await listed.refetch()).error}
               targets={targets.map((t) => ({ id: t.id, label: t.name || t.preview }))}
             />
           ))
@@ -177,10 +319,42 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
             {message}
           </p>
         ) : null}
-        {create.isError ? <InlineAlert message={automationError(create.error, true)} /> : null}
+        {changes
+          .read()
+          .filter(
+            (s) =>
+              s.home === home(workspaceId) ||
+              (s.home === changeKey('scheduler', workspaceId) && s.phase === 'confirmed')
+          )
+          .map((state) => (
+            <ChangeStatus
+              key={state.requestId}
+              state={state}
+              changes={changes}
+              refresh={listed.refetch}
+              refused={
+                <InlineAlert
+                  message={
+                    state.status === 409
+                      ? 'The automation changed or the requested transition is unavailable. Refresh before continuing.'
+                      : state.status === 403 || state.status === 401
+                        ? 'Access denied.'
+                        : 'The change was refused. Check the input and refresh before continuing.'
+                  }
+                />
+              }
+              current={
+                state.looked &&
+                current &&
+                (state.reference && !rows?.some((r) => r.id === state.reference)
+                  ? missingItem
+                  : currentList)
+              }
+            />
+          ))}
       </div>
-      {acceptsChanges && listed.isSuccess && !listed.isError ? (
-        <aside className="w-full shrink-0 lg:max-w-sm">
+      {acceptsChanges && current ? (
+        <aside data-held={held(create.state)} className="w-full shrink-0 lg:max-w-sm">
           <Card className="flex flex-col gap-3.5">
             <Eyebrow>New automation</Eyebrow>
             <p className="text-sm text-fg-muted">
@@ -208,23 +382,24 @@ function WorkspaceAutomations({ workspaceId }: { workspaceId: string }) {
             <Button
               className="self-start"
               isDisabled={
-                blocked || !validFields(fields) || !targets.some((t) => t.id === fields.threadId)
+                blocked ||
+                !create.send ||
+                !threads.isSuccess ||
+                !validFields(fields) ||
+                !targets.some((t) => t.id === fields.threadId)
               }
               onPress={() => {
-                if (blocked || !validFields(fields)) return;
+                if (blocked || !threads.isSuccess || !validFields(fields)) return;
                 setMessage('');
-                create.submit(
-                  {
-                    kind: 'create',
-                    input: { workspaceId, ...authoredFields(fields) },
-                  },
-                  () => setFields(emptyFields)
-                );
+                void create.send?.(undefined, {
+                  signal: recipient(),
+                  confirmed: (result) => setCreatedId(result.id),
+                });
               }}
             >
-              {create.isPending ? 'Creating…' : 'Create paused automation'}
+              {creating ? 'Creating…' : 'Create paused automation'}
             </Button>
-            {create.isSuccess ? (
+            {create.state?.phase === 'confirmed' ? (
               <p role="status" className="text-sm text-fg-muted">
                 Automation created paused.
               </p>
@@ -243,32 +418,67 @@ function AutomationRow({
   disconnected,
   readOnly = false,
   targets,
-  onRefresh,
 }: {
   record: Automation;
   headingRef: Ref<HTMLHeadingElement>;
   disconnected: boolean;
   readOnly?: boolean;
-  onRefresh: () => Promise<boolean>;
+
   targets: { id: string; label: string }[];
 }) {
-  const command = useAutomationCommand(record.workspaceId);
-  const [mode, setMode] = useState<'edit' | 'resume' | null>(null);
-  // A refreshed definition must not rebase a human draft onto an unseen revision.
-  const [formRevision, setFormRevision] = useState(record.revision);
-  const [fields, setFields] = useState<Fields>(() => fieldsFor(record));
-  const [scheduledAt, setScheduledAt] = useState('');
+  const [mode, setMode] = useState<'edit' | { resumeRevision: number } | null>(null);
   const isHidden = record.detailsHidden === true;
   const label = isHidden ? `Schedule ${record.id}` : record.name;
+  const [deleteRevision, setDeleteRevision] = useState<number | null>(null);
   const [showHistory, setShowHistory] = useState(false);
+  useLayoutEffect(() => {
+    if (isHidden) setShowHistory(false);
+  }, [isHidden]);
+  const cache = useQueryClient();
+  const changes = useSentChanges(useCoreClient());
+  const { workspaceId, id, revision } = record;
+  const target = { workspaceId, id };
+  const current = fieldsFor(record);
+  const edit = changes.forms.bind(
+    editAutomation,
+    { ...target, hidden: isHidden },
+    { revision, values: current },
+    cache
+  );
+  const resume = changes.forms.bind(
+    resumeAutomation,
+    target,
+    { revision, values: { scheduledAt: '' } },
+    cache
+  );
+  const pause = changes.forms.bind(pauseAutomation, target, { revision, values: {} }, cache);
+  const remove = changes.forms.bind(
+    deleteAutomation,
+    target,
+    { revision: null, values: {} },
+    cache
+  );
+  const { values: fields, edit: setFields } = edit;
+  const { scheduledAt } = resume.values;
+  const hiddenEdits =
+    isHidden &&
+    edit.written.some((k) => !['interval', 'cadence', 'monthlyTime', 'monthlyDay'].includes(k));
+  const blocked = disconnected || edit.locked;
   const [result, setResult] = useState('');
-  const blocked =
-    readOnly || disconnected || command.isPending || command.isError || record.status === 'deleted';
-  const submit = (input: Parameters<typeof command.submit>[0], outcome: string) => {
-    if (blocked) return;
-    setResult(outcome);
-    command.submit(input);
-  };
+  const recipient = useRecipient(id);
+  function saved(text: string) {
+    setResult('');
+    return {
+      signal: recipient(),
+      confirmed: () => {
+        setResult(text);
+      },
+    };
+  }
+  const editing = mode === 'edit' || held(edit.state);
+  const review = mode && mode !== 'edit' ? mode : null;
+  const resumeChanged = !!review && review.resumeRevision !== revision;
+  const resuming = !!review || held(resume.state);
   return (
     <Card className="flex flex-col gap-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -337,51 +547,30 @@ function AutomationRow({
             size="sm"
             variant="secondary"
             aria-label={`Pause ${label}`}
-            isDisabled={blocked}
-            onPress={() =>
-              submit(
-                {
-                  kind: 'update',
-                  input: {
-                    automationId: record.id,
-                    expectedRevision: record.revision,
-                    status: 'paused',
-                  },
-                },
-                'Automation paused.'
-              )
-            }
+            isDisabled={disconnected || !pause.send}
+            onPress={() => void pause.send?.(undefined, saved('Automation paused.'))}
           >
             Pause
           </Button>
         ) : !readOnly && record.status === 'paused' ? (
           <>
-            {!isHidden ? (
+            {!isHidden && (
               <Button
                 size="sm"
                 variant="secondary"
                 aria-label={`Resume ${label}`}
-                isDisabled={blocked}
-                onPress={() => {
-                  setFormRevision(record.revision);
-                  setFields(fieldsFor(record));
-                  setScheduledAt('');
-                  setMode('resume');
-                }}
+                isDisabled={disconnected || resume.locked}
+                onPress={() => setMode({ resumeRevision: revision })}
               >
                 Resume
               </Button>
-            ) : null}
+            )}
             <ActionButton
               size="sm"
               isQuiet
               aria-label={`Edit ${label}`}
               isDisabled={blocked}
-              onPress={() => {
-                setFormRevision(record.revision);
-                setFields(fieldsFor(record));
-                setMode('edit');
-              }}
+              onPress={() => setMode('edit')}
             >
               {isHidden ? 'Edit times' : 'Edit'}
             </ActionButton>
@@ -400,19 +589,28 @@ function AutomationRow({
         ) : null}
         {!readOnly && record.status !== 'deleted' ? (
           <Modal
+            isOpen={deleteRevision !== null}
+            onOpenChange={(open) => setDeleteRevision(open ? revision : null)}
             trigger={
               <Button
                 size="sm"
                 variant="negative"
                 fillStyle="outline"
                 aria-label={`Delete ${label}`}
-                isDisabled={blocked}
+                isDisabled={disconnected || !remove.send}
               >
                 Delete
               </Button>
             }
           >
             <Dialog title="Delete automation">
+              {deleteRevision !== revision ? (
+                <p role="alert">
+                  This automation changed. Cancel and review it again before deleting it.
+                </p>
+              ) : (
+                <p>{label}</p>
+              )}
               <p>
                 Future triggers stop and retained history remains. Accepted work continues; deletion
                 does not cancel it.
@@ -424,11 +622,11 @@ function AutomationRow({
                 <Button
                   slot="close"
                   variant="negative"
-                  isDisabled={blocked}
+                  isDisabled={disconnected || !remove.send || deleteRevision !== revision}
                   onPress={() =>
-                    submit(
-                      { kind: 'delete', input: { automationId: record.id } },
-                      'Automation deleted; accepted work continues.'
+                    void remove.send?.(
+                      undefined,
+                      saved('Automation deleted; accepted work continues.')
                     )
                   }
                 >
@@ -439,8 +637,23 @@ function AutomationRow({
           </Modal>
         ) : null}
       </div>
-      {!readOnly && mode === 'edit' && record.status === 'paused' ? (
-        <div className="flex flex-col gap-3">
+      {!readOnly && editing && (record.status === 'paused' || held(edit.state)) ? (
+        <div data-held={held(edit.state)} className="flex flex-col gap-3">
+          {hiddenEdits && (
+            <>
+              <p>Wait for access to the Thread before saving these edits.</p>
+              {edit.written
+                .filter((k) => !['interval', 'cadence', 'monthlyTime', 'monthlyDay'].includes(k))
+                .map((k) => (
+                  <TextField
+                    key={k}
+                    label={labels[k as keyof Fields]}
+                    value={fields[k as keyof Fields]}
+                    isReadOnly
+                  />
+                ))}
+            </>
+          )}
           {isHidden ? (
             <CadenceFields fields={fields} setFields={setFields} disabled={blocked} editing />
           ) : (
@@ -452,111 +665,74 @@ function AutomationRow({
               editing
             />
           )}
+          <DraftConflictNotice
+            form={edit}
+            label="Review automation"
+            {...compareFields(edit.written, labels, current, fields)}
+          />
           <div className="flex gap-2">
             <Button
               variant="secondary"
+              onPress={() => void edit.send?.(undefined, saved('Automation updated.'))}
               isDisabled={
                 blocked ||
+                !edit.send ||
+                hiddenEdits ||
                 (isHidden
                   ? !validTiming(fields)
                   : !validFields(fields) || !targets.some((t) => t.id === fields.threadId))
               }
-              onPress={() =>
-                submit(
-                  {
-                    kind: 'update',
-                    input: isHidden
-                      ? {
-                          automationId: record.id,
-                          expectedRevision: formRevision,
-                          ...cadenceInput(fields),
-                        }
-                      : {
-                          automationId: record.id,
-                          expectedRevision: formRevision,
-                          ...authoredFields(fields),
-                          agentId: fields.agentId.trim() || null,
-                          profileId: fields.profileId.trim() || null,
-                          modelId: fields.modelId.trim() || null,
-                        },
-                  },
-                  'Automation updated.'
-                )
-              }
             >
               Save changes
             </Button>
-            <ActionButton isQuiet isDisabled={command.isPending} onPress={() => setMode(null)}>
+            <ActionButton isQuiet isDisabled={edit.locked} onPress={() => setMode(null)}>
               Close edit
             </ActionButton>
           </div>
         </div>
       ) : null}
-      {!readOnly && mode === 'resume' && record.status === 'paused' && !isHidden ? (
+      {!readOnly && resuming && record.status === 'paused' && !isHidden ? (
         <div className="flex flex-col gap-3">
           <p className="text-xs text-fg-muted">
             Starting this schedule makes you the person it runs for. Its runs use your ordinary
             Workspace rights. Changing who a schedule runs for doesn’t change a run that already
             started.
           </p>
+          {resumeChanged && (
+            <p role="alert">
+              The schedule changed. Review it and choose Resume again or edit the next instant.
+            </p>
+          )}
           <TextField
             label="Next nominal instant (UTC)"
             value={scheduledAt}
-            onChange={setScheduledAt}
-            isDisabled={blocked}
-            description={`Use an explicit UTC instant, for example 2026-10-16T12:00:00.000Z. It must be current or future and later than all accounted instants.${fields.cadence === 'monthly' ? ` Match day ${fields.monthlyDay} at ${fields.monthlyTime} UTC with zero milliseconds.` : ''}`}
+            onChange={(scheduledAt) => {
+              resume.edit({ scheduledAt });
+              setMode({ resumeRevision: revision });
+            }}
+            isDisabled={disconnected || resume.locked}
+            description={`Use an explicit UTC instant, for example 2026-10-16T12:00:00.000Z. It must be current or future and later than all accounted instants.${current.cadence === 'monthly' ? ` Match day ${current.monthlyDay} at ${current.monthlyTime} UTC with zero milliseconds.` : ''}`}
           />
           <div className="flex gap-2">
             <Button
-              isDisabled={blocked || !validResume(scheduledAt, fields)}
-              onPress={() =>
-                submit(
-                  {
-                    kind: 'update',
-                    input: {
-                      automationId: record.id,
-                      expectedRevision: formRevision,
-                      status: 'active',
-                      scheduledAt,
-                    },
-                  },
-                  'Automation resumed.'
-                )
+              isDisabled={
+                disconnected || resumeChanged || !resume.send || !validResume(scheduledAt, current)
               }
+              onPress={() => void resume.send?.(undefined, saved('Automation resumed.'))}
             >
               Confirm resume
             </Button>
-            <ActionButton isQuiet isDisabled={command.isPending} onPress={() => setMode(null)}>
+            <ActionButton isQuiet isDisabled={resume.locked} onPress={() => setMode(null)}>
               Cancel resume
             </ActionButton>
           </div>
         </div>
       ) : null}
-      {command.isPending ? (
-        <p role="status" className="text-sm text-fg-muted">
-          Saving definition…
-        </p>
-      ) : command.isError ? (
-        <InlineAlert message={automationError(command.error, true)} />
-      ) : command.isSuccess ? (
+      {result && (
         <p role="status" className="text-sm text-fg-muted">
           {result}
         </p>
-      ) : null}
-      {command.isError ? (
-        <Button
-          variant="secondary"
-          onPress={async () => {
-            // A read is safe after an unknown write; the original write is never replayed.
-            if (await onRefresh()) {
-              setMode(null);
-              command.reset();
-            }
-          }}
-        >
-          Refresh definition before another action
-        </Button>
-      ) : null}
+      )}
       {!isHidden && showHistory ? (
         <History workspaceId={record.workspaceId} automationId={record.id} />
       ) : null}
@@ -573,13 +749,12 @@ function DefinitionFields({
   editing = false,
 }: {
   fields: Fields;
-  setFields: (value: Fields) => void;
+  setFields: (value: Partial<Fields>) => void;
   targets: { id: string; label: string }[];
   disabled: boolean;
   editing?: boolean;
 }) {
-  const change = <K extends keyof Fields>(key: K, value: Fields[K]) =>
-    setFields({ ...fields, [key]: value });
+  const change = <K extends keyof Fields>(key: K, value: Fields[K]) => setFields({ [key]: value });
   return (
     <>
       <TextField
@@ -633,12 +808,11 @@ function CadenceFields({
   editing = false,
 }: {
   fields: Fields;
-  setFields: (value: Fields) => void;
+  setFields: (value: Partial<Fields>) => void;
   disabled: boolean;
   editing?: boolean;
 }) {
-  const change = <K extends keyof Fields>(key: K, value: Fields[K]) =>
-    setFields({ ...fields, [key]: value });
+  const change = <K extends keyof Fields>(key: K, value: Fields[K]) => setFields({ [key]: value });
   return (
     <>
       <Picker
@@ -766,7 +940,11 @@ function OccurrenceHistoryRow({
   const press = record.queueEntryId
     ? changes.forms.bind(
         cancelScheduledWork,
-        { workspaceId: record.workspaceId, queueEntryId: record.queueEntryId },
+        {
+          workspaceId: record.workspaceId,
+          queueEntryId: record.queueEntryId,
+          scheduleId: record.scheduleId,
+        },
         { revision: null, values: {} },
         cache
       )
@@ -815,7 +993,7 @@ function OccurrenceHistoryRow({
               size="sm"
               variant="negative"
               fillStyle="outline"
-              isDisabled={connection.failed || connection.checking || held(state)}
+              isDisabled={connection.failed || connection.checking || !press?.send}
               onPress={() => {
                 void press?.send?.();
               }}
@@ -827,7 +1005,7 @@ function OccurrenceHistoryRow({
       ) : null}
       <ChangeStatus
         changes={changes}
-        state={state}
+        state={state?.phase === 'confirmed' ? undefined : state}
         refresh={refresh}
         current={
           state?.looked &&
@@ -874,7 +1052,7 @@ function authoredFields(fields: Fields) {
     ...(fields.modelId.trim() ? { modelId: fields.modelId.trim() } : {}),
   };
 }
-/** Creates an ephemeral draft from the current server definition only when editing opens. */
+/** Only include details the current account may read. */
 function fieldsFor(record: Automation): Fields {
   const hidden = record.detailsHidden === true;
   return {
@@ -923,7 +1101,7 @@ function validInstant(value: string) {
     Number.isFinite(Date.parse(value))
   );
 }
-/** Matches the rule captured when resume opened; newer revisions remain a server conflict. */
+/** Checks the instant against the cadence currently shown. */
 function validResume(value: string, fields: Fields) {
   if (!validInstant(value)) return false;
   if (fields.cadence === 'fixed') return true;

@@ -1,10 +1,60 @@
 import type { ConfigReadSet } from '@openkit/app-api-schemas';
-import { ApiCallError, createRequestId } from '@openkit/core-client';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import type { QueryClient } from '@tanstack/react-query';
+import { hashKey, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { ChangeStatus } from '../../app/ChangeStatus';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
+import { changeKey, currentList, held, useSentChanges } from '../../app/sent-change';
 import { Button, InlineAlert } from '../../primitives';
 import { workspaceKeys } from './data';
+
+type Skill = { workspaceId: string; skillId: string };
+type Version = Skill & { digest: string };
+export const historyHome = (w: string) => changeKey('skill-history', w);
+export const skillPath = ({ workspaceId, skillId }: Skill) => ['skill', workspaceId, skillId];
+export const versionPath = (s: Version) => [...skillPath(s), 'version', s.digest];
+function refreshHistory(cache: QueryClient, t: Skill) {
+  return Promise.all([
+    readProjection(cache, ['skill-history', t.workspaceId, t.skillId]),
+    cache.invalidateQueries(
+      { queryKey: workspaceKeys.catalog(t.workspaceId), exact: true },
+      { throwOnError: true }
+    ),
+    cache.invalidateQueries(
+      { queryKey: ['skill-version', t.workspaceId, t.skillId] },
+      { throwOnError: true }
+    ),
+  ]);
+}
+const removeSkill = defineForm<Skill, Record<string, never>, ConfigReadSet>()({
+  id: 'catalog.skill-remove',
+  operation: 'catalog.skill-remove',
+  labels: {},
+  identity: skillPath,
+  things: (t) => [skillPath(t)],
+  home: (t) => historyHome(t.workspaceId),
+  words: (t) => t.skillId + ' was removed from future selection',
+  input: (t, _, base) => ({ ...t, expectedReadSet: base.revision }),
+  refresh: refreshHistory,
+  refusal: 'Core refused Skill removal. Inspect current state before another change.',
+});
+const purgeVersion = defineForm<Version, Record<string, never>, ConfigReadSet>()({
+  id: 'catalog.skill-purge',
+  operation: 'catalog.skill-purge',
+  labels: {},
+  identity: versionPath,
+  things: (t) => [versionPath(t)],
+  home: (t) => historyHome(t.workspaceId),
+  words: (t) => 'the selected version of ' + t.skillId + ' was purged',
+  input: (t, _, base) => ({ ...t, expectedReadSet: base.revision }),
+  refresh: refreshHistory,
+  install(cache, { workspaceId, skillId, digest }) {
+    cache.removeQueries({ queryKey: ['skill-content', workspaceId, skillId, digest] });
+    cache.removeQueries({ queryKey: ['skill-diff', workspaceId, skillId] });
+  },
+  refusal: 'Core refused Skill deletion. Inspect current state before another change.',
+});
 
 /** Exact retained Skill history in the selected Workspace; reads do not change selection. */
 export function SkillHistory({
@@ -26,18 +76,13 @@ export function SkillHistory({
     queryFn: () => client.operations['catalog.skill-version-list']({ workspaceId, skillId }),
     retry: false,
   });
-  const remove = useMutation({
-    mutationFn: () =>
-      client.operations['catalog.skill-remove']({
-        workspaceId,
-        skillId,
-        expectedReadSet: readSet,
-        requestId: createRequestId(),
-      }),
-    retry: false,
-    onSuccess: () =>
-      queryClient.invalidateQueries({ queryKey: workspaceKeys.catalog(workspaceId), exact: true }),
-  });
+  const changes = useSentChanges(client);
+  const remove = changes.forms.bind(
+    removeSkill,
+    { workspaceId, skillId },
+    { revision: readSet, values: {} },
+    queryClient
+  );
   const versions = history.isSuccess ? history.data.items : [];
   return (
     <div className="flex flex-col gap-2">
@@ -78,30 +123,20 @@ export function SkillHistory({
       <Button
         size="sm"
         isDisabled={
-          blocked || history.isError || remove.isPending || remove.isSuccess || remove.isError
+          blocked || history.isError || !remove.send || remove.state?.phase === 'confirmed'
         }
-        onPress={() => remove.mutate()}
+        onPress={() => void remove.send?.()}
       >
         Remove Skill from future selection
       </Button>
-      {remove.isSuccess ? <p role="status">Skill removed from future selection.</p> : null}
-      {remove.isError ? (
-        <>
-          <InlineAlert message={mutationFailure(remove.error, 'removal')} />
-          <Button
-            size="sm"
-            isDisabled={blocked || history.isFetching}
-            onPress={() => {
-              void history.refetch();
-              void queryClient.invalidateQueries({
-                queryKey: workspaceKeys.catalog(workspaceId),
-                exact: true,
-              });
-            }}
-          >
-            Inspect current Skill state
-          </Button>
-        </>
+      <ChangeStatus
+        changes={changes}
+        state={remove.state}
+        refresh={remove.refresh}
+        current={remove.state?.looked && currentList}
+      />
+      {remove.state?.phase === 'confirmed' ? (
+        <p role="status">Skill removed from future selection.</p>
       ) : null}
     </div>
   );
@@ -127,7 +162,7 @@ function SkillVersionDetails({
   const queryClient = useQueryClient();
   const [path, setPath] = useState<string | null>(null);
   const [comparison, setComparison] = useState<string | null>(null);
-  const [confirmPurge, setConfirmPurge] = useState(false);
+  const [reviewed, setReviewed] = useState<string | null>(null);
   const version = useQuery({
     queryKey: ['skill-version', workspaceId, skillId, digest],
     queryFn: () =>
@@ -163,41 +198,23 @@ function SkillVersionDetails({
       client.operations['catalog.skill-update-check']({ workspaceId, skillId, digest }),
     retry: false,
   });
-  const purge = useMutation({
-    mutationFn: () =>
-      client.operations['catalog.skill-purge']({
-        workspaceId,
-        skillId,
-        digest,
-        expectedReadSet: readSet,
-        requestId: createRequestId(),
-      }),
-    retry: false,
-    onSuccess: async () => {
-      setPath(null);
-      setComparison(null);
-      setConfirmPurge(false);
-      // Remove cached payloads so a successful purge does not leave readable bytes in this view.
-      queryClient.removeQueries({ queryKey: ['skill-content', workspaceId, skillId, digest] });
-      queryClient.removeQueries({ queryKey: ['skill-diff', workspaceId, skillId] });
-      await Promise.all([
-        queryClient.invalidateQueries({
-          queryKey: workspaceKeys.catalog(workspaceId),
-          exact: true,
-        }),
-        queryClient.invalidateQueries({
-          queryKey: ['skill-history', workspaceId, skillId],
-          exact: true,
-        }),
-        queryClient.invalidateQueries({
-          queryKey: ['skill-version', workspaceId, skillId, digest],
-          exact: true,
-        }),
-      ]);
-    },
-  });
+  const changes = useSentChanges(client);
+  const purge = changes.forms.bind(
+    purgeVersion,
+    { workspaceId, skillId, digest },
+    { revision: readSet, values: {} },
+    queryClient
+  );
+  const purged = purge.state?.phase === 'confirmed';
   const retained = version.isSuccess ? version.data.version : undefined;
-  const unavailable = retained?.contentState !== 'retained' || purge.isSuccess || purge.isError;
+  // The component is keyed by Workspace, Skill and digest. A different catalog
+  // basis or loss of the retained bytes ends the review, even if it changes back.
+  const basis = hashKey([readSet]);
+  const changed =
+    reviewed !== null && (reviewed !== basis || retained?.contentState !== 'retained');
+  if (changed && reviewed !== 'changed') setReviewed('changed');
+  const unavailable =
+    version.isFetching || retained?.contentState !== 'retained' || purged || held(purge.state);
   return (
     <div className="flex flex-col gap-2 rounded-ok border border-border p-3">
       <p className="text-xs break-all">Retained version {digest}</p>
@@ -215,7 +232,7 @@ function SkillVersionDetails({
             Commit: {retained.provenance.sourceCommit ?? 'Not applicable'} · Path:{' '}
             {retained.provenance.sourceSubpath ?? '.'}
           </p>
-          <p className="text-xs">Content: {purge.isSuccess ? 'purged' : retained.contentState}</p>
+          <p className="text-xs">Content: {purged ? 'purged' : retained.contentState}</p>
           {retained.inventory.map((file) => (
             <div key={file.path} className="flex flex-wrap gap-2">
               <span className="text-xs">
@@ -264,7 +281,9 @@ function SkillVersionDetails({
           >
             Check source for updates
           </Button>
-          {check.data ? <p role="status">Source check: {check.data.status}</p> : null}
+          {!unavailable && check.data ? (
+            <p role="status">Source check: {check.data.status}</p>
+          ) : null}
           {check.isError ? (
             <InlineAlert message="Couldn't check that Skill source. Retry the source check." />
           ) : null}
@@ -285,8 +304,10 @@ function SkillVersionDetails({
               onRetry={blocked ? undefined : () => void diff.refetch()}
             />
           ) : null}
-          {diff.isSuccess && diff.data.changes.length === 0 ? <p>No file differences.</p> : null}
-          {diff.isSuccess
+          {!unavailable && diff.isSuccess && diff.data.changes.length === 0 ? (
+            <p>No file differences.</p>
+          ) : null}
+          {!unavailable && diff.isSuccess
             ? diff.data.changes.map((change) => (
                 <div key={change.path} className="text-xs break-all">
                   <p>
@@ -322,51 +343,43 @@ function SkillVersionDetails({
           </p>
           <Button
             size="sm"
-            isDisabled={blocked || unavailable || purge.isPending}
-            onPress={() => setConfirmPurge(true)}
+            isDisabled={blocked || unavailable || !purge.send}
+            onPress={() => setReviewed(basis)}
           >
             Delete retained version bytes
           </Button>
-          {confirmPurge ? (
+          {changed ? (
+            <p role="alert">
+              The Skill or catalog changed. Review the version again before deleting it.
+            </p>
+          ) : reviewed || held(purge.state) ? (
             <div className="flex flex-col gap-2">
               <p className="text-xs break-all">
                 Permanently delete {skillId} at {digest}?
               </p>
               <Button
                 size="sm"
-                isDisabled={blocked || purge.isPending || unavailable}
-                onPress={() => purge.mutate()}
+                isDisabled={blocked || !purge.send || unavailable || !reviewed}
+                onPress={() => {
+                  if (!reviewed || changed) return;
+                  setReviewed(null);
+                  void purge.send?.();
+                }}
               >
                 Confirm permanent deletion
               </Button>
-              <Button size="sm" isDisabled={purge.isPending} onPress={() => setConfirmPurge(false)}>
+              <Button size="sm" isDisabled={!reviewed} onPress={() => setReviewed(null)}>
                 Cancel deletion
               </Button>
             </div>
           ) : null}
-          {purge.isSuccess ? <p role="status">Version bytes permanently deleted.</p> : null}
-          {purge.isError ? (
-            <>
-              <InlineAlert message={mutationFailure(purge.error, 'deletion')} />
-              <Button
-                size="sm"
-                isDisabled={blocked || version.isFetching}
-                onPress={() => {
-                  void version.refetch();
-                  void queryClient.invalidateQueries({
-                    queryKey: ['skill-history', workspaceId, skillId],
-                    exact: true,
-                  });
-                  void queryClient.invalidateQueries({
-                    queryKey: workspaceKeys.catalog(workspaceId),
-                    exact: true,
-                  });
-                }}
-              >
-                Inspect current Skill state
-              </Button>
-            </>
-          ) : null}
+          <ChangeStatus
+            changes={changes}
+            state={purge.state}
+            refresh={purge.refresh}
+            current={purge.state?.looked && currentList}
+          />
+          {purged ? <p role="status">Version bytes permanently deleted.</p> : null}
         </>
       ) : null}
     </div>
@@ -382,11 +395,4 @@ function preview(contentBase64: string): string {
   } catch {
     return 'Preview unavailable: this file is not valid UTF-8 text.';
   }
-}
-
-/** A refused command is definite; a lost or invalid response requires inspection before another effect. */
-function mutationFailure(error: unknown, action: 'removal' | 'deletion'): string {
-  return error instanceof ApiCallError && error.status < 500 && error.code !== 'recovery_required'
-    ? `Core refused Skill ${action}. Inspect current state before another change.`
-    : `The Skill ${action} result is unknown. Inspect current state before requesting another change.`;
 }

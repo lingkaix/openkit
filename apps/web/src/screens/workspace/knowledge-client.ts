@@ -2,7 +2,7 @@ import type { CoreClient } from '@openkit/core-client';
 import type { KnowledgeClient, KnowledgeNode } from '@openkit/knowledge-ui';
 import { QueryClient, useQueryClient } from '@tanstack/react-query';
 import { createElement, useMemo } from 'react';
-import { defineForm } from '../../app/change-form';
+import { defineForm, fetchProjection } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import { held, sentChanges, useSentChanges } from '../../app/sent-change';
 import {
@@ -154,12 +154,9 @@ export function createOpenKitKnowledgeClient(input: {
   async function refreshRange(id: string, more = 0) {
     const limit =
       Math.max(KNOWLEDGE_NOTEBOOK_PAGE_LIMIT, pages.length, current()?.pages?.length ?? 0) + more;
-    await cache.cancelQueries({ queryKey: key, exact: true });
-    await cache.fetchQuery({
-      queryKey: key,
-      staleTime: 0,
-      queryFn: () => core.operations['knowledge.notebook.list']({ workspaceId: id, limit }),
-    });
+    return fetchProjection(cache, key, () =>
+      core.operations['knowledge.notebook.list']({ workspaceId: id, limit })
+    );
   }
 
   return {
@@ -270,7 +267,7 @@ export function createOpenKitKnowledgeClient(input: {
       if (!page || !workspaceId || input.disabled) throw new Error('That page is not loaded.');
       const head = current()?.notebookRevision ?? revision;
       if (head !== expectedVersion) throw { kind: 'version-conflict', currentVersion: head };
-      let refreshed: Promise<void> | undefined;
+      let refreshed: ReturnType<typeof refreshRange> | undefined;
       const bind = () =>
         sentChanges(core).forms.bind(
           {

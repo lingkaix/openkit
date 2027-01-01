@@ -1,10 +1,11 @@
 import type { CoreClient } from '@openkit/core-client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen } from '@testing-library/react';
+import { screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { vi } from 'vitest';
 import { CoreClientProvider } from '../../app/core-client';
+import { renderForm as render } from '../../test/form-check';
 import { useComposerWorkerEnvironments } from '../chat/data';
 import { AdministrationScreen } from './AdministrationScreen';
 
@@ -459,9 +460,9 @@ export async function mount(
       },
     }),
   });
-  const { queryClient } = renderScreen(client);
+  const { queryClient, remountInSameSession } = renderScreen(client);
   await screen.findByText('Agent codex');
-  return { user, prepare, recover, queryClient };
+  return { user, prepare, recover, queryClient, remountInSameSession };
 }
 
 export const projectThreads = () =>

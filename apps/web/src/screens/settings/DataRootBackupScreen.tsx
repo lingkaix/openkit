@@ -42,6 +42,7 @@ const createBackup = defineForm<null, Record<never, never>, null>()({
   identity: () => [],
   things: () => [['deployment-backup']],
   input: () => ({}),
+  answerIsRead: true as const,
   refresh: async () => {},
 });
 

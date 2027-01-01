@@ -2,7 +2,7 @@ import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { ArtifactMediaTypeSchema, MAX_ARTIFACT_FILE_BYTES } from '@openkit/protocol';
 import type { QueryClient } from '@tanstack/react-query';
 import { useQuery } from '@tanstack/react-query';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import type { ChangeSnapshot } from '../../app/sent-change';
 import { changeKey } from '../../app/sent-change';
@@ -396,6 +396,7 @@ export const introduceArtifact = defineForm<Introduction, { threadId: string }, 
       if (!isAuthoritativeIntroduceItem({ result, turn, input }, requestId))
         throw new Error('Missing introduction receipt');
     },
+  answerIsRead: true,
   refresh: async () => {},
 });
 const folderPath = (t: ArtifactFolderInput) => [
@@ -418,6 +419,7 @@ export const extractFolder = defineForm<ArtifactFolderInput, {}, null>()({
     offset: 0,
   }),
   validate: (result, _id, t) => assertFolderSource(t, result),
+  answerIsRead: true,
   refresh: async () => {},
 });
 
@@ -477,13 +479,11 @@ const versionForm = {
       });
   },
   refresh: (cache: QueryClient, { workspaceId, artifactId }: VersionTarget) =>
-    Promise.all(
-      [
-        artifactKeys.list(workspaceId),
-        artifactKeys.versions(workspaceId, artifactId),
-        goalKeys.artifact(workspaceId, artifactId),
-      ].map((queryKey) => cache.invalidateQueries({ queryKey }))
-    ),
+    Promise.all([
+      readProjection(cache, artifactKeys.list(workspaceId)),
+      cache.invalidateQueries({ queryKey: artifactKeys.versions(workspaceId, artifactId) }),
+      cache.invalidateQueries({ queryKey: goalKeys.artifact(workspaceId, artifactId) }),
+    ]),
 };
 const version = defineForm<VersionTarget, VersionFields, number>();
 export const publishText = version({

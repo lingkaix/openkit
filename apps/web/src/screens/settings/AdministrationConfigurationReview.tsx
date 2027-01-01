@@ -10,7 +10,7 @@ import {
 import { useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { sha256DigestOfUtf8 } from '../../app/content-digest';
 import { useCoreClient } from '../../app/core-client';
 import { useChangeResult, useSentChanges } from '../../app/sent-change';
@@ -87,11 +87,7 @@ const applyCandidate = defineForm<
       contentDigest: candidate.contentDigest,
     },
   }),
-  refresh: (cache, t) =>
-    cache.invalidateQueries(
-      { queryKey: chatKeys.items(t.workspaceId, t.threadId) },
-      { throwOnError: true }
-    ),
+  refresh: (cache, t) => readProjection(cache, chatKeys.items(t.workspaceId, t.threadId)),
 });
 
 /** Human review and one-shot apply for an exact catalog candidate Artifact. */

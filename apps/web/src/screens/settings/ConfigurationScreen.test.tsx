@@ -6,10 +6,12 @@ import { readSentChanges } from '../../app/sent-change';
 import { deferred } from '../../test/deferred';
 import { coreFailure } from '../../test/operation-failure';
 import {
+  failedResultRead,
   leaveLabel,
   lookAgain,
   repeatChange,
   repeatLabel,
+  retryResultRead,
   unknownOutcome,
 } from '../../test/sent-change';
 import { configKeyId, serverConfigKey, workspaceConfigKey } from './config-draft';
@@ -941,6 +943,63 @@ describe('Configuration settings', () => {
     expect(apply.mock.calls.map(([{ text, expectedReadSet }]) => [text, expectedReadSet])).toEqual([
       [submitted, { expectedRevision: REV_1, targetGeneration: TARGET_GEN, dependencies: [] }],
       [later, { expectedRevision: REV_ACK, targetGeneration: TARGET_GEN, dependencies: [] }],
+    ]);
+  });
+
+  it('waits for a fresh configuration read when Save returns a stale read set', async () => {
+    const user = userEvent.setup();
+    const client = makeClient();
+    const apply = vi.mocked(client.operations['config.apply']);
+    const read = vi.mocked(client.operations['config.read']);
+    const pending = deferred<Awaited<ReturnType<typeof read>>>();
+    const submitted = '{"schemaVersion":1}';
+    const current = { schemaVersion: 1, defaults: { defaultAgentId: 'reports' } };
+    const content = `${JSON.stringify(current, null, 2)}\n`;
+    apply.mockResolvedValueOnce({
+      ...applyResponse(SERVER_KEY, REV_ACK),
+      readSet: { expectedRevision: REV_1, targetGeneration: TARGET_GEN, dependencies: [] },
+    });
+    renderScreen(client);
+    const editor = () => screen.getByRole('textbox', { name: 'Server runtime source' });
+    const save = () => screen.getByRole('button', { name: 'Save settings' });
+    await screen.findByRole('textbox', { name: 'Server runtime source' });
+    fireEvent.change(editor(), { target: { value: submitted } });
+    const before = read.mock.calls.length;
+    read.mockReturnValueOnce(pending.promise);
+    await user.click(save());
+    await waitFor(() => expect(read.mock.calls.length).toBeGreaterThan(before));
+    expect(apply).toHaveBeenCalledOnce();
+    expect(save()).toBeDisabled();
+    await act(async () => pending.reject(new TypeError('Private configuration detail')));
+    await screen.findByText(failedResultRead);
+    expect(screen.getByRole('alert')).toHaveTextContent(failedResultRead);
+    expect(screen.getByRole('button', { name: 'Try again' })).toBeEnabled();
+    expect(document.body.textContent).not.toContain('Private configuration detail');
+    for (const action of screen.queryAllByRole('button', { name: 'Save settings' }))
+      expect(action).toBeDisabled();
+
+    const attempts = read.mock.calls.length;
+    read.mockResolvedValue(readResponse(SERVER_KEY, REV_OTHER, current));
+    await retryResultRead(user);
+    await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
+    expect(read.mock.calls.length).toBeGreaterThan(attempts);
+    expect(read).toHaveBeenLastCalledWith(expect.objectContaining({ key: SERVER_KEY }));
+    expect(apply).toHaveBeenCalledOnce();
+    await waitFor(() => expect(editor()).toHaveValue(content));
+    const later = `${content}// Later edit`;
+    await user.type(editor(), '// Later edit');
+    expect(editor()).toHaveValue(later);
+    expect(save()).toBeEnabled();
+    await user.click(save());
+    await waitFor(() => expect(apply).toHaveBeenCalledTimes(2));
+    expect(
+      apply.mock.calls.map(([{ text, expectedReadSet }]) => [
+        text,
+        expectedReadSet.expectedRevision,
+      ])
+    ).toEqual([
+      [submitted, REV_1],
+      [later, REV_OTHER],
     ]);
   });
 

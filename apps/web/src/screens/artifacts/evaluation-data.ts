@@ -2,7 +2,7 @@ import type { OperationOutput } from '@openkit/app-api-schemas';
 import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import type { EvaluationCandidate } from '@openkit/protocol/retained';
 import { useQuery } from '@tanstack/react-query';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useCoreClient } from '../../app/core-client';
 import type { ChangeSnapshot } from '../../app/sent-change';
 
@@ -198,10 +198,8 @@ export const candidateChoice = defineForm<Selection, SelectionFields, null>()({
   input: choose,
   validate: (result, id, t, v) => validateChoice(choose(t, v), result, id),
   refresh: (cache, t) =>
-    Promise.all(
-      [
-        candidateSetKeys.list(t.workspaceId),
-        candidateSetKeys.read(t.workspaceId, t.candidateSetId),
-      ].map((queryKey) => cache.invalidateQueries({ queryKey }))
-    ),
+    Promise.all([
+      readProjection(cache, candidateSetKeys.read(t.workspaceId, t.candidateSetId)),
+      cache.invalidateQueries({ queryKey: candidateSetKeys.list(t.workspaceId) }),
+    ]),
 });

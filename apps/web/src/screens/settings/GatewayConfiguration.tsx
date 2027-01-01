@@ -2,9 +2,9 @@ import {
   ProviderApiKeyProfileIdSchema,
   type ProviderRegistryEntry,
 } from '@openkit/app-api-schemas';
-import { ApiCallError, type CoreClient, createRequestId } from '@openkit/core-client';
+import { ApiCallError, type CoreClient } from '@openkit/core-client';
 import { allocateEntityId } from '@openkit/protocol';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { type QueryClient, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { applyEdits, getNodeValue, modify, type ParseError, parse, parseTree } from 'jsonc-parser';
 import {
   createContext,
@@ -17,7 +17,7 @@ import {
 } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { BlockedBy } from '../../app/DraftConflictNotice';
 import { held, useSentChanges } from '../../app/sent-change';
 import {
@@ -376,7 +376,7 @@ const removeProvider = defineForm<
       validate
     );
   },
-  refresh: async () => {},
+  refresh: (cache) => readProjection(cache, [...settingsKeys.aiInterface, 'diagnostics']),
 });
 /** Removal uses the exact revision and key binding shown at confirmation. */
 export function ProfileRemoval({
@@ -559,13 +559,14 @@ export function KeyProviderCard({
   const recipient = useRecipient(profile.id);
   const changes = useSentChanges(client);
   const targetId = configKeyId(serverConfigKey('provider', profile.id));
+  const sourceQueryKey = [...settingsKeys.aiInterface, 'provider-source', profile.id] as const;
   const common = {
     home: () => 'gateway',
     labels: {},
     identity: () => [profile.id],
     things: () => [[targetId]],
     words: `the API key for ${profile.displayName} was saved`,
-    refresh: async () => {},
+    refresh: (cache: QueryClient) => readProjection(cache, sourceQueryKey),
   };
   const add = defineForm<null, Record<never, never>, ConfigSource>()({
     ...common,
@@ -605,12 +606,6 @@ export function KeyProviderCard({
     conflictNeedsReload && changeState.code === 'provider_api_key_reference_changed';
 
   const acceptsKey = API_KEY_PROVIDER_KINDS.has(profile.kind);
-  const sourceQueryKey = [
-    ...settingsKeys.aiInterface,
-    'provider-source',
-    profile.id,
-    commitCount,
-  ] as const;
   const sourceQuery = useQuery({
     queryKey: sourceQueryKey,
     queryFn: () => readProviderConfigSource(client, profile.id),
@@ -639,7 +634,8 @@ export function KeyProviderCard({
     }
     previousBinding.current = binding;
   }, [binding, key]);
-  const awaitingPostCommitRead = commitCount > 0 && current === null;
+  const awaitingPostCommitRead =
+    commitCount > 0 && (current === null || (changeState?.phase === 'confirmed' && keyForm.locked));
   const postCommitLoading =
     awaitingPostCommitRead && (sourceQuery.isPending || sourceQuery.isFetching);
 
@@ -701,9 +697,7 @@ export function KeyProviderCard({
                 variant="secondary"
                 isDisabled={disconnected}
                 onPress={() => {
-                  void queryClient
-                    .cancelQueries({ queryKey: sourceQueryKey, exact: true })
-                    .then(() => sourceQuery.refetch());
+                  void keyForm.refresh().catch(() => {});
                 }}
               >
                 Reload provider
@@ -911,11 +905,15 @@ export function GuidedSubscriptionSetup({
     identity: (t: SetupRequest) => [t.id, t.provider, t.slot],
     things: (t: SetupRequest) => [providerThing(t.id), ...subscriptionTargets(t.provider, t.slot)],
     labels: {},
-    refresh: async () => {},
   };
+  const readProfile = (cache: QueryClient) =>
+    readProjection(cache, [...settingsKeys.aiInterface, 'diagnostics']);
+  const readLogin = (cache: QueryClient, t: SetupRequest) =>
+    readProjection(cache, [...settingsKeys.aiInterface, 'status', t.provider, t.slot], 'manual');
   const setupProfile = defineForm<SetupRequest, Record<never, never>, ConfigSource>()({
     ...setupScope,
     id: 'guided.profile',
+    refresh: readProfile,
     operation: 'config.apply',
     verb: () => 'guided-profile',
     home: () => 'gateway',
@@ -938,6 +936,7 @@ export function GuidedSubscriptionSetup({
   const guidedLogin = defineForm<SetupRequest, Record<never, never>, null>()({
     ...setupScope,
     id: 'guided.login',
+    refresh: readLogin,
     operation: 'provider-subscription.login-start',
     home: () => 'subscription-accounts',
     things: (t) => [[subscriptionKey(t.provider, t.slot)]],
@@ -950,6 +949,7 @@ export function GuidedSubscriptionSetup({
   });
   const setup = useMutation({
     mutationFn: async (input: SetupRequest) => {
+      let read: ReturnType<typeof readProjection> | undefined;
       for (let step = nextStep.current; step < STEP_NAMES.length; step++) {
         setFailedStep(step);
         if (step === 0) {
@@ -989,10 +989,19 @@ export function GuidedSubscriptionSetup({
           );
           if (form.phase === 'check' && reviewedRefusalSource) form.discard();
           const result = await changes.forms
-            .bind(setupProfile, input, { values: {}, revision: base }, queryClient)
+            .bind(
+              { ...setupProfile, refresh: (cache: QueryClient) => (read = readProfile(cache)) },
+              input,
+              { values: {}, revision: base },
+              queryClient
+            )
             .send?.(undefined, { signal: recipient(), confirmed: setProfile });
           if (!result) return;
           if (result.phase === 'confirmed') {
+            nextStep.current = 2;
+            setCompleted(2);
+            setFailedStep(2);
+            await read;
             if (profileOnlyAfterRefusalRef.current) {
               // Guided setup continues to device login only when the profile save answers directly
               // in the original run; a reviewed retry after refusal saves only the profile.
@@ -1016,8 +1025,26 @@ export function GuidedSubscriptionSetup({
           }
         }
         if (step === 2) {
+          if (step === nextStep.current && !read) {
+            const prior = changes.get(JSON.stringify(['guided.profile', input.id]));
+            const retry = prior && changes.forms.retryRead(prior);
+            if (retry && prior) {
+              await retry();
+              if (changes.forms.retryRead(prior)) throw new Error();
+              if (profileOnlyAfterRefusalRef.current) {
+                setSavedProfileOnly(true);
+                setFailedStep(null);
+                return;
+              }
+            }
+          }
           const result = await changes.forms
-            .bind(guidedLogin, input, { values: {}, revision: null }, queryClient)
+            .bind(
+              { ...guidedLogin, refresh: (cache: QueryClient) => (read = readLogin(cache, input)) },
+              input,
+              { values: {}, revision: null },
+              queryClient
+            )
             .send?.();
           if (result?.phase === 'refused') throw new Error();
           if (result?.phase !== 'confirmed') {
@@ -1026,19 +1053,22 @@ export function GuidedSubscriptionSetup({
           }
         }
         if (step === 3) {
-          const result = await client.operations['provider-subscription.account-status']({
-            subscriptionProviderId: input.provider,
-            accountSlotId: input.slot,
-          });
-          queryClient.setQueryData(
-            [...settingsKeys.aiInterface, 'status', input.provider, input.slot],
-            result
-          );
+          if (read) await read;
+          else {
+            const form = changes.forms.bind(
+              guidedLogin,
+              input,
+              { values: {}, revision: null },
+              queryClient
+            );
+            await form.refresh();
+            if (form.state && changes.forms.retryRead(form.state)) throw new Error();
+          }
         }
         nextStep.current = step + 1;
         setCompleted(step + 1);
         setFailedStep(null);
-        onChanged();
+        if (step === 0 || step === 3) onChanged();
       }
     },
   });
@@ -1536,7 +1566,8 @@ function RouteChainEditor({
   onChange: (value: string) => void;
   disabled: boolean;
 }) {
-  const rowKeys = useRef<string[]>([]);
+  const rowKeys = useRef<number[]>([]);
+  const nextRow = useRef(0);
   if (isPresetRoutesDraft(draft)) {
     return (
       <p className="text-sm text-fg-muted">
@@ -1559,7 +1590,7 @@ function RouteChainEditor({
   // moves with it, and is not written into the route JSON.
   const keysFor = (count: number) => {
     const keys = rowKeys.current;
-    while (keys.length < count) keys.push(createRequestId());
+    while (keys.length < count) keys.push(nextRow.current++);
     if (keys.length > count) keys.splice(count);
     return keys;
   };
@@ -1661,7 +1692,7 @@ function RouteChainEditor({
           variant="secondary"
           isDisabled={disabled}
           onPress={() => {
-            keysFor(routes.length).push(createRequestId());
+            keysFor(routes.length).push(nextRow.current++);
             commit([...routes, { id: '', providerProfileId: '', providerModel: '' }]);
           }}
         >
@@ -2362,7 +2393,8 @@ function useLocalAIChange(
     labels: {},
     identity: () => [backendId],
     things: () => [['local-ai', backendId]],
-    refresh: async () => {},
+    refresh: (cache: QueryClient) =>
+      readProjection(cache, [...settingsKeys.aiInterface, 'local-ai']),
     home: () => 'local-ai',
     reference: () => backendId,
   };
@@ -2396,7 +2428,7 @@ function useLocalAIChange(
   );
   return {
     form,
-    busy: held(state),
+    busy: held(state) || form.locked,
     state,
     changes,
     enable: () => void form.send?.(undefined, { signal: recipient(), confirmed: refresh }),
@@ -2430,7 +2462,6 @@ export function LocalSmallLlmCard({
   );
   const refresh = () => {
     onChanged();
-    void status.refetch();
   };
   const llm =
     status.kind === 'observed'
@@ -2668,7 +2699,6 @@ export function LocalSpeechCard({
   );
   const refresh = () => {
     onChanged();
-    void status.refetch();
   };
   const speech =
     status.kind === 'observed'

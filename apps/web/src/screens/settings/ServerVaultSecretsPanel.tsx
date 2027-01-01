@@ -8,7 +8,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { BlockedBy } from '../../app/DraftConflictNotice';
 import { currentList, held, useSentChanges } from '../../app/sent-change';
@@ -611,8 +611,7 @@ const common = {
     capabilityId: 'Capability',
     expiresAt: 'Expiry',
   },
-  refresh: (cache: QueryClient) =>
-    cache.invalidateQueries({ queryKey: ['settings', 'server-mcp-vault'] }),
+  refresh: (cache: QueryClient) => readProjection(cache, ['settings', 'server-mcp-vault']),
 };
 const root = (_t: Selection) => ['vault', 'server'];
 const secretThings = (t: Selection) => [[...root(t), t.referenceId]];

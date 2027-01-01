@@ -2,7 +2,7 @@ import { ApiCallError } from '@openkit/core-client';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
 import { ChangeStatus } from '../../app/ChangeStatus';
-import { defineForm } from '../../app/change-form';
+import { defineForm, readProjection } from '../../app/change-form';
 import { useConnection, useCoreClient } from '../../app/core-client';
 import { useSentChanges } from '../../app/sent-change';
 import {
@@ -66,7 +66,7 @@ const disableConnector = defineForm<
     entryId,
     expectedReadSet: base.revision,
   }),
-  refresh: async () => {},
+  refresh: (cache) => readProjection(cache, ['settings', 'outside-systems', 'connector-list']),
 });
 
 /** Inspect an outside system on the Server, or turn it off. Independent of a review. */
@@ -141,7 +141,6 @@ export function InstalledOutsideSystems({
             entryId: target,
           });
           setInspected((previous) => (previous?.entry.id === target ? fresh : previous));
-          await installed.refetch();
         } catch {
           setInspectError(
             `Turned off ${target}, but OpenKit could not reload its updated details. Select Inspect system to refresh.`
@@ -206,7 +205,7 @@ export function InstalledOutsideSystems({
       {inspectError ? <InlineAlert message={inspectError} /> : null}
       {changes
         .read()
-        .filter((state) => state.home === 'connector-disable' && state.phase !== 'confirmed')
+        .filter((state) => state.home === 'connector-disable')
         .map((state) => {
           const reviewed = state.context as { target: string; revision: string | null } | undefined;
           return (
