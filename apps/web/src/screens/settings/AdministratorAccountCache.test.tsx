@@ -141,7 +141,7 @@ function adminRows(ownerUserId: string, tokenIds: string[]) {
       issuedAt: new Date(
         Date.UTC(2026, 7, ownerUserId === 'current-user' ? 31 : 28 + index)
       ).toISOString(),
-      expiresAt: '2027-08-30T00:00:00.000Z',
+      expiresAt: '2099-08-30T00:00:00.000Z',
       revokedAt: null,
       predecessorTokenId: null,
       rotatedGraceExpiresAt: null,

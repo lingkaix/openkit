@@ -224,6 +224,9 @@ async function setTreeReadOnly(root: string, readOnly: boolean): Promise<void> {
   }
 }
 
+/** A running Core issues and checks these credentials, so their end follows the real clock. */
+const credentialEnd = new Date(Date.now() + 30 * 86_400_000).toISOString();
+
 /** Builds an HTTP Authorization Bearer header caller from a raw OpenKit access token secret. */
 function bearer(token: string) {
   return { authorization: `Bearer ${token}` };
@@ -280,7 +283,7 @@ beforeAll(async () => {
         ownerUserId: team.owner.userId,
         scope: 'workspace',
         workspaceIds: [team.workspaceId],
-        expiresAt: '2027-01-20T00:00:00.000Z',
+        expiresAt: credentialEnd,
       },
       team.administrator.session
     )
@@ -293,7 +296,7 @@ beforeAll(async () => {
         ownerUserId: team.administrator.userId,
         scope: 'server-admin',
         workspaceIds: [],
-        expiresAt: '2027-01-20T00:00:00.000Z',
+        expiresAt: credentialEnd,
       },
       team.administrator.session
     )
@@ -313,7 +316,7 @@ beforeAll(async () => {
         ownerUserId: team.owner.userId,
         scope: 'workspace',
         workspaceIds: [team.workspaceId],
-        expiresAt: '2027-01-20T00:00:00.000Z',
+        expiresAt: credentialEnd,
       },
       team.administrator.session
     )
@@ -337,7 +340,7 @@ beforeAll(async () => {
   const enrolledHost = ok(
     await core.call(
       'nanohost.enroll',
-      { hostId: 'stand-in-host', targetSlot: 'A', expiresAt: '2027-01-20T00:00:00.000Z' },
+      { hostId: 'stand-in-host', targetSlot: 'A', expiresAt: credentialEnd },
       team.administrator.session
     )
   ) as { identityId: string; record: { tokenId: string } };
