@@ -16,6 +16,8 @@ export interface SettledThread {
   readonly threadId: string;
   /** The last Turn existed only for its outcomes and never started. None may follow it at once. */
   readonly held: boolean;
+  /** A capacity check cannot restart a delivery that already got a Turn. */
+  readonly capacityCheck?: boolean | undefined;
 }
 
 type ThreadListener = (thread: SettledThread) => void | Promise<void>;
@@ -47,7 +49,8 @@ export async function deliverOutcomes(
   dataRoot: string,
   workspaceId: string,
   threadId: string,
-  lost: LostRequester | null = null
+  lost: LostRequester | null = null,
+  event?: Pick<SettledThread, 'capacityCheck'>
 ): Promise<void> {
   const history = workspaceHistory(dataRoot, workspaceId, CORE_CALLER);
   const { owner, caller } = history;
@@ -72,7 +75,9 @@ export async function deliverOutcomes(
   };
   const agentWaits = await deliver(lost === null);
   const listeners = [...(settledListeners.get(dataRoot) ?? [])];
-  await Promise.all(listeners.map((listener) => listener({ workspaceId, threadId, held })));
+  await Promise.all(
+    listeners.map((listener) => listener({ workspaceId, threadId, held, ...event }))
+  );
   // No Turn of an agent may have started. Before anyone listens, at boot, the first listener decides.
   if (agentWaits && listeners.length > 0) await deliver(false);
 }

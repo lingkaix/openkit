@@ -140,7 +140,7 @@ export function createGoalOperationImplementations(
       : result.value;
     const projectedResult = { ...result, value: projectedValue };
     const { goal } = projectedValue;
-    if (goal) void coordinator.changed(goal.workspaceId, goal.threadId);
+    if (goal && !result.replayed) void coordinator.changed(goal.workspaceId, goal.threadId);
     if (goal && !result.replayed && input.operation === 'goal.create')
       nameNewThread({
         ...{ workspaceId: goal.workspaceId, threadId: goal.threadId, words: goal.intent },

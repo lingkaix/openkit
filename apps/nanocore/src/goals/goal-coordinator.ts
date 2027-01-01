@@ -650,7 +650,7 @@ export function createGoalCoordinator(
       const { goalIds, running, waiting } = await client.read(
         target,
         goalSettleOperations.ops.unsettled,
-        { ...base, threadId }
+        { ...base, threadId, deliverWaiting: options?.deliverWaiting !== false }
       );
       for (const turn of running) turnAdmission.stopWorker({ workspaceId, ...turn });
       const { root: contentRoot } = contentMount(dataRoot, owner);
@@ -660,10 +660,8 @@ export function createGoalCoordinator(
           goalId,
           contentRoot,
         });
-      if (options?.deliverWaiting !== false) {
-        for (const waitingThread of waiting)
-          await deliverOutcomes(dataRoot, workspaceId, waitingThread);
-      }
+      for (const waitingThread of waiting)
+        await deliverOutcomes(dataRoot, workspaceId, waitingThread, null, { capacityCheck: true });
     } catch (error) {
       if (!shutdown.aborted)
         console.warn('A stopped Goal has not ended. The next change or start ends it.', error);
@@ -881,7 +879,8 @@ export function createGoalCoordinator(
     start: async (): Promise<void> => {
       for (const { dbKey } of await activeWorkspaceTargets(dataRoot)) {
         const workspaceId = dbKey.slice('workspace:'.length);
-        await settle(workspaceId, null);
+        // Worker delivery already offers waiting outcomes on startup and resumption.
+        await settle(workspaceId, null, { deliverWaiting: false });
         await wake(workspaceId, null);
       }
     },

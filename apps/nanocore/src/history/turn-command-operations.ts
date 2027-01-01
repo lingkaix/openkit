@@ -1,7 +1,7 @@
 import { type ConfigEntityKey, ConfigEntityKeySchema } from '@openkit/config-schema';
 import type { Item, Turn, UserMessageItemSchema } from '@openkit/protocol';
 import { deriveEntityId, responsibleUserIdForActor, TurnIdSchema } from '@openkit/protocol';
-import type { z } from 'zod';
+import { z } from 'zod';
 import type { CommittedConfigRevisionRef } from '../config/config-spine-contract.js';
 import {
   hasConfigHeadsTableInTx,
@@ -21,6 +21,7 @@ import {
   readyForWorker,
   recordDelivery,
   unconfirmed,
+  wakesWorker,
 } from '../runtime/worker-outcomes.js';
 import {
   ANSWERS_NO_RECORD,
@@ -537,6 +538,8 @@ function startCommand(command: StartCommand) {
 
 /** A Turn that Core starts, because a Worker did not get the outcome of its request yet. */
 export interface StartForOutcomesInput extends HistoryRequest {
+  /** Another offer may have been refused since the Goal checked capacity. */
+  readonly capacityCheck?: boolean | undefined;
   readonly contentRoot: string;
   readonly threadId: string;
   readonly turnId: string;
@@ -562,7 +565,7 @@ function outcomesToStart(tx: StorageReadTx, input: StartForOutcomesInput): reado
   )
     return [];
   const ready = readyForWorker(tx, input.threadId, input.facts.agentId, input.userId);
-  return ready.some(({ gate }) => gate.invalidating_event !== 'turn_ended') ? ready : [];
+  return wakesWorker(ready, input.capacityCheck) ? ready : [];
 }
 
 /** The commands of a person on Worker Turns, each with its receipt and its Audit record. */
@@ -592,6 +595,10 @@ export const turnCommandOperations = defineOwnerStorageOperations('History', {
         threadId: text(payload, 'threadId'),
         turnId: TurnIdSchema.parse(text(payload, 'turnId')),
         userId,
+        capacityCheck: z
+          .boolean()
+          .optional()
+          .parse((payload as Partial<StartForOutcomesInput>).capacityCheck),
         facts: parseWorkerTurnFacts({
           ...(payload as Partial<StartForOutcomesInput>).facts,
           text: null,

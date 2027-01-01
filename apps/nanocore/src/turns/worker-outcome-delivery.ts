@@ -35,7 +35,12 @@ export function createWorkerOutcomeDelivery(
   admission: Pick<TurnAdmission, 'checkSetup'>,
   execution: TurnExecution
 ) {
-  async function start({ workspaceId, threadId, held }: SettledThread): Promise<void> {
+  async function start({
+    workspaceId,
+    threadId,
+    held,
+    capacityCheck,
+  }: SettledThread): Promise<void> {
     const waiting = await waitingWorker(dataRoot, workspaceId, threadId);
     if (!waiting) return;
     const { agentId, userId, profileId } = waiting;
@@ -95,7 +100,8 @@ export function createWorkerOutcomeDelivery(
     });
     const turnId = allocateEntityId('tu');
     const history = workspaceHistory(dataRoot, workspaceId, caller);
-    if (!(await admitOutcomeTurn(history, { threadId, turnId, userId, facts }))) return;
+    if (!(await admitOutcomeTurn(history, { threadId, turnId, userId, facts, capacityCheck })))
+      return;
     await execution.begin(
       { workspaceId, threadId, turnId },
       {
@@ -112,8 +118,14 @@ export function createWorkerOutcomeDelivery(
   const offer = (thread: SettledThread) =>
     start(thread).catch((error: unknown) => {
       // The outcome stays ready, and the next event of the Thread or a restart offers it again.
-      if (!shutdown.aborted)
-        logRedactedErrorCause('worker_outcome_not_delivered', error, { ...thread });
+      if (!shutdown.aborted) {
+        const { workspaceId, threadId, held } = thread;
+        logRedactedErrorCause('worker_outcome_not_delivered', error, {
+          workspaceId,
+          threadId,
+          held,
+        });
+      }
     });
 
   let stopListening = () => {};

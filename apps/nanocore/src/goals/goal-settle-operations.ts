@@ -7,7 +7,7 @@ import {
   parseHistoryRequest,
 } from '../history/history-operations.js';
 import { readActiveTurnRow } from '../history/history-records.js';
-import { hasOutcomeForWorker } from '../runtime/worker-outcomes.js';
+import { waitingGate } from '../runtime/worker-outcomes.js';
 import {
   ANSWERS_NO_RECORD,
   defineOwnerStorageOperations,
@@ -34,6 +34,7 @@ import { openTasks, taskHasLiveWork, whyNoTaskWork } from './goal-task-state.js'
 interface UnsettledRequest extends HistoryRequest {
   /** The Thread of a Goal or of one of its Tasks, or null for every Goal of the Workspace. */
   readonly threadId: string | null;
+  readonly deliverWaiting: boolean;
 }
 interface SettleRequest extends HistoryRequest {
   readonly goalId: string;
@@ -91,7 +92,9 @@ export const goalSettleOperations = defineOwnerStorageOperations('History', {
     authorize,
     validateInput: (payload: unknown): UnsettledRequest => ({
       ...parseHistoryRequest(payload),
-      threadId: z.looseObject({ threadId: ThreadIdSchema.nullable() }).parse(payload).threadId,
+      ...z
+        .object({ threadId: ThreadIdSchema.nullable(), deliverWaiting: z.boolean() })
+        .parse(payload),
     }),
     validateOutput: (value: unknown) => unsettled.parse(value),
     handler: (ctx: StorageReadContext, input: UnsettledRequest): UnsettledGoals => {
@@ -115,13 +118,16 @@ export const goalSettleOperations = defineOwnerStorageOperations('History', {
             return turn ? [{ threadId, turnId: turn.turn.id }] : [];
           })
         ),
-        // An event of the Task Thread itself already offers the outcome.
+        // Only a Task's own events or recovery can offer an outcome that a Turn already showed.
         waiting: rows
-          .filter(({ goal }) => input.threadId === null || input.threadId === goal.threadId)
+          .filter(
+            ({ goal }) =>
+              input.deliverWaiting && (input.threadId === null || input.threadId === goal.threadId)
+          )
           .flatMap(({ goal: { workspaceId, goalId } }) => openTasks(tx, { workspaceId, goalId }))
           .filter(
             (task) =>
-              hasOutcomeForWorker(tx, task.fact.threadId) &&
+              waitingGate(tx, task.fact.threadId, true) &&
               !taskHasLiveWork(scanReader, task, { onProofUnavailable: 'unknown' }) &&
               input.owner.kind === 'workspace' &&
               !whyNoTaskWork(tx, input.owner.workspaceId, task.fact.threadId)
